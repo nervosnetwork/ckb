@@ -28,6 +28,12 @@ const ADDRS_COUNT_LIMIT: usize = 24;
 const TIMEOUT: u64 = 5 * 60 * 1000; // 5 minutes
 const FORWARD_RATE_LIMIT_INTERVAL: u64 = 1000;
 pub(super) const MAX_FORWARD_RATE_LIMITER_KEYS: usize = 4096;
+// The `pending_delivered` map is keyed by the message-controlled `from` peer id, so without a
+// global cap a connected peer could rotate `from` ids (each carrying up to `ADDRS_COUNT_LIMIT`
+// addresses) to grow it without bound during the retention window. Bound both the entry count
+// and the retained address bytes.
+const MAX_PENDING_DELIVERED_ENTRIES: usize = 1024;
+const MAX_PENDING_DELIVERED_BYTES: usize = 8 * 1024 * 1024; // 8 MB
 
 fn elapsed_millis(now: u64, timestamp: u64) -> u64 {
     now.saturating_sub(timestamp)
@@ -85,6 +91,89 @@ impl ForwardRateLimiter {
     }
 }
 
+/// Bounded store of pending NAT-traversal delivery state.
+///
+/// Entries are keyed by the message-controlled `from` peer id, so without a
+/// global cap a connected peer could rotate `from` ids to grow the map without
+/// limit. Both the entry count and the retained address bytes are bounded.
+struct PendingDelivered {
+    entries: HashMap<PeerId, PendingDeliveredInfo>,
+    retained_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl PendingDelivered {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            retained_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn addrs_bytes(addrs: &[Multiaddr]) -> usize {
+        addrs.iter().map(|addr| addr.as_ref().len()).sum()
+    }
+
+    fn get(&self, key: &PeerId) -> Option<&PendingDeliveredInfo> {
+        self.entries.get(key)
+    }
+
+    /// Insert a delivery entry, enforcing the global entry-count and
+    /// retained-byte caps. Returns `false` when the entry is dropped because a
+    /// cap would otherwise be exceeded.
+    fn insert(&mut self, key: PeerId, addrs: Vec<Multiaddr>, now: u64) -> bool {
+        let new_bytes = Self::addrs_bytes(&addrs);
+        let old_bytes = self
+            .entries
+            .get(&key)
+            .map(|(addrs, _)| Self::addrs_bytes(addrs))
+            .unwrap_or(0);
+        let is_new_key = !self.entries.contains_key(&key);
+
+        if is_new_key && self.entries.len() >= self.max_entries {
+            return false;
+        }
+        if self.retained_bytes.saturating_sub(old_bytes) + new_bytes > self.max_bytes {
+            return false;
+        }
+
+        self.retained_bytes = self.retained_bytes.saturating_sub(old_bytes) + new_bytes;
+        self.entries.insert(key, (addrs, now));
+        true
+    }
+
+    /// Drop entries older than `timeout`, keeping the retained-byte counter in sync.
+    fn retain_fresh(&mut self, now: u64, timeout: u64) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, (addrs, timestamp)| {
+            let keep = elapsed_millis(now, *timestamp) < timeout;
+            if !keep {
+                removed_bytes += Self::addrs_bytes(addrs);
+            }
+            keep
+        });
+        self.retained_bytes = self.retained_bytes.saturating_sub(removed_bytes);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &PeerId) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+}
+
 /// Hole Punching Protocol
 pub(crate) struct HolePunching {
     network_state: Arc<NetworkState>,
@@ -92,7 +181,7 @@ pub(crate) struct HolePunching {
     // Request timestamp recorded
     inflight_requests: HashMap<PeerId, u64>,
     // Delivered timestamp recorded
-    pending_delivered: HashMap<PeerId, PendingDeliveredInfo>,
+    pending_delivered: PendingDelivered,
     rate_limiter: RateLimiter<(PeerIndex, u32)>,
     forward_rate_limiter: ForwardRateLimiter,
 }
@@ -220,8 +309,7 @@ impl ServiceProtocol for HolePunching {
         let status = self.network_state.connection_status();
 
         let now = unix_time_as_millis();
-        self.pending_delivered
-            .retain(|_, (_, t)| elapsed_millis(now, *t) < TIMEOUT);
+        self.pending_delivered.retain_fresh(now, TIMEOUT);
         self.inflight_requests
             .retain(|_, t| elapsed_millis(now, *t) < TIMEOUT);
         self.cleanup_rate_limiters();
@@ -328,7 +416,10 @@ impl HolePunching {
                 bind_addr
             },
             network_state,
-            pending_delivered: HashMap::new(),
+            pending_delivered: PendingDelivered::new(
+                MAX_PENDING_DELIVERED_ENTRIES,
+                MAX_PENDING_DELIVERED_BYTES,
+            ),
             inflight_requests: HashMap::new(),
             rate_limiter,
             forward_rate_limiter,
@@ -382,11 +473,70 @@ impl HolePunching {
 
 #[cfg(test)]
 mod tests {
-    use super::elapsed_millis;
+    use super::{PendingDelivered, elapsed_millis};
+    use crate::PeerId;
+    use p2p::multiaddr::Multiaddr;
 
     #[test]
     fn elapsed_millis_saturates_when_clock_moves_backwards() {
         assert_eq!(elapsed_millis(100, 200), 0);
         assert_eq!(elapsed_millis(200, 100), 100);
+    }
+
+    fn one_addr() -> Vec<Multiaddr> {
+        vec!["/ip4/1.2.3.4/tcp/80".parse().unwrap()]
+    }
+
+    #[test]
+    fn pending_delivered_bounds_entry_count() {
+        let mut pending = PendingDelivered::new(2, usize::MAX);
+        assert!(pending.insert(PeerId::random(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), one_addr(), 0));
+        // A third distinct key exceeds the entry cap and is dropped.
+        assert!(!pending.insert(PeerId::random(), one_addr(), 0));
+        assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn pending_delivered_updating_existing_key_is_not_rejected_by_entry_cap() {
+        let mut pending = PendingDelivered::new(1, usize::MAX);
+        let key = PeerId::random();
+        assert!(pending.insert(key.clone(), one_addr(), 0));
+        // Re-inserting an existing key does not count as a new entry.
+        assert!(pending.insert(key, one_addr(), 1));
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn pending_delivered_bounds_retained_bytes() {
+        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/80".parse().unwrap();
+        let addr_bytes = addr.as_ref().len();
+        let mut pending = PendingDelivered::new(usize::MAX, addr_bytes);
+        assert!(pending.insert(PeerId::random(), vec![addr.clone()], 0));
+        assert_eq!(pending.retained_bytes(), addr_bytes);
+        // Any further bytes would exceed the budget and are rejected.
+        assert!(!pending.insert(PeerId::random(), vec![addr], 0));
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn pending_delivered_retain_fresh_updates_byte_counter() {
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX);
+        let fresh = PeerId::random();
+        pending.insert(PeerId::random(), one_addr(), 0);
+        pending.insert(fresh.clone(), one_addr(), 100);
+        let total = pending.retained_bytes();
+        assert!(total > 0);
+
+        // Drop entries older than 50ms as of now=120; only the stale one is removed.
+        pending.retain_fresh(120, 50);
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&fresh));
+        assert_eq!(pending.retained_bytes(), total / 2);
+
+        // After everything expires the counter returns to zero.
+        pending.retain_fresh(1_000, 50);
+        assert_eq!(pending.len(), 0);
+        assert_eq!(pending.retained_bytes(), 0);
     }
 }

@@ -259,9 +259,13 @@ impl<'a> ConnectionRequestProcess<'a> {
         }
 
         let now = unix_time_as_millis();
-        self.protocol
+        if !self
+            .protocol
             .pending_delivered
-            .insert(from_peer_id, (remote_listens, now));
+            .insert(from_peer_id, remote_listens, now)
+        {
+            debug!("pending_delivered reached its global bound, drop the entry");
+        }
 
         Status::ok()
     }
@@ -343,7 +347,7 @@ mod tests {
         builder::ServiceBuilder,
         multiaddr::{Multiaddr, Protocol},
         secio::NoopKeyProvider,
-        service::SessionType,
+        service::{Service, SessionType},
     };
 
     use crate::{
@@ -359,6 +363,9 @@ mod tests {
 
     struct TestContext {
         _tmp_dir: tempfile::TempDir,
+        // Keep the service alive so that `p2p_control`'s channel receiver stays
+        // open and `send_message_to` succeeds during the test.
+        _service: Service<(), NoopKeyProvider>,
         network_state: Arc<NetworkState>,
         protocol: HolePunching,
         p2p_control: ServiceAsyncControl,
@@ -407,6 +414,7 @@ mod tests {
 
         TestContext {
             _tmp_dir: tmp_dir,
+            _service: service,
             network_state,
             protocol,
             p2p_control,
@@ -596,5 +604,60 @@ mod tests {
 
         assert_ne!(status.code(), StatusCode::InvalidRoute);
         assert_eq!(status.should_ban(), None);
+    }
+
+    fn listen_addr_with_ip() -> packed::AddressVec {
+        let listen_addr: Multiaddr = "/ip4/192.0.2.1/tcp/8333".parse().unwrap();
+        packed::AddressVec::new_builder()
+            .push(
+                packed::Address::new_builder()
+                    .bytes(listen_addr.to_vec())
+                    .build(),
+            )
+            .build()
+    }
+
+    // A connected peer can authenticate with a non-empty route ending in its own peer id while
+    // rotating the message-controlled `from` id. Each accepted request creates a distinct
+    // `pending_delivered` entry; the global bound must keep that map from growing without limit.
+    #[tokio::test]
+    async fn rotating_from_pending_delivered_is_globally_bounded() {
+        let authenticated_peer = PeerId::random();
+        let mut context = build_test_context(&authenticated_peer);
+
+        let route = packed::BytesVec::new_builder()
+            .push(authenticated_peer.as_bytes())
+            .build();
+
+        let requests = 8;
+        for _ in 0..requests {
+            let request = packed::ConnectionRequest::new_builder()
+                .from(PeerId::random().as_bytes())
+                .to(context.network_state.local_peer_id().as_bytes())
+                .max_hops(MAX_HOPS - 1)
+                .listen_addrs(listen_addr_with_ip())
+                .route(route.clone())
+                .build();
+
+            let status = ConnectionRequestProcess::new(
+                request.as_reader(),
+                &mut context.protocol,
+                context.session_id,
+                &context.p2p_control,
+                0,
+            )
+            .execute()
+            .await;
+
+            assert!(status.is_ok(), "request should be accepted: {status}");
+        }
+
+        // Each rotated `from` is stored, which is the state-growth vector; the map is now capped
+        // so the count never exceeds the configured global entry bound.
+        assert_eq!(context.protocol.pending_delivered.len(), requests);
+        assert!(
+            context.protocol.pending_delivered.len()
+                <= crate::protocols::hole_punching::MAX_PENDING_DELIVERED_ENTRIES
+        );
     }
 }
