@@ -72,10 +72,29 @@ impl<'a> GetTransactionsProofProcess<'a> {
         });
 
         let mut txs_in_blocks = HashMap::new();
+        // Bound the work and memory a single request can trigger: the requested
+        // transaction bodies dominate the response size, so accumulate their
+        // serialized sizes while fetching and reject the request as soon as the
+        // budget is crossed, before reading the remaining transactions, loading
+        // their blocks, or building any proof. This keeps the response within
+        // the LightClient frame limit instead of materializing it in full and
+        // only then failing in the network codec.
+        let mut txs_size: usize = 0;
         for tx_hash in found {
             let (tx, tx_info) = snapshot
                 .get_transaction_with_info(&tx_hash)
                 .expect("tx exists");
+            txs_size += tx.data().as_slice().len();
+            if txs_size > constant::GET_TRANSACTIONS_PROOF_TXS_SIZE_LIMIT {
+                // Refuse to build a response that would exceed the frame limit,
+                // without banning: the peer is not necessarily malicious (a
+                // client simply has to split the request into smaller batches),
+                // and this matches how other proof-generation failures in
+                // `reply_proof` are reported.
+                return StatusCode::InternalError.with_context(
+                    "the proof for the requested transactions exceeds the response size limit",
+                );
+            }
             txs_in_blocks
                 .entry(tx_info.block_hash)
                 .or_insert_with(Vec::new)
