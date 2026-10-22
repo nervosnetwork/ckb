@@ -329,11 +329,19 @@ impl TxPoolService {
         remote: Option<RemoteTx>,
     ) -> Result<(), Reject> {
         if let Err(reject) = non_contextual_verify(&self.consensus, tx) {
-            if reject.is_malformed_tx()
-                && let Some(remote) = remote
-            {
-                self.ban_malformed(remote.peer, format!("reject {reject}"))
-                    .await;
+            if let Some(remote) = remote {
+                if reject.is_malformed_tx() {
+                    self.ban_malformed(remote.peer, tx.hash(), format!("reject {reject}"))
+                        .await;
+                } else if reject.is_witness_dependent() {
+                    // The tx size counts the witnesses, so another announcer may have a variant
+                    // of the same tx hash that fits.
+                    self.send_result_to_relayer(TxVerificationResult::RejectVariant {
+                        tx_hash: tx.hash(),
+                        witness_hash: tx.witness_hash(),
+                        peer: remote.peer,
+                    });
+                }
             }
             return Err(reject);
         }
@@ -561,7 +569,14 @@ impl TxPoolService {
         }
         let retry = if let Some(peer) = peer {
             if reject.is_malformed_tx() {
-                self.ban_malformed(peer, format!("reject {reject}")).await;
+                self.ban_malformed(peer, tx_hash.clone(), format!("reject {reject}"))
+                    .await;
+            } else if reject.is_witness_dependent() {
+                self.send_result_to_relayer(TxVerificationResult::RejectVariant {
+                    tx_hash: tx_hash.clone(),
+                    witness_hash: tx.witness_hash(),
+                    peer,
+                });
             }
             reject.is_allowed_relay()
         } else {
@@ -673,7 +688,13 @@ impl TxPoolService {
         }
     }
 
-    async fn ban_malformed(&self, peer: PeerIndex, reason: String) {
+    /// Ban the peer which sent the malformed tx `tx_hash`, and drop its other queued txs and ready
+    /// orphans.
+    ///
+    /// The relayer marks a tx hash as known when the body is received, and `tx.hash()` excludes
+    /// witnesses, so the relayer is asked to refetch every discarded tx from other peers. Otherwise
+    /// a malicious responder could suppress the relay of a valid witness variant.
+    async fn ban_malformed(&self, peer: PeerIndex, tx_hash: Byte32, reason: String) {
         const DEFAULT_BAN_TIME: Duration = Duration::from_secs(3600 * 24 * 3);
 
         #[cfg(feature = "with_sentry")]
@@ -698,12 +719,12 @@ impl TxPoolService {
         self.network.ban_peer(peer, DEFAULT_BAN_TIME, reason);
         let discarded = {
             let mut queue = self.verify_queue.write().await;
-            let discarded = queue.orphans.remove_ready(Some(peer));
-            queue.remove_txs_by_peer(&peer);
+            let mut discarded = queue.orphans.remove_ready(Some(peer));
+            discarded.extend(queue.remove_txs_by_peer(&peer));
             discarded
         };
-        for tx_hash in discarded {
-            self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
+        for tx_hash in std::iter::once(tx_hash).chain(discarded) {
+            self.send_result_to_relayer(TxVerificationResult::Refetch { tx_hash });
         }
     }
 
