@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "stats")]
 use ckb_logger::info;
 use ckb_metrics::HistogramTimer;
+use ckb_util::Mutex;
 #[cfg(feature = "stats")]
-use ckb_util::{Mutex, MutexGuard};
+use ckb_util::MutexGuard;
 
 use ckb_types::packed::Byte32;
 
@@ -17,8 +18,13 @@ pub(crate) struct HeaderMapKernel<Backend>
 where
     Backend: KeyValueBackend,
 {
+    // In-memory LRU cache of hot headers; `limit_memory` moves the oldest entries
+    // beyond `memory_limit` to `backend`, and `get` promotes them back on access.
     pub(crate) memory: MemoryMap,
     pub(crate) backend: Backend,
+    // Serializes moving an entry from backend to memory with other promotions and removals,
+    // so a concurrent `get` never observes the entry missing from both storages.
+    promotion: Mutex<()>,
     // Configuration
     memory_limit: usize,
     // if ckb is in IBD mode, don't shrink memory map
@@ -64,6 +70,7 @@ where
             Self {
                 memory,
                 backend,
+                promotion: Mutex::new(()),
                 memory_limit,
                 ibd_finished,
             }
@@ -74,6 +81,7 @@ where
             Self {
                 memory,
                 backend,
+                promotion: Mutex::new(()),
                 memory_limit,
                 ibd_finished,
                 stats: Mutex::new(HeaderMapKernelStats::new(50_000)),
@@ -103,7 +111,9 @@ where
         {
             self.stats().tick_backend_contain();
         }
-        self.backend.contains_key(hash)
+        // A concurrent promotion inserts into memory before removing from backend,
+        // so re-check memory if the backend misses.
+        self.backend.contains_key(hash) || self.memory.contains_key(hash)
     }
 
     pub(crate) fn get(&self, hash: &Byte32) -> Option<HeaderIndexView> {
@@ -125,20 +135,26 @@ where
         if self.backend.is_empty() {
             return None;
         }
+
+        let _guard = self.promotion.lock();
+        // Another thread may have promoted this entry while we were waiting for the lock.
+        if let Some(view) = self.memory.get_refresh(hash) {
+            return Some(view);
+        }
+        let view = self.backend.get(hash)?;
+        #[cfg(feature = "stats")]
+        {
+            self.stats().tick_primary_insert();
+        }
+        // Insert into memory before removing from backend, so lock-free readers
+        // (e.g. `contains_key`) always find the entry in at least one storage.
+        self.memory.insert(view.clone());
         #[cfg(feature = "stats")]
         {
             self.stats().tick_backend_delete();
         }
-        if let Some(view) = self.backend.remove(hash) {
-            #[cfg(feature = "stats")]
-            {
-                self.stats().tick_primary_insert();
-            }
-            self.memory.insert(view.clone());
-            Some(view)
-        } else {
-            None
-        }
+        self.backend.remove_no_return(hash);
+        Some(view)
     }
 
     pub(crate) fn insert(&self, view: HeaderIndexView) -> Option<()> {
@@ -156,6 +172,8 @@ where
             self.trace();
             self.stats().tick_primary_delete();
         }
+        // Hold the promotion lock, so an in-flight `get` can't re-insert the removed entry.
+        let _guard = self.promotion.lock();
         // If IBD is not finished, don't shrink memory map
         let allow_shrink_to_fit = self.ibd_finished.load(Ordering::Acquire);
         self.memory.remove(hash, allow_shrink_to_fit);
