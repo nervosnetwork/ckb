@@ -5,7 +5,10 @@
 use std::sync::Arc;
 
 use ckb_logger::{debug, error, info, trace, warn};
-use ckb_network::{CKBProtocolContext, CKBProtocolHandler, PeerIndex, async_trait, bytes::Bytes};
+use ckb_network::{
+    CKBProtocolContext, CKBProtocolHandler, PeerIndex, SupportProtocols, async_trait, bytes::Bytes,
+    compress::compress,
+};
 use ckb_shared::{Shared, Snapshot};
 use ckb_store::ChainStore;
 use ckb_types::{core, packed, prelude::*};
@@ -253,7 +256,23 @@ impl LightClientProtocol {
         let message = packed::LightClientMessage::new_builder()
             .set(content)
             .build();
+        if !fits_in_frame(&message) {
+            // Sending it would only fail in the network codec, silently.
+            return StatusCode::InternalError
+                .with_context("the proof exceeds the LightClient frame limit");
+        }
         nc.reply(peer, &message).await;
         Status::ok()
     }
+}
+
+/// Whether the network codec can send `message` in one LightClient frame.
+///
+/// The codec prepends a 1-byte flag to the payload, and sends it
+/// snappy-compressed when that is smaller, so a message which is too large raw
+/// may still fit once compressed.
+fn fits_in_frame(message: &packed::LightClientMessage) -> bool {
+    let max_frame_length = SupportProtocols::LightClient.max_frame_length();
+    message.as_slice().len() < max_frame_length
+        || compress(message.as_bytes()).len() <= max_frame_length
 }
