@@ -1082,7 +1082,7 @@ fn readd_entry(
     Ok(())
 }
 
-fn _update_tx_pool_for_reorg(
+pub(crate) fn _update_tx_pool_for_reorg(
     tx_pool: &mut TxPool,
     attached: &LinkedHashSet<TransactionView>,
     detached_headers: &HashSet<Byte32>,
@@ -1102,13 +1102,18 @@ fn _update_tx_pool_for_reorg(
     // pending ---> gap ----> proposed
     // try move gap to proposed
     if mine_mode {
+        let is_reorg = !detached_headers.is_empty();
         let mut proposals = Vec::new();
         let mut gaps = Vec::new();
+        // entries that keep their status but must be re-verified under the new chain after a reorg
+        let mut rechecks = Vec::new();
 
         for entry in tx_pool.pool_map.entries.get_by_status(&Status::Gap) {
             let short_id = entry.inner.proposal_short_id();
             if snapshot.proposals().contains_proposed(&short_id) {
                 proposals.push((short_id, entry.inner.clone()));
+            } else if is_reorg {
+                rechecks.push((short_id, entry.inner.clone(), Status::Gap));
             }
         }
 
@@ -1122,7 +1127,36 @@ fn _update_tx_pool_for_reorg(
             }
         }
 
+        if is_reorg {
+            for entry in tx_pool.pool_map.entries.get_by_status(&Status::Proposed) {
+                rechecks.push((
+                    entry.inner.proposal_short_id(),
+                    entry.inner.clone(),
+                    Status::Proposed,
+                ));
+            }
+        }
+
+        for (id, entry, status) in rechecks {
+            // skip entries already removed as descendants of a rejected one
+            if tx_pool.pool_map.get_by_id(&id).is_some() {
+                let _ =
+                    verify_time_relative_or_reject(tx_pool, &snapshot, &entry, status, callbacks);
+            }
+        }
+
         for (id, entry) in proposals {
+            if tx_pool.pool_map.get_by_id(&id).is_none()
+                || !verify_time_relative_or_reject(
+                    tx_pool,
+                    &snapshot,
+                    &entry,
+                    Status::Proposed,
+                    callbacks,
+                )
+            {
+                continue;
+            }
             debug!("begin to proposed: {:x}", id);
             if let Err(e) = tx_pool.proposed_rtx(&id) {
                 debug!(
@@ -1137,6 +1171,17 @@ fn _update_tx_pool_for_reorg(
         }
 
         for (id, entry) in gaps {
+            if tx_pool.pool_map.get_by_id(&id).is_none()
+                || !verify_time_relative_or_reject(
+                    tx_pool,
+                    &snapshot,
+                    &entry,
+                    Status::Gap,
+                    callbacks,
+                )
+            {
+                continue;
+            }
             debug!("begin to gap: {:x}", id);
             if let Err(e) = tx_pool.gap_rtx(&id) {
                 debug!(
@@ -1151,4 +1196,40 @@ fn _update_tx_pool_for_reorg(
 
     // Remove expired transaction from pending
     tx_pool.remove_expired(callbacks);
+}
+
+// The time relative constraints (`since` and cellbase maturity) of an entry are verified
+// against the chain state when it enters the pool, but they may not hold under a new chain
+// after a reorg. Verify them again before the entry can be committed, otherwise the block
+// assembler may package an immature transaction into an invalid block template.
+// Returns false if the entry and its descendants are rejected and removed from the pool.
+fn verify_time_relative_or_reject(
+    tx_pool: &mut TxPool,
+    snapshot: &Arc<Snapshot>,
+    entry: &TxEntry,
+    status: Status,
+    callbacks: &Callbacks,
+) -> bool {
+    let tx_env = status.with_env(snapshot.tip_header());
+    if let Err(reject) = time_relative_verify(Arc::clone(snapshot), Arc::clone(&entry.rtx), tx_env)
+    {
+        let tx_hash = entry.transaction().hash();
+        debug!(
+            "time relative verify failed for tx {} as {:?}, reason: {}",
+            tx_hash, status, reject
+        );
+        let removed = tx_pool
+            .pool_map
+            .remove_entry_and_descendants(&entry.proposal_short_id());
+        for removed_entry in removed {
+            let reject = if removed_entry.transaction().hash() == tx_hash {
+                reject.clone()
+            } else {
+                Reject::Invalidated(format!("invalidated by tx {tx_hash}"))
+            };
+            callbacks.call_reject(tx_pool, &removed_entry, reject);
+        }
+        return false;
+    }
+    true
 }
