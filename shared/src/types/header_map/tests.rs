@@ -1,4 +1,4 @@
-use super::{HeaderMapKernel, SledBackend};
+use super::{HeaderMapKernel, KeyValueBackend, SledBackend};
 use crate::types::HeaderIndexView;
 use ckb_types::{U256, core::EpochNumberWithFraction, packed::Byte32};
 use std::sync::atomic::AtomicBool;
@@ -17,22 +17,61 @@ fn new_kernel(tmpdir: &tempfile::TempDir) -> Arc<HeaderMapKernel<SledBackend>> {
     ))
 }
 
-fn insert_to_backend(kernel: &HeaderMapKernel<SledBackend>, number: u64) -> Byte32 {
+fn new_view(number: u64, timestamp: u64) -> HeaderIndexView {
     let mut raw = [0u8; 32];
     raw[..8].copy_from_slice(&number.to_le_bytes());
-    let hash = Byte32::new(raw);
-    let view = HeaderIndexView::new(
-        hash.clone(),
+    HeaderIndexView::new(
+        Byte32::new(raw),
         number,
         EpochNumberWithFraction::new(0, 0, 1),
-        0,
+        timestamp,
         Byte32::zero(),
         U256::zero(),
-    );
+    )
+}
+
+fn insert_to_backend(kernel: &HeaderMapKernel<SledBackend>, number: u64) -> Byte32 {
+    let view = new_view(number, 0);
+    let hash = view.hash();
     kernel.insert(view);
     kernel.limit_memory();
     assert!(!kernel.memory.contains_key(&hash));
     hash
+}
+
+#[test]
+fn eviction_does_not_resurrect_removed_entry() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let kernel = new_kernel(&tmpdir);
+    let view = new_view(0, 0);
+    let hash = view.hash();
+    kernel.insert(view);
+
+    // `remove` runs after `limit_memory` takes the snapshot, before it is evicted
+    let values = kernel.memory.front_n(0).unwrap();
+    kernel.remove(&hash);
+    kernel.evict(&values);
+
+    assert!(!kernel.contains_key(&hash));
+    assert!(kernel.get(&hash).is_none());
+}
+
+#[test]
+fn eviction_keeps_entry_replaced_in_memory() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let kernel = new_kernel(&tmpdir);
+    kernel.insert(new_view(0, 0));
+
+    // `insert` replaces the entry after `limit_memory` takes the snapshot
+    let values = kernel.memory.front_n(0).unwrap();
+    let updated = new_view(0, 1);
+    kernel.insert(updated.clone());
+    kernel.evict(&values);
+
+    let hash = updated.hash();
+    assert!(kernel.memory.contains_key(&hash));
+    assert!(!kernel.backend.contains_key(&hash));
+    assert_eq!(kernel.get(&hash), Some(updated));
 }
 
 #[test]

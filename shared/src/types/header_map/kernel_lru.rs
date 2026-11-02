@@ -22,8 +22,9 @@ where
     // beyond `memory_limit` to `backend`, and `get` promotes them back on access.
     pub(crate) memory: MemoryMap,
     pub(crate) backend: Backend,
-    // Serializes moving an entry from backend to memory with other promotions and removals,
-    // so a concurrent `get` never observes the entry missing from both storages.
+    // Serializes moving entries between memory and backend (promotion in `get`, the end of
+    // eviction in `evict`) with removals, so a concurrent `get` never observes the entry missing
+    // from both storages, and a removed entry is never written back.
     promotion: Mutex<()>,
     // Configuration
     memory_limit: usize,
@@ -188,14 +189,27 @@ where
             .map(|handle| handle.ckb_header_map_limit_memory_duration.start_timer());
 
         if let Some(values) = self.memory.front_n(self.memory_limit) {
-            tokio::task::block_in_place(|| {
-                self.backend.insert_batch(&values);
-            });
+            self.evict(&values);
+        }
+    }
 
-            // If IBD is not finished, don't shrink memory map
-            let allow_shrink_to_fit = self.ibd_finished.load(Ordering::Acquire);
-            self.memory
-                .remove_batch(values.iter().map(|value| value.hash()), allow_shrink_to_fit);
+    // Moves `values`, a snapshot of memory entries, to the backend.
+    pub(super) fn evict(&self, values: &[HeaderIndexView]) {
+        tokio::task::block_in_place(|| {
+            self.backend.insert_batch(values);
+        });
+
+        // The snapshot is written without the promotion lock, so an entry may have been removed
+        // or replaced in memory meanwhile. Its backend copy is stale and must be dropped, or
+        // a removed entry would come back.
+        let _guard = self.promotion.lock();
+        // If IBD is not finished, don't shrink memory map
+        let allow_shrink_to_fit = self.ibd_finished.load(Ordering::Acquire);
+        for hash in self
+            .memory
+            .remove_batch_if_unchanged(values, allow_shrink_to_fit)
+        {
+            self.backend.remove_no_return(&hash);
         }
     }
 
