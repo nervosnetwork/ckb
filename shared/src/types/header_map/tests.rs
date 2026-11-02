@@ -1,6 +1,8 @@
 use super::{HeaderMapKernel, KeyValueBackend, SledBackend};
 use crate::types::HeaderIndexView;
 use ckb_types::{U256, core::EpochNumberWithFraction, packed::Byte32};
+use ckb_util::Mutex;
+use std::path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -72,6 +74,100 @@ fn eviction_keeps_entry_replaced_in_memory() {
     assert!(kernel.memory.contains_key(&hash));
     assert!(!kernel.backend.contains_key(&hash));
     assert_eq!(kernel.get(&hash), Some(updated));
+}
+
+// A sled backend that runs a hook once right after the next `insert_batch`
+struct PausableBackend {
+    inner: SledBackend,
+    after_insert_batch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl KeyValueBackend for PausableBackend {
+    fn new<P>(tmpdir: Option<P>) -> Self
+    where
+        P: AsRef<path::Path>,
+    {
+        Self {
+            inner: SledBackend::new(tmpdir),
+            after_insert_batch: Mutex::new(None),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn contains_key(&self, key: &Byte32) -> bool {
+        self.inner.contains_key(key)
+    }
+
+    fn get(&self, key: &Byte32) -> Option<HeaderIndexView> {
+        self.inner.get(key)
+    }
+
+    fn insert(&self, value: &HeaderIndexView) -> Option<()> {
+        self.inner.insert(value)
+    }
+
+    fn insert_batch(&self, values: &[HeaderIndexView]) {
+        self.inner.insert_batch(values);
+        let hook = self.after_insert_batch.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn remove(&self, key: &Byte32) -> Option<HeaderIndexView> {
+        self.inner.remove(key)
+    }
+
+    fn remove_no_return(&self, key: &Byte32) {
+        self.inner.remove_no_return(key)
+    }
+}
+
+#[test]
+fn removed_entry_is_not_visible_during_eviction() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let kernel: Arc<HeaderMapKernel<PausableBackend>> = Arc::new(HeaderMapKernel::new(
+        Some(tmpdir.path()),
+        0,
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let removed = new_view(0, 0).hash();
+    let kept = new_view(1, 0).hash();
+    kernel.insert(new_view(0, 0));
+    kernel.insert(new_view(1, 0));
+
+    // `remove` returns after `limit_memory` takes the snapshot, before it is evicted
+    let values = kernel.memory.front_n(0).unwrap();
+    kernel.remove(&removed);
+
+    // pause `evict` between the backend write and the memory cleanup
+    let written = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    {
+        let (written, resume) = (Arc::clone(&written), Arc::clone(&resume));
+        *kernel.backend.after_insert_batch.lock() = Some(Box::new(move || {
+            written.wait();
+            resume.wait();
+        }));
+    }
+    let evicting = {
+        let kernel = Arc::clone(&kernel);
+        thread::spawn(move || kernel.evict(&values))
+    };
+    written.wait();
+
+    assert!(kernel.backend.contains_key(&kept));
+    assert!(!kernel.backend.contains_key(&removed));
+    assert!(!kernel.contains_key(&removed));
+
+    resume.wait();
+    evicting.join().unwrap();
+    assert!(!kernel.contains_key(&removed));
+    assert!(kernel.get(&removed).is_none());
+    assert!(kernel.get(&kept).is_some());
 }
 
 #[test]

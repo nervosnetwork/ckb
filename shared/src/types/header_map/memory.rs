@@ -137,6 +137,19 @@ impl MemoryMap {
         }
     }
 
+    /// Returns the entries of `values` that are still in memory with the same content.
+    pub(crate) fn filter_unchanged(&self, values: &[HeaderIndexView]) -> Vec<HeaderIndexView> {
+        let guard = self.0.read();
+        values
+            .iter()
+            .filter(|value| {
+                let (key, inner) = (*value).clone().into();
+                guard.get(&key) == Some(&inner)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Removes the entries that are still equal to `values`. Returns the hashes of the entries
     /// that were removed or replaced since `values` was taken, these are kept as is.
     pub(crate) fn remove_batch_if_unchanged(

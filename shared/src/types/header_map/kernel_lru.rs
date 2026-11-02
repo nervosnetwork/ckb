@@ -14,6 +14,9 @@ use ckb_types::packed::Byte32;
 use super::{KeyValueBackend, MemoryMap};
 use crate::types::HeaderIndexView;
 
+// Max number of entries moved to the backend while holding the promotion lock once
+const EVICT_CHUNK_SIZE: usize = 1_000;
+
 pub(crate) struct HeaderMapKernel<Backend>
 where
     Backend: KeyValueBackend,
@@ -22,9 +25,9 @@ where
     // beyond `memory_limit` to `backend`, and `get` promotes them back on access.
     pub(crate) memory: MemoryMap,
     pub(crate) backend: Backend,
-    // Serializes moving entries between memory and backend (promotion in `get`, the end of
-    // eviction in `evict`) with removals, so a concurrent `get` never observes the entry missing
-    // from both storages, and a removed entry is never written back.
+    // Serializes moving entries between memory and backend (promotion in `get`, eviction in
+    // `evict`) with removals, so a concurrent `get` never observes the entry missing from both
+    // storages, and a removed entry is never written back.
     promotion: Mutex<()>,
     // Configuration
     memory_limit: usize,
@@ -195,22 +198,29 @@ where
 
     // Moves `values`, a snapshot of memory entries, to the backend.
     pub(super) fn evict(&self, values: &[HeaderIndexView]) {
-        tokio::task::block_in_place(|| {
-            self.backend.insert_batch(values);
-        });
-
-        // The snapshot is written without the promotion lock, so an entry may have been removed
-        // or replaced in memory meanwhile. Its backend copy is stale and must be dropped, or
-        // a removed entry would come back.
-        let _guard = self.promotion.lock();
         // If IBD is not finished, don't shrink memory map
         let allow_shrink_to_fit = self.ibd_finished.load(Ordering::Acquire);
-        for hash in self
-            .memory
-            .remove_batch_if_unchanged(values, allow_shrink_to_fit)
-        {
-            self.backend.remove_no_return(&hash);
-        }
+        tokio::task::block_in_place(|| {
+            // The lock is taken per chunk to bound how long `remove` and backend reads in `get`
+            // wait for the backend write.
+            for chunk in values.chunks(EVICT_CHUNK_SIZE) {
+                // Hold the promotion lock from the check to the cleanup, so an entry removed
+                // after the snapshot is never written to the backend, and `remove` can't run
+                // until the evicted entries are out of memory.
+                let _guard = self.promotion.lock();
+                let unchanged = self.memory.filter_unchanged(chunk);
+                self.backend.insert_batch(&unchanged);
+                // `insert` doesn't take the lock and may replace an entry after the check. The
+                // new value stays in memory, which readers check first, and the stale backend
+                // copy is dropped.
+                for hash in self
+                    .memory
+                    .remove_batch_if_unchanged(&unchanged, allow_shrink_to_fit)
+                {
+                    self.backend.remove_no_return(&hash);
+                }
+            }
+        });
     }
 
     #[cfg(feature = "stats")]
