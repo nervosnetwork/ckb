@@ -1982,9 +1982,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-vm"
-version = "0.24.15"
+version = "0.24.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08410cfd9154507730d9c2e3de50952361143c48ea738e2ab92adcfb3eba8771"
+checksum = "bdb8de5c7052079a12a6c740a103ba3f4a09a7368f8282832d7c67fa4ca66af5"
 dependencies = [
  "byteorder",
  "bytes",
@@ -2000,9 +2000,9 @@ dependencies = [
 
 [[package]]
 name = "ckb-vm-definitions"
-version = "0.24.15"
+version = "0.24.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7933435dd0330ad7d152c60012e8621748fb86751304cb0edf7b2d1bab32e28c"
+checksum = "8599ad6254580c0452cc79fa2322304da7074a1e0afa7d1bf1335d45690f2288"
 dependencies = [
  "paste",
 ]
