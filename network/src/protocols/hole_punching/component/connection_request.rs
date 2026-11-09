@@ -245,6 +245,19 @@ impl<'a> ConnectionRequestProcess<'a> {
             return StatusCode::Ignore.with_context("remote listen address is empty");
         }
 
+        // Keep the state before acknowledging, the `ConnectionSync` that follows the
+        // `Delivered` response needs it
+        let now = unix_time_as_millis();
+        if !self.protocol.pending_delivered.insert(
+            from_peer_id.clone(),
+            self.peer,
+            remote_listens,
+            now,
+        ) {
+            return StatusCode::TooManyRequests
+                .with_context("the pending delivery state is full, do not acknowledge");
+        }
+
         debug!(
             "current peer is the target peer {}, send a response back",
             to_peer_id
@@ -255,16 +268,8 @@ impl<'a> ConnectionRequestProcess<'a> {
             .send_message_to(self.peer, proto_id, new_message)
             .await
         {
+            self.protocol.pending_delivered.remove(&from_peer_id);
             return StatusCode::ForwardError.with_context(error);
-        }
-
-        let now = unix_time_as_millis();
-        if !self
-            .protocol
-            .pending_delivered
-            .insert(from_peer_id, remote_listens, now)
-        {
-            debug!("pending_delivered reached its global bound, drop the entry");
         }
 
         Status::ok()
@@ -659,5 +664,95 @@ mod tests {
             context.protocol.pending_delivered.len()
                 <= crate::protocols::hole_punching::MAX_PENDING_DELIVERED_ENTRIES
         );
+    }
+
+    fn add_session(context: &TestContext, peer_id: &PeerId, session_id: PeerIndex) {
+        let remote_addr: Multiaddr = format!("/ip4/127.0.0.2/tcp/42/p2p/{}", peer_id.to_base58())
+            .parse()
+            .unwrap();
+        context
+            .network_state
+            .peer_registry
+            .write()
+            .accept_peer(
+                remote_addr,
+                session_id,
+                SessionType::Inbound,
+                &mut PeerStore::default(),
+            )
+            .expect("accept peer");
+    }
+
+    // Sends a request for a fresh `from` id through the session of `session_peer`, and returns
+    // the `from` id with the status
+    async fn request_through(
+        context: &mut TestContext,
+        session_peer: &PeerId,
+        session_id: PeerIndex,
+    ) -> (PeerId, Status) {
+        let from = PeerId::random();
+        let route = packed::BytesVec::new_builder()
+            .push(session_peer.as_bytes())
+            .build();
+        let request = packed::ConnectionRequest::new_builder()
+            .from(from.as_bytes())
+            .to(context.network_state.local_peer_id().as_bytes())
+            .max_hops(MAX_HOPS - 1)
+            .listen_addrs(listen_addr_with_ip())
+            .route(route)
+            .build();
+        let status = ConnectionRequestProcess::new(
+            request.as_reader(),
+            &mut context.protocol,
+            session_id,
+            &context.p2p_control,
+            0,
+        )
+        .execute()
+        .await;
+        (from, status)
+    }
+
+    // A request is acknowledged with `Delivered` only when its state is kept for the
+    // `ConnectionSync` that follows, a session cannot take more than its share of the store, and
+    // a full store rejects the request instead of acknowledging it.
+    #[tokio::test]
+    async fn pending_delivered_admission_at_full_capacity() {
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+        let mut context = build_test_context(&peer_a);
+        let session_a = context.session_id;
+        let session_b: PeerIndex = 2.into();
+        add_session(&context, &peer_b, session_b);
+        context.protocol.pending_delivered =
+            crate::protocols::hole_punching::PendingDelivered::new(3, usize::MAX, 2);
+
+        let mut acknowledged = Vec::new();
+        for _ in 0..2 {
+            let (from, status) = request_through(&mut context, &peer_a, session_a).await;
+            assert!(status.is_ok(), "request should be accepted: {status}");
+            acknowledged.push(from);
+        }
+
+        // Session A used up its share
+        let (from, status) = request_through(&mut context, &peer_a, session_a).await;
+        assert_eq!(status.code(), StatusCode::TooManyRequests);
+        assert_eq!(status.should_ban(), None);
+        assert!(context.protocol.pending_delivered.get(&from).is_none());
+
+        // Session B is still admitted
+        let (from, status) = request_through(&mut context, &peer_b, session_b).await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
+        acknowledged.push(from);
+
+        // The store is full
+        let (from, status) = request_through(&mut context, &peer_b, session_b).await;
+        assert_eq!(status.code(), StatusCode::TooManyRequests);
+        assert!(context.protocol.pending_delivered.get(&from).is_none());
+
+        // Every acknowledged request can be completed by its `ConnectionSync`
+        for from in &acknowledged {
+            assert!(context.protocol.pending_delivered.get(from).is_some());
+        }
+        assert_eq!(context.protocol.pending_delivered.len(), acknowledged.len());
     }
 }
