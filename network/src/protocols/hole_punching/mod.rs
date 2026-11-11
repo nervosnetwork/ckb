@@ -89,6 +89,8 @@ impl ForwardRateLimiter {
 pub(crate) struct HolePunching {
     network_state: Arc<NetworkState>,
     bind_addr: Option<SocketAddr>,
+    // Only use globally reachable addresses as NAT traversal targets
+    global_ip_only: bool,
     // Request timestamp recorded
     inflight_requests: HashMap<PeerId, u64>,
     // Delivered timestamp recorded
@@ -328,6 +330,7 @@ impl HolePunching {
                 bind_addr
             },
             network_state,
+            global_ip_only: true,
             pending_delivered: HashMap::new(),
             inflight_requests: HashMap::new(),
             rate_limiter,
@@ -353,6 +356,11 @@ impl HolePunching {
     ) -> bool {
         self.forward_rate_limiter
             .check_key((from.clone(), to.clone(), msg_item_id), now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_global_ip_only(&mut self, only: bool) {
+        self.global_ip_only = only;
     }
 
     #[cfg(test)]
