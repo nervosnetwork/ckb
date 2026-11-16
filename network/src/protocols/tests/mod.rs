@@ -1,8 +1,9 @@
 use super::{
     disconnect_message::DisconnectMessageProtocol,
-    discovery::{DiscoveryAddressManager, DiscoveryProtocol},
+    discovery::{AddressManager, DiscoveryAddressManager, DiscoveryProtocol},
     feeler::Feeler,
-    identify::{Flags, IdentifyCallback, IdentifyProtocol, is_remote_listen_addr_allowed},
+    identify::{Flags, IdentifyCallback, IdentifyProtocol},
+    is_allowed_remote_addr,
     ping::PingHandler,
 };
 
@@ -297,17 +298,116 @@ fn wait_discovery(node: &Node, assert: impl Fn(usize) -> bool) {
 }
 
 #[test]
-fn test_identify_rejects_dns_loopback_listen_addr() {
-    let addr: Multiaddr = format!(
-        "/dns4/localhost/tcp/{}/p2p/{}",
-        rand::random::<u16>(),
-        crate::PeerId::random().to_base58()
+fn remote_addr_policy_rejects_dns() {
+    for addr in [
+        format!(
+            "/dns4/localhost/tcp/{}/p2p/{}",
+            rand::random::<u16>(),
+            crate::PeerId::random().to_base58()
+        ),
+        format!(
+            "/dns6/localhost/tcp/{}/p2p/{}",
+            rand::random::<u16>(),
+            crate::PeerId::random().to_base58()
+        ),
+    ] {
+        let addr: Multiaddr = addr.parse().unwrap();
+        assert!(!is_allowed_remote_addr(&addr, true));
+        assert!(!is_allowed_remote_addr(&addr, false));
+    }
+
+    // The dialer resolves the first Dns4/Dns6+Tcp pair even when the address
+    // also contains a literal Ip4+Tcp pair, so the whole address is rejected.
+    let mixed: Multiaddr = "/ip4/8.8.8.8/tcp/80/dns4/internal.corp/tcp/81"
+        .parse()
+        .unwrap();
+    assert!(!is_allowed_remote_addr(&mixed, true));
+    assert!(!is_allowed_remote_addr(&mixed, false));
+}
+
+#[test]
+fn remote_addr_policy_applies_global_ip_rule() {
+    let global: Multiaddr = "/ip4/8.8.8.8/tcp/1234".parse().unwrap();
+    let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/1234".parse().unwrap();
+
+    assert!(is_allowed_remote_addr(&global, true));
+    assert!(!is_allowed_remote_addr(&loopback, true));
+    assert!(is_allowed_remote_addr(&loopback, false));
+}
+
+#[test]
+fn remote_addr_policy_allows_onion3() {
+    let onion: Multiaddr = "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234"
+        .parse()
+        .unwrap();
+
+    assert!(is_allowed_remote_addr(&onion, true));
+    assert!(is_allowed_remote_addr(&onion, false));
+}
+
+#[test]
+fn discovery_drops_rejected_addrs_before_peer_store() {
+    let tmp_dir = tempdir().expect("create tempdir failed");
+    let config = NetworkConfig {
+        path: tmp_dir.path().to_path_buf(),
+        discovery_local_address: false,
+        ..Default::default()
+    };
+    let network_state =
+        Arc::new(NetworkState::from_config(config).expect("Init network state failed"));
+    let mut manager = DiscoveryAddressManager {
+        network_state: Arc::clone(&network_state),
+        discovery_local_address: false,
+    };
+
+    let peer_id = || crate::PeerId::random().to_base58();
+    let dns: Multiaddr = format!("/dns4/internal.corp/tcp/18144/p2p/{}", peer_id())
+        .parse()
+        .unwrap();
+    let mixed: Multiaddr = format!(
+        "/ip4/8.8.8.8/tcp/80/dns4/internal.corp/tcp/81/p2p/{}",
+        peer_id()
     )
     .parse()
     .unwrap();
+    let onion: Multiaddr = format!(
+        "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:1234/p2p/{}",
+        peer_id()
+    )
+    .parse()
+    .unwrap();
+    let reachable: Multiaddr = format!("/ip4/8.8.8.8/tcp/18144/p2p/{}", peer_id())
+        .parse()
+        .unwrap();
+    let loopback: Multiaddr = format!("/ip4/127.0.0.1/tcp/18144/p2p/{}", peer_id())
+        .parse()
+        .unwrap();
 
-    assert!(!is_remote_listen_addr_allowed(&addr, true));
-    assert!(!is_remote_listen_addr_allowed(&addr, false));
+    manager.add_new_addrs(
+        0.into(),
+        vec![
+            (dns.clone(), Flags::COMPATIBILITY),
+            (mixed.clone(), Flags::COMPATIBILITY),
+            (onion.clone(), Flags::COMPATIBILITY),
+            (reachable.clone(), Flags::COMPATIBILITY),
+            (loopback.clone(), Flags::COMPATIBILITY),
+        ],
+    );
+
+    let is_stored = |addr: &Multiaddr| {
+        network_state
+            .peer_store
+            .lock()
+            .addr_manager()
+            .get(addr)
+            .is_some()
+    };
+
+    assert!(!is_stored(&dns));
+    assert!(!is_stored(&mixed));
+    assert!(!is_stored(&loopback));
+    assert!(is_stored(&onion));
+    assert!(is_stored(&reachable));
 }
 
 #[test]
