@@ -4,7 +4,7 @@ use crate::relayer::tests::helper::{
 };
 use crate::{Status, StatusCode};
 use ckb_chain::ChainServiceScope;
-use ckb_network::{PeerIndex, SupportProtocols};
+use ckb_network::{CKBProtocolContext, PeerIndex, SupportProtocols};
 use ckb_shared::ChainServicesBuilder;
 use ckb_shared::block_status::BlockStatus;
 use ckb_store::ChainStore;
@@ -1154,4 +1154,122 @@ fn test_collision() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     // send missing indexes messages
     assert!(nc.has_sent(SupportProtocols::RelayV3.protocol_id(), peer_index, data));
+}
+
+// The compact-block path shares `HeaderVerifier` with header sync, so it can hit the same
+// missing-ancestor condition: the compact block's parent is known (header map or store), but an
+// earlier header inside the median-time window is gone - the state an expired orphan leaves
+// behind. That is not proof the block is invalid, so the sender must not be punished with 402 and
+// the block must stay recoverable.
+#[test]
+fn test_compact_block_with_missing_ancestor_is_recoverable() {
+    let (_chain, relayer, _) = build_chain(20);
+    let sync_shared = Arc::clone(&relayer.shared);
+    let shared = sync_shared.shared();
+    let tip = sync_shared.active_chain().tip_header();
+
+    // A parent that only exists in the header map, built on a hash this node never knew.
+    let orphaned_parent = HeaderBuilder::default()
+        .parent_hash(packed::Byte32::from_slice(&[1u8; 32]).unwrap())
+        .number(tip.number() + 1)
+        .timestamp(tip.timestamp() + 1)
+        .epoch(tip.epoch())
+        .compact_target(tip.compact_target())
+        .build();
+    let total_difficulty = shared.snapshot().total_difficulty().clone();
+    shared
+        .header_map()
+        .insert(ckb_shared::types::HeaderIndexView::new(
+            orphaned_parent.hash(),
+            orphaned_parent.number(),
+            orphaned_parent.epoch(),
+            orphaned_parent.timestamp(),
+            orphaned_parent.parent_hash(),
+            total_difficulty,
+        ));
+    shared.insert_block_status(orphaned_parent.hash(), BlockStatus::HEADER_VALID);
+
+    let child_header = HeaderBuilder::default()
+        .parent_hash(orphaned_parent.hash())
+        .number(orphaned_parent.number() + 1)
+        .timestamp(orphaned_parent.timestamp() + 1)
+        .epoch(child_epoch_after(orphaned_parent.epoch()))
+        .compact_target(orphaned_parent.compact_target())
+        .build();
+
+    let block = BlockBuilder::default()
+        .header(child_header)
+        .transaction(TransactionBuilder::default().build())
+        .transaction(
+            TransactionBuilder::default()
+                .output(
+                    CellOutputBuilder::default()
+                        .capacity(Capacity::bytes(1).unwrap())
+                        .build(),
+                )
+                .output_data(Bytes::new())
+                .build(),
+        )
+        .build();
+
+    let mut prefilled_transactions_indexes = HashSet::new();
+    prefilled_transactions_indexes.insert(0);
+    let compact_block = CompactBlock::build_from_block(&block, &prefilled_transactions_indexes);
+
+    let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let peer_index: PeerIndex = 100.into();
+    let active_chain = sync_shared.active_chain();
+    let nc_trait = Arc::clone(&nc) as Arc<dyn CKBProtocolContext + Sync>;
+    active_chain.send_getheaders_to_peer(&nc_trait, peer_index, (&tip).into());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(nc.sent_messages_len(), 1);
+
+    let compact_block_process = CompactBlockProcess::new(
+        compact_block.as_reader(),
+        &relayer,
+        Arc::<MockProtocolContext>::clone(&nc),
+        peer_index,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(compact_block_process.execute()),
+        StatusCode::CompactBlockRequiresParent.into()
+    );
+    assert!(
+        !shared
+            .get_block_status(&block.hash())
+            .contains(BlockStatus::BLOCK_INVALID)
+    );
+
+    // The compact block itself is not kept. A previous GetHeaders request must not suppress the
+    // recovery request for this missing ancestor.
+    let locator_hash = active_chain.get_locator((&active_chain.tip_header()).into());
+    let content = packed::GetHeaders::new_builder()
+        .block_locator_hashes(locator_hash)
+        .hash_stop(packed::Byte32::zero())
+        .build();
+    let data = packed::SyncMessage::new_builder()
+        .set(content)
+        .build()
+        .as_bytes();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(nc.has_sent(SupportProtocols::Sync.protocol_id(), peer_index, data));
+    assert_eq!(nc.sent_messages_len(), 2);
+
+    let repeated = CompactBlockProcess::new(
+        compact_block.as_reader(),
+        &relayer,
+        Arc::<MockProtocolContext>::clone(&nc),
+        peer_index,
+    );
+    assert_eq!(
+        rt.block_on(repeated.execute()),
+        StatusCode::CompactBlockRequiresParent.into()
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(nc.sent_messages_len(), 2);
 }
