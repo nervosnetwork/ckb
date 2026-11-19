@@ -8,6 +8,7 @@ use crate::component::links::{Relation, TxLinksMap};
 use crate::component::sort_key::{AncestorsScoreSortKey, EvictKey};
 use crate::error::Reject;
 use ckb_logger::{debug, error, trace};
+use ckb_types::core::cell::ResolvedTransaction;
 use ckb_types::core::error::OutPointError;
 use ckb_types::core::{Cycle, FeeRate};
 use ckb_types::packed::OutPoint;
@@ -18,6 +19,7 @@ use ckb_types::{
 };
 use multi_index_map::MultiIndexMap;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 type ConflictEntry = (TxEntry, Reject);
 
 /// Removal reasons are retained until the complete admission has committed.
@@ -307,6 +309,15 @@ impl PoolMap {
             })
             .expect("inconsistent pool");
         self.track_entry_statics(old_status, Some(status));
+    }
+
+    /// Replace the resolved transaction of an entry with one resolved again for the same
+    /// transaction, e.g. after its inputs are committed in different blocks.
+    pub(crate) fn update_rtx(&mut self, short_id: &ProposalShortId, rtx: Arc<ResolvedTransaction>) {
+        let _ = self.entries.modify_by_id(short_id, |e| {
+            debug_assert_eq!(e.inner.rtx.transaction, rtx.transaction);
+            e.inner.rtx = rtx;
+        });
     }
 
     pub(crate) fn remove_entry(&mut self, id: &ProposalShortId) -> Option<TxEntry> {
