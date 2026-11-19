@@ -119,6 +119,7 @@ impl<'a> GetTransactionsProofProcess<'a> {
                 .into_iter()
                 .map(|(tx, _)| tx.data())
                 .collect();
+            let counted_txs_size: usize = txs.iter().map(|tx| tx.as_slice().len()).sum();
 
             let filtered_block = packed::FilteredBlock::new_builder()
                 .header(block.header().data())
@@ -135,10 +136,10 @@ impl<'a> GetTransactionsProofProcess<'a> {
             let extension = packed::BytesOpt::new_builder()
                 .set(block.extension())
                 .build();
-            // The transactions were already counted above, add the per-block
-            // overhead: header, proof, uncles hash and extension.
-            response_size += filtered_block.as_slice().len()
-                - filtered_block.transactions().as_slice().len()
+            // The transactions themselves were already counted above, add the
+            // rest of the block: header, the transactions vector header, proof,
+            // uncles hash and extension.
+            response_size += filtered_block.as_slice().len() - counted_txs_size
                 + packed::Byte32::TOTAL_SIZE
                 + extension.as_slice().len();
             if response_size > constant::GET_TRANSACTIONS_PROOF_RESPONSE_SIZE_LIMIT {
