@@ -690,6 +690,15 @@ mod tests {
         session_peer: &PeerId,
         session_id: PeerIndex,
     ) -> (PeerId, Status) {
+        request_through_with_addrs(context, session_peer, session_id, listen_addr_with_ip()).await
+    }
+
+    async fn request_through_with_addrs(
+        context: &mut TestContext,
+        session_peer: &PeerId,
+        session_id: PeerIndex,
+        listen_addrs: packed::AddressVec,
+    ) -> (PeerId, Status) {
         let from = PeerId::random();
         let route = packed::BytesVec::new_builder()
             .push(session_peer.as_bytes())
@@ -698,7 +707,7 @@ mod tests {
             .from(from.as_bytes())
             .to(context.network_state.local_peer_id().as_bytes())
             .max_hops(MAX_HOPS - 1)
-            .listen_addrs(listen_addr_with_ip())
+            .listen_addrs(listen_addrs)
             .route(route)
             .build();
         let status = ConnectionRequestProcess::new(
@@ -724,7 +733,7 @@ mod tests {
         let session_b: PeerIndex = 2.into();
         add_session(&context, &peer_b, session_b);
         context.protocol.pending_delivered =
-            crate::protocols::hole_punching::PendingDelivered::new(3, usize::MAX, 2);
+            crate::protocols::hole_punching::PendingDelivered::new(3, usize::MAX, 2, usize::MAX);
 
         let mut acknowledged = Vec::new();
         for _ in 0..2 {
@@ -754,5 +763,87 @@ mod tests {
             assert!(context.protocol.pending_delivered.get(from).is_some());
         }
         assert_eq!(context.protocol.pending_delivered.len(), acknowledged.len());
+    }
+
+    // A TCP listen address with a ~480 KB DNS component still parses and passes the IP/TCP
+    // filter, so one request can retain almost half a megabyte.
+    fn huge_listen_addr() -> packed::AddressVec {
+        let name = "a".repeat(480 * 1024);
+        let listen_addr: Multiaddr = format!("/ip4/192.0.2.1/tcp/8333/dns4/{name}")
+            .parse()
+            .unwrap();
+        packed::AddressVec::new_builder()
+            .push(
+                packed::Address::new_builder()
+                    .bytes(listen_addr.to_vec())
+                    .build(),
+            )
+            .build()
+    }
+
+    // A session sending requests with huge addresses only retains up to its byte share, well
+    // below the 64 entries it could otherwise keep, so the shared byte budget is left to the
+    // requests relayed by other sessions.
+    #[tokio::test]
+    async fn pending_delivered_bytes_are_bounded_per_session() {
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+        let mut context = build_test_context(&peer_a);
+        let session_a = context.session_id;
+        let session_b: PeerIndex = 2.into();
+        add_session(&context, &peer_b, session_b);
+
+        let (_, status) =
+            request_through_with_addrs(&mut context, &peer_a, session_a, huge_listen_addr()).await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
+        let (from, status) =
+            request_through_with_addrs(&mut context, &peer_a, session_a, huge_listen_addr()).await;
+        assert_eq!(status.code(), StatusCode::TooManyRequests);
+        assert!(context.protocol.pending_delivered.get(&from).is_none());
+        assert!(
+            context.protocol.pending_delivered.retained_bytes()
+                <= crate::protocols::hole_punching::MAX_PENDING_DELIVERED_BYTES_PER_SESSION
+        );
+
+        // Requests through other sessions, with huge addresses or not, are still admitted.
+        let (_, status) =
+            request_through_with_addrs(&mut context, &peer_b, session_b, huge_listen_addr()).await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
+        let (_, status) = request_through(&mut context, &peer_b, session_b).await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
+    }
+
+    // A peer that reconnects gets a new session. The entries of its old session are dropped when
+    // it disconnects, so reconnecting repeatedly cannot fill the store and keep the requests of
+    // other sessions out.
+    #[tokio::test]
+    async fn pending_delivered_of_disconnected_session_is_released() {
+        let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
+        let mut context = build_test_context(&peer_a);
+        let session_b: PeerIndex = 100.into();
+        add_session(&context, &peer_b, session_b);
+        context.protocol.pending_delivered =
+            crate::protocols::hole_punching::PendingDelivered::new(4, usize::MAX, 2, usize::MAX);
+
+        let mut session_a = context.session_id;
+        for reconnect in 0..4 {
+            for _ in 0..2 {
+                let (_, status) = request_through(&mut context, &peer_a, session_a).await;
+                assert!(status.is_ok(), "request should be accepted: {status}");
+            }
+            assert_eq!(context.protocol.pending_delivered.len(), 2);
+            context.protocol.pending_delivered.remove_session(session_a);
+            assert_eq!(context.protocol.pending_delivered.len(), 0);
+
+            context
+                .network_state
+                .peer_registry
+                .write()
+                .remove_peer(session_a);
+            session_a = (10 + reconnect).into();
+            add_session(&context, &peer_a, session_a);
+        }
+
+        let (_, status) = request_through(&mut context, &peer_b, session_b).await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
     }
 }

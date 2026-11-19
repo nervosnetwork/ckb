@@ -34,9 +34,10 @@ pub(super) const MAX_FORWARD_RATE_LIMITER_KEYS: usize = 4096;
 // and the retained address bytes.
 const MAX_PENDING_DELIVERED_ENTRIES: usize = 1024;
 const MAX_PENDING_DELIVERED_BYTES: usize = 8 * 1024 * 1024; // 8 MB
-// A single session can only take a share of the entries, so it cannot keep requests relayed by
-// other sessions out of the store.
+// A single session can only take a share of the entries and of the retained bytes, so it cannot
+// keep requests relayed by other sessions out of the store.
 const MAX_PENDING_DELIVERED_ENTRIES_PER_SESSION: usize = MAX_PENDING_DELIVERED_ENTRIES / 16;
+const MAX_PENDING_DELIVERED_BYTES_PER_SESSION: usize = MAX_PENDING_DELIVERED_BYTES / 16;
 
 fn elapsed_millis(now: u64, timestamp: u64) -> u64 {
     now.saturating_sub(timestamp)
@@ -100,25 +101,40 @@ impl ForwardRateLimiter {
 /// global cap a connected peer could rotate `from` ids to grow the map without
 /// limit. Both the entry count and the retained address bytes are bounded, and
 /// each entry is charged to the session that delivered the request, which can
-/// only hold `max_entries_per_session` entries.
+/// only hold `max_entries_per_session` entries and `max_bytes_per_session`
+/// bytes. The entries of a session are dropped when it disconnects, so
+/// reconnecting does not give a peer a fresh share on top of the old one.
 struct PendingDelivered {
     entries: HashMap<PeerId, (PendingDeliveredInfo, PeerIndex)>,
-    session_entries: HashMap<PeerIndex, usize>,
+    session_usage: HashMap<PeerIndex, SessionUsage>,
     retained_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
     max_entries_per_session: usize,
+    max_bytes_per_session: usize,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SessionUsage {
+    entries: usize,
+    bytes: usize,
 }
 
 impl PendingDelivered {
-    fn new(max_entries: usize, max_bytes: usize, max_entries_per_session: usize) -> Self {
+    fn new(
+        max_entries: usize,
+        max_bytes: usize,
+        max_entries_per_session: usize,
+        max_bytes_per_session: usize,
+    ) -> Self {
         Self {
             entries: HashMap::new(),
-            session_entries: HashMap::new(),
+            session_usage: HashMap::new(),
             retained_bytes: 0,
             max_entries,
             max_bytes,
             max_entries_per_session,
+            max_bytes_per_session,
         }
     }
 
@@ -130,19 +146,25 @@ impl PendingDelivered {
         self.entries.get(key).map(|(info, _)| info)
     }
 
-    fn session_len(&self, session: PeerIndex) -> usize {
-        self.session_entries.get(&session).copied().unwrap_or(0)
+    fn session_usage(&self, session: PeerIndex) -> SessionUsage {
+        self.session_usage
+            .get(&session)
+            .copied()
+            .unwrap_or_default()
     }
 
-    fn charge_session(&mut self, session: PeerIndex) {
-        *self.session_entries.entry(session).or_default() += 1;
+    fn charge_session(&mut self, session: PeerIndex, bytes: usize) {
+        let usage = self.session_usage.entry(session).or_default();
+        usage.entries += 1;
+        usage.bytes += bytes;
     }
 
-    fn release_session(&mut self, session: PeerIndex) {
-        if let Some(count) = self.session_entries.get_mut(&session) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.session_entries.remove(&session);
+    fn release_session(&mut self, session: PeerIndex, bytes: usize) {
+        if let Some(usage) = self.session_usage.get_mut(&session) {
+            usage.entries = usage.entries.saturating_sub(1);
+            usage.bytes = usage.bytes.saturating_sub(bytes);
+            if usage.entries == 0 {
+                self.session_usage.remove(&session);
             }
         }
     }
@@ -162,7 +184,16 @@ impl PendingDelivered {
         if old.is_none() && self.entries.len() >= self.max_entries {
             return false;
         }
-        if old_session != Some(session) && self.session_len(session) >= self.max_entries_per_session
+        // What the session would hold after the insert, not counting the entry
+        // being replaced when it is already charged to this session.
+        let mut usage = self.session_usage(session);
+        if old_session == Some(session) {
+            usage.bytes = usage.bytes.saturating_sub(old_bytes);
+        } else {
+            usage.entries += 1;
+        }
+        if usage.entries > self.max_entries_per_session
+            || usage.bytes.saturating_add(new_bytes) > self.max_bytes_per_session
         {
             return false;
         }
@@ -171,40 +202,49 @@ impl PendingDelivered {
         }
 
         self.retained_bytes = self.retained_bytes.saturating_sub(old_bytes) + new_bytes;
-        if old_session != Some(session) {
-            if let Some(old_session) = old_session {
-                self.release_session(old_session);
-            }
-            self.charge_session(session);
+        if let Some(old_session) = old_session {
+            self.release_session(old_session, old_bytes);
         }
+        self.charge_session(session, new_bytes);
         self.entries.insert(key, ((addrs, now), session));
         true
     }
 
     fn remove(&mut self, key: &PeerId) {
         if let Some(((addrs, _), session)) = self.entries.remove(key) {
-            self.retained_bytes = self
-                .retained_bytes
-                .saturating_sub(Self::addrs_bytes(&addrs));
-            self.release_session(session);
+            let bytes = Self::addrs_bytes(&addrs);
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            self.release_session(session, bytes);
         }
     }
 
-    /// Drop entries older than `timeout`, keeping the byte and session counters in sync.
-    fn retain_fresh(&mut self, now: u64, timeout: u64) {
-        let mut removed_bytes = 0usize;
-        let mut removed_sessions = Vec::new();
-        self.entries.retain(|_, ((addrs, timestamp), session)| {
-            let keep = elapsed_millis(now, *timestamp) < timeout;
-            if !keep {
-                removed_bytes += Self::addrs_bytes(addrs);
-                removed_sessions.push(*session);
+    /// Drop the entries that match `remove`, keeping the byte and session counters in sync.
+    fn remove_where(&mut self, mut remove: impl FnMut(&PendingDeliveredInfo, PeerIndex) -> bool) {
+        let mut removed = Vec::new();
+        self.entries.retain(|_, (info, session)| {
+            let drop = remove(info, *session);
+            if drop {
+                removed.push((*session, Self::addrs_bytes(&info.0)));
             }
-            keep
+            !drop
         });
-        self.retained_bytes = self.retained_bytes.saturating_sub(removed_bytes);
-        for session in removed_sessions {
-            self.release_session(session);
+        for (session, bytes) in removed {
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            self.release_session(session, bytes);
+        }
+    }
+
+    /// Drop entries older than `timeout`.
+    fn retain_fresh(&mut self, now: u64, timeout: u64) {
+        self.remove_where(|(_, timestamp), _| elapsed_millis(now, *timestamp) >= timeout);
+    }
+
+    /// Drop the entries charged to a session that disconnected. The
+    /// `ConnectionSync` that completes a request is relayed back through the
+    /// session that delivered it, so these entries can no longer be used.
+    fn remove_session(&mut self, session: PeerIndex) {
+        if self.session_usage.contains_key(&session) {
+            self.remove_where(|_, entry_session| entry_session == session);
         }
     }
 
@@ -254,6 +294,7 @@ impl ServiceProtocol for HolePunching {
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
+        self.pending_delivered.remove_session(context.session.id);
         self.cleanup_rate_limiters();
         debug!("HolePunching.disconnected session={}", context.session.id);
     }
@@ -470,6 +511,7 @@ impl HolePunching {
                 MAX_PENDING_DELIVERED_ENTRIES,
                 MAX_PENDING_DELIVERED_BYTES,
                 MAX_PENDING_DELIVERED_ENTRIES_PER_SESSION,
+                MAX_PENDING_DELIVERED_BYTES_PER_SESSION,
             ),
             inflight_requests: HashMap::new(),
             rate_limiter,
@@ -543,7 +585,7 @@ mod tests {
 
     #[test]
     fn pending_delivered_bounds_entry_count() {
-        let mut pending = PendingDelivered::new(2, usize::MAX, usize::MAX);
+        let mut pending = PendingDelivered::new(2, usize::MAX, usize::MAX, usize::MAX);
         assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
         assert!(pending.insert(PeerId::random(), OTHER_SESSION, one_addr(), 0));
         // A third distinct key exceeds the entry cap and is dropped.
@@ -553,7 +595,7 @@ mod tests {
 
     #[test]
     fn pending_delivered_updating_existing_key_is_not_rejected_by_entry_cap() {
-        let mut pending = PendingDelivered::new(1, usize::MAX, 1);
+        let mut pending = PendingDelivered::new(1, usize::MAX, 1, usize::MAX);
         let key = PeerId::random();
         assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
         // Re-inserting an existing key does not count as a new entry.
@@ -565,7 +607,7 @@ mod tests {
     fn pending_delivered_bounds_retained_bytes() {
         let addr: Multiaddr = "/ip4/1.2.3.4/tcp/80".parse().unwrap();
         let addr_bytes = addr.as_ref().len();
-        let mut pending = PendingDelivered::new(usize::MAX, addr_bytes, usize::MAX);
+        let mut pending = PendingDelivered::new(usize::MAX, addr_bytes, usize::MAX, usize::MAX);
         assert!(pending.insert(PeerId::random(), SESSION, vec![addr.clone()], 0));
         assert_eq!(pending.retained_bytes(), addr_bytes);
         // Any further bytes would exceed the budget and are rejected.
@@ -575,7 +617,7 @@ mod tests {
 
     #[test]
     fn pending_delivered_bounds_entries_per_session() {
-        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 2);
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 2, usize::MAX);
         assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
         assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
         // The session used up its share, another session is still admitted.
@@ -585,15 +627,55 @@ mod tests {
     }
 
     #[test]
+    fn pending_delivered_bounds_bytes_per_session() {
+        let addr_bytes = PendingDelivered::addrs_bytes(&one_addr());
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, usize::MAX, 2 * addr_bytes);
+        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
+        // The session used up its byte share, another session is still admitted.
+        assert!(!pending.insert(PeerId::random(), SESSION, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), OTHER_SESSION, one_addr(), 0));
+        assert_eq!(pending.len(), 3);
+
+        // Replacing an entry of the session only counts the bytes of the new addresses.
+        let key = PeerId::random();
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, usize::MAX, 2 * addr_bytes);
+        assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
+        assert!(pending.insert(key.clone(), SESSION, [one_addr(), one_addr()].concat(), 1));
+        assert!(!pending.insert(PeerId::random(), SESSION, one_addr(), 1));
+        assert!(pending.insert(key, SESSION, one_addr(), 2));
+        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 2));
+    }
+
+    #[test]
+    fn pending_delivered_remove_session_releases_its_entries() {
+        let mut pending = PendingDelivered::new(4, usize::MAX, 2, usize::MAX);
+        let kept = PeerId::random();
+        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
+        assert!(pending.insert(kept.clone(), OTHER_SESSION, one_addr(), 0));
+        let other_bytes = PendingDelivered::addrs_bytes(&one_addr());
+
+        pending.remove_session(SESSION);
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&kept));
+        assert_eq!(pending.retained_bytes(), other_bytes);
+        assert!(!pending.session_usage.contains_key(&SESSION));
+        // Removing a session without entries changes nothing.
+        pending.remove_session(SESSION);
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
     fn pending_delivered_moves_updated_key_to_the_new_session() {
-        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1);
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         let key = PeerId::random();
         assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
         // The other session is full, so it cannot take over the key.
         assert!(pending.insert(PeerId::random(), OTHER_SESSION, one_addr(), 0));
         assert!(!pending.insert(key.clone(), OTHER_SESSION, one_addr(), 1));
 
-        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1);
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
         assert!(pending.insert(key, OTHER_SESSION, one_addr(), 1));
         // The key is charged to the other session now, so the first one has room again.
@@ -603,7 +685,7 @@ mod tests {
 
     #[test]
     fn pending_delivered_remove_releases_the_session_share() {
-        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1);
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         let key = PeerId::random();
         assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
         pending.remove(&key);
@@ -614,7 +696,7 @@ mod tests {
 
     #[test]
     fn pending_delivered_retain_fresh_updates_counters() {
-        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1);
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         let fresh = PeerId::random();
         assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
         assert!(pending.insert(fresh.clone(), OTHER_SESSION, one_addr(), 100));
@@ -633,6 +715,6 @@ mod tests {
         pending.retain_fresh(1_000, 50);
         assert_eq!(pending.len(), 0);
         assert_eq!(pending.retained_bytes(), 0);
-        assert!(pending.session_entries.is_empty());
+        assert!(pending.session_usage.is_empty());
     }
 }
