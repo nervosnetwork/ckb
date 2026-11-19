@@ -550,6 +550,12 @@ impl TxPoolService {
                             self.send_result_to_relayer(TxVerificationResult::Reject {
                                 tx_hash: tx_hash.clone(),
                             });
+                        } else if reject.is_witness_dependent() {
+                            self.send_result_to_relayer(TxVerificationResult::RejectVariant {
+                                tx_hash: tx_hash.clone(),
+                                witness_hash: tx.witness_hash(),
+                                peer,
+                            });
                         }
                         if reject.should_recorded() {
                             self.put_recent_reject(&tx_hash, reject).await;
@@ -705,6 +711,14 @@ impl TxPoolService {
                                     self.send_result_to_relayer(TxVerificationResult::Reject {
                                         tx_hash: orphan.tx.hash(),
                                     });
+                                } else if reject.is_witness_dependent() {
+                                    self.send_result_to_relayer(
+                                        TxVerificationResult::RejectVariant {
+                                            tx_hash: orphan.tx.hash(),
+                                            witness_hash: orphan.tx.witness_hash(),
+                                            peer: orphan.peer,
+                                        },
+                                    );
                                 }
                                 if reject.should_recorded() {
                                     self.put_recent_reject(&orphan.tx.hash(), &reject).await;

@@ -694,6 +694,15 @@ impl Relayer {
                     TxVerificationResult::Refetch { tx_hash } => {
                         self.shared.state().refetch_tx(&tx_hash);
                     }
+                    TxVerificationResult::RejectVariant {
+                        tx_hash,
+                        witness_hash,
+                        peer,
+                    } => {
+                        self.shared
+                            .state()
+                            .reject_tx_variant(tx_hash, witness_hash, peer);
+                    }
                     TxVerificationResult::UnknownParents { peer, parents } => {
                         let tx_hashes: Vec<_> = {
                             let mut tx_filter = self.shared.state().tx_filter();

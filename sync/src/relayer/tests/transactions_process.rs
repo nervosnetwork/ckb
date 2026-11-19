@@ -197,3 +197,67 @@ fn verified_tx_is_no_longer_tracked_for_refetch() {
     std::thread::sleep(std::time::Duration::from_millis(1));
     assert!(!state.pop_ask_for_txs().contains_key(&announcer));
 }
+
+// The responder's witness variant of the tx is rejected for its fee rate, which depends on the
+// witnesses, so the tx is asked from the other announcer, and the responder is not asked again.
+#[test]
+fn rejected_witness_variant_is_refetched_from_other_announcers() {
+    let (_chain, relayer, announcer, tx_hash) = receive_body_before_announcement();
+    let state = relayer.shared.state();
+    let responder = PeerIndex::new(1);
+    let rejected_witness_hash = packed::Byte32::from_slice(&[7; 32]).unwrap();
+
+    state.reject_tx_variant(tx_hash.clone(), rejected_witness_hash.clone(), responder);
+    assert!(!state.already_known_tx(&tx_hash));
+    assert!(state.has_sent_rejected_tx_variant(&tx_hash, responder));
+    assert!(state.is_rejected_tx_variant(&tx_hash, &rejected_witness_hash));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&announcer),
+        Some(&vec![tx_hash.clone()])
+    );
+
+    // The responder announces the tx again, it is not asked for it
+    receive_tx_announcement(&relayer, responder, tx_hash.clone());
+    let priority = state.unknown_tx_hashes().get_priority(&tx_hash).cloned();
+    assert!(priority.is_some_and(|priority| priority.requesting_peer() == Some(announcer)));
+    assert_eq!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&tx_hash)
+            .unwrap()
+            .fallback_peers(),
+        Vec::<PeerIndex>::new()
+    );
+}
+
+// A body of a witness variant that was already rejected is not submitted again, the tx is asked
+// from the next announcer instead
+#[test]
+fn known_rejected_witness_variant_is_not_submitted_again() {
+    let (_chain, relayer, always_success_out_point) = build_chain(5);
+    let tx = new_transaction(&relayer, 1, &always_success_out_point);
+    let tx_hash = tx.hash();
+    let state = relayer.shared.state();
+    let (first, second, third) = (PeerIndex::new(1), PeerIndex::new(2), PeerIndex::new(3));
+    for peer in [first, second, third] {
+        state.peers().relay_connected(peer);
+    }
+
+    // `first` sent this variant before and it was rejected
+    state.reject_tx_variant(tx_hash.clone(), tx.witness_hash(), first);
+    assert!(state.add_ask_for_txs(second, vec![tx_hash.clone()]).is_ok());
+    assert!(state.add_ask_for_txs(third, vec![tx_hash.clone()]).is_ok());
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&second),
+        Some(&vec![tx_hash.clone()])
+    );
+
+    // `second` answers with the same variant
+    receive_tx_body(&relayer, second, tx);
+    assert!(!state.already_known_tx(&tx_hash));
+    assert!(state.has_sent_rejected_tx_variant(&tx_hash, second));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(state.pop_ask_for_txs().get(&third), Some(&vec![tx_hash]));
+}

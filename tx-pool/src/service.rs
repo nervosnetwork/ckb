@@ -801,6 +801,19 @@ pub enum TxVerificationResult {
         /// transaction hash
         tx_hash: Byte32,
     },
+    /// tx body from a remote peer was rejected for a reason that depends on its witnesses: the
+    /// minimum fee is computed from the serialized size, which includes the witnesses, while the
+    /// fee only depends on the raw tx. Another witness variant of the same `tx.hash()` may be
+    /// accepted, so it should be fetched from the other peers which announced it, but not this
+    /// variant again.
+    RejectVariant {
+        /// transaction hash
+        tx_hash: Byte32,
+        /// witness hash of the rejected variant
+        witness_hash: Byte32,
+        /// the peer which sent the rejected variant
+        peer: PeerIndex,
+    },
 }
 
 #[allow(clippy::cognitive_complexity)]

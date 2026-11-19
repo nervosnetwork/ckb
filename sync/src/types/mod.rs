@@ -1030,6 +1030,7 @@ impl SyncShared {
             tx_filter: Mutex::new(TtlFilter::default()),
             unknown_tx_hashes: Mutex::new(KeyedPriorityQueue::new()),
             tx_fallback_peers: Mutex::new(LruCache::new(MAX_UNKNOWN_TX_HASHES_SIZE)),
+            rejected_tx_variants: Mutex::new(LruCache::new(MAX_REJECTED_TX_VARIANTS_HASHES)),
             peers: Peers::default(),
             pending_get_block_proposals: DashMap::new(),
             pending_compact_blocks: tokio::sync::Mutex::new(HashMap::default()),
@@ -1336,6 +1337,19 @@ impl PartialOrd for UnknownTxHashPriority {
     }
 }
 
+// The number of tx hashes whose rejected witness variants are tracked
+const MAX_REJECTED_TX_VARIANTS_HASHES: usize = 4096;
+// After this many peers sent rejected witness variants of a tx hash, the hash stays known and is
+// not requested again until it expires from the known filter.
+const MAX_REJECTED_TX_VARIANTS_PER_HASH: usize = 8;
+
+/// Witness variants of a tx hash that were rejected, and the peers which sent them
+#[derive(Default)]
+struct RejectedTxVariants {
+    witness_hashes: Vec<Byte32>,
+    peers: Vec<PeerIndex>,
+}
+
 pub struct SyncState {
     /* Status irrelevant to peers */
     shared_best_header: RwLock<HeaderIndexView>,
@@ -1347,6 +1361,10 @@ pub struct SyncState {
     // Used to refetch a tx whose body was discarded as malformed. Announcements that arrive while
     // the body is verified are recorded too, because `tx_filter` already ignores them.
     tx_fallback_peers: Mutex<LruCache<Byte32, Vec<PeerIndex>>>,
+    // Witness variants of a tx hash rejected for a witness dependent reason, such as a fee rate
+    // too low for the size of their witnesses, with the peers which sent them. Other announcers
+    // are asked for the tx again, but neither these peers nor these variants are processed again.
+    rejected_tx_variants: Mutex<LruCache<Byte32, RejectedTxVariants>>,
 
     /* Status relevant to peers */
     peers: Peers,
@@ -1510,9 +1528,57 @@ impl SyncState {
         self.remove_from_known_txs(hash);
         let peers = self.tx_fallback_peers.lock().pop(hash);
         for peer in peers.into_iter().flatten() {
+            if self.has_sent_rejected_tx_variant(hash, peer) {
+                continue;
+            }
             // ignore the per-peer limit status, these peers did nothing wrong
             let _ = self.add_ask_for_txs(peer, vec![hash.clone()]);
         }
+    }
+
+    /// The witness variant `witness_hash` of tx `hash` sent by `peer` was rejected for a witness
+    /// dependent reason. Ask the other announcers for the tx again, so that a valid variant is
+    /// not suppressed by `peer`, but do not ask `peer` again or process this variant again.
+    ///
+    /// Once `MAX_REJECTED_TX_VARIANTS_PER_HASH` peers sent rejected variants, the tx hash stays
+    /// known, as for other rejected txs.
+    pub fn reject_tx_variant(&self, hash: Byte32, witness_hash: Byte32, peer: PeerIndex) {
+        let give_up = {
+            let mut rejected_tx_variants = self.rejected_tx_variants.lock();
+            if !rejected_tx_variants.contains(&hash) {
+                rejected_tx_variants.put(hash.clone(), Default::default());
+            }
+            let variants = rejected_tx_variants.get_mut(&hash).expect("inserted above");
+            if !variants.witness_hashes.contains(&witness_hash) {
+                variants.witness_hashes.push(witness_hash);
+            }
+            if !variants.peers.contains(&peer) {
+                variants.peers.push(peer);
+            }
+            variants.peers.len() >= MAX_REJECTED_TX_VARIANTS_PER_HASH
+                || variants.witness_hashes.len() >= MAX_REJECTED_TX_VARIANTS_PER_HASH
+        };
+        if give_up {
+            self.remove_tx_fallback_peers(&hash);
+        } else {
+            self.refetch_tx(&hash);
+        }
+    }
+
+    /// Whether `peer` sent a rejected witness variant of tx `hash`
+    pub fn has_sent_rejected_tx_variant(&self, hash: &Byte32, peer: PeerIndex) -> bool {
+        self.rejected_tx_variants
+            .lock()
+            .peek(hash)
+            .is_some_and(|variants| variants.peers.contains(&peer))
+    }
+
+    /// Whether the witness variant `witness_hash` of tx `hash` was rejected
+    pub fn is_rejected_tx_variant(&self, hash: &Byte32, witness_hash: &Byte32) -> bool {
+        self.rejected_tx_variants
+            .lock()
+            .peek(hash)
+            .is_some_and(|variants| variants.witness_hashes.contains(witness_hash))
     }
 
     // maybe someday we can use

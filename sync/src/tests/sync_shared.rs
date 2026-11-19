@@ -111,6 +111,28 @@ fn refetch_tx_asks_fallback_peers() {
 }
 
 #[test]
+fn reject_tx_variant_gives_up_after_too_many_rejected_peers() {
+    let (shared, _pack) = SharedBuilder::with_temp_db().build().unwrap();
+    let (_sender, receiver) = unbounded();
+    let sync_shared = SyncShared::new(shared, Default::default(), receiver);
+    let state = sync_shared.state();
+    let tx_hash = Byte32::from_slice(&[1; 32]).unwrap();
+    let witness_hash = Byte32::from_slice(&[2; 32]).unwrap();
+
+    // Every peer which answers sends the same rejected variant
+    for i in 0..7 {
+        let peer = PeerIndex::new(i);
+        state.mark_as_known_txs(std::iter::once(tx_hash.clone()));
+        state.reject_tx_variant(tx_hash.clone(), witness_hash.clone(), peer);
+        assert!(!state.already_known_tx(&tx_hash), "refetch after peer {i}");
+    }
+    // From then on the tx stays known, as other rejected txs
+    state.mark_as_known_txs(std::iter::once(tx_hash.clone()));
+    state.reject_tx_variant(tx_hash.clone(), witness_hash, PeerIndex::new(7));
+    assert!(state.already_known_tx(&tx_hash));
+}
+
+#[test]
 fn test_insert_new_block() {
     let (shared, chain) = build_chain(2);
     let new_block = {

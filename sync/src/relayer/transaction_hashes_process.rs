@@ -46,6 +46,11 @@ impl<'a> TransactionHashesProcess<'a> {
                 .into_iter()
                 .partition(|tx_hash| tx_filter.contains(tx_hash))
         };
+        // Do not ask a peer again for a tx it already sent a rejected witness variant of
+        let tx_hashes: Vec<_> = tx_hashes
+            .into_iter()
+            .filter(|tx_hash| !state.has_sent_rejected_tx_variant(tx_hash, self.peer))
+            .collect();
 
         // A known tx may still be under verification, keep this peer in case its body is discarded
         state.add_tx_fallback_peer(known_tx_hashes.into_iter(), self.peer);

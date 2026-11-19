@@ -99,6 +99,12 @@ impl<'a> TransactionsProcess<'a> {
             return Status::ok();
         }
 
+        // A witness variant that was already rejected is rejected again without submitting it,
+        // and the tx is asked from the other announcers, as when the tx-pool rejects it.
+        let (rejected, txs): (Vec<_>, Vec<_>) = txs.into_iter().partition(|(tx, _)| {
+            shared_state.is_rejected_tx_variant(&tx.hash(), &tx.witness_hash())
+        });
+
         let max_block_cycles = self.relayer.shared().consensus().max_block_cycles();
         if txs
             .iter()
@@ -112,9 +118,15 @@ impl<'a> TransactionsProcess<'a> {
             return Status::ok();
         }
 
-        shared_state.mark_as_known_txs(txs.iter().map(|(tx, _)| tx.hash()));
+        shared_state.mark_as_known_txs(txs.iter().chain(rejected.iter()).map(|(tx, _)| tx.hash()));
         for (tx_hash, peers) in fallback_peers {
             shared_state.add_tx_fallback_peers(tx_hash, peers);
+        }
+        for (tx, _) in rejected {
+            shared_state.reject_tx_variant(tx.hash(), tx.witness_hash(), self.peer);
+        }
+        if txs.is_empty() {
+            return Status::ok();
         }
 
         let tx_pool = self.relayer.shared.shared().tx_pool_controller().clone();
