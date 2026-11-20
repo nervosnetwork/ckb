@@ -1,4 +1,5 @@
 use crate::callback::Callbacks;
+use crate::component::RemoteTx;
 use crate::component::entry::TxEntry;
 use crate::component::orphan::Entry as OrphanEntry;
 use crate::component::pool_map::Status;
@@ -329,13 +330,13 @@ impl TxPoolService {
     pub(crate) async fn non_contextual_verify(
         &self,
         tx: &TransactionView,
-        remote: Option<(Cycle, PeerIndex)>,
+        remote: Option<RemoteTx>,
     ) -> Result<(), Reject> {
         if let Err(reject) = non_contextual_verify(&self.consensus, tx) {
             if reject.is_malformed_tx()
                 && let Some(remote) = remote
             {
-                self.ban_malformed(remote.1, format!("reject {reject}"))
+                self.ban_malformed(remote.peer, format!("reject {reject}"))
                     .await;
             }
             return Err(reject);
@@ -347,7 +348,7 @@ impl TxPoolService {
         &self,
         tx: TransactionView,
         is_proposal_tx: bool,
-        remote: Option<(Cycle, PeerIndex)>,
+        remote: Option<RemoteTx>,
     ) -> Result<bool, Reject> {
         // non contextual verify first
         self.non_contextual_verify(&tx, remote).await?;
@@ -367,7 +368,7 @@ impl TxPoolService {
         &self,
         tx: TransactionView,
         is_proposal_tx: bool,
-        remote: Option<(Cycle, PeerIndex)>,
+        remote: Option<RemoteTx>,
     ) -> Result<bool, Reject> {
         let tx_hash = tx.hash();
         let ret = self.resumeble_process_tx(tx, is_proposal_tx, remote).await;
@@ -385,8 +386,12 @@ impl TxPoolService {
         declared_cycles: Cycle,
         peer: PeerIndex,
     ) -> Result<bool, Reject> {
-        self.resumeble_process_tx_and_notify_full_reject(tx, false, Some((declared_cycles, peer)))
-            .await
+        self.resumeble_process_tx_and_notify_full_reject(
+            tx,
+            false,
+            Some(RemoteTx::relay(peer, declared_cycles)),
+        )
+        .await
     }
 
     pub(crate) async fn notify_tx(
@@ -394,18 +399,15 @@ impl TxPoolService {
         tx: TransactionView,
         remote: Option<PeerIndex>,
     ) -> Result<bool, Reject> {
-        let ret = self
-            .resumeble_process_tx_and_notify_full_reject(tx, true, None)
-            .await;
-        // A malformed tx is attributed to the peer that supplied it even on the
-        // proposal path, so it cannot be used to bypass the malformed-tx ban.
-        if let Err(reject) = &ret
-            && let Some(peer) = remote
-            && reject.is_malformed_tx()
-        {
-            self.ban_malformed(peer, format!("reject {reject}")).await;
-        }
-        ret
+        self.resumeble_process_tx_and_notify_full_reject(
+            tx,
+            true,
+            remote.map(|peer| RemoteTx {
+                peer,
+                declared_cycles: None,
+            }),
+        )
+        .await
     }
 
     pub(crate) async fn test_accept_tx(&self, tx: TransactionView) -> Result<Completed, Reject> {
@@ -426,7 +428,7 @@ impl TxPoolService {
     pub(crate) async fn process_tx(
         &self,
         tx: TransactionView,
-        remote: Option<(Cycle, PeerIndex)>,
+        remote: Option<RemoteTx>,
     ) -> Result<Completed, Reject> {
         // non contextual verify first
         self.non_contextual_verify(&tx, remote).await?;
@@ -438,9 +440,9 @@ impl TxPoolService {
         if let Some((ret, snapshot)) = self
             ._process_tx(
                 tx.clone(),
-                remote.map(|r| r.0),
+                remote.and_then(|r| r.declared_cycles),
                 None,
-                remote.and_then(|r| calibration::time_limit(Some(r.0))),
+                remote.and_then(|r| calibration::time_limit(r.declared_cycles)),
             )
             .await
         {
@@ -487,7 +489,7 @@ impl TxPoolService {
     pub(crate) async fn after_process(
         &self,
         tx: TransactionView,
-        remote: Option<(Cycle, PeerIndex)>,
+        remote: Option<RemoteTx>,
         _snapshot: &Snapshot,
         ret: &Result<Completed, Reject>,
     ) {
@@ -516,7 +518,7 @@ impl TxPoolService {
         }
 
         match remote {
-            Some((declared_cycle, peer)) => match ret {
+            Some(origin @ RemoteTx { peer, .. }) => match ret {
                 Ok(_) => {
                     debug!(
                         "after_process remote send_result_to_relayer {} {}",
@@ -538,7 +540,7 @@ impl TxPoolService {
                             peer,
                             parents: tx.unique_parents(),
                         });
-                        self.add_orphan(tx, peer, declared_cycle).await;
+                        self.add_orphan(tx, origin).await;
                     } else {
                         if reject.is_malformed_tx() {
                             self.ban_malformed(peer, format!("reject {reject}")).await;
@@ -573,8 +575,7 @@ impl TxPoolService {
                         });
                     }
                     Err(reject) if reject.is_verification_interrupted() => {
-                        // Proposal deliveries have no peer metadata. Release
-                        // their known marker too so a later attempt can retry.
+                        // Release the known marker so the transaction can be retried.
                         self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
                     }
                     Err(reject) => {
@@ -588,17 +589,8 @@ impl TxPoolService {
         }
     }
 
-    pub(crate) async fn add_orphan(
-        &self,
-        tx: TransactionView,
-        peer: PeerIndex,
-        declared_cycle: Cycle,
-    ) {
-        let evicted_txs = self
-            .orphan
-            .write()
-            .await
-            .add_orphan_tx(tx, peer, declared_cycle);
+    pub(crate) async fn add_orphan(&self, tx: TransactionView, remote: RemoteTx) {
+        let evicted_txs = self.orphan.write().await.add_orphan_tx(tx, remote);
         // for any evicted orphan tx, we should send reject to relayer
         // so that we mark it as `unknown` in filter
         for tx_hash in evicted_txs {
@@ -629,7 +621,11 @@ impl TxPoolService {
         while let Some(previous) = orphan_queue.pop_front() {
             let orphans = self.find_orphan_by_previous(&previous).await;
             for orphan in orphans.into_iter() {
-                if orphan.cycle > self.tx_pool_config.max_tx_verify_cycles {
+                let origin = orphan.remote;
+                if origin
+                    .declared_cycles
+                    .is_none_or(|cycles| cycles > self.tx_pool_config.max_tx_verify_cycles)
+                {
                     debug!(
                         "process_orphan {} added to verify queue; find previous from {}",
                         orphan.tx.hash(),
@@ -639,8 +635,8 @@ impl TxPoolService {
                     match self
                         .enqueue_verify_queue(
                             orphan.tx.clone(),
-                            false,
-                            Some((orphan.cycle, orphan.peer)),
+                            origin.declared_cycles.is_none(),
+                            Some(origin),
                         )
                         .await
                     {
@@ -659,9 +655,9 @@ impl TxPoolService {
                 } else if let Some((ret, _snapshot)) = self
                     ._process_tx(
                         orphan.tx.clone(),
-                        Some(orphan.cycle),
+                        origin.declared_cycles,
                         None,
-                        calibration::time_limit(Some(orphan.cycle)),
+                        calibration::time_limit(origin.declared_cycles),
                     )
                     .await
                 {
@@ -669,7 +665,7 @@ impl TxPoolService {
                     match ret {
                         Ok(_) => {
                             self.send_result_to_relayer(TxVerificationResult::Ok {
-                                original_peer: Some(orphan.peer),
+                                original_peer: Some(origin.peer),
                                 tx_hash: orphan.tx.hash(),
                             });
                             debug!(
@@ -691,7 +687,7 @@ impl TxPoolService {
                             if !is_missing_input(&reject) {
                                 self.remove_orphan_tx_by_hash(&orphan_hash).await;
                                 if reject.is_malformed_tx() {
-                                    self.ban_malformed(orphan.peer, format!("reject {reject}"))
+                                    self.ban_malformed(origin.peer, format!("reject {reject}"))
                                         .await;
                                 }
                                 if reject.is_allowed_relay() {
@@ -907,7 +903,7 @@ impl TxPoolService {
         &self,
         tx: TransactionView,
         is_proposal_tx: bool,
-        remote: Option<(Cycle, PeerIndex)>,
+        remote: Option<RemoteTx>,
     ) -> Result<bool, Reject> {
         let mut queue = self.verify_queue.write().await;
         queue.add_tx(tx, is_proposal_tx, remote)

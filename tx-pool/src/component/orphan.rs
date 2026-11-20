@@ -1,9 +1,9 @@
+use super::RemoteTx;
 use ckb_chain_spec::consensus::MAX_BLOCK_INTERVAL;
 use ckb_logger::{debug, trace};
-use ckb_network::PeerIndex;
 use ckb_types::packed::Byte32;
 use ckb_types::{
-    core::{Cycle, TransactionView},
+    core::TransactionView,
     packed::{OutPoint, ProposalShortId},
 };
 use ckb_util::shrink_to_fit;
@@ -19,20 +19,16 @@ pub(crate) const DEFAULT_MAX_ORPHAN_TRANSACTIONS: usize = 100;
 pub struct Entry {
     /// Transaction
     pub tx: TransactionView,
-    /// peer id
-    pub peer: PeerIndex,
-    /// Declared cycles
-    pub cycle: Cycle,
+    pub(crate) remote: RemoteTx,
     /// Expire timestamp
     pub expires_at: u64,
 }
 
 impl Entry {
-    pub fn new(tx: TransactionView, peer: PeerIndex, cycle: Cycle) -> Entry {
+    pub(crate) fn new(tx: TransactionView, remote: RemoteTx) -> Entry {
         Entry {
             tx,
-            peer,
-            cycle,
+            remote,
             expires_at: ckb_systemtime::unix_time()
                 .as_secs()
                 .saturating_add(ORPHAN_TX_EXPIRE_TIME),
@@ -145,21 +141,14 @@ impl OrphanPool {
         evicted_txs
     }
 
-    pub fn add_orphan_tx(
-        &mut self,
-        tx: TransactionView,
-        peer: PeerIndex,
-        declared_cycle: Cycle,
-    ) -> Vec<Byte32> {
+    pub fn add_orphan_tx(&mut self, tx: TransactionView, remote: RemoteTx) -> Vec<Byte32> {
         if self.entries.contains_key(&tx.proposal_short_id()) {
             return vec![];
         }
 
         debug!("add_orphan_tx {}", tx.hash());
-        self.entries.insert(
-            tx.proposal_short_id(),
-            Entry::new(tx.clone(), peer, declared_cycle),
-        );
+        self.entries
+            .insert(tx.proposal_short_id(), Entry::new(tx.clone(), remote));
 
         for out_point in tx.input_pts_iter() {
             self.by_out_point

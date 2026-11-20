@@ -1,3 +1,4 @@
+use crate::component::RemoteTx;
 use crate::{
     component::{
         entry::TxEntry,
@@ -136,7 +137,11 @@ fn remove_entries_by_transaction_hash() {
     assert!(queue.remove_tx_by_hash(&tx_hash).is_some());
 
     let mut orphan = OrphanPool::new();
-    assert!(orphan.add_orphan_tx(tx.clone(), 0.into(), 0).is_empty());
+    assert!(
+        orphan
+            .add_orphan_tx(tx.clone(), RemoteTx::relay(0.into(), 0))
+            .is_empty()
+    );
     assert!(orphan.get_by_tx_hash(&tx_hash).is_some());
     assert!(orphan.get_by_tx_hash(&alternate_hash).is_none());
     assert!(orphan.remove_orphan_tx_by_hash(&alternate_hash).is_none());

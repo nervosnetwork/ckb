@@ -2,11 +2,12 @@
 #![allow(missing_docs)]
 extern crate rustc_hash;
 extern crate slab;
+use super::RemoteTx;
 use ckb_logger::error;
 use ckb_network::PeerIndex;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
-    core::{Cycle, TransactionView, tx_pool::Reject},
+    core::{TransactionView, tx_pool::Reject},
     packed::{Byte32, ProposalShortId},
 };
 use ckb_util::shrink_to_fit;
@@ -22,7 +23,7 @@ const SHRINK_THRESHOLD: usize = 100;
 #[derive(Debug, Clone, Eq)]
 pub struct Entry {
     pub(crate) tx: TransactionView,
-    pub(crate) remote: Option<(Cycle, PeerIndex)>,
+    pub(crate) remote: Option<RemoteTx>,
     pub(crate) is_proposal: bool,
 }
 
@@ -176,7 +177,12 @@ impl VerifyQueue {
         let ids: Vec<_> = self
             .inner
             .iter()
-            .filter(|&(_cycle, entry)| entry.inner.remote.as_ref().is_some_and(|(_, p)| p == peer))
+            .filter(|&(_cycle, entry)| {
+                entry
+                    .inner
+                    .remote
+                    .is_some_and(|remote| remote.peer == *peer)
+            })
             .map(|(_cycle, entry)| entry.id.clone())
             .collect();
 
@@ -218,7 +224,7 @@ impl VerifyQueue {
         &mut self,
         tx: TransactionView,
         is_proposal_tx: bool,
-        remote: Option<(Cycle, PeerIndex)>,
+        remote: Option<RemoteTx>,
     ) -> Result<bool, Reject> {
         if self.contains_key(&tx.proposal_short_id()) {
             if is_proposal_tx {
@@ -229,8 +235,8 @@ impl VerifyQueue {
         }
         let tx_size = tx.data().serialized_size_in_block();
         let is_large_cycle = remote
-            .map(|(cycles, _)| cycles > self.large_cycle_threshold)
-            .unwrap_or(false);
+            .and_then(|remote| remote.declared_cycles)
+            .is_some_and(|cycles| cycles > self.large_cycle_threshold);
         let added_time = unix_time_as_millis();
         let priority = if is_proposal_tx {
             VerifyPriority::Proposal
