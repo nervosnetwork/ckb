@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 pub const TX_PROPOSAL_TOKEN: u64 = 0;
 pub const ASK_FOR_TXS_TOKEN: u64 = 1;
 pub const TX_HASHES_TOKEN: u64 = 2;
+const EXPIRE_COMPACT_BLOCKS_TOKEN: u64 = 3;
 
 pub const MAX_RELAY_PEERS: usize = 128;
 pub const MAX_RELAY_TXS_NUM_PER_BATCH: usize = 32767;
@@ -825,6 +826,12 @@ fn build_and_broadcast_compact_block(
 #[async_trait]
 impl CKBProtocolHandler for Relayer {
     async fn init(&mut self, nc: Arc<dyn CKBProtocolContext + Sync>) {
+        nc.set_notify(
+            Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT),
+            EXPIRE_COMPACT_BLOCKS_TOKEN,
+        )
+        .await
+        .expect("set_notify at init is ok");
         nc.set_notify(Duration::from_millis(100), TX_PROPOSAL_TOKEN)
             .await
             .expect("set_notify at init is ok");
@@ -960,11 +967,33 @@ impl CKBProtocolHandler for Relayer {
             "RelayProtocol.disconnected peer={}",
             peer_index
         );
+        self.shared
+            .state()
+            .pending_compact_blocks()
+            .await
+            .retain(|_, (peers, _)| {
+                if peers.remove(&peer_index).is_some() {
+                    ckb_util::shrink_to_fit!(peers, 4);
+                }
+                !peers.is_empty()
+            });
         // Retains all keys in the rate limiter that were used recently enough.
         self.rate_limiter.retain_recent();
     }
 
     async fn notify(&mut self, nc: Arc<dyn CKBProtocolContext + Sync>, token: u64) {
+        if token == EXPIRE_COMPACT_BLOCKS_TOKEN {
+            let now = unix_time_as_millis();
+            self.shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .retain(|hash, (_, since)| {
+                    now.saturating_sub(*since) < ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT
+                        && self.shared.needs_block_body(hash)
+                });
+            return;
+        }
         // If self is in the IBD state, don't trigger any relayer notify.
         if self.shared.active_chain().is_initial_block_download() {
             if token == TX_HASHES_TOKEN {

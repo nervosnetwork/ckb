@@ -265,10 +265,18 @@ impl EpochExt {
 
     /// Returns the epoch number with fraction for a given block number.
     pub fn number_with_fraction(&self, number: BlockNumber) -> EpochNumberWithFraction {
-        debug_assert!(
-            number >= self.start_number() && number < self.start_number() + self.length()
-        );
-        EpochNumberWithFraction::new(self.number(), number - self.start_number(), self.length())
+        self.checked_number_with_fraction(number)
+            .expect("block number belongs to this epoch")
+    }
+
+    /// Returns the epoch fraction only when the block height belongs to this epoch.
+    pub fn checked_number_with_fraction(
+        &self,
+        number: BlockNumber,
+    ) -> Option<EpochNumberWithFraction> {
+        let index = number.checked_sub(self.start_number())?;
+        (index < self.length())
+            .then(|| EpochNumberWithFraction::new(self.number(), index, self.length()))
     }
 
     // We name this issuance since it covers multiple parts: block reward,

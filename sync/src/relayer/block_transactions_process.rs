@@ -6,7 +6,6 @@ use crate::{Status, StatusCode, attempt};
 use ckb_network::{CKBProtocolContext, PeerIndex};
 use ckb_types::{core, packed, prelude::*};
 use std::collections::hash_map::Entry;
-use std::mem;
 use std::sync::Arc;
 
 // Keeping in mind that short_ids are expected to occasionally collide.
@@ -62,12 +61,12 @@ impl<'a> BlockTransactionsProcess<'a> {
         let mut missing_uncles: Vec<u32>;
         let mut collision = false;
 
-        if let Entry::Occupied(mut pending) = shared
-            .state()
-            .pending_compact_blocks()
-            .await
-            .entry(block_hash.clone())
-        {
+        let mut pending_blocks = shared.state().pending_compact_blocks().await;
+        if let Entry::Occupied(mut pending) = pending_blocks.entry(block_hash.clone()) {
+            if !shared.needs_block_body(&block_hash) {
+                pending.remove();
+                return Status::ignored();
+            }
             let (peers_map, _) = pending.get_mut();
             if let Entry::Occupied(mut value) = peers_map.entry(self.peer) {
                 let peer_pending = value.get_mut();
@@ -120,6 +119,7 @@ impl<'a> BlockTransactionsProcess<'a> {
                 match ret {
                     ReconstructionResult::Block(block) => {
                         pending.remove();
+                        drop(pending_blocks);
                         self.relayer
                             .accept_block(self.nc, self.peer, block, "BlockTransactions");
                         return Status::ok();
@@ -146,7 +146,9 @@ impl<'a> BlockTransactionsProcess<'a> {
                             .collect();
 
                         missing_transactions.sort_unstable();
+                        missing_transactions.dedup();
                         missing_uncles.sort_unstable();
+                        missing_uncles.dedup();
                     }
                     ReconstructionResult::Collided => {
                         missing_transactions = peer_pending
@@ -165,19 +167,11 @@ impl<'a> BlockTransactionsProcess<'a> {
 
                 assert!(!missing_transactions.is_empty() || !missing_uncles.is_empty());
 
-                let content = packed::GetBlockTransactions::new_builder()
-                    .block_hash(block_hash.clone())
-                    .indexes(missing_transactions.as_slice())
-                    .uncle_indexes(missing_uncles.as_slice())
-                    .build();
-                let message = packed::RelayMessage::new_builder().set(content).build();
-
+                peer_pending.missing_transactions = missing_transactions.into_boxed_slice();
+                peer_pending.missing_uncles = missing_uncles.into_boxed_slice();
+                let message = peer_pending.request(block_hash.clone());
+                drop(pending_blocks);
                 let _ignore = async_send_message_to(&self.nc, self.peer, &message).await;
-
-                let _ignore_prev_value =
-                    mem::replace(&mut peer_pending.missing_transactions, missing_transactions);
-                let _ignore_prev_value =
-                    mem::replace(&mut peer_pending.missing_uncles, missing_uncles);
 
                 if collision {
                     return StatusCode::CompactBlockMeetsShortIdsCollision.with_context(block_hash);

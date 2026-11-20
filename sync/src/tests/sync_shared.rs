@@ -360,6 +360,51 @@ fn test_switch_valid_fork() {
 }
 
 #[test]
+fn full_block_sync_releases_pending_relay_layouts() {
+    let (shared, chain) = build_chain(2);
+    let shared = Arc::new(shared);
+    let sync = Synchronizer::new(chain.chain_controller().clone(), Arc::clone(&shared));
+    let block = inherit_block(shared.shared(), &shared.active_chain().tip_hash()).build();
+    let hash = block.hash();
+    let peer = 1.into();
+    shared.insert_valid_header(peer, &block.header()).unwrap();
+    shared
+        .state()
+        .write_inflight_blocks()
+        .insert(peer, (&block.header()).into());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let compact = packed::CompactBlock::build_from_block(&block, &Default::default());
+        shared
+            .track_pending_compact_block(&hash, peer, compact, vec![], vec![])
+            .await
+            .unwrap();
+        let msg = packed::SendBlock::new_builder().block(block.data()).build();
+        let nc = Arc::new(MockProtocolContext::new(
+            ckb_network::SupportProtocols::Sync,
+        ));
+        crate::synchronizer::BlockProcess::new(msg.as_reader(), &sync, peer, nc)
+            .execute()
+            .await;
+        assert!(
+            !shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .contains_key(&hash)
+        );
+    });
+    assert!(wait_for_expected_block_status(
+        &shared,
+        &hash,
+        BlockStatus::BLOCK_VALID
+    ));
+}
+
+#[test]
 fn test_sync_relay_collaboration() {
     let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
 

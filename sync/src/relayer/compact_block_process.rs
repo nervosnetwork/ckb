@@ -1,16 +1,18 @@
+#[cfg(test)]
+mod tests;
+
 use crate::SyncShared;
 use crate::relayer::compact_block_verifier::CompactBlockVerifier;
 use crate::relayer::{ReconstructionResult, Relayer};
-use crate::types::{ActiveChain, PendingCompactBlock};
+use crate::types::{ActiveChain, PendingCompactBlockMap};
 use crate::utils::async_send_message_to;
 use crate::{Status, StatusCode, attempt};
 use ckb_chain_spec::consensus::Consensus;
 use ckb_logger::{self, debug_target};
 use ckb_network::{CKBProtocolContext, PeerIndex};
 use ckb_shared::block_status::BlockStatus;
-use ckb_shared::types::HeaderIndex;
+use ckb_shared::types::{HeaderIndex, HeaderIndexView};
 use ckb_store::ChainStore;
-use ckb_systemtime::unix_time_as_millis;
 use ckb_traits::{HeaderFields, HeaderFieldsProvider};
 use ckb_types::{
     core::{EpochNumberWithFraction, HeaderView},
@@ -20,7 +22,6 @@ use ckb_types::{
 use ckb_util::shrink_to_fit;
 use ckb_verification::{HeaderError, HeaderVerifier};
 use ckb_verification_traits::Verifier;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -112,7 +113,7 @@ impl<'a> CompactBlockProcess<'a> {
         // Accept block
         // `relayer.accept_block` will make sure the validity of block before persisting
         // into database
-        match ret {
+        let (transactions, uncles, status) = match ret {
             ReconstructionResult::Block(block) => {
                 if let Some(metrics) = ckb_metrics::handle() {
                     metrics
@@ -136,6 +137,7 @@ impl<'a> CompactBlockProcess<'a> {
                     })
                 });
                 shrink_to_fit!(pending_compact_blocks, 20);
+                drop(pending_compact_blocks);
                 self.relayer
                     .accept_block(Arc::clone(&self.nc), self.peer, block, "CompactBlock");
 
@@ -144,65 +146,88 @@ impl<'a> CompactBlockProcess<'a> {
                         .ckb_relay_cb_verify_duration
                         .observe(instant.elapsed().as_secs_f64());
                 }
-                Status::ok()
+                return Status::ok();
             }
             ReconstructionResult::Missing(transactions, uncles) => {
-                let missing_transactions: Vec<u32> =
-                    transactions.into_iter().map(|i| i as u32).collect();
-
                 if let Some(metrics) = ckb_metrics::handle() {
                     metrics
                         .ckb_relay_cb_fresh_tx_cnt
-                        .inc_by(missing_transactions.len() as u64);
+                        .inc_by(transactions.len() as u64);
                     metrics.ckb_relay_cb_reconstruct_fail.inc();
                 }
-
-                let missing_uncles: Vec<u32> = uncles.into_iter().map(|i| i as u32).collect();
-                missing_or_collided_post_process(
-                    compact_block,
-                    block_hash.clone(),
-                    shared,
-                    self.nc,
-                    missing_transactions,
-                    missing_uncles,
-                    self.peer,
+                (
+                    transactions,
+                    uncles,
+                    StatusCode::CompactBlockRequiresFreshTransactions,
                 )
-                .await;
+            }
+            ReconstructionResult::Collided => (
+                compact_block.short_id_indexes(),
+                Vec::new(),
+                StatusCode::CompactBlockMeetsShortIdsCollision,
+            ),
+            ReconstructionResult::Error(status) => return status,
+        };
 
-                StatusCode::CompactBlockRequiresFreshTransactions.with_context(&block_hash)
+        let Some(message) = shared
+            .track_pending_compact_block(
+                &block_hash,
+                self.peer,
+                compact_block,
+                transactions.into_iter().map(|i| i as u32).collect(),
+                uncles.into_iter().map(|i| i as u32).collect(),
+            )
+            .await
+        else {
+            return Status::ignored();
+        };
+        let nc = self.nc;
+        let peer = self.peer;
+        shared.shared().async_handle().spawn(async move {
+            let sending = async_send_message_to(&nc, peer, &message).await;
+            if !sending.is_ok() {
+                ckb_logger::warn_target!(
+                    crate::LOG_TARGET_RELAY,
+                    "failed to request compact block data: {}",
+                    sending
+                );
             }
-            ReconstructionResult::Collided => {
-                let missing_transactions: Vec<u32> = compact_block
-                    .short_id_indexes()
-                    .into_iter()
-                    .map(|i| i as u32)
-                    .collect();
-                let missing_uncles: Vec<u32> = vec![];
-                missing_or_collided_post_process(
-                    compact_block,
-                    block_hash.clone(),
-                    shared,
-                    self.nc,
-                    missing_transactions,
-                    missing_uncles,
-                    self.peer,
-                )
-                .await;
-                StatusCode::CompactBlockMeetsShortIdsCollision.with_context(&block_hash)
-            }
-            ReconstructionResult::Error(status) => status,
-        }
+        });
+        status.with_context(block_hash)
     }
 }
 
 struct CompactBlockMedianTimeView<'a> {
-    fn_get_pending_header: Box<dyn Fn(packed::Byte32) -> Option<HeaderFields> + 'a>,
+    parent: &'a HeaderIndexView,
+    pending: &'a PendingCompactBlockMap,
+    shared: &'a SyncShared,
 }
 
-impl<'a> HeaderFieldsProvider for CompactBlockMedianTimeView<'a> {
-    fn get_header_fields(&self, hash: &packed::Byte32) -> Option<HeaderFields> {
-        // Note: don't query store because we already did that in `fn_get_pending_header -> get_header_view`.
-        (self.fn_get_pending_header)(hash.to_owned())
+impl HeaderFieldsProvider for CompactBlockMedianTimeView<'_> {
+    fn get_header_fields(&self, hash: &Byte32) -> Option<HeaderFields> {
+        if hash == &self.parent.hash() {
+            return Some(HeaderFields {
+                hash: self.parent.hash(),
+                number: self.parent.number(),
+                epoch: self.parent.epoch(),
+                timestamp: self.parent.timestamp(),
+                parent_hash: self.parent.parent_hash(),
+            });
+        }
+        self.pending
+            .get(hash)
+            .and_then(|(peers, _)| peers.values().next())
+            .map(|entry| {
+                let header = entry.compact_block.header().into_view();
+                HeaderFields {
+                    hash: header.hash(),
+                    number: header.number(),
+                    epoch: header.epoch(),
+                    timestamp: header.timestamp(),
+                    parent_hash: header.parent_hash(),
+                }
+            })
+            .or_else(|| self.shared.get_header_fields(hash))
     }
 }
 
@@ -322,36 +347,10 @@ async fn contextual_check(
     }
 
     // compact header verification
-    let fn_get_pending_header = {
-        |block_hash| {
-            pending_compact_blocks
-                .get(&block_hash)
-                .and_then(|(peers_map, _)| peers_map.values().next())
-                .map(|pending| {
-                    let header = pending.compact_block.header().into_view();
-                    HeaderFields {
-                        hash: header.hash(),
-                        number: header.number(),
-                        epoch: header.epoch(),
-                        timestamp: header.timestamp(),
-                        parent_hash: header.parent_hash(),
-                    }
-                })
-                .or_else(|| {
-                    shared
-                        .get_header_index_view(&block_hash, false)
-                        .map(|header| HeaderFields {
-                            hash: header.hash(),
-                            number: header.number(),
-                            epoch: header.epoch(),
-                            timestamp: header.timestamp(),
-                            parent_hash: header.parent_hash(),
-                        })
-                })
-        }
-    };
     let median_time_context = CompactBlockMedianTimeView {
-        fn_get_pending_header: Box::new(fn_get_pending_header),
+        parent: &parent,
+        pending: &pending_compact_blocks,
+        shared,
     };
     let header_verifier = HeaderVerifier::new(&median_time_context, shared.consensus());
     if let Err(err) = header_verifier.verify(compact_block_header) {
@@ -399,11 +398,11 @@ async fn contextual_check(
         ));
     };
 
-    let expected_epoch = epoch.number_with_fraction(compact_block_header.number());
+    let expected_epoch = epoch.checked_number_with_fraction(compact_block_header.number());
     let actual_epoch = compact_block_header.epoch();
     let expected_compact_target = epoch.compact_target();
     let actual_compact_target = compact_block_header.compact_target();
-    if actual_epoch != expected_epoch || actual_compact_target != expected_compact_target {
+    if Some(actual_epoch) != expected_epoch || actual_compact_target != expected_compact_target {
         // An epoch obtained by number alone is canonical-chain data, while the
         // header-only parent may belong to another fork. Without the parent body
         // this mismatch is not proof that the compact block is invalid.
@@ -416,53 +415,9 @@ async fn contextual_check(
             .shared()
             .insert_block_status(block_hash.clone(), BlockStatus::BLOCK_INVALID);
         return StatusCode::CompactBlockHasInvalidHeader.with_context(format!(
-            "{block_hash} invalid epoch, expected epoch {expected_epoch:#}, actual epoch {actual_epoch:#}, expected compact target {expected_compact_target:#x}, actual compact target {actual_compact_target:#x}"
+            "{block_hash} invalid epoch, expected epoch {expected_epoch:?}, actual epoch {actual_epoch:#}, expected compact target {expected_compact_target:#x}, actual compact target {actual_compact_target:#x}"
         ));
     }
 
     Status::ok()
-}
-
-/// request missing txs and uncles from peer
-async fn missing_or_collided_post_process(
-    compact_block: CompactBlock,
-    block_hash: Byte32,
-    shared: &SyncShared,
-    nc: Arc<dyn CKBProtocolContext + Sync>,
-    missing_transactions: Vec<u32>,
-    missing_uncles: Vec<u32>,
-    peer: PeerIndex,
-) {
-    shared
-        .state()
-        .pending_compact_blocks()
-        .await
-        .entry(block_hash.clone())
-        .or_insert_with(|| (HashMap::default(), unix_time_as_millis()))
-        .0
-        .insert(
-            peer,
-            PendingCompactBlock {
-                compact_block,
-                missing_transactions: missing_transactions.clone(),
-                missing_uncles: missing_uncles.clone(),
-            },
-        );
-
-    let content = packed::GetBlockTransactions::new_builder()
-        .block_hash(block_hash)
-        .indexes(missing_transactions.as_slice())
-        .uncle_indexes(missing_uncles.as_slice())
-        .build();
-    let message = packed::RelayMessage::new_builder().set(content).build();
-    shared.shared().async_handle().spawn(async move {
-        let sending = async_send_message_to(&nc, peer, &message).await;
-        if !sending.is_ok() {
-            ckb_logger::warn_target!(
-                crate::LOG_TARGET_RELAY,
-                "ignore the sending message error, error: {}",
-                sending
-            );
-        }
-    });
 }

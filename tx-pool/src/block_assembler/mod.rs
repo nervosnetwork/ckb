@@ -851,7 +851,9 @@ impl BlockTemplateBuilder {
             compact_target: current_epoch.compact_target(),
 
             number: candidate_number,
-            epoch: current_epoch.number_with_fraction(candidate_number),
+            epoch: current_epoch
+                .checked_number_with_fraction(candidate_number)
+                .ok_or(BlockAssemblerError::InvalidInput)?,
             parent_hash: tip_hash,
             cycles_limit,
             bytes_limit: max_block_bytes,
