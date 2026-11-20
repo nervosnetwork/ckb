@@ -18,7 +18,7 @@ use ckb_types::{
     prelude::*,
 };
 use ckb_util::shrink_to_fit;
-use ckb_verification::{HeaderError, HeaderVerifier};
+use ckb_verification::{BlockError, BlockErrorKind, HeaderError, HeaderVerifier};
 use ckb_verification_traits::Verifier;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -355,6 +355,16 @@ async fn contextual_check(
     };
     let header_verifier = HeaderVerifier::new(&median_time_context, shared.consensus());
     if let Err(err) = header_verifier.verify(compact_block_header) {
+        // A missing ancestor (the parent is known, an earlier header in the median-time window is
+        // not) says nothing about this compact block: the data can arrive later, so keep the block
+        // recoverable instead of marking it invalid and banning the sender for 402.
+        if err
+            .downcast_ref::<BlockError>()
+            .is_some_and(|e| e.kind() == BlockErrorKind::UnknownParent)
+        {
+            return StatusCode::CompactBlockRequiresParent
+                .with_context(format!("{block_hash} ancestor header is missing: {err}"));
+        }
         if err
             .downcast_ref::<HeaderError>()
             .map(|e| e.is_too_new())
