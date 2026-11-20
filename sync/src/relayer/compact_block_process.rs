@@ -362,6 +362,14 @@ async fn contextual_check(
             .downcast_ref::<BlockError>()
             .is_some_and(|e| e.kind() == BlockErrorKind::UnknownParent)
         {
+            debug_target!(
+                crate::LOG_TARGET_RELAY,
+                "UnknownParent: {}, send_getheaders_to_peer({}): {}",
+                block_hash,
+                peer,
+                err,
+            );
+            active_chain.send_getheaders_to_peer(nc, peer, (&tip).into());
             return StatusCode::CompactBlockRequiresParent
                 .with_context(format!("{block_hash} ancestor header is missing: {err}"));
         }

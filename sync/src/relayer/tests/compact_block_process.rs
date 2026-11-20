@@ -1047,7 +1047,7 @@ fn test_collision() {
 #[test]
 fn test_compact_block_with_missing_ancestor_is_recoverable() {
     let (_chain, relayer, _) = build_chain(20);
-    let sync_shared = relayer.shared.clone();
+    let sync_shared = Arc::clone(&relayer.shared);
     let shared = sync_shared.shared();
     let tip = sync_shared.active_chain().tip_header();
 
@@ -1121,4 +1121,19 @@ fn test_compact_block_with_missing_ancestor_is_recoverable() {
             .get_block_status(&block.hash())
             .contains(BlockStatus::BLOCK_INVALID)
     );
+
+    // The compact block itself is not kept, so the node has to ask for headers to fill the gap;
+    // otherwise processing stops here until something else re-announces the block.
+    let active_chain = sync_shared.active_chain();
+    let locator_hash = active_chain.get_locator((&active_chain.tip_header()).into());
+    let content = packed::GetHeaders::new_builder()
+        .block_locator_hashes(locator_hash)
+        .hash_stop(packed::Byte32::zero())
+        .build();
+    let data = packed::SyncMessage::new_builder()
+        .set(content)
+        .build()
+        .as_bytes();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(nc.has_sent(SupportProtocols::Sync.protocol_id(), peer_index, data));
 }
