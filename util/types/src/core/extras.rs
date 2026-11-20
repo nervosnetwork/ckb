@@ -265,8 +265,10 @@ impl EpochExt {
 
     /// Returns the epoch number with fraction for a given block number.
     pub fn number_with_fraction(&self, number: BlockNumber) -> EpochNumberWithFraction {
-        self.checked_number_with_fraction(number)
-            .expect("block number belongs to this epoch")
+        debug_assert!(
+            number >= self.start_number() && number < self.start_number() + self.length()
+        );
+        EpochNumberWithFraction::new(self.number(), number - self.start_number(), self.length())
     }
 
     /// Returns the epoch fraction only when the block height belongs to this epoch.

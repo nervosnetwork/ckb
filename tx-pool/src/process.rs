@@ -24,7 +24,7 @@ use ckb_types::core::error::OutPointError;
 use ckb_types::{
     core::{
         BlockView, Capacity, Cycle, EstimateMode, FeeRate, HeaderView, TransactionView,
-        cell::ResolvedTransaction,
+        cell::{CellChecker, ResolvedTransaction},
     },
     packed::{Byte32, ProposalShortId},
 };
@@ -353,15 +353,29 @@ impl TxPoolService {
         // non contextual verify first
         self.non_contextual_verify(&tx, remote).await?;
 
-        if self.orphan_contains(&tx).await {
-            debug!("reject tx {} already in orphan pool", tx.hash());
-            return Err(Reject::Duplicated(tx.hash()));
+        let id = tx.proposal_short_id();
+        let orphan_hash = self
+            .orphan
+            .read()
+            .await
+            .get(&id)
+            .map(|entry| entry.tx.hash());
+        let existing = match orphan_hash {
+            Some(hash) => hash,
+            None => {
+                let mut queue = self.verify_queue.write().await;
+                match queue.get_tx_by_id(&id) {
+                    Some(entry) => entry.tx.hash(),
+                    None => return queue.add_tx(tx, is_proposal_tx, remote),
+                }
+            }
+        };
+        let hash = tx.hash();
+        if existing != hash {
+            self.notify_duplicate(&hash, remote.map(|origin| origin.peer))
+                .await;
         }
-
-        if self.verify_queue_contains(&tx).await {
-            return Err(Reject::Duplicated(tx.hash()));
-        }
-        self.enqueue_verify_queue(tx, is_proposal_tx, remote).await
+        Err(Reject::Duplicated(hash))
     }
 
     async fn resumeble_process_tx_and_notify_full_reject(
@@ -490,7 +504,7 @@ impl TxPoolService {
         &self,
         tx: TransactionView,
         remote: Option<RemoteTx>,
-        _snapshot: &Snapshot,
+        snapshot: &Snapshot,
         ret: &Result<Completed, Reject>,
     ) {
         let tx_hash = tx.hash();
@@ -517,75 +531,91 @@ impl TxPoolService {
             }
         }
 
-        match remote {
-            Some(origin @ RemoteTx { peer, .. }) => match ret {
-                Ok(_) => {
-                    debug!(
-                        "after_process remote send_result_to_relayer {} {}",
-                        tx_hash, peer
-                    );
-                    self.send_result_to_relayer(TxVerificationResult::Ok {
-                        original_peer: Some(peer),
-                        tx_hash,
-                    });
-                    self.process_orphan_tx(&tx).await;
-                }
-                Err(reject) => {
-                    debug!(
-                        "after_process {} {} remote reject: {} ",
-                        tx_hash, peer, reject
-                    );
-                    if is_missing_input(reject) {
-                        self.send_result_to_relayer(TxVerificationResult::UnknownParents {
-                            peer,
-                            parents: tx.unique_parents(),
-                        });
-                        self.add_orphan(tx, origin).await;
-                    } else {
-                        if reject.is_malformed_tx() {
-                            self.ban_malformed(peer, format!("reject {reject}")).await;
-                        }
-                        if reject.is_allowed_relay() {
-                            self.send_result_to_relayer(TxVerificationResult::Reject {
-                                tx_hash: tx_hash.clone(),
-                            });
-                        }
-                        if reject.should_recorded() {
-                            self.put_recent_reject(&tx_hash, reject).await;
-                        }
-                    }
-                }
-            },
-            None => {
-                match ret {
-                    Ok(_) => {
-                        debug!("after_process local send_result_to_relayer {}", tx_hash);
-                        self.send_result_to_relayer(TxVerificationResult::Ok {
-                            original_peer: None,
-                            tx_hash,
-                        });
-                        self.process_orphan_tx(&tx).await;
-                    }
-                    Err(Reject::Duplicated(_)) => {
-                        debug!("after_process {} duplicated", tx_hash);
-                        // re-broadcast tx when it's duplicated and submitted through local rpc
-                        self.send_result_to_relayer(TxVerificationResult::Ok {
-                            original_peer: None,
-                            tx_hash,
-                        });
-                    }
-                    Err(reject) if reject.is_verification_interrupted() => {
-                        // Release the known marker so the transaction can be retried.
-                        self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
-                    }
-                    Err(reject) => {
-                        debug!("after_process {} reject: {} ", tx_hash, reject);
-                        if reject.should_recorded() {
-                            self.put_recent_reject(&tx_hash, reject).await;
-                        }
-                    }
+        match (ret, remote) {
+            (Ok(_), _) => {
+                let original_peer = remote.map(|origin| origin.peer);
+                debug!("after_process accepted {tx_hash} from {original_peer:?}");
+                self.send_result_to_relayer(TxVerificationResult::Ok {
+                    original_peer,
+                    tx_hash,
+                });
+                self.process_orphan_tx(&tx).await;
+            }
+            (Err(Reject::Resolve(OutPointError::Unknown(missing))), Some(origin)) => {
+                self.send_result_to_relayer(TxVerificationResult::UnknownParents {
+                    peer: origin.peer,
+                    parents: tx.unique_parents(),
+                });
+                self.add_orphan(tx, origin).await;
+                // A parent can be accepted after resolution but before the orphan is visible.
+                // Only a new snapshot can have learned about a committed output.
+                let parent_arrived = {
+                    let pool = self.tx_pool.read().await;
+                    pool.pool_map.get_output_with_data(missing).is_some()
+                        || (pool.snapshot().tip_hash() != snapshot.tip_hash()
+                            && pool.snapshot().is_live(missing) == Some(true))
+                };
+                if parent_arrived {
+                    self.requeue_orphan(&tx_hash).await;
                 }
             }
+            (Err(reject), _) => {
+                self.handle_rejected_tx(&tx, remote.map(|origin| origin.peer), reject)
+                    .await;
+            }
+        }
+    }
+
+    // Admission checks proposal short IDs, but the relay tracks full transaction hashes.
+    async fn notify_duplicate(&self, hash: &Byte32, peer: Option<PeerIndex>) {
+        let in_pool = self
+            .tx_pool
+            .read()
+            .await
+            .pool_map
+            .get_by_tx_hash(hash)
+            .is_some();
+        let result = match (in_pool, peer) {
+            // A local resubmission explicitly requests a rebroadcast.
+            (true, None) => TxVerificationResult::Ok {
+                original_peer: None,
+                tx_hash: hash.clone(),
+            },
+            (false, Some(_)) => TxVerificationResult::Reject {
+                tx_hash: hash.clone(),
+            },
+            _ => return,
+        };
+        self.send_result_to_relayer(result);
+    }
+
+    async fn handle_rejected_tx(
+        &self,
+        tx: &TransactionView,
+        peer: Option<PeerIndex>,
+        reject: &Reject,
+    ) {
+        let tx_hash = tx.hash();
+        debug!("after_process {tx_hash} from {peer:?}: {reject}");
+        if matches!(reject, Reject::Duplicated(_)) {
+            self.notify_duplicate(&tx_hash, peer).await;
+            return;
+        }
+        let retry = if let Some(peer) = peer {
+            if reject.is_malformed_tx() {
+                self.ban_malformed(peer, format!("reject {reject}")).await;
+            }
+            reject.is_allowed_relay()
+        } else {
+            reject.is_verification_interrupted()
+        };
+        if retry {
+            self.send_result_to_relayer(TxVerificationResult::Reject {
+                tx_hash: tx_hash.clone(),
+            });
+        }
+        if reject.should_recorded() {
+            self.put_recent_reject(&tx_hash, reject).await;
         }
     }
 
@@ -611,6 +641,34 @@ impl TxPoolService {
         self.orphan.write().await.remove_orphan_tx_by_hash(tx_hash);
     }
 
+    async fn requeue_orphan(&self, hash: &Byte32) {
+        // Keep the orphan and queue locked in the same order as pool info. A worker
+        // may need to park this transaction again if another parent is still missing.
+        let mut orphans = self.orphan.write().await;
+        let Some(entry) = orphans.get_by_tx_hash(hash) else {
+            return;
+        };
+        let mut queue = self.verify_queue.write().await;
+        if queue
+            .get_tx_by_id(&entry.tx.proposal_short_id())
+            .is_some_and(|queued| {
+                queued.tx.hash() != *hash || queued.tx.witness_hash() != entry.tx.witness_hash()
+            })
+        {
+            return;
+        }
+        match queue.add_tx(
+            entry.tx.clone(),
+            entry.remote.declared_cycles.is_none(),
+            Some(entry.remote),
+        ) {
+            Ok(_) => {
+                orphans.remove_orphan_tx_by_hash(hash);
+            }
+            Err(reject) => warn!("could not requeue orphan {hash}: {reject}"),
+        }
+    }
+
     /// Remove all orphans which are resolved by the given transaction
     /// the process is like a breath first search, if there is a cycle in `orphan_queue`,
     /// `_process_tx` will return `Reject` since we have checked duplicated tx
@@ -631,27 +689,7 @@ impl TxPoolService {
                         orphan.tx.hash(),
                         tx.hash(),
                     );
-                    let orphan_hash = orphan.tx.hash();
-                    match self
-                        .enqueue_verify_queue(
-                            orphan.tx.clone(),
-                            origin.declared_cycles.is_none(),
-                            Some(origin),
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            self.remove_orphan_tx_by_hash(&orphan_hash).await;
-                        }
-                        Err(reject) => {
-                            warn!(
-                                "process_orphan {} failed to enqueue verify queue: {}; keep orphan from {}",
-                                orphan.tx.hash(),
-                                reject,
-                                tx.hash(),
-                            );
-                        }
-                    }
+                    self.requeue_orphan(&orphan.tx.hash()).await;
                 } else if let Some((ret, _snapshot)) = self
                     ._process_tx(
                         orphan.tx.clone(),
@@ -686,18 +724,8 @@ impl TxPoolService {
 
                             if !is_missing_input(&reject) {
                                 self.remove_orphan_tx_by_hash(&orphan_hash).await;
-                                if reject.is_malformed_tx() {
-                                    self.ban_malformed(origin.peer, format!("reject {reject}"))
-                                        .await;
-                                }
-                                if reject.is_allowed_relay() {
-                                    self.send_result_to_relayer(TxVerificationResult::Reject {
-                                        tx_hash: orphan.tx.hash(),
-                                    });
-                                }
-                                if reject.should_recorded() {
-                                    self.put_recent_reject(&orphan.tx.hash(), &reject).await;
-                                }
+                                self.handle_rejected_tx(&orphan.tx, Some(origin.peer), &reject)
+                                    .await;
                             }
                         }
                     }
@@ -897,16 +925,6 @@ impl TxPoolService {
                 queue.remove_tx_by_hash(&tx.hash());
             }
         }
-    }
-
-    async fn enqueue_verify_queue(
-        &self,
-        tx: TransactionView,
-        is_proposal_tx: bool,
-        remote: Option<RemoteTx>,
-    ) -> Result<bool, Reject> {
-        let mut queue = self.verify_queue.write().await;
-        queue.add_tx(tx, is_proposal_tx, remote)
     }
 
     async fn remove_orphan_txs_by_attach(&self, txs: &LinkedHashSet<TransactionView>) {

@@ -1,9 +1,10 @@
 use ckb_db::{DBIterator, IteratorMode, Result, RocksDB};
 use ckb_db_migration::{Migration, ProgressBar};
-use ckb_db_schema::{COLUMN_EPOCH, COLUMN_META, META_TIP_HEADER_KEY};
-use ckb_error::InternalErrorKind;
+use ckb_db_schema::COLUMN_EPOCH;
 use ckb_store::{ChainDB, ChainStore};
 use std::sync::Arc;
+
+const VERSION: &str = "20261120104346";
 
 pub struct RebuildEpochIndex;
 
@@ -14,17 +15,12 @@ impl Migration for RebuildEpochIndex {
         _pb: Arc<dyn Fn(u64) -> ProgressBar + Send + Sync>,
     ) -> Result<RocksDB> {
         let store = ChainDB::new(db, Default::default());
-        if let Some(tip) = store.get_tip_header() {
+        if let Some(tip) = super::canonical_tip(&store)? {
             let txn = store.begin_transaction();
             let tip_epoch = tip.epoch().number();
             let mut block = tip.hash();
-            // The per-block index is fork-specific. Each value is also the last
-            // block of the previous epoch, so only one lookup per epoch is needed.
             for number in (0..=tip_epoch).rev() {
-                block = store.get_block_epoch_index(&block).ok_or_else(|| {
-                    InternalErrorKind::DataCorrupted
-                        .other(format!("missing epoch index for block {block}"))
-                })?;
+                block = super::previous_epoch_tail(&store, &block)?;
                 if store.get_epoch_index(number).as_ref() != Some(&block) {
                     txn.insert_epoch_index(number, &block)?;
                 }
@@ -38,16 +34,12 @@ impl Migration for RebuildEpochIndex {
                 }
             }
             txn.commit()?;
-        } else if store.get(COLUMN_META, META_TIP_HEADER_KEY).is_some() {
-            return Err(InternalErrorKind::DataCorrupted
-                .other("missing canonical tip header")
-                .into());
         }
         Ok(store.into_inner())
     }
 
     fn version(&self) -> &str {
-        "20261120000000"
+        VERSION
     }
 
     fn expensive(&self) -> bool {
