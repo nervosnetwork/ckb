@@ -175,6 +175,11 @@ fn test_locator() {
         .active_chain()
         .get_locator(shared.snapshot().tip_header().into());
 
+    let missing = (num, ckb_types::packed::Byte32::zero()).into();
+    assert_eq!(
+        synchronizer.shared.active_chain().get_locator(missing),
+        locator
+    );
     let mut expect = Vec::new();
 
     for i in index.iter() {
