@@ -988,9 +988,12 @@ impl CKBProtocolHandler for Relayer {
                 .state()
                 .pending_compact_blocks()
                 .await
-                .retain(|hash, (_, since)| {
-                    now.saturating_sub(*since) < ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT
-                        && self.shared.needs_block_body(hash)
+                .retain(|hash, (peers, _)| {
+                    peers.retain(|_, request| {
+                        now.saturating_sub(request.requested_at)
+                            < ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT
+                    });
+                    !peers.is_empty() && self.shared.needs_block_body(hash)
                 });
             return;
         }

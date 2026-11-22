@@ -688,3 +688,101 @@ fn test_peer_response_is_verified_against_its_own_compact_block_layout() {
     let pending_compact_blocks = rt.block_on(relayer.shared.state().pending_compact_blocks());
     assert!(pending_compact_blocks.get(&block_hash).is_none());
 }
+
+#[test]
+fn full_block_sync_continues_during_an_unrelated_compact_reconstruction() {
+    use crate::{Relayer, SyncShared, Synchronizer};
+    use ckb_chain::ChainServiceScope;
+    use ckb_network::SupportProtocols;
+    use ckb_shared::SharedBuilder;
+    use ckb_types::{bytes::Bytes, core::TransactionBuilder};
+    let (base, mut package) = SharedBuilder::with_temp_db()
+        .consensus(ckb_test_chain_utils::always_success_consensus())
+        .build()
+        .unwrap();
+    let chain = ChainServiceScope::new(package.take_chain_services_builder());
+    let shared = Arc::new(SyncShared::new(
+        base,
+        Default::default(),
+        package.take_relay_tx_receiver(),
+    ));
+    let sync = Synchronizer::new(chain.chain_controller().clone(), Arc::clone(&shared));
+    let relay = Relayer::new(chain.chain_controller().clone(), Arc::clone(&shared));
+    let full = gen_block(
+        &shared.active_chain().tip_header(),
+        shared.shared(),
+        0,
+        1,
+        None,
+    );
+    let peer = 1.into();
+    shared.insert_valid_header(peer, &full.header()).unwrap();
+    shared
+        .state()
+        .write_inflight_blocks()
+        .insert(peer, (&full.header()).into());
+    let tx = TransactionBuilder::default()
+        .output(packed::CellOutput::default())
+        .output_data(Bytes::new())
+        .build();
+    let other = full
+        .as_advanced_builder()
+        .transaction(tx.clone())
+        .transaction(TransactionBuilder::default().build())
+        .build();
+    let hash = other.hash();
+    let layout = packed::CompactBlock::build_from_block(&other, &Default::default());
+    let reply = packed::BlockTransactions::new_builder()
+        .block_hash(hash.clone())
+        .transactions(vec![tx.data()])
+        .build();
+    let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        shared
+            .track_pending_compact_block(&hash, peer, layout.clone(), vec![1], vec![])
+            .await
+            .unwrap();
+        // The tx-pool receiver remains alive in the package, so the unresolved short ID suspends reconstruction.
+        let response = BlockTransactionsProcess::new(
+            reply.as_reader(),
+            &relay,
+            Arc::<MockProtocolContext>::clone(&nc),
+            peer,
+        )
+        .execute();
+        tokio::pin!(response);
+        assert!(futures::poll!(&mut response).is_pending());
+
+        let message = packed::SendBlock::new_builder().block(full.data()).build();
+        let handling =
+            crate::synchronizer::BlockProcess::new(message.as_reader(), &sync, peer, nc).execute();
+        tokio::time::timeout(std::time::Duration::from_secs(2), handling)
+            .await
+            .unwrap();
+        assert!(!shared.needs_block_body(&full.hash()));
+        // A late completion cannot update a new request for the same peer, hash and layout.
+        shared
+            .state()
+            .pending_compact_blocks()
+            .await
+            .remove(&hash)
+            .unwrap();
+        shared
+            .track_pending_compact_block(&hash, peer, layout, vec![1], vec![])
+            .await
+            .unwrap();
+        drop(package);
+        assert_eq!(response.await, Status::ignored());
+        assert!(
+            shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .contains_key(&hash)
+        );
+    });
+}

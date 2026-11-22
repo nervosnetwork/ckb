@@ -1,22 +1,20 @@
 use crate::callback::Callbacks;
 use crate::component::RemoteTx;
 use crate::component::entry::TxEntry;
-use crate::component::orphan::Entry as OrphanEntry;
 use crate::component::pool_map::Status;
 use crate::error::Reject;
 use crate::pool::TxPool;
 use crate::service::{BlockAssemblerMessage, TxPoolService, TxVerificationResult};
 use crate::try_or_return_with_snapshot;
 use crate::util::{
-    check_duplicate_proposal_id, check_tx_fee, is_missing_input, non_contextual_verify,
-    time_relative_verify,
+    check_duplicate_proposal_id, check_tx_fee, non_contextual_verify, time_relative_verify,
 };
 use crate::verification::{calibration, verify_rtx};
 use ckb_error::{AnyError, InternalErrorKind};
 use ckb_fee_estimator::FeeEstimator;
 use ckb_jsonrpc_types::BlockTemplate;
 use ckb_logger::Level::Trace;
-use ckb_logger::{debug, error, info, log_enabled_target, trace_target, warn};
+use ckb_logger::{debug, error, info, log_enabled_target, trace_target};
 use ckb_network::PeerIndex;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
@@ -26,7 +24,7 @@ use ckb_types::{
         BlockView, Capacity, Cycle, EstimateMode, FeeRate, HeaderView, TransactionView,
         cell::{CellChecker, ResolvedTransaction},
     },
-    packed::{Byte32, ProposalShortId},
+    packed::{Byte32, OutPoint, ProposalShortId},
 };
 use ckb_util::LinkedHashSet;
 use ckb_verification::{
@@ -247,14 +245,12 @@ impl TxPoolService {
         may_recovered_txs
     }
 
-    pub(crate) async fn verify_queue_contains(&self, tx: &TransactionView) -> bool {
-        let queue = self.verify_queue.read().await;
-        queue.contains_key(&tx.proposal_short_id())
-    }
-
-    pub(crate) async fn orphan_contains(&self, tx: &TransactionView) -> bool {
-        let orphan = self.orphan.read().await;
-        orphan.contains_key(&tx.proposal_short_id())
+    async fn pending_contains(&self, tx: &TransactionView) -> bool {
+        self.verify_queue
+            .read()
+            .await
+            .pending_tx(&tx.proposal_short_id())
+            .is_some()
     }
 
     pub(crate) async fn with_tx_pool_read_lock<U, F: FnMut(&TxPool, Arc<Snapshot>) -> U>(
@@ -354,24 +350,15 @@ impl TxPoolService {
         self.non_contextual_verify(&tx, remote).await?;
 
         let id = tx.proposal_short_id();
-        let orphan_hash = self
-            .orphan
-            .read()
-            .await
-            .get(&id)
-            .map(|entry| entry.tx.hash());
-        let existing = match orphan_hash {
-            Some(hash) => hash,
-            None => {
-                let mut queue = self.verify_queue.write().await;
-                match queue.get_tx_by_id(&id) {
-                    Some(entry) => entry.tx.hash(),
-                    None => return queue.add_tx(tx, is_proposal_tx, remote),
-                }
+        let hash = tx.hash();
+        let recognized = {
+            let mut queue = self.verify_queue.write().await;
+            match queue.pending_tx(&id) {
+                Some(existing) => existing.hash() == hash || queue.get_tx_by_hash(&hash).is_some(),
+                None => return queue.add_tx(tx, is_proposal_tx, remote),
             }
         };
-        let hash = tx.hash();
-        if existing != hash {
+        if !recognized {
             self.notify_duplicate(&hash, remote.map(|origin| origin.peer))
                 .await;
         }
@@ -428,12 +415,7 @@ impl TxPoolService {
         // non contextual verify first
         self.non_contextual_verify(&tx, None).await?;
 
-        if self.verify_queue_contains(&tx).await {
-            return Err(Reject::Duplicated(tx.hash()));
-        }
-
-        if self.orphan_contains(&tx).await {
-            debug!("reject tx {} already in orphan pool", tx.hash());
+        if self.pending_contains(&tx).await {
             return Err(Reject::Duplicated(tx.hash()));
         }
         self._test_accept_tx(tx).await
@@ -447,7 +429,7 @@ impl TxPoolService {
         // non contextual verify first
         self.non_contextual_verify(&tx, remote).await?;
 
-        if self.verify_queue_contains(&tx).await || self.orphan_contains(&tx).await {
+        if self.pending_contains(&tx).await {
             return Err(Reject::Duplicated(tx.hash()));
         }
 
@@ -484,17 +466,8 @@ impl TxPoolService {
     }
 
     pub(crate) async fn remove_tx(&self, tx_hash: Byte32) -> bool {
-        {
-            let mut queue = self.verify_queue.write().await;
-            if queue.remove_tx_by_hash(&tx_hash).is_some() {
-                return true;
-            }
-        }
-        {
-            let mut orphan = self.orphan.write().await;
-            if orphan.remove_orphan_tx_by_hash(&tx_hash).is_some() {
-                return true;
-            }
+        if self.verify_queue.write().await.remove_pending_tx(&tx_hash) {
+            return true;
         }
         let mut tx_pool = self.tx_pool.write().await;
         tx_pool.remove_tx_by_hash(&tx_hash)
@@ -542,22 +515,7 @@ impl TxPoolService {
                 self.process_orphan_tx(&tx).await;
             }
             (Err(Reject::Resolve(OutPointError::Unknown(missing))), Some(origin)) => {
-                self.send_result_to_relayer(TxVerificationResult::UnknownParents {
-                    peer: origin.peer,
-                    parents: tx.unique_parents(),
-                });
-                self.add_orphan(tx, origin).await;
-                // A parent can be accepted after resolution but before the orphan is visible.
-                // Only a new snapshot can have learned about a committed output.
-                let parent_arrived = {
-                    let pool = self.tx_pool.read().await;
-                    pool.pool_map.get_output_with_data(missing).is_some()
-                        || (pool.snapshot().tip_hash() != snapshot.tip_hash()
-                            && pool.snapshot().is_live(missing) == Some(true))
-                };
-                if parent_arrived {
-                    self.requeue_orphan(&tx_hash).await;
-                }
+                self.park_orphan(tx, origin, missing, snapshot).await;
             }
             (Err(reject), _) => {
                 self.handle_rejected_tx(&tx, remote.map(|origin| origin.peer), reject)
@@ -619,114 +577,89 @@ impl TxPoolService {
         }
     }
 
-    pub(crate) async fn add_orphan(&self, tx: TransactionView, remote: RemoteTx) {
-        let evicted_txs = self.orphan.write().await.add_orphan_tx(tx, remote);
-        // for any evicted orphan tx, we should send reject to relayer
-        // so that we mark it as `unknown` in filter
-        for tx_hash in evicted_txs {
+    pub(crate) async fn add_orphan(
+        &self,
+        tx: TransactionView,
+        remote: RemoteTx,
+        missing: OutPoint,
+    ) {
+        let evicted = self
+            .verify_queue
+            .write()
+            .await
+            .orphans
+            .add_orphan_tx(tx, remote, missing);
+        for tx_hash in evicted {
             self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
         }
     }
 
-    pub(crate) async fn find_orphan_by_previous(&self, tx: &TransactionView) -> Vec<OrphanEntry> {
-        let orphan = self.orphan.read().await;
-        orphan
-            .find_by_previous(tx)
-            .iter()
-            .filter_map(|id| orphan.get(id).cloned())
-            .collect::<Vec<_>>()
-    }
-
-    pub(crate) async fn remove_orphan_tx_by_hash(&self, tx_hash: &Byte32) {
-        self.orphan.write().await.remove_orphan_tx_by_hash(tx_hash);
-    }
-
-    async fn requeue_orphan(&self, hash: &Byte32) {
-        // Keep the orphan and queue locked in the same order as pool info. A worker
-        // may need to park this transaction again if another parent is still missing.
-        let mut orphans = self.orphan.write().await;
-        let Some(entry) = orphans.get_by_tx_hash(hash) else {
-            return;
+    async fn park_orphan(
+        &self,
+        tx: TransactionView,
+        origin: RemoteTx,
+        missing: &OutPoint,
+        snapshot: &Snapshot,
+    ) {
+        let mut parents = tx.unique_parents();
+        parents.insert(missing.tx_hash());
+        self.send_result_to_relayer(TxVerificationResult::UnknownParents {
+            peer: origin.peer,
+            parents,
+        });
+        let id = tx.proposal_short_id();
+        self.add_orphan(tx, origin, missing.clone()).await;
+        // A dependency can arrive between resolution and registration.
+        let arrived = {
+            let pool = self.tx_pool.read().await;
+            pool.pool_map.get_output_with_data(missing).is_some()
+                || (pool.snapshot().tip_hash() != snapshot.tip_hash()
+                    && pool.snapshot().is_live(missing) == Some(true))
         };
-        let mut queue = self.verify_queue.write().await;
-        if queue
-            .get_tx_by_id(&entry.tx.proposal_short_id())
-            .is_some_and(|queued| {
-                queued.tx.hash() != *hash || queued.tx.witness_hash() != entry.tx.witness_hash()
-            })
-        {
-            return;
-        }
-        match queue.add_tx(
-            entry.tx.clone(),
-            entry.remote.declared_cycles.is_none(),
-            Some(entry.remote),
-        ) {
-            Ok(_) => {
-                orphans.remove_orphan_tx_by_hash(hash);
-            }
-            Err(reject) => warn!("could not requeue orphan {hash}: {reject}"),
+        if arrived {
+            self.verify_queue
+                .write()
+                .await
+                .retry_orphan(&id, missing, None);
         }
     }
 
-    /// Remove all orphans which are resolved by the given transaction
-    /// the process is like a breath first search, if there is a cycle in `orphan_queue`,
-    /// `_process_tx` will return `Reject` since we have checked duplicated tx
-    pub(crate) async fn process_orphan_tx(&self, tx: &TransactionView) {
-        let mut orphan_queue: VecDeque<TransactionView> = VecDeque::new();
-        orphan_queue.push_back(tx.clone());
-
-        while let Some(previous) = orphan_queue.pop_front() {
-            let orphans = self.find_orphan_by_previous(&previous).await;
-            for orphan in orphans.into_iter() {
-                let origin = orphan.remote;
-                if origin
-                    .declared_cycles
-                    .is_none_or(|cycles| cycles > self.tx_pool_config.max_tx_verify_cycles)
-                {
-                    debug!(
-                        "process_orphan {} added to verify queue; find previous from {}",
-                        orphan.tx.hash(),
-                        tx.hash(),
-                    );
-                    self.requeue_orphan(&orphan.tx.hash()).await;
-                } else if let Some((ret, _snapshot)) = self
+    pub(crate) async fn process_orphan_tx(&self, parent: &TransactionView) {
+        let mut parents = VecDeque::from([parent.clone()]);
+        while let Some(parent) = parents.pop_front() {
+            let waiting = self.verify_queue.read().await.orphans.dependents(&parent);
+            for (id, missing) in waiting {
+                let orphan = self.verify_queue.write().await.retry_orphan(
+                    &id,
+                    &missing,
+                    Some(self.tx_pool_config.max_tx_verify_cycles),
+                );
+                let Some(orphan) = orphan else { continue };
+                let cycles = orphan.remote.declared_cycles;
+                if let Some((result, snapshot)) = self
                     ._process_tx(
                         orphan.tx.clone(),
-                        origin.declared_cycles,
+                        cycles,
                         None,
-                        calibration::time_limit(origin.declared_cycles),
+                        calibration::time_limit(cycles),
                     )
                     .await
                 {
-                    let orphan_hash = orphan.tx.hash();
-                    match ret {
+                    match result {
                         Ok(_) => {
                             self.send_result_to_relayer(TxVerificationResult::Ok {
-                                original_peer: Some(origin.peer),
+                                original_peer: Some(orphan.remote.peer),
                                 tx_hash: orphan.tx.hash(),
                             });
-                            debug!(
-                                "process_orphan {} success, find previous from {}",
-                                orphan.tx.hash(),
-                                tx.hash()
-                            );
-                            self.remove_orphan_tx_by_hash(&orphan_hash).await;
-                            orphan_queue.push_back(orphan.tx);
+                            parents.push_back(orphan.tx);
+                        }
+                        Err(Reject::Resolve(OutPointError::Unknown(next))) => {
+                            self.park_orphan(orphan.tx, orphan.remote, &next, &snapshot)
+                                .await;
                         }
                         Err(reject) => {
-                            debug!(
-                                "process_orphan {} reject {}, find previous from {}",
-                                orphan.tx.hash(),
-                                reject,
-                                tx.hash(),
-                            );
-
-                            if !is_missing_input(&reject) {
-                                self.remove_orphan_tx_by_hash(&orphan_hash).await;
-                                self.handle_rejected_tx(&orphan.tx, Some(origin.peer), &reject)
-                                    .await;
-                            }
+                            self.handle_rejected_tx(&orphan.tx, Some(orphan.remote.peer), &reject)
+                                .await
                         }
                     }
                 }
@@ -763,7 +696,15 @@ impl TxPoolService {
             },
         );
         self.network.ban_peer(peer, DEFAULT_BAN_TIME, reason);
-        self.verify_queue.write().await.remove_txs_by_peer(&peer);
+        let discarded = {
+            let mut queue = self.verify_queue.write().await;
+            let discarded = queue.orphans.remove_ready(Some(peer));
+            queue.remove_txs_by_peer(&peer);
+            discarded
+        };
+        for tx_hash in discarded {
+            self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
+        }
     }
 
     pub(crate) async fn _process_tx(
@@ -884,8 +825,8 @@ impl TxPoolService {
             detached.extend(blk.transactions().into_iter().skip(1))
         }
 
-        for blk in attached_blocks {
-            self.fee_estimator.commit_block(&blk);
+        for blk in &attached_blocks {
+            self.fee_estimator.commit_block(blk);
             attached.extend(blk.transactions().into_iter().skip(1));
         }
         let retain: Vec<TransactionView> = detached.difference(&attached).cloned().collect();
@@ -918,21 +859,18 @@ impl TxPoolService {
             tx_pool.limit_size(&self.callbacks);
         }
 
-        self.remove_orphan_txs_by_attach(&attached).await;
         {
             let mut queue = self.verify_queue.write().await;
             for tx in &attached {
-                queue.remove_tx_by_hash(&tx.hash());
+                queue.remove_pending_tx(&tx.hash());
             }
         }
-    }
-
-    async fn remove_orphan_txs_by_attach(&self, txs: &LinkedHashSet<TransactionView>) {
-        for tx in txs.iter() {
-            self.process_orphan_tx(tx).await;
+        let cellbases = attached_blocks
+            .iter()
+            .filter_map(|block| block.transaction(0));
+        for tx in cellbases.chain(attached) {
+            self.process_orphan_tx(&tx).await;
         }
-        let mut orphan = self.orphan.write().await;
-        orphan.remove_orphan_txs_by_hash(txs.iter().map(TransactionView::hash));
     }
 
     async fn readd_detached_tx(

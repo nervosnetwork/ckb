@@ -5,7 +5,6 @@ use crate::utils::async_send_message_to;
 use crate::{Status, StatusCode, attempt};
 use ckb_network::{CKBProtocolContext, PeerIndex};
 use ckb_types::{core, packed, prelude::*};
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 // Keeping in mind that short_ids are expected to occasionally collide.
@@ -46,6 +45,26 @@ impl<'a> BlockTransactionsProcess<'a> {
         let active_chain = shared.active_chain();
         let block_transactions = self.message.to_entity();
         let block_hash = block_transactions.block_hash();
+        let request = {
+            let mut pending = shared.state().pending_compact_blocks().await;
+            if !shared.needs_block_body(&block_hash) {
+                pending.remove(&block_hash);
+                return Status::ignored();
+            }
+            let Some(current) = pending
+                .get(&block_hash)
+                .and_then(|(peers, _)| peers.get(&self.peer))
+            else {
+                return Status::ignored();
+            };
+            // Each peer has one outstanding request. A second reply cannot advance it
+            // while the first reply is reconstructing the same layout.
+            if Arc::strong_count(current) != 1 {
+                return Status::ignored();
+            }
+            Arc::clone(current)
+        };
+
         let received_transactions: Vec<core::TransactionView> = block_transactions
             .transactions()
             .into_iter()
@@ -57,131 +76,108 @@ impl<'a> BlockTransactionsProcess<'a> {
             .map(|uncle| uncle.into_view())
             .collect();
 
-        let mut missing_transactions: Vec<u32>;
-        let mut missing_uncles: Vec<u32>;
-        let mut collision = false;
+        ckb_logger::info!(
+            "relayer receive BLOCKTXN of {}, peer: {}",
+            block_hash,
+            self.peer
+        );
+        attempt!(BlockTransactionsVerifier::verify(
+            &request.compact_block,
+            &request.missing_transactions,
+            &received_transactions,
+        ));
+        attempt!(BlockUnclesVerifier::verify(
+            &request.compact_block,
+            &request.missing_uncles,
+            &received_uncles,
+        ));
 
-        let mut pending_blocks = shared.state().pending_compact_blocks().await;
-        if let Entry::Occupied(mut pending) = pending_blocks.entry(block_hash.clone()) {
-            if !shared.needs_block_body(&block_hash) {
-                pending.remove();
-                return Status::ignored();
-            }
-            let (peers_map, _) = pending.get_mut();
-            if let Entry::Occupied(mut value) = peers_map.entry(self.peer) {
-                let peer_pending = value.get_mut();
-                ckb_logger::info!(
-                    "relayer receive BLOCKTXN of {}, peer: {}",
-                    block_hash,
-                    self.peer
-                );
+        let result = self
+            .relayer
+            .reconstruct_block(
+                &active_chain,
+                &request.compact_block,
+                received_transactions,
+                &request.missing_uncles,
+                &received_uncles,
+            )
+            .await;
 
-                attempt!(BlockTransactionsVerifier::verify(
-                    &peer_pending.compact_block,
-                    &peer_pending.missing_transactions,
-                    &received_transactions,
-                ));
-                attempt!(BlockUnclesVerifier::verify(
-                    &peer_pending.compact_block,
-                    &peer_pending.missing_uncles,
-                    &received_uncles,
-                ));
-
-                let ret = self
-                    .relayer
-                    .reconstruct_block(
-                        &active_chain,
-                        &peer_pending.compact_block,
-                        received_transactions,
-                        &peer_pending.missing_uncles,
-                        &received_uncles,
-                    )
-                    .await;
-
-                // Request proposal
-                {
-                    let proposals: Vec<_> = received_uncles
-                        .into_iter()
-                        .flat_map(|u| u.data().proposals().into_iter())
-                        .collect();
-                    self.relayer.request_proposal_txs(
-                        &self.nc,
-                        self.peer,
-                        (
-                            peer_pending.compact_block.header().into_view().number(),
-                            block_hash.clone(),
-                        )
-                            .into(),
-                        proposals,
-                    );
-                }
-
-                match ret {
-                    ReconstructionResult::Block(block) => {
-                        pending.remove();
-                        drop(pending_blocks);
-                        self.relayer
-                            .accept_block(self.nc, self.peer, block, "BlockTransactions");
-                        return Status::ok();
-                    }
-                    ReconstructionResult::Missing(transactions, uncles) => {
-                        // We need to get all transactions and uncles that do not exist locally
-                        // at once to restore a block
-                        //
-                        // Under normal circumstances, one request is enough, when the chain occurs fork,
-                        // the transaction pool may drop some transactions due to double spend check, at
-                        // this time, the previously issued request to obtain transactions may not meet
-                        // the needs of a one-time construction, we need to send another complete request
-                        // to do so. That is, the current miss + the miss of the previous request are
-                        // combined and requested once. This is a small probability event
-                        missing_transactions = transactions
-                            .into_iter()
-                            .map(|i| i as u32)
-                            .chain(peer_pending.missing_transactions.iter().copied())
-                            .collect();
-                        missing_uncles = uncles
-                            .into_iter()
-                            .map(|i| i as u32)
-                            .chain(peer_pending.missing_uncles.iter().copied())
-                            .collect();
-
-                        missing_transactions.sort_unstable();
-                        missing_transactions.dedup();
-                        missing_uncles.sort_unstable();
-                        missing_uncles.dedup();
-                    }
-                    ReconstructionResult::Collided => {
-                        missing_transactions = peer_pending
-                            .compact_block
-                            .short_id_indexes()
-                            .into_iter()
-                            .map(|i| i as u32)
-                            .collect();
-                        collision = true;
-                        missing_uncles = vec![];
-                    }
-                    ReconstructionResult::Error(status) => {
-                        return status;
-                    }
-                }
-
-                assert!(!missing_transactions.is_empty() || !missing_uncles.is_empty());
-
-                peer_pending.missing_transactions = missing_transactions.into_boxed_slice();
-                peer_pending.missing_uncles = missing_uncles.into_boxed_slice();
-                let message = peer_pending.request(block_hash.clone());
-                drop(pending_blocks);
-                let _ignore = async_send_message_to(&self.nc, self.peer, &message).await;
-
-                if collision {
-                    return StatusCode::CompactBlockMeetsShortIdsCollision.with_context(block_hash);
-                } else {
-                    return StatusCode::CompactBlockRequiresFreshTransactions
-                        .with_context(block_hash);
-                }
-            }
+        let mut pending = shared.state().pending_compact_blocks().await;
+        if !shared.needs_block_body(&block_hash) {
+            pending.remove(&block_hash);
+            return Status::ignored();
         }
+        let Some(current) = pending
+            .get_mut(&block_hash)
+            .and_then(|(peers, _)| peers.get_mut(&self.peer))
+        else {
+            return Status::ignored();
+        };
+        // The request could have expired or been replaced during the tx-pool lookup.
+        if !Arc::ptr_eq(current, &request) {
+            return Status::ignored();
+        }
+        drop(request);
+        let Some(current) = Arc::get_mut(current) else {
+            return Status::ignored();
+        };
+        let proposals = received_uncles
+            .into_iter()
+            .flat_map(|u| u.data().proposals().into_iter())
+            .collect();
+        self.relayer.request_proposal_txs(
+            &self.nc,
+            self.peer,
+            (
+                current.compact_block.header().into_view().number(),
+                block_hash.clone(),
+            )
+                .into(),
+            proposals,
+        );
 
-        Status::ignored()
+        let status = match result {
+            ReconstructionResult::Block(block) => {
+                pending.remove(&block_hash);
+                drop(pending);
+                self.relayer
+                    .accept_block(self.nc, self.peer, block, "BlockTransactions");
+                return Status::ok();
+            }
+            ReconstructionResult::Missing(transactions, uncles) => {
+                // A reorg can remove transactions used by the first reconstruction.
+                // The next reply must include both the old and newly missing indexes.
+                fn merge(old: &[u32], new: Vec<usize>) -> Box<[u32]> {
+                    let mut indexes: Vec<_> = old
+                        .iter()
+                        .copied()
+                        .chain(new.into_iter().map(|i| i as u32))
+                        .collect();
+                    indexes.sort_unstable();
+                    indexes.dedup();
+                    indexes.into_boxed_slice()
+                }
+                current.missing_transactions = merge(&current.missing_transactions, transactions);
+                current.missing_uncles = merge(&current.missing_uncles, uncles);
+                StatusCode::CompactBlockRequiresFreshTransactions
+            }
+            ReconstructionResult::Collided => {
+                current.missing_transactions = current
+                    .compact_block
+                    .short_id_indexes()
+                    .into_iter()
+                    .map(|i| i as u32)
+                    .collect();
+                current.missing_uncles = Box::default();
+                StatusCode::CompactBlockMeetsShortIdsCollision
+            }
+            ReconstructionResult::Error(status) => return status,
+        };
+        current.requested_at = ckb_systemtime::unix_time_as_millis();
+        let message = current.request(block_hash.clone());
+        drop(pending);
+        let _ignore = async_send_message_to(&self.nc, self.peer, &message).await;
+        status.with_context(block_hash)
     }
 }

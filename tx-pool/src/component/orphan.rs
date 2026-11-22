@@ -1,171 +1,135 @@
 use super::RemoteTx;
 use ckb_chain_spec::consensus::MAX_BLOCK_INTERVAL;
-use ckb_logger::{debug, trace};
-use ckb_types::packed::Byte32;
+use ckb_logger::trace;
 use ckb_types::{
     core::TransactionView,
-    packed::{OutPoint, ProposalShortId},
+    packed::{Byte32, OutPoint, ProposalShortId},
 };
-use ckb_util::shrink_to_fit;
-use std::collections::{HashMap, HashSet};
-
-const SHRINK_THRESHOLD: usize = 100;
+use multi_index_map::MultiIndexMap;
 
 /// 100 max block interval
 pub(crate) const ORPHAN_TX_EXPIRE_TIME: u64 = 100 * MAX_BLOCK_INTERVAL;
 pub(crate) const DEFAULT_MAX_ORPHAN_TRANSACTIONS: usize = 100;
 
-#[derive(Debug, Clone)]
-pub struct Entry {
-    /// Transaction
-    pub tx: TransactionView,
+#[derive(MultiIndexMap)]
+pub(crate) struct Entry {
+    #[multi_index(hashed_unique)]
+    id: ProposalShortId,
+    // None means the dependency arrived and the transaction is waiting for a queue slot.
+    #[multi_index(hashed_non_unique)]
+    pub(crate) missing: Option<OutPoint>,
+    pub(crate) tx: TransactionView,
     pub(crate) remote: RemoteTx,
-    /// Expire timestamp
-    pub expires_at: u64,
+    expires_at: u64,
 }
 
-impl Entry {
-    pub(crate) fn new(tx: TransactionView, remote: RemoteTx) -> Entry {
-        Entry {
-            tx,
-            remote,
-            expires_at: ckb_systemtime::unix_time()
-                .as_secs()
-                .saturating_add(ORPHAN_TX_EXPIRE_TIME),
-        }
-    }
-}
-
-#[derive(Default, Debug, Clone)]
+#[derive(Default)]
 pub(crate) struct OrphanPool {
-    pub(crate) entries: HashMap<ProposalShortId, Entry>,
-    pub(crate) by_out_point: HashMap<OutPoint, HashSet<ProposalShortId>>,
+    entries: MultiIndexEntryMap,
 }
 
 impl OrphanPool {
-    pub fn new() -> Self {
-        OrphanPool::default()
-    }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn get(&self, id: &ProposalShortId) -> Option<&Entry> {
+        self.entries.get_by_id(id)
     }
 
-    pub fn contains_key(&self, id: &ProposalShortId) -> bool {
-        self.entries.contains_key(id)
-    }
-
-    fn shrink_to_fit(&mut self) {
-        shrink_to_fit!(self.entries, SHRINK_THRESHOLD);
-        shrink_to_fit!(self.by_out_point, SHRINK_THRESHOLD);
-    }
-
-    pub(crate) fn get(&self, id: &ProposalShortId) -> Option<&Entry> {
-        self.entries.get(id)
-    }
-
-    pub(crate) fn get_by_tx_hash(&self, tx_hash: &Byte32) -> Option<&Entry> {
-        let id = ProposalShortId::from_tx_hash(tx_hash);
-        self.get(&id).filter(|entry| &entry.tx.hash() == tx_hash)
+    pub fn get_by_tx_hash(&self, hash: &Byte32) -> Option<&Entry> {
+        self.get(&ProposalShortId::from_tx_hash(hash))
+            .filter(|entry| entry.tx.hash() == *hash)
     }
 
     pub fn remove_orphan_tx(&mut self, id: &ProposalShortId) -> Option<Entry> {
-        self.entries.remove(id).inspect(|entry| {
-            debug!("remove orphan tx {}", entry.tx.hash());
-            for out_point in entry.tx.input_pts_iter() {
-                if let Some(ids_set) = self.by_out_point.get_mut(&out_point) {
-                    ids_set.remove(id);
-
-                    if ids_set.is_empty() {
-                        self.by_out_point.remove(&out_point);
-                    }
-                }
-            }
-        })
+        self.entries.remove_by_id(id)
     }
 
-    pub fn remove_orphan_tx_by_hash(&mut self, tx_hash: &Byte32) -> Option<Entry> {
-        let id = self
-            .get_by_tx_hash(tx_hash)
-            .map(|entry| entry.tx.proposal_short_id())?;
+    pub fn remove_orphan_tx_by_hash(&mut self, hash: &Byte32) -> Option<Entry> {
+        let id = self.get_by_tx_hash(hash)?.id.clone();
         self.remove_orphan_tx(&id)
     }
 
-    pub fn remove_orphan_txs_by_hash(&mut self, tx_hashes: impl Iterator<Item = Byte32>) {
-        for tx_hash in tx_hashes {
-            self.remove_orphan_tx_by_hash(&tx_hash);
+    pub fn add_orphan_tx(
+        &mut self,
+        tx: TransactionView,
+        remote: RemoteTx,
+        missing: OutPoint,
+    ) -> Vec<Byte32> {
+        let id = tx.proposal_short_id();
+        if self.get(&id).is_some() {
+            return Vec::new();
         }
-        self.shrink_to_fit();
-    }
-
-    fn limit_size(&mut self) -> Vec<Byte32> {
         let now = ckb_systemtime::unix_time().as_secs();
-        let expires: Vec<_> = self
+        self.entries.insert(Entry {
+            id,
+            tx,
+            remote,
+            missing: Some(missing),
+            expires_at: now.saturating_add(ORPHAN_TX_EXPIRE_TIME),
+        });
+
+        let mut evict: Vec<_> = self
             .entries
             .iter()
-            .filter_map(|(id, entry)| {
-                if entry.expires_at <= now {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .cloned()
+            .filter(|(_, entry)| entry.expires_at <= now)
+            .map(|(_, entry)| entry.id.clone())
             .collect();
-
-        let mut evicted_txs = vec![];
-
-        for id in expires {
-            if let Some(entry) = self.remove_orphan_tx(&id) {
-                evicted_txs.push(entry.tx.hash());
-            }
+        if evict.is_empty() && self.len() > DEFAULT_MAX_ORPHAN_TRANSACTIONS {
+            evict.extend(
+                self.entries
+                    .iter_by_id()
+                    .next()
+                    .map(|entry| entry.id.clone()),
+            );
         }
-
-        while self.len() > DEFAULT_MAX_ORPHAN_TRANSACTIONS {
-            // Evict a random orphan:
-            let id = self.entries.keys().next().cloned().expect("bound checked");
-            if let Some(entry) = self.remove_orphan_tx(&id) {
-                evicted_txs.push(entry.tx.hash());
-            }
+        if !evict.is_empty() {
+            trace!("Evicted {} orphan transactions", evict.len());
         }
-
-        if !evicted_txs.is_empty() {
-            trace!("OrphanTxPool full, evicted {} tx", evicted_txs.len());
-            self.shrink_to_fit();
-        }
-        evicted_txs
+        evict
+            .into_iter()
+            .filter_map(|id| self.remove_orphan_tx(&id).map(|entry| entry.tx.hash()))
+            .collect()
     }
 
-    pub fn add_orphan_tx(&mut self, tx: TransactionView, remote: RemoteTx) -> Vec<Byte32> {
-        if self.entries.contains_key(&tx.proposal_short_id()) {
-            return vec![];
+    pub fn dependents(&self, parent: &TransactionView) -> Vec<(ProposalShortId, OutPoint)> {
+        if self.entries.is_empty() {
+            return Vec::new();
         }
+        parent
+            .output_pts_iter()
+            .flat_map(|out_point| {
+                self.entries
+                    .get_by_missing(&Some(out_point.clone()))
+                    .into_iter()
+                    .map(move |entry| (entry.id.clone(), out_point.clone()))
+            })
+            .collect()
+    }
 
-        debug!("add_orphan_tx {}", tx.hash());
+    pub fn waiting_on(&self, missing: Option<OutPoint>) -> Vec<ProposalShortId> {
         self.entries
-            .insert(tx.proposal_short_id(), Entry::new(tx.clone(), remote));
-
-        for out_point in tx.input_pts_iter() {
-            self.by_out_point
-                .entry(out_point)
-                .or_default()
-                .insert(tx.proposal_short_id());
-        }
-
-        // DoS prevention: do not allow OrphanPool to grow unbounded
-        self.limit_size()
+            .get_by_missing(&missing)
+            .into_iter()
+            .map(|entry| entry.id.clone())
+            .collect()
     }
 
-    pub fn find_by_previous(&self, tx: &TransactionView) -> Vec<&ProposalShortId> {
-        tx.output_pts()
-            .iter()
-            .filter_map(|out_point| self.by_out_point.get(out_point))
-            .flatten()
-            .collect::<Vec<_>>()
+    pub fn remove_ready(&mut self, from: Option<ckb_network::PeerIndex>) -> Vec<Byte32> {
+        let ids: Vec<_> = self
+            .entries
+            .get_by_missing(&None)
+            .into_iter()
+            .filter(|entry| from.is_none_or(|peer| peer == entry.remote.peer))
+            .map(|entry| entry.id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.remove_orphan_tx(&id).map(|entry| entry.tx.hash()))
+            .collect()
+    }
+
+    pub fn mark_ready(&mut self, id: &ProposalShortId) {
+        self.entries.modify_by_id(id, |entry| entry.missing = None);
     }
 }

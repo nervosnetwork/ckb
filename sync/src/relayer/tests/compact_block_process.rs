@@ -447,13 +447,59 @@ fn test_send_missing_indexes() {
             .state()
             .compare_with_pending_compact(&hash, since + 2001)
     );
-    // Age the request without sleeping, then use the normal relayer timer.
-    rt.block_on(relayer.shared.state().pending_compact_blocks())
-        .get_mut(&hash)
-        .unwrap()
-        .1 = since - ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT;
+    // The second peer must get a full response window without restarting the full-block fallback.
+    let expired = since - ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT;
+    {
+        let mut pending = rt.block_on(relayer.shared.state().pending_compact_blocks());
+        let (peers, first_seen) = pending.get_mut(&hash).unwrap();
+        *first_seen = expired;
+        Arc::get_mut(peers.get_mut(&peer_index).unwrap())
+            .unwrap()
+            .requested_at = expired;
+    }
+    let second_peer = 101.into();
+    let status = rt.block_on(
+        CompactBlockProcess::new(
+            compact_block.as_reader(),
+            &relayer,
+            Arc::<MockProtocolContext>::clone(&nc),
+            second_peer,
+        )
+        .execute(),
+    );
+    assert_eq!(
+        status,
+        StatusCode::CompactBlockRequiresFreshTransactions.into()
+    );
+    assert!(
+        relayer
+            .shared
+            .state()
+            .compare_with_pending_compact(&hash, since)
+    );
     use ckb_network::CKBProtocolHandler;
-    rt.block_on(relayer.notify(nc, crate::relayer::EXPIRE_COMPACT_BLOCKS_TOKEN));
+    rt.block_on(relayer.notify(
+        Arc::<MockProtocolContext>::clone(&nc),
+        crate::relayer::EXPIRE_COMPACT_BLOCKS_TOKEN,
+    ));
+    {
+        let pending = rt.block_on(relayer.shared.state().pending_compact_blocks());
+        let (peers, _) = &pending[&hash];
+        assert!(!peers.contains_key(&peer_index));
+        assert!(peers.contains_key(&second_peer));
+    }
+    let response = packed::BlockTransactions::new_builder()
+        .block_hash(hash.clone())
+        .transactions(vec![block.transaction(1).unwrap().data()])
+        .uncles(vec![uncle.as_uncle().data()])
+        .build();
+    let process = crate::relayer::block_transactions_process::BlockTransactionsProcess::new(
+        response.as_reader(),
+        &relayer,
+        nc,
+        second_peer,
+    );
+    assert_eq!(rt.block_on(process.execute()), Status::ok());
     assert!(
         !rt.block_on(relayer.shared.state().pending_compact_blocks())
             .contains_key(&hash)

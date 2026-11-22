@@ -2,13 +2,16 @@
 #![allow(missing_docs)]
 extern crate rustc_hash;
 extern crate slab;
-use super::RemoteTx;
+use super::{
+    RemoteTx,
+    orphan::{Entry as OrphanEntry, OrphanPool},
+};
 use ckb_logger::error;
 use ckb_network::PeerIndex;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
     core::{TransactionView, tx_pool::Reject},
-    packed::{Byte32, ProposalShortId},
+    packed::{Byte32, OutPoint, ProposalShortId},
 };
 use ckb_util::shrink_to_fit;
 use multi_index_map::MultiIndexMap;
@@ -58,6 +61,7 @@ enum VerifyPriority {
 
 /// The verify queue is a priority queue of transactions to verify.
 pub(crate) struct VerifyQueue {
+    pub(crate) orphans: OrphanPool,
     /// inner tx entry
     inner: MultiIndexVerifyEntryMap,
     /// subscribe this notify to get be notified when there is item in the queue
@@ -72,6 +76,7 @@ impl VerifyQueue {
     /// Create a new VerifyQueue
     pub(crate) fn new(large_cycle_threshold: u64) -> Self {
         VerifyQueue {
+            orphans: OrphanPool::default(),
             inner: MultiIndexVerifyEntryMap::default(),
             ready_rx: Arc::new(Notify::new()),
             total_tx_size: 0,
@@ -125,6 +130,72 @@ impl VerifyQueue {
             .filter(|entry| &entry.tx.hash() == tx_hash)
     }
 
+    pub(crate) fn pending_tx(&self, id: &ProposalShortId) -> Option<&TransactionView> {
+        self.orphans
+            .get(id)
+            .map(|entry| &entry.tx)
+            .or_else(|| self.get_tx_by_id(id).map(|entry| &entry.tx))
+    }
+
+    pub(crate) fn remove_pending_tx(&mut self, hash: &Byte32) -> bool {
+        let orphan = self.orphans.remove_orphan_tx_by_hash(hash);
+        self.remove_tx_by_hash(hash).is_some() || orphan.is_some()
+    }
+
+    /// Claim a small relay orphan for direct verification, or promote it to the worker queue.
+    pub(crate) fn retry_orphan(
+        &mut self,
+        id: &ProposalShortId,
+        missing: &OutPoint,
+        inline_limit: Option<u64>,
+    ) -> Option<OrphanEntry> {
+        let entry = self.orphans.get(id)?;
+        if entry.missing.as_ref() != Some(missing) {
+            return None;
+        }
+        if !self.contains_key(id)
+            && entry
+                .remote
+                .declared_cycles
+                .zip(inline_limit)
+                .is_some_and(|(cycles, limit)| cycles <= limit)
+        {
+            return self.orphans.remove_orphan_tx(id);
+        }
+        self.orphans.mark_ready(id);
+        self.enqueue_orphan(id);
+        None
+    }
+
+    fn enqueue_orphan(&mut self, id: &ProposalShortId) {
+        let Some(entry) = self.orphans.get(id) else {
+            return;
+        };
+        if self.get_tx_by_id(id).is_some_and(|queued| {
+            queued.tx.hash() != entry.tx.hash()
+                || queued.tx.witness_hash() != entry.tx.witness_hash()
+        }) {
+            return;
+        }
+        let remote = entry.remote;
+        if self
+            .add_tx(
+                entry.tx.clone(),
+                remote.declared_cycles.is_none(),
+                Some(remote),
+            )
+            .is_ok()
+        {
+            self.orphans.remove_orphan_tx(id);
+        }
+    }
+
+    fn refill(&mut self) {
+        for id in self.orphans.waiting_on(None) {
+            self.enqueue_orphan(&id);
+        }
+    }
+
     /// Shrink the capacity of the queue as much as possible.
     pub fn shrink_to_fit(&mut self) {
         shrink_to_fit!(self.inner, SHRINK_THRESHOLD);
@@ -137,6 +208,12 @@ impl VerifyQueue {
 
     /// Remove a tx from the queue
     pub fn remove_tx(&mut self, id: &ProposalShortId) -> Option<Entry> {
+        let entry = self.take_tx(id)?;
+        self.refill();
+        Some(entry)
+    }
+
+    fn take_tx(&mut self, id: &ProposalShortId) -> Option<Entry> {
         self.inner.remove_by_id(id).map(|e| {
             let tx_size = e.inner.tx.data().serialized_size_in_block();
             if let Some(total_tx_size) = self.total_tx_size.checked_sub(tx_size) {
@@ -168,8 +245,9 @@ impl VerifyQueue {
     /// Remove multiple txs from the queue
     pub fn remove_txs(&mut self, ids: impl Iterator<Item = ProposalShortId>) {
         for id in ids {
-            self.remove_tx(&id);
+            self.take_tx(&id);
         }
+        self.refill();
     }
 
     /// Remove multiple txs from the queue from a specified peer
@@ -228,7 +306,7 @@ impl VerifyQueue {
     ) -> Result<bool, Reject> {
         if self.contains_key(&tx.proposal_short_id()) {
             if is_proposal_tx {
-                self.remove_tx(&tx.proposal_short_id());
+                self.take_tx(&tx.proposal_short_id());
             } else {
                 return Ok(false);
             }
@@ -280,5 +358,6 @@ impl VerifyQueue {
         self.inner.clear();
         self.total_tx_size = 0;
         self.shrink_to_fit();
+        self.orphans.remove_ready(None);
     }
 }

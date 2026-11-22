@@ -369,6 +369,7 @@ async fn contextual_check(
         }
     }
 
+    drop(pending_compact_blocks);
     let parent_hash = compact_block_header.parent_hash();
     let (maybe_epoch, epoch_context_is_complete) =
         if let Some(parent_header) = shared.store().get_block_header(&parent_hash) {

@@ -993,6 +993,7 @@ impl Peers {
 /// hash. The recorded indexes are only meaningful for the layout that produced
 /// them, so keep them together with that layout.
 pub(crate) struct PendingCompactBlock {
+    pub(crate) requested_at: u64,
     pub(crate) compact_block: packed::CompactBlock,
     pub(crate) missing_transactions: Box<[u32]>,
     pub(crate) missing_uncles: Box<[u32]>,
@@ -1015,6 +1016,7 @@ impl PendingCompactBlock {
             .try_acquire_many_owned(bytes.try_into().ok()?)
             .ok()?;
         Some(Self {
+            requested_at: unix_time_as_millis(),
             compact_block,
             missing_transactions: missing_transactions.into_boxed_slice(),
             missing_uncles: missing_uncles.into_boxed_slice(),
@@ -1034,7 +1036,7 @@ impl PendingCompactBlock {
 
 // <CompactBlockHash, (<PeerIndex, PendingCompactBlock>, timestamp)>
 pub(crate) type PendingCompactBlockMap =
-    HashMap<Byte32, (HashMap<PeerIndex, PendingCompactBlock>, u64)>;
+    HashMap<Byte32, (HashMap<PeerIndex, Arc<PendingCompactBlock>>, u64)>;
 
 /// Sync state shared between sync and relayer protocol
 #[derive(Clone)]
@@ -1133,7 +1135,11 @@ impl SyncShared {
     ) -> Option<packed::RelayMessage> {
         let mut pending = self.state.pending_compact_blocks().await;
         // Full-block sync may have received this block during reconstruction.
-        if !self.needs_block_body(hash) {
+        if !self.needs_block_body(hash)
+            || pending
+                .get(hash)
+                .is_some_and(|(peers, _)| peers.contains_key(&peer))
+        {
             return None;
         }
         let record = PendingCompactBlock::try_new(
@@ -1145,9 +1151,9 @@ impl SyncShared {
         let request = record.request(hash.clone());
         pending
             .entry(hash.clone())
-            .or_insert_with(|| (HashMap::default(), unix_time_as_millis()))
+            .or_insert_with(|| (HashMap::default(), record.requested_at))
             .0
-            .insert(peer, record);
+            .insert(peer, Arc::new(record));
         Some(request)
     }
 
