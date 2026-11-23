@@ -32,15 +32,16 @@ const MAX_ADDRS: usize = 10;
 /// Whether an address that a remote peer says it observed for us may be recorded.
 ///
 /// Observed addresses are mixed into the listen addresses this node advertises (Identify and
-/// HolePunching), so with `global_ip_only` only globally reachable IP addresses are kept.
+/// HolePunching), so with `global_ip_only` only globally reachable IP addresses are kept. An
+/// IPv4-mapped IPv6 address is checked as the IPv4 address it maps to.
 fn is_observed_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
     multiaddr_to_socketaddr(addr)
-        .is_some_and(|socket_addr| !global_ip_only || is_reachable(socket_addr.ip()))
+        .is_some_and(|socket_addr| !global_ip_only || is_reachable(socket_addr.ip().to_canonical()))
 }
 
 pub(super) fn is_remote_listen_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
     if let Some(socket_addr) = multiaddr_to_socketaddr(addr) {
-        !global_ip_only || is_reachable(socket_addr.ip())
+        !global_ip_only || is_reachable(socket_addr.ip().to_canonical())
     } else {
         addr.iter()
             .any(|protocol| matches!(protocol, Protocol::Onion3(_)))
@@ -234,7 +235,7 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
                 .iter()
                 .filter(|addr| {
                     if let Some(socket_addr) = multiaddr_to_socketaddr(addr) {
-                        !self.global_ip_only || is_reachable(socket_addr.ip())
+                        !self.global_ip_only || is_reachable(socket_addr.ip().to_canonical())
                     } else {
                         // allow /onion3 address
                         addr.iter()
@@ -661,6 +662,15 @@ mod tests {
         assert!(!is_observed_addr_allowed(&loopback, true));
         assert!(!is_observed_addr_allowed(&private, true));
         assert!(!is_observed_addr_allowed(&dns, true));
+        let mapped_global: Multiaddr = "/ip6/::ffff:8.8.8.8/tcp/8115".parse().unwrap();
+        let mapped_private: Multiaddr = "/ip6/::ffff:192.168.1.1/tcp/8115".parse().unwrap();
+        let mapped_loopback: Multiaddr = "/ip6/::ffff:127.0.0.1/tcp/8115".parse().unwrap();
+        assert!(is_observed_addr_allowed(&mapped_global, true));
+        assert!(!is_observed_addr_allowed(&mapped_private, true));
+        assert!(!is_observed_addr_allowed(&mapped_loopback, true));
+        assert!(is_remote_listen_addr_allowed(&mapped_global, true));
+        assert!(!is_remote_listen_addr_allowed(&mapped_private, true));
+        assert!(!is_remote_listen_addr_allowed(&mapped_loopback, true));
 
         assert!(is_observed_addr_allowed(&loopback, false));
         assert!(is_observed_addr_allowed(&private, false));

@@ -28,7 +28,8 @@ use crate::{PeerId, protocols::hole_punching::MAX_HOPS};
 /// Only plain TCP over IPv4/IPv6 is supported. When `global_ip_only` is set, addresses that are
 /// not globally reachable (private, loopback, link-local, unspecified, ...) are rejected, the
 /// same rule Identify applies to remote listen addresses, so a peer cannot make this node open
-/// connections into its local network.
+/// connections into its local network. An IPv4-mapped IPv6 address is checked as the IPv4
+/// address it maps to.
 pub(crate) fn is_traversal_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
     if !matches!(find_type(addr), TransportType::Tcp)
         || !addr
@@ -38,7 +39,7 @@ pub(crate) fn is_traversal_addr_allowed(addr: &Multiaddr, global_ip_only: bool) 
         return false;
     }
     multiaddr_to_socketaddr(addr)
-        .is_some_and(|socket_addr| !global_ip_only || is_reachable(socket_addr.ip()))
+        .is_some_and(|socket_addr| !global_ip_only || is_reachable(socket_addr.ip().to_canonical()))
 }
 
 // Attempt to establish a TCP connection with NAT traversal
@@ -488,6 +489,7 @@ mod test {
         let global = [
             addr("/ip4/8.8.8.8/tcp/8115"),
             addr("/ip6/2001:4860::8888/tcp/8115"),
+            addr("/ip6/::ffff:8.8.8.8/tcp/8115"),
         ];
         let local = [
             addr("/ip4/127.0.0.1/tcp/8115"),
@@ -497,6 +499,10 @@ mod test {
             addr("/ip4/0.0.0.0/tcp/8115"),
             addr("/ip6/::1/tcp/8115"),
             addr("/ip6/fe80::1/tcp/8115"),
+            // IPv4-mapped forms of local addresses
+            addr("/ip6/::ffff:127.0.0.1/tcp/8115"),
+            addr("/ip6/::ffff:192.168.1.1/tcp/8115"),
+            addr("/ip6/::ffff:169.254.169.254/tcp/80"),
         ];
         let unsupported = [
             addr("/dns4/localhost/tcp/8115"),
