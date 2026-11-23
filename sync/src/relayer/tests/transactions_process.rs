@@ -5,6 +5,7 @@ use crate::relayer::transaction_hashes_process::TransactionHashesProcess;
 use crate::relayer::transactions_process::{TransactionsProcess, dedup_transactions};
 use crate::{Status, StatusCode};
 use ckb_network::{PeerIndex, SupportProtocols};
+use ckb_tx_pool::service::TxVerificationResult;
 use ckb_types::{core::TransactionBuilder, packed, prelude::*};
 use std::sync::Arc;
 
@@ -260,4 +261,46 @@ fn known_rejected_witness_variant_is_not_submitted_again() {
     assert!(state.has_sent_rejected_tx_variant(&tx_hash, second));
     std::thread::sleep(std::time::Duration::from_millis(1));
     assert_eq!(state.pop_ask_for_txs().get(&third), Some(&vec![tx_hash]));
+}
+
+// The tx size limit counts the witnesses, so a remote body over the limit is reported as a
+// rejected witness variant, and the tx is asked from the other announcers.
+#[test]
+fn oversized_witness_variant_is_reported_as_rejected_variant() {
+    let (_chain, relayer, always_success_out_point) = build_chain(5);
+    let peer = PeerIndex::new(1);
+    let tx = new_transaction(&relayer, 1, &always_success_out_point)
+        .as_advanced_builder()
+        .set_witnesses(vec![
+            ckb_types::bytes::Bytes::from(vec![0u8; 520_000]).into(),
+        ])
+        .build();
+    let (tx_hash, witness_hash) = (tx.hash(), tx.witness_hash());
+    let shared = relayer.shared.shared();
+    shared
+        .async_handle()
+        .block_on(shared.tx_pool_controller().submit_remote_tx(tx, 0, peer))
+        .unwrap();
+
+    let state = relayer.shared.state();
+    let now = std::time::Instant::now();
+    let result = loop {
+        if let Some(result) = state.take_relay_tx_verify_results(1).pop() {
+            break result;
+        }
+        assert!(now.elapsed().as_secs() < 5, "no verify result");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    match result {
+        TxVerificationResult::RejectVariant {
+            tx_hash: rejected_tx_hash,
+            witness_hash: rejected_witness_hash,
+            peer: rejected_peer,
+        } => {
+            assert_eq!(rejected_tx_hash, tx_hash);
+            assert_eq!(rejected_witness_hash, witness_hash);
+            assert_eq!(rejected_peer, peer);
+        }
+        _ => panic!("unexpected result"),
+    }
 }

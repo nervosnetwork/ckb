@@ -332,11 +332,19 @@ impl TxPoolService {
         remote: Option<(Cycle, PeerIndex)>,
     ) -> Result<(), Reject> {
         if let Err(reject) = non_contextual_verify(&self.consensus, tx) {
-            if reject.is_malformed_tx()
-                && let Some(remote) = remote
-            {
-                self.ban_malformed(remote.1, tx.hash(), format!("reject {reject}"))
-                    .await;
+            if let Some((_, peer)) = remote {
+                if reject.is_malformed_tx() {
+                    self.ban_malformed(peer, tx.hash(), format!("reject {reject}"))
+                        .await;
+                } else if reject.is_witness_dependent() {
+                    // The tx size counts the witnesses, so another announcer may have a variant
+                    // of the same tx hash that fits.
+                    self.send_result_to_relayer(TxVerificationResult::RejectVariant {
+                        tx_hash: tx.hash(),
+                        witness_hash: tx.witness_hash(),
+                        peer,
+                    });
+                }
             }
             return Err(reject);
         }

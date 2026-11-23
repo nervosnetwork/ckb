@@ -145,17 +145,20 @@ impl Reject {
     ///   and expired clearing
     pub fn is_allowed_relay(&self) -> bool {
         matches!(self, Reject::DeclaredWrongCycles(..))
-            || (!matches!(self, Reject::LowFeeRate(..)) && !self.is_malformed_tx())
+            || (!self.is_witness_dependent() && !self.is_malformed_tx())
     }
 
     /// Returns true if the reject is neither malformed nor allowed to relay, but depends on the
     /// witnesses, which `tx.hash()` excludes, so another witness variant of the same tx hash may
     /// still be accepted.
     ///
-    /// The minimum fee depends on the serialized size including the witnesses, while the fee
-    /// only depends on the raw transaction.
+    /// The minimum fee and the transaction size limit depend on the serialized size including
+    /// the witnesses, while the fee only depends on the raw transaction.
     pub fn is_witness_dependent(&self) -> bool {
-        matches!(self, Reject::LowFeeRate(..))
+        matches!(
+            self,
+            Reject::LowFeeRate(..) | Reject::ExceededTransactionSizeLimit(..)
+        )
     }
 }
 
