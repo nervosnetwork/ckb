@@ -1,13 +1,8 @@
 use ckb_app_config::StoreConfig;
 use ckb_db_migration::{Migration, ProgressBar, ProgressStyle};
-use ckb_db_schema::COLUMN_EPOCH;
 use ckb_error::InternalErrorKind;
 use ckb_store::{ChainDB, ChainStore};
-use ckb_types::{
-    core::hardfork::HardForks,
-    packed,
-    prelude::{Entity, FromSliceShouldBeOk, Reader},
-};
+use ckb_types::core::hardfork::HardForks;
 
 const VERSION: &str = "20231101000000";
 pub struct BlockExt2019ToZero {
@@ -42,73 +37,53 @@ impl Migration for BlockExt2019ToZero {
             return Ok(chain_db.into_inner());
         }
 
-        let hard_fork_epoch_number: packed::Uint64 = limit_epoch.into();
-        let tip_header = chain_db.get_tip_header().expect("db must have tip header");
-        let tip_epoch_number: packed::Uint64 = tip_header.epoch().into();
-
-        let header = if tip_epoch_number < hard_fork_epoch_number {
-            Some(tip_header)
-        } else if let Some(epoch_hash) =
-            chain_db.get(COLUMN_EPOCH, hard_fork_epoch_number.as_slice())
-        {
-            let epoch_ext = chain_db
-                .get_epoch_ext(
-                    &packed::Byte32Reader::from_slice_should_be_ok(epoch_hash.as_ref()).to_entity(),
-                )
-                .expect("db must have epoch ext");
-            let header = chain_db
-                .get_block_header(&epoch_ext.last_block_hash_in_previous_epoch())
-                .expect("db must have header");
-            Some(header)
-        } else {
-            None
+        let Some(mut header) = super::canonical_tip(&chain_db)? else {
+            return Ok(chain_db.into_inner());
         };
-
-        if let Some(mut header) = header {
-            let pb = ::std::sync::Arc::clone(&pb);
-            let pbi = pb(header.number() + 1);
-            pbi.set_style(
-                        ProgressStyle::default_bar()
-                            .template(
-                                "{prefix:.bold.dim} {spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {msg}",
-                            )
-                            .expect("Failed to set progress bar template")
-                            .progress_chars("#>-"),
-                    );
-            pbi.set_position(0);
-            pbi.enable_steady_tick(std::time::Duration::from_millis(5000));
-
-            loop {
-                let db_txn = chain_db.begin_transaction();
-                if self.stop_background() {
-                    return Err(InternalErrorKind::Database.other("intrupted").into());
-                }
-                for _ in 0..10000 {
-                    let hash = header.hash();
-                    let mut old_block_ext = db_txn.get_block_ext(&hash).unwrap();
-                    old_block_ext.cycles = None;
-                    db_txn.insert_block_ext(&hash, &old_block_ext)?;
-
-                    if header.is_genesis() {
-                        break;
-                    }
-
-                    header = db_txn
-                        .get_block_header(&header.parent_hash())
-                        .expect("db must have header");
-
-                    pbi.inc(1);
-                }
-                db_txn.commit()?;
-
-                if header.is_genesis() {
-                    break;
-                }
+        // Legacy epoch-number indexes can point to a losing fork.
+        let tip_epoch = header.epoch().number();
+        if tip_epoch >= limit_epoch {
+            let mut hash = header.hash();
+            for _ in limit_epoch..=tip_epoch {
+                hash = super::previous_epoch_tail(&chain_db, &hash)?;
             }
+            header = chain_db.get_block_header(&hash).ok_or_else(|| {
+                InternalErrorKind::DataCorrupted.other(format!("missing epoch tail {hash}"))
+            })?;
         }
+        let progress = pb(header.number() + 1);
+        let style = ProgressStyle::with_template(
+            "{prefix:.bold.dim} {spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {msg}",
+        )
+        .expect("valid progress bar template")
+        .progress_chars("#>-");
+        progress.set_style(style);
+        progress.enable_steady_tick(std::time::Duration::from_secs(5));
 
-        Ok(chain_db.into_inner())
+        loop {
+            let db_txn = chain_db.begin_transaction();
+            if self.stop_background() {
+                return Err(InternalErrorKind::Database.other("interrupted").into());
+            }
+            for _ in 0..10_000 {
+                let hash = header.hash();
+                let mut old_block_ext = db_txn.get_block_ext(&hash).unwrap();
+                old_block_ext.cycles = None;
+                db_txn.insert_block_ext(&hash, &old_block_ext)?;
+                progress.inc(1);
+                if header.is_genesis() {
+                    db_txn.commit()?;
+                    return Ok(chain_db.into_inner());
+                }
+
+                header = db_txn
+                    .get_block_header(&header.parent_hash())
+                    .expect("db must have header");
+            }
+            db_txn.commit()?;
+        }
     }
+
     fn version(&self) -> &str {
         VERSION
     }

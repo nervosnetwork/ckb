@@ -39,12 +39,15 @@ fn test_txs_to_commit_skips_many_entries_with_non_proposed_ancestors() {
         )
         .unwrap();
     }
+    let first = add_entry(&mut pool, FAILURES + 1, 10_000_000, 1);
     let valid = add_entry(&mut pool, FAILURES, 1, 1);
 
-    let (selected, _, _) = TxSelector::new(&pool).txs_to_commit(usize::MAX, Cycle::MAX);
-
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].proposal_short_id(), valid);
+    // After the first transaction, each ineligible package also exceeds the remaining byte.
+    for size_limit in [2, usize::MAX] {
+        let (selected, _, _) = TxSelector::new(&pool).txs_to_commit(size_limit, Cycle::MAX);
+        let ids: Vec<_> = selected.iter().map(TxEntry::proposal_short_id).collect();
+        assert_eq!(ids, [first.clone(), valid.clone()]);
+    }
 }
 
 #[test]

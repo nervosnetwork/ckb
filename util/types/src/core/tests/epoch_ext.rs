@@ -77,3 +77,23 @@ fn test_minimum_epoch_number_after_n_blocks_handles_large_n() {
 
     assert_eq!(epoch.minimum_epoch_number_after_n_blocks(u64::MAX), 2);
 }
+
+#[test]
+fn checked_epoch_fraction_respects_both_boundaries_without_overflow() {
+    let mut epoch = crate::core::EpochExt::default();
+    epoch.set_number(3);
+    epoch.set_start_number(u64::MAX - 1);
+    epoch.set_length(2);
+    assert!(epoch.checked_number_with_fraction(u64::MAX - 2).is_none());
+    assert_eq!(
+        epoch
+            .checked_number_with_fraction(u64::MAX)
+            .unwrap()
+            .index(),
+        1
+    );
+    epoch.set_start_number(10);
+    assert!(epoch.checked_number_with_fraction(12).is_none());
+    epoch.set_length(0);
+    assert!(epoch.checked_number_with_fraction(10).is_none());
+}

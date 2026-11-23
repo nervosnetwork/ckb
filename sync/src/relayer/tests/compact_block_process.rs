@@ -2,7 +2,6 @@ use crate::relayer::compact_block_process::CompactBlockProcess;
 use crate::relayer::tests::helper::{
     MockProtocolContext, build_chain, gen_block, new_header_builder,
 };
-use crate::types::PendingCompactBlock;
 use crate::{Status, StatusCode};
 use ckb_chain::ChainServiceScope;
 use ckb_network::{CKBProtocolContext, PeerIndex, SupportProtocols};
@@ -19,7 +18,7 @@ use ckb_types::{
     packed::{self, CellInput, CellOutputBuilder, CompactBlock, OutPoint, ProposalShortId},
 };
 use ckb_verification_traits::Switch;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 fn new_non_tail_header_map_parent(relayer: &crate::relayer::Relayer) -> HeaderView {
@@ -343,7 +342,7 @@ fn test_header_invalid() {
 
 #[test]
 fn test_send_missing_indexes() {
-    let (_chain, relayer, _) = build_chain(5);
+    let (_chain, mut relayer, _) = build_chain(5);
     let parent = {
         let active_chain = relayer.shared.active_chain();
         active_chain.tip_header()
@@ -433,6 +432,78 @@ fn test_send_missing_indexes() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     // send proposal request
     assert!(nc.has_sent(SupportProtocols::RelayV3.protocol_id(), peer_index, data));
+
+    let hash = block.hash();
+    let since = rt.block_on(relayer.shared.state().pending_compact_blocks())[&hash].1;
+    assert!(
+        !relayer
+            .shared
+            .state()
+            .compare_with_pending_compact(&hash, since)
+    );
+    assert!(
+        relayer
+            .shared
+            .state()
+            .compare_with_pending_compact(&hash, since + 2001)
+    );
+    // The second peer must get a full response window without restarting the full-block fallback.
+    let expired = since - ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT;
+    {
+        let mut pending = rt.block_on(relayer.shared.state().pending_compact_blocks());
+        let (peers, first_seen) = pending.get_mut(&hash).unwrap();
+        *first_seen = expired;
+        Arc::get_mut(peers.get_mut(&peer_index).unwrap())
+            .unwrap()
+            .requested_at = expired;
+    }
+    let second_peer = 101.into();
+    let status = rt.block_on(
+        CompactBlockProcess::new(
+            compact_block.as_reader(),
+            &relayer,
+            Arc::<MockProtocolContext>::clone(&nc),
+            second_peer,
+        )
+        .execute(),
+    );
+    assert_eq!(
+        status,
+        StatusCode::CompactBlockRequiresFreshTransactions.into()
+    );
+    assert!(
+        relayer
+            .shared
+            .state()
+            .compare_with_pending_compact(&hash, since)
+    );
+    use ckb_network::CKBProtocolHandler;
+    rt.block_on(relayer.notify(
+        Arc::<MockProtocolContext>::clone(&nc),
+        crate::relayer::EXPIRE_COMPACT_BLOCKS_TOKEN,
+    ));
+    {
+        let pending = rt.block_on(relayer.shared.state().pending_compact_blocks());
+        let (peers, _) = &pending[&hash];
+        assert!(!peers.contains_key(&peer_index));
+        assert!(peers.contains_key(&second_peer));
+    }
+    let response = packed::BlockTransactions::new_builder()
+        .block_hash(hash.clone())
+        .transactions(vec![block.transaction(1).unwrap().data()])
+        .uncles(vec![uncle.as_uncle().data()])
+        .build();
+    let process = crate::relayer::block_transactions_process::BlockTransactionsProcess::new(
+        response.as_reader(),
+        &relayer,
+        nc,
+        second_peer,
+    );
+    assert_eq!(rt.block_on(process.execute()), Status::ok());
+    assert!(
+        !rt.block_on(relayer.shared.state().pending_compact_blocks())
+            .contains_key(&hash)
+    );
 }
 
 #[test]
@@ -496,6 +567,69 @@ fn test_compact_block_accepts_parent_from_header_map() {
         rt.block_on(compact_block_process.execute()),
         StatusCode::CompactBlockRequiresFreshTransactions.into()
     );
+}
+
+fn assert_child_requires_parent(relayer: &crate::Relayer, parent: &HeaderView) {
+    let block = BlockBuilder::default()
+        .number(parent.number() + 1)
+        .parent_hash(parent.hash())
+        .epoch(child_epoch_after(parent.epoch()))
+        .timestamp(parent.timestamp() + 1)
+        .compact_target(parent.compact_target())
+        .transaction(TransactionBuilder::default().build())
+        .build();
+    let compact = CompactBlock::build_from_block(&block, &HashSet::default());
+    let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let status = rt
+        .block_on(CompactBlockProcess::new(compact.as_reader(), relayer, nc, 100.into()).execute());
+    assert_eq!(status, StatusCode::CompactBlockRequiresParent.into());
+    assert!(status.should_ban().is_none());
+    assert_eq!(
+        relayer
+            .shared()
+            .active_chain()
+            .get_block_status(&block.hash()),
+        BlockStatus::UNKNOWN
+    );
+}
+
+#[test]
+fn header_only_fork_enters_the_epoch_before_the_canonical_branch() {
+    let (_chain, relayer, _) = build_chain(20);
+    let shared = relayer.shared();
+    let store = shared.store();
+    let epoch = shared.active_chain().epoch_ext();
+    let previous = store
+        .get_block_epoch(&epoch.last_block_hash_in_previous_epoch())
+        .unwrap();
+    let mut fork = store
+        .get_block_header(&previous.last_block_hash_in_previous_epoch())
+        .unwrap();
+    // Both branches share the previous epoch's parent; the fork spends two fewer blocks in that epoch.
+    let shorter = previous.length().checked_sub(2).unwrap();
+    assert!(shorter > 0);
+    let fractions = (0..shorter)
+        .map(|index| EpochNumberWithFraction::new(previous.number(), index, shorter))
+        .chain(std::iter::once(
+            epoch.number_with_fraction(epoch.start_number()),
+        ));
+    for fraction in fractions {
+        fork = HeaderBuilder::default()
+            .number(fork.number() + 1)
+            .parent_hash(fork.hash())
+            .timestamp(fork.timestamp() + 1)
+            .epoch(fraction)
+            .compact_target(epoch.compact_target())
+            .build();
+        shared.insert_valid_header(100.into(), &fork).unwrap();
+    }
+    assert_eq!(fork.number() + 2, epoch.start_number());
+    assert!(store.get_block_header(&fork.hash()).is_none());
+    assert_child_requires_parent(&relayer, &fork);
 }
 
 #[test]
@@ -779,39 +913,22 @@ fn test_accept_block() {
 
     let mock_block_2 = block.as_advanced_builder().number(7).build();
     let mock_compact_block_2 = CompactBlock::build_from_block(&mock_block_2, &Default::default());
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            mock_block_1.header().hash(),
-            (
-                HashMap::from_iter(vec![(
-                    1.into(),
-                    PendingCompactBlock {
-                        compact_block: mock_compact_block_1,
-                        missing_transactions: vec![1],
-                        missing_uncles: vec![0],
-                    },
-                )]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-
-        pending_compact_blocks.insert(
-            mock_block_2.header().hash(),
-            (
-                HashMap::from_iter(vec![(
-                    1.into(),
-                    PendingCompactBlock {
-                        compact_block: mock_compact_block_2,
-                        missing_transactions: vec![1],
-                        missing_uncles: vec![0],
-                    },
-                )]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &mock_block_1.header().hash(),
+        1.into(),
+        mock_compact_block_1,
+        vec![1],
+        vec![0],
+    ))
+    .unwrap();
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &mock_block_2.header().hash(),
+        1.into(),
+        mock_compact_block_2,
+        vec![1],
+        vec![0],
+    ))
+    .unwrap();
 
     {
         let proposal_table = ckb_proposal_table::ProposalTable::new(
