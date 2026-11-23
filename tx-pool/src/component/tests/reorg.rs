@@ -265,7 +265,7 @@ fn test_prepare_txs_uses_new_inclusion_height_of_inputs() {
     let (checked, _) = BlockAssembler::prepare_txs(
         &snapshot,
         &epoch_of(105),
-        vec![chain.entry_resolved_at(child.clone(), 0, 100)],
+        vec![chain.entry_resolved_at(child, 0, 100)],
     );
     assert_eq!(checked.len(), 1);
     let info = checked[0].rtx.resolved_inputs[0]
