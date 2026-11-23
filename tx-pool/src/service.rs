@@ -2,7 +2,6 @@
 
 use crate::block_assembler::{self, BlockAssembler};
 use crate::callback::{Callbacks, PendingCallback, ProposedCallback, RejectCallback};
-use crate::component::orphan::OrphanPool;
 use crate::component::pool_map::{PoolEntry, Status};
 use crate::component::verify_queue::VerifyQueue;
 use crate::error::{handle_recv_error, handle_send_cmd_error, handle_try_send_error};
@@ -612,7 +611,6 @@ impl TxPoolServiceBuilder {
         let service = TxPoolService {
             tx_pool_config: Arc::new(tx_pool.config.clone()),
             tx_pool: Arc::new(RwLock::new(tx_pool)),
-            orphan: Arc::new(RwLock::new(OrphanPool::new())),
             block_assembler: self.block_assembler,
             txs_verify_cache: self.txs_verify_cache,
             callbacks: Arc::new(self.callbacks),
@@ -760,7 +758,6 @@ impl TxPoolServiceBuilder {
 #[derive(Clone)]
 pub(crate) struct TxPoolService {
     pub(crate) tx_pool: Arc<RwLock<TxPool>>,
-    pub(crate) orphan: Arc<RwLock<OrphanPool>>,
     pub(crate) consensus: Arc<Consensus>,
     pub(crate) tx_pool_config: Arc<TxPoolConfig>,
     pub(crate) block_assembler: Option<BlockAssembler>,
@@ -1093,7 +1090,6 @@ impl TxPoolService {
     /// Tx-pool information
     async fn info(&self) -> TxPoolInfo {
         let tx_pool = self.tx_pool.read().await;
-        let orphan = self.orphan.read().await;
         let verify_queue = self.verify_queue.read().await;
         let tip_header = tx_pool.snapshot.tip_header();
         TxPoolInfo {
@@ -1101,7 +1097,7 @@ impl TxPoolService {
             tip_number: tip_header.number(),
             pending_size: tx_pool.pool_map.pending_size(),
             proposed_size: tx_pool.pool_map.proposed_size(),
-            orphan_size: orphan.len(),
+            orphan_size: verify_queue.orphans.len(),
             total_tx_size: tx_pool.pool_map.total_tx_size,
             total_tx_cycles: tx_pool.pool_map.total_tx_cycles,
             min_fee_rate: self.tx_pool_config.min_fee_rate,
@@ -1144,29 +1140,14 @@ impl TxPoolService {
         self.block_assembler.is_some()
     }
 
-    /// Excludes proposals that already exist in either the proposal pool or the verification queue.
-    ///
-    /// Any proposal that appears in **either** of these two structures is considered "already exists"
-    /// and will be filtered out.
-    /// - already accepted and stored in the main pool (`pool_map`), or
-    /// - orphan_pool that are waiting for missing parents
-    /// - currently being verified (`verify_queue`).
-    ///
-    /// /// # Returns
-    ///
-    /// A new `Vec<ProposalShortId> ` containing only the proposals that are **completely new**
-    /// (not present in `pool_map` nor in `verify_queue`).
+    /// Return proposals still missing from the validation queue, orphan pool and main pool.
     pub async fn exclude_existing_proposal(
         &self,
         mut proposals: Vec<ProposalShortId>,
     ) -> Vec<ProposalShortId> {
         {
             let verify_queue = self.verify_queue.read().await;
-            proposals.retain(|id| !verify_queue.contains_key(id));
-        }
-        {
-            let orphan = self.orphan.read().await;
-            proposals.retain(|id| !orphan.contains_key(id));
+            proposals.retain(|id| verify_queue.pending_tx(id).is_none());
         }
         {
             let tx_pool = self.tx_pool.read().await;
@@ -1175,22 +1156,7 @@ impl TxPoolService {
         proposals
     }
 
-    /// Retrieves transactions required for compact block reconstruction.
-    ///
-    /// During compact block relay, a node may receive a block that contains transactions
-    /// still being verified and not yet present in the main mempool. This method searches
-    /// **both** primary locations where a transaction can reside when its short ID is known:
-    ///
-    /// 1. `pool_map` – the main mempool (already accepted transactions)
-    /// 2. `verify_queue` – transactions currently undergoing background validation
-    /// 3. `orphan_pool`   – Orphan transactions that are waiting for missing parents
-    ///
-    /// # Returns
-    /// A map containing only the transactions that were found, keyed by their short ID.
-    /// Missing entries are simply omitted (caller should treat absence as "need to request")
-    /// Returning a `HashMap` allows the caller (compact block reconstructor) to:
-    /// - Immediately obtain all locally-available transactions in a single call
-    /// - Quickly identify which short IDs are missing
+    /// Look up compact block transactions in pending validation, the main pool and the store.
     pub async fn get_tx_for_compact_block(
         &self,
         short_ids: HashSet<ProposalShortId>,
@@ -1200,16 +1166,8 @@ impl TxPoolService {
             let verify_queue = self.verify_queue.read().await;
             txs.extend(short_ids.iter().filter_map(|short_id| {
                 verify_queue
-                    .get_tx_by_id(short_id)
-                    .map(|entry| (short_id.to_owned(), entry.tx.to_owned()))
-            }));
-        }
-        {
-            let orphan = self.orphan.read().await;
-            txs.extend(short_ids.iter().filter_map(|short_id| {
-                orphan
-                    .get(short_id)
-                    .map(|entry| (short_id.to_owned(), entry.tx.to_owned()))
+                    .pending_tx(short_id)
+                    .map(|tx| (short_id.clone(), tx.clone()))
             }));
         }
         {
