@@ -46,3 +46,25 @@ fn contains_key_finds_last_header_promoted_then_evicted() {
 fn contains_key_finds_header_promoted_then_evicted_with_nonempty_backend() {
     check_round_trip(Some(new_view(1, 0)), HeaderMapKernel::contains_key);
 }
+
+#[test]
+fn hot_get_during_backend_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kernel = new_pausable_kernel(&tmp);
+    kernel.insert(new_view(0, 0));
+    let hot = new_view(1, 0);
+    let hot_hash = hot.hash();
+    kernel.insert(hot.clone());
+    kernel.limit_memory();
+    let observer = Arc::downgrade(&kernel);
+    *kernel.backend.before_contains.lock() = Some(Box::new(move || {
+        let kernel = observer.upgrade().unwrap();
+        assert!(
+            kernel.memory.can_write(),
+            "a disk lookup is holding the memory lock"
+        );
+        assert_eq!(kernel.get(&hot_hash), Some(hot));
+    }));
+    assert!(!kernel.contains_key(&new_view(3, 0).hash()));
+    assert!(kernel.backend.before_contains.lock().is_none());
+}

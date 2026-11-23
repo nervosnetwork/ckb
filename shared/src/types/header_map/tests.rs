@@ -216,24 +216,19 @@ fn promote_after_memory_miss(
 
     let promoter = Arc::downgrade(kernel);
     let promoted = hash.clone();
-    let pending = Arc::new(Mutex::new(None));
-    let worker = Arc::clone(&pending);
+    let deferred = Arc::<Hook>::default();
+    let pending = Arc::clone(&deferred);
     *before_probe.lock() = Some(Box::new(move || {
         let kernel = Weak::upgrade(&promoter).unwrap();
         let can_promote = kernel.can_promote();
-        let promote = thread::spawn(move || assert!(kernel.get(&promoted).is_some()));
+        let promote = move || assert!(kernel.get(&promoted).is_some());
         if can_promote {
-            promote.join().unwrap();
+            promote();
         } else {
-            // The lookup holds a lock the promoter needs. Join after it returns.
-            *worker.lock() = Some(promote);
+            *pending.lock() = Some(Box::new(promote));
         }
     }));
-    (hash, move || {
-        if let Some(worker) = pending.lock().take() {
-            worker.join().unwrap();
-        }
-    })
+    (hash, move || run_hook(&deferred))
 }
 
 #[test]
