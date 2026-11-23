@@ -1102,7 +1102,7 @@ fn test_compact_block_with_missing_ancestor_is_recoverable() {
     let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
     let peer_index: PeerIndex = 100.into();
     let active_chain = sync_shared.active_chain();
-    let nc_trait: Arc<dyn CKBProtocolContext + Sync> = nc.clone();
+    let nc_trait = Arc::clone(&nc) as Arc<dyn CKBProtocolContext + Sync>;
     active_chain.send_getheaders_to_peer(&nc_trait, peer_index, (&tip).into());
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(nc.sent_messages_len(), 1);
