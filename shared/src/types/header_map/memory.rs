@@ -137,12 +137,36 @@ impl MemoryMap {
         }
     }
 
-    pub(crate) fn remove_batch(&self, keys: impl Iterator<Item = Byte32>, shrink_to_fit: bool) {
+    /// Returns the entries of `values` that are still in memory with the same content.
+    pub(crate) fn filter_unchanged(&self, values: &[HeaderIndexView]) -> Vec<HeaderIndexView> {
+        let guard = self.0.read();
+        values
+            .iter()
+            .filter(|value| {
+                let (key, inner) = (*value).clone().into();
+                guard.get(&key) == Some(&inner)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Removes the entries that are still equal to `values`. Returns the hashes of the entries
+    /// that were removed or replaced since `values` was taken, these are kept as is.
+    pub(crate) fn remove_batch_if_unchanged(
+        &self,
+        values: &[HeaderIndexView],
+        shrink_to_fit: bool,
+    ) -> Vec<Byte32> {
         let mut guard = self.0.write();
         let mut keys_count = 0;
-        for key in keys {
-            if let Some(_old_value) = guard.remove(&key) {
+        let mut changed = Vec::new();
+        for value in values {
+            let (key, inner) = value.clone().into();
+            if guard.get(&key) == Some(&inner) {
+                guard.remove(&key);
                 keys_count += 1;
+            } else {
+                changed.push(key);
             }
         }
 
@@ -153,5 +177,6 @@ impl MemoryMap {
         if shrink_to_fit {
             shrink_to_fit!(guard, SHRINK_THRESHOLD);
         }
+        changed
     }
 }
