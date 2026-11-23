@@ -577,9 +577,9 @@ mod tests {
         let (relay, other_relay) = relays();
         let mut pending = PendingDelivered::new(2, usize::MAX, usize::MAX, usize::MAX);
         assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay, one_addr(), 0));
         // A third distinct key exceeds the entry cap and is dropped.
-        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(!pending.insert(PeerId::random(), relay, one_addr(), 0));
         assert_eq!(pending.len(), 2);
     }
 
@@ -590,7 +590,7 @@ mod tests {
         let key = PeerId::random();
         assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
         // Re-inserting an existing key does not count as a new entry.
-        assert!(pending.insert(key, relay.clone(), one_addr(), 1));
+        assert!(pending.insert(key, relay, one_addr(), 1));
         assert_eq!(pending.len(), 1);
     }
 
@@ -603,7 +603,7 @@ mod tests {
         assert!(pending.insert(PeerId::random(), relay.clone(), vec![addr.clone()], 0));
         assert_eq!(pending.retained_bytes(), addr_bytes);
         // Any further bytes would exceed the budget and are rejected.
-        assert!(!pending.insert(PeerId::random(), relay.clone(), vec![addr], 0));
+        assert!(!pending.insert(PeerId::random(), relay, vec![addr], 0));
         assert_eq!(pending.len(), 1);
     }
 
@@ -614,8 +614,8 @@ mod tests {
         assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
         assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
         // The relay used up its share, another relay is still admitted.
-        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
+        assert!(!pending.insert(PeerId::random(), relay, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay, one_addr(), 0));
         assert_eq!(pending.len(), 3);
     }
 
@@ -628,7 +628,7 @@ mod tests {
         assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
         // The relay used up its byte share, another relay is still admitted.
         assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay, one_addr(), 0));
         assert_eq!(pending.len(), 3);
 
         // Replacing an entry of the relay only counts the bytes of the new addresses.
@@ -643,7 +643,7 @@ mod tests {
         ));
         assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 1));
         assert!(pending.insert(key, relay.clone(), one_addr(), 2));
-        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 2));
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 2));
     }
 
     #[test]
@@ -658,9 +658,9 @@ mod tests {
 
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
-        assert!(pending.insert(key, other_relay.clone(), one_addr(), 1));
+        assert!(pending.insert(key, other_relay, one_addr(), 1));
         // The key is charged to the other relay now, so the first one has room again.
-        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 1));
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 1));
         assert_eq!(pending.len(), 2);
     }
 
@@ -673,7 +673,7 @@ mod tests {
         pending.remove(&key);
         assert_eq!(pending.len(), 0);
         assert_eq!(pending.retained_bytes(), 0);
-        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 0));
     }
 
     #[test]
@@ -682,7 +682,7 @@ mod tests {
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         let fresh = PeerId::random();
         assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
-        assert!(pending.insert(fresh.clone(), other_relay.clone(), one_addr(), 100));
+        assert!(pending.insert(fresh.clone(), other_relay, one_addr(), 100));
         let total = pending.retained_bytes();
         assert!(total > 0);
 
@@ -692,7 +692,7 @@ mod tests {
         assert!(pending.contains_key(&fresh));
         assert_eq!(pending.retained_bytes(), total / 2);
         // The expired entry no longer counts against its relay.
-        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 120));
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 120));
 
         // After everything expires the counters return to zero.
         pending.retain_fresh(1_000, 50);
