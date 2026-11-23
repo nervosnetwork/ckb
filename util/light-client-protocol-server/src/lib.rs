@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use ckb_logger::{debug, error, info, trace, warn};
 use ckb_network::{
-    CKBProtocolContext, CKBProtocolHandler, PeerIndex, SupportProtocols, async_trait, bytes::Bytes,
-    compress::compress,
+    CKBProtocolContext, CKBProtocolHandler, PeerIndex, SupportProtocols, async_trait,
+    bytes::Bytes,
+    compress::{MAX_UNCOMPRESSED_LEN, compress},
 };
 use ckb_shared::{Shared, Snapshot};
 use ckb_store::ChainStore;
@@ -270,9 +271,12 @@ impl LightClientProtocol {
 ///
 /// The codec prepends a 1-byte flag to the payload, and sends it
 /// snappy-compressed when that is smaller, so a message which is too large raw
-/// may still fit once compressed.
-fn fits_in_frame(message: &packed::LightClientMessage) -> bool {
+/// may still fit once compressed. A compressed message is only accepted by the
+/// receiver if it decompresses to at most `MAX_UNCOMPRESSED_LEN` bytes, so a
+/// larger message is refused even if it would fit the frame once compressed.
+pub(crate) fn fits_in_frame(message: &packed::LightClientMessage) -> bool {
     let max_frame_length = SupportProtocols::LightClient.max_frame_length();
-    message.as_slice().len() < max_frame_length
-        || compress(message.as_bytes()).len() <= max_frame_length
+    let len = message.as_slice().len();
+    len < max_frame_length
+        || (len <= MAX_UNCOMPRESSED_LEN && compress(message.as_bytes()).len() <= max_frame_length)
 }

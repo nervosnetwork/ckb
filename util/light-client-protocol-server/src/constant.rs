@@ -1,3 +1,4 @@
+use ckb_network::compress::MAX_UNCOMPRESSED_LEN;
 use std::time::Duration;
 
 pub const BAD_MESSAGE_BAN_TIME: Duration = Duration::from_secs(5 * 60);
@@ -16,9 +17,9 @@ pub const GET_TRANSACTIONS_PROOF_LIMIT: usize = 1000;
 /// building it and stop as soon as this budget is crossed.
 ///
 /// This mirrors the network codec's limit on the decompressed size of a
-/// message (`MAX_UNCOMPRESSED_LEN` in `network/src/compress.rs`): no peer can
+/// message (`ckb_network::compress::MAX_UNCOMPRESSED_LEN`): no peer can
 /// accept a larger message, even if it compressed to within the LightClient
 /// frame limit, so building past it is wasted work. Responses below this budget
 /// are still only sent when their encoded frame fits the LightClient frame
 /// limit, see `LightClientProtocol::reply_proof`.
-pub const GET_TRANSACTIONS_PROOF_RESPONSE_SIZE_LIMIT: usize = 8 * 1024 * 1024;
+pub const GET_TRANSACTIONS_PROOF_RESPONSE_SIZE_LIMIT: usize = MAX_UNCOMPRESSED_LEN;
