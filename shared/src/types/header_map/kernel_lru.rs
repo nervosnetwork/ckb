@@ -109,7 +109,9 @@ where
         }
 
         if self.backend.is_empty() {
-            return false;
+            // A concurrent promotion of the last backend entry inserts it into memory before
+            // removing it from the backend, so re-check memory after seeing an empty backend.
+            return self.memory.contains_key(hash);
         }
         #[cfg(feature = "stats")]
         {
@@ -137,7 +139,9 @@ where
         }
 
         if self.backend.is_empty() {
-            return None;
+            // Same as in `contains_key`: the last backend entry may have been promoted
+            // after the memory miss above.
+            return self.memory.get_refresh(hash);
         }
 
         let _guard = self.promotion.lock();

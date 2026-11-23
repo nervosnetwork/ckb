@@ -4,7 +4,7 @@ use ckb_types::{U256, core::EpochNumberWithFraction, packed::Byte32};
 use ckb_util::Mutex;
 use std::path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Weak};
 use std::thread;
 
 const THREADS: usize = 4;
@@ -76,10 +76,14 @@ fn eviction_keeps_entry_replaced_in_memory() {
     assert_eq!(kernel.get(&hash), Some(updated));
 }
 
-// A sled backend that runs a hook once right after the next `insert_batch`
+type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+// A sled backend that runs a hook once right after the next `insert_batch`, and one once
+// right before the next `len`
 struct PausableBackend {
     inner: SledBackend,
-    after_insert_batch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_insert_batch: Hook,
+    before_len: Hook,
 }
 
 impl KeyValueBackend for PausableBackend {
@@ -90,10 +94,15 @@ impl KeyValueBackend for PausableBackend {
         Self {
             inner: SledBackend::new(tmpdir),
             after_insert_batch: Mutex::new(None),
+            before_len: Mutex::new(None),
         }
     }
 
     fn len(&self) -> usize {
+        let hook = self.before_len.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.inner.len()
     }
 
@@ -168,6 +177,58 @@ fn removed_entry_is_not_visible_during_eviction() {
     assert!(!kernel.contains_key(&removed));
     assert!(kernel.get(&removed).is_none());
     assert!(kernel.get(&kept).is_some());
+}
+
+fn new_pausable_kernel(tmpdir: &tempfile::TempDir) -> Arc<HeaderMapKernel<PausableBackend>> {
+    Arc::new(HeaderMapKernel::new(
+        Some(tmpdir.path()),
+        0,
+        Arc::new(AtomicBool::new(false)),
+    ))
+}
+
+// Moves the only entry to the backend, and arranges for it to be promoted by another `get`
+// right after the next memory miss, when the reader checks whether the backend is empty.
+fn promote_last_entry_after_memory_miss(kernel: &Arc<HeaderMapKernel<PausableBackend>>) -> Byte32 {
+    let view = new_view(0, 0);
+    let hash = view.hash();
+    kernel.insert(view);
+    kernel.limit_memory();
+    assert!(!kernel.memory.contains_key(&hash));
+    assert_eq!(kernel.backend.inner.len(), 1);
+
+    let promoter = Arc::downgrade(kernel);
+    let promoted = hash.clone();
+    *kernel.backend.before_len.lock() = Some(Box::new(move || {
+        let kernel = Weak::upgrade(&promoter).unwrap();
+        // promote it from another thread while the reader is paused
+        thread::spawn(move || assert!(kernel.get(&promoted).is_some()))
+            .join()
+            .unwrap();
+    }));
+    hash
+}
+
+#[test]
+fn get_finds_last_entry_promoted_after_memory_miss() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let kernel = new_pausable_kernel(&tmpdir);
+    let hash = promote_last_entry_after_memory_miss(&kernel);
+
+    assert!(kernel.get(&hash).is_some());
+    assert!(kernel.backend.before_len.lock().is_none());
+    assert!(kernel.backend.is_empty());
+}
+
+#[test]
+fn contains_key_finds_last_entry_promoted_after_memory_miss() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let kernel = new_pausable_kernel(&tmpdir);
+    let hash = promote_last_entry_after_memory_miss(&kernel);
+
+    assert!(kernel.contains_key(&hash));
+    assert!(kernel.backend.before_len.lock().is_none());
+    assert!(kernel.backend.is_empty());
 }
 
 #[test]
