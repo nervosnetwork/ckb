@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier, Weak};
 use std::thread;
 
+mod lookup;
+
 const THREADS: usize = 4;
 const ROUNDS: u64 = 500;
 
@@ -78,12 +80,19 @@ fn eviction_keeps_entry_replaced_in_memory() {
 
 type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
-// A sled backend that runs a hook once right after the next `insert_batch`, and one once
-// right before the next `len`
+fn run_hook(hook: &Hook) {
+    let action = hook.lock().take();
+    if let Some(action) = action {
+        action();
+    }
+}
+
 struct PausableBackend {
     inner: SledBackend,
     after_insert_batch: Hook,
     before_len: Hook,
+    before_contains: Hook,
+    after_backend_miss: Hook,
 }
 
 impl KeyValueBackend for PausableBackend {
@@ -95,19 +104,27 @@ impl KeyValueBackend for PausableBackend {
             inner: SledBackend::new(tmpdir),
             after_insert_batch: Mutex::new(None),
             before_len: Mutex::new(None),
+            before_contains: Mutex::new(None),
+            after_backend_miss: Mutex::new(None),
         }
     }
 
     fn len(&self) -> usize {
-        let hook = self.before_len.lock().take();
-        if let Some(hook) = hook {
-            hook();
+        run_hook(&self.before_len);
+        let len = self.inner.len();
+        if len == 0 {
+            run_hook(&self.after_backend_miss);
         }
-        self.inner.len()
+        len
     }
 
     fn contains_key(&self, key: &Byte32) -> bool {
-        self.inner.contains_key(key)
+        run_hook(&self.before_contains);
+        let found = self.inner.contains_key(key);
+        if !found {
+            run_hook(&self.after_backend_miss);
+        }
+        found
     }
 
     fn get(&self, key: &Byte32) -> Option<HeaderIndexView> {
@@ -120,10 +137,7 @@ impl KeyValueBackend for PausableBackend {
 
     fn insert_batch(&self, values: &[HeaderIndexView]) {
         self.inner.insert_batch(values);
-        let hook = self.after_insert_batch.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
+        run_hook(&self.after_insert_batch);
     }
 
     fn remove(&self, key: &Byte32) -> Option<HeaderIndexView> {
@@ -182,40 +196,54 @@ fn removed_entry_is_not_visible_during_eviction() {
 fn new_pausable_kernel(tmpdir: &tempfile::TempDir) -> Arc<HeaderMapKernel<PausableBackend>> {
     Arc::new(HeaderMapKernel::new(
         Some(tmpdir.path()),
-        0,
+        1,
         Arc::new(AtomicBool::new(false)),
     ))
 }
 
-// Moves the only entry to the backend, and arranges for it to be promoted by another `get`
-// right after the next memory miss, when the reader checks whether the backend is empty.
-fn promote_last_entry_after_memory_miss(kernel: &Arc<HeaderMapKernel<PausableBackend>>) -> Byte32 {
+// Let a competing get run first whenever the reader's locks permit it.
+fn promote_after_memory_miss(
+    kernel: &Arc<HeaderMapKernel<PausableBackend>>,
+    before_probe: &Hook,
+) -> (Byte32, impl FnOnce()) {
     let view = new_view(0, 0);
     let hash = view.hash();
     kernel.insert(view);
+    kernel.insert(new_view(2, 0)); // keep a newer header in the one-entry cache
     kernel.limit_memory();
     assert!(!kernel.memory.contains_key(&hash));
-    assert_eq!(kernel.backend.inner.len(), 1);
+    assert!(kernel.backend.inner.contains_key(&hash));
 
     let promoter = Arc::downgrade(kernel);
     let promoted = hash.clone();
-    *kernel.backend.before_len.lock() = Some(Box::new(move || {
+    let pending = Arc::new(Mutex::new(None));
+    let worker = Arc::clone(&pending);
+    *before_probe.lock() = Some(Box::new(move || {
         let kernel = Weak::upgrade(&promoter).unwrap();
-        // promote it from another thread while the reader is paused
-        thread::spawn(move || assert!(kernel.get(&promoted).is_some()))
-            .join()
-            .unwrap();
+        let can_promote = kernel.can_promote();
+        let promote = thread::spawn(move || assert!(kernel.get(&promoted).is_some()));
+        if can_promote {
+            promote.join().unwrap();
+        } else {
+            // The lookup holds a lock the promoter needs. Join after it returns.
+            *worker.lock() = Some(promote);
+        }
     }));
-    hash
+    (hash, move || {
+        if let Some(worker) = pending.lock().take() {
+            worker.join().unwrap();
+        }
+    })
 }
 
 #[test]
 fn get_finds_last_entry_promoted_after_memory_miss() {
     let tmpdir = tempfile::tempdir().unwrap();
     let kernel = new_pausable_kernel(&tmpdir);
-    let hash = promote_last_entry_after_memory_miss(&kernel);
+    let (hash, finish_promotion) = promote_after_memory_miss(&kernel, &kernel.backend.before_len);
 
     assert!(kernel.get(&hash).is_some());
+    finish_promotion();
     assert!(kernel.backend.before_len.lock().is_none());
     assert!(kernel.backend.is_empty());
 }
@@ -224,9 +252,10 @@ fn get_finds_last_entry_promoted_after_memory_miss() {
 fn contains_key_finds_last_entry_promoted_after_memory_miss() {
     let tmpdir = tempfile::tempdir().unwrap();
     let kernel = new_pausable_kernel(&tmpdir);
-    let hash = promote_last_entry_after_memory_miss(&kernel);
+    let (hash, finish_promotion) = promote_after_memory_miss(&kernel, &kernel.backend.before_len);
 
     assert!(kernel.contains_key(&hash));
+    finish_promotion();
     assert!(kernel.backend.before_len.lock().is_none());
     assert!(kernel.backend.is_empty());
 }

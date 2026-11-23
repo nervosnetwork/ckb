@@ -80,8 +80,20 @@ impl MemoryMap {
         self.0.read().len()
     }
 
+    /// Keep memory stable while checking the backend on a miss.
+    pub(super) fn on_miss<T>(&self, key: &Byte32, lookup: impl FnOnce() -> T) -> Option<T> {
+        let entries = self.0.read();
+        (!entries.contains_key(key)).then(lookup)
+    }
+
+    #[cfg(test)]
     pub(crate) fn contains_key(&self, key: &Byte32) -> bool {
         self.0.read().contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn can_write(&self) -> bool {
+        self.0.try_write().is_some()
     }
 
     pub(crate) fn get_refresh(&self, key: &Byte32) -> Option<HeaderIndexView> {

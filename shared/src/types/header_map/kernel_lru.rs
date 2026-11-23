@@ -93,33 +93,36 @@ where
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn can_promote(&self) -> bool {
+        self.promotion.try_lock().is_some() && self.memory.can_write()
+    }
+
     pub(crate) fn contains_key(&self, hash: &Byte32) -> bool {
         #[cfg(feature = "stats")]
         {
             self.stats().tick_primary_contain();
         }
-        if self.memory.contains_key(hash) {
+        let Some(backend_result) = self.memory.on_miss(hash, || {
+            (!self.backend.is_empty()).then(|| self.backend.contains_key(hash))
+        }) else {
             if let Some(metrics) = ckb_metrics::handle() {
                 metrics.ckb_header_map_memory_hit_miss_count.hit.inc()
             }
             return true;
-        }
+        };
         if let Some(metrics) = ckb_metrics::handle() {
             metrics.ckb_header_map_memory_hit_miss_count.miss.inc();
         }
 
-        if self.backend.is_empty() {
-            // A concurrent promotion of the last backend entry inserts it into memory before
-            // removing it from the backend, so re-check memory after seeing an empty backend.
-            return self.memory.contains_key(hash);
-        }
+        let Some(found) = backend_result else {
+            return false;
+        };
         #[cfg(feature = "stats")]
         {
             self.stats().tick_backend_contain();
         }
-        // A concurrent promotion inserts into memory before removing from backend,
-        // so re-check memory if the backend misses.
-        self.backend.contains_key(hash) || self.memory.contains_key(hash)
+        found
     }
 
     pub(crate) fn get(&self, hash: &Byte32) -> Option<HeaderIndexView> {
@@ -138,24 +141,20 @@ where
             metrics.ckb_header_map_memory_hit_miss_count.miss.inc();
         }
 
-        if self.backend.is_empty() {
-            // Same as in `contains_key`: the last backend entry may have been promoted
-            // after the memory miss above.
-            return self.memory.get_refresh(hash);
-        }
-
         let _guard = self.promotion.lock();
         // Another thread may have promoted this entry while we were waiting for the lock.
         if let Some(view) = self.memory.get_refresh(hash) {
             return Some(view);
+        }
+        if self.backend.is_empty() {
+            return None;
         }
         let view = self.backend.get(hash)?;
         #[cfg(feature = "stats")]
         {
             self.stats().tick_primary_insert();
         }
-        // Insert into memory before removing from backend, so lock-free readers
-        // (e.g. `contains_key`) always find the entry in at least one storage.
+        // Publish the memory copy before removing the backend copy.
         self.memory.insert(view.clone());
         #[cfg(feature = "stats")]
         {
