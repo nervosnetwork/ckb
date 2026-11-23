@@ -891,11 +891,6 @@ impl TxPoolService {
             // notice: readd_detached_tx don't update cache
             self.readd_detached_tx(&mut tx_pool, retain, fetched_cache)
                 .await;
-            if mine_mode && !detached_headers.is_empty() {
-                // The detached transactions are back in the pool now, so the inputs of the
-                // remaining entries can be resolved against the new chain.
-                recheck_entries_after_reorg(&mut tx_pool, &self.callbacks);
-            }
             tx_pool.limit_size(&self.callbacks);
         }
 
@@ -1087,7 +1082,7 @@ fn readd_entry(
     Ok(())
 }
 
-pub(crate) fn _update_tx_pool_for_reorg(
+fn _update_tx_pool_for_reorg(
     tx_pool: &mut TxPool,
     attached: &LinkedHashSet<TransactionView>,
     detached_headers: &HashSet<Byte32>,
@@ -1107,10 +1102,6 @@ pub(crate) fn _update_tx_pool_for_reorg(
     // pending ---> gap ----> proposed
     // try move gap to proposed
     if mine_mode {
-        // After a reorg, the inputs of an entry may have been detached and not yet re-added to
-        // the pool, so the entries are verified by `recheck_entries_after_reorg` once the
-        // detached transactions are back.
-        let is_reorg = !detached_headers.is_empty();
         let mut proposals = Vec::new();
         let mut gaps = Vec::new();
 
@@ -1132,18 +1123,6 @@ pub(crate) fn _update_tx_pool_for_reorg(
         }
 
         for (id, entry) in proposals {
-            if tx_pool.pool_map.get_by_id(&id).is_none()
-                || (!is_reorg
-                    && !verify_time_relative_or_reject(
-                        tx_pool,
-                        &snapshot,
-                        &entry,
-                        Status::Proposed,
-                        callbacks,
-                    ))
-            {
-                continue;
-            }
             debug!("begin to proposed: {:x}", id);
             if let Err(e) = tx_pool.proposed_rtx(&id) {
                 debug!(
@@ -1158,18 +1137,6 @@ pub(crate) fn _update_tx_pool_for_reorg(
         }
 
         for (id, entry) in gaps {
-            if tx_pool.pool_map.get_by_id(&id).is_none()
-                || (!is_reorg
-                    && !verify_time_relative_or_reject(
-                        tx_pool,
-                        &snapshot,
-                        &entry,
-                        Status::Gap,
-                        callbacks,
-                    ))
-            {
-                continue;
-            }
             debug!("begin to gap: {:x}", id);
             if let Err(e) = tx_pool.gap_rtx(&id) {
                 debug!(
@@ -1184,82 +1151,4 @@ pub(crate) fn _update_tx_pool_for_reorg(
 
     // Remove expired transaction from pending
     tx_pool.remove_expired(callbacks);
-}
-
-// After a reorg, verify every entry that can be packaged into a block template (Gap and
-// Proposed) again under the new chain. This must run after the detached transactions are
-// re-added to the pool, so the inputs they provide can be resolved.
-pub(crate) fn recheck_entries_after_reorg(tx_pool: &mut TxPool, callbacks: &Callbacks) {
-    let snapshot = tx_pool.cloned_snapshot();
-    let entries: Vec<_> = [Status::Gap, Status::Proposed]
-        .iter()
-        .flat_map(|status| {
-            tx_pool
-                .pool_map
-                .entries
-                .get_by_status(status)
-                .into_iter()
-                .map(|entry| (entry.inner.clone(), entry.status))
-        })
-        .collect();
-    for (entry, status) in entries {
-        // skip entries already removed as descendants of a rejected one
-        if tx_pool
-            .pool_map
-            .get_by_id(&entry.proposal_short_id())
-            .is_some()
-        {
-            let _ = verify_time_relative_or_reject(tx_pool, &snapshot, &entry, status, callbacks);
-        }
-    }
-}
-
-// The inputs of an entry, and the time relative constraints (`since` and cellbase maturity)
-// that depend on where they were committed, are resolved and verified against the chain state
-// when it enters the pool. The chain may have changed since: after a reorg, an input may have
-// been committed again in a different block, and an input provided by a pool transaction may
-// have been committed since. Resolve the entry again against the current chain and pool, verify
-// the constraints with the result, and store it for the block assembler, otherwise it may
-// package an immature transaction into an invalid block template.
-// Returns false if the entry and its descendants are rejected and removed from the pool.
-fn verify_time_relative_or_reject(
-    tx_pool: &mut TxPool,
-    snapshot: &Arc<Snapshot>,
-    entry: &TxEntry,
-    status: Status,
-    callbacks: &Callbacks,
-) -> bool {
-    let tx_env = status.with_env(snapshot.tip_header());
-    // The entry spends its own inputs in the pool, so ignore the pool spenders while resolving
-    // them. The chain state still reports inputs spent by committed transactions as unknown.
-    let result = tx_pool
-        .resolve_tx_from_pool(entry.transaction().clone(), true)
-        .and_then(|rtx| {
-            time_relative_verify(Arc::clone(snapshot), Arc::clone(&rtx), tx_env).map(|_| rtx)
-        });
-    match result {
-        Ok(rtx) => {
-            tx_pool.pool_map.update_rtx(&entry.proposal_short_id(), rtx);
-            true
-        }
-        Err(reject) => {
-            let tx_hash = entry.transaction().hash();
-            debug!(
-                "time relative verify failed for tx {} as {:?}, reason: {}",
-                tx_hash, status, reject
-            );
-            let removed = tx_pool
-                .pool_map
-                .remove_entry_and_descendants(&entry.proposal_short_id());
-            for removed_entry in removed {
-                let reject = if removed_entry.transaction().hash() == tx_hash {
-                    reject.clone()
-                } else {
-                    Reject::Invalidated(format!("invalidated by tx {tx_hash}"))
-                };
-                callbacks.call_reject(tx_pool, &removed_entry, reject);
-            }
-            false
-        }
-    }
 }

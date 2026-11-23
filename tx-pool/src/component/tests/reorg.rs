@@ -1,9 +1,8 @@
-use crate::callback::Callbacks;
+use crate::block_assembler::BlockAssembler;
 use crate::component::entry::TxEntry;
 use crate::component::pool_map::Status;
 use crate::component::tests::util::{MOCK_CYCLES, MOCK_FEE, MOCK_SIZE, build_tx};
 use crate::pool::TxPool;
-use crate::process::{_update_tx_pool_for_reorg, recheck_entries_after_reorg};
 use ckb_app_config::TxPoolConfig;
 use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_db::RocksDB;
@@ -15,20 +14,22 @@ use ckb_types::{
     U256,
     bytes::Bytes,
     core::{
-        BlockBuilder, BlockNumber, BlockView, Capacity, EpochNumberWithFraction, FeeRate,
+        BlockBuilder, BlockNumber, BlockView, Capacity, EpochExt, EpochNumberWithFraction, FeeRate,
         HeaderBuilder, HeaderView, TransactionBuilder, TransactionInfo, TransactionView,
         cell::{CellMetaBuilder, ResolvedTransaction},
     },
     packed::{self, Byte32, CellInput, CellOutput, OutPoint, ProposalShortId},
     prelude::*,
 };
-use ckb_util::LinkedHashSet;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tempfile::TempDir;
 
+const EPOCH_LENGTH: BlockNumber = 1000;
 // A relative `since` measured in blocks
 const RELATIVE_BLOCKS_SINCE_FLAG: u64 = 0x8000_0000_0000_0000;
+// An absolute `since` measured in epochs
+const ABSOLUTE_EPOCH_SINCE_FLAG: u64 = 0x2000_0000_0000_0000;
 
 fn tx_pool_config() -> TxPoolConfig {
     TxPoolConfig {
@@ -46,7 +47,7 @@ fn tx_pool_config() -> TxPoolConfig {
     }
 }
 
-// A transaction with `outputs` live cells, committed at `block_number` in the test chain
+// A transaction with `outputs` live cells
 fn funding_tx(outputs: usize) -> TransactionView {
     TransactionBuilder::default()
         .input(CellInput::new(OutPoint::new(Byte32::zero(), 0), 0))
@@ -59,10 +60,19 @@ fn funding_tx(outputs: usize) -> TransactionView {
         .build()
 }
 
+// Block `number` is in epoch `number / EPOCH_LENGTH`
+fn epoch_of(number: BlockNumber) -> EpochExt {
+    EpochExt::new_builder()
+        .number(number / EPOCH_LENGTH)
+        .start_number(number / EPOCH_LENGTH * EPOCH_LENGTH)
+        .length(EPOCH_LENGTH)
+        .build()
+}
+
 fn header(number: BlockNumber) -> HeaderView {
     HeaderBuilder::default()
         .number(number)
-        .epoch(EpochNumberWithFraction::new(0, number, 1000))
+        .epoch(epoch_of(number).number_with_fraction(number))
         .build()
 }
 
@@ -98,18 +108,14 @@ impl TestChain {
         }
     }
 
-    fn snapshot(
-        &self,
-        gap: HashSet<ProposalShortId>,
-        proposed: HashSet<ProposalShortId>,
-    ) -> Arc<Snapshot> {
+    fn snapshot(&self, proposed: HashSet<ProposalShortId>) -> Arc<Snapshot> {
         let consensus = Arc::new(ConsensusBuilder::default().build());
         Arc::new(Snapshot::new(
             header(self.tip),
             U256::zero(),
             Default::default(),
             self.store.get_snapshot(),
-            ProposalView::new(gap, proposed),
+            ProposalView::new(HashSet::new(), proposed),
             consensus,
         ))
     }
@@ -130,7 +136,7 @@ impl TestChain {
         .out_point(OutPoint::new(funding.hash(), index))
         .transaction_info(TransactionInfo::new(
             funding_number,
-            EpochNumberWithFraction::new(0, 0, 1),
+            epoch_of(funding_number).number_with_fraction(funding_number),
             Byte32::zero(),
             1,
         ))
@@ -162,42 +168,32 @@ fn entry(tx: TransactionView) -> TxEntry {
     TxEntry::dummy_resolve(tx, MOCK_CYCLES, MOCK_FEE, MOCK_SIZE)
 }
 
-fn reject_recorder() -> (Callbacks, Arc<Mutex<Vec<Byte32>>>) {
-    let rejected = Arc::new(Mutex::new(Vec::new()));
-    let mut callbacks = Callbacks::new();
-    let recorder = Arc::clone(&rejected);
-    callbacks.register_reject(Box::new(move |_, entry, _| {
-        recorder.lock().unwrap().push(entry.transaction().hash());
-    }));
-    (callbacks, rejected)
+// Prepare the txs of a block template on top of the tip of `snapshot`, and return the hashes of
+// the packaged and the skipped txs
+fn prepare_txs(snapshot: &Arc<Snapshot>, entries: Vec<TxEntry>) -> (Vec<Byte32>, Vec<Byte32>) {
+    let candidate_number = snapshot.tip_number() + 1;
+    let (checked, failed) =
+        BlockAssembler::prepare_txs(snapshot, &epoch_of(candidate_number), entries.clone());
+    let checked = checked.iter().map(|e| e.transaction().hash()).collect();
+    let failed = failed
+        .iter()
+        .map(|(id, _)| {
+            entries
+                .iter()
+                .find(|e| &e.proposal_short_id() == id)
+                .unwrap()
+                .transaction()
+                .hash()
+        })
+        .collect();
+    (checked, failed)
 }
 
-fn update(tx_pool: &mut TxPool, snapshot: Arc<Snapshot>, reorg: bool, callbacks: &Callbacks) {
-    let detached_headers = if reorg {
-        HashSet::from([Byte32::zero()])
-    } else {
-        HashSet::new()
-    };
-    _update_tx_pool_for_reorg(
-        tx_pool,
-        &LinkedHashSet::default(),
-        &detached_headers,
-        HashSet::new(),
-        snapshot,
-        callbacks,
-        true,
-    );
-    if reorg {
-        // `update_tx_pool_for_reorg` re-adds the detached transactions in between
-        recheck_entries_after_reorg(tx_pool, callbacks);
-    }
-}
-
+// A tx whose `since` is not satisfied in the next block is left out of the template, together with
+// its descendants, and all of them stay in the pool. They are packaged once the tx is mature.
 #[test]
-fn test_reject_immature_since_tx_instead_of_promoting_to_proposed() {
-    // the tip is the genesis block, so the earliest block to commit a proposed tx is 1
+fn test_prepare_txs_skips_immature_tx_and_its_descendants() {
     let funding = funding_tx(2);
-    let chain = TestChain::new(&funding, 0, 0);
     let immature = spend_with_since(&funding, 1, 10);
     let mature = spend_with_since(&funding, 0, 1);
     let child = build_tx(vec![(&immature.hash(), 0)], 1);
@@ -206,187 +202,117 @@ fn test_reject_immature_since_tx_instead_of_promoting_to_proposed() {
         mature.proposal_short_id(),
         child.proposal_short_id(),
     ]);
-    let snapshot = chain.snapshot(HashSet::new(), proposed);
+
+    // the next block is 1
+    let chain = TestChain::new(&funding, 0, 0);
+    let snapshot = chain.snapshot(proposed.clone());
     let mut tx_pool = TxPool::new(tx_pool_config(), Arc::clone(&snapshot));
     for tx in [&immature, &mature, &child] {
-        tx_pool.add_pending(entry(tx.clone())).unwrap();
-    }
-
-    let (callbacks, rejected) = reject_recorder();
-    update(&mut tx_pool, snapshot, false, &callbacks);
-
-    assert!(
-        tx_pool
-            .get_pool_entry(&immature.proposal_short_id())
-            .is_none()
-    );
-    assert!(tx_pool.get_pool_entry(&child.proposal_short_id()).is_none());
-    assert_eq!(
-        tx_pool
-            .get_pool_entry(&mature.proposal_short_id())
-            .unwrap()
-            .status,
-        Status::Proposed
-    );
-    let rejected = rejected.lock().unwrap();
-    assert_eq!(rejected.len(), 2);
-    assert!(rejected.contains(&immature.hash()));
-    assert!(rejected.contains(&child.hash()));
-}
-
-#[test]
-fn test_reject_immature_since_tx_instead_of_promoting_to_gap() {
-    // the earliest block to commit a gap tx is 2
-    let funding = funding_tx(2);
-    let chain = TestChain::new(&funding, 0, 0);
-    let immature = spend_with_since(&funding, 1, 3);
-    let mature = spend_with_since(&funding, 0, 2);
-    let gap = HashSet::from([immature.proposal_short_id(), mature.proposal_short_id()]);
-    let snapshot = chain.snapshot(gap, HashSet::new());
-    let mut tx_pool = TxPool::new(tx_pool_config(), Arc::clone(&snapshot));
-    for tx in [&immature, &mature] {
-        tx_pool.add_pending(entry(tx.clone())).unwrap();
-    }
-
-    let (callbacks, rejected) = reject_recorder();
-    update(&mut tx_pool, snapshot, false, &callbacks);
-
-    assert!(
-        tx_pool
-            .get_pool_entry(&immature.proposal_short_id())
-            .is_none()
-    );
-    assert_eq!(
-        tx_pool
-            .get_pool_entry(&mature.proposal_short_id())
-            .unwrap()
-            .status,
-        Status::Gap
-    );
-    assert_eq!(*rejected.lock().unwrap(), vec![immature.hash()]);
-}
-
-#[test]
-fn test_recheck_proposed_tx_after_reorg() {
-    let funding = funding_tx(2);
-    let chain = TestChain::new(&funding, 0, 0);
-    let immature = spend_with_since(&funding, 1, 10);
-    let mature = spend_with_since(&funding, 0, 1);
-    let proposed = HashSet::from([immature.proposal_short_id(), mature.proposal_short_id()]);
-    let snapshot = chain.snapshot(HashSet::new(), proposed);
-
-    // without reorg, the status of proposed entries won't be changed and they are not re-verified
-    let mut tx_pool = TxPool::new(tx_pool_config(), Arc::clone(&snapshot));
-    for tx in [&immature, &mature] {
         tx_pool.add_proposed(entry(tx.clone())).unwrap();
     }
-    let (callbacks, rejected) = reject_recorder();
-    update(&mut tx_pool, Arc::clone(&snapshot), false, &callbacks);
-    assert!(
-        tx_pool
-            .get_pool_entry(&immature.proposal_short_id())
-            .is_some()
-    );
-    assert!(rejected.lock().unwrap().is_empty());
+    let (entries, _, _) = tx_pool.package_txs(u64::MAX, usize::MAX);
+    assert_eq!(entries.len(), 3);
+    let (checked, failed) = prepare_txs(&snapshot, entries);
+    assert_eq!(checked, vec![mature.hash()]);
+    assert_eq!(failed.len(), 2);
+    assert!(failed.contains(&immature.hash()));
+    assert!(failed.contains(&child.hash()));
+    for tx in [&immature, &mature, &child] {
+        assert_eq!(
+            tx_pool
+                .get_pool_entry(&tx.proposal_short_id())
+                .unwrap()
+                .status,
+            Status::Proposed
+        );
+    }
 
-    // after reorg, proposed entries are re-verified under the new chain
-    update(&mut tx_pool, snapshot, true, &callbacks);
-    assert!(
-        tx_pool
-            .get_pool_entry(&immature.proposal_short_id())
-            .is_none()
-    );
-    assert_eq!(
-        tx_pool
-            .get_pool_entry(&mature.proposal_short_id())
-            .unwrap()
-            .status,
-        Status::Proposed
-    );
-    assert_eq!(*rejected.lock().unwrap(), vec![immature.hash()]);
+    // the next block is 10, the child spends the output of `immature` in the same block
+    let chain = TestChain::new(&funding, 0, 9);
+    let snapshot = chain.snapshot(proposed);
+    let entries = [&immature, &mature, &child]
+        .into_iter()
+        .map(|tx| entry(tx.clone()))
+        .collect();
+    let (checked, failed) = prepare_txs(&snapshot, entries);
+    assert_eq!(checked, vec![immature.hash(), mature.hash(), child.hash()]);
+    assert!(failed.is_empty());
 }
 
-// The parent was committed at height 100 when the child entered the pool, and the reorg commits
+// The parent was committed at height 100 when the child entered the pool, and a reorg commits
 // the same parent again at height 101. The child has a relative `since` of 4 blocks, so it can
 // only be committed from block 105 on. The entry still has the inputs resolved at height 100,
 // which would allow it in block 104.
 #[test]
-fn test_recheck_after_reorg_uses_new_inclusion_height_of_inputs() {
+fn test_prepare_txs_uses_new_inclusion_height_of_inputs() {
     let funding = funding_tx(1);
     let child = spend_with_since(&funding, 0, RELATIVE_BLOCKS_SINCE_FLAG | 4);
     let proposed = HashSet::from([child.proposal_short_id()]);
 
     // the next block is 104
     let chain = TestChain::new(&funding, 101, 103);
-    let snapshot = chain.snapshot(HashSet::new(), proposed.clone());
-    let mut tx_pool = TxPool::new(tx_pool_config(), Arc::clone(&snapshot));
-    tx_pool
-        .add_proposed(chain.entry_resolved_at(child.clone(), 0, 100))
-        .unwrap();
-    let (callbacks, rejected) = reject_recorder();
-    update(&mut tx_pool, snapshot, true, &callbacks);
-    assert!(tx_pool.get_pool_entry(&child.proposal_short_id()).is_none());
-    assert_eq!(*rejected.lock().unwrap(), vec![child.hash()]);
+    let snapshot = chain.snapshot(proposed.clone());
+    let (checked, failed) = prepare_txs(
+        &snapshot,
+        vec![chain.entry_resolved_at(child.clone(), 0, 100)],
+    );
+    assert!(checked.is_empty());
+    assert_eq!(failed, vec![child.hash()]);
 
-    // the next block is 105, the entry is kept with the inputs resolved under the new chain
+    // the next block is 105, the entry is packaged with the inputs resolved under the new chain
     let chain = TestChain::new(&funding, 101, 104);
-    let snapshot = chain.snapshot(HashSet::new(), proposed);
-    let mut tx_pool = TxPool::new(tx_pool_config(), Arc::clone(&snapshot));
-    tx_pool
-        .add_proposed(chain.entry_resolved_at(child.clone(), 0, 100))
-        .unwrap();
-    let (callbacks, rejected) = reject_recorder();
-    update(&mut tx_pool, snapshot, true, &callbacks);
-    let entry = tx_pool.get_pool_entry(&child.proposal_short_id()).unwrap();
-    assert_eq!(entry.status, Status::Proposed);
-    let info = entry.inner.rtx.resolved_inputs[0]
+    let snapshot = chain.snapshot(proposed);
+    let (checked, _) = BlockAssembler::prepare_txs(
+        &snapshot,
+        &epoch_of(105),
+        vec![chain.entry_resolved_at(child.clone(), 0, 100)],
+    );
+    assert_eq!(checked.len(), 1);
+    let info = checked[0].rtx.resolved_inputs[0]
         .transaction_info
         .as_ref()
         .unwrap();
     assert_eq!(info.block_number, 101);
     assert_eq!(info.block_hash, chain.funding_block.hash());
-    assert!(rejected.lock().unwrap().is_empty());
 }
 
-// The inputs of an entry may come from a transaction detached by the reorg, which is only
-// re-added to the pool after the entries are updated, so the entry is verified after that.
+// The tip is the last block of an epoch, so the next block is the first block of the next epoch.
+// A tx which can only be committed from the next epoch on is packaged into that block.
 #[test]
-fn test_recheck_after_reorg_resolves_inputs_from_readded_txs() {
+fn test_prepare_txs_checks_since_against_epoch_of_next_block() {
     let funding = funding_tx(1);
+    let since = ABSOLUTE_EPOCH_SINCE_FLAG | EpochNumberWithFraction::new(1, 0, 1).full_value();
+    let tx = spend_with_since(&funding, 0, since);
+    let proposed = HashSet::from([tx.proposal_short_id()]);
+
+    // the next block is the last block of epoch 0
+    let chain = TestChain::new(&funding, 0, EPOCH_LENGTH - 2);
+    let snapshot = chain.snapshot(proposed.clone());
+    let (checked, failed) = prepare_txs(&snapshot, vec![entry(tx.clone())]);
+    assert!(checked.is_empty());
+    assert_eq!(failed, vec![tx.hash()]);
+
+    // the next block is the first block of epoch 1
+    let chain = TestChain::new(&funding, 0, EPOCH_LENGTH - 1);
+    let snapshot = chain.snapshot(proposed);
+    let (checked, failed) = prepare_txs(&snapshot, vec![entry(tx.clone())]);
+    assert_eq!(checked, vec![tx.hash()]);
+    assert!(failed.is_empty());
+}
+
+// The inputs of a skipped tx are not spent by the template, so a later tx spending the same
+// inputs, e.g. a replacement, can still be packaged.
+#[test]
+fn test_prepare_txs_releases_inputs_of_skipped_tx() {
+    let funding = funding_tx(1);
+    let immature = spend_with_since(&funding, 0, 10);
+    let other = spend_with_since(&funding, 0, 1);
     let chain = TestChain::new(&funding, 0, 0);
-    // `parent` was committed in a detached block and is not in the new chain
-    let parent = spend_with_since(&funding, 0, 0);
-    let child = build_tx(vec![(&parent.hash(), 0)], 1);
-    let gap = HashSet::from([child.proposal_short_id()]);
-    let snapshot = chain.snapshot(gap, HashSet::new());
-    let mut tx_pool = TxPool::new(tx_pool_config(), Arc::clone(&snapshot));
-    tx_pool.add_pending(entry(child.clone())).unwrap();
-
-    let (callbacks, rejected) = reject_recorder();
-    _update_tx_pool_for_reorg(
-        &mut tx_pool,
-        &LinkedHashSet::default(),
-        &HashSet::from([Byte32::zero()]),
-        HashSet::new(),
-        snapshot,
-        &callbacks,
-        true,
+    let snapshot = chain.snapshot(HashSet::new());
+    let (checked, failed) = prepare_txs(
+        &snapshot,
+        vec![entry(immature.clone()), entry(other.clone())],
     );
-    // what `readd_detached_tx` does
-    tx_pool.add_pending(entry(parent.clone())).unwrap();
-    recheck_entries_after_reorg(&mut tx_pool, &callbacks);
-
-    assert_eq!(
-        tx_pool
-            .get_pool_entry(&child.proposal_short_id())
-            .unwrap()
-            .status,
-        Status::Gap
-    );
-    assert!(
-        tx_pool
-            .get_pool_entry(&parent.proposal_short_id())
-            .is_some()
-    );
-    assert!(rejected.lock().unwrap().is_empty());
+    assert_eq!(checked, vec![other.hash()]);
+    assert_eq!(failed, vec![immature.hash()]);
 }
