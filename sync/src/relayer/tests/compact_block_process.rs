@@ -5,7 +5,7 @@ use crate::relayer::tests::helper::{
 use crate::types::PendingCompactBlock;
 use crate::{Status, StatusCode};
 use ckb_chain::ChainServiceScope;
-use ckb_network::{PeerIndex, SupportProtocols};
+use ckb_network::{CKBProtocolContext, PeerIndex, SupportProtocols};
 use ckb_shared::ChainServicesBuilder;
 use ckb_shared::block_status::BlockStatus;
 use ckb_store::ChainStore;
@@ -1101,6 +1101,12 @@ fn test_compact_block_with_missing_ancestor_is_recoverable() {
 
     let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
     let peer_index: PeerIndex = 100.into();
+    let active_chain = sync_shared.active_chain();
+    let nc_trait: Arc<dyn CKBProtocolContext + Sync> = nc.clone();
+    active_chain.send_getheaders_to_peer(&nc_trait, peer_index, (&tip).into());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(nc.sent_messages_len(), 1);
+
     let compact_block_process = CompactBlockProcess::new(
         compact_block.as_reader(),
         &relayer,
@@ -1122,9 +1128,8 @@ fn test_compact_block_with_missing_ancestor_is_recoverable() {
             .contains(BlockStatus::BLOCK_INVALID)
     );
 
-    // The compact block itself is not kept, so the node has to ask for headers to fill the gap;
-    // otherwise processing stops here until something else re-announces the block.
-    let active_chain = sync_shared.active_chain();
+    // The compact block itself is not kept. A previous GetHeaders request must not suppress the
+    // recovery request for this missing ancestor.
     let locator_hash = active_chain.get_locator((&active_chain.tip_header()).into());
     let content = packed::GetHeaders::new_builder()
         .block_locator_hashes(locator_hash)
@@ -1136,4 +1141,18 @@ fn test_compact_block_with_missing_ancestor_is_recoverable() {
         .as_bytes();
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(nc.has_sent(SupportProtocols::Sync.protocol_id(), peer_index, data));
+    assert_eq!(nc.sent_messages_len(), 2);
+
+    let repeated = CompactBlockProcess::new(
+        compact_block.as_reader(),
+        &relayer,
+        Arc::<MockProtocolContext>::clone(&nc),
+        peer_index,
+    );
+    assert_eq!(
+        rt.block_on(repeated.execute()),
+        StatusCode::CompactBlockRequiresParent.into()
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(nc.sent_messages_len(), 2);
 }

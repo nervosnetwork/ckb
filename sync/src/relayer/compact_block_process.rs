@@ -369,7 +369,7 @@ async fn contextual_check(
                 peer,
                 err,
             );
-            active_chain.send_getheaders_to_peer(nc, peer, (&tip).into());
+            active_chain.send_getheaders_to_peer_for_missing_ancestor(nc, peer, (&tip).into());
             return StatusCode::CompactBlockRequiresParent
                 .with_context(format!("{block_hash} ancestor header is missing: {err}"));
         }
