@@ -28,6 +28,16 @@ const ADDRS_COUNT_LIMIT: usize = 24;
 const TIMEOUT: u64 = 5 * 60 * 1000; // 5 minutes
 const FORWARD_RATE_LIMIT_INTERVAL: u64 = 1000;
 pub(super) const MAX_FORWARD_RATE_LIMITER_KEYS: usize = 4096;
+// The `pending_delivered` map is keyed by the message-controlled `from` peer id, so without a
+// global cap a connected peer could rotate `from` ids (each carrying up to `ADDRS_COUNT_LIMIT`
+// addresses) to grow it without bound during the retention window. Bound both the entry count
+// and the retained address bytes.
+const MAX_PENDING_DELIVERED_ENTRIES: usize = 1024;
+const MAX_PENDING_DELIVERED_BYTES: usize = 8 * 1024 * 1024; // 8 MB
+// A single relay peer can only take a share of the entries and of the retained bytes, so it
+// cannot keep requests relayed by other peers out of the store.
+const MAX_PENDING_DELIVERED_ENTRIES_PER_RELAY: usize = MAX_PENDING_DELIVERED_ENTRIES / 16;
+const MAX_PENDING_DELIVERED_BYTES_PER_RELAY: usize = MAX_PENDING_DELIVERED_BYTES / 16;
 
 fn elapsed_millis(now: u64, timestamp: u64) -> u64 {
     now.saturating_sub(timestamp)
@@ -85,6 +95,164 @@ impl ForwardRateLimiter {
     }
 }
 
+/// Bounded store of pending NAT-traversal delivery state.
+///
+/// Entries are keyed by the message-controlled `from` peer id, so without a
+/// global cap a connected peer could rotate `from` ids to grow the map without
+/// limit. Both the entry count and the retained address bytes are bounded, and
+/// each entry is charged to the authenticated peer id of the relay that
+/// delivered the request, which can only hold `max_entries_per_relay` entries
+/// and `max_bytes_per_relay` bytes.
+///
+/// The share is tied to the peer id rather than to the session, so a relay
+/// that reconnects keeps its old share instead of getting a fresh one, and
+/// the entries stay until they expire. They are still needed after a
+/// reconnect: `ConnectionSync` is forwarded by peer id, so it can reach this
+/// node through the new session of the same relay.
+struct PendingDelivered {
+    entries: HashMap<PeerId, (PendingDeliveredInfo, PeerId)>,
+    relay_usage: HashMap<PeerId, RelayUsage>,
+    retained_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    max_entries_per_relay: usize,
+    max_bytes_per_relay: usize,
+}
+
+#[derive(Default, Clone, Copy)]
+struct RelayUsage {
+    entries: usize,
+    bytes: usize,
+}
+
+impl PendingDelivered {
+    fn new(
+        max_entries: usize,
+        max_bytes: usize,
+        max_entries_per_relay: usize,
+        max_bytes_per_relay: usize,
+    ) -> Self {
+        Self {
+            entries: HashMap::new(),
+            relay_usage: HashMap::new(),
+            retained_bytes: 0,
+            max_entries,
+            max_bytes,
+            max_entries_per_relay,
+            max_bytes_per_relay,
+        }
+    }
+
+    fn addrs_bytes(addrs: &[Multiaddr]) -> usize {
+        addrs.iter().map(|addr| addr.as_ref().len()).sum()
+    }
+
+    fn get(&self, key: &PeerId) -> Option<&PendingDeliveredInfo> {
+        self.entries.get(key).map(|(info, _)| info)
+    }
+
+    fn relay_usage(&self, relay: &PeerId) -> RelayUsage {
+        self.relay_usage.get(relay).copied().unwrap_or_default()
+    }
+
+    fn charge_relay(&mut self, relay: PeerId, bytes: usize) {
+        let usage = self.relay_usage.entry(relay).or_default();
+        usage.entries += 1;
+        usage.bytes += bytes;
+    }
+
+    fn release_relay(&mut self, relay: &PeerId, bytes: usize) {
+        if let Some(usage) = self.relay_usage.get_mut(relay) {
+            usage.entries = usage.entries.saturating_sub(1);
+            usage.bytes = usage.bytes.saturating_sub(bytes);
+            if usage.entries == 0 {
+                self.relay_usage.remove(relay);
+            }
+        }
+    }
+
+    /// Insert a delivery entry for a request delivered by the authenticated
+    /// peer `relay`, enforcing the global entry-count, retained-byte and
+    /// per-relay caps. Returns `false` without changing anything when a cap
+    /// would otherwise be exceeded.
+    fn insert(&mut self, key: PeerId, relay: PeerId, addrs: Vec<Multiaddr>, now: u64) -> bool {
+        let new_bytes = Self::addrs_bytes(&addrs);
+        let old = self
+            .entries
+            .get(&key)
+            .map(|((addrs, _), old_relay)| (Self::addrs_bytes(addrs), old_relay.clone()));
+        let old_bytes = old.as_ref().map(|(bytes, _)| *bytes).unwrap_or(0);
+        let old_relay = old.map(|(_, relay)| relay);
+
+        if old_relay.is_none() && self.entries.len() >= self.max_entries {
+            return false;
+        }
+        // What the relay would hold after the insert, not counting the entry
+        // being replaced when it is already charged to this relay.
+        let mut usage = self.relay_usage(&relay);
+        if old_relay.as_ref() == Some(&relay) {
+            usage.bytes = usage.bytes.saturating_sub(old_bytes);
+        } else {
+            usage.entries += 1;
+        }
+        if usage.entries > self.max_entries_per_relay
+            || usage.bytes.saturating_add(new_bytes) > self.max_bytes_per_relay
+        {
+            return false;
+        }
+        if self.retained_bytes.saturating_sub(old_bytes) + new_bytes > self.max_bytes {
+            return false;
+        }
+
+        self.retained_bytes = self.retained_bytes.saturating_sub(old_bytes) + new_bytes;
+        if let Some(old_relay) = old_relay {
+            self.release_relay(&old_relay, old_bytes);
+        }
+        self.charge_relay(relay.clone(), new_bytes);
+        self.entries.insert(key, ((addrs, now), relay));
+        true
+    }
+
+    fn remove(&mut self, key: &PeerId) {
+        if let Some(((addrs, _), relay)) = self.entries.remove(key) {
+            let bytes = Self::addrs_bytes(&addrs);
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            self.release_relay(&relay, bytes);
+        }
+    }
+
+    /// Drop entries older than `timeout`, keeping the byte and relay counters in sync.
+    fn retain_fresh(&mut self, now: u64, timeout: u64) {
+        let mut removed = Vec::new();
+        self.entries.retain(|_, ((addrs, timestamp), relay)| {
+            let expired = elapsed_millis(now, *timestamp) >= timeout;
+            if expired {
+                removed.push((relay.clone(), Self::addrs_bytes(addrs)));
+            }
+            !expired
+        });
+        for (relay, bytes) in removed {
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            self.release_relay(&relay, bytes);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &PeerId) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+}
+
 /// Hole Punching Protocol
 pub(crate) struct HolePunching {
     network_state: Arc<NetworkState>,
@@ -92,7 +260,7 @@ pub(crate) struct HolePunching {
     // Request timestamp recorded
     inflight_requests: HashMap<PeerId, u64>,
     // Delivered timestamp recorded
-    pending_delivered: HashMap<PeerId, PendingDeliveredInfo>,
+    pending_delivered: PendingDelivered,
     rate_limiter: RateLimiter<(PeerIndex, u32)>,
     forward_rate_limiter: ForwardRateLimiter,
 }
@@ -220,8 +388,7 @@ impl ServiceProtocol for HolePunching {
         let status = self.network_state.connection_status();
 
         let now = unix_time_as_millis();
-        self.pending_delivered
-            .retain(|_, (_, t)| elapsed_millis(now, *t) < TIMEOUT);
+        self.pending_delivered.retain_fresh(now, TIMEOUT);
         self.inflight_requests
             .retain(|_, t| elapsed_millis(now, *t) < TIMEOUT);
         self.cleanup_rate_limiters();
@@ -328,7 +495,12 @@ impl HolePunching {
                 bind_addr
             },
             network_state,
-            pending_delivered: HashMap::new(),
+            pending_delivered: PendingDelivered::new(
+                MAX_PENDING_DELIVERED_ENTRIES,
+                MAX_PENDING_DELIVERED_BYTES,
+                MAX_PENDING_DELIVERED_ENTRIES_PER_RELAY,
+                MAX_PENDING_DELIVERED_BYTES_PER_RELAY,
+            ),
             inflight_requests: HashMap::new(),
             rate_limiter,
             forward_rate_limiter,
@@ -382,11 +554,150 @@ impl HolePunching {
 
 #[cfg(test)]
 mod tests {
-    use super::elapsed_millis;
+    use super::{PendingDelivered, elapsed_millis};
+    use crate::PeerId;
+    use p2p::multiaddr::Multiaddr;
 
     #[test]
     fn elapsed_millis_saturates_when_clock_moves_backwards() {
         assert_eq!(elapsed_millis(100, 200), 0);
         assert_eq!(elapsed_millis(200, 100), 100);
+    }
+
+    fn one_addr() -> Vec<Multiaddr> {
+        vec!["/ip4/1.2.3.4/tcp/80".parse().unwrap()]
+    }
+
+    fn relays() -> (PeerId, PeerId) {
+        (PeerId::random(), PeerId::random())
+    }
+
+    #[test]
+    fn pending_delivered_bounds_entry_count() {
+        let (relay, other_relay) = relays();
+        let mut pending = PendingDelivered::new(2, usize::MAX, usize::MAX, usize::MAX);
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay, one_addr(), 0));
+        // A third distinct key exceeds the entry cap and is dropped.
+        assert!(!pending.insert(PeerId::random(), relay, one_addr(), 0));
+        assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn pending_delivered_updating_existing_key_is_not_rejected_by_entry_cap() {
+        let (relay, _) = relays();
+        let mut pending = PendingDelivered::new(1, usize::MAX, 1, usize::MAX);
+        let key = PeerId::random();
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        // Re-inserting an existing key does not count as a new entry.
+        assert!(pending.insert(key, relay, one_addr(), 1));
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn pending_delivered_bounds_retained_bytes() {
+        let (relay, _) = relays();
+        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/80".parse().unwrap();
+        let addr_bytes = addr.as_ref().len();
+        let mut pending = PendingDelivered::new(usize::MAX, addr_bytes, usize::MAX, usize::MAX);
+        assert!(pending.insert(PeerId::random(), relay.clone(), vec![addr.clone()], 0));
+        assert_eq!(pending.retained_bytes(), addr_bytes);
+        // Any further bytes would exceed the budget and are rejected.
+        assert!(!pending.insert(PeerId::random(), relay, vec![addr], 0));
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn pending_delivered_bounds_entries_per_relay() {
+        let (relay, other_relay) = relays();
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 2, usize::MAX);
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        // The relay used up its share, another relay is still admitted.
+        assert!(!pending.insert(PeerId::random(), relay, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay, one_addr(), 0));
+        assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn pending_delivered_bounds_bytes_per_relay() {
+        let (relay, other_relay) = relays();
+        let addr_bytes = PendingDelivered::addrs_bytes(&one_addr());
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, usize::MAX, 2 * addr_bytes);
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        // The relay used up its byte share, another relay is still admitted.
+        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay, one_addr(), 0));
+        assert_eq!(pending.len(), 3);
+
+        // Replacing an entry of the relay only counts the bytes of the new addresses.
+        let key = PeerId::random();
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, usize::MAX, 2 * addr_bytes);
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(
+            key.clone(),
+            relay.clone(),
+            [one_addr(), one_addr()].concat(),
+            1
+        ));
+        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 1));
+        assert!(pending.insert(key, relay.clone(), one_addr(), 2));
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 2));
+    }
+
+    #[test]
+    fn pending_delivered_moves_updated_key_to_the_new_relay() {
+        let (relay, other_relay) = relays();
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
+        let key = PeerId::random();
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        // The other relay is full, so it cannot take over the key.
+        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
+        assert!(!pending.insert(key.clone(), other_relay.clone(), one_addr(), 1));
+
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(key, other_relay, one_addr(), 1));
+        // The key is charged to the other relay now, so the first one has room again.
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 1));
+        assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn pending_delivered_remove_releases_the_relay_share() {
+        let (relay, _) = relays();
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
+        let key = PeerId::random();
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        pending.remove(&key);
+        assert_eq!(pending.len(), 0);
+        assert_eq!(pending.retained_bytes(), 0);
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 0));
+    }
+
+    #[test]
+    fn pending_delivered_retain_fresh_updates_counters() {
+        let (relay, other_relay) = relays();
+        let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
+        let fresh = PeerId::random();
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(fresh.clone(), other_relay, one_addr(), 100));
+        let total = pending.retained_bytes();
+        assert!(total > 0);
+
+        // Drop entries older than 50ms as of now=120; only the stale one is removed.
+        pending.retain_fresh(120, 50);
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&fresh));
+        assert_eq!(pending.retained_bytes(), total / 2);
+        // The expired entry no longer counts against its relay.
+        assert!(pending.insert(PeerId::random(), relay, one_addr(), 120));
+
+        // After everything expires the counters return to zero.
+        pending.retain_fresh(1_000, 50);
+        assert_eq!(pending.len(), 0);
+        assert_eq!(pending.retained_bytes(), 0);
+        assert!(pending.relay_usage.is_empty());
     }
 }
