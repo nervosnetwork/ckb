@@ -645,8 +645,10 @@ pub struct ScriptHashCache {
     pub inputs: Vec<CellScriptHashes>,
     /// Script hashes of outputs
     pub outputs: Vec<CellScriptHashes>,
-    /// Script hashes of resolved cell deps
-    pub cell_deps: Vec<CellScriptHashes>,
+    /// Script hashes of resolved cell deps. A cell can appear many times in
+    /// resolved cell deps (for example listed repeatedly in a dep group), all
+    /// its positions share one entry.
+    pub cell_deps: Vec<Arc<CellScriptHashes>>,
 }
 
 impl<DL> TxData<DL>
@@ -688,6 +690,11 @@ where
         // can reuse them instead of hashing the same scripts again.
         let mut script_hash_cache = ScriptHashCache::default();
 
+        // Resolving a transaction loads each out point once, so repeated cell
+        // deps share the same `CellOutput` buffer. Its address and length
+        // identify the entry, which also guarantees the contents are the same.
+        let mut cell_dep_entries: HashMap<(usize, usize), Arc<CellScriptHashes>> =
+            HashMap::default();
         let mut binaries_by_data_hash: HashMap<Byte32, (usize, LazyData)> = HashMap::default();
         let mut binaries_by_type_hash: HashMap<Byte32, Binaries> = HashMap::default();
         for (i, cell_meta) in resolved_cell_deps.iter().enumerate() {
@@ -697,20 +704,27 @@ where
             let lazy = LazyData::from_cell_meta(cell_meta);
             binaries_by_data_hash.insert(data_hash.to_owned(), (i, lazy.to_owned()));
 
-            let type_hash = cell_meta
-                .cell_output
-                .type_()
-                .to_opt()
-                .map(|t| t.calc_script_hash());
+            let output = cell_meta.cell_output.as_slice();
+            let entry = Arc::clone(
+                cell_dep_entries
+                    .entry((output.as_ptr() as usize, output.len()))
+                    .or_insert_with(|| {
+                        let type_hash = cell_meta
+                            .cell_output
+                            .type_()
+                            .to_opt()
+                            .map(|t| t.calc_script_hash());
+                        Arc::new(CellScriptHashes::default().with_type_hash(type_hash))
+                    }),
+            );
+            let type_hash = entry.type_hash(&cell_meta.cell_output);
             if let Some(type_hash) = &type_hash {
                 binaries_by_type_hash
                     .entry(type_hash.to_owned())
                     .and_modify(|bin| bin.merge(&data_hash))
                     .or_insert_with(|| Binaries::new(data_hash.to_owned(), i, lazy.to_owned()));
             }
-            script_hash_cache
-                .cell_deps
-                .push(CellScriptHashes::default().with_type_hash(type_hash));
+            script_hash_cache.cell_deps.push(entry);
         }
 
         let mut lock_groups = BTreeMap::default();

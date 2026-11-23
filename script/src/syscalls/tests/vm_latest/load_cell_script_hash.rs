@@ -311,11 +311,12 @@ fn test_load_cell_script_hash_served_from_cache() {
     let sentinel_type = Byte32::new([0xbb; 32]);
     let sg_data = update_tx_info(build_cached_sg_data(rtx), |tx_info| {
         let cache = &mut tx_info.script_hash_cache;
-        for entries in [&mut cache.inputs, &mut cache.outputs, &mut cache.cell_deps] {
-            entries[0] = CellScriptHashes::default()
-                .with_lock_hash(sentinel_lock.clone())
-                .with_type_hash(Some(sentinel_type.clone()));
-        }
+        let sentinel = CellScriptHashes::default()
+            .with_lock_hash(sentinel_lock.clone())
+            .with_type_hash(Some(sentinel_type.clone()));
+        cache.inputs[0] = sentinel.clone();
+        cache.outputs[0] = sentinel.clone();
+        cache.cell_deps[0] = Arc::new(sentinel);
     });
 
     for (source, index) in ALL_SOURCES.into_iter().filter(|(_, index)| *index == 0) {
@@ -324,4 +325,52 @@ fn test_load_cell_script_hash_served_from_cache() {
         let type_ = load_cell_by_field(&sg_data, source, index, CellField::TypeHash, 32);
         assert_eq!(type_.data, sentinel_type.as_slice(), "{source:?}");
     }
+}
+
+/// A cell listed many times in resolved cell deps (e.g. repeated in a dep
+/// group) shares one cache entry, so its scripts are hashed at most once.
+#[test]
+fn test_repeated_cell_dep_shares_script_hash_cache_entry() {
+    let rtx = build_rtx();
+    let repeated = rtx.resolved_cell_deps[0].clone();
+    let rtx = Arc::new(ResolvedTransaction {
+        resolved_cell_deps: vec![
+            repeated.clone(),
+            rtx.resolved_cell_deps[1].clone(),
+            repeated.clone(),
+            repeated,
+        ],
+        ..(*rtx).clone()
+    });
+    let sg_data = build_cached_sg_data(Arc::clone(&rtx));
+    let cache = &sg_data.tx_info.script_hash_cache;
+    assert_eq!(cache.cell_deps.len(), 4);
+    assert!(Arc::ptr_eq(&cache.cell_deps[0], &cache.cell_deps[2]));
+    assert!(Arc::ptr_eq(&cache.cell_deps[0], &cache.cell_deps[3]));
+    assert!(!Arc::ptr_eq(&cache.cell_deps[0], &cache.cell_deps[1]));
+
+    // Loading the lock hash through one position fills the entry for all of them.
+    let lock_hash = rtx.resolved_cell_deps[0].cell_output.calc_lock_hash();
+    let result = load_cell_by_field(
+        &sg_data,
+        Source::Transaction(SourceEntry::CellDep),
+        2,
+        CellField::LockHash,
+        32,
+    );
+    assert_eq!(result.data, lock_hash.as_slice());
+    assert_eq!(cache.cell_deps[3].cached_lock_hash(), Some(&lock_hash));
+    assert_eq!(cache.cell_deps[1].cached_lock_hash(), None);
+
+    // Cells with equal contents in separate buffers keep separate entries.
+    let rtx = Arc::new(ResolvedTransaction {
+        resolved_cell_deps: vec![
+            cell_with_scripts(large_script(3), None),
+            cell_with_scripts(large_script(3), None),
+        ],
+        ..(*rtx).clone()
+    });
+    let sg_data = build_cached_sg_data(rtx);
+    let cache = &sg_data.tx_info.script_hash_cache;
+    assert!(!Arc::ptr_eq(&cache.cell_deps[0], &cache.cell_deps[1]));
 }

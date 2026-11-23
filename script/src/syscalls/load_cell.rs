@@ -69,7 +69,7 @@ impl<DL: CellDataProvider + Clone> LoadCell<DL> {
             Source::Transaction(SourceEntry::CellDep) => self
                 .resolved_cell_deps()
                 .get(index)
-                .map(|cell| (cell, cache.cell_deps.get(index)))
+                .map(|cell| (cell, cache.cell_deps.get(index).map(AsRef::as_ref)))
                 .ok_or(INDEX_OUT_OF_BOUND),
             Source::Transaction(SourceEntry::HeaderDep) => Err(INDEX_OUT_OF_BOUND),
             Source::Group(SourceEntry::Input) => self
