@@ -36,7 +36,7 @@ use std::sync::{
 use std::{fs::File, path::Path};
 use tempfile::TempDir;
 
-use crate::{syscalls::*, types::*, verify::*};
+use crate::{syscalls::generator::generate_ckb_syscalls, syscalls::*, types::*, verify::*};
 
 pub(crate) const ALWAYS_SUCCESS_SCRIPT_CYCLE: u64 = 537;
 pub(crate) const CYCLE_BOUND: Cycle = 250_000;

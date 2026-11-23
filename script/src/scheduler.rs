@@ -6,8 +6,8 @@ use crate::syscalls::{
 
 use crate::types::{
     DataLocation, DataPieceId, FIRST_FD_SLOT, FIRST_VM_ID, Fd, FdArgs, IterationResult, Message,
-    ReadState, RunMode, SgData, SyscallGenerator, TerminatedResult, VmArgs, VmContext, VmId,
-    VmState, WriteState,
+    ReadState, RunMode, SgData, SyscallGenerator, SyscallProvider, TerminatedResult, VmArgs,
+    VmContext, VmId, VmState, WriteState,
 };
 use ckb_traits::{CellDataProvider, ExtensionProvider, HeaderProvider};
 use ckb_types::core::Cycle;
@@ -52,7 +52,7 @@ where
     sg_data: SgData<DL>,
 
     /// Syscall generator
-    syscall_generator: SyscallGenerator<DL, V, M::Inner>,
+    syscall_provider: SyscallProvider<DL, V, M::Inner>,
     /// Syscall generator context
     syscall_context: V,
     validation_mode: ValidationMode,
@@ -133,9 +133,22 @@ where
         syscall_generator: SyscallGenerator<DL, V, M::Inner>,
         syscall_context: V,
     ) -> Self {
+        Self::new_with_syscall_provider(
+            sg_data,
+            SyscallProvider::Custom(syscall_generator),
+            syscall_context,
+        )
+    }
+
+    /// Create a new scheduler from empty state
+    pub(crate) fn new_with_syscall_provider(
+        sg_data: SgData<DL>,
+        syscall_provider: SyscallProvider<DL, V, M::Inner>,
+        syscall_context: V,
+    ) -> Self {
         Self {
             sg_data,
-            syscall_generator,
+            syscall_provider,
             syscall_context,
             validation_mode: ValidationMode::Consensus,
             total_cycles: Arc::new(AtomicU64::new(0)),
@@ -1036,10 +1049,11 @@ where
         let machine_builder = DefaultMachineBuilder::new(core_machine)
             .validation_mode(self.validation_mode)
             .instruction_cycle_func(Box::new(estimate_cycles));
-        let machine_builder =
-            (self.syscall_generator)(id, &self.sg_data, &vm_context, &self.syscall_context)
-                .into_iter()
-                .fold(machine_builder, |builder, syscall| builder.syscall(syscall));
+        let machine_builder = self
+            .syscall_provider
+            .generate(id, &self.sg_data, &vm_context, &self.syscall_context)
+            .into_iter()
+            .fold(machine_builder, |builder, syscall| builder.syscall(syscall));
         let default_machine = machine_builder.build();
         Ok((vm_context, M::new(default_machine)))
     }
