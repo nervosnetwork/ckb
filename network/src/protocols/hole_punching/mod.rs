@@ -34,10 +34,10 @@ pub(super) const MAX_FORWARD_RATE_LIMITER_KEYS: usize = 4096;
 // and the retained address bytes.
 const MAX_PENDING_DELIVERED_ENTRIES: usize = 1024;
 const MAX_PENDING_DELIVERED_BYTES: usize = 8 * 1024 * 1024; // 8 MB
-// A single session can only take a share of the entries and of the retained bytes, so it cannot
-// keep requests relayed by other sessions out of the store.
-const MAX_PENDING_DELIVERED_ENTRIES_PER_SESSION: usize = MAX_PENDING_DELIVERED_ENTRIES / 16;
-const MAX_PENDING_DELIVERED_BYTES_PER_SESSION: usize = MAX_PENDING_DELIVERED_BYTES / 16;
+// A single relay peer can only take a share of the entries and of the retained bytes, so it
+// cannot keep requests relayed by other peers out of the store.
+const MAX_PENDING_DELIVERED_ENTRIES_PER_RELAY: usize = MAX_PENDING_DELIVERED_ENTRIES / 16;
+const MAX_PENDING_DELIVERED_BYTES_PER_RELAY: usize = MAX_PENDING_DELIVERED_BYTES / 16;
 
 fn elapsed_millis(now: u64, timestamp: u64) -> u64 {
     now.saturating_sub(timestamp)
@@ -100,22 +100,27 @@ impl ForwardRateLimiter {
 /// Entries are keyed by the message-controlled `from` peer id, so without a
 /// global cap a connected peer could rotate `from` ids to grow the map without
 /// limit. Both the entry count and the retained address bytes are bounded, and
-/// each entry is charged to the session that delivered the request, which can
-/// only hold `max_entries_per_session` entries and `max_bytes_per_session`
-/// bytes. The entries of a session are dropped when it disconnects, so
-/// reconnecting does not give a peer a fresh share on top of the old one.
+/// each entry is charged to the authenticated peer id of the relay that
+/// delivered the request, which can only hold `max_entries_per_relay` entries
+/// and `max_bytes_per_relay` bytes.
+///
+/// The share is tied to the peer id rather than to the session, so a relay
+/// that reconnects keeps its old share instead of getting a fresh one, and
+/// the entries stay until they expire. They are still needed after a
+/// reconnect: `ConnectionSync` is forwarded by peer id, so it can reach this
+/// node through the new session of the same relay.
 struct PendingDelivered {
-    entries: HashMap<PeerId, (PendingDeliveredInfo, PeerIndex)>,
-    session_usage: HashMap<PeerIndex, SessionUsage>,
+    entries: HashMap<PeerId, (PendingDeliveredInfo, PeerId)>,
+    relay_usage: HashMap<PeerId, RelayUsage>,
     retained_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
-    max_entries_per_session: usize,
-    max_bytes_per_session: usize,
+    max_entries_per_relay: usize,
+    max_bytes_per_relay: usize,
 }
 
 #[derive(Default, Clone, Copy)]
-struct SessionUsage {
+struct RelayUsage {
     entries: usize,
     bytes: usize,
 }
@@ -124,17 +129,17 @@ impl PendingDelivered {
     fn new(
         max_entries: usize,
         max_bytes: usize,
-        max_entries_per_session: usize,
-        max_bytes_per_session: usize,
+        max_entries_per_relay: usize,
+        max_bytes_per_relay: usize,
     ) -> Self {
         Self {
             entries: HashMap::new(),
-            session_usage: HashMap::new(),
+            relay_usage: HashMap::new(),
             retained_bytes: 0,
             max_entries,
             max_bytes,
-            max_entries_per_session,
-            max_bytes_per_session,
+            max_entries_per_relay,
+            max_bytes_per_relay,
         }
     }
 
@@ -146,54 +151,52 @@ impl PendingDelivered {
         self.entries.get(key).map(|(info, _)| info)
     }
 
-    fn session_usage(&self, session: PeerIndex) -> SessionUsage {
-        self.session_usage
-            .get(&session)
-            .copied()
-            .unwrap_or_default()
+    fn relay_usage(&self, relay: &PeerId) -> RelayUsage {
+        self.relay_usage.get(relay).copied().unwrap_or_default()
     }
 
-    fn charge_session(&mut self, session: PeerIndex, bytes: usize) {
-        let usage = self.session_usage.entry(session).or_default();
+    fn charge_relay(&mut self, relay: PeerId, bytes: usize) {
+        let usage = self.relay_usage.entry(relay).or_default();
         usage.entries += 1;
         usage.bytes += bytes;
     }
 
-    fn release_session(&mut self, session: PeerIndex, bytes: usize) {
-        if let Some(usage) = self.session_usage.get_mut(&session) {
+    fn release_relay(&mut self, relay: &PeerId, bytes: usize) {
+        if let Some(usage) = self.relay_usage.get_mut(relay) {
             usage.entries = usage.entries.saturating_sub(1);
             usage.bytes = usage.bytes.saturating_sub(bytes);
             if usage.entries == 0 {
-                self.session_usage.remove(&session);
+                self.relay_usage.remove(relay);
             }
         }
     }
 
-    /// Insert a delivery entry for a request delivered by `session`, enforcing
-    /// the global entry-count, retained-byte and per-session caps. Returns
-    /// `false` without changing anything when a cap would otherwise be exceeded.
-    fn insert(&mut self, key: PeerId, session: PeerIndex, addrs: Vec<Multiaddr>, now: u64) -> bool {
+    /// Insert a delivery entry for a request delivered by the authenticated
+    /// peer `relay`, enforcing the global entry-count, retained-byte and
+    /// per-relay caps. Returns `false` without changing anything when a cap
+    /// would otherwise be exceeded.
+    fn insert(&mut self, key: PeerId, relay: PeerId, addrs: Vec<Multiaddr>, now: u64) -> bool {
         let new_bytes = Self::addrs_bytes(&addrs);
         let old = self
             .entries
             .get(&key)
-            .map(|((addrs, _), old_session)| (Self::addrs_bytes(addrs), *old_session));
-        let old_bytes = old.map(|(bytes, _)| bytes).unwrap_or(0);
-        let old_session = old.map(|(_, session)| session);
+            .map(|((addrs, _), old_relay)| (Self::addrs_bytes(addrs), old_relay.clone()));
+        let old_bytes = old.as_ref().map(|(bytes, _)| *bytes).unwrap_or(0);
+        let old_relay = old.map(|(_, relay)| relay);
 
-        if old.is_none() && self.entries.len() >= self.max_entries {
+        if old_relay.is_none() && self.entries.len() >= self.max_entries {
             return false;
         }
-        // What the session would hold after the insert, not counting the entry
-        // being replaced when it is already charged to this session.
-        let mut usage = self.session_usage(session);
-        if old_session == Some(session) {
+        // What the relay would hold after the insert, not counting the entry
+        // being replaced when it is already charged to this relay.
+        let mut usage = self.relay_usage(&relay);
+        if old_relay.as_ref() == Some(&relay) {
             usage.bytes = usage.bytes.saturating_sub(old_bytes);
         } else {
             usage.entries += 1;
         }
-        if usage.entries > self.max_entries_per_session
-            || usage.bytes.saturating_add(new_bytes) > self.max_bytes_per_session
+        if usage.entries > self.max_entries_per_relay
+            || usage.bytes.saturating_add(new_bytes) > self.max_bytes_per_relay
         {
             return false;
         }
@@ -202,49 +205,35 @@ impl PendingDelivered {
         }
 
         self.retained_bytes = self.retained_bytes.saturating_sub(old_bytes) + new_bytes;
-        if let Some(old_session) = old_session {
-            self.release_session(old_session, old_bytes);
+        if let Some(old_relay) = old_relay {
+            self.release_relay(&old_relay, old_bytes);
         }
-        self.charge_session(session, new_bytes);
-        self.entries.insert(key, ((addrs, now), session));
+        self.charge_relay(relay.clone(), new_bytes);
+        self.entries.insert(key, ((addrs, now), relay));
         true
     }
 
     fn remove(&mut self, key: &PeerId) {
-        if let Some(((addrs, _), session)) = self.entries.remove(key) {
+        if let Some(((addrs, _), relay)) = self.entries.remove(key) {
             let bytes = Self::addrs_bytes(&addrs);
             self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
-            self.release_session(session, bytes);
+            self.release_relay(&relay, bytes);
         }
     }
 
-    /// Drop the entries that match `remove`, keeping the byte and session counters in sync.
-    fn remove_where(&mut self, mut remove: impl FnMut(&PendingDeliveredInfo, PeerIndex) -> bool) {
-        let mut removed = Vec::new();
-        self.entries.retain(|_, (info, session)| {
-            let drop = remove(info, *session);
-            if drop {
-                removed.push((*session, Self::addrs_bytes(&info.0)));
-            }
-            !drop
-        });
-        for (session, bytes) in removed {
-            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
-            self.release_session(session, bytes);
-        }
-    }
-
-    /// Drop entries older than `timeout`.
+    /// Drop entries older than `timeout`, keeping the byte and relay counters in sync.
     fn retain_fresh(&mut self, now: u64, timeout: u64) {
-        self.remove_where(|(_, timestamp), _| elapsed_millis(now, *timestamp) >= timeout);
-    }
-
-    /// Drop the entries charged to a session that disconnected. The
-    /// `ConnectionSync` that completes a request is relayed back through the
-    /// session that delivered it, so these entries can no longer be used.
-    fn remove_session(&mut self, session: PeerIndex) {
-        if self.session_usage.contains_key(&session) {
-            self.remove_where(|_, entry_session| entry_session == session);
+        let mut removed = Vec::new();
+        self.entries.retain(|_, ((addrs, timestamp), relay)| {
+            let expired = elapsed_millis(now, *timestamp) >= timeout;
+            if expired {
+                removed.push((relay.clone(), Self::addrs_bytes(addrs)));
+            }
+            !expired
+        });
+        for (relay, bytes) in removed {
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            self.release_relay(&relay, bytes);
         }
     }
 
@@ -294,7 +283,6 @@ impl ServiceProtocol for HolePunching {
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
-        self.pending_delivered.remove_session(context.session.id);
         self.cleanup_rate_limiters();
         debug!("HolePunching.disconnected session={}", context.session.id);
     }
@@ -510,8 +498,8 @@ impl HolePunching {
             pending_delivered: PendingDelivered::new(
                 MAX_PENDING_DELIVERED_ENTRIES,
                 MAX_PENDING_DELIVERED_BYTES,
-                MAX_PENDING_DELIVERED_ENTRIES_PER_SESSION,
-                MAX_PENDING_DELIVERED_BYTES_PER_SESSION,
+                MAX_PENDING_DELIVERED_ENTRIES_PER_RELAY,
+                MAX_PENDING_DELIVERED_BYTES_PER_RELAY,
             ),
             inflight_requests: HashMap::new(),
             rate_limiter,
@@ -567,7 +555,7 @@ impl HolePunching {
 #[cfg(test)]
 mod tests {
     use super::{PendingDelivered, elapsed_millis};
-    use crate::{PeerId, PeerIndex};
+    use crate::PeerId;
     use p2p::multiaddr::Multiaddr;
 
     #[test]
@@ -580,126 +568,121 @@ mod tests {
         vec!["/ip4/1.2.3.4/tcp/80".parse().unwrap()]
     }
 
-    const SESSION: PeerIndex = PeerIndex::new(1);
-    const OTHER_SESSION: PeerIndex = PeerIndex::new(2);
+    fn relays() -> (PeerId, PeerId) {
+        (PeerId::random(), PeerId::random())
+    }
 
     #[test]
     fn pending_delivered_bounds_entry_count() {
+        let (relay, other_relay) = relays();
         let mut pending = PendingDelivered::new(2, usize::MAX, usize::MAX, usize::MAX);
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), OTHER_SESSION, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
         // A third distinct key exceeds the entry cap and is dropped.
-        assert!(!pending.insert(PeerId::random(), SESSION, one_addr(), 0));
+        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
         assert_eq!(pending.len(), 2);
     }
 
     #[test]
     fn pending_delivered_updating_existing_key_is_not_rejected_by_entry_cap() {
+        let (relay, _) = relays();
         let mut pending = PendingDelivered::new(1, usize::MAX, 1, usize::MAX);
         let key = PeerId::random();
-        assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
         // Re-inserting an existing key does not count as a new entry.
-        assert!(pending.insert(key, SESSION, one_addr(), 1));
+        assert!(pending.insert(key, relay.clone(), one_addr(), 1));
         assert_eq!(pending.len(), 1);
     }
 
     #[test]
     fn pending_delivered_bounds_retained_bytes() {
+        let (relay, _) = relays();
         let addr: Multiaddr = "/ip4/1.2.3.4/tcp/80".parse().unwrap();
         let addr_bytes = addr.as_ref().len();
         let mut pending = PendingDelivered::new(usize::MAX, addr_bytes, usize::MAX, usize::MAX);
-        assert!(pending.insert(PeerId::random(), SESSION, vec![addr.clone()], 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), vec![addr.clone()], 0));
         assert_eq!(pending.retained_bytes(), addr_bytes);
         // Any further bytes would exceed the budget and are rejected.
-        assert!(!pending.insert(PeerId::random(), SESSION, vec![addr], 0));
+        assert!(!pending.insert(PeerId::random(), relay.clone(), vec![addr], 0));
         assert_eq!(pending.len(), 1);
     }
 
     #[test]
-    fn pending_delivered_bounds_entries_per_session() {
+    fn pending_delivered_bounds_entries_per_relay() {
+        let (relay, other_relay) = relays();
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 2, usize::MAX);
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        // The session used up its share, another session is still admitted.
-        assert!(!pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), OTHER_SESSION, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        // The relay used up its share, another relay is still admitted.
+        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
         assert_eq!(pending.len(), 3);
     }
 
     #[test]
-    fn pending_delivered_bounds_bytes_per_session() {
+    fn pending_delivered_bounds_bytes_per_relay() {
+        let (relay, other_relay) = relays();
         let addr_bytes = PendingDelivered::addrs_bytes(&one_addr());
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, usize::MAX, 2 * addr_bytes);
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        // The session used up its byte share, another session is still admitted.
-        assert!(!pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), OTHER_SESSION, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        // The relay used up its byte share, another relay is still admitted.
+        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
         assert_eq!(pending.len(), 3);
 
-        // Replacing an entry of the session only counts the bytes of the new addresses.
+        // Replacing an entry of the relay only counts the bytes of the new addresses.
         let key = PeerId::random();
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, usize::MAX, 2 * addr_bytes);
-        assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
-        assert!(pending.insert(key.clone(), SESSION, [one_addr(), one_addr()].concat(), 1));
-        assert!(!pending.insert(PeerId::random(), SESSION, one_addr(), 1));
-        assert!(pending.insert(key, SESSION, one_addr(), 2));
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 2));
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(
+            key.clone(),
+            relay.clone(),
+            [one_addr(), one_addr()].concat(),
+            1
+        ));
+        assert!(!pending.insert(PeerId::random(), relay.clone(), one_addr(), 1));
+        assert!(pending.insert(key, relay.clone(), one_addr(), 2));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 2));
     }
 
     #[test]
-    fn pending_delivered_remove_session_releases_its_entries() {
-        let mut pending = PendingDelivered::new(4, usize::MAX, 2, usize::MAX);
-        let kept = PeerId::random();
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(kept.clone(), OTHER_SESSION, one_addr(), 0));
-        let other_bytes = PendingDelivered::addrs_bytes(&one_addr());
-
-        pending.remove_session(SESSION);
-        assert_eq!(pending.len(), 1);
-        assert!(pending.contains_key(&kept));
-        assert_eq!(pending.retained_bytes(), other_bytes);
-        assert!(!pending.session_usage.contains_key(&SESSION));
-        // Removing a session without entries changes nothing.
-        pending.remove_session(SESSION);
-        assert_eq!(pending.len(), 1);
-    }
-
-    #[test]
-    fn pending_delivered_moves_updated_key_to_the_new_session() {
+    fn pending_delivered_moves_updated_key_to_the_new_relay() {
+        let (relay, other_relay) = relays();
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         let key = PeerId::random();
-        assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
-        // The other session is full, so it cannot take over the key.
-        assert!(pending.insert(PeerId::random(), OTHER_SESSION, one_addr(), 0));
-        assert!(!pending.insert(key.clone(), OTHER_SESSION, one_addr(), 1));
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        // The other relay is full, so it cannot take over the key.
+        assert!(pending.insert(PeerId::random(), other_relay.clone(), one_addr(), 0));
+        assert!(!pending.insert(key.clone(), other_relay.clone(), one_addr(), 1));
 
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
-        assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
-        assert!(pending.insert(key, OTHER_SESSION, one_addr(), 1));
-        // The key is charged to the other session now, so the first one has room again.
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 1));
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(key, other_relay.clone(), one_addr(), 1));
+        // The key is charged to the other relay now, so the first one has room again.
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 1));
         assert_eq!(pending.len(), 2);
     }
 
     #[test]
-    fn pending_delivered_remove_releases_the_session_share() {
+    fn pending_delivered_remove_releases_the_relay_share() {
+        let (relay, _) = relays();
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         let key = PeerId::random();
-        assert!(pending.insert(key.clone(), SESSION, one_addr(), 0));
+        assert!(pending.insert(key.clone(), relay.clone(), one_addr(), 0));
         pending.remove(&key);
         assert_eq!(pending.len(), 0);
         assert_eq!(pending.retained_bytes(), 0);
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
     }
 
     #[test]
     fn pending_delivered_retain_fresh_updates_counters() {
+        let (relay, other_relay) = relays();
         let mut pending = PendingDelivered::new(usize::MAX, usize::MAX, 1, usize::MAX);
         let fresh = PeerId::random();
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 0));
-        assert!(pending.insert(fresh.clone(), OTHER_SESSION, one_addr(), 100));
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 0));
+        assert!(pending.insert(fresh.clone(), other_relay.clone(), one_addr(), 100));
         let total = pending.retained_bytes();
         assert!(total > 0);
 
@@ -708,13 +691,13 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(pending.contains_key(&fresh));
         assert_eq!(pending.retained_bytes(), total / 2);
-        // The expired entry no longer counts against its session.
-        assert!(pending.insert(PeerId::random(), SESSION, one_addr(), 120));
+        // The expired entry no longer counts against its relay.
+        assert!(pending.insert(PeerId::random(), relay.clone(), one_addr(), 120));
 
         // After everything expires the counters return to zero.
         pending.retain_fresh(1_000, 50);
         assert_eq!(pending.len(), 0);
         assert_eq!(pending.retained_bytes(), 0);
-        assert!(pending.session_usage.is_empty());
+        assert!(pending.relay_usage.is_empty());
     }
 }

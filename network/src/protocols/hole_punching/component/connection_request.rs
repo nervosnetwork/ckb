@@ -121,10 +121,13 @@ impl<'a> ConnectionRequestProcess<'a> {
             .get_peer(self.peer)
             .and_then(|peer| extract_peer_id(&peer.connected_addr));
         let expected_session_peer_id = content.route.last().unwrap_or(&content.from);
-        if authenticated_peer_id.as_ref() != Some(expected_session_peer_id) {
-            return StatusCode::InvalidFromPeerId
-                .with_context("the message route does not match the session peer id");
-        }
+        let relay_peer_id = match authenticated_peer_id {
+            Some(peer_id) if &peer_id == expected_session_peer_id => peer_id,
+            _ => {
+                return StatusCode::InvalidFromPeerId
+                    .with_context("the message route does not match the session peer id");
+            }
+        };
         if content.listen_addrs.len() > ADDRS_COUNT_LIMIT || content.listen_addrs.is_empty() {
             return StatusCode::InvalidListenAddrLen
                 .with_context("the listen address count is too large or empty");
@@ -164,8 +167,13 @@ impl<'a> ConnectionRequestProcess<'a> {
         }
 
         if self_peer_id == content.to {
-            self.respond_delivered(content.from, &content.to, content.listen_addrs)
-                .await
+            self.respond_delivered(
+                content.from,
+                &content.to,
+                content.listen_addrs,
+                relay_peer_id,
+            )
+            .await
         } else if content.max_hops == 0u8 {
             StatusCode::ReachedMaxHops.into()
         } else if content.route.len() >= MAX_HOPS as usize {
@@ -183,6 +191,7 @@ impl<'a> ConnectionRequestProcess<'a> {
         from_peer_id: PeerId,
         to_peer_id: &PeerId,
         remote_listens: Vec<Multiaddr>,
+        relay_peer_id: PeerId,
     ) -> Status {
         if let Some((_, t)) = self.protocol.pending_delivered.get(&from_peer_id) {
             let now = unix_time_as_millis();
@@ -246,11 +255,12 @@ impl<'a> ConnectionRequestProcess<'a> {
         }
 
         // Keep the state before acknowledging, the `ConnectionSync` that follows the
-        // `Delivered` response needs it
+        // `Delivered` response needs it. It is charged to the authenticated peer id of the
+        // relay, not to its session, so the share holds across reconnects.
         let now = unix_time_as_millis();
         if !self.protocol.pending_delivered.insert(
             from_peer_id.clone(),
-            self.peer,
+            relay_peer_id,
             remote_listens,
             now,
         ) {
@@ -393,6 +403,7 @@ mod tests {
                 max_peers: 4,
                 max_outbound_peers: 1,
                 path: tmp_dir.path().to_path_buf(),
+                listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
                 public_addresses: vec![{
                     let mut addr: Multiaddr = "/ip4/127.0.0.1/tcp/8115".parse().unwrap();
                     addr.push(Protocol::P2P(Cow::Borrowed(target.as_bytes())));
@@ -781,11 +792,11 @@ mod tests {
             .build()
     }
 
-    // A session sending requests with huge addresses only retains up to its byte share, well
+    // A relay sending requests with huge addresses only retains up to its byte share, well
     // below the 64 entries it could otherwise keep, so the shared byte budget is left to the
-    // requests relayed by other sessions.
+    // requests relayed by other peers.
     #[tokio::test]
-    async fn pending_delivered_bytes_are_bounded_per_session() {
+    async fn pending_delivered_bytes_are_bounded_per_relay() {
         let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
         let mut context = build_test_context(&peer_a);
         let session_a = context.session_id;
@@ -801,10 +812,10 @@ mod tests {
         assert!(context.protocol.pending_delivered.get(&from).is_none());
         assert!(
             context.protocol.pending_delivered.retained_bytes()
-                <= crate::protocols::hole_punching::MAX_PENDING_DELIVERED_BYTES_PER_SESSION
+                <= crate::protocols::hole_punching::MAX_PENDING_DELIVERED_BYTES_PER_RELAY
         );
 
-        // Requests through other sessions, with huge addresses or not, are still admitted.
+        // Requests through other relays, with huge addresses or not, are still admitted.
         let (_, status) =
             request_through_with_addrs(&mut context, &peer_b, session_b, huge_listen_addr()).await;
         assert!(status.is_ok(), "request should be accepted: {status}");
@@ -812,11 +823,16 @@ mod tests {
         assert!(status.is_ok(), "request should be accepted: {status}");
     }
 
-    // A peer that reconnects gets a new session. The entries of its old session are dropped when
-    // it disconnects, so reconnecting repeatedly cannot fill the store and keep the requests of
-    // other sessions out.
+    fn reconnect(context: &TestContext, peer: &PeerId, old: PeerIndex, new: PeerIndex) {
+        context.network_state.peer_registry.write().remove_peer(old);
+        add_session(context, peer, new);
+    }
+
+    // The share is charged to the authenticated peer id of the relay, so a relay that reconnects
+    // under a new session keeps its old share instead of getting a fresh one, and repeated
+    // reconnects cannot fill the store and keep the requests of other relays out.
     #[tokio::test]
-    async fn pending_delivered_of_disconnected_session_is_released() {
+    async fn pending_delivered_share_is_kept_across_relay_reconnects() {
         let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
         let mut context = build_test_context(&peer_a);
         let session_b: PeerIndex = 100.into();
@@ -825,25 +841,62 @@ mod tests {
             crate::protocols::hole_punching::PendingDelivered::new(4, usize::MAX, 2, usize::MAX);
 
         let mut session_a = context.session_id;
-        for reconnect in 0..4 {
-            for _ in 0..2 {
-                let (_, status) = request_through(&mut context, &peer_a, session_a).await;
-                assert!(status.is_ok(), "request should be accepted: {status}");
-            }
-            assert_eq!(context.protocol.pending_delivered.len(), 2);
-            context.protocol.pending_delivered.remove_session(session_a);
-            assert_eq!(context.protocol.pending_delivered.len(), 0);
-
-            context
-                .network_state
-                .peer_registry
-                .write()
-                .remove_peer(session_a);
-            session_a = (10 + reconnect).into();
-            add_session(&context, &peer_a, session_a);
+        let mut acknowledged = Vec::new();
+        for _ in 0..2 {
+            let (from, status) = request_through(&mut context, &peer_a, session_a).await;
+            assert!(status.is_ok(), "request should be accepted: {status}");
+            acknowledged.push(from);
+        }
+        for reconnect_index in 0..3 {
+            let new_session = (10 + reconnect_index).into();
+            reconnect(&context, &peer_a, session_a, new_session);
+            session_a = new_session;
+            let (from, status) = request_through(&mut context, &peer_a, session_a).await;
+            assert_eq!(status.code(), StatusCode::TooManyRequests);
+            assert!(context.protocol.pending_delivered.get(&from).is_none());
+        }
+        // The entries delivered before the reconnects are kept.
+        for from in &acknowledged {
+            assert!(context.protocol.pending_delivered.get(from).is_some());
         }
 
         let (_, status) = request_through(&mut context, &peer_b, session_b).await;
         assert!(status.is_ok(), "request should be accepted: {status}");
+    }
+
+    // The relay can disconnect and reconnect under the same peer id after `Delivered` and before
+    // `ConnectionSync`. The sync is forwarded by peer id, so it reaches this node through the new
+    // session, and the delivery state must still be there to start the NAT traversal.
+    #[tokio::test]
+    async fn connection_sync_after_relay_reconnect_starts_traversal() {
+        let peer_a = PeerId::random();
+        let mut context = build_test_context(&peer_a);
+        let session_a = context.session_id;
+        let (from, status) = request_through(&mut context, &peer_a, session_a).await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
+
+        reconnect(&context, &peer_a, session_a, 10.into());
+
+        let sync = packed::ConnectionSync::new_builder()
+            .from(from.as_bytes())
+            .to(context.network_state.local_peer_id().as_bytes())
+            .build();
+        let status = crate::protocols::hole_punching::component::ConnectionSyncProcess::new(
+            sync.as_reader(),
+            &mut context.protocol,
+            &context.p2p_control,
+            None,
+            packed::HolePunchingMessage::new_builder()
+                .set(sync.clone())
+                .build()
+                .to_enum()
+                .item_id(),
+        )
+        .execute()
+        .await;
+        assert!(
+            status.is_ok(),
+            "the sync should start NAT traversal: {status}"
+        );
     }
 }
