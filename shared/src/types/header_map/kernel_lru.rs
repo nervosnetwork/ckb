@@ -1,6 +1,6 @@
 use std::path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "stats")]
 use ckb_logger::info;
@@ -29,6 +29,7 @@ where
     // `evict`) with removals, so a concurrent `get` never observes the entry missing from both
     // storages, and a removed entry is never written back.
     promotion: Mutex<()>,
+    eviction_generation: AtomicU64,
     // Configuration
     memory_limit: usize,
     // if ckb is in IBD mode, don't shrink memory map
@@ -66,31 +67,21 @@ where
     where
         P: AsRef<path::Path>,
     {
-        let memory = Default::default();
-        let backend = Backend::new(tmpdir);
-
-        #[cfg(not(feature = "stats"))]
-        {
-            Self {
-                memory,
-                backend,
-                promotion: Mutex::new(()),
-                memory_limit,
-                ibd_finished,
-            }
+        Self {
+            memory: MemoryMap::default(),
+            backend: Backend::new(tmpdir),
+            promotion: Mutex::new(()),
+            eviction_generation: AtomicU64::new(0),
+            memory_limit,
+            ibd_finished,
+            #[cfg(feature = "stats")]
+            stats: Mutex::new(HeaderMapKernelStats::new(50_000)),
         }
+    }
 
-        #[cfg(feature = "stats")]
-        {
-            Self {
-                memory,
-                backend,
-                promotion: Mutex::new(()),
-                memory_limit,
-                ibd_finished,
-                stats: Mutex::new(HeaderMapKernelStats::new(50_000)),
-            }
-        }
+    #[cfg(test)]
+    pub(super) fn can_promote(&self) -> bool {
+        self.promotion.try_lock().is_some() && self.memory.can_write()
     }
 
     pub(crate) fn contains_key(&self, hash: &Byte32) -> bool {
@@ -100,7 +91,7 @@ where
         }
         if self.memory.contains_key(hash) {
             if let Some(metrics) = ckb_metrics::handle() {
-                metrics.ckb_header_map_memory_hit_miss_count.hit.inc()
+                metrics.ckb_header_map_memory_hit_miss_count.hit.inc();
             }
             return true;
         }
@@ -108,18 +99,26 @@ where
             metrics.ckb_header_map_memory_hit_miss_count.miss.inc();
         }
 
+        let generation = self.eviction_generation.load(Ordering::Acquire);
+        // Promotion can move the header into memory before the sled probe.
+        // Only a subsequent eviction can make both probes miss a live header.
+        if self.backend_contains_key(hash) || self.memory.contains_key(hash) {
+            return true;
+        }
+        if self.eviction_generation.load(Ordering::Acquire) == generation {
+            return false;
+        }
+        let _guard = self.promotion.lock();
+        self.memory.contains_key(hash) || self.backend_contains_key(hash)
+    }
+
+    fn backend_contains_key(&self, hash: &Byte32) -> bool {
         if self.backend.is_empty() {
-            // A concurrent promotion of the last backend entry inserts it into memory before
-            // removing it from the backend, so re-check memory after seeing an empty backend.
-            return self.memory.contains_key(hash);
+            return false;
         }
         #[cfg(feature = "stats")]
-        {
-            self.stats().tick_backend_contain();
-        }
-        // A concurrent promotion inserts into memory before removing from backend,
-        // so re-check memory if the backend misses.
-        self.backend.contains_key(hash) || self.memory.contains_key(hash)
+        self.stats().tick_backend_contain();
+        self.backend.contains_key(hash)
     }
 
     pub(crate) fn get(&self, hash: &Byte32) -> Option<HeaderIndexView> {
@@ -138,24 +137,20 @@ where
             metrics.ckb_header_map_memory_hit_miss_count.miss.inc();
         }
 
-        if self.backend.is_empty() {
-            // Same as in `contains_key`: the last backend entry may have been promoted
-            // after the memory miss above.
-            return self.memory.get_refresh(hash);
-        }
-
         let _guard = self.promotion.lock();
         // Another thread may have promoted this entry while we were waiting for the lock.
         if let Some(view) = self.memory.get_refresh(hash) {
             return Some(view);
+        }
+        if self.backend.is_empty() {
+            return None;
         }
         let view = self.backend.get(hash)?;
         #[cfg(feature = "stats")]
         {
             self.stats().tick_primary_insert();
         }
-        // Insert into memory before removing from backend, so lock-free readers
-        // (e.g. `contains_key`) always find the entry in at least one storage.
+        // Publish the memory copy before removing the backend copy.
         self.memory.insert(view.clone());
         #[cfg(feature = "stats")]
         {
@@ -214,6 +209,9 @@ where
                 let _guard = self.promotion.lock();
                 let unchanged = self.memory.filter_unchanged(chunk);
                 self.backend.insert_batch(&unchanged);
+                // Publish the new generation after the disk copy is visible and before
+                // dropping the memory copy, so readers can detect a full round trip.
+                self.eviction_generation.fetch_add(1, Ordering::Release);
                 // `insert` doesn't take the lock and may replace an entry after the check. The
                 // new value stays in memory, which readers check first, and the stale backend
                 // copy is dropped.

@@ -84,6 +84,11 @@ impl MemoryMap {
         self.0.read().contains_key(key)
     }
 
+    #[cfg(test)]
+    pub(super) fn can_write(&self) -> bool {
+        self.0.try_write().is_some()
+    }
+
     pub(crate) fn get_refresh(&self, key: &Byte32) -> Option<HeaderIndexView> {
         let mut guard = self.0.write();
         guard
