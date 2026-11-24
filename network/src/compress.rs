@@ -10,7 +10,11 @@ use std::io;
 pub(crate) const COMPRESSION_SIZE_THRESHOLD: usize = 1024;
 pub(crate) const UNCOMPRESS_FLAG: u8 = 0b0000_0000;
 const COMPRESS_FLAG: u8 = 0b1000_0000;
-const MAX_UNCOMPRESSED_LEN: usize = 1 << 23; // 8MB
+/// The maximum decompressed size of a message accepted by the decoder (8 MiB).
+///
+/// A compressed message that would decompress to more than this is rejected, even
+/// if its compressed form fits the protocol frame limit.
+pub const MAX_UNCOMPRESSED_LEN: usize = 1 << 23;
 
 /// Compressed decompression structure
 ///
