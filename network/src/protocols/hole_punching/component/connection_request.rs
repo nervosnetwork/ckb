@@ -6,7 +6,7 @@ use ckb_types::{packed, prelude::*};
 use p2p::{
     multiaddr::{Multiaddr, Protocol},
     service::{ServiceAsyncControl, TargetSession},
-    utils::{TransportType, extract_peer_id, find_type},
+    utils::extract_peer_id,
 };
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
         SupportProtocols,
         hole_punching::{
             ADDRS_COUNT_LIMIT, HOLE_PUNCHING_INTERVAL, HolePunching, MAX_HOPS,
-            component::{forward_request, init_delivered},
+            component::{forward_request, init_delivered, is_traversal_addr_allowed},
             elapsed_millis,
             status::{Status, StatusCode},
         },
@@ -228,26 +228,10 @@ impl<'a> ConnectionRequestProcess<'a> {
             .as_bytes();
         let proto_id = SupportProtocols::HolePunching.protocol_id();
 
+        let global_ip_only = self.protocol.global_ip_only;
         let remote_listens: Vec<Multiaddr> = remote_listens
             .into_iter()
-            .filter_map(|addr| match find_type(&addr) {
-                TransportType::Memory
-                | TransportType::Onion
-                | TransportType::Ws
-                | TransportType::Wss
-                | TransportType::Tls
-                | TransportType::QuicV1 => None,
-                TransportType::Tcp => {
-                    if addr
-                        .iter()
-                        .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
-                    {
-                        Some(addr)
-                    } else {
-                        None
-                    }
-                }
-            })
+            .filter(|addr| is_traversal_addr_allowed(addr, global_ip_only))
             .collect();
 
         if remote_listens.is_empty() {
@@ -355,7 +339,7 @@ impl<'a> ConnectionRequestProcess<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::{borrow::Cow, sync::Arc};
+    use std::{borrow::Cow, net::Ipv4Addr, sync::Arc};
 
     use ckb_app_config::NetworkConfig;
     use p2p::{
@@ -439,7 +423,7 @@ mod tests {
     }
 
     fn listen_addrs_without_peer_id() -> packed::AddressVec {
-        let listen_addr: Multiaddr = "/ip4/192.0.2.1/tcp/8333".parse().unwrap();
+        let listen_addr: Multiaddr = "/ip4/8.8.8.8/tcp/8333".parse().unwrap();
         packed::AddressVec::new_builder()
             .push(
                 packed::Address::new_builder()
@@ -623,7 +607,7 @@ mod tests {
     }
 
     fn listen_addr_with_ip() -> packed::AddressVec {
-        let listen_addr: Multiaddr = "/ip4/192.0.2.1/tcp/8333".parse().unwrap();
+        let listen_addr: Multiaddr = "/ip4/8.8.8.8/tcp/8333".parse().unwrap();
         packed::AddressVec::new_builder()
             .push(
                 packed::Address::new_builder()
@@ -776,13 +760,14 @@ mod tests {
         assert_eq!(context.protocol.pending_delivered.len(), acknowledged.len());
     }
 
-    // A TCP listen address with a ~480 KB DNS component still parses and passes the IP/TCP
-    // filter, so one request can retain almost half a megabyte.
+    // A ~480 KB TCP listen address, made of a global socket pair repeated, still parses and
+    // passes the traversal filter, so one request can retain almost half a megabyte.
     fn huge_listen_addr() -> packed::AddressVec {
-        let name = "a".repeat(480 * 1024);
-        let listen_addr: Multiaddr = format!("/ip4/192.0.2.1/tcp/8333/dns4/{name}")
-            .parse()
-            .unwrap();
+        let mut listen_addr: Multiaddr = "/ip4/8.8.8.8/tcp/8333".parse().unwrap();
+        while listen_addr.len() < 480 * 1024 {
+            listen_addr.push(Protocol::Ip4(Ipv4Addr::new(8, 8, 8, 8)));
+            listen_addr.push(Protocol::Tcp(8333));
+        }
         packed::AddressVec::new_builder()
             .push(
                 packed::Address::new_builder()
@@ -898,5 +883,79 @@ mod tests {
             status.is_ok(),
             "the sync should start NAT traversal: {status}"
         );
+    }
+
+    fn address_vec(addrs: &[&str]) -> packed::AddressVec {
+        packed::AddressVec::new_builder()
+            .extend(addrs.iter().map(|addr| {
+                let addr: Multiaddr = addr.parse().unwrap();
+                packed::Address::new_builder().bytes(addr.to_vec()).build()
+            }))
+            .build()
+    }
+
+    async fn request_to_local_peer(
+        context: &mut TestContext,
+        from: &PeerId,
+        listen_addrs: packed::AddressVec,
+    ) -> Status {
+        let request = packed::ConnectionRequest::new_builder()
+            .from(from.as_bytes())
+            .to(context.network_state.local_peer_id().as_bytes())
+            .max_hops(MAX_HOPS)
+            .listen_addrs(listen_addrs)
+            .build();
+        ConnectionRequestProcess::new(
+            request.as_reader(),
+            &mut context.protocol,
+            context.session_id,
+            &context.p2p_control,
+            0,
+        )
+        .execute()
+        .await
+    }
+
+    #[tokio::test]
+    async fn ignores_unreachable_listen_addrs() {
+        let from = PeerId::random();
+        let mut context = build_test_context(&from);
+        let listen_addrs = address_vec(&[
+            "/ip4/127.0.0.1/tcp/8115",
+            "/ip4/10.0.0.1/tcp/8115",
+            "/ip4/169.254.169.254/tcp/80",
+        ]);
+
+        let status = request_to_local_peer(&mut context, &from, listen_addrs).await;
+
+        assert_eq!(status.code(), StatusCode::Ignore);
+        assert_eq!(status.should_ban(), None);
+        assert!(!context.protocol.pending_delivered.contains_key(&from));
+    }
+
+    #[tokio::test]
+    async fn keeps_reachable_listen_addrs() {
+        let from = PeerId::random();
+        let mut context = build_test_context(&from);
+        let listen_addrs = address_vec(&["/ip4/127.0.0.1/tcp/8115", "/ip4/8.8.8.8/tcp/8115"]);
+
+        let status = request_to_local_peer(&mut context, &from, listen_addrs).await;
+
+        // the global address passes the filter, so the request is not ignored for an empty
+        // address list (sending the reply fails here because the test service is not running)
+        assert_ne!(status.code(), StatusCode::Ignore, "{status}");
+    }
+
+    #[tokio::test]
+    async fn allows_local_listen_addrs_without_global_ip_only() {
+        let from = PeerId::random();
+        let mut context = build_test_context(&from);
+        context.protocol.set_global_ip_only(false);
+        let listen_addrs = address_vec(&["/ip4/127.0.0.1/tcp/8115"]);
+
+        let status = request_to_local_peer(&mut context, &from, listen_addrs).await;
+
+        // the address passes the filter, so the request is not ignored for an empty address list
+        assert_ne!(status.code(), StatusCode::Ignore, "{status}");
     }
 }

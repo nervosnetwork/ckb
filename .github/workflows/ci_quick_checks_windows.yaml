@@ -41,6 +41,7 @@ jobs:
         with:
           python-version: "3.x"
       - uses: actions/checkout@v6
+      - uses: ./.github/actions/trust-github-ssh-host
       - name: Cache cargo target
         if: github.event_name == 'pull_request'
         uses: actions/cache@v5

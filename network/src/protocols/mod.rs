@@ -53,13 +53,14 @@ use crate::SupportProtocols;
 /// contain a literal socket pair, which the dialer would ignore in favour of
 /// the DNS name. Other non-socket addresses are accepted only when they
 /// contain an onion3 component, which is dialed through the Tor proxy.
+/// An IPv4-mapped IPv6 address is checked as the IPv4 address it maps to.
 fn is_allowed_remote_addr(addr: &Multiaddr, global_ip_only: bool) -> bool {
     if has_dns_component(addr) {
         return false;
     }
 
     if let Some(socket_addr) = multiaddr_to_socketaddr(addr) {
-        !global_ip_only || is_reachable(socket_addr.ip())
+        !global_ip_only || is_reachable(socket_addr.ip().to_canonical())
     } else {
         addr.iter()
             .any(|protocol| matches!(protocol, Protocol::Onion3(_)))

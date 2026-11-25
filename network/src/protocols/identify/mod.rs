@@ -11,7 +11,7 @@ use p2p::{
     multiaddr::{Multiaddr, Protocol},
     service::TargetProtocol,
     traits::ServiceProtocol,
-    utils::extract_peer_id,
+    utils::{extract_peer_id, multiaddr_to_socketaddr},
 };
 
 mod protocol;
@@ -30,6 +30,16 @@ const CHECK_TIMEOUT_TOKEN: u64 = 100;
 const CHECK_TIMEOUT_INTERVAL: u64 = 1;
 const DEFAULT_TIMEOUT: u64 = 8;
 const MAX_ADDRS: usize = 10;
+
+/// Whether an address that a remote peer says it observed for us may be recorded.
+///
+/// Observed addresses are mixed into the listen addresses this node advertises (Identify and
+/// HolePunching), so only IP addresses passing `is_allowed_remote_addr` are kept: no DNS
+/// component, and with `global_ip_only` a globally reachable IP (an IPv4-mapped IPv6 address
+/// is checked as the IPv4 address it maps to).
+fn is_observed_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
+    multiaddr_to_socketaddr(addr).is_some() && is_allowed_remote_addr(addr, global_ip_only)
+}
 
 /// The misbehavior to report to underlying peer storage
 #[allow(dead_code)]
@@ -157,6 +167,15 @@ impl<T: Callback> IdentifyProtocol<T> {
         );
 
         let session = context.session;
+        if !is_observed_addr_allowed(&observed, self.global_ip_only) {
+            // honest peers in the same local network report private addresses, ignore them
+            // instead of treating the peer as misbehaving
+            debug!(
+                "IdentifyProtocol ignore unreachable observed address {}, session: {:?}",
+                observed, session
+            );
+            return MisbehaveResult::Continue;
+        }
         self.callback.add_observed_addr(observed, session.id);
         MisbehaveResult::Continue
     }
@@ -562,5 +581,42 @@ bitflags::bitflags! {
         const LIGHT_CLIENT = 0b10000;
         /// Client-side block filter protocol can provide BlockFilter download service
         const BLOCK_FILTER = 0b100000;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_remote_addr, is_observed_addr_allowed};
+    use p2p::multiaddr::Multiaddr;
+
+    #[test]
+    fn test_identify_observed_addr_allowed_by_policy() {
+        let global: Multiaddr = "/ip4/8.8.8.8/tcp/8115".parse().unwrap();
+        let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/8115".parse().unwrap();
+        let private: Multiaddr = "/ip4/192.168.1.1/tcp/8115".parse().unwrap();
+        let dns: Multiaddr = "/dns4/example.com/tcp/8115".parse().unwrap();
+        let mixed_dns: Multiaddr = "/ip4/8.8.8.8/tcp/8115/dns4/localhost/tcp/8116"
+            .parse()
+            .unwrap();
+        assert!(!is_observed_addr_allowed(&mixed_dns, true));
+        assert!(!is_observed_addr_allowed(&mixed_dns, false));
+
+        assert!(is_observed_addr_allowed(&global, true));
+        assert!(!is_observed_addr_allowed(&loopback, true));
+        assert!(!is_observed_addr_allowed(&private, true));
+        assert!(!is_observed_addr_allowed(&dns, true));
+        let mapped_global: Multiaddr = "/ip6/::ffff:8.8.8.8/tcp/8115".parse().unwrap();
+        let mapped_private: Multiaddr = "/ip6/::ffff:192.168.1.1/tcp/8115".parse().unwrap();
+        let mapped_loopback: Multiaddr = "/ip6/::ffff:127.0.0.1/tcp/8115".parse().unwrap();
+        assert!(is_observed_addr_allowed(&mapped_global, true));
+        assert!(!is_observed_addr_allowed(&mapped_private, true));
+        assert!(!is_observed_addr_allowed(&mapped_loopback, true));
+        assert!(is_allowed_remote_addr(&mapped_global, true));
+        assert!(!is_allowed_remote_addr(&mapped_private, true));
+        assert!(!is_allowed_remote_addr(&mapped_loopback, true));
+
+        assert!(is_observed_addr_allowed(&loopback, false));
+        assert!(is_observed_addr_allowed(&private, false));
+        assert!(!is_observed_addr_allowed(&dns, false));
     }
 }
