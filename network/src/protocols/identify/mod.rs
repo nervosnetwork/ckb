@@ -11,7 +11,7 @@ use p2p::{
     multiaddr::{Multiaddr, Protocol},
     service::TargetProtocol,
     traits::ServiceProtocol,
-    utils::{extract_peer_id, is_reachable, multiaddr_to_socketaddr},
+    utils::{extract_peer_id, multiaddr_to_socketaddr},
 };
 
 mod protocol;
@@ -34,11 +34,11 @@ const MAX_ADDRS: usize = 10;
 /// Whether an address that a remote peer says it observed for us may be recorded.
 ///
 /// Observed addresses are mixed into the listen addresses this node advertises (Identify and
-/// HolePunching), so with `global_ip_only` only globally reachable IP addresses are kept. An
-/// IPv4-mapped IPv6 address is checked as the IPv4 address it maps to.
+/// HolePunching), so only IP addresses passing `is_allowed_remote_addr` are kept: no DNS
+/// component, and with `global_ip_only` a globally reachable IP (an IPv4-mapped IPv6 address
+/// is checked as the IPv4 address it maps to).
 fn is_observed_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
-    multiaddr_to_socketaddr(addr)
-        .is_some_and(|socket_addr| !global_ip_only || is_reachable(socket_addr.ip().to_canonical()))
+    multiaddr_to_socketaddr(addr).is_some() && is_allowed_remote_addr(addr, global_ip_only)
 }
 
 /// The misbehavior to report to underlying peer storage
@@ -595,6 +595,11 @@ mod tests {
         let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/8115".parse().unwrap();
         let private: Multiaddr = "/ip4/192.168.1.1/tcp/8115".parse().unwrap();
         let dns: Multiaddr = "/dns4/example.com/tcp/8115".parse().unwrap();
+        let mixed_dns: Multiaddr = "/ip4/8.8.8.8/tcp/8115/dns4/localhost/tcp/8116"
+            .parse()
+            .unwrap();
+        assert!(!is_observed_addr_allowed(&mixed_dns, true));
+        assert!(!is_observed_addr_allowed(&mixed_dns, false));
 
         assert!(is_observed_addr_allowed(&global, true));
         assert!(!is_observed_addr_allowed(&loopback, true));

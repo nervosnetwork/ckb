@@ -339,7 +339,7 @@ impl<'a> ConnectionRequestProcess<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::{borrow::Cow, sync::Arc};
+    use std::{borrow::Cow, net::Ipv4Addr, sync::Arc};
 
     use ckb_app_config::NetworkConfig;
     use p2p::{
@@ -760,13 +760,14 @@ mod tests {
         assert_eq!(context.protocol.pending_delivered.len(), acknowledged.len());
     }
 
-    // A TCP listen address with a ~480 KB DNS component still parses and passes the IP/TCP
-    // filter, so one request can retain almost half a megabyte.
+    // A ~480 KB TCP listen address, made of a global socket pair repeated, still parses and
+    // passes the traversal filter, so one request can retain almost half a megabyte.
     fn huge_listen_addr() -> packed::AddressVec {
-        let name = "a".repeat(480 * 1024);
-        let listen_addr: Multiaddr = format!("/ip4/8.8.8.8/tcp/8333/dns4/{name}")
-            .parse()
-            .unwrap();
+        let mut listen_addr: Multiaddr = "/ip4/8.8.8.8/tcp/8333".parse().unwrap();
+        while listen_addr.len() < 480 * 1024 {
+            listen_addr.push(Protocol::Ip4(Ipv4Addr::new(8, 8, 8, 8)));
+            listen_addr.push(Protocol::Tcp(8333));
+        }
         packed::AddressVec::new_builder()
             .push(
                 packed::Address::new_builder()

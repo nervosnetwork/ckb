@@ -17,29 +17,31 @@ use ckb_types::{packed, prelude::*};
 use p2p::{
     multiaddr::{Multiaddr, Protocol},
     runtime,
-    utils::{TransportType, find_type, is_reachable, multiaddr_to_socketaddr},
+    utils::{TransportType, find_type, multiaddr_to_socketaddr},
 };
 use tokio::net::{TcpSocket, TcpStream};
 
-use crate::{PeerId, protocols::hole_punching::MAX_HOPS};
+use crate::{
+    PeerId,
+    protocols::{hole_punching::MAX_HOPS, is_allowed_remote_addr},
+};
 
 /// Whether a listen address received from a remote peer may be used as a NAT traversal target.
 ///
-/// Only plain TCP over IPv4/IPv6 is supported. When `global_ip_only` is set, addresses that are
-/// not globally reachable (private, loopback, link-local, unspecified, ...) are rejected, the
-/// same rule Identify applies to remote listen addresses, so a peer cannot make this node open
-/// connections into its local network. An IPv4-mapped IPv6 address is checked as the IPv4
-/// address it maps to.
+/// Only plain TCP over IPv4/IPv6 is supported. The address must also pass
+/// `is_allowed_remote_addr`, the rule Identify and Discovery apply to remote listen addresses:
+/// it must not contain a DNS component, and when `global_ip_only` is set its IP must be
+/// globally reachable (an IPv4-mapped IPv6 address is checked as the IPv4 address it maps to).
+/// After a successful traversal the original multiaddr, not the extracted socket address, is
+/// stored by Identify for redial, so a DNS component after the literal socket pair would let a
+/// peer steer that redial into this node's local network.
 pub(crate) fn is_traversal_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
-    if !matches!(find_type(addr), TransportType::Tcp)
-        || !addr
+    matches!(find_type(addr), TransportType::Tcp)
+        && addr
             .iter()
             .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
-    {
-        return false;
-    }
-    multiaddr_to_socketaddr(addr)
-        .is_some_and(|socket_addr| !global_ip_only || is_reachable(socket_addr.ip().to_canonical()))
+        && multiaddr_to_socketaddr(addr).is_some()
+        && is_allowed_remote_addr(addr, global_ip_only)
 }
 
 // Attempt to establish a TCP connection with NAT traversal
@@ -506,6 +508,9 @@ mod test {
         ];
         let unsupported = [
             addr("/dns4/localhost/tcp/8115"),
+            // a DNS component after a global socket pair, which a redial would resolve
+            addr("/ip4/8.8.8.8/tcp/8115/dns4/localhost/tcp/8116"),
+            addr("/ip6/2001:4860::8888/tcp/8115/dns6/localhost/tcp/8116"),
             addr("/ip4/8.8.8.8/tcp/8115/ws"),
             "/memory/8115".parse().unwrap(),
         ];
