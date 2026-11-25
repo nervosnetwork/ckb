@@ -2154,7 +2154,9 @@ impl ChainRpc for ChainRpcImpl {
             &block_hash,
             self.shared.consensus().median_time_block_count(),
         );
-        Ok(Some(median_time.into()))
+        // A main-chain block's ancestors are stored, but report the missing data as "not found"
+        // rather than panicking if the store ever hands us an incomplete chain.
+        Ok(median_time.map(Into::into))
     }
 
     fn estimate_cycles(&self, tx: Transaction) -> Result<EstimateCycles> {

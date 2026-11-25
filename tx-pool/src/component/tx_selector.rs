@@ -179,18 +179,18 @@ impl<'a> TxSelector<'a> {
         size_limit: usize,
         cycles_limit: Cycle,
     ) -> Result<Vec<(ProposalShortId, TxEntry)>, PackageRejection> {
-        if size.saturating_add(tx_entry.ancestors_size) > size_limit
-            || cycles.saturating_add(tx_entry.ancestors_cycles) > cycles_limit
-        {
-            return Err(PackageRejection::Capacity);
-        }
-
         let ancestors_ids = self.pool_map.calc_ancestors(&tx_entry.proposal_short_id());
         if ancestors_ids
             .iter()
             .any(|id| !self.pool_map.has_proposed(id))
         {
             return Err(PackageRejection::UnproposedAncestor);
+        }
+
+        if size.saturating_add(tx_entry.ancestors_size) > size_limit
+            || cycles.saturating_add(tx_entry.ancestors_cycles) > cycles_limit
+        {
+            return Err(PackageRejection::Capacity);
         }
 
         let mut ancestors = ancestors_ids

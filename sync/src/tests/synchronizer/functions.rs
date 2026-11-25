@@ -11,7 +11,8 @@ use ckb_network::{
     async_trait, bytes::Bytes,
 };
 use ckb_reward_calculator::RewardCalculator;
-use ckb_shared::types::HeaderIndex;
+use ckb_shared::block_status::BlockStatus;
+use ckb_shared::types::{HeaderIndex, HeaderIndexView};
 use ckb_shared::{Shared, SharedBuilder, Snapshot};
 use ckb_store::ChainStore;
 use ckb_systemtime::unix_time_as_millis;
@@ -175,6 +176,11 @@ fn test_locator() {
         .active_chain()
         .get_locator(shared.snapshot().tip_header().into());
 
+    let missing = (num, ckb_types::packed::Byte32::zero()).into();
+    assert_eq!(
+        synchronizer.shared.active_chain().get_locator(missing),
+        locator
+    );
     let mut expect = Vec::new();
 
     for i in index.iter() {
@@ -1428,4 +1434,70 @@ fn test_internal_db_error() {
         .blocking_insert_new_block(&synchronizer.chain, Arc::clone(&block));
 
     assert!(is_internal_db_error(&status.err().unwrap()));
+}
+
+// A header whose own parent is unknown is exactly what the node keeps after an expired orphan:
+// the orphan's descendants stay in the header map while the block they are built on is gone.
+// Verifying a header on top of such a descendant walks the median-time window into the missing
+// ancestor. It must be reported as temporarily invalid so the peer can retry, instead of
+// panicking the sync task (which shuts the node down via `broadcast_exit_signals`).
+#[test]
+fn header_with_missing_ancestor_is_temporarily_invalid() {
+    let (_chain, shared, synchronizer) = start_chain(None);
+    let tip = shared.snapshot().tip_header().clone();
+
+    let snapshot = shared.snapshot();
+    let epoch = snapshot.epoch_ext();
+    let orphaned_epoch = epoch.number_with_fraction(tip.number() + 1);
+    let header_epoch = epoch.number_with_fraction(tip.number() + 2);
+
+    // The parent of `orphaned` is not known to this node at all.
+    let orphaned = tip
+        .as_advanced_builder()
+        .number(tip.number() + 1)
+        .epoch(orphaned_epoch)
+        .timestamp(tip.timestamp() + 1)
+        .parent_hash(Byte32::from_slice(&[1u8; 32]).unwrap())
+        .build();
+
+    let total_difficulty = shared.snapshot().total_difficulty().clone();
+    shared.header_map().insert(HeaderIndexView::new(
+        orphaned.hash(),
+        orphaned.number(),
+        orphaned.epoch(),
+        orphaned.timestamp(),
+        orphaned.parent_hash(),
+        total_difficulty,
+    ));
+    shared.insert_block_status(orphaned.hash(), BlockStatus::HEADER_VALID);
+
+    let header = orphaned
+        .as_advanced_builder()
+        .number(orphaned.number() + 1)
+        .epoch(header_epoch)
+        .timestamp(orphaned.timestamp() + 1)
+        .parent_hash(orphaned.hash())
+        .build();
+
+    let sendheaders = SendHeadersBuilder::default()
+        .headers(vec![header.data()])
+        .build();
+    let mock_nc = Arc::new(mock_network_context(1));
+    let peer: PeerIndex = 1.into();
+    synchronizer.on_connected(mock_nc.as_ref(), peer);
+
+    let status = HeadersProcess::new(
+        sendheaders.as_reader(),
+        &synchronizer,
+        peer,
+        &(mock_nc as Arc<dyn CKBProtocolContext + Sync>),
+    )
+    .execute();
+
+    assert_eq!(status, Status::ok());
+    assert!(
+        !shared
+            .get_block_status(&header.hash())
+            .contains(BlockStatus::BLOCK_INVALID)
+    );
 }

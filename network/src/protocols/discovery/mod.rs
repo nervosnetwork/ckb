@@ -7,9 +7,10 @@ use p2p::{
     context::{ProtocolContext, ProtocolContextMutRef, SessionContext},
     multiaddr::Multiaddr,
     traits::ServiceProtocol,
-    utils::{is_reachable, multiaddr_to_socketaddr},
 };
 use rand::seq::SliceRandom;
+
+use super::is_allowed_remote_addr;
 
 pub use self::{
     addr::{AddressManager, MisbehaveResult, Misbehavior},
@@ -346,14 +347,7 @@ impl AddressManager for DiscoveryAddressManager {
     }
 
     fn is_valid_addr(&self, addr: &Multiaddr) -> bool {
-        if !self.discovery_local_address {
-            match multiaddr_to_socketaddr(addr) {
-                Some(socket_addr) => is_reachable(socket_addr.ip()),
-                None => true,
-            }
-        } else {
-            true
-        }
+        is_allowed_remote_addr(addr, !self.discovery_local_address)
     }
 
     fn add_new_addr(&mut self, session_id: SessionId, addr: (Multiaddr, Flags)) {

@@ -271,6 +271,16 @@ impl EpochExt {
         EpochNumberWithFraction::new(self.number(), number - self.start_number(), self.length())
     }
 
+    /// Returns the epoch fraction only when the block height belongs to this epoch.
+    pub fn checked_number_with_fraction(
+        &self,
+        number: BlockNumber,
+    ) -> Option<EpochNumberWithFraction> {
+        let index = number.checked_sub(self.start_number())?;
+        (index < self.length())
+            .then(|| EpochNumberWithFraction::new(self.number(), index, self.length()))
+    }
+
     // We name this issuance since it covers multiple parts: block reward,
     // NervosDAO issuance as well as treasury part.
     /// Returns the secondary block issuance for a given block number.

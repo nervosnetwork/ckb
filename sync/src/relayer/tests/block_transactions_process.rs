@@ -1,7 +1,6 @@
 use crate::relayer::block_transactions_process::BlockTransactionsProcess;
 use crate::relayer::compact_block_process::CompactBlockProcess;
 use crate::relayer::tests::helper::{MockProtocolContext, build_chain, gen_block};
-use crate::types::PendingCompactBlock;
 use crate::{Status, StatusCode};
 use ckb_network::{PeerIndex, SupportProtocols};
 use ckb_store::ChainStore;
@@ -15,7 +14,6 @@ use ckb_types::{
         IndexTransaction, OutPoint,
     },
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 #[test]
@@ -39,24 +37,14 @@ fn test_missing_requested_uncle_response_is_rejected() {
     let compact_block = CompactBlock::build_from_block(&block, &prefilled);
     let block_hash = compact_block.header().calc_header_hash();
 
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            block_hash.clone(),
-            (
-                HashMap::from_iter(vec![(
-                    peer_index,
-                    PendingCompactBlock {
-                        compact_block,
-                        missing_transactions: vec![],
-                        missing_uncles: vec![0],
-                    },
-                )]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &block_hash,
+        peer_index,
+        compact_block,
+        vec![],
+        vec![0],
+    ))
+    .unwrap();
 
     let block_transactions: BlockTransactions = packed::BlockTransactions::new_builder()
         .block_hash(block_hash)
@@ -121,34 +109,22 @@ fn test_accept_block() {
     let compact_block = CompactBlock::build_from_block(&block, &prefilled);
     let hash = compact_block.header().calc_header_hash();
 
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            hash.clone(),
-            (
-                HashMap::from_iter(vec![
-                    (
-                        peer_index,
-                        PendingCompactBlock {
-                            compact_block: compact_block.clone(),
-                            missing_transactions: vec![1],
-                            missing_uncles: vec![0],
-                        },
-                    ),
-                    (
-                        other_peer_index,
-                        PendingCompactBlock {
-                            compact_block,
-                            missing_transactions: vec![1],
-                            missing_uncles: vec![],
-                        },
-                    ),
-                ]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &hash,
+        peer_index,
+        compact_block.clone(),
+        vec![1],
+        vec![0],
+    ))
+    .unwrap();
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &hash,
+        other_peer_index,
+        compact_block,
+        vec![1],
+        vec![],
+    ))
+    .unwrap();
 
     let block_transactions: BlockTransactions = packed::BlockTransactions::new_builder()
         .block_hash(block.header().hash())
@@ -208,24 +184,14 @@ fn test_unknown_request() {
     let compact_block = CompactBlock::build_from_block(&block, &prefilled);
 
     let foo_peer_index: PeerIndex = 998.into();
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            compact_block.header().calc_header_hash(),
-            (
-                HashMap::from_iter(vec![(
-                    foo_peer_index,
-                    PendingCompactBlock {
-                        compact_block,
-                        missing_transactions: vec![1],
-                        missing_uncles: vec![],
-                    },
-                )]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &compact_block.header().calc_header_hash(),
+        foo_peer_index,
+        compact_block,
+        vec![1],
+        vec![],
+    ))
+    .unwrap();
 
     let block_transactions: BlockTransactions = packed::BlockTransactions::new_builder()
         .block_hash(block.header().hash())
@@ -268,25 +234,14 @@ fn test_state_mismatch_is_not_bannable() {
     let compact_block = CompactBlock::build_from_block(&block, &prefilled);
     let block_hash = compact_block.header().calc_header_hash();
 
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            block_hash.clone(),
-            (
-                HashMap::from_iter(vec![(
-                    peer_index,
-                    PendingCompactBlock {
-                        compact_block,
-                        // 6 is out of range for this compact block short-ids table.
-                        missing_transactions: vec![6],
-                        missing_uncles: vec![],
-                    },
-                )]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &block_hash,
+        peer_index,
+        compact_block,
+        vec![6],
+        vec![],
+    ))
+    .unwrap();
 
     let block_transactions: BlockTransactions = packed::BlockTransactions::new_builder()
         .block_hash(block_hash)
@@ -348,24 +303,14 @@ fn test_invalid_transaction_root() {
 
     let block_hash = compact_block.header().calc_header_hash();
 
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            block_hash.clone(),
-            (
-                HashMap::from_iter(vec![(
-                    peer_index,
-                    PendingCompactBlock {
-                        compact_block,
-                        missing_transactions: vec![1],
-                        missing_uncles: vec![],
-                    },
-                )]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &block_hash,
+        peer_index,
+        compact_block,
+        vec![1],
+        vec![],
+    ))
+    .unwrap();
 
     let block_transactions: BlockTransactions = packed::BlockTransactions::new_builder()
         .block_hash(block_hash)
@@ -455,26 +400,14 @@ fn test_collision_and_send_missing_indexes() {
     }
 
     let hash = compact_block.header().calc_header_hash();
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            hash.clone(),
-            (
-                vec![(
-                    peer_index,
-                    PendingCompactBlock {
-                        compact_block,
-                        missing_transactions: vec![1],
-                        missing_uncles: vec![],
-                    },
-                )]
-                .into_iter()
-                .collect(),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &hash,
+        peer_index,
+        compact_block,
+        vec![1],
+        vec![],
+    ))
+    .unwrap();
 
     let block_transactions = packed::BlockTransactions::new_builder()
         .block_hash(block.header().hash())
@@ -511,7 +444,7 @@ fn test_collision_and_send_missing_indexes() {
         let pending_compact_blocks = rt.block_on(relayer.shared.state().pending_compact_blocks());
         let (peers_map, _) = pending_compact_blocks.get(&hash).unwrap();
         let peer_pending = peers_map.get(&peer_index).unwrap();
-        assert_eq!(peer_pending.missing_transactions, vec![1, 2]);
+        assert_eq!(&*peer_pending.missing_transactions, &[1, 2]);
         assert!(peer_pending.missing_uncles.is_empty());
     }
 
@@ -579,24 +512,14 @@ fn test_missing() {
 
     // tx3 should be in tx_pool already, but it's not.
     // so the reconstruct block will fail
-    {
-        let mut pending_compact_blocks =
-            rt.block_on(relayer.shared.state().pending_compact_blocks());
-        pending_compact_blocks.insert(
-            compact_block.header().calc_header_hash(),
-            (
-                HashMap::from_iter(vec![(
-                    peer_index,
-                    PendingCompactBlock {
-                        compact_block,
-                        missing_transactions: vec![1],
-                        missing_uncles: vec![],
-                    },
-                )]),
-                ckb_systemtime::unix_time_as_millis(),
-            ),
-        );
-    }
+    rt.block_on(relayer.shared.track_pending_compact_block(
+        &compact_block.header().calc_header_hash(),
+        peer_index,
+        compact_block,
+        vec![1],
+        vec![],
+    ))
+    .unwrap();
 
     let block_transactions = packed::BlockTransactions::new_builder()
         .block_hash(block.header().hash())
@@ -643,7 +566,7 @@ fn test_missing() {
 // produced them, so every response is verified against its own layout.
 #[test]
 fn test_peer_response_is_verified_against_its_own_compact_block_layout() {
-    let (_chain, relayer, _) = build_chain(5);
+    let (_chain, mut relayer, _) = build_chain(5);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -729,18 +652,27 @@ fn test_peer_response_is_verified_against_its_own_compact_block_layout() {
             pending_a.compact_block.as_slice(),
             compact_block_a.as_slice()
         );
-        assert_eq!(pending_a.missing_transactions, vec![1]);
+        assert_eq!(&*pending_a.missing_transactions, &[1]);
         let pending_b = peers_map.get(&peer_b).unwrap();
         assert_eq!(
             pending_b.compact_block.as_slice(),
             compact_block_b.as_slice()
         );
-        assert_eq!(pending_b.missing_transactions, vec![1, 2]);
+        assert_eq!(&*pending_b.missing_transactions, &[1, 2]);
     }
 
     // Peer B answers the request with exactly the transactions of its own
     // layout. This used to index peer A's two-position short-id table with
     // index 2 and panic; now it verifies and reconstructs successfully.
+    // Disconnecting one peer must keep the other layout usable.
+    use ckb_network::CKBProtocolHandler;
+    rt.block_on(relayer.disconnected(Arc::<MockProtocolContext>::clone(&nc), peer_a));
+    {
+        let pending = rt.block_on(relayer.shared.state().pending_compact_blocks());
+        let (peers, _) = &pending[&block_hash];
+        assert!(!peers.contains_key(&peer_a));
+        assert!(peers.contains_key(&peer_b));
+    }
     let block_transactions = packed::BlockTransactions::new_builder()
         .block_hash(block_hash.clone())
         .transactions(vec![tx2.data(), tx3.data()])
@@ -755,4 +687,102 @@ fn test_peer_response_is_verified_against_its_own_compact_block_layout() {
 
     let pending_compact_blocks = rt.block_on(relayer.shared.state().pending_compact_blocks());
     assert!(pending_compact_blocks.get(&block_hash).is_none());
+}
+
+#[test]
+fn full_block_sync_continues_during_an_unrelated_compact_reconstruction() {
+    use crate::{Relayer, SyncShared, Synchronizer};
+    use ckb_chain::ChainServiceScope;
+    use ckb_network::SupportProtocols;
+    use ckb_shared::SharedBuilder;
+    use ckb_types::{bytes::Bytes, core::TransactionBuilder};
+    let (base, mut package) = SharedBuilder::with_temp_db()
+        .consensus(ckb_test_chain_utils::always_success_consensus())
+        .build()
+        .unwrap();
+    let chain = ChainServiceScope::new(package.take_chain_services_builder());
+    let shared = Arc::new(SyncShared::new(
+        base,
+        Default::default(),
+        package.take_relay_tx_receiver(),
+    ));
+    let sync = Synchronizer::new(chain.chain_controller().clone(), Arc::clone(&shared));
+    let relay = Relayer::new(chain.chain_controller().clone(), Arc::clone(&shared));
+    let full = gen_block(
+        &shared.active_chain().tip_header(),
+        shared.shared(),
+        0,
+        1,
+        None,
+    );
+    let peer = 1.into();
+    shared.insert_valid_header(peer, &full.header()).unwrap();
+    shared
+        .state()
+        .write_inflight_blocks()
+        .insert(peer, (&full.header()).into());
+    let tx = TransactionBuilder::default()
+        .output(packed::CellOutput::default())
+        .output_data(Bytes::new())
+        .build();
+    let other = full
+        .as_advanced_builder()
+        .transaction(tx.clone())
+        .transaction(TransactionBuilder::default().build())
+        .build();
+    let hash = other.hash();
+    let layout = packed::CompactBlock::build_from_block(&other, &Default::default());
+    let reply = packed::BlockTransactions::new_builder()
+        .block_hash(hash.clone())
+        .transactions(vec![tx.data()])
+        .build();
+    let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        shared
+            .track_pending_compact_block(&hash, peer, layout.clone(), vec![1], vec![])
+            .await
+            .unwrap();
+        // The tx-pool receiver remains alive in the package, so the unresolved short ID suspends reconstruction.
+        let response = BlockTransactionsProcess::new(
+            reply.as_reader(),
+            &relay,
+            Arc::<MockProtocolContext>::clone(&nc),
+            peer,
+        )
+        .execute();
+        tokio::pin!(response);
+        assert!(futures::poll!(&mut response).is_pending());
+
+        let message = packed::SendBlock::new_builder().block(full.data()).build();
+        let handling =
+            crate::synchronizer::BlockProcess::new(message.as_reader(), &sync, peer, nc).execute();
+        tokio::time::timeout(std::time::Duration::from_secs(2), handling)
+            .await
+            .unwrap();
+        assert!(!shared.needs_block_body(&full.hash()));
+        // A late completion cannot update a new request for the same peer, hash and layout.
+        shared
+            .state()
+            .pending_compact_blocks()
+            .await
+            .remove(&hash)
+            .unwrap();
+        shared
+            .track_pending_compact_block(&hash, peer, layout, vec![1], vec![])
+            .await
+            .unwrap();
+        drop(package);
+        assert_eq!(response.await, Status::ignored());
+        assert!(
+            shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .contains_key(&hash)
+        );
+    });
 }
