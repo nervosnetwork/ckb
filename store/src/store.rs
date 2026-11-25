@@ -21,6 +21,7 @@ use ckb_types::{
     },
     packed::{self, OutPoint},
     prelude::*,
+    utilities::merkle_root,
 };
 
 fn is_in_freezer(freezer: &Freezer, number: BlockNumber) -> bool {
@@ -106,6 +107,66 @@ pub trait ChainStore: Send + Sync + Sized {
             header,
             uncles.data().calc_uncles_hash(),
             self.get_block_extension(h),
+        ))
+    }
+
+    /// Get block header, uncle hash, extension, transaction hashes, and
+    /// witnesses root without materializing full `TransactionView` bodies.
+    #[allow(clippy::type_complexity)]
+    fn get_block_tx_proof_parts(
+        &self,
+        h: &packed::Byte32,
+    ) -> Option<(
+        HeaderView,
+        packed::Byte32,
+        Option<packed::Bytes>,
+        Vec<packed::Byte32>,
+        packed::Byte32,
+    )> {
+        let header = self.get_block_header(h)?;
+        if let Some(freezer) = self.freezer()
+            && is_in_freezer(freezer, header.number())
+        {
+            let raw_block = freezer.retrieve(header.number()).expect("block frozen")?;
+            let raw_block_reader =
+                packed::BlockReader::from_compatible_slice(&raw_block).expect("checked data");
+            if raw_block_reader.calc_header_hash().as_slice() == h.as_slice() {
+                let (tx_hashes, witness_hashes): (Vec<_>, Vec<_>) = raw_block_reader
+                    .transactions()
+                    .iter()
+                    .map(|tx| (tx.calc_tx_hash(), tx.calc_witness_hash()))
+                    .unzip();
+                return Some((
+                    header,
+                    raw_block_reader.calc_uncles_hash(),
+                    raw_block_reader
+                        .extension()
+                        .map(|extension| extension.to_entity()),
+                    tx_hashes,
+                    merkle_root(&witness_hashes),
+                ));
+            }
+        }
+
+        let uncles = self.get_block_uncles(h)?;
+        let prefix = h.as_slice();
+        let (tx_hashes, witness_hashes): (Vec<_>, Vec<_>) = self
+            .get_iter(
+                COLUMN_BLOCK_BODY,
+                IteratorMode::From(prefix, Direction::Forward),
+            )
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(_key, value)| {
+                let reader = packed::TransactionViewReader::from_slice_should_be_ok(value.as_ref());
+                (reader.hash().to_entity(), reader.witness_hash().to_entity())
+            })
+            .unzip();
+        Some((
+            header,
+            uncles.data().calc_uncles_hash(),
+            self.get_block_extension(h),
+            tx_hashes,
+            merkle_root(&witness_hashes),
         ))
     }
 

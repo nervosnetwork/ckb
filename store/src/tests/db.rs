@@ -371,4 +371,17 @@ fn freezer_get_transaction_keeps_hash_lookup_contract_for_same_height_side_tx() 
         .expect("get side transaction");
     assert_eq!(tx, side_tx);
     assert_eq!(tx_info.block_hash, side_block_hash);
+
+    for block in [&frozen_block, &side_block] {
+        assert_eq!(
+            store.get_block_tx_proof_parts(&block.hash()),
+            Some((
+                block.header(),
+                block.calc_uncles_hash(),
+                block.extension(),
+                block.tx_hashes().to_vec(),
+                block.calc_witnesses_root(),
+            ))
+        );
+    }
 }
