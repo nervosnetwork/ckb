@@ -32,6 +32,12 @@ jobs:
           Remove-Item -Path "C:\Program Files (x86)\Android" -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item -Path "$env:PROGRAMDATA\chocolatey" -Recurse -Force -ErrorAction SilentlyContinue
       - uses: actions/checkout@v6
+      - name: Trust GitHub SSH host key
+        shell: bash
+        run: |
+          mkdir -p ~/.ssh
+          printf '\n' >> ~/.ssh/known_hosts
+          cat devtools/ci/github_known_hosts >> ~/.ssh/known_hosts
       - name: Cache cargo target
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/heads/rc/') && !startsWith(github.ref, 'refs/heads/pkg/'))
         uses: actions/cache@v5
