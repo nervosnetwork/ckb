@@ -132,7 +132,7 @@ impl HeaderFieldsProvider for CandidateHeaderFields<'_> {
         let median_time_block_count = self.snapshot.consensus().median_time_block_count();
         let timestamp = self
             .snapshot
-            .block_median_time(&self.candidate.parent_hash(), median_time_block_count)
+            .block_median_time(&self.candidate.parent_hash(), median_time_block_count)?
             .saturating_add(1);
         Some(HeaderFields {
             hash: self.candidate.hash(),
