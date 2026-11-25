@@ -793,7 +793,7 @@ impl PoolMap {
                 return Err(Reject::ExceededMaximumAncestorsCount);
             }
             // Try removable readers in fee order. Their removal can disconnect
-            // upstream ancestors too, so recount instead of subtracting readers.
+            // upstream ancestors too, so recount only once direct parents fit.
             for candidate in self.entries.iter_by_evict_key() {
                 if !cell_ref_parents.contains(&candidate.id)
                     || required.contains(&candidate.id)
@@ -804,6 +804,9 @@ impl PoolMap {
                 evicted.insert(candidate.id.clone());
                 evicted.extend(self.calc_descendants(&candidate.id));
                 parents.retain(|id| !evicted.contains(id));
+                if parents.len() >= self.max_ancestors_count {
+                    continue;
+                }
                 ancestors = self
                     .links
                     .calc_relation_ids(parents.clone(), Relation::Parents);
@@ -886,16 +889,25 @@ impl PoolMap {
         let ancestors = self
             .links
             .calc_relation_ids(links.parents.clone(), Relation::Parents);
+        let mut children = self
+            .links
+            .calc_relation_ids(links.children.clone(), Relation::Children);
+        children.retain(|id| !removed.contains(id));
         let mut affected = ancestors.clone();
         for id in removed.iter() {
             affected.extend(self.calc_ancestors(id));
         }
         let mut modified = HashMap::new();
+        let mut candidate_dirty = true;
+        let mut unchanged_iter = [Status::Pending, Status::Gap, Status::Proposed]
+            .into_iter()
+            .flat_map(|status| {
+                self.entries
+                    .iter_by_evict_key()
+                    .filter(move |entry| entry.status == status)
+            })
+            .peekable();
         loop {
-            let mut children = self
-                .links
-                .calc_relation_ids(links.children.clone(), Relation::Children);
-            children.retain(|id| !removed.contains(id));
             for id in affected.drain() {
                 if removed.contains(&id) {
                     continue;
@@ -912,18 +924,29 @@ impl PoolMap {
                 }
                 modified.insert(id, value.as_evict_key());
             }
-            let mut value = entry.clone();
-            value.reset_statistic_state();
-            for child in children {
-                value.add_descendant_weight(&self.get_by_id_checked(&child).inner);
+            if candidate_dirty {
+                let mut value = entry.clone();
+                value.reset_statistic_state();
+                for child in &children {
+                    value.add_descendant_weight(&self.get_by_id_checked(child).inner);
+                }
+                modified.insert(candidate.clone(), value.as_evict_key());
+                candidate_dirty = false;
             }
-            modified.insert(candidate.clone(), value.as_evict_key());
 
-            let unchanged = self
-                .next_evict_entry(|entry| {
-                    !removed.contains(&entry.id) && !modified.contains_key(&entry.id)
-                })
-                .map(|entry| (entry.status, entry.evict_key.clone(), entry.id.clone()));
+            let unchanged = loop {
+                match unchanged_iter.peek() {
+                    Some(entry)
+                        if removed.contains(&entry.id) || modified.contains_key(&entry.id) =>
+                    {
+                        unchanged_iter.next();
+                    }
+                    Some(entry) => {
+                        break Some((entry.status, entry.evict_key.clone(), entry.id.clone()));
+                    }
+                    None => break None,
+                }
+            };
             let changed = modified
                 .iter()
                 .map(|(id, key)| {
@@ -946,6 +969,7 @@ impl PoolMap {
             let mut victims = self.calc_descendants(&root);
             victims.insert(root);
             victims.retain(|id| !removed.contains(id));
+            let mut children_changed = false;
             for id in &victims {
                 (retained_size, retained_cycles) = Self::checked_sub_stat(
                     (retained_size, retained_cycles),
@@ -953,8 +977,14 @@ impl PoolMap {
                 )?;
                 modified.remove(id);
                 affected.extend(self.calc_ancestors(id));
+                if children.remove(id) {
+                    children_changed = true;
+                }
             }
-            affected.extend(ancestors.iter().cloned());
+            if children_changed {
+                affected.extend(ancestors.iter().cloned());
+                candidate_dirty = true;
+            }
             capacity.extend(victims.iter().cloned());
             removed.extend(victims);
             if retained_size <= retained_size_limit {
