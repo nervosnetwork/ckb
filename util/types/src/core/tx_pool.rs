@@ -93,16 +93,55 @@ fn is_malformed_from_verification(error: &Error) -> bool {
     }
 }
 
+/// How the P2P relayer should handle a rejected remote transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayDisposition {
+    /// Malformed transaction: ban the sending peer and refetch from other announcers.
+    BanAndRefetch,
+    /// Witness- or policy-dependent rejection: suppress this `(witness_hash, peer)`
+    /// variant and ask other announcers without banning the peer.
+    RejectVariant,
+    /// Transient or local-state rejection: clear `tx_filter` so the tx may be
+    /// relayed again later.
+    AllowRetry,
+    /// Keep the tx hash suppressed in `tx_filter` without banning the peer.
+    Suppress,
+}
+
 impl Reject {
+    /// Classify how the P2P relayer should react to this rejection.
+    ///
+    /// Kept exhaustive (no wildcard arm) so new `Reject` variants must explicitly
+    /// declare their relay handling.
+    pub fn relay_disposition(&self) -> RelayDisposition {
+        match self {
+            Reject::Malformed(_, _) | Reject::DeclaredWrongCycles(..) => {
+                RelayDisposition::BanAndRefetch
+            }
+            Reject::Resolve(OutPointError::OverMaxDepExpansionLimit) => {
+                RelayDisposition::BanAndRefetch
+            }
+            Reject::Verification(err) if is_malformed_from_verification(err) => {
+                RelayDisposition::BanAndRefetch
+            }
+            Reject::LowFeeRate(..)
+            | Reject::ExceededTransactionSizeLimit(..)
+            | Reject::PoolPolicy(..) => RelayDisposition::RejectVariant,
+            Reject::ExcessiveVerifyTime
+            | Reject::ExceededMaximumAncestorsCount
+            | Reject::Full(..)
+            | Reject::Resolve(_)
+            | Reject::Verification(_)
+            | Reject::Expiry(..)
+            | Reject::RBFRejected(..)
+            | Reject::Invalidated(..) => RelayDisposition::AllowRetry,
+            Reject::Duplicated(..) => RelayDisposition::Suppress,
+        }
+    }
+
     /// Returns true if the reject reason is a malformed tx, not a pool-only policy failure.
     pub fn is_malformed_tx(&self) -> bool {
-        match self {
-            Reject::Malformed(_, _) => true,
-            Reject::DeclaredWrongCycles(..) => true,
-            Reject::Verification(err) => is_malformed_from_verification(err),
-            Reject::Resolve(OutPointError::OverMaxDepExpansionLimit) => true,
-            _ => false,
-        }
+        matches!(self.relay_disposition(), RelayDisposition::BanAndRefetch)
     }
 
     /// Returns true if the reject should be recorded.
@@ -137,15 +176,10 @@ impl Reject {
         }
     }
 
-    /// Returns true if tx can be resubmitted, allowing relay
-    /// * Declared wrong cycles should allow relay with the correct cycles
-    /// * Reject but is not malformed and the fee rate reached the threshold,
-    ///   it may be due to double spending
-    ///   or temporary limitations of the pool resources,
-    ///   and expired clearing
+    /// Returns true if tx can be resubmitted without per-variant suppression.
     pub fn is_allowed_relay(&self) -> bool {
-        matches!(self, Reject::DeclaredWrongCycles(..))
-            || (!self.is_witness_dependent() && !self.is_malformed_tx())
+        matches!(self.relay_disposition(), RelayDisposition::AllowRetry)
+            || matches!(self, Reject::DeclaredWrongCycles(..))
     }
 
     /// Returns true if the reject is neither malformed nor allowed to relay, but depends on the

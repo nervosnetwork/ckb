@@ -44,20 +44,20 @@ fn dedup_keeps_first_body_per_hash() {
     let other_hash = other.hash();
     assert_ne!(tx_hash, other_hash);
 
-    let deduped = dedup_transactions(vec![(tx.clone(), 1), (tx.clone(), 1), (other, 2), (tx, 3)]);
+    let message = relay_transactions([(tx.clone(), 1), (tx.clone(), 1), (other, 2), (tx, 3)]);
+    let deduped = dedup_transactions(message.as_reader().transactions());
 
     assert_eq!(deduped.len(), 2);
-    assert_eq!(deduped[0].0.hash(), tx_hash);
-    assert_eq!(deduped[0].1, 1);
-    assert_eq!(deduped[1].0.hash(), other_hash);
-    assert_eq!(deduped[1].1, 2);
+    assert_eq!(deduped[0].0, tx_hash);
+    assert_eq!(deduped[0].2, 1);
+    assert_eq!(deduped[1].0, other_hash);
+    assert_eq!(deduped[1].2, 2);
 }
 
 #[test]
 fn dedup_preserves_distinct_bodies() {
-    let bodies: Vec<_> = (0..8).map(|i| (dummy_tx(i), i)).collect();
-
-    let deduped = dedup_transactions(bodies);
+    let message = relay_transactions((0..8).map(|i| (dummy_tx(i), i)));
+    let deduped = dedup_transactions(message.as_reader().transactions());
 
     assert_eq!(deduped.len(), 8);
 }
@@ -303,4 +303,49 @@ fn oversized_witness_variant_is_reported_as_rejected_variant() {
         }
         _ => panic!("unexpected result"),
     }
+}
+
+#[test]
+fn failed_submit_remote_txs_clears_known_and_refetches_from_fallback() {
+    let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db().build().unwrap();
+    // Drop the tx-pool receiver so `submit_remote_txs` fails on `try_send`.
+    drop(pack.take_tx_pool_builder());
+    let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
+    let sync_shared = Arc::new(crate::SyncShared::new(
+        shared,
+        Default::default(),
+        pack.take_relay_tx_receiver(),
+    ));
+    let relayer = Relayer::new(chain.chain_controller().clone(), sync_shared);
+
+    let (responder, announcer) = (PeerIndex::new(1), PeerIndex::new(2));
+    let state = relayer.shared.state();
+    state.peers().relay_connected(responder);
+    state.peers().relay_connected(announcer);
+
+    let tx = dummy_tx(42);
+    let tx_hash = tx.hash();
+    assert!(
+        state
+            .add_ask_for_txs(responder, vec![tx_hash.clone()])
+            .is_ok()
+    );
+    assert!(
+        state
+            .add_ask_for_txs(announcer, vec![tx_hash.clone()])
+            .is_ok()
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&responder),
+        Some(&vec![tx_hash.clone()])
+    );
+
+    receive_tx_body(&relayer, responder, tx);
+    assert!(!state.already_known_tx(&tx_hash));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&announcer),
+        Some(&vec![tx_hash])
+    );
 }

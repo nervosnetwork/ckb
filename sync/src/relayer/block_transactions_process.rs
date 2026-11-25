@@ -122,25 +122,22 @@ impl<'a> BlockTransactionsProcess<'a> {
         let Some(current) = Arc::get_mut(current) else {
             return Status::ignored();
         };
-        let proposals = received_uncles
-            .into_iter()
-            .flat_map(|u| u.data().proposals().into_iter())
-            .collect();
-        self.relayer.request_proposal_txs(
-            &self.nc,
-            self.peer,
-            (
-                current.compact_block.header().into_view().number(),
-                block_hash.clone(),
-            )
-                .into(),
-            proposals,
-        );
 
         let status = match result {
             ReconstructionResult::Block(block) => {
+                let block_number = current.compact_block.header().into_view().number();
                 pending.remove(&block_hash);
                 drop(pending);
+                let proposals = received_uncles
+                    .into_iter()
+                    .flat_map(|u| u.data().proposals().into_iter())
+                    .collect();
+                self.relayer.request_proposal_txs(
+                    &self.nc,
+                    self.peer,
+                    (block_number, block_hash).into(),
+                    proposals,
+                );
                 self.relayer
                     .accept_block(self.nc, self.peer, block, "BlockTransactions");
                 return Status::ok();

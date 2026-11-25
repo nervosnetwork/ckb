@@ -98,10 +98,41 @@ async fn runner_external_errors_preserve_interruption_and_script_attribution() {
 
 #[test]
 fn time_budget_refusal_is_retryable_and_not_a_persistent_rejection() {
+    use ckb_types::core::tx_pool::RelayDisposition;
+
     let reject = Reject::ExcessiveVerifyTime;
     assert!(!reject.is_malformed_tx());
     assert!(!reject.should_recorded());
     assert!(reject.is_allowed_relay());
+    assert_eq!(reject.relay_disposition(), RelayDisposition::AllowRetry);
+}
+
+#[test]
+fn strict_only_vm_errors_map_to_pool_policy_reject_variant() {
+    use ckb_types::core::tx_pool::RelayDisposition;
+
+    let strict_err: ckb_error::Error =
+        ckb_script::ScriptError::VMInternalError(ckb_vm::Error::ElfOverlappingLoadingActions)
+            .input_lock_script(0)
+            .into();
+    let policy_reject = classify_verification_error(strict_err);
+    assert!(matches!(policy_reject, Reject::PoolPolicy(_)));
+    assert!(!policy_reject.is_malformed_tx());
+    assert!(policy_reject.should_recorded());
+    assert!(!policy_reject.is_allowed_relay());
+    assert_eq!(
+        policy_reject.relay_disposition(),
+        RelayDisposition::RejectVariant
+    );
+
+    let consensus_err: ckb_error::Error =
+        ckb_script::ScriptError::VMInternalError(ckb_vm::Error::MemOutOfBound)
+            .input_lock_script(0)
+            .into();
+    assert!(matches!(
+        classify_verification_error(consensus_err),
+        Reject::Verification(_)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

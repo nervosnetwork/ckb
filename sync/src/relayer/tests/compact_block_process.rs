@@ -526,7 +526,8 @@ fn test_compact_block_accepts_parent_from_header_map() {
     let peer_index: PeerIndex = 100.into();
     relayer
         .shared()
-        .insert_valid_header(peer_index, &header_map_parent);
+        .insert_valid_header(peer_index, &header_map_parent)
+        .unwrap();
     assert!(
         relayer
             .shared()
@@ -654,7 +655,8 @@ fn test_epoch_mismatch_with_parent_from_header_map_is_temporary() {
     let peer_index: PeerIndex = 100.into();
     relayer
         .shared()
-        .insert_valid_header(peer_index, &header_map_parent);
+        .insert_valid_header(peer_index, &header_map_parent)
+        .unwrap();
     assert!(
         relayer
             .shared()
@@ -743,7 +745,8 @@ fn test_compact_block_with_unresolved_header_map_parent_epoch_is_temporary() {
     let peer_index: PeerIndex = 100.into();
     relayer
         .shared()
-        .insert_valid_header(peer_index, &header_map_parent);
+        .insert_valid_header(peer_index, &header_map_parent)
+        .unwrap();
     assert!(
         relayer
             .shared()

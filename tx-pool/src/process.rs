@@ -330,18 +330,7 @@ impl TxPoolService {
     ) -> Result<(), Reject> {
         if let Err(reject) = non_contextual_verify(&self.consensus, tx) {
             if let Some(remote) = remote {
-                if reject.is_malformed_tx() {
-                    self.ban_malformed(remote.peer, tx.hash(), format!("reject {reject}"))
-                        .await;
-                } else if reject.is_witness_dependent() {
-                    // The tx size counts the witnesses, so another announcer may have a variant
-                    // of the same tx hash that fits.
-                    self.send_result_to_relayer(TxVerificationResult::RejectVariant {
-                        tx_hash: tx.hash(),
-                        witness_hash: tx.witness_hash(),
-                        peer: remote.peer,
-                    });
-                }
+                self.dispatch_remote_reject(tx, remote.peer, &reject).await;
             }
             return Err(reject);
         }
@@ -555,6 +544,28 @@ impl TxPoolService {
         self.send_result_to_relayer(result);
     }
 
+    async fn dispatch_remote_reject(&self, tx: &TransactionView, peer: PeerIndex, reject: &Reject) {
+        use ckb_types::core::tx_pool::RelayDisposition;
+
+        match reject.relay_disposition() {
+            RelayDisposition::BanAndRefetch => {
+                self.ban_malformed(peer, tx.hash(), format!("reject {reject}"))
+                    .await;
+            }
+            RelayDisposition::RejectVariant => {
+                self.send_result_to_relayer(TxVerificationResult::RejectVariant {
+                    tx_hash: tx.hash(),
+                    witness_hash: tx.witness_hash(),
+                    peer,
+                });
+            }
+            RelayDisposition::AllowRetry => {
+                self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash: tx.hash() });
+            }
+            RelayDisposition::Suppress => {}
+        }
+    }
+
     async fn handle_rejected_tx(
         &self,
         tx: &TransactionView,
@@ -567,22 +578,9 @@ impl TxPoolService {
             self.notify_duplicate(&tx_hash, peer).await;
             return;
         }
-        let retry = if let Some(peer) = peer {
-            if reject.is_malformed_tx() {
-                self.ban_malformed(peer, tx_hash.clone(), format!("reject {reject}"))
-                    .await;
-            } else if reject.is_witness_dependent() {
-                self.send_result_to_relayer(TxVerificationResult::RejectVariant {
-                    tx_hash: tx_hash.clone(),
-                    witness_hash: tx.witness_hash(),
-                    peer,
-                });
-            }
-            reject.is_allowed_relay()
-        } else {
-            reject.is_verification_interrupted()
-        };
-        if retry {
+        if let Some(peer) = peer {
+            self.dispatch_remote_reject(tx, peer, reject).await;
+        } else if reject.is_verification_interrupted() {
             self.send_result_to_relayer(TxVerificationResult::Reject {
                 tx_hash: tx_hash.clone(),
             });
@@ -688,7 +686,7 @@ impl TxPoolService {
         }
     }
 
-    /// Ban the peer which sent the malformed tx `tx_hash`, and drop its other queued txs and ready
+    /// Ban the peer which sent the malformed tx `tx_hash`, and drop its other queued txs and
     /// orphans.
     ///
     /// The relayer marks a tx hash as known when the body is received, and `tx.hash()` excludes
@@ -719,7 +717,7 @@ impl TxPoolService {
         self.network.ban_peer(peer, DEFAULT_BAN_TIME, reason);
         let discarded = {
             let mut queue = self.verify_queue.write().await;
-            let mut discarded = queue.orphans.remove_ready(Some(peer));
+            let mut discarded = queue.orphans.remove_by_peer(peer);
             discarded.extend(queue.remove_txs_by_peer(&peer));
             discarded
         };

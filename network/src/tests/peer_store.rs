@@ -686,3 +686,83 @@ fn test_support_dns_store() {
     assert_eq!(peer_store.fetch_addrs_to_feeler(2, |_| true).len(), 1);
     assert_eq!(peer_store.fetch_addrs_to_feeler(1, |_| true)[0].addr, addr);
 }
+
+#[test]
+fn test_ban_list_canonicalizes_ipv4_mapped_and_base_addr() {
+    let mut peer_store = PeerStore::default();
+    let v4_addr: Multiaddr = format!("/ip4/8.8.8.8/tcp/8115/p2p/{}", PeerId::random().to_base58())
+        .parse()
+        .unwrap();
+    let mapped_v6: Multiaddr = format!(
+        "/ip6/::ffff:8.8.8.8/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    let fused: Multiaddr = format!(
+        "/ip4/8.8.8.8/ws/tcp/8115/ip4/1.1.1.1/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+
+    peer_store.ban_addr(&v4_addr, 60_000, "test".into());
+    assert!(peer_store.is_addr_banned(&v4_addr));
+    assert!(peer_store.is_addr_banned(&mapped_v6));
+    assert!(peer_store.is_addr_banned(&fused));
+
+    // Legacy or manual IPv4-mapped IPv6 CIDRs (/96..=/128) share canonical IPv4 ban/unban state.
+    let mapped_cidr: ipnetwork::IpNetwork = "::ffff:192.168.1.0/120".parse().unwrap();
+    let v4_in_cidr: std::net::IpAddr = "192.168.1.42".parse().unwrap();
+    let mapped_in_cidr: std::net::IpAddr = "::ffff:192.168.1.42".parse().unwrap();
+    let v4_outside: std::net::IpAddr = "192.168.2.1".parse().unwrap();
+    peer_store.ban_network(mapped_cidr, 60_000, "legacy".into());
+    assert!(peer_store.ban_list().is_ip_banned(&v4_in_cidr));
+    assert!(peer_store.ban_list().is_ip_banned(&mapped_in_cidr));
+    assert!(!peer_store.ban_list().is_ip_banned(&v4_outside));
+
+    peer_store.mut_ban_list().unban_network(&mapped_cidr);
+    assert!(!peer_store.ban_list().is_ip_banned(&v4_in_cidr));
+    assert!(!peer_store.ban_list().is_ip_banned(&mapped_in_cidr));
+
+    // Loading a legacy ban_list.db with host-bit CIDRs and overlapping IPv4/mapped entries
+    // collapses them to one canonical network keeping the longer expiry, and unbanning cleans all.
+    let now_ms = ckb_systemtime::unix_time_as_millis();
+    let legacy_records = vec![
+        crate::peer_store::types::BannedAddr {
+            address: "192.168.1.0/24".parse().unwrap(),
+            ban_until: now_ms + 30_000,
+            ban_reason: "earlier".into(),
+            created_at: now_ms,
+        },
+        crate::peer_store::types::BannedAddr {
+            address: "::ffff:192.168.1.5/120".parse().unwrap(),
+            ban_until: now_ms + 60_000,
+            ban_reason: "later-host-bits".into(),
+            created_at: now_ms,
+        },
+        crate::peer_store::types::BannedAddr {
+            address: "8.8.8.8/32".parse().unwrap(),
+            ban_until: now_ms + 60_000,
+            ban_reason: "active".into(),
+            created_at: now_ms,
+        },
+        crate::peer_store::types::BannedAddr {
+            address: "::ffff:8.8.8.8/128".parse().unwrap(),
+            ban_until: now_ms.saturating_sub(1_000),
+            ban_reason: "expired".into(),
+            created_at: now_ms.saturating_sub(60_000),
+        },
+    ];
+    let json = serde_json::to_vec(&legacy_records).unwrap();
+    let mut loaded = crate::peer_store::ban_list::BanList::load(json.as_slice()).unwrap();
+    assert_eq!(loaded.count(), 2);
+    assert!(loaded.is_ip_banned(&v4_in_cidr));
+    assert!(loaded.is_ip_banned(&"8.8.8.8".parse().unwrap()));
+    assert!(loaded.is_ip_banned(&"::ffff:8.8.8.8".parse().unwrap()));
+
+    loaded.unban_network(&"192.168.1.0/24".parse().unwrap());
+    assert_eq!(loaded.count(), 1);
+    assert!(!loaded.is_ip_banned(&v4_in_cidr));
+    assert!(!loaded.is_ip_banned(&mapped_in_cidr));
+}

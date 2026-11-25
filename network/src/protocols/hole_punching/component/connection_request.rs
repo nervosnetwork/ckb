@@ -221,11 +221,17 @@ impl<'a> ConnectionRequestProcess<'a> {
                 packed::AddressVec::new_builder().extend(iter).build()
             }
         };
+        if listen_addrs.is_empty() {
+            return StatusCode::Ignore.with_context("local listen address is empty");
+        }
         let content = init_delivered(self.message, listen_addrs);
         let new_message = packed::HolePunchingMessage::new_builder()
             .set(content)
             .build()
             .as_bytes();
+        if new_message.len() > SupportProtocols::HolePunching.max_frame_length() {
+            return StatusCode::Ignore.with_context("delivered message exceeds frame limit");
+        }
         let proto_id = SupportProtocols::HolePunching.protocol_id();
 
         let global_ip_only = self.protocol.global_ip_only;
@@ -275,6 +281,9 @@ impl<'a> ConnectionRequestProcess<'a> {
             .set(content)
             .build()
             .as_bytes();
+        if new_message.len() > SupportProtocols::HolePunching.max_frame_length() {
+            return StatusCode::Ignore.with_context("forwarded request exceeds frame limit");
+        }
         let proto_id = SupportProtocols::HolePunching.protocol_id();
 
         let target_sid = self
@@ -339,7 +348,7 @@ impl<'a> ConnectionRequestProcess<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::{borrow::Cow, net::Ipv4Addr, sync::Arc};
+    use std::{net::Ipv4Addr, sync::Arc};
 
     use ckb_app_config::NetworkConfig;
     use p2p::{
@@ -372,6 +381,16 @@ mod tests {
     }
 
     fn build_test_context(authenticated_peer: &PeerId) -> TestContext {
+        build_test_context_with_public_addrs(
+            authenticated_peer,
+            vec!["/ip4/8.8.4.4/tcp/8115".parse().unwrap()],
+        )
+    }
+
+    fn build_test_context_with_public_addrs(
+        authenticated_peer: &PeerId,
+        public_addresses: Vec<Multiaddr>,
+    ) -> TestContext {
         let session_id = 1.into();
         let tmp_dir = tempfile::tempdir().expect("create tempdir");
         let remote_addr: Multiaddr = format!(
@@ -380,7 +399,6 @@ mod tests {
         )
         .parse()
         .unwrap();
-        let target = PeerId::random();
 
         let network_state = Arc::new(
             NetworkState::from_config(NetworkConfig {
@@ -388,11 +406,7 @@ mod tests {
                 max_outbound_peers: 1,
                 path: tmp_dir.path().to_path_buf(),
                 listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
-                public_addresses: vec![{
-                    let mut addr: Multiaddr = "/ip4/127.0.0.1/tcp/8115".parse().unwrap();
-                    addr.push(Protocol::P2P(Cow::Borrowed(target.as_bytes())));
-                    addr
-                }],
+                public_addresses,
                 ..Default::default()
             })
             .expect("init network state"),
@@ -760,26 +774,21 @@ mod tests {
         assert_eq!(context.protocol.pending_delivered.len(), acknowledged.len());
     }
 
-    // A ~480 KB TCP listen address, made of a global socket pair repeated, still parses and
-    // passes the traversal filter, so one request can retain almost half a megabyte.
-    fn huge_listen_addr() -> packed::AddressVec {
-        let mut listen_addr: Multiaddr = "/ip4/8.8.8.8/tcp/8333".parse().unwrap();
-        while listen_addr.len() < 480 * 1024 {
-            listen_addr.push(Protocol::Ip4(Ipv4Addr::new(8, 8, 8, 8)));
-            listen_addr.push(Protocol::Tcp(8333));
-        }
+    // A batch of valid listen addresses within `ADDRS_COUNT_LIMIT`.
+    fn batch_listen_addrs() -> packed::AddressVec {
         packed::AddressVec::new_builder()
-            .push(
+            .extend((1..=ADDRS_COUNT_LIMIT as u8).map(|octet| {
+                let mut listen_addr = Multiaddr::from(Ipv4Addr::new(8, 8, 8, octet));
+                listen_addr.push(Protocol::Tcp(8333));
                 packed::Address::new_builder()
                     .bytes(listen_addr.to_vec())
-                    .build(),
-            )
+                    .build()
+            }))
             .build()
     }
 
-    // A relay sending requests with huge addresses only retains up to its byte share, well
-    // below the 64 entries it could otherwise keep, so the shared byte budget is left to the
-    // requests relayed by other peers.
+    // A relay sending requests with large address batches only retains up to its byte share,
+    // leaving the shared byte budget available to requests relayed by other peers.
     #[tokio::test]
     async fn pending_delivered_bytes_are_bounded_per_relay() {
         let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
@@ -787,25 +796,172 @@ mod tests {
         let session_a = context.session_id;
         let session_b: PeerIndex = 2.into();
         add_session(&context, &peer_b, session_b);
-
-        let (_, status) =
-            request_through_with_addrs(&mut context, &peer_a, session_a, huge_listen_addr()).await;
-        assert!(status.is_ok(), "request should be accepted: {status}");
-        let (from, status) =
-            request_through_with_addrs(&mut context, &peer_a, session_a, huge_listen_addr()).await;
-        assert_eq!(status.code(), StatusCode::TooManyRequests);
-        assert!(context.protocol.pending_delivered.get(&from).is_none());
-        assert!(
-            context.protocol.pending_delivered.retained_bytes()
-                <= crate::protocols::hole_punching::MAX_PENDING_DELIVERED_BYTES_PER_RELAY
+        // Each stored addr includes the appended `/p2p/<from>` (~48 bytes * 24 ≈ 1152 bytes);
+        // cap each relay at 1500 bytes so one full batch fits but a second exceeds the relay share.
+        let per_relay_bytes = 1500;
+        context.protocol.pending_delivered = crate::protocols::hole_punching::PendingDelivered::new(
+            usize::MAX,
+            per_relay_bytes * 4,
+            usize::MAX,
+            per_relay_bytes,
         );
 
-        // Requests through other relays, with huge addresses or not, are still admitted.
         let (_, status) =
-            request_through_with_addrs(&mut context, &peer_b, session_b, huge_listen_addr()).await;
+            request_through_with_addrs(&mut context, &peer_a, session_a, batch_listen_addrs())
+                .await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
+        let (from, status) =
+            request_through_with_addrs(&mut context, &peer_a, session_a, batch_listen_addrs())
+                .await;
+        assert_eq!(status.code(), StatusCode::TooManyRequests);
+        assert!(context.protocol.pending_delivered.get(&from).is_none());
+        assert!(context.protocol.pending_delivered.retained_bytes() <= per_relay_bytes);
+
+        // Requests through other relays are still admitted.
+        let (_, status) =
+            request_through_with_addrs(&mut context, &peer_b, session_b, batch_listen_addrs())
+                .await;
         assert!(status.is_ok(), "request should be accepted: {status}");
         let (_, status) = request_through(&mut context, &peer_b, session_b).await;
         assert!(status.is_ok(), "request should be accepted: {status}");
+    }
+
+    #[tokio::test]
+    async fn accepts_long_tls_listen_addr_and_skips_oversized_forward() {
+        let authenticated_peer = PeerId::random();
+        let mut context = build_test_context(&authenticated_peer);
+
+        // A valid DNS-length TLS/WSS listen address (>256 bytes with /p2p) must not be banned.
+        let domain = format!(
+            "{}.{}.{}.{}.example",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(52)
+        );
+        let tls_addr: Multiaddr = format!(
+            "/ip4/8.8.8.8/tcp/8333/tls/{domain}/wss/p2p/{}",
+            authenticated_peer.to_base58()
+        )
+        .parse()
+        .unwrap();
+        assert!(tls_addr.as_ref().len() > 256);
+        let addrs = packed::AddressVec::new_builder()
+            .push(
+                packed::Address::new_builder()
+                    .bytes(tls_addr.to_vec())
+                    .build(),
+            )
+            .build();
+        let req = packed::ConnectionRequest::new_builder()
+            .from(authenticated_peer.as_bytes())
+            .to(context.network_state.local_peer_id().as_bytes())
+            .max_hops(MAX_HOPS)
+            .listen_addrs(addrs)
+            .build();
+        let status = execute_request(&mut context, &req).await;
+        assert_eq!(status.should_ban(), None, "{status}");
+
+        // Forwarding a frame that would exceed HolePunching max_frame_length is ignored, not sent.
+        let mut big = Multiaddr::from(Ipv4Addr::new(8, 8, 8, 8));
+        big.push(Protocol::Tcp(8333));
+        while big.as_ref().len() * ADDRS_COUNT_LIMIT
+            <= SupportProtocols::HolePunching.max_frame_length()
+        {
+            big.push(Protocol::Ip4(Ipv4Addr::new(8, 8, 8, 8)));
+            big.push(Protocol::Tcp(8333));
+        }
+        let oversized_addrs = packed::AddressVec::new_builder()
+            .extend(
+                (0..ADDRS_COUNT_LIMIT)
+                    .map(|_| packed::Address::new_builder().bytes(big.to_vec()).build()),
+            )
+            .build();
+        let forward_req = packed::ConnectionRequest::new_builder()
+            .from(authenticated_peer.as_bytes())
+            .to(PeerId::random().as_bytes())
+            .max_hops(1)
+            .listen_addrs(oversized_addrs)
+            .build();
+        let status = execute_request(&mut context, &forward_req).await;
+        assert_eq!(status.code(), StatusCode::Ignore);
+        assert_eq!(status.should_ban(), None);
+    }
+
+    #[tokio::test]
+    async fn ignores_request_when_local_listen_addrs_empty() {
+        let authenticated_peer = PeerId::random();
+        let mut context = build_test_context_with_public_addrs(&authenticated_peer, Vec::new());
+        let session_id = context.session_id;
+        let (from, status) = request_through(&mut context, &authenticated_peer, session_id).await;
+        assert_eq!(status.code(), StatusCode::Ignore);
+        assert_eq!(status.should_ban(), None);
+        assert!(context.protocol.pending_delivered.get(&from).is_none());
+    }
+
+    #[tokio::test]
+    async fn connection_sync_consumes_pending_delivered_once() {
+        let peer_a = PeerId::random();
+        let mut context = build_test_context(&peer_a);
+        let session_id = context.session_id;
+        let (from, status) = request_through(&mut context, &peer_a, session_id).await;
+        assert!(status.is_ok(), "request should be accepted: {status}");
+
+        let sync = packed::ConnectionSync::new_builder()
+            .from(from.as_bytes())
+            .to(context.network_state.local_peer_id().as_bytes())
+            .build();
+        let item_id = packed::HolePunchingMessage::new_builder()
+            .set(sync.clone())
+            .build()
+            .to_enum()
+            .item_id();
+
+        // When all traversal permits are busy, the pending entry must be preserved.
+        let held_permits = std::sync::Arc::clone(&context.protocol.nat_traversal_permits)
+            .try_acquire_many_owned(
+                crate::protocols::hole_punching::MAX_CONCURRENT_NAT_TRAVERSALS as u32,
+            )
+            .unwrap();
+        let busy = crate::protocols::hole_punching::component::ConnectionSyncProcess::new(
+            sync.as_reader(),
+            &mut context.protocol,
+            &context.p2p_control,
+            None,
+            item_id,
+        )
+        .execute()
+        .await;
+        assert_eq!(busy.code(), StatusCode::TooManyRequests);
+        assert!(context.protocol.pending_delivered.get(&from).is_some());
+        drop(held_permits);
+
+        // Once a permit is available, the retry succeeds and consumes the pending entry.
+        context.protocol.forward_rate_limiter.keys.clear();
+        let first = crate::protocols::hole_punching::component::ConnectionSyncProcess::new(
+            sync.as_reader(),
+            &mut context.protocol,
+            &context.p2p_control,
+            None,
+            item_id,
+        )
+        .execute()
+        .await;
+        assert!(first.is_ok(), "{first}");
+        assert!(context.protocol.pending_delivered.get(&from).is_none());
+
+        // Replaying the same ConnectionSync after advancing past the rate-limit window is ignored.
+        context.protocol.forward_rate_limiter.keys.clear();
+        let replay = crate::protocols::hole_punching::component::ConnectionSyncProcess::new(
+            sync.as_reader(),
+            &mut context.protocol,
+            &context.p2p_control,
+            None,
+            item_id,
+        )
+        .execute()
+        .await;
+        assert_eq!(replay.code(), StatusCode::Ignore);
     }
 
     fn reconnect(context: &TestContext, peer: &PeerId, old: PeerIndex, new: PeerIndex) {

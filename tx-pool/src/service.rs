@@ -119,6 +119,7 @@ pub(crate) enum Message {
     RemoveLocalTx(Request<Byte32, bool>),
     TestAcceptTx(Request<TransactionView, TestAcceptTxResult>),
     SubmitRemoteTx(Request<(TransactionView, Cycle, PeerIndex), ()>),
+    SubmitRemoteTxs(Notify<(Vec<(TransactionView, Cycle)>, PeerIndex)>),
     NotifyTxs(Notify<(Vec<TransactionView>, Option<PeerIndex>)>),
     FreshProposalsFilter(AsyncRequest<Vec<ProposalShortId>, Vec<ProposalShortId>>),
     FetchTxs(AsyncRequest<HashSet<ProposalShortId>, HashMap<ProposalShortId, TransactionView>>),
@@ -281,6 +282,31 @@ impl TxPoolController {
         peer: PeerIndex,
     ) -> Result<(), AnyError> {
         send_message!(self, SubmitRemoteTx, (tx, declared_cycles, peer))
+    }
+
+    /// Submit a batch of remote txs from `peer`, stopping immediately if `peer`
+    /// is banned for a malformed transaction and refetching the remaining txs.
+    ///
+    /// Returns the unsent transactions if the command channel rejects the batch
+    /// (`Full` or `Closed`) so the caller can clear relay state and refetch.
+    pub fn submit_remote_txs(
+        &self,
+        txs: Vec<(TransactionView, Cycle)>,
+        peer: PeerIndex,
+    ) -> Result<(), (Vec<(TransactionView, Cycle)>, AnyError)> {
+        let notify = Notify::new((txs, peer));
+        self.sender
+            .try_send(Message::SubmitRemoteTxs(notify))
+            .map_err(|e| {
+                let (msg, err) = handle_try_send_error(e);
+                let unsent = match msg {
+                    Message::SubmitRemoteTxs(Notify {
+                        arguments: (txs, _),
+                    }) => txs,
+                    _ => unreachable!(),
+                };
+                (unsent, err.into())
+            })
     }
 
     /// Receive locally generated txs (no peer attribution), try to add txs to
@@ -888,11 +914,39 @@ async fn process(mut service: TxPoolService, message: Message) {
                 error!("Responder sending submit_tx result failed {:?}", e);
             };
         }
+        Message::SubmitRemoteTxs(Notify {
+            arguments: (txs, peer),
+        }) => {
+            let mut iter = txs.into_iter();
+            while let Some((tx, declared_cycles)) = iter.next() {
+                if let Err(reject) = service.submit_remote_tx(tx, declared_cycles, peer).await
+                    && reject.is_malformed_tx()
+                {
+                    for (rest_tx, _) in iter {
+                        service.send_result_to_relayer(TxVerificationResult::Refetch {
+                            tx_hash: rest_tx.hash(),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
         Message::NotifyTxs(Notify {
             arguments: (txs, remote),
         }) => {
-            for tx in txs {
-                let _ret = service.notify_tx(tx, remote).await;
+            let mut iter = txs.into_iter();
+            while let Some(tx) = iter.next() {
+                if let Err(reject) = service.notify_tx(tx, remote).await
+                    && remote.is_some()
+                    && reject.is_malformed_tx()
+                {
+                    for rest_tx in iter {
+                        service.send_result_to_relayer(TxVerificationResult::Refetch {
+                            tx_hash: rest_tx.hash(),
+                        });
+                    }
+                    break;
+                }
             }
         }
         Message::FreshProposalsFilter(AsyncRequest {

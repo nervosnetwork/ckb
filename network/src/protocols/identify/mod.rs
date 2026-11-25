@@ -499,10 +499,19 @@ impl Callback for IdentifyCallback {
     }
 
     fn add_observed_addr(&mut self, mut addr: Multiaddr, session_id: SessionId) -> MisbehaveResult {
-        if extract_peer_id(&addr).is_none() {
-            addr.push(Protocol::P2P(Cow::Borrowed(
-                self.network_state.local_peer_id().as_bytes(),
-            )))
+        let local_peer_id = self.network_state.local_peer_id();
+        match extract_peer_id(&addr) {
+            Some(peer_id) if &peer_id != local_peer_id => {
+                debug!(
+                    "IdentifyProtocol ignore observed address with mismatched peer id {}, session: {:?}",
+                    addr, session_id
+                );
+                return MisbehaveResult::Continue;
+            }
+            Some(_) => {}
+            None => {
+                addr.push(Protocol::P2P(Cow::Borrowed(local_peer_id.as_bytes())));
+            }
         }
 
         self.network_state.add_observed_addr(session_id, addr);
