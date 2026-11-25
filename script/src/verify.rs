@@ -1,11 +1,11 @@
 use crate::scheduler::Scheduler;
 use crate::{
     error::{ScriptError, TransactionScriptError},
-    syscalls::generator::generate_ckb_syscalls,
+    syscalls::generator::generate_ckb_syscalls_with_cache,
     type_id::TypeIdSystemScript,
     types::{
         DebugPrinter, Machine, RunMode, ScriptGroup, ScriptGroupType, ScriptVersion, SgData,
-        SyscallGenerator, TerminatedResult, TxData,
+        SyscallGenerator, SyscallProvider, TerminatedResult, TxData,
     },
     verify_env::TxVerifyEnv,
 };
@@ -38,7 +38,7 @@ pub struct TransactionScriptsVerifier<
     M: DefaultMachineRunner = Machine,
 > {
     tx_data: Arc<TxData<DL>>,
-    syscall_generator: SyscallGenerator<DL, V, <M as DefaultMachineRunner>::Inner>,
+    syscall_provider: SyscallProvider<DL, V, <M as DefaultMachineRunner>::Inner>,
     syscall_context: V,
     validation_mode: ValidationMode,
 }
@@ -73,14 +73,18 @@ where
         tx_env: Arc<TxVerifyEnv>,
         debug_printer: DebugPrinter,
     ) -> Self {
-        Self::new_with_generator(
-            rtx,
-            data_loader,
-            consensus,
-            tx_env,
-            generate_ckb_syscalls,
-            debug_printer,
-        )
+        let (tx_data, script_hash_cache) =
+            TxData::new_with_script_hash_cache(rtx, data_loader, consensus, tx_env);
+
+        TransactionScriptsVerifier {
+            tx_data: Arc::new(tx_data),
+            syscall_provider: SyscallProvider::Cached(
+                generate_ckb_syscalls_with_cache,
+                Arc::new(script_hash_cache),
+            ),
+            syscall_context: debug_printer,
+            validation_mode: ValidationMode::Consensus,
+        }
     }
 }
 
@@ -112,7 +116,7 @@ where
 
         TransactionScriptsVerifier {
             tx_data,
-            syscall_generator,
+            syscall_provider: SyscallProvider::Custom(syscall_generator),
             syscall_context,
             validation_mode: ValidationMode::Consensus,
         }
@@ -240,9 +244,9 @@ where
         script_group: &ScriptGroup,
     ) -> Result<Scheduler<DL, V, M>, ScriptError> {
         let sg_data = SgData::new(&self.tx_data, script_group)?;
-        Ok(Scheduler::new(
+        Ok(Scheduler::new_with_syscall_provider(
             sg_data,
-            self.syscall_generator,
+            self.syscall_provider.clone(),
             self.syscall_context.clone(),
         )
         .with_validation_mode(self.validation_mode))

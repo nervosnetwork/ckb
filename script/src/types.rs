@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -55,6 +55,54 @@ pub type DebugPrinter = Arc<dyn Fn(&Byte32, &str) + Send + Sync>;
 /// Syscall generator function type
 pub type SyscallGenerator<DL, V, M> =
     fn(&VmId, &SgData<DL>, &VmContext<DL>, &V) -> Vec<Box<dyn Syscalls<M>>>;
+
+/// Same as [`SyscallGenerator`], with access to the script hash cache of current
+/// transaction
+pub(crate) type CachedSyscallGenerator<DL, V, M> =
+    fn(&VmId, &SgData<DL>, &VmContext<DL>, &V, &Arc<ScriptHashCache>) -> Vec<Box<dyn Syscalls<M>>>;
+
+/// Generates the syscalls of a VM.
+pub(crate) enum SyscallProvider<DL, V, M>
+where
+    DL: CellDataProvider,
+{
+    /// A generator provided through public APIs
+    Custom(SyscallGenerator<DL, V, M>),
+    /// The default CKB syscalls, sharing the script hash cache of current transaction
+    Cached(CachedSyscallGenerator<DL, V, M>, Arc<ScriptHashCache>),
+}
+
+impl<DL, V, M> Clone for SyscallProvider<DL, V, M>
+where
+    DL: CellDataProvider,
+{
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(generator) => Self::Custom(*generator),
+            Self::Cached(generator, cache) => Self::Cached(*generator, Arc::clone(cache)),
+        }
+    }
+}
+
+impl<DL, V, M> SyscallProvider<DL, V, M>
+where
+    DL: CellDataProvider,
+{
+    pub(crate) fn generate(
+        &self,
+        vm_id: &VmId,
+        sg_data: &SgData<DL>,
+        vm_context: &VmContext<DL>,
+        syscall_context: &V,
+    ) -> Vec<Box<dyn Syscalls<M>>> {
+        match self {
+            Self::Custom(generator) => generator(vm_id, sg_data, vm_context, syscall_context),
+            Self::Cached(generator, cache) => {
+                generator(vm_id, sg_data, vm_context, syscall_context, cache)
+            }
+        }
+    }
+}
 
 /// The version of CKB Script Verifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -587,6 +635,71 @@ pub struct TxInfo<DL> {
     pub outputs: Vec<CellMeta>,
 }
 
+/// Memoized lock / type script hashes of a single cell.
+///
+/// Hashing a script costs host CPU proportional to the script size, while the
+/// syscalls returning these hashes are only charged for the bytes they return.
+/// Memoizing guarantees each script is hashed at most once per transaction.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CellScriptHashes {
+    lock_hash: OnceLock<Byte32>,
+    type_hash: OnceLock<Option<Byte32>>,
+}
+
+impl CellScriptHashes {
+    /// Returns the lock script hash of the cell, calculating it on first access.
+    pub(crate) fn lock_hash(&self, output: &CellOutput) -> Byte32 {
+        self.lock_hash
+            .get_or_init(|| output.calc_lock_hash())
+            .clone()
+    }
+
+    /// Returns the type script hash of the cell if it has a type script,
+    /// calculating it on first access.
+    pub(crate) fn type_hash(&self, output: &CellOutput) -> Option<Byte32> {
+        self.type_hash
+            .get_or_init(|| output.type_().to_opt().map(|t| t.calc_script_hash()))
+            .clone()
+    }
+
+    pub(crate) fn with_lock_hash(self, lock_hash: Byte32) -> Self {
+        let _ = self.lock_hash.set(lock_hash);
+        self
+    }
+
+    pub(crate) fn with_type_hash(self, type_hash: Option<Byte32>) -> Self {
+        let _ = self.type_hash.set(type_hash);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_lock_hash(&self) -> Option<&Byte32> {
+        self.lock_hash.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_type_hash(&self) -> Option<&Option<Byte32>> {
+        self.type_hash.get()
+    }
+}
+
+/// Memoized script hashes of all cells referenced by a transaction, indexed
+/// the same way as resolved inputs, outputs and resolved cell deps.
+///
+/// It is private state of the verifier, shared by all script groups of the
+/// transaction.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScriptHashCache {
+    /// Script hashes of resolved inputs
+    pub(crate) inputs: Vec<CellScriptHashes>,
+    /// Script hashes of outputs
+    pub(crate) outputs: Vec<CellScriptHashes>,
+    /// Script hashes of resolved cell deps. A cell can appear many times in
+    /// resolved cell deps (for example listed repeatedly in a dep group), all
+    /// its positions share one entry.
+    pub(crate) cell_deps: Vec<Arc<CellScriptHashes>>,
+}
+
 impl<DL> TxData<DL>
 where
     DL: CellDataProvider,
@@ -598,6 +711,17 @@ where
         consensus: Arc<Consensus>,
         tx_env: Arc<TxVerifyEnv>,
     ) -> Self {
+        Self::new_with_script_hash_cache(rtx, data_loader, consensus, tx_env).0
+    }
+
+    /// Creates a new TxData structure, together with the script hashes calculated
+    /// on the way.
+    pub(crate) fn new_with_script_hash_cache(
+        rtx: Arc<ResolvedTransaction>,
+        data_loader: DL,
+        consensus: Arc<Consensus>,
+        tx_env: Arc<TxVerifyEnv>,
+    ) -> (Self, ScriptHashCache) {
         let tx_hash = rtx.transaction.hash();
         let resolved_cell_deps = &rtx.resolved_cell_deps;
         let resolved_inputs = &rtx.resolved_inputs;
@@ -622,6 +746,15 @@ where
             })
             .collect();
 
+        // Script hashes calculated below are kept in the cache, so syscalls
+        // can reuse them instead of hashing the same scripts again.
+        let mut script_hash_cache = ScriptHashCache::default();
+
+        // Resolving a transaction loads each out point once, so repeated cell
+        // deps share the same `CellOutput` buffer. Its address and length
+        // identify the entry, which also guarantees the contents are the same.
+        let mut cell_dep_entries: HashMap<(usize, usize), Arc<CellScriptHashes>> =
+            HashMap::default();
         let mut binaries_by_data_hash: HashMap<Byte32, (usize, LazyData)> = HashMap::default();
         let mut binaries_by_type_hash: HashMap<Byte32, Binaries> = HashMap::default();
         for (i, cell_meta) in resolved_cell_deps.iter().enumerate() {
@@ -631,12 +764,27 @@ where
             let lazy = LazyData::from_cell_meta(cell_meta);
             binaries_by_data_hash.insert(data_hash.to_owned(), (i, lazy.to_owned()));
 
-            if let Some(t) = &cell_meta.cell_output.type_().to_opt() {
+            let output = cell_meta.cell_output.as_slice();
+            let entry = Arc::clone(
+                cell_dep_entries
+                    .entry((output.as_ptr() as usize, output.len()))
+                    .or_insert_with(|| {
+                        let type_hash = cell_meta
+                            .cell_output
+                            .type_()
+                            .to_opt()
+                            .map(|t| t.calc_script_hash());
+                        Arc::new(CellScriptHashes::default().with_type_hash(type_hash))
+                    }),
+            );
+            let type_hash = entry.type_hash(&cell_meta.cell_output);
+            if let Some(type_hash) = &type_hash {
                 binaries_by_type_hash
-                    .entry(t.calc_script_hash())
+                    .entry(type_hash.to_owned())
                     .and_modify(|bin| bin.merge(&data_hash))
                     .or_insert_with(|| Binaries::new(data_hash.to_owned(), i, lazy.to_owned()));
             }
+            script_hash_cache.cell_deps.push(entry);
         }
 
         let mut lock_groups = BTreeMap::default();
@@ -645,27 +793,40 @@ where
             // here we are only pre-processing the data, verify method validates
             // each input has correct script setup.
             let output = &cell_meta.cell_output;
+            let lock_hash = output.calc_lock_hash();
             let lock_group_entry = lock_groups
-                .entry(output.calc_lock_hash())
+                .entry(lock_hash.to_owned())
                 .or_insert_with(|| ScriptGroup::from_lock_script(&output.lock()));
             lock_group_entry.input_indices.push(i);
-            if let Some(t) = &output.type_().to_opt() {
+            let type_script = output.type_().to_opt();
+            let type_hash = type_script.as_ref().map(|t| t.calc_script_hash());
+            if let (Some(t), Some(type_hash)) = (&type_script, &type_hash) {
                 let type_group_entry = type_groups
-                    .entry(t.calc_script_hash())
+                    .entry(type_hash.to_owned())
                     .or_insert_with(|| ScriptGroup::from_type_script(t));
                 type_group_entry.input_indices.push(i);
             }
+            script_hash_cache.inputs.push(
+                CellScriptHashes::default()
+                    .with_lock_hash(lock_hash)
+                    .with_type_hash(type_hash),
+            );
         }
         for (i, output) in rtx.transaction.outputs().into_iter().enumerate() {
-            if let Some(t) = &output.type_().to_opt() {
+            let type_script = output.type_().to_opt();
+            let type_hash = type_script.as_ref().map(|t| t.calc_script_hash());
+            if let (Some(t), Some(type_hash)) = (&type_script, &type_hash) {
                 let type_group_entry = type_groups
-                    .entry(t.calc_script_hash())
+                    .entry(type_hash.to_owned())
                     .or_insert_with(|| ScriptGroup::from_type_script(t));
                 type_group_entry.output_indices.push(i);
             }
+            script_hash_cache
+                .outputs
+                .push(CellScriptHashes::default().with_type_hash(type_hash));
         }
 
-        Self {
+        let tx_data = Self {
             rtx,
             info: Arc::new(TxInfo {
                 data_loader,
@@ -677,7 +838,8 @@ where
                 type_groups,
                 outputs,
             }),
-        }
+        };
+        (tx_data, script_hash_cache)
     }
 
     #[inline]
