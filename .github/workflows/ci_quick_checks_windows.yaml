@@ -41,12 +41,7 @@ jobs:
         with:
           python-version: "3.x"
       - uses: actions/checkout@v6
-      - name: Trust GitHub SSH host key
-        shell: bash
-        run: |
-          mkdir -p ~/.ssh
-          printf '\n' >> ~/.ssh/known_hosts
-          cat devtools/ci/github_known_hosts >> ~/.ssh/known_hosts
+      - uses: ./.github/actions/trust-github-ssh-host
       - name: Cache cargo target
         if: github.event_name == 'pull_request'
         uses: actions/cache@v5
