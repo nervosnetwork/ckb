@@ -49,6 +49,7 @@ use std::{cmp, fmt, iter};
 mod tests;
 
 const PENDING_COMPACT_BYTES: usize = 64 * 1024 * 1024;
+const PENDING_COMPACT_BYTES_PER_PEER: usize = PENDING_COMPACT_BYTES / 8;
 const GET_HEADERS_CACHE_SIZE: usize = 10000;
 
 /// Upper bound on the number of parent headers walked when locating the common
@@ -1004,21 +1005,26 @@ pub(crate) struct PendingCompactBlock {
     pub(crate) compact_block: packed::CompactBlock,
     pub(crate) missing_transactions: Box<[u32]>,
     pub(crate) missing_uncles: Box<[u32]>,
+    bytes: usize,
     _bytes: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl PendingCompactBlock {
+    fn estimated_bytes(compact_block: &packed::CompactBlock) -> usize {
+        // Retries can request every short ID and uncle. Charge each layout once
+        // for those indexes, and release the reservation when the record drops.
+        let indexes =
+            compact_block.as_reader().short_ids().len() + compact_block.as_reader().uncles().len();
+        compact_block.as_slice().len() + size_of::<Self>() + indexes * size_of::<u32>()
+    }
+
     fn try_new(
         budget: &Arc<tokio::sync::Semaphore>,
         compact_block: packed::CompactBlock,
         missing_transactions: Vec<u32>,
         missing_uncles: Vec<u32>,
     ) -> Option<Self> {
-        // Retries can request every short ID and uncle. Charge each layout once
-        // for those indexes, and release the reservation when the record drops.
-        let indexes =
-            compact_block.as_reader().short_ids().len() + compact_block.as_reader().uncles().len();
-        let bytes = compact_block.as_slice().len() + size_of::<Self>() + indexes * size_of::<u32>();
+        let bytes = Self::estimated_bytes(&compact_block);
         let permit = Arc::clone(budget)
             .try_acquire_many_owned(bytes.try_into().ok()?)
             .ok()?;
@@ -1027,6 +1033,7 @@ impl PendingCompactBlock {
             compact_block,
             missing_transactions: missing_transactions.into_boxed_slice(),
             missing_uncles: missing_uncles.into_boxed_slice(),
+            bytes,
             _bytes: permit,
         })
     }
@@ -1151,6 +1158,16 @@ impl SyncShared {
         {
             return None;
         }
+        let peer_bytes: usize = pending
+            .values()
+            .filter_map(|(peers, _)| peers.get(&peer))
+            .map(|record| record.bytes)
+            .sum();
+        if peer_bytes.saturating_add(PendingCompactBlock::estimated_bytes(&compact_block))
+            > PENDING_COMPACT_BYTES_PER_PEER
+        {
+            return None;
+        }
         let record = PendingCompactBlock::try_new(
             &self.state.pending_compact_bytes,
             compact_block,
@@ -1197,6 +1214,7 @@ impl SyncShared {
     // happen when a concurrent orphan cleanup removes the parent view between
     // header verification and insertion, so callers should treat it as a
     // recoverable condition instead of panicking.
+    #[must_use]
     pub fn insert_valid_header(&self, peer: PeerIndex, header: &core::HeaderView) -> Option<()> {
         let tip_number = self.active_chain().tip_number();
         let store_first = tip_number >= header.number();
@@ -1402,6 +1420,14 @@ impl UnknownTxHashPriority {
         } else {
             None
         }
+    }
+
+    pub fn other_peers(&self, exclude: PeerIndex) -> Vec<PeerIndex> {
+        self.peers
+            .iter()
+            .copied()
+            .filter(|&peer| peer != exclude)
+            .collect()
     }
 
     /// Peers which announced the tx, except the one being requested
@@ -1675,13 +1701,47 @@ impl SyncState {
     /// Forget a tx whose body was discarded as malformed and ask the other announcers for it again.
     pub fn refetch_tx(&self, hash: &Byte32) {
         self.remove_from_known_txs(hash);
-        let peers = self.tx_fallback_peers.lock().pop(hash);
-        for peer in peers.into_iter().flatten() {
-            if self.has_sent_rejected_tx_variant(hash, peer) {
-                continue;
+        let Some(peers) = self.tx_fallback_peers.lock().pop(hash) else {
+            return;
+        };
+        let eligible: Vec<PeerIndex> = {
+            let rejected = self.rejected_tx_variants.lock();
+            let rejected_peers = rejected
+                .peek(hash)
+                .map(|variants| variants.peers.as_slice());
+            peers
+                .into_iter()
+                .filter(|peer| !rejected_peers.is_some_and(|list| list.contains(peer)))
+                .collect()
+        };
+        if eligible.is_empty() {
+            return;
+        }
+        let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
+        let now = Instant::now();
+        match unknown_tx_hashes.entry(hash.clone()) {
+            keyed_priority_queue::Entry::Occupied(entry) => {
+                let mut priority = entry.get_priority().clone();
+                for peer in eligible {
+                    if !priority.peers.contains(&peer) {
+                        priority.push_peer(peer);
+                    }
+                }
+                entry.set_priority(priority);
             }
-            // ignore the per-peer limit status, these peers did nothing wrong
-            let _ = self.add_ask_for_txs(peer, vec![hash.clone()]);
+            keyed_priority_queue::Entry::Vacant(entry) => {
+                let mut priority = UnknownTxHashPriority {
+                    request_time: now,
+                    peers: Vec::new(),
+                    requested: false,
+                };
+                for peer in eligible {
+                    if !priority.peers.contains(&peer) {
+                        priority.push_peer(peer);
+                    }
+                }
+                entry.set_priority(priority);
+            }
         }
     }
 

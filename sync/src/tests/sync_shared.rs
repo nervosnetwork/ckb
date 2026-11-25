@@ -533,6 +533,59 @@ fn full_block_sync_releases_pending_relay_layouts() {
 }
 
 #[test]
+fn pending_compact_block_budget_is_capped_per_peer() {
+    let (shared, _pack) = SharedBuilder::with_temp_db().build().unwrap();
+    let (_sender, receiver) = unbounded();
+    let sync_shared = SyncShared::new(shared, Default::default(), receiver);
+    let peer_a = PeerIndex::new(1);
+    let peer_b = PeerIndex::new(2);
+    let large_tx = packed::Transaction::new_builder()
+        .witnesses(vec![vec![0u8; 2 * 1024 * 1024].pack()])
+        .build();
+    let compact = packed::CompactBlock::new_builder()
+        .prefilled_transactions(vec![
+            packed::IndexTransaction::new_builder()
+                .index(0u32)
+                .transaction(large_tx)
+                .build(),
+        ])
+        .build();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut accepted = 0;
+        for i in 0u8..8 {
+            let hash = Byte32::from_slice(&[i + 1; 32]).unwrap();
+            if sync_shared
+                .track_pending_compact_block(&hash, peer_a, compact.clone(), vec![1], vec![])
+                .await
+                .is_some()
+            {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(
+            (1..=4).contains(&accepted),
+            "peer_a accepted {accepted} layouts"
+        );
+
+        let other_hash = Byte32::from_slice(&[99u8; 32]).unwrap();
+        assert!(
+            sync_shared
+                .track_pending_compact_block(&other_hash, peer_b, compact, vec![1], vec![])
+                .await
+                .is_some(),
+            "peer_b must keep its share of the global compact budget"
+        );
+    });
+}
+
+#[test]
 fn test_sync_relay_collaboration() {
     let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
 
