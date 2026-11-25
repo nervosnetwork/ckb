@@ -1351,6 +1351,7 @@ dependencies = [
  "bloom-filters",
  "bs58",
  "ckb-app-config",
+ "ckb-chain-spec",
  "ckb-hash",
  "ckb-logger",
  "ckb-metrics",
