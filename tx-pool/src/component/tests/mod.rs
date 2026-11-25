@@ -10,6 +10,7 @@ mod proposal_ancestors;
 mod proposed;
 mod recent_reject;
 mod relations;
+mod reorg;
 mod score_key;
 mod totals;
 mod transaction_hash;
