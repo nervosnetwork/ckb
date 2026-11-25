@@ -102,10 +102,14 @@ impl StatsRpc for StatsRpcImpl {
         let (tip_header, median_time) = {
             let snapshot = self.shared.snapshot();
             let tip_header = snapshot.tip_header().clone();
-            let median_time = snapshot.block_median_time(
-                &tip_header.hash(),
-                self.shared.consensus().median_time_block_count(),
-            );
+            let median_time = snapshot
+                .block_median_time(
+                    &tip_header.hash(),
+                    self.shared.consensus().median_time_block_count(),
+                )
+                // The tip is on the main chain, so the walk cannot run past a header the node
+                // has dropped; a miss here would mean the store lost data.
+                .expect("ancestors of the tip must be stored");
             (tip_header, median_time)
         };
         let epoch = if tip_header.is_genesis() {

@@ -685,6 +685,11 @@ impl<DL: HeaderFieldsProvider> SinceVerifier<DL> {
         let median_block_count = self.consensus.median_time_block_count();
         self.data_loader
             .block_median_time(block_hash, median_block_count)
+            // The ancestors of a block under contextual verification are on the main chain, so
+            // this walk cannot step past a header the node has dropped. A miss here means the
+            // store lost data, not that a peer fed us an incomplete chain; that case is handled
+            // by `TimestampVerifier`, which reports it as temporarily unverifiable.
+            .expect("ancestor headers of a verified block must be stored")
     }
 
     fn verify_absolute_lock(&self, index: usize, since: Since) -> Result<(), Error> {

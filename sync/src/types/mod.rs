@@ -57,6 +57,13 @@ const GET_HEADERS_CACHE_SIZE: usize = 10000;
 const MAX_LOCATOR_WALK_STEPS: usize = 10_000;
 // TODO: Need discussed
 const GET_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum GetHeadersRequestKind {
+    Regular,
+    MissingAncestor,
+}
+
 const FILTER_SIZE: usize = 50000;
 // 2 ** 13 < 6 * 1800 < 2 ** 14
 const ONE_DAY_BLOCK_NUMBER: u64 = 8192;
@@ -1423,7 +1430,7 @@ pub struct SyncState {
 
     /* Cached items which we had received but not completely process */
     pending_get_block_proposals: DashMap<packed::ProposalShortId, HashSet<PeerIndex>>,
-    pending_get_headers: RwLock<LruCache<(PeerIndex, Byte32), Instant>>,
+    pending_get_headers: RwLock<LruCache<(PeerIndex, Byte32, GetHeadersRequestKind), Instant>>,
     pending_compact_bytes: Arc<tokio::sync::Semaphore>,
     pending_compact_blocks: tokio::sync::Mutex<PendingCompactBlockMap>,
 
@@ -2064,12 +2071,39 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        if let Some(last_time) = self
-            .state()
-            .pending_get_headers
-            .write()
-            .get(&(peer, block_number_and_hash.hash()))
-        {
+        self.send_getheaders_to_peer_with_kind(
+            nc,
+            peer,
+            block_number_and_hash,
+            GetHeadersRequestKind::Regular,
+        );
+    }
+
+    // A compact block with a missing median-time ancestor is discarded before it can be retried.
+    // Let it trigger one recovery request even if a regular request for this tip was just sent.
+    pub(crate) fn send_getheaders_to_peer_for_missing_ancestor(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+    ) {
+        self.send_getheaders_to_peer_with_kind(
+            nc,
+            peer,
+            block_number_and_hash,
+            GetHeadersRequestKind::MissingAncestor,
+        );
+    }
+
+    fn send_getheaders_to_peer_with_kind(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+        kind: GetHeadersRequestKind,
+    ) {
+        let key = (peer, block_number_and_hash.hash(), kind);
+        if let Some(last_time) = self.state().pending_get_headers.write().get(&key) {
             let now = Instant::now();
             if last_time
                 .checked_add(GET_HEADERS_TIMEOUT)
@@ -2091,7 +2125,7 @@ impl ActiveChain {
         self.state()
             .pending_get_headers
             .write()
-            .put((peer, block_number_and_hash.hash()), Instant::now());
+            .put(key, Instant::now());
 
         debug!(
             "send_getheaders_to_peer peer={}, hash={}",
