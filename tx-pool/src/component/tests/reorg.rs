@@ -30,6 +30,8 @@ const EPOCH_LENGTH: BlockNumber = 1000;
 const RELATIVE_BLOCKS_SINCE_FLAG: u64 = 0x8000_0000_0000_0000;
 // An absolute `since` measured in epochs
 const ABSOLUTE_EPOCH_SINCE_FLAG: u64 = 0x2000_0000_0000_0000;
+// A relative `since` measured in seconds
+const RELATIVE_TIMESTAMP_SINCE_FLAG: u64 = 0xC000_0000_0000_0000;
 
 fn tx_pool_config() -> TxPoolConfig {
     TxPoolConfig {
@@ -108,10 +110,26 @@ impl TestChain {
         }
     }
 
+    // A chain whose tip is the block committing `funding`, with the tip header stored, so that
+    // the median time of the tip can be calculated
+    fn with_stored_tip(funding: &TransactionView, tip: BlockNumber) -> Self {
+        let chain = Self::new(funding, tip, tip);
+        let txn = chain.store.begin_transaction();
+        txn.insert_block(&chain.funding_block)
+            .expect("insert block");
+        txn.commit().expect("commit");
+        chain
+    }
+
     fn snapshot(&self, proposed: HashSet<ProposalShortId>) -> Arc<Snapshot> {
+        let tip_header = if self.tip == self.funding_block.number() {
+            self.funding_block.header()
+        } else {
+            header(self.tip)
+        };
         let consensus = Arc::new(ConsensusBuilder::default().build());
         Arc::new(Snapshot::new(
-            header(self.tip),
+            tip_header,
             U256::zero(),
             Default::default(),
             self.store.get_snapshot(),
@@ -315,4 +333,67 @@ fn test_prepare_txs_releases_inputs_of_skipped_tx() {
     );
     assert_eq!(checked, vec![other.hash()]);
     assert_eq!(failed, vec![immature.hash()]);
+}
+
+// A tx can spend the output of a tx packaged before it in the same template. Like in block
+// verification, that output is committed in the candidate block, so a relative `since` of zero
+// blocks is satisfied and a greater one is not.
+#[test]
+fn test_prepare_txs_checks_relative_since_of_outputs_in_template() {
+    let funding = funding_tx(1);
+    let parent = spend_with_since(&funding, 0, 0);
+    let zero_since = spend_with_since(&parent, 0, RELATIVE_BLOCKS_SINCE_FLAG);
+    let one_block_since = spend_with_since(&parent, 0, RELATIVE_BLOCKS_SINCE_FLAG | 1);
+    let chain = TestChain::new(&funding, 0, 9);
+    let snapshot = chain.snapshot(HashSet::new());
+
+    let (checked, _) = BlockAssembler::prepare_txs(
+        &snapshot,
+        &epoch_of(10),
+        vec![entry(parent.clone()), entry(zero_since.clone())],
+    );
+    let checked_hashes: Vec<_> = checked.iter().map(|e| e.transaction().hash()).collect();
+    assert_eq!(checked_hashes, vec![parent.hash(), zero_since.hash()]);
+    let info = checked[1].rtx.resolved_inputs[0]
+        .transaction_info
+        .as_ref()
+        .unwrap();
+    assert_eq!(info.block_number, 10);
+    assert_eq!(info.block_epoch, epoch_of(10).number_with_fraction(10));
+    // the cellbase is the first transaction of the block
+    assert_eq!(info.index, 1);
+
+    let (checked, failed) = prepare_txs(
+        &snapshot,
+        vec![entry(parent.clone()), entry(one_block_since.clone())],
+    );
+    assert_eq!(checked, vec![parent.hash()]);
+    assert_eq!(failed, vec![one_block_since.hash()]);
+}
+
+// A relative timestamp `since` of an output in the template is checked against the candidate
+// block, whose header is not in the store. Before ckb2021, the base is the median time of the
+// tip, so a relative timestamp of zero is satisfied and a greater one is not.
+#[test]
+fn test_prepare_txs_checks_relative_timestamp_since_of_outputs_in_template() {
+    let funding = funding_tx(1);
+    let parent = spend_with_since(&funding, 0, 0);
+    let zero_since = spend_with_since(&parent, 0, RELATIVE_TIMESTAMP_SINCE_FLAG);
+    let one_second_since = spend_with_since(&parent, 0, RELATIVE_TIMESTAMP_SINCE_FLAG | 1);
+    let chain = TestChain::with_stored_tip(&funding, 0);
+    let snapshot = chain.snapshot(HashSet::new());
+
+    let (checked, failed) = prepare_txs(
+        &snapshot,
+        vec![entry(parent.clone()), entry(zero_since.clone())],
+    );
+    assert_eq!(checked, vec![parent.hash(), zero_since.hash()]);
+    assert!(failed.is_empty());
+
+    let (checked, failed) = prepare_txs(
+        &snapshot,
+        vec![entry(parent.clone()), entry(one_second_since.clone())],
+    );
+    assert_eq!(checked, vec![parent.hash()]);
+    assert_eq!(failed, vec![one_second_since.hash()]);
 }

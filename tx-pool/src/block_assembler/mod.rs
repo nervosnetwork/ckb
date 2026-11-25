@@ -7,8 +7,7 @@ mod process;
 mod tests;
 
 use crate::component::entry::TxEntry;
-use crate::error::BlockAssemblerError;
-use crate::util::time_relative_verify;
+use crate::error::{BlockAssemblerError, Reject};
 pub use candidate_uncles::CandidateUncles;
 use ckb_app_config::BlockAssemblerConfig;
 use ckb_dao::DaoCalculator;
@@ -22,14 +21,15 @@ use ckb_script::TxVerifyEnv;
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 use ckb_systemtime::unix_time_as_millis;
+use ckb_traits::{HeaderFields, HeaderFieldsProvider};
 use ckb_types::{
     bytes,
     core::{
-        BlockNumber, Capacity, Cycle, EpochExt, EpochNumberWithFraction, HeaderBuilder,
-        ScriptHashType, TransactionBuilder, TransactionView, UncleBlockView, Version,
+        BlockNumber, Capacity, Cycle, EpochExt, EpochNumberWithFraction, HeaderBuilder, HeaderView,
+        ScriptHashType, TransactionBuilder, TransactionInfo, TransactionView, UncleBlockView,
+        Version,
         cell::{
-            CellProvider, CellStatus, OverlayCellProvider, TransactionsProvider,
-            resolve_transaction,
+            CellMetaBuilder, CellProvider, CellStatus, OverlayCellProvider, resolve_transaction,
         },
     },
     packed::{
@@ -38,6 +38,7 @@ use ckb_types::{
     },
     prelude::*,
 };
+use ckb_verification::TimeRelativeTransactionVerifier;
 use http_body_util::Full;
 use hyper::{Method, Request, header::HeaderValue};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
@@ -61,21 +62,85 @@ type PrepareTxsAndDaoResult = Result<(Byte32, Vec<TxEntry>, Vec<FailedTxs>), Any
 
 /// The transactions accepted into a block template so far, whose outputs the following
 /// transactions of the template can spend.
-#[derive(Default)]
-struct TemplateTxs(HashMap<Byte32, TransactionView>);
+///
+/// Like `BlockCellProvider` in block verification, the outputs carry the transaction info of
+/// the candidate block, so `since` and cellbase maturity of a transaction spending them are
+/// checked against the candidate block instead of being treated as immature.
+struct TemplateTxs {
+    candidate: HeaderView,
+    txs: HashMap<Byte32, (TransactionView, usize)>,
+}
 
 impl TemplateTxs {
+    fn new(candidate: HeaderView) -> Self {
+        Self {
+            candidate,
+            txs: HashMap::new(),
+        }
+    }
+
     fn insert(&mut self, tx: TransactionView) {
-        self.0.insert(tx.hash(), tx);
+        // The cellbase is the first transaction of the block.
+        let index = self.txs.len() + 1;
+        self.txs.insert(tx.hash(), (tx, index));
     }
 }
 
 impl CellProvider for TemplateTxs {
-    fn cell(&self, out_point: &OutPoint, eager_load: bool) -> CellStatus {
-        match self.0.get(&out_point.tx_hash()) {
-            Some(tx) => TransactionsProvider::new(iter::once(tx)).cell(out_point, eager_load),
-            None => CellStatus::Unknown,
+    fn cell(&self, out_point: &OutPoint, _eager_load: bool) -> CellStatus {
+        let Some((tx, index)) = self.txs.get(&out_point.tx_hash()) else {
+            return CellStatus::Unknown;
+        };
+        let output_index: usize = out_point.index().into();
+        match (
+            tx.outputs().get(output_index),
+            tx.outputs_data().get(output_index),
+        ) {
+            (Some(output), Some(data)) => CellStatus::live_cell(
+                CellMetaBuilder::from_cell_output(output, data.raw_data())
+                    .out_point(out_point.to_owned())
+                    .transaction_info(TransactionInfo {
+                        block_number: self.candidate.number(),
+                        block_epoch: self.candidate.epoch(),
+                        block_hash: self.candidate.hash(),
+                        index: *index,
+                    })
+                    .build(),
+            ),
+            _ => CellStatus::Unknown,
         }
+    }
+}
+
+/// Header fields of the chain, with the candidate block on top of the tip.
+///
+/// Relative timestamp `since` of an input created in the candidate block looks up the header of
+/// the candidate block, which is not in the store.
+struct CandidateHeaderFields<'a> {
+    snapshot: &'a Snapshot,
+    candidate: &'a HeaderView,
+}
+
+impl HeaderFieldsProvider for CandidateHeaderFields<'_> {
+    fn get_header_fields(&self, hash: &Byte32) -> Option<HeaderFields> {
+        if hash != &self.candidate.hash() {
+            return self.snapshot.get_header_fields(hash);
+        }
+        // The timestamp of the candidate block is not known yet, but a valid one is greater than
+        // the median time of the tip. Any such timestamp gives the same result for the relative
+        // timestamp `since` of an input created in the candidate block, so the smallest is used.
+        let median_time_block_count = self.snapshot.consensus().median_time_block_count();
+        let timestamp = self
+            .snapshot
+            .block_median_time(&self.candidate.parent_hash(), median_time_block_count)
+            .saturating_add(1);
+        Some(HeaderFields {
+            hash: self.candidate.hash(),
+            number: self.candidate.number(),
+            epoch: self.candidate.epoch(),
+            timestamp,
+            parent_hash: self.candidate.parent_hash(),
+        })
     }
 }
 
@@ -690,15 +755,16 @@ impl BlockAssembler {
     ) -> (Vec<TxEntry>, Vec<FailedTxs>) {
         let tip_header = snapshot.tip_header();
         let candidate_number = tip_header.number().saturating_add(1);
+        let consensus = snapshot.cloned_consensus();
         let candidate_header = HeaderBuilder::default()
             .number(candidate_number)
             .epoch(current_epoch.number_with_fraction(candidate_number))
             .parent_hash(tip_header.hash())
             .build();
-        let tx_env = TxVerifyEnv::new_commit(&candidate_header);
+        let tx_env = Arc::new(TxVerifyEnv::new_commit(&candidate_header));
 
         let mut seen_inputs = HashSet::new();
-        let mut template_txs = TemplateTxs::default();
+        let mut template_txs = TemplateTxs::new(candidate_header.clone());
         let mut checked_entries = Vec::with_capacity(entries.len());
         let mut failed_txs = vec![];
         for mut entry in entries {
@@ -724,8 +790,18 @@ impl BlockAssembler {
                     continue;
                 }
             };
-            if let Err(reject) =
-                time_relative_verify(Arc::clone(snapshot), Arc::clone(&rtx), tx_env.clone())
+            let header_fields = CandidateHeaderFields {
+                snapshot: snapshot.as_ref(),
+                candidate: &candidate_header,
+            };
+            if let Err(reject) = TimeRelativeTransactionVerifier::new(
+                Arc::clone(&rtx),
+                Arc::clone(&consensus),
+                header_fields,
+                Arc::clone(&tx_env),
+            )
+            .verify()
+            .map_err(Reject::Verification)
             {
                 debug!(
                     "Skip tx {} for block template {}, reason: {}",

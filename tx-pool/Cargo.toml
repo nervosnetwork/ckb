@@ -25,6 +25,7 @@ ckb-util.workspace = true
 ckb-jsonrpc-types.workspace = true
 ckb-chain-spec.workspace = true
 ckb-snapshot.workspace = true
+ckb-traits.workspace = true
 ckb-metrics.workspace = true
 ckb-error.workspace = true
 tokio = { workspace = true, features = ["sync", "process"] }
