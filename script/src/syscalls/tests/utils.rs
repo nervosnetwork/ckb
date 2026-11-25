@@ -1,6 +1,7 @@
 use crate::{
     types::{
-        DataPieceId, ScriptGroup, ScriptGroupType, ScriptVersion, SgData, SgInfo, TxData, TxInfo,
+        DataPieceId, ScriptGroup, ScriptGroupType, ScriptHashCache, ScriptVersion, SgData, SgInfo,
+        TxData, TxInfo,
     },
     verify_env::TxVerifyEnv,
 };
@@ -82,7 +83,6 @@ fn build_tx_data_with_loader(
             lock_groups: BTreeMap::default(),
             type_groups: BTreeMap::default(),
             outputs: Vec::new(),
-            script_hash_cache: Default::default(),
         }),
     }
 }
@@ -105,22 +105,23 @@ pub(crate) fn build_sg_data_with_loader(
     build_sg_data_from_tx_data(tx_data, input_indices, output_indices)
 }
 
-/// Builds SgData from a TxData created by `TxData::new`, so derived
-/// information such as the script hash cache is populated as in production.
-pub(crate) fn build_sg_data_with_derived_tx_info(
+/// Builds SgData with the tx info derived from the transaction, and the script
+/// hash cache populated on the way, as in production.
+pub(crate) fn build_sg_data_with_script_hash_cache(
     rtx: Arc<ResolvedTransaction>,
     input_indices: Vec<usize>,
     output_indices: Vec<usize>,
-) -> SgData<MockDataLoader> {
+) -> (SgData<MockDataLoader>, ScriptHashCache) {
     let consensus = ConsensusBuilder::default().build();
     let tx_env = TxVerifyEnv::new_commit(&HeaderBuilder::default().build());
-    let tx_data = TxData::new(
+    let (tx_data, cache) = TxData::new_with_script_hash_cache(
         rtx,
         new_mock_data_loader(),
         Arc::new(consensus),
         Arc::new(tx_env),
     );
-    build_sg_data_from_tx_data(tx_data, input_indices, output_indices)
+    let sg_data = build_sg_data_from_tx_data(tx_data, input_indices, output_indices);
+    (sg_data, cache)
 }
 
 fn build_sg_data_from_tx_data(

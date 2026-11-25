@@ -4,7 +4,7 @@ use crate::{
         CellField, INDEX_OUT_OF_BOUND, ITEM_MISSING, LOAD_CELL_BY_FIELD_SYSCALL_NUMBER,
         LOAD_CELL_SYSCALL_NUMBER, SUCCESS, Source, SourceEntry, utils::store_data,
     },
-    types::{CellScriptHashes, SgData, TxInfo},
+    types::{CellScriptHashes, ScriptHashCache, SgData, TxInfo},
 };
 use byteorder::{LittleEndian, WriteBytesExt};
 use ckb_traits::CellDataProvider;
@@ -17,15 +17,26 @@ use ckb_vm::{
     Error as VMError, Register, SupportMachine, Syscalls,
     registers::{A0, A3, A4, A5, A7},
 };
+use std::sync::Arc;
 
 pub struct LoadCell<DL> {
     sg_data: SgData<DL>,
+    script_hash_cache: Arc<ScriptHashCache>,
 }
 
 impl<DL: CellDataProvider + Clone> LoadCell<DL> {
-    pub fn new(sg_data: &SgData<DL>) -> LoadCell<DL> {
+    #[cfg(test)]
+    pub(crate) fn new(sg_data: &SgData<DL>) -> LoadCell<DL> {
+        Self::new_with_cache(sg_data, &Arc::new(ScriptHashCache::default()))
+    }
+
+    pub(crate) fn new_with_cache(
+        sg_data: &SgData<DL>,
+        script_hash_cache: &Arc<ScriptHashCache>,
+    ) -> LoadCell<DL> {
         LoadCell {
             sg_data: sg_data.clone(),
+            script_hash_cache: Arc::clone(script_hash_cache),
         }
     }
 
@@ -49,7 +60,7 @@ impl<DL: CellDataProvider + Clone> LoadCell<DL> {
         source: Source,
         index: usize,
     ) -> Result<(&CellMeta, Option<&CellScriptHashes>), u8> {
-        let cache = &self.tx_info().script_hash_cache;
+        let cache = &self.script_hash_cache;
         let fetch_input = |actual_index: usize| {
             self.resolved_inputs()
                 .get(actual_index)

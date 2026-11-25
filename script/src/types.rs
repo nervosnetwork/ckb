@@ -56,6 +56,54 @@ pub type DebugPrinter = Arc<dyn Fn(&Byte32, &str) + Send + Sync>;
 pub type SyscallGenerator<DL, V, M> =
     fn(&VmId, &SgData<DL>, &VmContext<DL>, &V) -> Vec<Box<dyn Syscalls<M>>>;
 
+/// Same as [`SyscallGenerator`], with access to the script hash cache of current
+/// transaction
+pub(crate) type CachedSyscallGenerator<DL, V, M> =
+    fn(&VmId, &SgData<DL>, &VmContext<DL>, &V, &Arc<ScriptHashCache>) -> Vec<Box<dyn Syscalls<M>>>;
+
+/// Generates the syscalls of a VM.
+pub(crate) enum SyscallProvider<DL, V, M>
+where
+    DL: CellDataProvider,
+{
+    /// A generator provided through public APIs
+    Custom(SyscallGenerator<DL, V, M>),
+    /// The default CKB syscalls, sharing the script hash cache of current transaction
+    Cached(CachedSyscallGenerator<DL, V, M>, Arc<ScriptHashCache>),
+}
+
+impl<DL, V, M> Clone for SyscallProvider<DL, V, M>
+where
+    DL: CellDataProvider,
+{
+    fn clone(&self) -> Self {
+        match self {
+            Self::Custom(generator) => Self::Custom(*generator),
+            Self::Cached(generator, cache) => Self::Cached(*generator, Arc::clone(cache)),
+        }
+    }
+}
+
+impl<DL, V, M> SyscallProvider<DL, V, M>
+where
+    DL: CellDataProvider,
+{
+    pub(crate) fn generate(
+        &self,
+        vm_id: &VmId,
+        sg_data: &SgData<DL>,
+        vm_context: &VmContext<DL>,
+        syscall_context: &V,
+    ) -> Vec<Box<dyn Syscalls<M>>> {
+        match self {
+            Self::Custom(generator) => generator(vm_id, sg_data, vm_context, syscall_context),
+            Self::Cached(generator, cache) => {
+                generator(vm_id, sg_data, vm_context, syscall_context, cache)
+            }
+        }
+    }
+}
+
 /// The version of CKB Script Verifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScriptVersion {
@@ -585,8 +633,6 @@ pub struct TxInfo<DL> {
     pub type_groups: BTreeMap<Byte32, ScriptGroup>,
     /// Output cells in current transaction reorganized in CellMeta format
     pub outputs: Vec<CellMeta>,
-    /// Memoized lock / type script hashes of cells referenced by current transaction
-    pub script_hash_cache: ScriptHashCache,
 }
 
 /// Memoized lock / type script hashes of a single cell.
@@ -595,14 +641,14 @@ pub struct TxInfo<DL> {
 /// syscalls returning these hashes are only charged for the bytes they return.
 /// Memoizing guarantees each script is hashed at most once per transaction.
 #[derive(Clone, Debug, Default)]
-pub struct CellScriptHashes {
+pub(crate) struct CellScriptHashes {
     lock_hash: OnceLock<Byte32>,
     type_hash: OnceLock<Option<Byte32>>,
 }
 
 impl CellScriptHashes {
     /// Returns the lock script hash of the cell, calculating it on first access.
-    pub fn lock_hash(&self, output: &CellOutput) -> Byte32 {
+    pub(crate) fn lock_hash(&self, output: &CellOutput) -> Byte32 {
         self.lock_hash
             .get_or_init(|| output.calc_lock_hash())
             .clone()
@@ -610,7 +656,7 @@ impl CellScriptHashes {
 
     /// Returns the type script hash of the cell if it has a type script,
     /// calculating it on first access.
-    pub fn type_hash(&self, output: &CellOutput) -> Option<Byte32> {
+    pub(crate) fn type_hash(&self, output: &CellOutput) -> Option<Byte32> {
         self.type_hash
             .get_or_init(|| output.type_().to_opt().map(|t| t.calc_script_hash()))
             .clone()
@@ -639,16 +685,19 @@ impl CellScriptHashes {
 
 /// Memoized script hashes of all cells referenced by a transaction, indexed
 /// the same way as resolved inputs, outputs and resolved cell deps.
+///
+/// It is private state of the verifier, shared by all script groups of the
+/// transaction.
 #[derive(Clone, Debug, Default)]
-pub struct ScriptHashCache {
+pub(crate) struct ScriptHashCache {
     /// Script hashes of resolved inputs
-    pub inputs: Vec<CellScriptHashes>,
+    pub(crate) inputs: Vec<CellScriptHashes>,
     /// Script hashes of outputs
-    pub outputs: Vec<CellScriptHashes>,
+    pub(crate) outputs: Vec<CellScriptHashes>,
     /// Script hashes of resolved cell deps. A cell can appear many times in
     /// resolved cell deps (for example listed repeatedly in a dep group), all
     /// its positions share one entry.
-    pub cell_deps: Vec<Arc<CellScriptHashes>>,
+    pub(crate) cell_deps: Vec<Arc<CellScriptHashes>>,
 }
 
 impl<DL> TxData<DL>
@@ -662,6 +711,17 @@ where
         consensus: Arc<Consensus>,
         tx_env: Arc<TxVerifyEnv>,
     ) -> Self {
+        Self::new_with_script_hash_cache(rtx, data_loader, consensus, tx_env).0
+    }
+
+    /// Creates a new TxData structure, together with the script hashes calculated
+    /// on the way.
+    pub(crate) fn new_with_script_hash_cache(
+        rtx: Arc<ResolvedTransaction>,
+        data_loader: DL,
+        consensus: Arc<Consensus>,
+        tx_env: Arc<TxVerifyEnv>,
+    ) -> (Self, ScriptHashCache) {
         let tx_hash = rtx.transaction.hash();
         let resolved_cell_deps = &rtx.resolved_cell_deps;
         let resolved_inputs = &rtx.resolved_inputs;
@@ -766,7 +826,7 @@ where
                 .push(CellScriptHashes::default().with_type_hash(type_hash));
         }
 
-        Self {
+        let tx_data = Self {
             rtx,
             info: Arc::new(TxInfo {
                 data_loader,
@@ -777,9 +837,9 @@ where
                 lock_groups,
                 type_groups,
                 outputs,
-                script_hash_cache,
             }),
-        }
+        };
+        (tx_data, script_hash_cache)
     }
 
     #[inline]

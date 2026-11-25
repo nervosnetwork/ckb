@@ -11,13 +11,13 @@ use ckb_vm::{
     CoreMachine, Memory, SupportMachine, Syscalls,
     registers::{A0, A1, A2, A3, A4, A5, A7},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::SCRIPT_VERSION;
 use crate::{
     cost_model::transferred_byte_cycles,
     syscalls::{tests::utils::*, *},
-    types::{CellScriptHashes, SgData},
+    types::{CellScriptHashes, DebugPrinter, ScriptHashCache, SgData, SyscallProvider, VmContext},
 };
 
 // Large enough that hashing it dominates a syscall, small enough for unit tests.
@@ -70,22 +70,12 @@ fn build_rtx() -> Arc<ResolvedTransaction> {
     })
 }
 
-/// SgData built by `TxData::new`, which populates the script hash cache.
-fn build_cached_sg_data(rtx: Arc<ResolvedTransaction>) -> SgData<MockDataLoader> {
-    build_sg_data_with_derived_tx_info(rtx, vec![0, 1], vec![0, 1])
-}
-
-/// SgData without any cached script hashes, i.e. the behavior before memoization.
-fn build_uncached_sg_data(rtx: Arc<ResolvedTransaction>) -> SgData<MockDataLoader> {
-    let outputs = build_cached_sg_data(Arc::clone(&rtx))
-        .tx_info
-        .outputs
-        .clone();
-    let sg_data = build_sg_data(rtx, vec![0, 1], vec![0, 1]);
-    update_tx_info(sg_data, |tx_info| {
-        tx_info.outputs = outputs.clone();
-        assert!(tx_info.script_hash_cache.inputs.is_empty());
-    })
+/// SgData and the script hash cache populated while building it.
+fn build_cached_sg_data(
+    rtx: Arc<ResolvedTransaction>,
+) -> (SgData<MockDataLoader>, Arc<ScriptHashCache>) {
+    let (sg_data, cache) = build_sg_data_with_script_hash_cache(rtx, vec![0, 1], vec![0, 1]);
+    (sg_data, Arc::new(cache))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +88,7 @@ struct SyscallResult {
 
 fn load_cell_by_field(
     sg_data: &SgData<MockDataLoader>,
+    cache: &Arc<ScriptHashCache>,
     source: Source,
     index: u64,
     field: CellField,
@@ -119,7 +110,7 @@ fn load_cell_by_field(
         .store64(&size_addr, &buffer_size)
         .unwrap();
 
-    let mut load_cell = LoadCell::new(sg_data);
+    let mut load_cell = LoadCell::new_with_cache(sg_data, cache);
     assert!(load_cell.ecall(&mut machine).unwrap());
 
     let return_code = machine.registers()[A0];
@@ -184,17 +175,20 @@ fn expected_hash(
 #[test]
 fn test_load_cell_script_hash_cache_keeps_results_and_cycles() {
     let rtx = build_rtx();
-    let cached = build_cached_sg_data(Arc::clone(&rtx));
-    let uncached = build_uncached_sg_data(Arc::clone(&rtx));
+    let (sg_data, cache) = build_cached_sg_data(Arc::clone(&rtx));
+    // Nothing to reuse, i.e. the behavior before memoization.
+    let empty = Arc::new(ScriptHashCache::default());
 
     for (source, index) in ALL_SOURCES {
         for field in [CellField::LockHash, CellField::TypeHash] {
             let expected = expected_hash(&rtx, source, index as usize, field);
             for buffer_size in [0u64, 1, 16, 32, 64] {
                 // Call twice so the second call hits the cache.
-                let first = load_cell_by_field(&cached, source, index, field, buffer_size);
-                let second = load_cell_by_field(&cached, source, index, field, buffer_size);
-                let baseline = load_cell_by_field(&uncached, source, index, field, buffer_size);
+                let first = load_cell_by_field(&sg_data, &cache, source, index, field, buffer_size);
+                let second =
+                    load_cell_by_field(&sg_data, &cache, source, index, field, buffer_size);
+                let baseline =
+                    load_cell_by_field(&sg_data, &empty, source, index, field, buffer_size);
 
                 assert_eq!(
                     first, baseline,
@@ -226,8 +220,7 @@ fn test_load_cell_script_hash_cache_keeps_results_and_cycles() {
 #[test]
 fn test_tx_data_seeds_script_hash_cache() {
     let rtx = build_rtx();
-    let sg_data = build_cached_sg_data(Arc::clone(&rtx));
-    let cache = &sg_data.tx_info.script_hash_cache;
+    let (_, cache) = build_cached_sg_data(Arc::clone(&rtx));
 
     assert_eq!(cache.inputs.len(), rtx.resolved_inputs.len());
     assert_eq!(cache.outputs.len(), rtx.transaction.outputs().len());
@@ -266,12 +259,12 @@ fn test_tx_data_seeds_script_hash_cache() {
 #[test]
 fn test_load_cell_script_hash_populates_cache_lazily() {
     let rtx = build_rtx();
-    let sg_data = build_cached_sg_data(Arc::clone(&rtx));
-    let cache = &sg_data.tx_info.script_hash_cache;
+    let (sg_data, cache) = build_cached_sg_data(Arc::clone(&rtx));
 
     let cell_dep_lock_hash = rtx.resolved_cell_deps[0].cell_output.calc_lock_hash();
     let result = load_cell_by_field(
         &sg_data,
+        &cache,
         Source::Transaction(SourceEntry::CellDep),
         0,
         CellField::LockHash,
@@ -288,10 +281,10 @@ fn test_load_cell_script_hash_populates_cache_lazily() {
     let sg_data = update_sg_info(sg_data, |sg_info| {
         sg_info.script_group.output_indices = vec![1];
     });
-    let cache = &sg_data.tx_info.script_hash_cache;
     let output_lock_hash = rtx.transaction.outputs().get(1).unwrap().calc_lock_hash();
     let result = load_cell_by_field(
         &sg_data,
+        &cache,
         Source::Group(SourceEntry::Output),
         0,
         CellField::LockHash,
@@ -309,20 +302,20 @@ fn test_load_cell_script_hash_served_from_cache() {
     let rtx = build_rtx();
     let sentinel_lock = Byte32::new([0xaa; 32]);
     let sentinel_type = Byte32::new([0xbb; 32]);
-    let sg_data = update_tx_info(build_cached_sg_data(rtx), |tx_info| {
-        let cache = &mut tx_info.script_hash_cache;
-        let sentinel = CellScriptHashes::default()
-            .with_lock_hash(sentinel_lock.clone())
-            .with_type_hash(Some(sentinel_type.clone()));
-        cache.inputs[0] = sentinel.clone();
-        cache.outputs[0] = sentinel.clone();
-        cache.cell_deps[0] = Arc::new(sentinel);
-    });
+    let (sg_data, cache) = build_cached_sg_data(rtx);
+    let mut cache = cache.as_ref().clone();
+    let sentinel = CellScriptHashes::default()
+        .with_lock_hash(sentinel_lock.clone())
+        .with_type_hash(Some(sentinel_type.clone()));
+    cache.inputs[0] = sentinel.clone();
+    cache.outputs[0] = sentinel.clone();
+    cache.cell_deps[0] = Arc::new(sentinel);
+    let cache = Arc::new(cache);
 
     for (source, index) in ALL_SOURCES.into_iter().filter(|(_, index)| *index == 0) {
-        let lock = load_cell_by_field(&sg_data, source, index, CellField::LockHash, 32);
+        let lock = load_cell_by_field(&sg_data, &cache, source, index, CellField::LockHash, 32);
         assert_eq!(lock.data, sentinel_lock.as_slice(), "{source:?}");
-        let type_ = load_cell_by_field(&sg_data, source, index, CellField::TypeHash, 32);
+        let type_ = load_cell_by_field(&sg_data, &cache, source, index, CellField::TypeHash, 32);
         assert_eq!(type_.data, sentinel_type.as_slice(), "{source:?}");
     }
 }
@@ -342,8 +335,7 @@ fn test_repeated_cell_dep_shares_script_hash_cache_entry() {
         ],
         ..(*rtx).clone()
     });
-    let sg_data = build_cached_sg_data(Arc::clone(&rtx));
-    let cache = &sg_data.tx_info.script_hash_cache;
+    let (sg_data, cache) = build_cached_sg_data(Arc::clone(&rtx));
     assert_eq!(cache.cell_deps.len(), 4);
     assert!(Arc::ptr_eq(&cache.cell_deps[0], &cache.cell_deps[2]));
     assert!(Arc::ptr_eq(&cache.cell_deps[0], &cache.cell_deps[3]));
@@ -353,6 +345,7 @@ fn test_repeated_cell_dep_shares_script_hash_cache_entry() {
     let lock_hash = rtx.resolved_cell_deps[0].cell_output.calc_lock_hash();
     let result = load_cell_by_field(
         &sg_data,
+        &cache,
         Source::Transaction(SourceEntry::CellDep),
         2,
         CellField::LockHash,
@@ -370,7 +363,47 @@ fn test_repeated_cell_dep_shares_script_hash_cache_entry() {
         ],
         ..(*rtx).clone()
     });
-    let sg_data = build_cached_sg_data(rtx);
-    let cache = &sg_data.tx_info.script_hash_cache;
+    let (_, cache) = build_cached_sg_data(rtx);
     assert!(!Arc::ptr_eq(&cache.cell_deps[0], &cache.cell_deps[1]));
+}
+
+/// The default CKB syscalls fill and reuse the cache handed to the provider, so
+/// all VMs of all script groups of a transaction share it.
+#[test]
+fn test_default_syscalls_share_script_hash_cache() {
+    let rtx = build_rtx();
+    let (sg_data, cache) = build_cached_sg_data(Arc::clone(&rtx));
+    let provider = SyscallProvider::Cached(
+        generator::generate_ckb_syscalls_with_cache,
+        Arc::clone(&cache),
+    );
+    let vm_context = VmContext::new(&sg_data, &Arc::new(Mutex::new(Vec::new())));
+    let debug_printer: DebugPrinter = Arc::new(|_, _| {});
+
+    let load_lock_hash = || {
+        let mut machine = SCRIPT_VERSION.init_core_machine_without_limit();
+        machine.set_register(A0, 100);
+        machine.set_register(A1, 0);
+        machine.set_register(A2, 0);
+        machine.set_register(A3, 1);
+        machine.set_register(A4, u64::from(Source::Transaction(SourceEntry::CellDep)));
+        machine.set_register(A5, CellField::LockHash as u64);
+        machine.set_register(A7, LOAD_CELL_BY_FIELD_SYSCALL_NUMBER);
+        machine.memory_mut().store64(&0, &32).unwrap();
+        let handled = provider
+            .clone()
+            .generate(&0, &sg_data, &vm_context, &debug_printer)
+            .iter_mut()
+            .any(|syscall| syscall.ecall(&mut machine).unwrap());
+        assert!(handled);
+        assert_eq!(machine.registers()[A0], u64::from(SUCCESS));
+    };
+
+    assert_eq!(cache.cell_deps[1].cached_lock_hash(), None);
+    load_lock_hash();
+    assert_eq!(
+        cache.cell_deps[1].cached_lock_hash(),
+        Some(&rtx.resolved_cell_deps[1].cell_output.calc_lock_hash())
+    );
+    load_lock_hash();
 }
