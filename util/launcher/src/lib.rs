@@ -427,13 +427,17 @@ impl Launcher {
                 .expect("Init network state failed"),
         );
 
+        let consensus = shared.consensus();
         // Sync is a core protocol, user cannot disable it via config
         let synchronizer = Synchronizer::new(chain_controller.clone(), Arc::clone(&sync_shared));
-        let mut protocols = vec![CKBProtocol::new_with_support_protocol(
-            SupportProtocols::Sync,
-            Box::new(synchronizer),
-            Arc::clone(&network_state),
-        )];
+        let mut protocols = vec![
+            CKBProtocol::new_with_support_protocol(
+                SupportProtocols::Sync,
+                Box::new(synchronizer),
+                Arc::clone(&network_state),
+            )
+            .with_decoded_payload_limit(SupportProtocols::Sync.decoded_payload_limit(consensus)),
+        ];
 
         let support_protocols = &self.args.config.network.support_protocols;
         let mut flags = Flags::all();
