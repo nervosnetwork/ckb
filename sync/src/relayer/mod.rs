@@ -40,7 +40,6 @@ use ckb_network::{
 use ckb_shared::Shared;
 use ckb_shared::block_status::BlockStatus;
 use ckb_systemtime::unix_time_as_millis;
-use ckb_tx_pool::service::TxVerificationResult;
 use ckb_types::BlockNumberAndHash;
 use ckb_types::{
     core::{self, BlockView},
@@ -660,46 +659,21 @@ impl Relayer {
         let mut selected: HashMap<PeerIndex, Vec<Byte32>> = HashMap::default();
         {
             for tx_verify_result in tx_verify_results {
-                match tx_verify_result {
-                    TxVerificationResult::Ok {
-                        original_peer,
-                        tx_hash,
-                    } => {
-                        for target in &connected_peers {
-                            match original_peer {
-                                Some(peer) => {
-                                    // broadcast tx hash to all connected peers except original peer
-                                    if peer != *target {
-                                        let hashes = selected
-                                            .entry(*target)
-                                            .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
-                                        hashes.push(tx_hash.clone());
-                                    }
-                                }
-                                None => {
-                                    // since this tx is submitted through local rpc, it is assumed to be a new tx for all connected peers
-                                    let hashes = selected
-                                        .entry(*target)
-                                        .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
-                                    hashes.push(tx_hash.clone());
-                                    self.shared.state().mark_as_known_tx(tx_hash.clone());
-                                }
-                            }
-                        }
-                    }
-                    TxVerificationResult::Reject { tx_hash } => {
-                        self.shared.state().remove_from_known_txs(&tx_hash);
-                    }
-                    TxVerificationResult::UnknownParents { peer, parents } => {
-                        let tx_hashes: Vec<_> = {
-                            let mut tx_filter = self.shared.state().tx_filter();
-                            tx_filter.remove_expired();
-                            parents
-                                .into_iter()
-                                .filter(|tx_hash| !tx_filter.contains(tx_hash))
-                                .collect()
-                        };
-                        self.shared.state().add_ask_for_txs(peer, tx_hashes);
+                let Some((original_peer, tx_hash)) = self
+                    .shared
+                    .state()
+                    .apply_relay_tx_verify_result(tx_verify_result)
+                else {
+                    continue;
+                };
+                for target in &connected_peers {
+                    // broadcast tx hash to all connected peers except original peer, a tx
+                    // submitted through local rpc is assumed to be new for all connected peers
+                    if original_peer != Some(*target) {
+                        let hashes = selected
+                            .entry(*target)
+                            .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
+                        hashes.push(tx_hash.clone());
                     }
                 }
             }
@@ -731,7 +705,7 @@ impl Relayer {
         if dropped > 0 {
             warn_target!(
                 crate::LOG_TARGET_RELAY,
-                "Dropped {} oldest transaction verification results from the relay queue",
+                "Dropped {} oldest transaction announcements from the relay queue",
                 dropped
             );
         }

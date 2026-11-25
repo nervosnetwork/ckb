@@ -64,6 +64,10 @@ impl<'a> TransactionsProcess<'a> {
             ));
         }
 
+        // Repeated bodies of one hash push the same entry more than once, which
+        // `add_tx_fallback_peers` overwrites with the same value. An entry is added even
+        // without other announcers, so that later announcements can be recorded.
+        let mut fallback_peers = Vec::new();
         let txs: Vec<(TransactionView, Cycle)> = {
             // ignore the tx if it's already known or it has never been requested before
             let mut tx_filter = shared_state.tx_filter();
@@ -75,11 +79,16 @@ impl<'a> TransactionsProcess<'a> {
                 .iter()
                 .map(|tx| (tx.transaction().to_entity().into_view(), tx.cycles().into()))
                 .filter(|(tx, _)| {
-                    !tx_filter.contains(&tx.hash())
-                        && unknown_tx_hashes
-                            .get_priority(&tx.hash())
-                            .map(|priority| priority.requesting_peer() == Some(self.peer))
-                            .unwrap_or_default()
+                    if tx_filter.contains(&tx.hash()) {
+                        return false;
+                    }
+                    match unknown_tx_hashes.get_priority(&tx.hash()) {
+                        Some(priority) if priority.requesting_peer() == Some(self.peer) => {
+                            fallback_peers.push((tx.hash(), priority.fallback_peers()));
+                            true
+                        }
+                        _ => false,
+                    }
                 })
                 .collect()
         };
@@ -89,6 +98,12 @@ impl<'a> TransactionsProcess<'a> {
         if txs.is_empty() {
             return Status::ok();
         }
+
+        // A witness variant that was already rejected is rejected again without submitting it,
+        // and the tx is asked from the other announcers, as when the tx-pool rejects it.
+        let (rejected, txs): (Vec<_>, Vec<_>) = txs.into_iter().partition(|(tx, _)| {
+            shared_state.is_rejected_tx_variant(&tx.hash(), &tx.witness_hash())
+        });
 
         let max_block_cycles = self.relayer.shared().consensus().max_block_cycles();
         if txs
@@ -103,7 +118,16 @@ impl<'a> TransactionsProcess<'a> {
             return Status::ok();
         }
 
-        shared_state.mark_as_known_txs(txs.iter().map(|(tx, _)| tx.hash()));
+        shared_state.mark_as_known_txs(txs.iter().chain(rejected.iter()).map(|(tx, _)| tx.hash()));
+        for (tx_hash, peers) in fallback_peers {
+            shared_state.add_tx_fallback_peers(tx_hash, peers);
+        }
+        for (tx, _) in rejected {
+            shared_state.reject_tx_variant(tx.hash(), tx.witness_hash(), self.peer);
+        }
+        if txs.is_empty() {
+            return Status::ok();
+        }
 
         let tx_pool = self.relayer.shared.shared().tx_pool_controller().clone();
         let peer = self.peer;

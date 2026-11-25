@@ -9,6 +9,7 @@ use crate::{Relayer, Status, SyncShared, Synchronizer};
 use ckb_chain::{ChainServiceScope, RemoteBlock, VerifyResult};
 use ckb_channel::unbounded;
 use ckb_logger::info;
+use ckb_network::PeerIndex;
 use ckb_shared::block_status::BlockStatus;
 use ckb_shared::{Shared, SharedBuilder};
 use ckb_store::{self, ChainStore};
@@ -69,6 +70,133 @@ fn trim_relay_tx_verify_results_drops_oldest() {
             Byte32::from_slice(&[4; 32]).unwrap(),
         ]
     );
+}
+
+// Trimming drops announcements only: the state changes of the trimmed results are still applied,
+// otherwise the hash of a discarded body stays known and its other announcers are not asked.
+#[test]
+fn trim_relay_tx_verify_results_applies_state_changes() {
+    let (shared, _pack) = SharedBuilder::with_temp_db().build().unwrap();
+    let (sender, receiver) = unbounded();
+    let sync_shared = SyncShared::new(shared, Default::default(), receiver);
+    let state = sync_shared.state();
+    let hash = |value: u8| Byte32::from_slice(&[value; 32]).unwrap();
+    let (refetched, variant, rejected, verified, parent) =
+        (hash(1), hash(2), hash(3), hash(4), hash(5));
+    let witness_hash = hash(6);
+    let (responder, announcer) = (PeerIndex::new(1), PeerIndex::new(2));
+
+    // The bodies sent by `responder` are under verification, `announcer` announced the txs too
+    for tx_hash in [&refetched, &variant, &rejected, &verified] {
+        state.mark_as_known_txs(std::iter::once(tx_hash.clone()));
+        state.add_tx_fallback_peers(tx_hash.clone(), vec![announcer]);
+    }
+
+    for result in [
+        TxVerificationResult::Refetch {
+            tx_hash: refetched.clone(),
+        },
+        TxVerificationResult::RejectVariant {
+            tx_hash: variant.clone(),
+            witness_hash: witness_hash.clone(),
+            peer: responder,
+        },
+        TxVerificationResult::Reject {
+            tx_hash: rejected.clone(),
+        },
+        TxVerificationResult::UnknownParents {
+            peer: responder,
+            parents: std::iter::once(parent.clone()).collect(),
+        },
+        TxVerificationResult::Ok {
+            original_peer: Some(responder),
+            tx_hash: verified.clone(),
+        },
+    ] {
+        sender.send(result).unwrap();
+    }
+
+    // Everything is trimmed, only the announcement of `verified` is lost
+    assert_eq!(state.trim_relay_tx_verify_results(0), 1);
+    assert!(state.take_relay_tx_verify_results(10).is_empty());
+
+    assert!(!state.already_known_tx(&refetched));
+    assert!(!state.already_known_tx(&variant));
+    assert!(!state.already_known_tx(&rejected));
+    assert!(state.already_known_tx(&verified));
+    assert!(state.has_sent_rejected_tx_variant(&variant, responder));
+    assert!(state.is_rejected_tx_variant(&variant, &witness_hash));
+
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    let asked = state.pop_ask_for_txs();
+    let mut asked_announcer = asked.get(&announcer).cloned().unwrap_or_default();
+    asked_announcer.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+    assert_eq!(asked_announcer, vec![refetched, variant]);
+    assert_eq!(asked.get(&responder), Some(&vec![parent]));
+
+    // A verified tx is not tracked any more: forgetting it asks nobody
+    state.refetch_tx(&verified);
+    assert!(state.pop_ask_for_txs().is_empty());
+}
+
+#[test]
+fn refetch_tx_asks_fallback_peers() {
+    let (shared, _pack) = SharedBuilder::with_temp_db().build().unwrap();
+    let (_sender, receiver) = unbounded();
+    let sync_shared = SyncShared::new(shared, Default::default(), receiver);
+    let state = sync_shared.state();
+    let tx_hash = Byte32::from_slice(&[1; 32]).unwrap();
+    let (responder, announcer) = (PeerIndex::new(1), PeerIndex::new(2));
+
+    let _ = state.add_ask_for_txs(responder, vec![tx_hash.clone()]);
+    let _ = state.add_ask_for_txs(announcer, vec![tx_hash.clone()]);
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&responder),
+        Some(&vec![tx_hash.clone()])
+    );
+
+    // the responder's body is received, as in `TransactionsProcess`
+    let fallback_peers = state
+        .unknown_tx_hashes()
+        .get_priority(&tx_hash)
+        .unwrap()
+        .fallback_peers();
+    assert_eq!(fallback_peers, vec![announcer]);
+    state.mark_as_known_txs(std::iter::once(tx_hash.clone()));
+    state.add_tx_fallback_peers(tx_hash.clone(), fallback_peers);
+    assert!(state.already_known_tx(&tx_hash));
+
+    // the body is discarded as malformed
+    state.refetch_tx(&tx_hash);
+    assert!(!state.already_known_tx(&tx_hash));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&announcer),
+        Some(&vec![tx_hash])
+    );
+}
+
+#[test]
+fn reject_tx_variant_gives_up_after_too_many_rejected_peers() {
+    let (shared, _pack) = SharedBuilder::with_temp_db().build().unwrap();
+    let (_sender, receiver) = unbounded();
+    let sync_shared = SyncShared::new(shared, Default::default(), receiver);
+    let state = sync_shared.state();
+    let tx_hash = Byte32::from_slice(&[1; 32]).unwrap();
+    let witness_hash = Byte32::from_slice(&[2; 32]).unwrap();
+
+    // Every peer which answers sends the same rejected variant
+    for i in 0..7 {
+        let peer = PeerIndex::new(i);
+        state.mark_as_known_txs(std::iter::once(tx_hash.clone()));
+        state.reject_tx_variant(tx_hash.clone(), witness_hash.clone(), peer);
+        assert!(!state.already_known_tx(&tx_hash), "refetch after peer {i}");
+    }
+    // From then on the tx stays known, as other rejected txs
+    state.mark_as_known_txs(std::iter::once(tx_hash.clone()));
+    state.reject_tx_variant(tx_hash.clone(), witness_hash, PeerIndex::new(7));
+    assert!(state.already_known_tx(&tx_hash));
 }
 
 #[test]

@@ -1,8 +1,11 @@
 use crate::relayer::MAX_RELAY_TXS_NUM_PER_BATCH;
+use crate::relayer::Relayer;
 use crate::relayer::tests::helper::{MockProtocolContext, build_chain, new_transaction};
+use crate::relayer::transaction_hashes_process::TransactionHashesProcess;
 use crate::relayer::transactions_process::{TransactionsProcess, dedup_transactions};
 use crate::{Status, StatusCode};
 use ckb_network::{PeerIndex, SupportProtocols};
+use ckb_tx_pool::service::TxVerificationResult;
 use ckb_types::{core::TransactionBuilder, packed, prelude::*};
 use std::sync::Arc;
 
@@ -116,4 +119,188 @@ fn oversized_response_is_rejected_before_processing() {
         process.execute().code(),
         StatusCode::ProtocolMessageIsMalformed
     );
+}
+
+fn receive_tx_body(relayer: &Relayer, peer: PeerIndex, tx: ckb_types::core::TransactionView) {
+    let max_block_cycles = relayer.shared.shared().consensus().max_block_cycles();
+    let message = relay_transactions([(tx, max_block_cycles)]);
+    let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let process = TransactionsProcess::new(message.as_reader(), relayer, nc, peer);
+    assert_eq!(process.execute(), Status::ok());
+}
+
+fn receive_tx_announcement(relayer: &Relayer, peer: PeerIndex, tx_hash: packed::Byte32) {
+    let message = packed::RelayTransactionHashes::new_builder()
+        .tx_hashes(vec![tx_hash])
+        .build();
+    let process = TransactionHashesProcess::new(message.as_reader(), relayer, peer);
+    assert!(process.execute().is_ok());
+}
+
+// The responder's body is received and requested before `announcer` announces the tx
+fn receive_body_before_announcement() -> (
+    ckb_chain::ChainServiceScope,
+    Relayer,
+    PeerIndex,
+    packed::Byte32,
+) {
+    let (chain, relayer, always_success_out_point) = build_chain(5);
+    let (responder, announcer) = (PeerIndex::new(1), PeerIndex::new(2));
+    let tx = new_transaction(&relayer, 1, &always_success_out_point);
+    let tx_hash = tx.hash();
+    let state = relayer.shared.state();
+    state.peers().relay_connected(responder);
+    state.peers().relay_connected(announcer);
+
+    assert!(
+        state
+            .add_ask_for_txs(responder, vec![tx_hash.clone()])
+            .is_ok()
+    );
+    assert_eq!(
+        state.pop_ask_for_txs().get(&responder),
+        Some(&vec![tx_hash.clone()])
+    );
+    receive_tx_body(&relayer, responder, tx);
+    assert!(state.already_known_tx(&tx_hash));
+
+    // The tx is already known, so the announcement is not queued as a request
+    receive_tx_announcement(&relayer, announcer, tx_hash.clone());
+    assert!(state.unknown_tx_hashes().get_priority(&tx_hash).is_none());
+    (chain, relayer, announcer, tx_hash)
+}
+
+#[test]
+fn announcement_while_body_is_verified_is_kept_for_refetch() {
+    let (_chain, relayer, announcer, tx_hash) = receive_body_before_announcement();
+    let state = relayer.shared.state();
+
+    // The responder is banned for a malformed body, also when it was the last connected peer and
+    // the announcer connected afterwards
+    state.refetch_tx(&tx_hash);
+    assert!(!state.already_known_tx(&tx_hash));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&announcer),
+        Some(&vec![tx_hash])
+    );
+}
+
+#[test]
+fn verified_tx_is_no_longer_tracked_for_refetch() {
+    let (_chain, relayer, announcer, tx_hash) = receive_body_before_announcement();
+    let state = relayer.shared.state();
+
+    // The relayer stops tracking the tx when it receives the `Ok` or `Reject` result
+    state.remove_tx_fallback_peers(&tx_hash);
+    receive_tx_announcement(&relayer, PeerIndex::new(3), tx_hash.clone());
+    state.refetch_tx(&tx_hash);
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert!(!state.pop_ask_for_txs().contains_key(&announcer));
+}
+
+// The responder's witness variant of the tx is rejected for its fee rate, which depends on the
+// witnesses, so the tx is asked from the other announcer, and the responder is not asked again.
+#[test]
+fn rejected_witness_variant_is_refetched_from_other_announcers() {
+    let (_chain, relayer, announcer, tx_hash) = receive_body_before_announcement();
+    let state = relayer.shared.state();
+    let responder = PeerIndex::new(1);
+    let rejected_witness_hash = packed::Byte32::from_slice(&[7; 32]).unwrap();
+
+    state.reject_tx_variant(tx_hash.clone(), rejected_witness_hash.clone(), responder);
+    assert!(!state.already_known_tx(&tx_hash));
+    assert!(state.has_sent_rejected_tx_variant(&tx_hash, responder));
+    assert!(state.is_rejected_tx_variant(&tx_hash, &rejected_witness_hash));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&announcer),
+        Some(&vec![tx_hash.clone()])
+    );
+
+    // The responder announces the tx again, it is not asked for it
+    receive_tx_announcement(&relayer, responder, tx_hash.clone());
+    let priority = state.unknown_tx_hashes().get_priority(&tx_hash).cloned();
+    assert!(priority.is_some_and(|priority| priority.requesting_peer() == Some(announcer)));
+    assert_eq!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&tx_hash)
+            .unwrap()
+            .fallback_peers(),
+        Vec::<PeerIndex>::new()
+    );
+}
+
+// A body of a witness variant that was already rejected is not submitted again, the tx is asked
+// from the next announcer instead
+#[test]
+fn known_rejected_witness_variant_is_not_submitted_again() {
+    let (_chain, relayer, always_success_out_point) = build_chain(5);
+    let tx = new_transaction(&relayer, 1, &always_success_out_point);
+    let tx_hash = tx.hash();
+    let state = relayer.shared.state();
+    let (first, second, third) = (PeerIndex::new(1), PeerIndex::new(2), PeerIndex::new(3));
+    for peer in [first, second, third] {
+        state.peers().relay_connected(peer);
+    }
+
+    // `first` sent this variant before and it was rejected
+    state.reject_tx_variant(tx_hash.clone(), tx.witness_hash(), first);
+    assert!(state.add_ask_for_txs(second, vec![tx_hash.clone()]).is_ok());
+    assert!(state.add_ask_for_txs(third, vec![tx_hash.clone()]).is_ok());
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&second),
+        Some(&vec![tx_hash.clone()])
+    );
+
+    // `second` answers with the same variant
+    receive_tx_body(&relayer, second, tx);
+    assert!(!state.already_known_tx(&tx_hash));
+    assert!(state.has_sent_rejected_tx_variant(&tx_hash, second));
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert_eq!(state.pop_ask_for_txs().get(&third), Some(&vec![tx_hash]));
+}
+
+// The tx size limit counts the witnesses, so a remote body over the limit is reported as a
+// rejected witness variant, and the tx is asked from the other announcers.
+#[test]
+fn oversized_witness_variant_is_reported_as_rejected_variant() {
+    let (_chain, relayer, always_success_out_point) = build_chain(5);
+    let peer = PeerIndex::new(1);
+    let tx = new_transaction(&relayer, 1, &always_success_out_point)
+        .as_advanced_builder()
+        .set_witnesses(vec![
+            ckb_types::bytes::Bytes::from(vec![0u8; 520_000]).into(),
+        ])
+        .build();
+    let (tx_hash, witness_hash) = (tx.hash(), tx.witness_hash());
+    let shared = relayer.shared.shared();
+    shared
+        .async_handle()
+        .block_on(shared.tx_pool_controller().submit_remote_tx(tx, 0, peer))
+        .unwrap();
+
+    let state = relayer.shared.state();
+    let now = std::time::Instant::now();
+    let result = loop {
+        if let Some(result) = state.take_relay_tx_verify_results(1).pop() {
+            break result;
+        }
+        assert!(now.elapsed().as_secs() < 5, "no verify result");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    match result {
+        TxVerificationResult::RejectVariant {
+            tx_hash: rejected_tx_hash,
+            witness_hash: rejected_witness_hash,
+            peer: rejected_peer,
+        } => {
+            assert_eq!(rejected_tx_hash, tx_hash);
+            assert_eq!(rejected_witness_hash, witness_hash);
+            assert_eq!(rejected_peer, peer);
+        }
+        _ => panic!("unexpected result"),
+    }
 }

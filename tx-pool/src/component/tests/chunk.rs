@@ -341,7 +341,14 @@ async fn verify_queue_remove() {
     assert!(queue.contains_key(&entry3_id));
     assert!(queue.contains_key(&entry4_id));
 
-    queue.remove_txs_by_peer(&SessionId::new(1));
+    let removed: std::collections::HashSet<_> = queue
+        .remove_txs_by_peer(&SessionId::new(1))
+        .into_iter()
+        .collect();
+    assert_eq!(
+        removed,
+        [entry1.tx.hash(), entry4.tx.hash()].into_iter().collect()
+    );
 
     assert!(!queue.contains_key(&entry1_id));
     assert!(!queue.contains_key(&entry4_id));
@@ -513,7 +520,7 @@ async fn clearing_or_banning_discards_ready_orphans_before_refilling() {
                     .unwrap_err()
                     .is_malformed_tx()
             );
-            assert!(results.try_iter().any(|result| matches!(result, TxVerificationResult::Reject { tx_hash } if tx_hash == ready.hash())));
+            assert!(results.try_iter().any(|result| matches!(result, TxVerificationResult::Refetch { tx_hash } if tx_hash == ready.hash())));
             queue = service.verify_queue.write().await;
             assert_eq!(queue.pop_front(false).unwrap().tx, other);
         }
