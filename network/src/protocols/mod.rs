@@ -54,10 +54,7 @@ use crate::SupportProtocols;
 /// the DNS name. Other non-socket addresses are accepted only when they
 /// contain an onion3 component, which is dialed through the Tor proxy.
 fn is_allowed_remote_addr(addr: &Multiaddr, global_ip_only: bool) -> bool {
-    if addr
-        .iter()
-        .any(|protocol| matches!(protocol, Protocol::Dns4(_) | Protocol::Dns6(_)))
-    {
+    if has_dns_component(addr) {
         return false;
     }
 
@@ -67,6 +64,11 @@ fn is_allowed_remote_addr(addr: &Multiaddr, global_ip_only: bool) -> bool {
         addr.iter()
             .any(|protocol| matches!(protocol, Protocol::Onion3(_)))
     }
+}
+
+pub(crate) fn has_dns_component(addr: &Multiaddr) -> bool {
+    addr.iter()
+        .any(|protocol| matches!(protocol, Protocol::Dns4(_) | Protocol::Dns6(_)))
 }
 
 /// Abstract protocol context
