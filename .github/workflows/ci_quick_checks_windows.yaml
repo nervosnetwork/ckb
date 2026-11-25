@@ -15,6 +15,7 @@ on:
   workflow_dispatch: {}
 
 env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: full
   RUSTFLAGS: -D warnings
@@ -23,6 +24,9 @@ jobs:
     name: ci_quick_checks_windows
     runs-on: ${{ github.repository_owner == 'nervosnetwork' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) && 'blacksmith-4vcpu-windows-2025' || 'windows-2022' }}
     steps:
+      - uses: webfactory/ssh-agent@v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.CKB_VM_PRIVATE_DEPLOY_KEY }}
       - name: Free up disk space
         if: ${{ github.repository_owner != 'nervosnetwork' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) }}
         run: |
@@ -59,6 +63,11 @@ jobs:
           python -m pip install yq
       - name: Run cargo check
         run: cargo check --locked --workspace --all-targets --features deadlock_detection,with_sentry,portable
+        shell: bash
+      - name: Install nextest-rs/nextest
+        uses: taiki-e/install-action@nextest
+      - name: Test VM CPU budgets and pause controls
+        run: cargo nextest run --locked -p ckb-tx-pool --lib --features portable -E 'test(verification::)' --test-threads 2 --retries 0
         shell: bash
       - name: Run quick checks
         run: |

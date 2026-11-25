@@ -13,6 +13,7 @@ on:
   workflow_dispatch: {}
 
 env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: full
   # Add -g to enable debug info in backtrace
@@ -26,6 +27,9 @@ jobs:
       test_chunks: ${{ steps.chunk_tests.outputs.test_chunks }}
       chunk_indices: ${{ steps.chunk_tests.outputs.chunk_indices }}
     steps:
+      - uses: webfactory/ssh-agent@v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.CKB_VM_PRIVATE_DEPLOY_KEY }}
       - name: Free up disk space
         if: github.repository_owner != 'nervosnetwork'
         run: |
@@ -57,7 +61,7 @@ jobs:
       - name: Build ckb and ckb-test binaries
         run: |
           make submodule-init
-          cargo build --locked --bin ckb --verbose --release --features "deadlock_detection"
+          cargo build --locked --bin ckb --verbose --release --features "test,deadlock_detection"
           cargo build --locked -p ckb-test --verbose --release --features "deadlock_detection"
         shell: bash
       - name: List and chunk test specs

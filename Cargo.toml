@@ -1,6 +1,6 @@
 [package]
 name = "ckb"
-version = "0.210.0"
+version = "0.211.0-rc3"
 license = "MIT"
 authors = ["Nervos Core Dev <dev@nervos.org>"]
 edition = "2024"
@@ -209,7 +209,7 @@ ckb-util = { path = "util", version = "1" }
 ckb-verification = { path = "verification", version = "1" }
 ckb-verification-contextual = { path = "verification/contextual", version = "1" }
 ckb-verification-traits = { path = "verification/traits", version = "1" }
-ckb-vm = { version = "=0.24.15", default-features = false }
+ckb-vm = { git = "ssh://git@github.com/nervosnetwork/ckb-vm-private", branch = "release-0.24", version = "0.24.15", default-features = false }
 clap = "=4.4"
 console = ">=0.9.1, <1.0.0"
 console-subscriber = "0.4.0"
@@ -331,6 +331,8 @@ codegen-units = 1
 
 [features]
 default = []
+# Internal controls for native integration tests; excluded from production builds.
+test = ["ckb-bin/test"]
 deadlock_detection = ["ckb-bin/deadlock_detection"]
 with_sentry = ["ckb-bin/with_sentry"]
 with_dns_seeding = ["ckb-bin/with_dns_seeding"]

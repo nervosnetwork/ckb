@@ -45,9 +45,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{cmp, fmt, iter};
 
+#[cfg(test)]
+mod tests;
+
+const PENDING_COMPACT_BYTES: usize = 64 * 1024 * 1024;
 const GET_HEADERS_CACHE_SIZE: usize = 10000;
+
+/// Upper bound on the number of parent headers walked when locating the common
+/// ancestor from a stored side-chain locator entry. Without a budget, a peer
+/// that has built a deep side chain can make every GetHeaders request walk it.
+const MAX_LOCATOR_WALK_STEPS: usize = 10_000;
 // TODO: Need discussed
 const GET_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum GetHeadersRequestKind {
+    Regular,
+    MissingAncestor,
+}
+
 const FILTER_SIZE: usize = 50000;
 // 2 ** 13 < 6 * 1800 < 2 ** 14
 const ONE_DAY_BLOCK_NUMBER: u64 = 8192;
@@ -977,15 +993,57 @@ impl Peers {
     }
 }
 
-// <CompactBlockHash, (CompactBlock, <PeerIndex, (Vec<TransactionsIndex>, Vec<UnclesIndex>)>, timestamp)>
-pub(crate) type PendingCompactBlockMap = HashMap<
-    Byte32,
-    (
-        packed::CompactBlock,
-        HashMap<PeerIndex, (Vec<u32>, Vec<u32>)>,
-        u64,
-    ),
->;
+/// The pending compact block and requested missing indexes recorded for one peer.
+///
+/// The compact block is stored per peer because different peers may announce
+/// different layouts (short-ids and prefilled transactions) for the same block
+/// hash. The recorded indexes are only meaningful for the layout that produced
+/// them, so keep them together with that layout.
+pub(crate) struct PendingCompactBlock {
+    pub(crate) requested_at: u64,
+    pub(crate) compact_block: packed::CompactBlock,
+    pub(crate) missing_transactions: Box<[u32]>,
+    pub(crate) missing_uncles: Box<[u32]>,
+    _bytes: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PendingCompactBlock {
+    fn try_new(
+        budget: &Arc<tokio::sync::Semaphore>,
+        compact_block: packed::CompactBlock,
+        missing_transactions: Vec<u32>,
+        missing_uncles: Vec<u32>,
+    ) -> Option<Self> {
+        // Retries can request every short ID and uncle. Charge each layout once
+        // for those indexes, and release the reservation when the record drops.
+        let indexes =
+            compact_block.as_reader().short_ids().len() + compact_block.as_reader().uncles().len();
+        let bytes = compact_block.as_slice().len() + size_of::<Self>() + indexes * size_of::<u32>();
+        let permit = Arc::clone(budget)
+            .try_acquire_many_owned(bytes.try_into().ok()?)
+            .ok()?;
+        Some(Self {
+            requested_at: unix_time_as_millis(),
+            compact_block,
+            missing_transactions: missing_transactions.into_boxed_slice(),
+            missing_uncles: missing_uncles.into_boxed_slice(),
+            _bytes: permit,
+        })
+    }
+
+    pub(crate) fn request(&self, block_hash: Byte32) -> packed::RelayMessage {
+        let request = packed::GetBlockTransactions::new_builder()
+            .block_hash(block_hash)
+            .indexes(&*self.missing_transactions)
+            .uncle_indexes(&*self.missing_uncles)
+            .build();
+        packed::RelayMessage::new_builder().set(request).build()
+    }
+}
+
+// <CompactBlockHash, (<PeerIndex, PendingCompactBlock>, timestamp)>
+pub(crate) type PendingCompactBlockMap =
+    HashMap<Byte32, (HashMap<PeerIndex, Arc<PendingCompactBlock>>, u64)>;
 
 /// Sync state shared between sync and relayer protocol
 #[derive(Clone)]
@@ -1020,6 +1078,7 @@ impl SyncShared {
             unknown_tx_hashes: Mutex::new(KeyedPriorityQueue::new()),
             peers: Peers::default(),
             pending_get_block_proposals: DashMap::new(),
+            pending_compact_bytes: Arc::new(tokio::sync::Semaphore::new(PENDING_COMPACT_BYTES)),
             pending_compact_blocks: tokio::sync::Mutex::new(HashMap::default()),
             inflight_proposals: DashMap::new(),
             inflight_blocks: RwLock::new(InflightBlocks::default()),
@@ -1073,6 +1132,45 @@ impl SyncShared {
         chain.blocking_process_block(block)
     }
 
+    pub(crate) async fn track_pending_compact_block(
+        &self,
+        hash: &Byte32,
+        peer: PeerIndex,
+        compact_block: packed::CompactBlock,
+        missing_transactions: Vec<u32>,
+        missing_uncles: Vec<u32>,
+    ) -> Option<packed::RelayMessage> {
+        let mut pending = self.state.pending_compact_blocks().await;
+        // Full-block sync may have received this block during reconstruction.
+        if !self.needs_block_body(hash)
+            || pending
+                .get(hash)
+                .is_some_and(|(peers, _)| peers.contains_key(&peer))
+        {
+            return None;
+        }
+        let record = PendingCompactBlock::try_new(
+            &self.state.pending_compact_bytes,
+            compact_block,
+            missing_transactions,
+            missing_uncles,
+        )?;
+        let request = record.request(hash.clone());
+        pending
+            .entry(hash.clone())
+            .or_insert_with(|| (HashMap::default(), record.requested_at))
+            .0
+            .insert(peer, Arc::new(record));
+        Some(request)
+    }
+
+    pub(crate) fn needs_block_body(&self, hash: &Byte32) -> bool {
+        matches!(
+            self.shared.get_block_status(hash),
+            BlockStatus::UNKNOWN | BlockStatus::HEADER_VALID
+        )
+    }
+
     pub(crate) fn accept_remote_block(&self, chain: &ChainController, remote_block: RemoteBlock) {
         {
             let entry = self
@@ -1092,16 +1190,18 @@ impl SyncShared {
     // Update the block_status_map
     // Update the shared_best_header if need
     // Update the peer's best_known_header
-    pub fn insert_valid_header(&self, peer: PeerIndex, header: &core::HeaderView) {
+    //
+    // Returns `None` when the parent header is no longer available. That can
+    // happen when a concurrent orphan cleanup removes the parent view between
+    // header verification and insertion, so callers should treat it as a
+    // recoverable condition instead of panicking.
+    pub fn insert_valid_header(&self, peer: PeerIndex, header: &core::HeaderView) -> Option<()> {
         let tip_number = self.active_chain().tip_number();
         let store_first = tip_number >= header.number();
         // We don't use header#parent_hash clone here because it will hold the arc counter of the SendHeaders message
         // which will cause the 2000 headers to be held in memory for a long time
-        let parent_hash = Byte32::from_slice(header.data().raw().parent_hash().as_slice())
-            .expect("checked slice length");
-        let parent_header_index = self
-            .get_header_index_view(&parent_hash, store_first)
-            .expect("parent should be verified");
+        let parent_hash = Byte32::from_slice(header.data().raw().parent_hash().as_slice()).ok()?;
+        let parent_header_index = self.get_header_index_view(&parent_hash, store_first)?;
         let mut header_view = HeaderIndexView::new(
             header.hash(),
             header.number(),
@@ -1139,6 +1239,7 @@ impl SyncShared {
             );
         }
         self.state.may_set_shared_best_header(header_view);
+        Some(())
     }
 
     pub(crate) fn get_header_index_view(
@@ -1329,7 +1430,8 @@ pub struct SyncState {
 
     /* Cached items which we had received but not completely process */
     pending_get_block_proposals: DashMap<packed::ProposalShortId, HashSet<PeerIndex>>,
-    pending_get_headers: RwLock<LruCache<(PeerIndex, Byte32), Instant>>,
+    pending_get_headers: RwLock<LruCache<(PeerIndex, Byte32, GetHeadersRequestKind), Instant>>,
+    pending_compact_bytes: Arc<tokio::sync::Semaphore>,
     pending_compact_blocks: tokio::sync::Mutex<PendingCompactBlockMap>,
 
     /* In-flight items for which we request to peers, but not got the responses yet */
@@ -1366,11 +1468,11 @@ impl SyncState {
         pending.is_empty()
             || pending
                 .get(hash)
-                .map(|(_, _, time)| now.saturating_sub(*time) > 2000)
+                .map(|(_, time)| now.saturating_sub(*time) > 2000)
                 .unwrap_or(true)
     }
 
-    pub async fn pending_compact_blocks(
+    pub(crate) async fn pending_compact_blocks(
         &self,
     ) -> tokio::sync::MutexGuard<'_, PendingCompactBlockMap> {
         self.pending_compact_blocks.lock().await
@@ -1799,28 +1901,25 @@ impl ActiveChain {
     }
 
     pub fn get_locator(&self, start: BlockNumberAndHash) -> Vec<Byte32> {
+        let mut base = start.hash();
+        self.build_locator(start.number(), |height| {
+            base = self.get_ancestor(&base, height)?.hash();
+            Some(base.clone())
+        })
+        // If the header-only branch was pruned, restart from a single canonical snapshot.
+        .or_else(|| self.build_locator(self.tip_number(), |height| self.get_block_hash(height)))
+        .unwrap_or_else(|| vec![self.sync_shared.consensus().genesis_hash()])
+    }
+
+    fn build_locator(
+        &self,
+        mut index: BlockNumber,
+        mut hash_at: impl FnMut(BlockNumber) -> Option<Byte32>,
+    ) -> Option<Vec<Byte32>> {
         let mut step = 1;
         let mut locator = Vec::with_capacity(32);
-        let mut index = start.number();
-        let mut base = start.hash();
-
         loop {
-            let header_hash = self
-                .get_ancestor(&base, index)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "index calculated in get_locator: \
-                         start: {:?}, base: {}, step: {}, locators({}): {:?}.",
-                        start,
-                        base,
-                        step,
-                        locator.len(),
-                        locator,
-                    )
-                })
-                .hash();
-            locator.push(header_hash.clone());
-
+            locator.push(hash_at(index)?);
             if locator.len() >= 10 {
                 step <<= 1;
             }
@@ -1836,7 +1935,6 @@ impl ActiveChain {
                 // 52 = 10 + 29 + 13
                 if locator.len() < 52 && index > ONE_DAY_BLOCK_NUMBER {
                     index >>= 1;
-                    base = header_hash;
                     continue;
                 }
                 // always include genesis hash
@@ -1846,9 +1944,8 @@ impl ActiveChain {
                 break;
             }
             index -= step;
-            base = header_hash;
         }
-        locator
+        Some(locator)
     }
 
     pub fn last_common_ancestor(
@@ -1886,47 +1983,68 @@ impl ActiveChain {
         _hash_stop: &Byte32,
         locator: &[Byte32],
     ) -> Option<BlockNumber> {
-        if locator.is_empty() {
-            return None;
-        }
+        self.locate_latest_common_block_with_walk_budget(
+            _hash_stop,
+            locator,
+            MAX_LOCATOR_WALK_STEPS,
+        )
+    }
 
-        let locator_hash = locator.last().expect("empty checked");
+    /// Same as [`Self::locate_latest_common_block`], with an explicit budget for the parent walk
+    /// from a stored side-chain locator entry.
+    pub(crate) fn locate_latest_common_block_with_walk_budget(
+        &self,
+        _hash_stop: &Byte32,
+        locator: &[Byte32],
+        max_walk_steps: usize,
+    ) -> Option<BlockNumber> {
+        let locator_hash = locator.last()?;
         if locator_hash != &self.sync_shared.consensus().genesis_hash() {
             return None;
         }
 
         // iterator are lazy
-        let (index, latest_common) = locator
-            .iter()
-            .enumerate()
-            .map(|(index, hash)| (index, self.snapshot.get_block_number(hash)))
-            .find(|(_index, number)| number.is_some())
-            .expect("locator last checked");
+        let (index, latest_common) = locator.iter().enumerate().find_map(|(index, hash)| {
+            self.snapshot
+                .get_block_number(hash)
+                .map(|number| (index, number))
+        })?;
 
-        if index == 0 || latest_common == Some(0) {
-            return latest_common;
+        if index == 0 || latest_common == 0 {
+            return Some(latest_common);
         }
 
         if let Some(header) = locator
             .get(index - 1)
             .and_then(|hash| self.sync_shared.store().get_block_header(hash))
         {
-            let mut block_hash = header.data().raw().parent_hash();
-            loop {
-                let block_header = match self.sync_shared.store().get_block_header(&block_hash) {
-                    None => break latest_common,
-                    Some(block_header) => block_header,
-                };
-
-                if let Some(block_number) = self.snapshot.get_block_number(&block_hash) {
-                    return Some(block_number);
-                }
-
-                block_hash = block_header.data().raw().parent_hash();
+            if let Some(block_number) =
+                self.walk_parent_headers(&header.data().raw().parent_hash(), max_walk_steps)
+            {
+                return Some(block_number);
             }
+            debug!(
+                "locate_latest_common_block gave up after {} parent steps, fall back to locator entry",
+                max_walk_steps,
+            );
+            Some(latest_common)
         } else {
-            latest_common
+            Some(latest_common)
         }
+    }
+
+    /// Follow parent headers from `block_hash` until a block on the main chain
+    /// is found, or return `None` after `max_steps` hops or a missing header.
+    fn walk_parent_headers(&self, block_hash: &Byte32, max_steps: usize) -> Option<BlockNumber> {
+        let mut block_hash = block_hash.clone();
+        for _ in 0..max_steps {
+            let block_header = self.sync_shared.store().get_block_header(&block_hash)?;
+            if let Some(block_number) = self.snapshot.get_block_number(&block_hash) {
+                return Some(block_number);
+            }
+            block_hash = block_header.data().raw().parent_hash();
+        }
+        None
     }
 
     pub fn get_locator_response(
@@ -1953,12 +2071,39 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        if let Some(last_time) = self
-            .state()
-            .pending_get_headers
-            .write()
-            .get(&(peer, block_number_and_hash.hash()))
-        {
+        self.send_getheaders_to_peer_with_kind(
+            nc,
+            peer,
+            block_number_and_hash,
+            GetHeadersRequestKind::Regular,
+        );
+    }
+
+    // A compact block with a missing median-time ancestor is discarded before it can be retried.
+    // Let it trigger one recovery request even if a regular request for this tip was just sent.
+    pub(crate) fn send_getheaders_to_peer_for_missing_ancestor(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+    ) {
+        self.send_getheaders_to_peer_with_kind(
+            nc,
+            peer,
+            block_number_and_hash,
+            GetHeadersRequestKind::MissingAncestor,
+        );
+    }
+
+    fn send_getheaders_to_peer_with_kind(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+        kind: GetHeadersRequestKind,
+    ) {
+        let key = (peer, block_number_and_hash.hash(), kind);
+        if let Some(last_time) = self.state().pending_get_headers.write().get(&key) {
             let now = Instant::now();
             if last_time
                 .checked_add(GET_HEADERS_TIMEOUT)
@@ -1980,7 +2125,7 @@ impl ActiveChain {
         self.state()
             .pending_get_headers
             .write()
-            .put((peer, block_number_and_hash.hash()), Instant::now());
+            .put(key, Instant::now());
 
         debug!(
             "send_getheaders_to_peer peer={}, hash={}",

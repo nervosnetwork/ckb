@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A header that builds on the descendant of an expired orphan made the median-time walk reach a
+  header the node no longer has and panicked the sync task, which shuts the node down. The walk
+  now reports the missing ancestor and the header is treated as temporarily invalid, so it is
+  retried instead of killing the node. `get_block_median_time` returns `null` for such a block.
+
 ## [0.210.0](https://github.com/nervosnetwork/ckb/compare/v0.207.0...v0.210.0) - 2026-07-14
 
 ### Changed

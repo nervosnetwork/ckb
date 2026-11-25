@@ -8,7 +8,7 @@ use ckb_network::{CKBProtocolContext, PeerIndex};
 use ckb_store::ChainStore;
 use ckb_types::{packed, prelude::*, utilities::CBMT};
 
-use crate::{LightClientProtocol, Status, StatusCode, constant};
+use crate::{LightClientProtocol, Status, StatusCode, VerifiableHeaderParts, constant};
 
 pub(crate) struct GetTransactionsProofProcess<'a> {
     message: packed::GetTransactionsProofReader<'a>,
@@ -61,8 +61,7 @@ impl<'a> GetTransactionsProofProcess<'a> {
                 .reply_tip_state::<packed::SendTransactionsProof>(self.peer, self.nc)
                 .await;
         }
-        let last_block = snapshot
-            .get_block(&last_block_hash)
+        let last_header_parts = VerifiableHeaderParts::load(&snapshot, &last_block_hash)
             .expect("block should be in store");
 
         let (found, missing): (Vec<_>, Vec<_>) = tx_hashes.into_iter().partition(|tx_hash| {
@@ -73,10 +72,21 @@ impl<'a> GetTransactionsProofProcess<'a> {
         });
 
         let mut txs_in_blocks = HashMap::new();
+        // Bound the work and memory a single request can trigger: accumulate
+        // the size of the response while building it, and give up as soon as
+        // it can no longer be delivered, before reading the remaining
+        // transactions, loading their blocks, or building any further proof.
+        // Whether a response under this budget actually fits in one frame is
+        // checked on the encoded message in `reply_proof`.
+        let mut response_size: usize = 0;
         for tx_hash in found {
             let (tx, tx_info) = snapshot
                 .get_transaction_with_info(&tx_hash)
                 .expect("tx exists");
+            response_size += tx.data().as_slice().len();
+            if response_size > constant::GET_TRANSACTIONS_PROOF_RESPONSE_SIZE_LIMIT {
+                return oversized_response();
+            }
             txs_in_blocks
                 .entry(tx_info.block_hash)
                 .or_insert_with(Vec::new)
@@ -109,6 +119,7 @@ impl<'a> GetTransactionsProofProcess<'a> {
                 .into_iter()
                 .map(|(tx, _)| tx.data())
                 .collect();
+            let counted_txs_size: usize = txs.iter().map(|tx| tx.as_slice().len()).sum();
 
             let filtered_block = packed::FilteredBlock::new_builder()
                 .header(block.header().data())
@@ -122,15 +133,24 @@ impl<'a> GetTransactionsProofProcess<'a> {
                 )
                 .build();
 
+            let extension = packed::BytesOpt::new_builder()
+                .set(block.extension())
+                .build();
+            // The transactions themselves were already counted above, add the
+            // rest of the block: header, the transactions vector header, proof,
+            // uncles hash and extension.
+            response_size += filtered_block.as_slice().len() - counted_txs_size
+                + packed::Byte32::TOTAL_SIZE
+                + extension.as_slice().len();
+            if response_size > constant::GET_TRANSACTIONS_PROOF_RESPONSE_SIZE_LIMIT {
+                return oversized_response();
+            }
+
             positions.push(leaf_index_to_pos(block.number()));
             filtered_blocks.push(filtered_block);
 
             uncles_hash.push(block.calc_uncles_hash());
-            extensions.push(
-                packed::BytesOpt::new_builder()
-                    .set(block.extension())
-                    .build(),
-            );
+            extensions.push(extension);
         }
 
         let proved_items = (
@@ -146,11 +166,20 @@ impl<'a> GetTransactionsProofProcess<'a> {
             .reply_proof::<packed::SendTransactionsProofV1>(
                 self.peer,
                 self.nc,
-                &last_block,
+                &last_header_parts,
                 positions,
                 proved_items,
                 missing_items,
             )
             .await
     }
+}
+
+// Refuse to build a response that can never be delivered, without banning: the
+// peer is not necessarily malicious (an honest client just has to request fewer
+// transactions at once), and this matches how other proof-generation failures
+// in `reply_proof` are reported.
+fn oversized_response() -> Status {
+    StatusCode::InternalError
+        .with_context("the proof for the requested transactions exceeds the response size limit")
 }

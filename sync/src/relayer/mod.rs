@@ -55,6 +55,7 @@ use std::time::{Duration, Instant};
 pub const TX_PROPOSAL_TOKEN: u64 = 0;
 pub const ASK_FOR_TXS_TOKEN: u64 = 1;
 pub const TX_HASHES_TOKEN: u64 = 2;
+const EXPIRE_COMPACT_BLOCKS_TOKEN: u64 = 3;
 
 pub const MAX_RELAY_PEERS: usize = 128;
 pub const MAX_RELAY_TXS_NUM_PER_BATCH: usize = 32767;
@@ -170,7 +171,9 @@ impl Relayer {
                     .await
             }
             packed::RelayMessageUnionReader::BlockProposal(reader) => {
-                BlockProposalProcess::new(reader, self).execute().await
+                BlockProposalProcess::new(reader, self, peer)
+                    .execute()
+                    .await
             }
         }
     }
@@ -386,11 +389,11 @@ impl Relayer {
 
         if !short_ids_set.is_empty() {
             let tx_pool = self.shared.shared().tx_pool_controller();
-            let fetch_txs = tx_pool.fetch_txs(short_ids_set).await;
-            if let Err(e) = fetch_txs {
-                return ReconstructionResult::Error(StatusCode::TxPool.with_context(e));
-            }
-            txs_map.extend(fetch_txs.unwrap());
+            let fetch_txs = match tx_pool.fetch_txs(short_ids_set).await {
+                Ok(fetch_txs) => fetch_txs,
+                Err(e) => return ReconstructionResult::Error(StatusCode::TxPool.with_context(e)),
+            };
+            txs_map.extend(fetch_txs);
         }
 
         let txs_len = compact_block.txs_len();
@@ -570,16 +573,17 @@ impl Relayer {
                     .collect(),
             )
             .await;
-        if let Err(err) = fetch_txs {
-            debug_target!(
-                crate::LOG_TARGET_RELAY,
-                "relayer prune_tx_proposal_request internal error: {:?}",
-                err,
-            );
-            return;
-        }
-
-        let txs = fetch_txs.unwrap();
+        let txs = match fetch_txs {
+            Ok(txs) => txs,
+            Err(err) => {
+                debug_target!(
+                    crate::LOG_TARGET_RELAY,
+                    "relayer prune_tx_proposal_request internal error: {:?}",
+                    err,
+                );
+                return;
+            }
+        };
 
         let mut peer_txs = HashMap::new();
         for (id, peer_indices) in get_block_proposals.into_iter() {
@@ -822,6 +826,12 @@ fn build_and_broadcast_compact_block(
 #[async_trait]
 impl CKBProtocolHandler for Relayer {
     async fn init(&mut self, nc: Arc<dyn CKBProtocolContext + Sync>) {
+        nc.set_notify(
+            Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT),
+            EXPIRE_COMPACT_BLOCKS_TOKEN,
+        )
+        .await
+        .expect("set_notify at init is ok");
         nc.set_notify(Duration::from_millis(100), TX_PROPOSAL_TOKEN)
             .await
             .expect("set_notify at init is ok");
@@ -957,11 +967,36 @@ impl CKBProtocolHandler for Relayer {
             "RelayProtocol.disconnected peer={}",
             peer_index
         );
+        self.shared
+            .state()
+            .pending_compact_blocks()
+            .await
+            .retain(|_, (peers, _)| {
+                if peers.remove(&peer_index).is_some() {
+                    ckb_util::shrink_to_fit!(peers, 4);
+                }
+                !peers.is_empty()
+            });
         // Retains all keys in the rate limiter that were used recently enough.
         self.rate_limiter.retain_recent();
     }
 
     async fn notify(&mut self, nc: Arc<dyn CKBProtocolContext + Sync>, token: u64) {
+        if token == EXPIRE_COMPACT_BLOCKS_TOKEN {
+            let now = unix_time_as_millis();
+            self.shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .retain(|hash, (peers, _)| {
+                    peers.retain(|_, request| {
+                        now.saturating_sub(request.requested_at)
+                            < ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT
+                    });
+                    !peers.is_empty() && self.shared.needs_block_body(hash)
+                });
+            return;
+        }
         // If self is in the IBD state, don't trigger any relayer notify.
         if self.shared.active_chain().is_initial_block_download() {
             if token == TX_HASHES_TOKEN {
@@ -980,7 +1015,12 @@ impl CKBProtocolHandler for Relayer {
             TX_PROPOSAL_TOKEN => self.prune_tx_proposal_request(&nc).await,
             ASK_FOR_TXS_TOKEN => self.ask_for_txs(&nc).await,
             TX_HASHES_TOKEN => self.send_bulk_of_tx_hashes(&nc).await,
-            _ => unreachable!(),
+            _ => {
+                warn_target!(
+                    crate::LOG_TARGET_RELAY,
+                    "ignore unknown notify token: {token}"
+                );
+            }
         }
         trace_target!(
             crate::LOG_TARGET_RELAY,

@@ -925,6 +925,12 @@ impl<DL> TxInfo<DL> {
     }
 
     /// Returns the version of the machine based on the script and the consensus rules.
+    ///
+    /// The result depends on the transaction's epoch and on the hardfork switch, so the same
+    /// transaction can select a different version on either side of a fork. Anything that
+    /// memoises script results across blocks has to account for that; the transaction
+    /// verification cache deliberately does not bind its entries to this version, see
+    /// `ckb_verification::cache::TxVerificationCache`.
     pub fn select_version(&self, script: &Script) -> Result<ScriptVersion, ScriptError> {
         let is_vm_version_2_and_syscalls_3_enabled = self.is_vm_version_2_and_syscalls_3_enabled();
         let is_vm_version_1_and_syscalls_2_enabled = self.is_vm_version_1_and_syscalls_2_enabled();
@@ -1151,6 +1157,8 @@ where
     pub message_box: Arc<Mutex<Vec<Message>>>,
     /// A snapshot for COW usage
     pub snapshot2_context: Arc<Mutex<Snapshot2Context<DataPieceId, SgData<DL>>>>,
+    /// Validation mode inherited by VM syscalls.
+    pub validation_mode: ckb_vm::ValidationMode,
 }
 
 impl<DL> VmContext<DL>
@@ -1162,6 +1170,7 @@ where
     /// among different entities.
     pub fn new(sg_data: &SgData<DL>, message_box: &Arc<Mutex<Vec<Message>>>) -> Self {
         Self {
+            validation_mode: ckb_vm::ValidationMode::Consensus,
             base_cycles: Arc::new(AtomicU64::new(0)),
             message_box: Arc::clone(message_box),
             snapshot2_context: Arc::new(Mutex::new(Snapshot2Context::new(sg_data.clone()))),

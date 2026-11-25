@@ -73,10 +73,17 @@ impl<'a, DL: HeaderFieldsProvider> TimestampVerifier<'a, DL> {
             return Ok(());
         }
 
-        let min = self.data_loader.block_median_time(
-            &self.header.data().raw().parent_hash(),
-            self.median_block_count,
-        );
+        let parent_hash = self.header.data().raw().parent_hash();
+        // The ancestor chain may be incomplete: the header map is bounded and the descendant of
+        // an expired orphan keeps its parent hash pointing at a header this node no longer has.
+        // Report that as an unknown parent so the header is treated as temporarily invalid and
+        // retried, instead of panicking the sync task (which shuts the whole node down).
+        let Some(min) = self
+            .data_loader
+            .block_median_time(&parent_hash, self.median_block_count)
+        else {
+            return Err(UnknownParentError { parent_hash }.into());
+        };
         if self.header.timestamp() <= min {
             return Err(TimestampError::BlockTimeTooOld {
                 min,
