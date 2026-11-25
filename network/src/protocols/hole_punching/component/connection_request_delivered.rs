@@ -8,7 +8,7 @@ use p2p::{
     multiaddr::{Multiaddr, Protocol},
     runtime,
     service::{RawSessionInfo, ServiceAsyncControl, TargetProtocol},
-    utils::{TransportType, extract_peer_id, find_type},
+    utils::extract_peer_id,
 };
 
 use crate::{
@@ -17,7 +17,9 @@ use crate::{
         SupportProtocols,
         hole_punching::{
             ADDRS_COUNT_LIMIT, HolePunching, MAX_HOPS,
-            component::{forward_delivered, init_sync, try_nat_traversal},
+            component::{
+                forward_delivered, init_sync, is_traversal_addr_allowed, try_nat_traversal,
+            },
             elapsed_millis,
             status::{Status, StatusCode},
         },
@@ -234,26 +236,11 @@ impl<'a> ConnectionRequestDeliveredProcess<'a> {
     }
 
     fn try_nat_traversal(&self, ttl: u64, remote_addrs: Vec<Multiaddr>) {
+        let global_ip_only = self.protocol.global_ip_only;
         let tasks = remote_addrs
             .into_iter()
-            .filter_map(|listen_addr| match find_type(&listen_addr) {
-                TransportType::Tcp => {
-                    if listen_addr
-                        .iter()
-                        .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
-                    {
-                        Some(Box::pin(try_nat_traversal(self.bind_addr, listen_addr)))
-                    } else {
-                        None
-                    }
-                }
-                TransportType::Memory
-                | TransportType::Onion
-                | TransportType::Ws
-                | TransportType::Wss
-                | TransportType::Tls
-                | TransportType::QuicV1 => None,
-            })
+            .filter(|listen_addr| is_traversal_addr_allowed(listen_addr, global_ip_only))
+            .map(|listen_addr| Box::pin(try_nat_traversal(self.bind_addr, listen_addr)))
             .collect::<Vec<_>>();
 
         if tasks.is_empty() {

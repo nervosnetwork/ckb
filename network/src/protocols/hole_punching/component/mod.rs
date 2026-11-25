@@ -14,10 +14,35 @@ use std::{
 use ckb_logger::debug;
 use ckb_systemtime::Instant;
 use ckb_types::{packed, prelude::*};
-use p2p::{multiaddr::Multiaddr, runtime, utils::multiaddr_to_socketaddr};
+use p2p::{
+    multiaddr::{Multiaddr, Protocol},
+    runtime,
+    utils::{TransportType, find_type, multiaddr_to_socketaddr},
+};
 use tokio::net::{TcpSocket, TcpStream};
 
-use crate::{PeerId, protocols::hole_punching::MAX_HOPS};
+use crate::{
+    PeerId,
+    protocols::{hole_punching::MAX_HOPS, is_allowed_remote_addr},
+};
+
+/// Whether a listen address received from a remote peer may be used as a NAT traversal target.
+///
+/// Only plain TCP over IPv4/IPv6 is supported. The address must also pass
+/// `is_allowed_remote_addr`, the rule Identify and Discovery apply to remote listen addresses:
+/// it must not contain a DNS component, and when `global_ip_only` is set its IP must be
+/// globally reachable (an IPv4-mapped IPv6 address is checked as the IPv4 address it maps to).
+/// After a successful traversal the original multiaddr, not the extracted socket address, is
+/// stored by Identify for redial, so a DNS component after the literal socket pair would let a
+/// peer steer that redial into this node's local network.
+pub(crate) fn is_traversal_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
+    matches!(find_type(addr), TransportType::Tcp)
+        && addr
+            .iter()
+            .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
+        && multiaddr_to_socketaddr(addr).is_some()
+        && is_allowed_remote_addr(addr, global_ip_only)
+}
 
 // Attempt to establish a TCP connection with NAT traversal
 //
@@ -456,5 +481,51 @@ mod test {
 
         // in to
         assert!(forward_sync_b.as_reader().route().iter().last().is_none());
+    }
+
+    #[test]
+    fn traversal_addr_filter() {
+        let peer_id = PeerId::random().to_base58();
+        let addr = |s: &str| -> Multiaddr { format!("{s}/p2p/{peer_id}").parse().unwrap() };
+
+        let global = [
+            addr("/ip4/8.8.8.8/tcp/8115"),
+            addr("/ip6/2001:4860::8888/tcp/8115"),
+            addr("/ip6/::ffff:8.8.8.8/tcp/8115"),
+        ];
+        let local = [
+            addr("/ip4/127.0.0.1/tcp/8115"),
+            addr("/ip4/10.0.0.1/tcp/8115"),
+            addr("/ip4/192.168.1.1/tcp/8115"),
+            addr("/ip4/169.254.169.254/tcp/80"),
+            addr("/ip4/0.0.0.0/tcp/8115"),
+            addr("/ip6/::1/tcp/8115"),
+            addr("/ip6/fe80::1/tcp/8115"),
+            // IPv4-mapped forms of local addresses
+            addr("/ip6/::ffff:127.0.0.1/tcp/8115"),
+            addr("/ip6/::ffff:192.168.1.1/tcp/8115"),
+            addr("/ip6/::ffff:169.254.169.254/tcp/80"),
+        ];
+        let unsupported = [
+            addr("/dns4/localhost/tcp/8115"),
+            // a DNS component after a global socket pair, which a redial would resolve
+            addr("/ip4/8.8.8.8/tcp/8115/dns4/localhost/tcp/8116"),
+            addr("/ip6/2001:4860::8888/tcp/8115/dns6/localhost/tcp/8116"),
+            addr("/ip4/8.8.8.8/tcp/8115/ws"),
+            "/memory/8115".parse().unwrap(),
+        ];
+
+        for a in &global {
+            assert!(is_traversal_addr_allowed(a, true), "{a}");
+            assert!(is_traversal_addr_allowed(a, false), "{a}");
+        }
+        for a in &local {
+            assert!(!is_traversal_addr_allowed(a, true), "{a}");
+            assert!(is_traversal_addr_allowed(a, false), "{a}");
+        }
+        for a in &unsupported {
+            assert!(!is_traversal_addr_allowed(a, true), "{a}");
+            assert!(!is_traversal_addr_allowed(a, false), "{a}");
+        }
     }
 }
