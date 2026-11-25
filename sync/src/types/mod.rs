@@ -1513,14 +1513,75 @@ impl SyncState {
         results
     }
 
+    /// Trim the pending verification results to `limit`, oldest first.
+    ///
+    /// Only the announcements of the trimmed results are dropped, their state changes are still
+    /// applied: otherwise the hash of a discarded tx body would stay known and the tx would not be
+    /// asked for again. Returns the number of dropped announcements.
     pub(crate) fn trim_relay_tx_verify_results(&self, limit: usize) -> usize {
         if self.tx_relay_receiver.len() <= limit {
             return 0;
         }
         let excess = self.tx_relay_receiver.len().saturating_sub(limit);
-        let dropped = self.tx_relay_receiver.try_iter().take(excess).count();
+        let dropped = self
+            .tx_relay_receiver
+            .try_iter()
+            .take(excess)
+            .filter_map(|result| self.apply_relay_tx_verify_result(result))
+            .count();
         self.update_relay_tx_verify_result_queue_size();
         dropped
+    }
+
+    /// Apply the state changes of a tx verification result.
+    ///
+    /// Returns the hash of a verified tx to announce, with the peer it was received from.
+    pub(crate) fn apply_relay_tx_verify_result(
+        &self,
+        result: TxVerificationResult,
+    ) -> Option<(Option<PeerIndex>, Byte32)> {
+        match result {
+            TxVerificationResult::Ok {
+                original_peer,
+                tx_hash,
+            } => {
+                self.remove_tx_fallback_peers(&tx_hash);
+                if original_peer.is_none() {
+                    // submitted through local rpc, it has not been marked as known on receiving
+                    self.mark_as_known_tx(tx_hash.clone());
+                }
+                Some((original_peer, tx_hash))
+            }
+            TxVerificationResult::Reject { tx_hash } => {
+                self.remove_tx_fallback_peers(&tx_hash);
+                self.remove_from_known_txs(&tx_hash);
+                None
+            }
+            TxVerificationResult::Refetch { tx_hash } => {
+                self.refetch_tx(&tx_hash);
+                None
+            }
+            TxVerificationResult::RejectVariant {
+                tx_hash,
+                witness_hash,
+                peer,
+            } => {
+                self.reject_tx_variant(tx_hash, witness_hash, peer);
+                None
+            }
+            TxVerificationResult::UnknownParents { peer, parents } => {
+                let tx_hashes: Vec<_> = {
+                    let mut tx_filter = self.tx_filter();
+                    tx_filter.remove_expired();
+                    parents
+                        .into_iter()
+                        .filter(|tx_hash| !tx_filter.contains(tx_hash))
+                        .collect()
+                };
+                self.add_ask_for_txs(peer, tx_hashes);
+                None
+            }
+        }
     }
 
     fn update_relay_tx_verify_result_queue_size(&self) {

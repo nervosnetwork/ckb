@@ -72,6 +72,73 @@ fn trim_relay_tx_verify_results_drops_oldest() {
     );
 }
 
+// Trimming drops announcements only: the state changes of the trimmed results are still applied,
+// otherwise the hash of a discarded body stays known and its other announcers are not asked.
+#[test]
+fn trim_relay_tx_verify_results_applies_state_changes() {
+    let (shared, _pack) = SharedBuilder::with_temp_db().build().unwrap();
+    let (sender, receiver) = unbounded();
+    let sync_shared = SyncShared::new(shared, Default::default(), receiver);
+    let state = sync_shared.state();
+    let hash = |value: u8| Byte32::from_slice(&[value; 32]).unwrap();
+    let (refetched, variant, rejected, verified, parent) =
+        (hash(1), hash(2), hash(3), hash(4), hash(5));
+    let witness_hash = hash(6);
+    let (responder, announcer) = (PeerIndex::new(1), PeerIndex::new(2));
+
+    // The bodies sent by `responder` are under verification, `announcer` announced the txs too
+    for tx_hash in [&refetched, &variant, &rejected, &verified] {
+        state.mark_as_known_txs(std::iter::once(tx_hash.clone()));
+        state.add_tx_fallback_peers(tx_hash.clone(), vec![announcer]);
+    }
+
+    for result in [
+        TxVerificationResult::Refetch {
+            tx_hash: refetched.clone(),
+        },
+        TxVerificationResult::RejectVariant {
+            tx_hash: variant.clone(),
+            witness_hash: witness_hash.clone(),
+            peer: responder,
+        },
+        TxVerificationResult::Reject {
+            tx_hash: rejected.clone(),
+        },
+        TxVerificationResult::UnknownParents {
+            peer: responder,
+            parents: std::iter::once(parent.clone()).collect(),
+        },
+        TxVerificationResult::Ok {
+            original_peer: Some(responder),
+            tx_hash: verified.clone(),
+        },
+    ] {
+        sender.send(result).unwrap();
+    }
+
+    // Everything is trimmed, only the announcement of `verified` is lost
+    assert_eq!(state.trim_relay_tx_verify_results(0), 1);
+    assert!(state.take_relay_tx_verify_results(10).is_empty());
+
+    assert!(!state.already_known_tx(&refetched));
+    assert!(!state.already_known_tx(&variant));
+    assert!(!state.already_known_tx(&rejected));
+    assert!(state.already_known_tx(&verified));
+    assert!(state.has_sent_rejected_tx_variant(&variant, responder));
+    assert!(state.is_rejected_tx_variant(&variant, &witness_hash));
+
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    let asked = state.pop_ask_for_txs();
+    let mut asked_announcer = asked.get(&announcer).cloned().unwrap_or_default();
+    asked_announcer.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+    assert_eq!(asked_announcer, vec![refetched, variant]);
+    assert_eq!(asked.get(&responder), Some(&vec![parent]));
+
+    // A verified tx is not tracked any more: forgetting it asks nobody
+    state.refetch_tx(&verified);
+    assert!(state.pop_ask_for_txs().is_empty());
+}
+
 #[test]
 fn refetch_tx_asks_fallback_peers() {
     let (shared, _pack) = SharedBuilder::with_temp_db().build().unwrap();
