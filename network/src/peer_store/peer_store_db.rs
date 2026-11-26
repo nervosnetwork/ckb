@@ -7,6 +7,7 @@ use crate::{
         ban_list::BanList,
         types::{AddrInfo, BannedAddr},
     },
+    protocols::has_dns_component,
 };
 use ckb_logger::{debug, error, warn};
 use p2p::multiaddr::Multiaddr;
@@ -29,6 +30,8 @@ impl AddrManager {
         let mut addr_manager = AddrManager::default();
         for addr in addrs {
             match serde_json::from_value::<AddrInfo>(addr) {
+                // Older versions cached DNS addresses learned from remote peers.
+                Ok(addr) if has_dns_component(&addr.addr) => continue,
                 Ok(addr) => addr_manager.add(addr),
                 Err(err) => warn!("Skip invalid AddrManager db entry, error: {:?}", err),
             }
@@ -91,7 +94,9 @@ impl Anchors {
     pub fn load<R: Read>(r: R) -> Result<Self, Error> {
         let addrs: Vec<Multiaddr> = serde_json::from_reader(r).map_err(PeerStoreError::Serde)?;
         let mut anchors = Anchors::default();
-        addrs.into_iter().for_each(|addr| anchors.add(addr));
+        for addr in addrs.into_iter().filter(|addr| !has_dns_component(addr)) {
+            anchors.add(addr);
+        }
         Ok(anchors)
     }
 

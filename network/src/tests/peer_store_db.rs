@@ -91,6 +91,45 @@ fn test_peer_store_persistent() {
 }
 
 #[test]
+#[cfg(not(target_family = "wasm"))]
+fn test_peer_store_load_skips_cached_dns_addrs() {
+    use crate::{Flags, NetworkState};
+    use ckb_app_config::NetworkConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ip = super::random_addr();
+    let peer = PeerId::random().to_base58();
+    let dns: Multiaddr = format!("/dns4/seed.example/tcp/8114/p2p/{peer}")
+        .parse()
+        .unwrap();
+    let mixed: Multiaddr = format!("/ip6/2001:db8::1/tcp/8114/dns6/seed.example/p2p/{peer}")
+        .parse()
+        .unwrap();
+    let config = NetworkConfig {
+        path: dir.path().to_owned(),
+        bootnodes: vec![dns.clone()],
+        whitelist_peers: vec![dns.clone()],
+        ..Default::default()
+    };
+    let mut store = PeerStore::default();
+    for addr in [&ip, &dns, &mixed] {
+        store.add_outbound_addr(addr.clone(), Flags::COMPATIBILITY);
+    }
+    store.add_anchors(ip.clone());
+    store.add_anchors(mixed);
+    store.dump_to_dir(config.peer_store_path()).unwrap();
+
+    let state = NetworkState::from_config(config).unwrap();
+    let restored = state.peer_store.lock();
+    assert_eq!(restored.addr_manager().count(), 1);
+    assert!(restored.addr_manager().get(&ip).is_some());
+    assert_eq!(restored.anchors().count(), 1);
+    assert!(restored.anchors().contains(&ip));
+    assert!(state.bootnodes.contains(&dns));
+    assert!(state.config.whitelist_peers.contains(&dns));
+}
+
+#[test]
 fn test_peer_store_load_from_dir_should_not_panic() {
     // should return an empty store when dir does not exist
     {
