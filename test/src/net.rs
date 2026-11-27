@@ -63,6 +63,7 @@ impl Net {
                     Box::new(protocol_handler.clone()),
                     Arc::clone(&network_state),
                 )
+                .with_decoded_payload_limit(protocol.decoded_payload_limit(consensus))
             })
             .collect();
         let (async_handle, _handle_recv, async_runtime) = new_global_runtime(None);

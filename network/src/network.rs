@@ -1,4 +1,5 @@
 //! Global state struct and start function
+use crate::compress::OutboundPayloadLimits;
 use crate::errors::Error;
 #[cfg(not(target_family = "wasm"))]
 use crate::errors::P2PError;
@@ -88,6 +89,9 @@ pub struct NetworkState {
     /// Node supported protocols
     /// fields: ProtocolId, Protocol Name, Supported Versions
     pub(crate) protocols: RwLock<Vec<(ProtocolId, String, Vec<String>)>>,
+    /// Per-protocol outbound payload limits, used to reject oversized outbound
+    /// messages before they reach the network codec.
+    pub(crate) outbound_payload_limits: RwLock<HashMap<ProtocolId, OutboundPayloadLimits>>,
     pub(crate) required_flags: Flags,
 }
 
@@ -153,6 +157,7 @@ impl NetworkState {
             local_peer_id,
             active: AtomicBool::new(true),
             protocols: RwLock::new(Vec::new()),
+            outbound_payload_limits: RwLock::new(HashMap::new()),
             required_flags: Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
         })
     }
@@ -201,6 +206,7 @@ impl NetworkState {
             local_peer_id,
             active: AtomicBool::new(true),
             protocols: RwLock::new(Vec::new()),
+            outbound_payload_limits: RwLock::new(HashMap::new()),
             required_flags: Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
         })
     }
@@ -378,6 +384,14 @@ impl NetworkState {
 
     pub(crate) fn add_node(&self, p2p_control: &ServiceControl, address: Multiaddr) {
         self.dial_identify(p2p_control, address);
+    }
+
+    /// Outbound payload limits registered for a protocol.
+    pub(crate) fn outbound_payload_limits(
+        &self,
+        proto_id: ProtocolId,
+    ) -> Option<OutboundPayloadLimits> {
+        self.outbound_payload_limits.read().get(&proto_id).copied()
     }
 
     /// use a filter to get protocol id list
@@ -578,6 +592,27 @@ impl ExitHandler for DefaultExitHandler {
 }
 
 impl EventHandler {
+    pub(crate) fn handle_protocol_error(
+        &self,
+        control: &ServiceControl,
+        id: SessionId,
+        proto_id: ProtocolId,
+        error: std::io::Error,
+    ) {
+        debug!("ProtocolError({}, {}) {}", id, proto_id, error);
+        if crate::compress::is_outbound_payload_too_large(&error) {
+            warn!(
+                "Skip banning peer {} on protocol {} after local outbound size error: {}",
+                id, proto_id, error
+            );
+            return;
+        }
+        let message = format!("ProtocolError id={proto_id}");
+        // Ban because misbehave of remote peer
+        self.network_state
+            .ban_session(control, id, Duration::from_secs(300), message);
+    }
+
     fn inbound_eviction(&self) -> Vec<PeerIndex> {
         if self.network_state.config.bootnode_mode {
             let status = self.network_state.connection_status();
@@ -646,15 +681,7 @@ impl ServiceHandle for EventHandler {
                 proto_id,
                 error,
             } => {
-                debug!("ProtocolError({}, {}) {}", id, proto_id, error);
-                let message = format!("ProtocolError id={proto_id}");
-                // Ban because misbehave of remote peer
-                self.network_state.ban_session(
-                    &context.control().clone().into(),
-                    id,
-                    Duration::from_secs(300),
-                    message,
-                );
+                self.handle_protocol_error(&context.control().clone().into(), id, proto_id, error);
             }
             ServiceError::SessionTimeout { session_context } => {
                 debug!(

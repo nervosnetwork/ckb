@@ -24,6 +24,7 @@ use p2p::{
     utils::{is_reachable, multiaddr_to_socketaddr},
 };
 use std::{
+    io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -38,7 +39,10 @@ pub type BoxedFutureTask = Pin<Box<dyn Future<Output = ()> + 'static + Send>>;
 
 use crate::{
     Behaviour, Error, NetworkState, Peer, ProtocolVersion,
-    compress::LengthDelimitedCodecWithCompress,
+    compress::{
+        LengthDelimitedCodecWithCompress, OutboundPayloadLimits, clamp_decoded_payload_limit,
+        default_decoded_payload_limit,
+    },
     network::{async_disconnect_with_message, disconnect_with_message},
 };
 
@@ -225,6 +229,7 @@ pub struct CKBProtocol {
     // supported version, used to check protocol version
     supported_versions: Vec<ProtocolVersion>,
     max_frame_length: usize,
+    decoded_payload_limit: usize,
     handler: Box<dyn CKBProtocolHandler>,
     network_state: Arc<NetworkState>,
     compress: bool,
@@ -238,9 +243,11 @@ impl CKBProtocol {
         handler: Box<dyn CKBProtocolHandler>,
         network_state: Arc<NetworkState>,
     ) -> Self {
+        let max_frame_length = support_protocol.max_frame_length();
         CKBProtocol {
             id: support_protocol.protocol_id(),
-            max_frame_length: support_protocol.max_frame_length(),
+            max_frame_length,
+            decoded_payload_limit: support_protocol.default_decoded_payload_limit(),
             protocol_name: support_protocol.name(),
             supported_versions: support_protocol.support_versions(),
             network_state,
@@ -261,6 +268,7 @@ impl CKBProtocol {
         CKBProtocol {
             id,
             max_frame_length,
+            decoded_payload_limit: default_decoded_payload_limit(max_frame_length),
             network_state,
             handler,
             protocol_name: format!("/ckb/{protocol_name}"),
@@ -276,6 +284,19 @@ impl CKBProtocol {
     /// Enable or disable compression, default is enabled
     pub fn compress(mut self, enable: bool) -> Self {
         self.compress = enable;
+        self
+    }
+
+    /// Raise the maximum decompressed payload size for this protocol.
+    ///
+    /// The wire frame limit is unchanged; this is for protocols whose
+    /// legitimate messages compress below the wire limit but decompress above
+    /// it (LightClient, RelayV3, and Sync on custom chains). The decoded budget
+    /// is never lowered below its current value or the wire-derived default.
+    pub fn with_decoded_payload_limit(mut self, limit: usize) -> Self {
+        self.decoded_payload_limit = self
+            .decoded_payload_limit
+            .max(clamp_decoded_payload_limit(limit, self.max_frame_length));
         self
     }
 
@@ -298,6 +319,15 @@ impl CKBProtocol {
     pub fn build(self) -> ProtocolMeta {
         let protocol_name = self.protocol_name();
         let max_frame_length = self.max_frame_length;
+        let decoded_payload_limit = self.decoded_payload_limit;
+        self.network_state.outbound_payload_limits.write().insert(
+            self.id,
+            OutboundPayloadLimits {
+                enable_compress: self.compress,
+                max_frame_length,
+                decoded_payload_limit,
+            },
+        );
         let supported_versions = self
             .supported_versions
             .iter()
@@ -307,13 +337,16 @@ impl CKBProtocol {
             .id(self.id)
             .name(move |_| protocol_name.clone())
             .codec(move || {
-                Box::new(LengthDelimitedCodecWithCompress::new(
-                    self.compress,
-                    length_delimited::Builder::new()
-                        .max_frame_length(max_frame_length)
-                        .new_codec(),
-                    self.id,
-                ))
+                Box::new(
+                    LengthDelimitedCodecWithCompress::new(
+                        self.compress,
+                        length_delimited::Builder::new()
+                            .max_frame_length(max_frame_length)
+                            .new_codec(),
+                        self.id,
+                    )
+                    .with_decoded_payload_limit(decoded_payload_limit),
+                )
             })
             .support_versions(supported_versions)
             .service_handle(move || {
@@ -436,11 +469,46 @@ impl ServiceProtocol for CKBHandler {
     }
 }
 
-struct DefaultCKBProtocolContext {
+pub(crate) struct DefaultCKBProtocolContext {
     proto_id: ProtocolId,
     network_state: Arc<NetworkState>,
     p2p_control: ServiceControl,
     async_p2p_control: ServiceAsyncControl,
+}
+
+impl DefaultCKBProtocolContext {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        proto_id: ProtocolId,
+        network_state: Arc<NetworkState>,
+        async_p2p_control: ServiceAsyncControl,
+    ) -> Self {
+        Self {
+            proto_id,
+            network_state,
+            p2p_control: async_p2p_control.clone().into(),
+            async_p2p_control,
+        }
+    }
+
+    fn ensure_outbound_payload_fits(
+        &self,
+        proto_id: ProtocolId,
+        data_len: usize,
+    ) -> Result<(), Error> {
+        if let Some(limits) = self.network_state.outbound_payload_limits(proto_id)
+            && let Err(limit) = limits.check(data_len)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "outbound payload too large: protocol {proto_id}, len {data_len}, limit {limit}"
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -463,6 +531,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         peer_index: PeerIndex,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(proto_id, data.len())?;
         trace!(
             "[send message]: {}, to={}, length={}",
             proto_id,
@@ -479,6 +548,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         peer_index: PeerIndex,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         trace!(
             "[send message to]: {}, to={}, length={}",
             self.proto_id,
@@ -495,6 +565,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         target: TargetSession,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         self.async_p2p_control
             .quick_filter_broadcast(target, self.proto_id, data)
             .await?;
@@ -515,6 +586,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         peer_index: PeerIndex,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(proto_id, data.len())?;
         trace!(
             "[send message]: {}, to={}, length={}",
             proto_id,
@@ -527,6 +599,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         Ok(())
     }
     async fn async_send_message_to(&self, peer_index: PeerIndex, data: Bytes) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         trace!(
             "[send message to]: {}, to={}, length={}",
             self.proto_id,
@@ -543,6 +616,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         target: TargetSession,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         self.async_p2p_control
             .filter_broadcast(target, self.proto_id, data)
             .await?;
@@ -554,6 +628,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         target: TargetSession,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(proto_id, data.len())?;
         self.async_p2p_control
             .filter_broadcast(target, proto_id, data)
             .await?;
@@ -565,6 +640,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         target: TargetSession,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(proto_id, data.len())?;
         self.async_p2p_control
             .quick_filter_broadcast(target, proto_id, data)
             .await?;
@@ -581,6 +657,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         peer_index: PeerIndex,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(proto_id, data.len())?;
         trace!(
             "[send message]: {}, to={}, length={}",
             proto_id,
@@ -592,6 +669,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         Ok(())
     }
     fn quick_send_message_to(&self, peer_index: PeerIndex, data: Bytes) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         trace!(
             "[send message to]: {}, to={}, length={}",
             self.proto_id,
@@ -603,6 +681,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         Ok(())
     }
     fn quick_filter_broadcast(&self, target: TargetSession, data: Bytes) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         self.p2p_control
             .quick_filter_broadcast(target, self.proto_id, data)?;
         Ok(())
@@ -613,6 +692,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         target: TargetSession,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(proto_id, data.len())?;
         self.p2p_control
             .quick_filter_broadcast(target, proto_id, data)?;
         Ok(())
@@ -632,6 +712,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         peer_index: PeerIndex,
         data: Bytes,
     ) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(proto_id, data.len())?;
         trace!(
             "[send message]: {}, to={}, length={}",
             proto_id,
@@ -643,6 +724,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         Ok(())
     }
     fn send_message_to(&self, peer_index: PeerIndex, data: Bytes) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         trace!(
             "[send message to]: {}, to={}, length={}",
             self.proto_id,
@@ -654,6 +736,7 @@ impl CKBProtocolContext for DefaultCKBProtocolContext {
         Ok(())
     }
     fn filter_broadcast(&self, target: TargetSession, data: Bytes) -> Result<(), Error> {
+        self.ensure_outbound_payload_fits(self.proto_id, data.len())?;
         self.p2p_control
             .filter_broadcast(target, self.proto_id, data)?;
         Ok(())
