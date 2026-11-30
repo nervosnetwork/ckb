@@ -139,7 +139,13 @@ impl<'a> TxSelector<'a> {
                     Err(reason) => {
                         if using_modified {
                             self.modified_entries.remove(&short_id);
-                            self.failed_txs.insert(short_id);
+                        }
+                        self.failed_txs.insert(short_id.clone());
+                        if matches!(reason, PackageRejection::UnproposedAncestor) {
+                            for desc_id in self.pool_map.calc_descendants(&short_id) {
+                                self.modified_entries.remove(&desc_id);
+                                self.failed_txs.insert(desc_id);
+                            }
                         }
                         // Proposal eligibility says nothing about remaining capacity.
                         if matches!(reason, PackageRejection::Capacity) {
@@ -234,10 +240,11 @@ impl<'a> TxSelector<'a> {
     fn update_modified_entries(&mut self, already_added: &[(ProposalShortId, TxEntry)]) {
         for (id, entry) in already_added {
             let descendants = self.pool_map.calc_descendants(id);
-            for desc_id in descendants
-                .iter()
-                .filter(|id| !self.fetched_txs.contains(id) && self.pool_map.has_proposed(id))
-            {
+            for desc_id in descendants.iter().filter(|id| {
+                !self.fetched_txs.contains(id)
+                    && !self.failed_txs.contains(id)
+                    && self.pool_map.has_proposed(id)
+            }) {
                 if let Some(mut desc) = self
                     .modified_entries
                     .remove(desc_id)

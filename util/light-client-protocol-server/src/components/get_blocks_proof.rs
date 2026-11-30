@@ -68,9 +68,13 @@ impl<'a> GetBlocksProofProcess<'a> {
                 .with_context("duplicate block hash exists");
         }
 
-        let (found, missing): (Vec<_>, Vec<_>) = block_hashes
-            .into_iter()
-            .partition(|block_hash| snapshot.is_main_chain(block_hash));
+        let last_number = last_header_parts.header.number();
+        let (found, missing): (Vec<_>, Vec<_>) = block_hashes.into_iter().partition(|block_hash| {
+            snapshot.is_main_chain(block_hash)
+                && snapshot
+                    .get_block_number(block_hash)
+                    .is_some_and(|number| number < last_number)
+        });
 
         let mut positions = Vec::with_capacity(found.len());
         let mut block_headers = Vec::with_capacity(found.len());

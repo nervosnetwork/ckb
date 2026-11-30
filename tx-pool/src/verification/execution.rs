@@ -82,9 +82,14 @@ impl VmRunner<'_> {
             };
             if let Some(remaining) = &mut self.remaining {
                 *remaining = remaining.saturating_sub(elapsed);
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
+            }
+            match result {
+                Ok(result) if result.exit_code != 0 => return Ok(Some(result)),
+                Err(error) if error != Error::Pause => return Err(error),
+                _ => {}
+            }
+            if self.remaining.is_some_and(|time| time.is_zero()) {
+                return Ok(None);
             }
             if !matches!(result, Err(Error::Pause)) {
                 return result.map(Some);

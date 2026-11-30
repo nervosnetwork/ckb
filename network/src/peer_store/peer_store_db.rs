@@ -66,7 +66,7 @@ impl BanList {
         let mut ban_list = BanList::default();
         banned_addrs
             .into_iter()
-            .for_each(|banned_addr| ban_list.ban(banned_addr));
+            .for_each(|banned_addr| ban_list.insert_loaded(banned_addr));
         Ok(ban_list)
     }
 
@@ -92,10 +92,17 @@ impl BanList {
 impl Anchors {
     /// Load address list from disk
     pub fn load<R: Read>(r: R) -> Result<Self, Error> {
-        let addrs: Vec<Multiaddr> = serde_json::from_reader(r).map_err(PeerStoreError::Serde)?;
+        // Decode entries one by one, so a single invalid entry does not discard the whole list
+        let addrs: Vec<serde_json::Value> =
+            serde_json::from_reader(r).map_err(PeerStoreError::Serde)?;
         let mut anchors = Anchors::default();
-        for addr in addrs.into_iter().filter(|addr| !has_dns_component(addr)) {
-            anchors.add(addr);
+        for addr in addrs {
+            match serde_json::from_value::<Multiaddr>(addr) {
+                // Older versions cached DNS addresses learned from remote peers.
+                Ok(addr) if has_dns_component(&addr) => continue,
+                Ok(addr) => anchors.add(addr),
+                Err(err) => warn!("Skip invalid Anchors db entry, error: {:?}", err),
+            }
         }
         Ok(anchors)
     }

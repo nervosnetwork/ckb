@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::cli;
 
 mod store;
-mod tx_pool;
+pub(crate) mod tx_pool;
 
 pub(crate) struct DeprecatedField {
     pub(crate) path: &'static str,

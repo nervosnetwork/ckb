@@ -122,23 +122,43 @@ impl AddrManager {
         self.id_to_info.values()
     }
 
+    fn remove_by_id(&mut self, id: u64) -> Option<AddrInfo> {
+        let random_id_pos = self.id_to_info.get(&id)?.random_id_pos;
+        if random_id_pos < self.random_ids.len() {
+            // swap with last index, then remove the last index
+            self.swap_random_id(random_id_pos, self.random_ids.len() - 1);
+            self.random_ids.pop();
+        } else {
+            debug!(
+                "address id {} has out-of-range random id position {}, skip swapping",
+                id, random_id_pos
+            );
+        }
+        self.id_to_info.remove(&id)
+    }
+
     /// Remove an address by ip and port
     pub fn remove(&mut self, addr: &Multiaddr) -> Option<AddrInfo> {
         let base_addr = base_addr(addr);
-        self.addr_to_id.remove(&base_addr).and_then(|id| {
-            let random_id_pos = self.id_to_info.get(&id)?.random_id_pos;
-            if random_id_pos < self.random_ids.len() {
-                // swap with last index, then remove the last index
-                self.swap_random_id(random_id_pos, self.random_ids.len() - 1);
-                self.random_ids.pop();
-            } else {
-                debug!(
-                    "address id {} has out-of-range random id position {}, skip swapping",
-                    id, random_id_pos
-                );
+        self.addr_to_id
+            .remove(&base_addr)
+            .and_then(|id| self.remove_by_id(id))
+    }
+
+    /// Retain only entries matching `f`, removing disallowed entries by their stored key.
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&AddrInfo) -> bool) {
+        let stale: Vec<(Multiaddr, u64)> = self
+            .id_to_info
+            .iter()
+            .filter(|(_, info)| !f(info))
+            .map(|(&id, info)| (info.addr.clone(), id))
+            .collect();
+        for (addr, id) in stale {
+            if self.addr_to_id.get(&addr) == Some(&id) {
+                self.addr_to_id.remove(&addr);
             }
-            self.id_to_info.remove(&id)
-        })
+            self.remove_by_id(id);
+        }
     }
 
     /// Get an address information by ip and port

@@ -21,10 +21,10 @@ use p2p::{
     multiaddr::{Multiaddr, Protocol},
     service::{ProtocolHandle, ProtocolMeta, ServiceAsyncControl, ServiceControl, TargetSession},
     traits::ServiceProtocol,
-    utils::{is_reachable, multiaddr_to_socketaddr},
 };
 use std::{
     io,
+    net::IpAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -49,25 +49,107 @@ use crate::{
 #[cfg(not(target_family = "wasm"))]
 use crate::SupportProtocols;
 
+/// Whether an IP address is a globally reachable unicast address per IANA
+/// Special-Purpose Address Registries (RFC 6890 / RFC 8190 / RFC 9637).
+///
+/// IPv4-mapped IPv6 addresses are normalized to IPv4 before checking, and
+/// RFC 6052 well-known NAT64 addresses (`64:ff9b::/96`) validate their
+/// embedded IPv4 address.
+pub(crate) fn is_globally_reachable_unicast(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            !(a == 0 // 0.0.0.0/8 ("this network")
+                || v4.is_private() // 10/8, 172.16/12, 192.168/16
+                || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 (RFC 6598 shared)
+                || v4.is_loopback() // 127.0.0.0/8
+                || v4.is_link_local() // 169.254.0.0/16
+                || (a == 192 && b == 0 && c == 0 && d != 9 && d != 10) // 192.0.0.0/24 except .9/.10
+                || v4.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24
+                || (a == 192 && b == 88 && c == 99 && d == 2) // 192.88.99.2/32 (RFC 6751 6a44-relay)
+                || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 (RFC 2544 benchmarking)
+                || v4.is_multicast() // 224.0.0.0/4
+                || a >= 240) // 240.0.0.0/4 (reserved + 255.255.255.255)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // RFC 6052 well-known NAT64 prefix (64:ff9b::/96) is globally reachable,
+            // provided the embedded IPv4 address is itself globally reachable unicast.
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                let embedded = std::net::Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+                return is_globally_reachable_unicast(IpAddr::V4(embedded));
+            }
+            let is_ietf_non_global = seg[0] == 0x2001
+                && seg[1] < 0x0200
+                && !(seg == [0x2001, 0x0001, 0, 0, 0, 0, 0, 1] // 2001:1::1/128 (PCP)
+                    || seg == [0x2001, 0x0001, 0, 0, 0, 0, 0, 2] // 2001:1::2/128 (TURN)
+                    || seg == [0x2001, 0x0001, 0, 0, 0, 0, 0, 3] // 2001:1::3/128 (DNS-SD SRP)
+                    || seg[1] == 0x0003 // 2001:3::/32 (AMT)
+                    || (seg[1] == 0x0004 && seg[2] == 0x0112) // 2001:4:112::/48 (AS112-v6)
+                    || (seg[1] & 0xfff0) == 0x0020 // 2001:20::/28 (ORCHIDv2)
+                    || (seg[1] & 0xfff0) == 0x0030); // 2001:30::/28 (RFC 9374 DRIP DETs)
+            !(seg[..6] == [0, 0, 0, 0, 0, 0] // ::/128, ::1/128, deprecated ::/96
+                || seg[..6] == [0, 0, 0, 0, 0xffff, 0] // ::ffff:0:0:0/96 (RFC 2765 SIIT)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 1) // 64:ff9b:1::/48 (RFC 8215)
+                || seg[..4] == [0x0100, 0, 0, 0] // 100::/64 (RFC 6666 discard-only)
+                || seg[..4] == [0x0100, 0, 0, 1] // 100:0:0:1::/64 (RFC 9780 dummy prefix)
+                || is_ietf_non_global // 2001::/23 non-global assignments
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 (RFC 3849 doc)
+                || (seg[0] == 0x3fff && seg[1] < 0x1000) // 3fff::/20 (RFC 9637 doc)
+                || seg[0] == 0x5f00 // 5f00::/16 (RFC 9602 SRv6 SIDs)
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 (unique local)
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 (link local)
+                || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 (deprecated site local)
+                || v6.is_multicast()) // ff00::/8 (multicast, incl. ff0e::/16)
+        }
+    }
+}
+
+fn check_ip_tcp_tail<'a>(
+    ip: IpAddr,
+    mut iter: impl Iterator<Item = Protocol<'a>>,
+    global_ip_only: bool,
+) -> bool {
+    match iter.next() {
+        Some(Protocol::Tcp(port)) if port != 0 => {}
+        _ => return false,
+    }
+    let (mut has_p2p, mut has_tls, mut has_ws) = (false, false, false);
+    for proto in iter {
+        match proto {
+            Protocol::P2P(_) if !has_p2p => has_p2p = true,
+            Protocol::Tls(_) if !has_tls => has_tls = true,
+            Protocol::Ws | Protocol::Wss if !has_ws => has_ws = true,
+            _ => return false,
+        }
+    }
+    !global_ip_only || is_globally_reachable_unicast(ip)
+}
+
 /// Whether an address is acceptable to advertise to, or accept from, a remote peer.
 ///
-/// Socket addresses are subject to the global-IP policy. DNS names are always
-/// rejected: they are resolved by the dialer after this check and could point
-/// at private or loopback addresses. This includes mixed addresses that also
-/// contain a literal socket pair, which the dialer would ignore in favour of
-/// the DNS name. Other non-socket addresses are accepted only when they
-/// contain an onion3 component, which is dialed through the Tor proxy.
-/// An IPv4-mapped IPv6 address is checked as the IPv4 address it maps to.
-fn is_allowed_remote_addr(addr: &Multiaddr, global_ip_only: bool) -> bool {
-    if has_dns_component(addr) {
-        return false;
-    }
-
-    if let Some(socket_addr) = multiaddr_to_socketaddr(addr) {
-        !global_ip_only || is_reachable(socket_addr.ip().to_canonical())
-    } else {
-        addr.iter()
-            .any(|protocol| matches!(protocol, Protocol::Onion3(_)))
+/// Only canonical single-endpoint addresses are accepted:
+/// - `/ip4|ip6/<ip>/tcp/<port != 0>` with optional `/p2p`, `/tls`, `/ws|/wss`
+/// - `/onion3/<addr>:<port != 0>` with optional `/p2p`
+///
+/// This rejects DNS components, multiple IP/TCP pairs, and interleaved transport
+/// layers that `base_addr()` could collapse into a different socket address.
+pub(crate) fn is_allowed_remote_addr(addr: &Multiaddr, global_ip_only: bool) -> bool {
+    let mut iter = addr.iter();
+    match iter.next() {
+        Some(Protocol::Ip4(ip)) => check_ip_tcp_tail(IpAddr::V4(ip), iter, global_ip_only),
+        Some(Protocol::Ip6(ip)) => check_ip_tcp_tail(IpAddr::V6(ip), iter, global_ip_only),
+        Some(Protocol::Onion3(onion)) if onion.port() != 0 => {
+            let mut has_p2p = false;
+            for proto in iter {
+                match proto {
+                    Protocol::P2P(_) if !has_p2p => has_p2p = true,
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 

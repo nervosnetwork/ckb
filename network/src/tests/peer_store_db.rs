@@ -269,3 +269,84 @@ fn test_peer_store_load_skips_invalid_addr_entry() {
     let peer_store = PeerStore::load_from_dir_or_default(dir.as_ref());
     assert_eq!(3, peer_store.addr_manager().count());
 }
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn test_anchors_load_skips_malformed_entry_and_startup_filters_disallowed_addrs() {
+    use crate::NetworkState;
+    use ckb_app_config::NetworkConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer_id = || PeerId::random().to_base58();
+    let p1 = peer_id();
+    let valid: Multiaddr = format!("/ip4/8.8.8.8/tcp/8115/p2p/{p1}").parse().unwrap();
+    let local: Multiaddr = format!("/ip4/127.0.0.1/tcp/8115/p2p/{}", peer_id())
+        .parse()
+        .unwrap();
+    let colliding_ws: Multiaddr = format!("/ip4/8.8.8.8/ws/tcp/8115/p2p/{p1}")
+        .parse()
+        .unwrap();
+    let dns_ws: Multiaddr = format!("/dns4/internal.corp/tcp/8114/ws/p2p/{}", peer_id())
+        .parse()
+        .unwrap();
+    let fused: Multiaddr = format!(
+        "/ip4/127.0.0.1/ws/tcp/8114/ip4/8.8.8.8/tcp/8115/p2p/{}",
+        peer_id()
+    )
+    .parse()
+    .unwrap();
+
+    let config = NetworkConfig {
+        path: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let mut store = PeerStore::default();
+    store
+        .mut_addr_manager()
+        .add(AddrInfo::new(valid.clone(), 0, 60, 0));
+    store
+        .mut_addr_manager()
+        .add(AddrInfo::new(local.clone(), 0, 60, 0));
+    store.dump_to_dir(config.peer_store_path()).unwrap();
+
+    // Inject raw JSON entries with `/ws` directly into addr_manager.db (bypassing
+    // AddrInfo::new's base_addr stripping) to verify retain_canonical_addrs removes
+    // them by stored key without deleting the colliding valid entry.
+    let addr_db_path = config.peer_store_path().join("addr_manager.db");
+    let mut raw_addrs: Vec<serde_json::Value> =
+        serde_json::from_reader(File::open(&addr_db_path).unwrap()).unwrap();
+    for bad in [&colliding_ws, &dns_ws] {
+        let mut entry = raw_addrs[0].clone();
+        entry["addr"] = serde_json::to_value(bad).unwrap();
+        raw_addrs.push(entry);
+    }
+    std::fs::write(&addr_db_path, serde_json::to_string(&raw_addrs).unwrap()).unwrap();
+
+    // Put DNS and malformed entries alongside valid anchors in the same file.
+    let anchors_path = config.peer_store_path().join("anchors.db");
+    let anchor_entries = vec![
+        serde_json::to_value(&valid).unwrap(),
+        serde_json::to_value(&local).unwrap(),
+        serde_json::to_value(&dns_ws).unwrap(),
+        serde_json::to_value(&fused).unwrap(),
+        serde_json::Value::String(String::new()),
+    ];
+    std::fs::write(
+        &anchors_path,
+        serde_json::to_string(&anchor_entries).unwrap(),
+    )
+    .unwrap();
+
+    let raw_loaded = PeerStore::load_from_dir_or_default(config.peer_store_path());
+    assert_eq!(raw_loaded.anchors().count(), 3);
+    assert!(raw_loaded.anchors().contains(&valid));
+
+    let state = NetworkState::from_config(config).unwrap();
+    let loaded = state.peer_store.lock();
+    assert_eq!(loaded.addr_manager().count(), 2);
+    assert!(loaded.addr_manager().get(&valid).is_some());
+    assert!(loaded.addr_manager().get(&local).is_some());
+    assert_eq!(loaded.anchors().count(), 2);
+    assert!(loaded.anchors().contains(&valid));
+    assert!(loaded.anchors().contains(&local));
+}

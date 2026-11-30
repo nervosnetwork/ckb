@@ -129,6 +129,18 @@ impl OrphanPool {
             .collect()
     }
 
+    pub fn remove_by_peer(&mut self, peer: ckb_network::PeerIndex) -> Vec<Byte32> {
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.remote.peer == peer)
+            .map(|(_, entry)| entry.id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.remove_orphan_tx(&id).map(|entry| entry.tx.hash()))
+            .collect()
+    }
+
     pub fn mark_ready(&mut self, id: &ProposalShortId) {
         self.entries.modify_by_id(id, |entry| entry.missing = None);
     }

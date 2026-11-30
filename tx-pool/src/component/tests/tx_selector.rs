@@ -91,3 +91,40 @@ fn test_txs_to_commit_stops_after_consecutive_failures() {
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].proposal_short_id(), first);
 }
+
+#[test]
+fn test_txs_to_commit_does_not_reinsert_failed_descendants() {
+    let mut pool = PoolMap::new(10_000);
+    let size_limit = 1_000;
+    let first = add_entry(&mut pool, 0, 900_000, 600);
+
+    // Child `c` (package 700 > remaining 400) has a higher package fee rate than its parent `p`,
+    // so `c` is attempted first while unchanged (!using_modified) and fails capacity.
+    // `p` then fits (remaining 200). If `update_modified_entries` reinserted `c`, retrying `c`
+    // would consume 1 failure before the `FAILURES - 1` (== MAX_CONSECUTIVE_FAILURES) fillers,
+    // tripping the limit early and dropping `ok`.
+    let p_tx = build_tx(vec![(&Byte32::zero(), 1)], 1);
+    let c_tx = build_tx(vec![(&p_tx.hash(), 0)], 1);
+    let p_id = p_tx.proposal_short_id();
+    pool.add_entry(
+        TxEntry::dummy_resolve(p_tx, MOCK_CYCLES, Capacity::shannons(100_000), 200),
+        Status::Proposed,
+    )
+    .unwrap();
+    pool.add_entry(
+        TxEntry::dummy_resolve(c_tx, MOCK_CYCLES, Capacity::shannons(400_000), 500),
+        Status::Proposed,
+    )
+    .unwrap();
+
+    let max_consecutive_failures = FAILURES - 1;
+    for i in 0..max_consecutive_failures {
+        add_entry(&mut pool, 2 + i, 120_000, 300);
+    }
+    let ok_id = add_entry(&mut pool, 2 + max_consecutive_failures, 30_000, 100);
+
+    let (selected, size, _) = TxSelector::new(&pool).txs_to_commit(size_limit, Cycle::MAX);
+    let ids: Vec<_> = selected.iter().map(TxEntry::proposal_short_id).collect();
+    assert_eq!(ids, vec![first, p_id, ok_id]);
+    assert_eq!(size, 900);
+}

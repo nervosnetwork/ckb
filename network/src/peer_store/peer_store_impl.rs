@@ -285,11 +285,24 @@ impl PeerStore {
 
     /// Ban an addr
     pub(crate) fn ban_addr(&mut self, addr: &Multiaddr, timeout_ms: u64, ban_reason: String) {
-        if let Some(addr) = multiaddr_to_socketaddr(addr) {
-            let network = ip_to_network(addr.ip());
+        let base = base_addr(addr);
+        if let Some(socket_addr) =
+            multiaddr_to_socketaddr(&base).or_else(|| multiaddr_to_socketaddr(addr))
+        {
+            let network = ip_to_network(socket_addr.ip().to_canonical());
             self.ban_network(network, timeout_ms, ban_reason)
         }
         self.addr_manager.remove(addr);
+    }
+
+    /// Remove persisted entries that violate the canonical single-endpoint remote
+    /// address grammar (DNS, protocol fusion, zero port) without discarding valid
+    /// local or LAN peers.
+    pub(crate) fn retain_canonical_addrs(&mut self) {
+        self.addr_manager
+            .retain(|info| crate::protocols::is_allowed_remote_addr(&info.addr, false));
+        self.anchors
+            .retain(|addr| crate::protocols::is_allowed_remote_addr(addr, false));
     }
 
     pub(crate) fn ban_network(&mut self, network: IpNetwork, timeout_ms: u64, ban_reason: String) {
