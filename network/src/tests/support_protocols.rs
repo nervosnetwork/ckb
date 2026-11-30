@@ -521,7 +521,7 @@ fn test_outbound_send_path_enforces_decoded_payload_limit() {
 }
 
 #[test]
-fn test_handle_protocol_error_skips_ban_only_for_outbound_size_errors() {
+fn test_handle_protocol_error_bans_only_on_invalid_data() {
     use tokio_util::codec::{Decoder, length_delimited};
 
     let (_dir, network_state) = test_network_state();
@@ -590,7 +590,29 @@ fn test_handle_protocol_error_skips_ban_only_for_outbound_size_errors() {
     assert!(network_state.with_peer_registry(|reg| reg.get_peer(peer1).is_some()));
     assert!(!network_state.peer_store.lock().is_addr_banned(&addr1));
 
-    // 3. Inbound InvalidData from decode() MUST ban peer.
+    // 3. Untagged InvalidInput (e.g. raw LengthDelimitedCodec local encode error or
+    // quinn::ReadError::IllegalOrderedRead) must NOT ban peer.
+    event_handler.handle_protocol_error(
+        &control,
+        peer1,
+        proto_id,
+        io::Error::new(io::ErrorKind::InvalidInput, "untagged"),
+    );
+    assert!(network_state.with_peer_registry(|reg| reg.get_peer(peer1).is_some()));
+    assert!(!network_state.peer_store.lock().is_addr_banned(&addr1));
+
+    // 4. ErrorKind::Other (e.g. tokio-util Decoder::decode_eof "bytes remaining on stream"
+    // when an innocent peer disconnects mid-frame) must NOT ban peer.
+    event_handler.handle_protocol_error(
+        &control,
+        peer1,
+        proto_id,
+        io::Error::other("bytes remaining on stream"),
+    );
+    assert!(network_state.with_peer_registry(|reg| reg.get_peer(peer1).is_some()));
+    assert!(!network_state.peer_store.lock().is_addr_banned(&addr1));
+
+    // 5. Inbound InvalidData from decode() MUST ban peer.
     let compressed = compress(Bytes::from(vec![1u8; 4097]));
     let mut inbound_wire = BytesMut::new();
     LengthDelimitedCodec::new()
@@ -600,16 +622,422 @@ fn test_handle_protocol_error_skips_ban_only_for_outbound_size_errors() {
     event_handler.handle_protocol_error(&control, peer1, proto_id, decode_err);
     assert!(network_state.with_peer_registry(|reg| reg.get_peer(peer1).is_none()));
     assert!(network_state.peer_store.lock().is_addr_banned(&addr1));
+}
 
-    // 4. Untagged InvalidInput error MUST still ban peer.
-    let peer2 = SessionId::new(2);
-    let addr2 = add_peer(peer2, 2);
-    event_handler.handle_protocol_error(
-        &control,
-        peer2,
-        proto_id,
-        io::Error::new(io::ErrorKind::InvalidInput, "untagged"),
+#[derive(Clone, Default)]
+struct TrackingHandler {
+    connected: Arc<std::sync::atomic::AtomicBool>,
+    disconnected: Arc<std::sync::atomic::AtomicBool>,
+    received: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl TrackingHandler {
+    fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.disconnected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn received_count(&self) -> usize {
+        self.received.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CKBProtocolHandler for TrackingHandler {
+    async fn init(&mut self, _nc: BoxedCKBProtocolContext) {}
+
+    async fn connected(
+        &mut self,
+        _nc: BoxedCKBProtocolContext,
+        _peer_index: crate::PeerIndex,
+        _version: &str,
+    ) {
+        self.connected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn disconnected(&mut self, _nc: BoxedCKBProtocolContext, _peer_index: crate::PeerIndex) {
+        self.disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn received(
+        &mut self,
+        _nc: BoxedCKBProtocolContext,
+        _peer_index: crate::PeerIndex,
+        _data: Bytes,
+    ) {
+        self.received
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn has_banned_addrs(state: &NetworkState) -> bool {
+    !state
+        .peer_store
+        .lock()
+        .ban_list()
+        .get_banned_addrs()
+        .is_empty()
+}
+
+async fn wait_until<F: FnMut() -> bool>(
+    timeout: std::time::Duration,
+    mut condition: F,
+    message: &str,
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "{message}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn listen_loopback(
+    service: &mut p2p::service::Service<EventHandler, p2p::secio::SecioKeyPair>,
+    state: &NetworkState,
+) -> p2p::multiaddr::Multiaddr {
+    let mut addr = service
+        .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .await
+        .unwrap();
+    addr.push(p2p::multiaddr::Protocol::P2P(std::borrow::Cow::Owned(
+        state.local_peer_id().clone().into_bytes(),
+    )));
+    addr
+}
+
+fn loopback_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn test_inbound_decoded_limit_error_bans_and_disconnects_peer() {
+    use std::time::Duration;
+
+    use p2p::service::TargetProtocol;
+
+    use crate::{
+        Flags, NetworkService, compress::MAX_SNAPPY_EXPANSION_RATIO, network::TransportType,
+    };
+
+    let (_victim_dir, victim_state) = test_network_state();
+    let victim_tracker = TrackingHandler::default();
+    let victim_time_proto = CKBProtocol::new_with_support_protocol(
+        SupportProtocols::Time,
+        Box::new(victim_tracker.clone()),
+        Arc::clone(&victim_state),
     );
-    assert!(network_state.with_peer_registry(|reg| reg.get_peer(peer2).is_none()));
-    assert!(network_state.peer_store.lock().is_addr_banned(&addr2));
+    let mut victim_service = NetworkService::new(
+        Arc::clone(&victim_state),
+        vec![victim_time_proto],
+        vec![],
+        ("victim".to_owned(), "0.1.0".to_owned(), Flags::all()),
+        TransportType::Tcp,
+    )
+    .into_p2p_service();
+
+    // Attacker uses a wider Time frame limit (4096 B) so its encoder can emit
+    // a compressed 1500 B payload whose wire frame fits victim's 1024 B wire
+    // limit and 22x Snappy ratio bound, while exceeding victim's 1023 B decoded
+    // limit.
+    let (_attacker_dir, attacker_state) = test_network_state();
+    let attacker_tracker = TrackingHandler::default();
+    let attacker_time_meta = CKBProtocol::new(
+        "tim".to_owned(),
+        SupportProtocols::Time.protocol_id(),
+        &SupportProtocols::Time.support_versions(),
+        4096,
+        Box::new(attacker_tracker.clone()),
+        Arc::clone(&attacker_state),
+    )
+    .build();
+    let mut attacker_service = ServiceBuilder::default()
+        .insert_protocol(attacker_time_meta)
+        .handshake_type(attacker_state.local_private_key().clone().into())
+        .forever(true)
+        .build(EventHandler::new(Arc::clone(&attacker_state)));
+    let attacker_control = attacker_service.control().to_owned();
+
+    let payload_oversized = Bytes::from(vec![0x5a; 1500]);
+    let compressed_check = compress(payload_oversized.clone());
+    assert!(compressed_check.len() <= SupportProtocols::Time.max_frame_length());
+    assert!(payload_oversized.len() <= (compressed_check.len() - 1) * MAX_SNAPPY_EXPANSION_RATIO);
+
+    loopback_runtime().block_on(async {
+        let victim_addr = listen_loopback(&mut victim_service, &victim_state).await;
+
+        let victim_task = tokio::spawn(async move {
+            victim_service.run().await;
+        });
+        let attacker_task = tokio::spawn(async move {
+            attacker_service.run().await;
+        });
+
+        attacker_control
+            .dial(
+                victim_addr,
+                TargetProtocol::Single(SupportProtocols::Time.protocol_id()),
+            )
+            .await
+            .unwrap();
+
+        let timeout = Duration::from_secs(5);
+        wait_until(
+            timeout,
+            || {
+                victim_tracker.is_connected()
+                    && attacker_tracker.is_connected()
+                    && !victim_state.with_peer_registry(|reg| reg.peers().is_empty())
+            },
+            "attacker failed to connect",
+        )
+        .await;
+
+        // 1. Send a valid Time message and verify normal handling + empty ban list.
+        let time_proto_id = SupportProtocols::Time.protocol_id();
+        attacker_control
+            .filter_broadcast(TargetSession::All, time_proto_id, Bytes::from_static(b"ok"))
+            .await
+            .unwrap();
+
+        wait_until(
+            timeout,
+            || victim_tracker.received_count() >= 1,
+            "victim did not receive valid Time message",
+        )
+        .await;
+        assert!(!has_banned_addrs(&victim_state));
+
+        // 2. Send the 1500 B compressed Time frame exceeding Time's 1023 B decoded budget.
+        attacker_control
+            .filter_broadcast(TargetSession::All, time_proto_id, payload_oversized)
+            .await
+            .unwrap();
+
+        // 3. Victim must ban and disconnect the sender without delivering the oversized frame.
+        wait_until(
+            timeout,
+            || {
+                has_banned_addrs(&victim_state)
+                    && victim_state.with_peer_registry(|reg| reg.peers().is_empty())
+            },
+            "inbound decoded-limit error must ban and disconnect peer",
+        )
+        .await;
+        assert_eq!(
+            victim_tracker.received_count(),
+            1,
+            "oversized compressed frame must never be delivered to protocol handler"
+        );
+
+        victim_task.abort();
+        attacker_task.abort();
+    });
+}
+
+#[test]
+fn test_mid_frame_eof_does_not_ban_innocent_peer() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use p2p::{
+        builder::MetaBuilder,
+        context::{ProtocolContext, ProtocolContextMutRef},
+        service::{ProtocolHandle, TargetProtocol},
+        traits::ServiceProtocol,
+    };
+    use tokio_util::codec::Decoder;
+
+    use crate::{Flags, NetworkService, compress::UNCOMPRESS_FLAG, network::TransportType};
+
+    struct RawBytesCodec;
+
+    impl Decoder for RawBytesCodec {
+        type Item = BytesMut;
+        type Error = io::Error;
+
+        fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+            if src.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(src.split()))
+            }
+        }
+    }
+
+    impl Encoder<Bytes> for RawBytesCodec {
+        type Error = io::Error;
+
+        fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+            dst.extend_from_slice(&item);
+            Ok(())
+        }
+    }
+
+    struct RawClientHandler {
+        session_id: Arc<Mutex<Option<SessionId>>>,
+    }
+
+    #[async_trait]
+    impl ServiceProtocol for RawClientHandler {
+        async fn init(&mut self, _context: &mut ProtocolContext) {}
+
+        async fn connected(&mut self, context: ProtocolContextMutRef<'_>, _version: &str) {
+            *self.session_id.lock().unwrap() = Some(context.session.id);
+        }
+    }
+
+    let (_victim_dir, victim_state) = test_network_state();
+    let victim_time_tracker = TrackingHandler::default();
+    let victim_time_proto = CKBProtocol::new_with_support_protocol(
+        SupportProtocols::Time,
+        Box::new(victim_time_tracker.clone()),
+        Arc::clone(&victim_state),
+    );
+    let victim_filter_tracker = TrackingHandler::default();
+    let victim_filter_proto = CKBProtocol::new_with_support_protocol(
+        SupportProtocols::Filter,
+        Box::new(victim_filter_tracker.clone()),
+        Arc::clone(&victim_state),
+    );
+    let mut victim_service = NetworkService::new(
+        Arc::clone(&victim_state),
+        vec![victim_time_proto, victim_filter_proto],
+        vec![],
+        ("victim".to_owned(), "0.1.0".to_owned(), Flags::all()),
+        TransportType::Tcp,
+    )
+    .into_p2p_service();
+
+    let (_client_dir, client_state) = test_network_state();
+    let client_session_id = Arc::new(Mutex::new(None));
+    let client_session_id_handle = Arc::clone(&client_session_id);
+    let client_raw_time_meta = MetaBuilder::default()
+        .id(SupportProtocols::Time.protocol_id())
+        .name(|_| SupportProtocols::Time.name())
+        .support_versions(SupportProtocols::Time.support_versions())
+        .codec(|| Box::new(RawBytesCodec))
+        .service_handle(move || {
+            ProtocolHandle::Callback(Box::new(RawClientHandler {
+                session_id: Arc::clone(&client_session_id_handle),
+            }))
+        })
+        .build();
+    let client_filter_tracker = TrackingHandler::default();
+    let client_filter_meta = CKBProtocol::new_with_support_protocol(
+        SupportProtocols::Filter,
+        Box::new(client_filter_tracker.clone()),
+        Arc::clone(&client_state),
+    )
+    .build();
+    let mut client_service = ServiceBuilder::default()
+        .insert_protocol(client_raw_time_meta)
+        .insert_protocol(client_filter_meta)
+        .handshake_type(client_state.local_private_key().clone().into())
+        .forever(true)
+        .build(EventHandler::new(Arc::clone(&client_state)));
+    let client_control = client_service.control().to_owned();
+
+    loopback_runtime().block_on(async {
+        let victim_addr = listen_loopback(&mut victim_service, &victim_state).await;
+
+        let victim_task = tokio::spawn(async move {
+            victim_service.run().await;
+        });
+        let client_task = tokio::spawn(async move {
+            client_service.run().await;
+        });
+
+        client_control
+            .dial(victim_addr, TargetProtocol::All)
+            .await
+            .unwrap();
+
+        let timeout = Duration::from_secs(5);
+        wait_until(
+            timeout,
+            || {
+                victim_time_tracker.is_connected()
+                    && victim_filter_tracker.is_connected()
+                    && client_filter_tracker.is_connected()
+                    && client_session_id.lock().unwrap().is_some()
+            },
+            "client failed to connect",
+        )
+        .await;
+        let session_id = client_session_id.lock().unwrap().unwrap();
+        let time_proto_id = SupportProtocols::Time.protocol_id();
+        let filter_proto_id = SupportProtocols::Filter.protocol_id();
+
+        // 1. Send a complete valid length-delimited uncompressed Time frame.
+        let valid_raw_frame = Bytes::from_static(&[0, 0, 0, 3, UNCOMPRESS_FLAG, b'o', b'k']);
+        client_control
+            .send_message_to(session_id, time_proto_id, valid_raw_frame)
+            .await
+            .unwrap();
+
+        wait_until(
+            timeout,
+            || victim_time_tracker.received_count() >= 1,
+            "victim did not receive valid Time message",
+        )
+        .await;
+
+        // 2. Send a partial/truncated frame (length prefix = 500, only 5 payload bytes)
+        // and then close the Time substream, triggering `Decoder::decode_eof` with
+        // leftover bytes on the victim (filtered to `UnexpectedEof` by tentacle and
+        // guarded against non-`InvalidData` bans by `EventHandler::handle_protocol_error`).
+        let truncated_raw_frame = Bytes::from_static(&[0, 0, 1, 244, UNCOMPRESS_FLAG, 1, 2, 3, 4]);
+        client_control
+            .send_message_to(session_id, time_proto_id, truncated_raw_frame)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client_control
+            .close_protocol(session_id, time_proto_id)
+            .await
+            .unwrap();
+
+        // Wait for the victim's Time substream to observe EOF and close.
+        wait_until(
+            timeout,
+            || victim_time_tracker.is_disconnected(),
+            "victim Time protocol did not disconnect after mid-frame EOF",
+        )
+        .await;
+
+        // 3. Send a message on the sibling Filter protocol on the same session to prove
+        // the victim handled the mid-frame EOF without banning or disconnecting the peer.
+        client_control
+            .send_message_to(session_id, filter_proto_id, Bytes::from_static(b"alive"))
+            .await
+            .unwrap();
+        wait_until(
+            timeout,
+            || victim_filter_tracker.received_count() >= 1,
+            "innocent peer session was disrupted after mid-frame EOF",
+        )
+        .await;
+
+        assert!(
+            !has_banned_addrs(&victim_state),
+            "mid-frame EOF must not ban an innocent peer"
+        );
+        assert!(
+            !victim_state.with_peer_registry(|reg| reg.peers().is_empty()),
+            "innocent peer must remain connected after mid-frame EOF on one substream"
+        );
+        assert_eq!(victim_time_tracker.received_count(), 1);
+
+        victim_task.abort();
+        client_task.abort();
+    });
 }
