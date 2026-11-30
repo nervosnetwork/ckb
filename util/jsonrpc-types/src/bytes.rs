@@ -1,5 +1,5 @@
 use ckb_types::{bytes::Bytes, packed};
-use faster_hex::hex_decode;
+use faster_hex::hex_decode_append;
 use schemars::JsonSchema;
 use std::fmt;
 
@@ -101,8 +101,8 @@ impl<'b> serde::de::Visitor<'b> for BytesVisitor {
         if bytes.is_empty() {
             return Ok(JsonBytes::default());
         }
-        let mut buffer = vec![0; bytes.len() >> 1]; // we checked length
-        hex_decode(bytes, &mut buffer).map_err(|_| E::custom("Invalid character"))?;
+        let mut buffer = Vec::new();
+        hex_decode_append(bytes, &mut buffer).map_err(|_| E::custom("Invalid character"))?;
         Ok(JsonBytes::from_vec(buffer))
     }
 

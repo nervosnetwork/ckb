@@ -1,73 +1,38 @@
 use crate::{H160, H256, H512, H520, error::FromStrError};
 
-pub(crate) const DICT_HEX_ERROR: u8 = u8::MAX;
-pub(crate) static DICT_HEX_LO: [u8; 256] = {
-    const ____: u8 = DICT_HEX_ERROR;
-    [
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, ____, ____,
-        ____, ____, ____, ____, ____, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____,
-    ]
-};
-pub(crate) static DICT_HEX_HI: [u8; 256] = {
-    const ____: u8 = DICT_HEX_ERROR;
-    [
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, ____, ____,
-        ____, ____, ____, ____, ____, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____, ____,
-        ____,
-    ]
-};
+#[inline]
+fn hex_nibble(chr: u8) -> Option<u8> {
+    match chr {
+        b'0'..=b'9' => Some(chr - b'0'),
+        b'a'..=b'f' => Some(chr - b'a' + 10),
+        b'A'..=b'F' => Some(chr - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cold]
+fn first_invalid_hex_char(bytes: &[u8]) -> FromStrError {
+    for (idx, &chr) in bytes.iter().enumerate() {
+        if !chr.is_ascii_hexdigit() {
+            return FromStrError::InvalidCharacter { chr, idx };
+        }
+    }
+    unreachable!("faster_hex::hex_decode only fails on invalid characters for exact-length input")
+}
 
 macro_rules! impl_std_str_fromstr {
     ($name:ident, $bytes_size:expr) => {
         impl ::std::str::FromStr for $name {
             type Err = FromStrError;
             fn from_str(input: &str) -> Result<Self, Self::Err> {
-                let len = input.as_bytes().len();
+                let bytes = input.as_bytes();
+                let len = bytes.len();
                 if len != $bytes_size * 2 {
                     return Err(FromStrError::InvalidLength(len));
                 }
                 let mut ret = Self::default();
-                for (idx, chr) in input.bytes().enumerate() {
-                    let val = if idx % 2 == 0 {
-                        DICT_HEX_HI[usize::from(chr)]
-                    } else {
-                        DICT_HEX_LO[usize::from(chr)]
-                    };
-                    if val == DICT_HEX_ERROR {
-                        return Err(FromStrError::InvalidCharacter { chr, idx });
-                    }
-                    ret.0[idx / 2] |= val;
+                if faster_hex::hex_decode(bytes, &mut ret.0).is_err() {
+                    return Err(first_invalid_hex_char(bytes));
                 }
                 Ok(ret)
             }
@@ -135,25 +100,24 @@ macro_rules! impl_from_trimmed_str {
                     }
                 } else {
                     let mut ret = Self::default();
-                    let mut idx = 0;
-                    let mut unit_idx = ($bytes_size * 2 - len) / 2;
-                    let mut high = len % 2 == 0;
-                    for chr in input.bytes() {
-                        let val = if high {
-                            DICT_HEX_HI[usize::from(chr)]
-                        } else {
-                            DICT_HEX_LO[usize::from(chr)]
-                        };
-                        if val == DICT_HEX_ERROR {
-                            return Err(FromStrError::InvalidCharacter { chr, idx });
+                    let unit_idx = ($bytes_size * 2 - len) / 2;
+                    if len.is_multiple_of(2) {
+                        if faster_hex::hex_decode(bytes, &mut ret.0[unit_idx..]).is_err() {
+                            return Err(first_invalid_hex_char(bytes));
                         }
-                        idx += 1;
-                        ret.0[unit_idx] |= val;
-                        if high {
-                            high = false;
-                        } else {
-                            high = true;
-                            unit_idx += 1;
+                    } else {
+                        let Some(lo) = hex_nibble(bytes[0]) else {
+                            return Err(FromStrError::InvalidCharacter {
+                                chr: bytes[0],
+                                idx: 0,
+                            });
+                        };
+                        ret.0[unit_idx] = lo;
+                        if len > 1
+                            && faster_hex::hex_decode(&bytes[1..], &mut ret.0[unit_idx + 1..])
+                                .is_err()
+                        {
+                            return Err(first_invalid_hex_char(bytes));
                         }
                     }
                     Ok(ret)

@@ -1,5 +1,5 @@
 use ckb_types::{packed, prelude::*};
-use faster_hex::{hex_decode, hex_encode};
+use faster_hex::hex_decode;
 use std::fmt;
 
 /// Fixed-length 32 bytes binary encoded as a 0x-prefixed hex string in JSON.
@@ -67,12 +67,7 @@ impl serde::Serialize for Byte32 {
     where
         S: serde::Serializer,
     {
-        let mut buffer = [0u8; 66];
-        buffer[0] = b'0';
-        buffer[1] = b'x';
-        hex_encode(&self.0, &mut buffer[2..])
-            .map_err(|e| serde::ser::Error::custom(format!("{e}")))?;
-        serializer.serialize_str(unsafe { ::std::str::from_utf8_unchecked(&buffer) })
+        faster_hex::serialize(self.0.as_slice(), serializer)
     }
 }
 

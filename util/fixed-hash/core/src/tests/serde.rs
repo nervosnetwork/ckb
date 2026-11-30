@@ -15,6 +15,10 @@ macro_rules! add_tests {
                 let from_serde: $type = serde_json::from_value(json!(simple_0x_str)).unwrap();
                 let from_str = $type::from_str(&simple_str).unwrap();
                 assert_eq!(from_serde, from_str);
+                assert_eq!(
+                    serde_json::to_value(&from_serde).unwrap(),
+                    json!(simple_0x_str)
+                );
             }
             {
                 let short_0x_str = format!("0x{}", short_str);
