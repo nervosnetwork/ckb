@@ -21,28 +21,6 @@ fn decode_invalid_char(err: faster_hex::Error, offset: usize) -> FromStrError {
     }
 }
 
-#[inline(never)]
-fn decode_trimmed_nonzero<const N: usize>(bytes: &[u8]) -> Result<[u8; N], FromStrError> {
-    let mut ret = [0u8; N];
-    let len = bytes.len();
-    let unit_idx = (N * 2 - len) / 2;
-    if len.is_multiple_of(2) {
-        faster_hex::hex_decode(bytes, &mut ret[unit_idx..])
-            .map_err(|err| decode_invalid_char(err, 0))?;
-    } else {
-        let Some(lo) = hex_nibble(bytes[0]) else {
-            return Err(FromStrError::InvalidCharacter {
-                chr: bytes[0],
-                idx: 0,
-            });
-        };
-        ret[unit_idx] = lo;
-        faster_hex::hex_decode(&bytes[1..], &mut ret[unit_idx + 1..])
-            .map_err(|err| decode_invalid_char(err, 1))?;
-    }
-    Ok(ret)
-}
-
 macro_rules! impl_std_str_fromstr {
     ($name:ident, $bytes_size:expr) => {
         impl ::std::str::FromStr for $name {
@@ -119,8 +97,32 @@ macro_rules! impl_from_trimmed_str {
                         Err(FromStrError::InvalidCharacter { chr: b'0', idx: 0 })
                     }
                 } else {
-                    decode_trimmed_nonzero::<$bytes_size>(bytes).map(Self)
+                    Self::decode_trimmed_nonzero(bytes)
                 }
+            }
+
+            #[inline(never)]
+            fn decode_trimmed_nonzero(bytes: &[u8]) -> Result<Self, FromStrError> {
+                let mut ret = Self::default();
+                let len = bytes.len();
+                let unit_idx = ($bytes_size * 2 - len) / 2;
+                if len.is_multiple_of(2) {
+                    faster_hex::hex_decode(bytes, &mut ret.0[unit_idx..])
+                        .map_err(|err| decode_invalid_char(err, 0))?;
+                } else {
+                    let Some(lo) = hex_nibble(bytes[0]) else {
+                        return Err(FromStrError::InvalidCharacter {
+                            chr: bytes[0],
+                            idx: 0,
+                        });
+                    };
+                    ret.0[unit_idx] = lo;
+                    if len > 1 {
+                        faster_hex::hex_decode(&bytes[1..], &mut ret.0[unit_idx + 1..])
+                            .map_err(|err| decode_invalid_char(err, 1))?;
+                    }
+                }
+                Ok(ret)
             }
         }
     };
