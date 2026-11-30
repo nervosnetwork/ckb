@@ -116,22 +116,14 @@ impl Signature {
 
 impl fmt::Debug for Signature {
     fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-        let mut r = [0u8; 64];
-        let mut s = [0u8; 64];
-        let mut v = [0u8; 2];
+        let mut buf = [0u8; 130];
+        let hex = hex_encode(&self.0, &mut buf).expect("130-byte buffer fits 65-byte signature");
+        let (r, rest) = hex.split_at(64);
+        let (s, v) = rest.split_at(64);
         f.debug_struct("Signature")
-            .field(
-                "r",
-                &hex_encode(&self.0[0..32], &mut r).expect("64-byte buffer fits signature r"),
-            )
-            .field(
-                "s",
-                &hex_encode(&self.0[32..64], &mut s).expect("64-byte buffer fits signature s"),
-            )
-            .field(
-                "v",
-                &hex_encode(&self.0[64..65], &mut v).expect("2-byte buffer fits signature v"),
-            )
+            .field("r", &r)
+            .field("s", &s)
+            .field("v", &v)
             .finish()
     }
 }

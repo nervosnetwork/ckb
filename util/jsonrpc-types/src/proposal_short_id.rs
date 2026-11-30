@@ -1,5 +1,5 @@
 use ckb_types::{packed, prelude::*};
-use faster_hex::hex_decode;
+use faster_hex::hex_decode_array;
 use schemars::JsonSchema;
 use std::fmt;
 
@@ -65,9 +65,9 @@ impl<'b> serde::de::Visitor<'b> for ProposalShortIdVisitor {
         if v.len() < 2 || &v.as_bytes()[0..2] != b"0x" || v.len() != 22 {
             return Err(E::invalid_value(serde::de::Unexpected::Str(v), &self));
         }
-        let mut buffer = [0u8; 10]; // we checked length
-        hex_decode(&v.as_bytes()[2..], &mut buffer).map_err(|_| E::custom("Invalid character"))?;
-        Ok(ProposalShortId::new(buffer))
+        hex_decode_array::<10>(&v.as_bytes()[2..])
+            .map(ProposalShortId::new)
+            .map_err(|_| E::custom("Invalid character"))
     }
 
     fn visit_string<E>(self, v: String) -> Result<Self::Value, E>

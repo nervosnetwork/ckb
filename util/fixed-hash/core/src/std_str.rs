@@ -11,13 +11,14 @@ fn hex_nibble(chr: u8) -> Option<u8> {
 }
 
 #[cold]
-fn first_invalid_hex_char(bytes: &[u8]) -> FromStrError {
-    for (idx, &chr) in bytes.iter().enumerate() {
-        if !chr.is_ascii_hexdigit() {
-            return FromStrError::InvalidCharacter { chr, idx };
-        }
+fn decode_invalid_char(err: faster_hex::Error, offset: usize) -> FromStrError {
+    match err {
+        faster_hex::Error::InvalidChar { index, byte, .. } => FromStrError::InvalidCharacter {
+            chr: byte,
+            idx: index + offset,
+        },
+        _ => unreachable!("exact-length hex decode only fails on invalid characters"),
     }
-    unreachable!("faster_hex::hex_decode only fails on invalid characters for exact-length input")
 }
 
 macro_rules! impl_std_str_fromstr {
@@ -26,15 +27,12 @@ macro_rules! impl_std_str_fromstr {
             type Err = FromStrError;
             fn from_str(input: &str) -> Result<Self, Self::Err> {
                 let bytes = input.as_bytes();
-                let len = bytes.len();
-                if len != $bytes_size * 2 {
-                    return Err(FromStrError::InvalidLength(len));
+                if bytes.len() != $bytes_size * 2 {
+                    return Err(FromStrError::InvalidLength(bytes.len()));
                 }
-                let mut ret = Self::default();
-                if faster_hex::hex_decode(bytes, &mut ret.0).is_err() {
-                    return Err(first_invalid_hex_char(bytes));
-                }
-                Ok(ret)
+                faster_hex::hex_decode_array::<$bytes_size>(bytes)
+                    .map(Self)
+                    .map_err(|err| decode_invalid_char(err, 0))
             }
         }
     };
@@ -102,9 +100,8 @@ macro_rules! impl_from_trimmed_str {
                     let mut ret = Self::default();
                     let unit_idx = ($bytes_size * 2 - len) / 2;
                     if len.is_multiple_of(2) {
-                        if faster_hex::hex_decode(bytes, &mut ret.0[unit_idx..]).is_err() {
-                            return Err(first_invalid_hex_char(bytes));
-                        }
+                        faster_hex::hex_decode(bytes, &mut ret.0[unit_idx..])
+                            .map_err(|err| decode_invalid_char(err, 0))?;
                     } else {
                         let Some(lo) = hex_nibble(bytes[0]) else {
                             return Err(FromStrError::InvalidCharacter {
@@ -113,12 +110,8 @@ macro_rules! impl_from_trimmed_str {
                             });
                         };
                         ret.0[unit_idx] = lo;
-                        if len > 1
-                            && faster_hex::hex_decode(&bytes[1..], &mut ret.0[unit_idx + 1..])
-                                .is_err()
-                        {
-                            return Err(first_invalid_hex_char(bytes));
-                        }
+                        faster_hex::hex_decode(&bytes[1..], &mut ret.0[unit_idx + 1..])
+                            .map_err(|err| decode_invalid_char(err, 1))?;
                     }
                     Ok(ret)
                 }
