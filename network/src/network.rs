@@ -610,6 +610,13 @@ impl EventHandler {
             );
             return;
         }
+        if error.kind() != std::io::ErrorKind::InvalidData {
+            debug!(
+                "Skip banning peer {} on protocol {} for non-InvalidData protocol error: {}",
+                id, proto_id, error
+            );
+            return;
+        }
         let message = format!("ProtocolError id={proto_id}");
         // Ban because misbehave of remote peer
         self.network_state
@@ -1192,6 +1199,11 @@ impl NetworkService {
             bg_services,
             version: identify_announce.1,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_p2p_service(self) -> Service<EventHandler, SecioKeyPair> {
+        self.p2p_service
     }
 
     /// Start the network in the background and return a controller
