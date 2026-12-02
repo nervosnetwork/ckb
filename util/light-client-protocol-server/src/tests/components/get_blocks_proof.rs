@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use ckb_network::{CKBProtocolHandler, PeerIndex, SupportProtocols};
+use ckb_store::ChainStore;
 use ckb_types::{h256, packed, prelude::*};
 
 use crate::tests::{
@@ -100,4 +101,40 @@ async fn get_blocks_proof_with_missing_blocks() {
     for hash in &expected_missing_block_hashes {
         assert!(missing_block_hashes.contains(hash));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_blocks_proof_marks_blocks_at_or_above_last_header_missing() {
+    let chain = MockChain::new();
+    let nc = MockNetworkContext::new(SupportProtocols::LightClient);
+    chain.mine_to(10);
+
+    let snapshot = chain.shared().snapshot();
+    let genesis_hash = snapshot.get_block_hash(0).unwrap();
+    let block5_hash = snapshot.get_block_hash(5).unwrap();
+    let block8_hash = snapshot.get_block_hash(8).unwrap();
+
+    let mut protocol = chain.create_light_client_protocol();
+    let peer_index = PeerIndex::new(1);
+
+    // With last_hash == genesis (height 0), no block can have height < 0.
+    let data = packed::LightClientMessage::new_builder()
+        .set(
+            packed::GetBlocksProof::new_builder()
+                .last_hash(genesis_hash)
+                .block_hashes(vec![block5_hash.clone(), block8_hash.clone()])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    protocol.received(nc.context(), peer_index, data).await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(nc.sent_messages().borrow().len(), 1);
+    let sent = nc.sent_messages().borrow();
+    let msg = packed::LightClientMessageReader::new_unchecked(&sent[0].2);
+    let packed::LightClientMessageUnionReader::SendBlocksProof(content) = msg.to_enum() else {
+        panic!("unexpected message");
+    };
+    assert!(content.headers().is_empty());
+    assert_eq!(content.missing_block_hashes().len(), 2);
 }

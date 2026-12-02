@@ -134,12 +134,7 @@ impl Relayer {
                 }
             }
             packed::RelayMessageUnionReader::RelayTransactions(reader) => {
-                if reader.check_data() {
-                    TransactionsProcess::new(reader, self, nc, peer).execute()
-                } else {
-                    StatusCode::ProtocolMessageIsMalformed
-                        .with_context("RelayTransactions is invalid")
-                }
+                TransactionsProcess::new(reader, self, nc, peer).execute()
             }
             packed::RelayMessageUnionReader::RelayTransactionHashes(reader) => {
                 TransactionHashesProcess::new(reader, self, peer).execute()

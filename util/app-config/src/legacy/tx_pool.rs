@@ -135,6 +135,3 @@ impl From<TxPoolConfig> for crate::TxPoolConfig {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

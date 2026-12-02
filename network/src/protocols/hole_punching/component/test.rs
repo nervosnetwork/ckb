@@ -220,4 +220,17 @@ fn traversal_addr_filter() {
         assert!(!is_traversal_addr_allowed(a, true), "{a}");
         assert!(!is_traversal_addr_allowed(a, false), "{a}");
     }
+
+    // Raw SocketAddr dedup removes exact duplicates while keeping both IPv4-mapped IPv6
+    // and native IPv4 candidates so a local IPv4 bind socket can still reuse its port.
+    let selected = select_traversal_addrs(
+        vec![
+            addr("/ip6/::ffff:8.8.8.8/tcp/8115"),
+            addr("/ip4/8.8.8.8/tcp/8115"),
+            addr("/ip4/8.8.8.8/tcp/8115"),
+            addr("/ip6/2001:4860::8888/tcp/8115"),
+        ],
+        true,
+    );
+    assert_eq!(selected.len(), 3);
 }

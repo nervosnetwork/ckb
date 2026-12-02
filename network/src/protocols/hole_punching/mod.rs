@@ -25,6 +25,8 @@ pub(crate) const HOLE_PUNCHING_INTERVAL: u64 = 2 * 60 * 1000; // 2 minutes
 const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CHECK_TOKEN: u64 = 0;
 const ADDRS_COUNT_LIMIT: usize = 24;
+const MAX_CONCURRENT_NAT_TRAVERSALS: usize = 16;
+const MAX_TRAVERSAL_TARGETS: usize = 4;
 const TIMEOUT: u64 = 5 * 60 * 1000; // 5 minutes
 const FORWARD_RATE_LIMIT_INTERVAL: u64 = 1000;
 pub(super) const MAX_FORWARD_RATE_LIMITER_KEYS: usize = 4096;
@@ -245,6 +247,7 @@ pub(crate) struct HolePunching {
     pending_delivered: PendingDelivered,
     rate_limiter: RateLimiter<(PeerIndex, u32)>,
     forward_rate_limiter: ForwardRateLimiter,
+    nat_traversal_permits: Arc<tokio::sync::Semaphore>,
 }
 
 #[async_trait]
@@ -405,6 +408,10 @@ impl ServiceProtocol for HolePunching {
                     packed::AddressVec::new_builder().extend(iter).build()
                 }
             };
+            if listen_addrs.is_empty() {
+                debug!("Skip hole punching broadcast: no local listen address available");
+                return;
+            }
 
             let mut inflight = Vec::new();
             for i in addrs {
@@ -487,6 +494,9 @@ impl HolePunching {
             inflight_requests: HashMap::new(),
             rate_limiter,
             forward_rate_limiter,
+            nat_traversal_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_NAT_TRAVERSALS,
+            )),
         }
     }
 

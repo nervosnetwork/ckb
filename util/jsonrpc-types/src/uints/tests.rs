@@ -39,6 +39,7 @@ macro_rules! test_json_uint {
                 }
             }
 
+            #[test]
             fn deserialize_with_uppercase() {
                 let cases = vec![r#""0xFF""#, r#""0xfF""#];
                 for s in cases {

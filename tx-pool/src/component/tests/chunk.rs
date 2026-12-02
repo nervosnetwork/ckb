@@ -510,6 +510,14 @@ async fn clearing_or_banning_discards_ready_orphans_before_refilling() {
         );
         if clear {
             queue.clear();
+            assert!(queue.is_empty());
+            assert_eq!(queue.orphans.len(), 1);
+            assert!(
+                queue
+                    .orphans
+                    .get_by_tx_hash(&still_missing.hash())
+                    .is_some()
+            );
         } else {
             drop(queue);
             let malformed = TransactionBuilder::default().build();
@@ -520,18 +528,20 @@ async fn clearing_or_banning_discards_ready_orphans_before_refilling() {
                     .unwrap_err()
                     .is_malformed_tx()
             );
-            assert!(results.try_iter().any(|result| matches!(result, TxVerificationResult::Refetch { tx_hash } if tx_hash == ready.hash())));
+            let refetched: std::collections::HashSet<_> = results
+                .try_iter()
+                .filter_map(|result| match result {
+                    TxVerificationResult::Refetch { tx_hash } => Some(tx_hash),
+                    _ => None,
+                })
+                .collect();
+            assert!(refetched.contains(&ready.hash()));
+            assert!(refetched.contains(&still_missing.hash()));
             queue = service.verify_queue.write().await;
             assert_eq!(queue.pop_front(false).unwrap().tx, other);
+            assert!(queue.is_empty());
+            assert_eq!(queue.orphans.len(), 0);
         }
-        assert!(queue.is_empty());
-        assert_eq!(queue.orphans.len(), 1);
-        assert!(
-            queue
-                .orphans
-                .get_by_tx_hash(&still_missing.hash())
-                .is_some()
-        );
     }
 }
 
@@ -608,7 +618,9 @@ async fn interrupted_relay_and_proposal_verification_releases_without_recording(
                 .after_process(tx.clone(), remote, &snapshot, &Err(reject.clone()))
                 .await;
             assert!(matches!(
-                receiver.try_recv().expect("interrupted verification must release the known marker"),
+                receiver
+                    .try_recv()
+                    .expect("interrupted verification must release the known marker"),
                 TxVerificationResult::Reject { tx_hash } if tx_hash == tx.hash()
             ));
         }

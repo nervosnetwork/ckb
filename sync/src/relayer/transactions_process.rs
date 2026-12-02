@@ -13,18 +13,19 @@ use std::time::Duration;
 
 const DEFAULT_BAN_TIME: Duration = Duration::from_secs(3600 * 24 * 3);
 
-/// A compliant responder fetches each requested hash at most once (see
-/// `GetTransactionsProcess`), so a `RelayTransactions` response must not carry
-/// two bodies for the same hash. The caller's filter is evaluated per body and
-/// the known marker is applied only after the whole response is collected, so
-/// repeated bodies would otherwise each become a separate `submit_remote_tx`
-/// tx-pool call. Keep the first body per hash and drop the rest.
-pub(crate) fn dedup_transactions(
-    txs: Vec<(TransactionView, Cycle)>,
-) -> Vec<(TransactionView, Cycle)> {
+/// Keep the first body per hash and drop the rest.
+pub(crate) fn dedup_transactions<'r>(
+    txs: packed::RelayTransactionVecReader<'r>,
+) -> Vec<(packed::Byte32, packed::TransactionReader<'r>, Cycle)> {
     let mut seen = HashSet::with_capacity(txs.len());
-    txs.into_iter()
-        .filter(|(tx, _)| seen.insert(tx.hash()))
+    (0..txs.len())
+        .filter_map(|i| {
+            let tx = txs.get(i)?;
+            let tx_reader = tx.transaction();
+            let tx_hash = tx_reader.calc_tx_hash();
+            seen.insert(tx_hash.clone())
+                .then_some((tx_hash, tx_reader, tx.cycles().into()))
+        })
         .collect()
 }
 
@@ -63,37 +64,43 @@ impl<'a> TransactionsProcess<'a> {
                 "Transactions count({response_len}) > MAX_RELAY_TXS_NUM_PER_BATCH({MAX_RELAY_TXS_NUM_PER_BATCH})",
             ));
         }
+        if !self.message.check_data() {
+            return crate::StatusCode::ProtocolMessageIsMalformed
+                .with_context("RelayTransactions is invalid");
+        }
 
-        // Repeated bodies of one hash push the same entry more than once, which
-        // `add_tx_fallback_peers` overwrites with the same value. An entry is added even
-        // without other announcers, so that later announcements can be recorded.
+        // Hash and deduplicate before taking the relayer locks, and convert only
+        // matched entries to owned `TransactionView`s after releasing them.
+        let unique = dedup_transactions(self.message.transactions());
+
         let mut fallback_peers = Vec::new();
-        let txs: Vec<(TransactionView, Cycle)> = {
+        let matched: Vec<_> = {
             // ignore the tx if it's already known or it has never been requested before
             let mut tx_filter = shared_state.tx_filter();
             tx_filter.remove_expired();
             let unknown_tx_hashes = shared_state.unknown_tx_hashes();
 
-            self.message
-                .transactions()
-                .iter()
-                .map(|tx| (tx.transaction().to_entity().into_view(), tx.cycles().into()))
-                .filter(|(tx, _)| {
-                    if tx_filter.contains(&tx.hash()) {
-                        return false;
+            unique
+                .into_iter()
+                .filter_map(|(tx_hash, tx_reader, cycles)| {
+                    if tx_filter.contains(&tx_hash) {
+                        return None;
                     }
-                    match unknown_tx_hashes.get_priority(&tx.hash()) {
+                    match unknown_tx_hashes.get_priority(&tx_hash) {
                         Some(priority) if priority.requesting_peer() == Some(self.peer) => {
-                            fallback_peers.push((tx.hash(), priority.fallback_peers()));
-                            true
+                            fallback_peers.push((tx_hash, priority.fallback_peers()));
+                            Some((tx_reader, cycles))
                         }
-                        _ => false,
+                        _ => None,
                     }
                 })
                 .collect()
         };
 
-        let txs = dedup_transactions(txs);
+        let txs: Vec<(TransactionView, Cycle)> = matched
+            .into_iter()
+            .map(|(tx, cycles)| (tx.to_entity().into_view(), cycles))
+            .collect();
 
         if txs.is_empty() {
             return Status::ok();
@@ -129,22 +136,13 @@ impl<'a> TransactionsProcess<'a> {
             return Status::ok();
         }
 
-        let tx_pool = self.relayer.shared.shared().tx_pool_controller().clone();
-        let peer = self.peer;
-        self.relayer
-            .shared
-            .shared()
-            .async_handle()
-            .spawn(async move {
-                for (tx, declared_cycles) in txs {
-                    if let Err(e) = tx_pool
-                        .submit_remote_tx(tx.clone(), declared_cycles, peer)
-                        .await
-                    {
-                        error!("submit_tx error {}", e);
-                    }
-                }
-            });
+        let tx_pool = self.relayer.shared.shared().tx_pool_controller();
+        if let Err((unsent, e)) = tx_pool.submit_remote_txs(txs, self.peer) {
+            for (tx, _) in unsent {
+                shared_state.refetch_tx(&tx.hash());
+            }
+            error!("submit_tx error {}", e);
+        }
 
         Status::ok()
     }

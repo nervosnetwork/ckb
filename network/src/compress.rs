@@ -27,9 +27,9 @@ pub(crate) const MAX_SNAPPY_EXPANSION_RATIO: usize = 22;
 ///
 /// Tentacle surfaces codec encode errors through `ServiceError::ProtocolError`
 /// alongside inbound decode errors; tagging outbound size errors lets
-/// `EventHandler::handle_error` skip banning the remote peer for a local
-/// oversized reply while keeping bans for inbound `InvalidData` and other
-/// protocol errors.
+/// `EventHandler::handle_protocol_error` log a dedicated warning and skip
+/// banning the remote peer for a local oversized reply while keeping bans for
+/// inbound `InvalidData` errors.
 #[derive(Debug)]
 struct OutboundPayloadTooLarge {
     protocol_id: p2p::ProtocolId,

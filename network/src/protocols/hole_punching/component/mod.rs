@@ -7,6 +7,7 @@ pub(crate) use connection_request_delivered::ConnectionRequestDeliveredProcess;
 pub(crate) use connection_sync::ConnectionSyncProcess;
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -23,7 +24,10 @@ use tokio::net::{TcpSocket, TcpStream};
 
 use crate::{
     PeerId,
-    protocols::{hole_punching::MAX_HOPS, is_allowed_remote_addr},
+    protocols::{
+        hole_punching::{MAX_HOPS, MAX_TRAVERSAL_TARGETS},
+        is_allowed_remote_addr,
+    },
 };
 
 /// Whether a listen address received from a remote peer may be used as a NAT traversal target.
@@ -42,6 +46,22 @@ pub(crate) fn is_traversal_addr_allowed(addr: &Multiaddr, global_ip_only: bool) 
             .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
         && multiaddr_to_socketaddr(addr).is_some()
         && is_allowed_remote_addr(addr, global_ip_only)
+}
+
+/// Filter, deduplicate by socket address, and cap NAT traversal target addresses.
+pub(crate) fn select_traversal_addrs(
+    addrs: Vec<Multiaddr>,
+    global_ip_only: bool,
+) -> Vec<Multiaddr> {
+    let mut seen = HashSet::with_capacity(MAX_TRAVERSAL_TARGETS);
+    addrs
+        .into_iter()
+        .filter(|addr| {
+            is_traversal_addr_allowed(addr, global_ip_only)
+                && multiaddr_to_socketaddr(addr).is_some_and(|socket| seen.insert(socket))
+        })
+        .take(MAX_TRAVERSAL_TARGETS)
+        .collect()
 }
 
 // Attempt to establish a TCP connection with NAT traversal

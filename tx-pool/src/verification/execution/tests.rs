@@ -778,3 +778,45 @@ async fn failed_clock_preserves_canonical_nonzero_exit_attribution() {
         .unwrap_err();
     ckb_error::assert_error_eq!(actual, expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_budget_still_returns_determined_script_failure() {
+    let (_commands, mut receiver) = watch::channel(ChunkCommand::Resume);
+
+    // Burn more than the 1ns budget on the slice, then return a determined non-zero exit code.
+    let mut runner = VmRunner {
+        command: &mut receiver,
+        remaining: Some(Duration::from_nanos(1)),
+    };
+    let result = runner
+        .run_vm(|_pause| {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+            }
+            Ok(TerminatedResult {
+                exit_code: 42,
+                consumed_cycles: 100,
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.expect("determined failure preserved").exit_code, 42);
+
+    // Same for a determined VM error (e.g. CyclesExceeded).
+    let mut runner = VmRunner {
+        command: &mut receiver,
+        remaining: Some(Duration::from_nanos(1)),
+    };
+    let err = runner
+        .run_vm(|_pause| {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+            }
+            Err(Error::CyclesExceeded)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err, Error::CyclesExceeded);
+}

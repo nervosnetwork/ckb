@@ -124,7 +124,7 @@ fn net_service_start(
         discovery_local_address: true,
         bootnode_mode: true,
         reuse_port_on_linux: true,
-        public_addresses: vec!["/ip4/225.0.0.1/tcp/42".parse().unwrap()],
+        public_addresses: vec!["/ip4/1.2.3.4/tcp/42".parse().unwrap()],
         ..Default::default()
     };
 
@@ -343,6 +343,110 @@ fn remote_addr_policy_allows_onion3() {
 
     assert!(is_allowed_remote_addr(&onion, true));
     assert!(is_allowed_remote_addr(&onion, false));
+}
+
+#[test]
+fn remote_addr_policy_rejects_protocol_fusion_and_non_global_ranges() {
+    let peer_id = crate::PeerId::random().to_base58();
+    // Interleaved /ws before /tcp would fuse into /ip4/127.0.0.1/tcp/8114 after base_addr().
+    let fused: Multiaddr = format!("/ip4/127.0.0.1/ws/tcp/8114/ip4/8.8.8.8/tcp/8115/p2p/{peer_id}")
+        .parse()
+        .unwrap();
+    assert!(!is_allowed_remote_addr(&fused, true));
+    assert!(!is_allowed_remote_addr(&fused, false));
+
+    // Port 0 and multiple IP pairs are rejected.
+    let zero_port: Multiaddr = format!("/ip4/8.8.8.8/tcp/0/p2p/{peer_id}").parse().unwrap();
+    let multi_ip: Multiaddr = format!("/ip4/8.8.8.8/tcp/8115/ip4/127.0.0.1/tcp/8114/p2p/{peer_id}")
+        .parse()
+        .unwrap();
+    assert!(!is_allowed_remote_addr(&zero_port, true));
+    assert!(!is_allowed_remote_addr(&zero_port, false));
+    assert!(!is_allowed_remote_addr(&multi_ip, true));
+    assert!(!is_allowed_remote_addr(&multi_ip, false));
+
+    // Valid transport overlays and IANA globally reachable ranges (incl. RFC 6052 NAT64 and RFC 9374 DRIP) remain accepted.
+    for valid in [
+        format!("/ip4/8.8.8.8/tcp/8115/ws/p2p/{peer_id}"),
+        format!("/ip4/8.8.8.8/tcp/8115/p2p/{peer_id}/ws"),
+        format!("/ip4/8.8.8.8/tcp/8115/tls/example.com/wss/p2p/{peer_id}"),
+        format!("/ip4/192.0.0.9/tcp/8115/p2p/{peer_id}"),
+        format!("/ip4/192.0.0.10/tcp/8115/p2p/{peer_id}"),
+        format!("/ip6/64:ff9b::8.8.8.8/tcp/8115/p2p/{peer_id}"),
+        format!("/ip6/2001:1::3/tcp/8115/p2p/{peer_id}"),
+        format!("/ip6/2001:20::1/tcp/8115/p2p/{peer_id}"),
+        format!("/ip6/2001:30::1/tcp/8115/p2p/{peer_id}"),
+        format!("/ip6/2001:4860::8888/tcp/8115/p2p/{peer_id}"),
+    ] {
+        let addr: Multiaddr = valid.parse().unwrap();
+        assert!(is_allowed_remote_addr(&addr, true), "{addr}");
+    }
+
+    // RFC 6751 / 6890 / 8190 / 9602 / 9637 / 9780 non-globally-reachable ranges missed by tentacle::is_reachable.
+    for non_global in [
+        "/ip4/100.64.0.1/tcp/8115",
+        "/ip4/100.100.100.200/tcp/80",
+        "/ip4/0.1.2.3/tcp/8115",
+        "/ip4/192.0.0.8/tcp/8115",
+        "/ip4/192.88.99.2/tcp/8115",
+        "/ip4/198.18.0.1/tcp/8115",
+        "/ip4/224.0.0.1/tcp/8115",
+        "/ip4/240.0.0.1/tcp/8115",
+        "/ip6/ff0e::1/tcp/8115",
+        "/ip6/::ffff:0:0:1/tcp/8115",
+        "/ip6/64:ff9b::127.0.0.1/tcp/8115",
+        "/ip6/64:ff9b:1::1/tcp/8115",
+        "/ip6/100::1/tcp/8115",
+        "/ip6/100:0:0:1::1/tcp/8115",
+        "/ip6/2001:1::4/tcp/8115",
+        "/ip6/2001:40::1/tcp/8115",
+        "/ip6/3fff::1/tcp/8115",
+        "/ip6/5f00::1/tcp/8115",
+        "/ip6/::ffff:100.100.100.200/tcp/80",
+    ] {
+        let addr: Multiaddr = non_global.parse().unwrap();
+        assert!(!is_allowed_remote_addr(&addr, true), "{addr}");
+        assert!(is_allowed_remote_addr(&addr, false), "{addr}");
+    }
+}
+
+#[test]
+fn identify_observed_addr_rejects_foreign_peer_id() {
+    use crate::protocols::identify::{Callback, IdentifyCallback};
+    let tmp_dir = tempdir().expect("create tempdir failed");
+    let state = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: tmp_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .expect("init network state"),
+    );
+    let mut cb = IdentifyCallback::new(
+        Arc::clone(&state),
+        "/test/1".into(),
+        "0.1.0".into(),
+        Flags::COMPATIBILITY,
+    );
+    let foreign: Multiaddr = format!(
+        "/ip4/8.8.8.8/tcp/8115/p2p/{}",
+        crate::PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    cb.add_observed_addr(foreign, 1.into());
+    assert!(state.observed_addrs(10).is_empty());
+
+    let own_ws: Multiaddr = "/ip4/8.8.8.8/tcp/8115/ws".parse().unwrap();
+    cb.add_observed_addr(own_ws, 2.into());
+    let observed = state.observed_addrs(10);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(
+        observed[0].to_string(),
+        format!(
+            "/ip4/8.8.8.8/tcp/8115/ws/p2p/{}",
+            state.local_peer_id().to_base58()
+        )
+    );
 }
 
 #[test]

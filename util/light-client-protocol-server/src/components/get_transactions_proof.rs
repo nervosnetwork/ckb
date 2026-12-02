@@ -64,11 +64,14 @@ impl<'a> GetTransactionsProofProcess<'a> {
         let last_header_parts = VerifiableHeaderParts::load(&snapshot, &last_block_hash)
             .expect("block should be in store");
 
+        let last_number = last_header_parts.header.number();
         let (found, missing): (Vec<_>, Vec<_>) = tx_hashes.into_iter().partition(|tx_hash| {
             snapshot
                 .get_transaction_info(tx_hash)
-                .map(|tx_info| snapshot.is_main_chain(&tx_info.block_hash))
-                .unwrap_or_default()
+                .is_some_and(|tx_info| {
+                    tx_info.block_number < last_number
+                        && snapshot.is_main_chain(&tx_info.block_hash)
+                })
         });
 
         let mut txs_in_blocks = HashMap::new();
@@ -98,16 +101,19 @@ impl<'a> GetTransactionsProofProcess<'a> {
         let mut uncles_hash = Vec::with_capacity(txs_in_blocks.len());
         let mut extensions = Vec::with_capacity(txs_in_blocks.len());
 
+        let min_block_overhead = packed::Header::TOTAL_SIZE + 2 * packed::Byte32::TOTAL_SIZE;
+        if response_size.saturating_add(txs_in_blocks.len().saturating_mul(min_block_overhead))
+            > constant::GET_TRANSACTIONS_PROOF_RESPONSE_SIZE_LIMIT
+        {
+            return oversized_response();
+        }
+
         for (block_hash, txs_and_tx_indices) in txs_in_blocks.into_iter() {
-            let block = snapshot
-                .get_block(&block_hash)
+            let (header, block_uncles_hash, block_extension, tx_hashes, witnesses_root) = snapshot
+                .get_block_tx_proof_parts(&block_hash)
                 .expect("block should be in store");
             let merkle_proof = CBMT::build_merkle_proof(
-                &block
-                    .transactions()
-                    .iter()
-                    .map(|tx| tx.hash())
-                    .collect::<Vec<_>>(),
+                &tx_hashes,
                 &txs_and_tx_indices
                     .iter()
                     .map(|(_, index)| *index as u32)
@@ -122,8 +128,8 @@ impl<'a> GetTransactionsProofProcess<'a> {
             let counted_txs_size: usize = txs.iter().map(|tx| tx.as_slice().len()).sum();
 
             let filtered_block = packed::FilteredBlock::new_builder()
-                .header(block.header().data())
-                .witnesses_root(block.calc_witnesses_root())
+                .header(header.data())
+                .witnesses_root(witnesses_root)
                 .transactions(txs)
                 .proof(
                     packed::MerkleProof::new_builder()
@@ -133,9 +139,7 @@ impl<'a> GetTransactionsProofProcess<'a> {
                 )
                 .build();
 
-            let extension = packed::BytesOpt::new_builder()
-                .set(block.extension())
-                .build();
+            let extension = packed::BytesOpt::new_builder().set(block_extension).build();
             // The transactions themselves were already counted above, add the
             // rest of the block: header, the transactions vector header, proof,
             // uncles hash and extension.
@@ -146,10 +150,10 @@ impl<'a> GetTransactionsProofProcess<'a> {
                 return oversized_response();
             }
 
-            positions.push(leaf_index_to_pos(block.number()));
+            positions.push(leaf_index_to_pos(header.number()));
             filtered_blocks.push(filtered_block);
 
-            uncles_hash.push(block.calc_uncles_hash());
+            uncles_hash.push(block_uncles_hash);
             extensions.push(extension);
         }
 

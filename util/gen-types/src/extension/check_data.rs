@@ -114,6 +114,13 @@ impl<'r> packed::BlockTransactionsReader<'r> {
     }
 }
 
+impl<'r> packed::BlockProposalReader<'r> {
+    /// Recursively checks whether the structure of the binary data is correct.
+    pub fn check_data(&self) -> bool {
+        self.transactions().check_data()
+    }
+}
+
 impl<'r> packed::RelayTransactionReader<'r> {
     fn check_data(&self) -> bool {
         self.transaction().check_data()

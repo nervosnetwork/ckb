@@ -13,6 +13,7 @@ use crate::protocols::{
     discovery::{DiscoveryAddressManager, DiscoveryProtocol},
     feeler::Feeler,
     identify::{Flags, IdentifyCallback, IdentifyProtocol},
+    is_globally_reachable_unicast,
     ping::PingHandler,
     support_protocols::SupportProtocols,
 };
@@ -45,7 +46,7 @@ use p2p::{
         TargetSession,
     },
     traits::ServiceHandle,
-    utils::{extract_peer_id, is_reachable, multiaddr_to_socketaddr},
+    utils::{extract_peer_id, multiaddr_to_socketaddr},
     yamux::config::Config as YamuxConfig,
 };
 use rand::prelude::IteratorRandom;
@@ -109,7 +110,7 @@ impl NetworkState {
             .chain(config.public_addresses.iter())
             .cloned()
             .filter_map(|mut addr| match multiaddr_to_socketaddr(&addr) {
-                Some(socket_addr) if !is_reachable(socket_addr.ip()) => None,
+                Some(socket_addr) if !is_globally_reachable_unicast(socket_addr.ip()) => None,
                 _ => {
                     match extract_peer_id(&addr) {
                         Some(peer_id) if peer_id != local_peer_id => {
@@ -125,9 +126,9 @@ impl NetworkState {
             .collect();
         info!("Loading the peer store. This process may take a few seconds to complete.");
 
-        let peer_store = Mutex::new(PeerStore::load_from_dir_or_default(
-            config.peer_store_path(),
-        ));
+        let mut peer_store = PeerStore::load_from_dir_or_default(config.peer_store_path());
+        peer_store.retain_canonical_addrs();
+        let peer_store = Mutex::new(peer_store);
         info!("Loaded the peer store.");
 
         if let Some(ref proxy_url) = config.proxy.proxy_url {
@@ -173,7 +174,7 @@ impl NetworkState {
             .chain(config.public_addresses.iter())
             .cloned()
             .filter_map(|mut addr| match multiaddr_to_socketaddr(&addr) {
-                Some(socket_addr) if !is_reachable(socket_addr.ip()) => None,
+                Some(socket_addr) if !is_globally_reachable_unicast(socket_addr.ip()) => None,
                 _ => {
                     if extract_peer_id(&addr).is_none() {
                         addr.push(Protocol::P2P(Cow::Borrowed(local_peer_id.as_bytes())));
@@ -183,7 +184,9 @@ impl NetworkState {
             })
             .collect();
         info!("Loading the peer store. This process may take a few seconds to complete.");
-        let peer_store = Mutex::new(PeerStore::load_from_idb(config.peer_store_path()).await);
+        let mut peer_store = PeerStore::load_from_idb(config.peer_store_path()).await;
+        peer_store.retain_canonical_addrs();
+        let peer_store = Mutex::new(peer_store);
         let bootnodes = config.bootnodes();
 
         let peer_registry = PeerRegistry::new(
@@ -603,6 +606,13 @@ impl EventHandler {
         if crate::compress::is_outbound_payload_too_large(&error) {
             warn!(
                 "Skip banning peer {} on protocol {} after local outbound size error: {}",
+                id, proto_id, error
+            );
+            return;
+        }
+        if error.kind() != std::io::ErrorKind::InvalidData {
+            debug!(
+                "Skip banning peer {} on protocol {} for non-InvalidData protocol error: {}",
                 id, proto_id, error
             );
             return;
@@ -1191,6 +1201,11 @@ impl NetworkService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn into_p2p_service(self) -> Service<EventHandler, SecioKeyPair> {
+        self.p2p_service
+    }
+
     /// Start the network in the background and return a controller
     pub fn start<S: Spawn>(self, handle: &S) -> Result<NetworkController, Error> {
         let config = self.network_state.config.clone();
@@ -1485,16 +1500,21 @@ impl NetworkController {
 
     /// disconnect peers with matched peer_ip or peer_ip_network, eg: 192.168.0.2 or 192.168.0.0/24
     fn disconnect_peers_in_ip_range(&self, address: IpNetwork, reason: &str) {
+        let canonical_range = crate::peer_store::ban_list::canonicalize_ip_network(address);
         self.network_state.with_peer_registry(|reg| {
             reg.peers().iter().for_each(|(peer_index, peer)| {
-                if let Some(addr) = multiaddr_to_socketaddr(&peer.connected_addr)
-                    && address.contains(addr.ip())
-                {
-                    let _ = disconnect_with_message(
-                        &self.p2p_control,
-                        *peer_index,
-                        &format!("Ban peer {}, reason: {}", addr.ip(), reason),
-                    );
+                if let Some(addr) = multiaddr_to_socketaddr(&peer.connected_addr) {
+                    let ip = addr.ip();
+                    let canonical_ip = ip.to_canonical();
+                    if canonical_range.contains(canonical_ip)
+                        || (canonical_ip != ip && canonical_range.contains(ip))
+                    {
+                        let _ = disconnect_with_message(
+                            &self.p2p_control,
+                            *peer_index,
+                            &format!("Ban peer {}, reason: {}", addr.ip(), reason),
+                        );
+                    }
                 }
             })
         });

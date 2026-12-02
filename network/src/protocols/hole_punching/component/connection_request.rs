@@ -221,11 +221,17 @@ impl<'a> ConnectionRequestProcess<'a> {
                 packed::AddressVec::new_builder().extend(iter).build()
             }
         };
+        if listen_addrs.is_empty() {
+            return StatusCode::Ignore.with_context("local listen address is empty");
+        }
         let content = init_delivered(self.message, listen_addrs);
         let new_message = packed::HolePunchingMessage::new_builder()
             .set(content)
             .build()
             .as_bytes();
+        if new_message.len() > SupportProtocols::HolePunching.max_frame_length() {
+            return StatusCode::Ignore.with_context("delivered message exceeds frame limit");
+        }
         let proto_id = SupportProtocols::HolePunching.protocol_id();
 
         let global_ip_only = self.protocol.global_ip_only;
@@ -275,6 +281,9 @@ impl<'a> ConnectionRequestProcess<'a> {
             .set(content)
             .build()
             .as_bytes();
+        if new_message.len() > SupportProtocols::HolePunching.max_frame_length() {
+            return StatusCode::Ignore.with_context("forwarded request exceeds frame limit");
+        }
         let proto_id = SupportProtocols::HolePunching.protocol_id();
 
         let target_sid = self

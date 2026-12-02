@@ -189,6 +189,49 @@ async fn get_transactions_proof_rejects_response_exceeding_budget() {
     assert!(nc.not_banned(peer_index));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn get_transactions_proof_marks_txs_at_or_above_last_header_missing() {
+    let chain = MockChain::new();
+    let nc = MockNetworkContext::new(SupportProtocols::LightClient);
+    chain.mine_to(10);
+
+    let snapshot = chain.shared().snapshot();
+    let genesis_hash = snapshot.get_block_hash(0).unwrap();
+    let tx_at_5 = snapshot
+        .get_block_by_number(5)
+        .unwrap()
+        .transaction(0)
+        .unwrap()
+        .hash();
+
+    let mut protocol = chain.create_light_client_protocol();
+    let peer_index = PeerIndex::new(1);
+    let data = packed::LightClientMessage::new_builder()
+        .set(
+            packed::GetTransactionsProof::new_builder()
+                .last_hash(genesis_hash)
+                .tx_hashes(vec![tx_at_5.clone()].pack())
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    protocol.received(nc.context(), peer_index, data).await;
+    assert!(nc.not_banned(peer_index));
+    assert_eq!(nc.sent_messages().borrow().len(), 1);
+    let sent = nc.sent_messages().borrow();
+    let msg = packed::LightClientMessageReader::new_unchecked(&sent[0].2);
+    let packed::LightClientMessageUnionReader::SendTransactionsProof(content) = msg.to_enum()
+    else {
+        panic!("unexpected message");
+    };
+    assert!(content.filtered_blocks().is_empty());
+    assert_eq!(content.missing_tx_hashes().len(), 1);
+    assert_eq!(
+        content.missing_tx_hashes().get(0).unwrap().to_entity(),
+        tx_at_5
+    );
+}
+
 // Commits `n_txs` large transactions, each in its own block, then requests all
 // of them with a `last_hash` strictly above them, so that the request would
 // otherwise reach the successful proof path.
