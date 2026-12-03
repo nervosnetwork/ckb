@@ -8,7 +8,7 @@ use crate::{
 };
 use ckb_traits::{CellDataProvider, ExtensionProvider, HeaderProvider};
 use ckb_vm::{
-    Bytes, Error as VMError, Register, SupportMachine, Syscalls,
+    Error as VMError, Register, SupportMachine, Syscalls,
     memory::{FLAG_EXECUTABLE, FLAG_FREEZED, Memory},
     registers::{A0, A1, A2, A3, A4, A5, A7},
     snapshot2::Snapshot2Context,
@@ -128,11 +128,30 @@ where
         // is already full length.
         let (cell, _) = match sc.load_data(&data_piece_id, 0, u64::MAX) {
             Ok(val) => {
+                // CONSENSUS-RELEVANT, DO NOT CHANGE WITHOUT A HARD FORK.
+                //
+                // Since v0.118.0 (commit a32861dae, PR #4380) this syscall
+                // returns `SLICE_OUT_OF_BOUND` whenever `content_size == 0`:
+                // the old code set `cell` to an empty `Bytes`, after which the
+                // bounds check below (`content_offset >= cell.len()`) is always
+                // true. That behavior is now the de-facto consensus rule on the
+                // chain for every script version (V0/V1/V2) — this syscall is
+                // registered unconditionally, with no version gate. Unlike the
+                // sibling `load_cell_data` / `exec` / `spawn`, here
+                // `content_size == 0` does NOT mean "the rest of the data".
+                //
+                // We return the error explicitly instead of round-tripping
+                // through an empty `Bytes`, so the rule is visible and cannot be
+                // "cleaned up" by accident. Making `content_size == 0` succeed
+                // (e.g. treating it as "the rest", consistent with the sibling
+                // syscalls) is a behavior change that a current node would
+                // reject, so it must be gated behind a future hard-fork script
+                // version rather than changed here. See sec-report 0431.
                 if content_size == 0 {
-                    (Bytes::new(), val.1)
-                } else {
-                    val
+                    machine.set_register(A0, Mac::REG::from_u8(SLICE_OUT_OF_BOUND));
+                    return Ok(());
                 }
+                val
             }
             Err(VMError::SnapshotDataLoadError) => {
                 // This comes from TxData results in an out of bound error, to
