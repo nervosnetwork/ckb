@@ -18,6 +18,18 @@ use crate::cli;
 // 500_000 total difficulty
 const MIN_CHAIN_WORK_500K: U256 = u256!("0x3314412053c82802a7");
 
+pub(crate) fn parse_assume_valid_targets(targets: &str) -> Result<Vec<H256>, String> {
+    targets
+        .split(',')
+        .map(|target| {
+            let hex = target
+                .strip_prefix("0x")
+                .ok_or_else(|| format!("expected a 0x-prefixed hash: {target:?}"))?;
+            H256::from_str(hex).map_err(|err| err.to_string())
+        })
+        .collect()
+}
+
 /// A struct including all the information to start the ckb process.
 pub struct Setup {
     /// Subcommand name.
@@ -74,15 +86,11 @@ impl Setup {
             };
         config.network.sync.assume_valid_targets = matches
             .get_one::<String>(cli::ARG_ASSUME_VALID_TARGET)
-            .map(|concacate_targets| {
-                concacate_targets
-                    .split(',')
-                    .map(|s| H256::from_str(&s[2..]))
-                    .collect::<Result<Vec<H256>, _>>()
-                    .map_err(|err| {
-                        error!("Invalid assume valid target: {}", err);
-                        ExitCode::Cli
-                    })
+            .map(|targets| {
+                parse_assume_valid_targets(targets).map_err(|err| {
+                    error!("Invalid assume valid target: {}", err);
+                    ExitCode::Cli
+                })
             })
             .transpose()?; // Converts Result<Option<T>, E> to Option<Result<T, E>>
 
