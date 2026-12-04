@@ -1,3 +1,5 @@
+use ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE;
+use ckb_network::PeerIndex;
 use ckb_shared::types::HeaderIndexView;
 use ckb_types::{
     U256,
@@ -11,11 +13,65 @@ use std::{
         AtomicUsize,
         Ordering::{Acquire, SeqCst},
     },
+    time::{Duration, Instant},
 };
 
-use crate::types::{FILTER_TTL, TtlFilter};
+use crate::{
+    tests::util::build_chain,
+    types::{ActiveChain, FILTER_TTL, TtlFilter, UnknownTxHashPriority},
+};
 
 const SKIPLIST_LENGTH: u64 = 10_000;
+
+#[test]
+fn old_unknown_tx_survives_its_first_request() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let peer = PeerIndex::from(0);
+    let hash = Byte32::zero();
+    let queued_at = Instant::now() - RETRY_ASK_TX_TIMEOUT_INCREASE - Duration::from_secs(1);
+    state
+        .unknown_tx_hashes()
+        .push(hash.clone(), UnknownTxHashPriority::new(peer, queued_at));
+
+    let before = Instant::now();
+    assert_eq!(
+        state.pop_ask_for_txs().get(&peer),
+        Some(&vec![hash.clone()])
+    );
+    let queue = state.unknown_tx_hashes();
+    let priority = queue
+        .get_priority(&hash)
+        .expect("waiting for the first reply");
+    assert_eq!(priority.requesting_peer(), Some(peer));
+    assert!(priority.next_request_at() >= before + RETRY_ASK_TX_TIMEOUT_INCREASE);
+}
+
+#[test]
+fn getheaders_pending_request_respects_the_retry_boundary() {
+    let initial = Instant::now();
+    let key = (PeerIndex::from(0), Byte32::zero());
+    let mut pending_get_headers = lru::LruCache::new(1);
+
+    assert!(ActiveChain::try_record_pending_getheaders_request(
+        &mut pending_get_headers,
+        key.clone(),
+        initial,
+    ));
+    assert!(!ActiveChain::try_record_pending_getheaders_request(
+        &mut pending_get_headers,
+        key.clone(),
+        initial + Duration::from_secs(15) - Duration::from_nanos(1),
+    ));
+    let retry_at = initial + Duration::from_secs(15);
+    assert!(ActiveChain::try_record_pending_getheaders_request(
+        &mut pending_get_headers,
+        key.clone(),
+        retry_at,
+    ));
+
+    assert_eq!(pending_get_headers.get(&key), Some(&retry_at));
+}
 
 #[test]
 fn test_get_ancestor_use_skip_list() {

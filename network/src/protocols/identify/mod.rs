@@ -29,6 +29,15 @@ const CHECK_TIMEOUT_INTERVAL: u64 = 1;
 const DEFAULT_TIMEOUT: u64 = 8;
 const MAX_ADDRS: usize = 10;
 
+fn is_identify_timeout_due(
+    has_received: bool,
+    connected_at: Instant,
+    timeout: Duration,
+    now: Instant,
+) -> bool {
+    !has_received && (connected_at + timeout) <= now
+}
+
 pub(super) fn is_remote_listen_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
     if let Some(socket_addr) = multiaddr_to_socketaddr(addr) {
         !global_ip_only || is_reachable(socket_addr.ip())
@@ -320,8 +329,10 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     }
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
+        // Check each peer's deadline against the same clock snapshot.
+        let now = Instant::now();
         for (session_id, info) in &self.remote_infos {
-            if !info.has_received && (info.connected_at + info.timeout) <= Instant::now() {
+            if is_identify_timeout_due(info.has_received, info.connected_at, info.timeout, now) {
                 let misbehave_result = self.callback.misbehave(&info.session, Misbehavior::Timeout);
                 if misbehave_result.is_disconnect() {
                     let _ = context.disconnect(*session_id).await;
@@ -588,8 +599,34 @@ bitflags::bitflags! {
 
 #[cfg(test)]
 mod tests {
-    use super::is_remote_listen_addr_allowed;
+    use super::{is_identify_timeout_due, is_remote_listen_addr_allowed};
+    use ckb_systemtime::{Duration, Instant};
     use p2p::multiaddr::Multiaddr;
+
+    #[test]
+    fn test_identify_timeout_boundary_uses_the_supplied_clock_snapshot() {
+        let connected_at = Instant::now();
+        let timeout = Duration::from_secs(8);
+
+        assert!(!is_identify_timeout_due(
+            false,
+            connected_at,
+            timeout,
+            connected_at + timeout - Duration::from_nanos(1)
+        ));
+        assert!(is_identify_timeout_due(
+            false,
+            connected_at,
+            timeout,
+            connected_at + timeout
+        ));
+        assert!(!is_identify_timeout_due(
+            true,
+            connected_at,
+            timeout,
+            connected_at + timeout
+        ));
+    }
 
     #[test]
     fn test_identify_rejects_dns_loopback_listen_addr() {
