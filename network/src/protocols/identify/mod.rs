@@ -329,7 +329,7 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     }
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
-        // All peers in one timeout sweep must observe the same deadline.
+        // Check each peer's deadline against the same clock snapshot.
         let now = Instant::now();
         for (session_id, info) in &self.remote_infos {
             if is_identify_timeout_due(info.has_received, info.connected_at, info.timeout, now) {
