@@ -1,8 +1,11 @@
+use ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE;
+use ckb_network::PeerIndex;
 use ckb_shared::types::HeaderIndexView;
 use ckb_types::{
     U256,
     core::{BlockNumber, EpochNumberWithFraction, HeaderBuilder},
     packed::Byte32,
+    prelude::Entity,
 };
 use rand::{Rng, thread_rng};
 use std::{
@@ -11,11 +14,68 @@ use std::{
         AtomicUsize,
         Ordering::{Acquire, SeqCst},
     },
+    time::{Duration, Instant},
 };
 
-use crate::types::{FILTER_TTL, TtlFilter};
+use crate::{
+    tests::util::build_chain,
+    types::{ActiveChain, FILTER_TTL, TtlFilter, UnknownTxHashPriority},
+};
 
 const SKIPLIST_LENGTH: u64 = 10_000;
+
+#[test]
+fn unknown_tx_retry_uses_the_callers_clock_snapshot() {
+    let initial = Instant::now();
+    let now = initial + Duration::from_secs(1);
+    let mut priority = UnknownTxHashPriority::new(0.into(), initial);
+    priority.push_peer(1.into());
+    assert_eq!(priority.next_request_peer(initial), Some(0.into()));
+
+    assert_eq!(priority.next_request_peer(now), Some(1.into()));
+    assert_eq!(
+        priority.next_request_at(),
+        now + RETRY_ASK_TX_TIMEOUT_INCREASE
+    );
+}
+
+#[test]
+fn unknown_tx_batch_entries_share_the_callers_clock_snapshot() {
+    let (sync_shared, _chain) = build_chain(0);
+    let state = sync_shared.state();
+    let now = Instant::now();
+    let first = Byte32::from_slice(&[1; 32]).expect("valid transaction hash");
+    let second = Byte32::from_slice(&[2; 32]).expect("valid transaction hash");
+
+    let _ = state.add_ask_for_txs_at(PeerIndex::from(0), vec![first.clone(), second.clone()], now);
+
+    let unknown_tx_hashes = state.unknown_tx_hashes();
+    assert_eq!(
+        unknown_tx_hashes
+            .get_priority(&first)
+            .expect("first transaction queued")
+            .next_request_at(),
+        now
+    );
+    assert_eq!(
+        unknown_tx_hashes
+            .get_priority(&second)
+            .expect("second transaction queued")
+            .next_request_at(),
+        now
+    );
+}
+
+#[test]
+fn getheaders_pending_entry_uses_the_callers_clock_snapshot() {
+    let now = Instant::now();
+    let key = (PeerIndex::from(0), Byte32::zero());
+    let mut pending_get_headers = lru::LruCache::new(1);
+
+    ActiveChain::record_pending_getheaders_request(&mut pending_get_headers, key.clone(), now);
+
+    assert_eq!(pending_get_headers.get(&key), Some(&now));
+}
 
 #[test]
 fn test_get_ancestor_use_skip_list() {
