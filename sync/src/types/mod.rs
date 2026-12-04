@@ -1271,6 +1271,14 @@ impl UnknownTxHashPriority {
         }
     }
 
+    fn new(peer_index: PeerIndex, request_time: Instant) -> Self {
+        Self {
+            request_time,
+            peers: vec![peer_index],
+            requested: false,
+        }
+    }
+
     pub fn should_request(&self, now: Instant) -> bool {
         self.next_request_at() < now
     }
@@ -1283,10 +1291,10 @@ impl UnknownTxHashPriority {
         }
     }
 
-    pub fn next_request_peer(&mut self) -> Option<PeerIndex> {
+    pub fn next_request_peer(&mut self, now: Instant) -> Option<PeerIndex> {
         if self.requested {
             if self.peers.len() > 1 {
-                self.request_time = Instant::now();
+                self.request_time = now;
                 self.peers.swap_remove(0);
                 self.peers.first().cloned()
             } else {
@@ -1322,6 +1330,46 @@ impl Ord for UnknownTxHashPriority {
 impl PartialOrd for UnknownTxHashPriority {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+mod unknown_tx_hash_priority_tests {
+    use super::*;
+
+    #[test]
+    fn retry_uses_the_callers_clock_snapshot() {
+        let initial = Instant::now();
+        let now = initial + Duration::from_secs(1);
+        let mut priority = UnknownTxHashPriority {
+            request_time: initial,
+            peers: vec![0.into(), 1.into()],
+            requested: true,
+        };
+
+        assert_eq!(priority.next_request_peer(now), Some(1.into()));
+        assert_eq!(priority.request_time, now);
+    }
+
+    #[test]
+    fn new_requests_in_a_batch_share_the_callers_clock_snapshot() {
+        let now = Instant::now();
+        let first = UnknownTxHashPriority::new(0.into(), now);
+        let second = UnknownTxHashPriority::new(1.into(), now);
+
+        assert_eq!(first.request_time, now);
+        assert_eq!(second.request_time, now);
+    }
+
+    #[test]
+    fn getheaders_pending_entry_uses_the_callers_clock_snapshot() {
+        let now = Instant::now();
+        let key = (0.into(), Byte32::zero());
+        let mut pending_get_headers = LruCache::new(GET_HEADERS_CACHE_SIZE);
+
+        ActiveChain::record_pending_getheaders_request(&mut pending_get_headers, key.clone(), now);
+
+        assert_eq!(pending_get_headers.get(&key), Some(&now));
     }
 }
 
@@ -1497,7 +1545,7 @@ impl SyncState {
                 break;
             }
 
-            if let Some(peer_index) = priority.next_request_peer() {
+            if let Some(peer_index) = priority.next_request_peer(now) {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
                 unknown_tx_hashes.push(tx_hash, priority);
             }
@@ -1507,6 +1555,7 @@ impl SyncState {
 
     pub fn add_ask_for_txs(&self, peer_index: PeerIndex, tx_hashes: Vec<Byte32>) -> Status {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
+        let now = Instant::now();
 
         for tx_hash in tx_hashes
             .into_iter()
@@ -1521,11 +1570,7 @@ impl SyncState {
                     }
                 }
                 keyed_priority_queue::Entry::Vacant(entry) => {
-                    entry.set_priority(UnknownTxHashPriority {
-                        request_time: Instant::now(),
-                        peers: vec![peer_index],
-                        requested: false,
-                    })
+                    entry.set_priority(UnknownTxHashPriority::new(peer_index, now))
                 }
             }
         }
@@ -1956,13 +2001,13 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
+        let now = Instant::now();
         if let Some(last_time) = self
             .state()
             .pending_get_headers
             .write()
             .get(&(peer, block_number_and_hash.hash()))
         {
-            let now = Instant::now();
             if last_time
                 .checked_add(GET_HEADERS_TIMEOUT)
                 .map(|deadline| now < deadline)
@@ -1980,10 +2025,11 @@ impl ActiveChain {
                 );
             }
         }
-        self.state()
-            .pending_get_headers
-            .write()
-            .put((peer, block_number_and_hash.hash()), Instant::now());
+        Self::record_pending_getheaders_request(
+            &mut self.state().pending_get_headers.write(),
+            (peer, block_number_and_hash.hash()),
+            now,
+        );
 
         debug!(
             "send_getheaders_to_peer peer={}, hash={}",
@@ -2000,6 +2046,14 @@ impl ActiveChain {
         self.shared().async_handle().spawn(async move {
             async_send_message(SupportProtocols::Sync.protocol_id(), &nc, peer, &message).await
         });
+    }
+
+    fn record_pending_getheaders_request(
+        pending_get_headers: &mut LruCache<(PeerIndex, Byte32), Instant>,
+        key: (PeerIndex, Byte32),
+        now: Instant,
+    ) {
+        pending_get_headers.put(key, now);
     }
 
     pub fn get_block_status(&self, block_hash: &Byte32) -> BlockStatus {
