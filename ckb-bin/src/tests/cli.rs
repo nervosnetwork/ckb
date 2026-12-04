@@ -139,3 +139,13 @@ fn h256_as_validator() {
     let err = err_matches.err().unwrap();
     assert_eq!(clap::error::ErrorKind::ValueValidation, err.kind());
 }
+
+#[test]
+fn assume_valid_target_rejects_short_values_before_setup() {
+    for value in ["", "a", "0", "0x", "aé", "0x00,"] {
+        let error = basic_app()
+            .try_get_matches_from([BIN_NAME, "run", "--assume-valid-target", value])
+            .unwrap_err();
+        assert_eq!(clap::error::ErrorKind::ValueValidation, error.kind());
+    }
+}
