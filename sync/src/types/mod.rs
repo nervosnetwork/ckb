@@ -1965,7 +1965,7 @@ impl ActiveChain {
         let recorded = {
             let mut pending_get_headers = self.state().pending_get_headers.write();
             let now = Instant::now();
-            Self::try_record_pending_getheaders_request(&mut pending_get_headers, key.clone(), now)
+            Self::try_record_pending_getheaders_request(&mut pending_get_headers, key, now)
         };
         if !recorded {
             debug!(
@@ -1997,14 +1997,13 @@ impl ActiveChain {
         key: (PeerIndex, Byte32),
         now: Instant,
     ) -> bool {
-        if let Some(last_time) = pending_get_headers.get(&key) {
-            if last_time
+        if let Some(last_time) = pending_get_headers.get(&key)
+            && last_time
                 .checked_add(GET_HEADERS_TIMEOUT)
                 .map(|deadline| now < deadline)
                 .unwrap_or(true)
-            {
-                return false;
-            }
+        {
+            return false;
         }
         pending_get_headers.put(key, now);
         true
