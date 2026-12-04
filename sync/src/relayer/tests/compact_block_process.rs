@@ -1276,3 +1276,139 @@ fn test_compact_block_with_missing_ancestor_is_recoverable() {
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(nc.sent_messages_len(), 2);
 }
+
+fn append_molecule_extra_field(entity: &[u8], field_count: usize, extra_field: &[u8]) -> Vec<u8> {
+    let old_total_size = u32::from_le_bytes(entity[0..4].try_into().unwrap()) as usize;
+    let new_offset_size = 4usize;
+    let new_total_size = old_total_size + new_offset_size + extra_field.len();
+    let extra_field_start = old_total_size + new_offset_size;
+
+    let mut data = Vec::with_capacity(new_total_size);
+    data.extend_from_slice(&(new_total_size as u32).to_le_bytes());
+    for index in 0..field_count {
+        let offset_index = 4 * (index + 1);
+        let offset =
+            u32::from_le_bytes(entity[offset_index..offset_index + 4].try_into().unwrap()) as usize;
+        data.extend_from_slice(&((offset + new_offset_size) as u32).to_le_bytes());
+    }
+    data.extend_from_slice(&(extra_field_start as u32).to_le_bytes());
+    data.extend_from_slice(&entity[4 * (field_count + 1)..]);
+    data.extend_from_slice(extra_field);
+    data
+}
+
+#[test]
+fn test_compact_block_received_rejects_nested_molecule_extra_fields() {
+    use ckb_network::CKBProtocolHandler;
+
+    let (_chain, mut relayer, _) = build_chain(20);
+    assert!(!relayer.shared.active_chain().is_initial_block_download());
+
+    let tip = relayer.shared.active_chain().tip_header();
+    let base_block = gen_block(&tip, relayer.shared.shared(), 0, 1, None);
+    let cellbase = base_block.transactions()[0].data();
+
+    let raw_with_extra = packed::RawTransaction::new_unchecked(
+        append_molecule_extra_field(
+            cellbase.raw().as_slice(),
+            packed::RawTransaction::FIELD_COUNT,
+            &[],
+        )
+        .into(),
+    );
+    let bad_tx = packed::Transaction::new_builder()
+        .raw(raw_with_extra)
+        .witnesses(cellbase.witnesses())
+        .build();
+    let bad_tx_prefilled = packed::IndexTransaction::new_builder()
+        .index(0u32)
+        .transaction(bad_tx)
+        .build();
+
+    let canonical_prefilled = packed::IndexTransaction::new_builder()
+        .index(0u32)
+        .transaction(cellbase)
+        .build();
+    let bad_index_tx = packed::IndexTransaction::new_unchecked(
+        append_molecule_extra_field(
+            canonical_prefilled.as_slice(),
+            packed::IndexTransaction::FIELD_COUNT,
+            &[],
+        )
+        .into(),
+    );
+
+    let cases: Vec<(&str, packed::CompactBlock)> = vec![
+        (
+            "V0 CompactBlock with RawTransaction extra field",
+            packed::CompactBlock::new_builder()
+                .header(base_block.header().data())
+                .prefilled_transactions(vec![bad_tx_prefilled.clone()])
+                .build(),
+        ),
+        (
+            "V1 CompactBlock with RawTransaction extra field",
+            packed::CompactBlockV1::new_builder()
+                .header(base_block.header().data())
+                .prefilled_transactions(vec![bad_tx_prefilled])
+                .extension(packed::Bytes::default())
+                .build()
+                .as_v0(),
+        ),
+        (
+            "V0 CompactBlock with IndexTransaction extra field",
+            packed::CompactBlock::new_builder()
+                .header(base_block.header().data())
+                .prefilled_transactions(vec![bad_index_tx])
+                .build(),
+        ),
+        (
+            "V1 CompactBlock with malformed extension bytes",
+            packed::CompactBlock::new_unchecked(
+                append_molecule_extra_field(
+                    packed::CompactBlock::new_builder()
+                        .header(base_block.header().data())
+                        .prefilled_transactions(vec![canonical_prefilled])
+                        .build()
+                        .as_slice(),
+                    packed::CompactBlock::FIELD_COUNT,
+                    &[2, 0, 0, 0, 0],
+                )
+                .into(),
+            ),
+        ),
+    ];
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for (idx, (label, cb)) in cases.into_iter().enumerate() {
+        let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let peer: PeerIndex = (200 + idx).into();
+        let msg = packed::RelayMessage::new_builder().set(cb).build();
+        rt.block_on(relayer.received(Arc::clone(&nc) as _, peer, msg.as_bytes()));
+        assert_eq!(
+            nc.banned_peers_len(),
+            1,
+            "Relayer::received must ban peer for {label}"
+        );
+    }
+
+    // Positive control: canonical V1 CompactBlock passes ingress decoding (not banned)
+    let valid_v1_block = base_block
+        .as_advanced_builder()
+        .extension(Some(packed::Bytes::default()))
+        .build();
+    let valid_v1_cb = CompactBlock::build_from_block(&valid_v1_block, &HashSet::from([0]));
+    let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let peer: PeerIndex = 300.into();
+    let msg = packed::RelayMessage::new_builder().set(valid_v1_cb).build();
+    rt.block_on(relayer.received(Arc::clone(&nc) as _, peer, msg.as_bytes()));
+    assert_eq!(
+        nc.banned_peers_len(),
+        0,
+        "Canonical V1 CompactBlock must not be banned at ingress decoding"
+    );
+}

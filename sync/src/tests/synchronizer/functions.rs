@@ -511,6 +511,7 @@ fn test_get_locator_response() {
 struct DummyNetworkContext {
     pub peers: HashMap<PeerIndex, Peer>,
     pub disconnected: Arc<Mutex<HashSet<PeerIndex>>>,
+    pub banned: Arc<Mutex<Vec<(PeerIndex, Duration, String)>>>,
 }
 
 fn mock_peer_info() -> Peer {
@@ -692,7 +693,9 @@ impl CKBProtocolContext for DummyNetworkContext {
         unimplemented!();
     }
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {}
-    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, _reason: String) {}
+    fn ban_peer(&self, peer_index: PeerIndex, duration: Duration, reason: String) {
+        self.banned.lock().push((peer_index, duration, reason));
+    }
     // Other methods
     fn protocol_id(&self) -> ProtocolId {
         ProtocolId::new(1)
@@ -707,6 +710,7 @@ fn mock_network_context(peer_num: usize) -> DummyNetworkContext {
     DummyNetworkContext {
         peers,
         disconnected: Arc::new(Mutex::new(HashSet::default())),
+        banned: Arc::new(Mutex::new(Vec::new())),
     }
 }
 
@@ -1500,4 +1504,126 @@ fn header_with_missing_ancestor_is_temporarily_invalid() {
             .get_block_status(&header.hash())
             .contains(BlockStatus::BLOCK_INVALID)
     );
+}
+
+fn append_molecule_extra_field(entity: &[u8], field_count: usize, extra_field: &[u8]) -> Vec<u8> {
+    let old_total_size = u32::from_le_bytes(entity[0..4].try_into().unwrap()) as usize;
+    let new_offset_size = 4usize;
+    let new_total_size = old_total_size + new_offset_size + extra_field.len();
+    let extra_field_start = old_total_size + new_offset_size;
+
+    let mut data = Vec::with_capacity(new_total_size);
+    data.extend_from_slice(&(new_total_size as u32).to_le_bytes());
+    for index in 0..field_count {
+        let offset_index = 4 * (index + 1);
+        let offset =
+            u32::from_le_bytes(entity[offset_index..offset_index + 4].try_into().unwrap()) as usize;
+        data.extend_from_slice(&((offset + new_offset_size) as u32).to_le_bytes());
+    }
+    data.extend_from_slice(&(extra_field_start as u32).to_le_bytes());
+    data.extend_from_slice(&entity[4 * (field_count + 1)..]);
+    data.extend_from_slice(extra_field);
+    data
+}
+
+#[test]
+fn send_block_received_rejects_nested_molecule_extra_fields() {
+    use ckb_network::CKBProtocolHandler;
+
+    let (_chain, _shared, mut synchronizer) = start_chain(None);
+
+    let canonical_tx = TransactionBuilder::default().build().data();
+    let raw_with_extra = packed::RawTransaction::new_unchecked(
+        append_molecule_extra_field(
+            canonical_tx.raw().as_slice(),
+            packed::RawTransaction::FIELD_COUNT,
+            &[],
+        )
+        .into(),
+    );
+    let bad_tx = packed::Transaction::new_builder()
+        .raw(raw_with_extra)
+        .build();
+
+    let cases: Vec<(&str, packed::SendBlock)> = vec![
+        (
+            "V0 SendBlock with RawTransaction extra field",
+            packed::SendBlock::new_builder()
+                .block(
+                    packed::Block::new_builder()
+                        .transactions(vec![bad_tx.clone()])
+                        .build(),
+                )
+                .build(),
+        ),
+        (
+            "V1 SendBlock with RawTransaction extra field",
+            packed::SendBlock::new_builder()
+                .block(
+                    packed::BlockV1::new_builder()
+                        .transactions(vec![bad_tx])
+                        .extension(packed::Bytes::default())
+                        .build()
+                        .as_v0(),
+                )
+                .build(),
+        ),
+        (
+            "V1 SendBlock with malformed extension bytes",
+            packed::SendBlock::new_builder()
+                .block(packed::Block::new_unchecked(
+                    append_molecule_extra_field(
+                        packed::Block::default().as_slice(),
+                        packed::Block::FIELD_COUNT,
+                        &[2, 0, 0, 0, 0],
+                    )
+                    .into(),
+                ))
+                .build(),
+        ),
+    ];
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for (idx, (label, send_block)) in cases.into_iter().enumerate() {
+        let nc = Arc::new(mock_network_context(10));
+        let peer: PeerIndex = idx.into();
+        let msg = packed::SyncMessage::new_builder().set(send_block).build();
+        rt.block_on(synchronizer.received(Arc::clone(&nc) as _, peer, msg.as_bytes()));
+        assert!(
+            nc.banned
+                .lock()
+                .iter()
+                .any(|(banned_peer, _, _)| *banned_peer == peer),
+            "Synchronizer::received must ban peer for {label}"
+        );
+    }
+
+    // Positive controls: canonical V0 and V1 SendBlock are not banned
+    for (idx, block) in [
+        packed::Block::new_builder()
+            .transactions(vec![canonical_tx.clone()])
+            .build(),
+        packed::BlockV1::new_builder()
+            .transactions(vec![canonical_tx])
+            .extension(packed::Bytes::default())
+            .build()
+            .as_v0(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let nc = Arc::new(mock_network_context(10));
+        let peer: PeerIndex = idx.into();
+        let send_block = packed::SendBlock::new_builder().block(block).build();
+        let msg = packed::SyncMessage::new_builder().set(send_block).build();
+        rt.block_on(synchronizer.received(Arc::clone(&nc) as _, peer, msg.as_bytes()));
+        assert!(
+            nc.banned.lock().is_empty(),
+            "Canonical SendBlock must not ban peer"
+        );
+    }
 }
