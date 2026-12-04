@@ -600,8 +600,8 @@ bitflags::bitflags! {
 #[cfg(test)]
 mod tests {
     use super::{is_identify_timeout_due, is_remote_listen_addr_allowed};
-    use p2p::multiaddr::Multiaddr;
     use ckb_systemtime::{Duration, Instant};
+    use p2p::multiaddr::Multiaddr;
 
     #[test]
     fn test_identify_timeout_boundary_uses_the_supplied_clock_snapshot() {
