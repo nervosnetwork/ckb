@@ -9,13 +9,7 @@ macro_rules! impl_serde {
             where
                 S: serde::Serializer,
             {
-                let bytes = &self.0[..];
-                let mut dst = [0u8; $bytes_size * 2 + 2];
-                dst[0] = b'0';
-                dst[1] = b'x';
-                faster_hex::hex_encode(bytes, &mut dst[2..])
-                    .map_err(|e| serde::ser::Error::custom(format!("{e}")))?;
-                serializer.serialize_str(unsafe { ::std::str::from_utf8_unchecked(&dst) })
+                faster_hex::serialize(self.0.as_slice(), serializer)
             }
         }
 

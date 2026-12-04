@@ -3,7 +3,7 @@ use super::SECP256K1;
 use super::error::Error;
 use super::pubkey::Pubkey;
 use ckb_fixed_hash::{H256, H520, h256};
-use faster_hex::hex_string;
+use faster_hex::hex_encode;
 use secp256k1::Message as SecpMessage;
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use std::fmt;
@@ -116,10 +116,14 @@ impl Signature {
 
 impl fmt::Debug for Signature {
     fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
+        let mut buf = [0u8; 130];
+        let hex = hex_encode(&self.0, &mut buf).expect("130-byte buffer fits 65-byte signature");
+        let (r, rest) = hex.split_at(64);
+        let (s, v) = rest.split_at(64);
         f.debug_struct("Signature")
-            .field("r", &hex_string(&self.0[0..32]))
-            .field("s", &hex_string(&self.0[32..64]))
-            .field("v", &hex_string(&self.0[64..65]))
+            .field("r", &r)
+            .field("s", &s)
+            .field("v", &v)
             .finish()
     }
 }
@@ -151,5 +155,27 @@ impl FromStr for Signature {
         H520::from_str(s)
             .map(Into::into)
             .map_err(|_| Error::InvalidSignature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Signature;
+
+    #[test]
+    fn debug_formats_r_s_v_as_lowercase_hex_strings() {
+        let mut raw = [0u8; 65];
+        raw[0..32].fill(0xab);
+        raw[32..64].fill(0xcd);
+        raw[64] = 0x01;
+        let sig = Signature::from_slice(&raw).unwrap();
+        assert_eq!(
+            format!("{sig:?}"),
+            format!(
+                "Signature {{ r: \"{}\", s: \"{}\", v: \"01\" }}",
+                "ab".repeat(32),
+                "cd".repeat(32),
+            )
+        );
     }
 }
