@@ -5,7 +5,6 @@ use ckb_types::{
     U256,
     core::{BlockNumber, EpochNumberWithFraction, HeaderBuilder},
     packed::Byte32,
-    prelude::Entity,
 };
 use rand::{Rng, thread_rng};
 use std::{
@@ -136,56 +135,53 @@ fn pop_ask_for_txs_retries_with_another_peer() {
 }
 
 #[test]
-fn unknown_tx_retry_uses_the_callers_clock_snapshot() {
+fn old_unknown_tx_survives_its_first_request() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let peer = PeerIndex::from(0);
+    let hash = Byte32::zero();
+    let queued_at = Instant::now() - RETRY_ASK_TX_TIMEOUT_INCREASE - Duration::from_secs(1);
+    state
+        .unknown_tx_hashes()
+        .push(hash.clone(), UnknownTxHashPriority::new(peer, queued_at));
+
+    let before = Instant::now();
+    assert_eq!(
+        state.pop_ask_for_txs().get(&peer),
+        Some(&vec![hash.clone()])
+    );
+    let queue = state.unknown_tx_hashes();
+    let priority = queue
+        .get_priority(&hash)
+        .expect("waiting for the first reply");
+    assert_eq!(priority.requesting_peer(), Some(peer));
+    assert!(priority.next_request_at() >= before + RETRY_ASK_TX_TIMEOUT_INCREASE);
+}
+
+#[test]
+fn getheaders_pending_request_respects_the_retry_boundary() {
     let initial = Instant::now();
-    let now = initial + Duration::from_secs(1);
-    let mut priority = UnknownTxHashPriority::new(0.into(), initial);
-    priority.push_peer(1.into());
-    assert_eq!(priority.next_request_peer(initial), Some(0.into()));
-
-    assert_eq!(priority.next_request_peer(now), Some(1.into()));
-    assert_eq!(
-        priority.next_request_at(),
-        now + RETRY_ASK_TX_TIMEOUT_INCREASE
-    );
-}
-
-#[test]
-fn unknown_tx_batch_entries_share_the_callers_clock_snapshot() {
-    let (sync_shared, _chain) = build_chain(0);
-    let state = sync_shared.state();
-    let now = Instant::now();
-    let first = Byte32::from_slice(&[1; 32]).expect("valid transaction hash");
-    let second = Byte32::from_slice(&[2; 32]).expect("valid transaction hash");
-
-    let _ = state.add_ask_for_txs_at(PeerIndex::from(0), vec![first.clone(), second.clone()], now);
-
-    let unknown_tx_hashes = state.unknown_tx_hashes();
-    assert_eq!(
-        unknown_tx_hashes
-            .get_priority(&first)
-            .expect("first transaction queued")
-            .next_request_at(),
-        now
-    );
-    assert_eq!(
-        unknown_tx_hashes
-            .get_priority(&second)
-            .expect("second transaction queued")
-            .next_request_at(),
-        now
-    );
-}
-
-#[test]
-fn getheaders_pending_entry_uses_the_callers_clock_snapshot() {
-    let now = Instant::now();
     let key = (PeerIndex::from(0), Byte32::zero());
     let mut pending_get_headers = lru::LruCache::new(1);
 
-    ActiveChain::record_pending_getheaders_request(&mut pending_get_headers, key.clone(), now);
+    assert!(ActiveChain::try_record_pending_getheaders_request(
+        &mut pending_get_headers,
+        key.clone(),
+        initial,
+    ));
+    assert!(!ActiveChain::try_record_pending_getheaders_request(
+        &mut pending_get_headers,
+        key.clone(),
+        initial + Duration::from_secs(15) - Duration::from_nanos(1),
+    ));
+    let retry_at = initial + Duration::from_secs(15);
+    assert!(ActiveChain::try_record_pending_getheaders_request(
+        &mut pending_get_headers,
+        key.clone(),
+        retry_at,
+    ));
 
-    assert_eq!(pending_get_headers.get(&key), Some(&now));
+    assert_eq!(pending_get_headers.get(&key), Some(&retry_at));
 }
 
 #[test]
