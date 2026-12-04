@@ -1271,7 +1271,7 @@ impl UnknownTxHashPriority {
         }
     }
 
-    fn new(peer_index: PeerIndex, request_time: Instant) -> Self {
+    pub(crate) fn new(peer_index: PeerIndex, request_time: Instant) -> Self {
         Self {
             request_time,
             peers: vec![peer_index],
@@ -1330,46 +1330,6 @@ impl Ord for UnknownTxHashPriority {
 impl PartialOrd for UnknownTxHashPriority {
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-#[cfg(test)]
-mod unknown_tx_hash_priority_tests {
-    use super::*;
-
-    #[test]
-    fn retry_uses_the_callers_clock_snapshot() {
-        let initial = Instant::now();
-        let now = initial + Duration::from_secs(1);
-        let mut priority = UnknownTxHashPriority {
-            request_time: initial,
-            peers: vec![0.into(), 1.into()],
-            requested: true,
-        };
-
-        assert_eq!(priority.next_request_peer(now), Some(1.into()));
-        assert_eq!(priority.request_time, now);
-    }
-
-    #[test]
-    fn new_requests_in_a_batch_share_the_callers_clock_snapshot() {
-        let now = Instant::now();
-        let first = UnknownTxHashPriority::new(0.into(), now);
-        let second = UnknownTxHashPriority::new(1.into(), now);
-
-        assert_eq!(first.request_time, now);
-        assert_eq!(second.request_time, now);
-    }
-
-    #[test]
-    fn getheaders_pending_entry_uses_the_callers_clock_snapshot() {
-        let now = Instant::now();
-        let key = (0.into(), Byte32::zero());
-        let mut pending_get_headers = LruCache::new(GET_HEADERS_CACHE_SIZE);
-
-        ActiveChain::record_pending_getheaders_request(&mut pending_get_headers, key.clone(), now);
-
-        assert_eq!(pending_get_headers.get(&key), Some(&now));
     }
 }
 
@@ -1554,8 +1514,16 @@ impl SyncState {
     }
 
     pub fn add_ask_for_txs(&self, peer_index: PeerIndex, tx_hashes: Vec<Byte32>) -> Status {
+        self.add_ask_for_txs_at(peer_index, tx_hashes, Instant::now())
+    }
+
+    pub(crate) fn add_ask_for_txs_at(
+        &self,
+        peer_index: PeerIndex,
+        tx_hashes: Vec<Byte32>,
+        now: Instant,
+    ) -> Status {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
-        let now = Instant::now();
 
         for tx_hash in tx_hashes
             .into_iter()
@@ -2048,7 +2016,7 @@ impl ActiveChain {
         });
     }
 
-    fn record_pending_getheaders_request(
+    pub(crate) fn record_pending_getheaders_request(
         pending_get_headers: &mut LruCache<(PeerIndex, Byte32), Instant>,
         key: (PeerIndex, Byte32),
         now: Instant,
