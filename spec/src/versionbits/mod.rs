@@ -142,7 +142,7 @@ pub struct Deployment {
 
 /// Signal state cache
 ///
-/// Persistent signal state cache, mmap-based cacache
+/// Persistent signal state cache backed by cacache
 #[derive(Clone, Debug)]
 pub struct Cache {
     path: PathBuf,
