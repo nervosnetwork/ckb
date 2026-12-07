@@ -3,6 +3,16 @@ use p2p::{bytes::Bytes, multiaddr::Multiaddr};
 
 use ckb_types::{packed, prelude::*};
 
+fn pack_address(addr: Multiaddr) -> packed::Address {
+    packed::Address::new_builder()
+        .bytes(
+            packed::Bytes::new_builder()
+                .set(addr.to_vec().into_iter().map(Into::into).collect())
+                .build(),
+        )
+        .build()
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IdentifyMessage<'a> {
     pub(crate) listen_addrs: Vec<Multiaddr>,
@@ -23,43 +33,43 @@ impl<'a> IdentifyMessage<'a> {
         }
     }
 
-    pub(crate) fn encode(self) -> Bytes {
+    pub(crate) fn encode_within_limit(self, max_frame_length: usize) -> Result<Bytes, usize> {
         let identify = packed::Bytes::new_builder()
             .set(self.identify.iter().copied().map(Into::into).collect())
             .build();
-        let observed_addr = packed::Address::new_builder()
-            .bytes(
-                packed::Bytes::new_builder()
-                    .set(
-                        self.observed_addr
-                            .to_vec()
-                            .into_iter()
-                            .map(Into::into)
-                            .collect(),
-                    )
-                    .build(),
-            )
-            .build();
-        let mut listen_addrs = Vec::with_capacity(self.listen_addrs.len());
-        for addr in self.listen_addrs {
-            listen_addrs.push(
-                packed::Address::new_builder()
-                    .bytes(
-                        packed::Bytes::new_builder()
-                            .set(addr.to_vec().into_iter().map(Into::into).collect())
-                            .build(),
-                    )
-                    .build(),
-            )
-        }
-        let listen_addrs = packed::AddressVec::new_builder().set(listen_addrs).build();
+        let observed_addr = pack_address(self.observed_addr);
 
-        packed::IdentifyMessage::new_builder()
-            .listen_addrs(listen_addrs)
+        let builder = packed::IdentifyMessage::new_builder()
             .observed_addr(observed_addr)
-            .identify(identify)
+            .identify(identify);
+        let min_len = builder.expected_length();
+        if min_len > max_frame_length {
+            return Err(min_len);
+        }
+        let base_overhead = min_len - packed::AddressVec::default().as_slice().len();
+
+        let candidate_count = self.listen_addrs.len();
+        let mut listen_addrs = packed::AddressVec::new_builder();
+        let mut included = 0usize;
+        for addr in self.listen_addrs {
+            let candidate = listen_addrs.clone().push(pack_address(addr));
+            if base_overhead.saturating_add(candidate.expected_length()) <= max_frame_length {
+                listen_addrs = candidate;
+                included += 1;
+            }
+        }
+        if included < candidate_count {
+            warn!(
+                "IdentifyMessage omitted {} listen_addrs to stay within {}-byte frame limit",
+                candidate_count - included,
+                max_frame_length
+            );
+        }
+
+        Ok(builder
+            .listen_addrs(listen_addrs.build())
             .build()
-            .as_bytes()
+            .as_bytes())
     }
 
     pub(crate) fn decode(data: &'a [u8]) -> Option<Self> {
