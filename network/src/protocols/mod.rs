@@ -105,6 +105,15 @@ pub(crate) fn is_globally_reachable_unicast(ip: IpAddr) -> bool {
     }
 }
 
+/// Maximum length of a DNS hostname in a TLS SNI / `/tls/<domain>` component:
+/// 253 ASCII bytes in dot-separated form without a trailing dot (255 wire octets
+/// per RFC 1035 §2.3.4 minus the leading label length and trailing null root).
+///
+/// References:
+/// - <https://datatracker.ietf.org/doc/html/rfc1035#section-2.3.4>
+/// - <https://datatracker.ietf.org/doc/html/rfc6066#section-3>
+const MAX_TLS_DOMAIN_LEN: usize = 253;
+
 fn check_ip_tcp_tail<'a>(
     ip: IpAddr,
     mut iter: impl Iterator<Item = Protocol<'a>>,
@@ -118,7 +127,9 @@ fn check_ip_tcp_tail<'a>(
     for proto in iter {
         match proto {
             Protocol::P2P(_) if !has_p2p => has_p2p = true,
-            Protocol::Tls(_) if !has_tls => has_tls = true,
+            Protocol::Tls(domain) if !has_tls && domain.len() <= MAX_TLS_DOMAIN_LEN => {
+                has_tls = true
+            }
             Protocol::Ws | Protocol::Wss if !has_ws => has_ws = true,
             _ => return false,
         }

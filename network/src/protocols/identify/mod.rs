@@ -34,11 +34,13 @@ const MAX_ADDRS: usize = 10;
 /// Whether an address that a remote peer says it observed for us may be recorded.
 ///
 /// Observed addresses are mixed into the listen addresses this node advertises (Identify and
-/// HolePunching), so only IP addresses passing `is_allowed_remote_addr` are kept: no DNS
-/// component, and with `global_ip_only` a globally reachable IP (an IPv4-mapped IPv6 address
-/// is checked as the IPv4 address it maps to).
+/// HolePunching), so only IP addresses passing `is_allowed_remote_addr` without peer-supplied
+/// `/tls` components are kept: no DNS component, no `/tls/<domain>`, and with `global_ip_only`
+/// a globally reachable IP (an IPv4-mapped IPv6 address is checked as the IPv4 address it maps to).
 fn is_observed_addr_allowed(addr: &Multiaddr, global_ip_only: bool) -> bool {
-    multiaddr_to_socketaddr(addr).is_some() && is_allowed_remote_addr(addr, global_ip_only)
+    multiaddr_to_socketaddr(addr).is_some()
+        && !addr.iter().any(|proto| matches!(proto, Protocol::Tls(_)))
+        && is_allowed_remote_addr(addr, global_ip_only)
 }
 
 /// The misbehavior to report to underlying peer storage
@@ -227,11 +229,24 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
         };
 
         let identify = self.callback.identify();
-        let data = IdentifyMessage::new(listen_addrs, session.address.clone(), identify).encode();
-        let _ = context
-            .quick_send_message(data)
-            .await
-            .map_err(|err| error!("IdentifyProtocol quick_send_message, error: {:?}", err));
+        let max_frame_length = SupportProtocols::Identify.max_frame_length();
+        match IdentifyMessage::new(listen_addrs, session.address.clone(), identify)
+            .encode_within_limit(max_frame_length)
+        {
+            Ok(data) => {
+                let _ = context
+                    .quick_send_message(data)
+                    .await
+                    .map_err(|err| error!("IdentifyProtocol quick_send_message, error: {:?}", err));
+            }
+            Err(encoded_len) => {
+                error!(
+                    "IdentifyProtocol base message ({} bytes) exceeds {}-byte frame limit, session: {:?}",
+                    encoded_len, max_frame_length, session
+                );
+                let _ = context.disconnect(session.id).await;
+            }
+        }
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
