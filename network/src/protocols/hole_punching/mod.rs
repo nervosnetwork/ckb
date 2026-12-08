@@ -260,11 +260,21 @@ impl ServiceProtocol for HolePunching {
     }
 
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, version: &str) {
-        self.network_state.with_peer_registry_mut(|reg| {
-            reg.get_peer_mut(context.session.id).map(|peer| {
+        let is_registered = self.network_state.with_peer_registry_mut(|reg| {
+            if let Some(peer) = reg.get_peer_mut(context.session.id) {
                 peer.protocols.insert(context.proto_id, version.to_owned());
-            })
+                true
+            } else {
+                false
+            }
         });
+        if !is_registered {
+            debug!(
+                "Disconnect unregistered session {:?} attempting to open hole punching protocol",
+                context.session.id
+            );
+            let _ = context.disconnect(context.session.id).await;
+        }
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
@@ -275,6 +285,16 @@ impl ServiceProtocol for HolePunching {
     async fn received(&mut self, context: ProtocolContextMutRef<'_>, data: bytes::Bytes) {
         let session_id = context.session.id;
         trace!("HolePunching.received session={}", session_id);
+        if self
+            .network_state
+            .with_peer_registry(|reg| reg.get_peer(session_id).is_none())
+        {
+            debug!(
+                "Ignore hole punching message from unregistered session {:?}",
+                session_id
+            );
+            return;
+        }
 
         let msg = match packed::HolePunchingMessageReader::from_slice(&data) {
             Ok(msg) => msg.to_enum(),

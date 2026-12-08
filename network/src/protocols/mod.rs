@@ -23,6 +23,7 @@ use p2p::{
     traits::ServiceProtocol,
 };
 use std::{
+    collections::HashSet,
     io,
     net::IpAddr,
     pin::Pin,
@@ -447,6 +448,7 @@ impl CKBProtocol {
                     proto_id: self.id,
                     network_state: Arc::clone(&self.network_state),
                     handler: self.handler,
+                    connected_sessions: HashSet::new(),
                 }))
             })
             .build()
@@ -457,6 +459,7 @@ struct CKBHandler {
     proto_id: ProtocolId,
     network_state: Arc<NetworkState>,
     handler: Box<dyn CKBProtocolHandler>,
+    connected_sessions: HashSet<SessionId>,
 }
 
 // Just proxy to inner handler, this struct exists for convenient unit test.
@@ -473,11 +476,22 @@ impl ServiceProtocol for CKBHandler {
     }
 
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, version: &str) {
-        self.network_state.with_peer_registry_mut(|reg| {
+        let is_registered = self.network_state.with_peer_registry_mut(|reg| {
             if let Some(peer) = reg.get_peer_mut(context.session.id) {
                 peer.protocols.insert(self.proto_id, version.to_owned());
+                true
+            } else {
+                false
             }
         });
+        if !is_registered {
+            debug!(
+                "Disconnect unregistered session {:?} attempting to open protocol {}",
+                context.session.id, self.proto_id
+            );
+            let _ = context.disconnect(context.session.id).await;
+            return;
+        }
 
         if !self.network_state.is_active() {
             return;
@@ -490,6 +504,7 @@ impl ServiceProtocol for CKBHandler {
             async_p2p_control: context.control().to_owned(),
         };
         let peer_index = context.session.id;
+        self.connected_sessions.insert(peer_index);
 
         self.handler
             .connected(Arc::new(nc), peer_index, version)
@@ -503,7 +518,8 @@ impl ServiceProtocol for CKBHandler {
             }
         });
 
-        if !self.network_state.is_active() {
+        let was_connected = self.connected_sessions.remove(&context.session.id);
+        if !self.network_state.is_active() || !was_connected {
             return;
         }
 
@@ -519,6 +535,17 @@ impl ServiceProtocol for CKBHandler {
 
     async fn received(&mut self, context: ProtocolContextMutRef<'_>, data: Bytes) {
         if !self.network_state.is_active() {
+            return;
+        }
+        if !self.connected_sessions.contains(&context.session.id)
+            || self
+                .network_state
+                .with_peer_registry(|reg| reg.get_peer(context.session.id).is_none())
+        {
+            debug!(
+                "Ignore protocol {} message from unregistered session {:?}",
+                self.proto_id, context.session.id
+            );
             return;
         }
 

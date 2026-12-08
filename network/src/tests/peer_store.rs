@@ -202,6 +202,42 @@ fn test_attempt_ban() {
 }
 
 #[test]
+fn test_fetch_addrs_to_feeler_skips_banned_addrs() {
+    let _faketime_guard = ckb_systemtime::faketime();
+    _faketime_guard.set_faketime(1);
+
+    let mut peer_store: PeerStore = Default::default();
+    let banned_addr: Multiaddr = format!(
+        "/ip4/203.0.113.10/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    let allowed_addr: Multiaddr = format!(
+        "/ip4/203.0.113.11/tcp/8115/p2p/{}",
+        PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    peer_store
+        .add_addr(banned_addr.clone(), Flags::COMPATIBILITY)
+        .unwrap();
+    peer_store
+        .add_addr(allowed_addr.clone(), Flags::COMPATIBILITY)
+        .unwrap();
+
+    // Advance past the 1-minute tried cooldown so both addresses are eligible.
+    _faketime_guard.set_faketime(120_000);
+    assert_eq!(peer_store.fetch_addrs_to_feeler(5, |_| true).len(), 2);
+
+    // Ban one address via subnet/IP; fetch_addrs_to_feeler must exclude it.
+    peer_store.ban_addr(&banned_addr, 60_000, "banned feeler target".into());
+    let fetched = peer_store.fetch_addrs_to_feeler(5, |_| true);
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].addr, allowed_addr);
+}
+
+#[test]
 fn test_fetch_addrs_to_attempt() {
     let _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(1);
