@@ -1479,9 +1479,17 @@ impl SyncState {
     }
 
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
+        self.pop_ask_for_txs_at(Instant::now, || None)
+    }
+
+    pub(crate) fn pop_ask_for_txs_at(
+        &self,
+        clock: impl FnOnce() -> Instant,
+        connected: impl FnOnce() -> Option<HashSet<PeerIndex>>,
+    ) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
-        let now = Instant::now();
+        let now = clock();
 
         if !unknown_tx_hashes
             .peek()
@@ -1491,16 +1499,32 @@ impl SyncState {
             return result;
         }
 
+        // Snapshot RelayV3 peers after locking the queue, so a newly enqueued
+        // hash cannot be compared against an older peer snapshot.
+        let connected = connected();
+        let mut requested = Vec::new();
         while let Some((tx_hash, mut priority)) = unknown_tx_hashes.pop() {
             if !priority.should_request(now) {
                 unknown_tx_hashes.push(tx_hash, priority);
                 break;
             }
 
+            if let Some(connected) = &connected {
+                // Keep the previous request target until next_request_peer removes it.
+                let previous_peer = priority.requesting_peer();
+                priority
+                    .peers
+                    .retain(|peer| Some(*peer) == previous_peer || connected.contains(peer));
+            }
             if let Some(peer_index) = priority.next_request_peer() {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
-                unknown_tx_hashes.push(tx_hash, priority);
+                requested.push((tx_hash, priority));
             }
+        }
+        let request_time = Instant::now().max(now);
+        for (tx_hash, mut priority) in requested {
+            priority.request_time = request_time;
+            unknown_tx_hashes.push(tx_hash, priority);
         }
         result
     }

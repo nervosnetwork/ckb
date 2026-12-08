@@ -1,3 +1,4 @@
+mod ask_for_txs;
 mod block_proposal_process;
 mod block_transactions_process;
 mod block_transactions_verifier;
