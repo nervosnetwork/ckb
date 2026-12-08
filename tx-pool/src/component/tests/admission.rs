@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{TxEntry, callback::Callbacks, error::Reject};
 use ckb_types::{
-    core::{Capacity, DepType, FeeRate, cell::CellMeta},
+    core::{Capacity, DepType, FeeRate, cell::CellMeta, error::OutPointError},
     packed::{CellDep, OutPoint},
     prelude::*,
 };
@@ -38,6 +38,45 @@ fn funding() -> TxEntry {
         Capacity::shannons(1_000_000_000),
         100,
     )
+}
+
+#[tokio::test]
+async fn rbf_rejects_inputs_and_deps_from_replaced_producers() {
+    let service = service();
+    let funding = funding();
+    let original = entry(80, &[], 100, 1);
+    let funding_hash = funding.transaction().hash();
+    let original_hash = original.transaction().hash();
+    let input_candidate = TxEntry::dummy_resolve(
+        build_tx(vec![(&funding_hash, 80), (&original_hash, 0)], 1),
+        1,
+        Capacity::shannons(10_000),
+        100,
+    );
+    let dep_candidate = TxEntry::dummy_resolve(
+        build_tx_with_dep(vec![(&funding_hash, 80)], vec![(&original_hash, 0)], 1),
+        1,
+        Capacity::shannons(10_000),
+        100,
+    );
+
+    let mut pool = service.tx_pool.write().await;
+    pool.config.min_rbf_rate = FeeRate::from_u64(1);
+    pool.add_pending(funding).unwrap();
+    pool.add_pending(original.clone()).unwrap();
+    let removed = HashSet::from([original.proposal_short_id()]);
+
+    for candidate in [&input_candidate, &dep_candidate] {
+        assert!(matches!(
+            pool.check_rbf(pool.snapshot(), candidate),
+            Err(Reject::RBFRejected(_))
+        ));
+        assert!(matches!(
+            pool.check_rtx_from_pool(&candidate.rtx, &removed),
+            Err(Reject::Resolve(OutPointError::Dead(_)))
+        ));
+    }
+    assert!(pool.pool_map.get(&original.proposal_short_id()).is_some());
 }
 
 #[tokio::test]
@@ -382,7 +421,17 @@ async fn submission_rechecks_backing_changed_during_verification_at_the_same_tip
             .collect::<HashSet<_>>();
         let (result, snapshot) = service.submit_entry(tip.clone(), candidate).await;
         assert_eq!(snapshot.tip_hash(), tip);
-        assert!(matches!(result, Err(Reject::Resolve(_))));
+        if spent {
+            assert!(matches!(
+                result,
+                Err(Reject::Resolve(OutPointError::Dead(_)))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Reject::Resolve(OutPointError::Unknown(_)))
+            ));
+        }
         let pool = service.tx_pool.read().await;
         assert_eq!(
             pool.pool_map

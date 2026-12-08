@@ -41,6 +41,10 @@ impl<'a> PoolCell<'a> {
             Membership::Live => spender.is_some(),
             Membership::IgnoreSpenders => false,
             Membership::AfterRemoval(removed) => {
+                // A replaced producer is still present in pool_map until admission commits.
+                // Its outputs must not appear live in this virtual post-removal view.
+                // RBF preflight rejects candidates using inputs or deps from that producer,
+                // so classify them as dead rather than parking them as missing parents.
                 spender.is_some_and(|id| !removed.contains(id))
                     || self
                         .pool_map
