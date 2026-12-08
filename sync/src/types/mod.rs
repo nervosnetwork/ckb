@@ -1506,7 +1506,7 @@ impl SyncState {
                 break;
             }
 
-            if let Some(peer_index) = priority.next_request_peer(now) {
+            if let Some(peer_index) = priority.next_request_peer() {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
                 unknown_tx_hashes.push(tx_hash, priority);
             }
