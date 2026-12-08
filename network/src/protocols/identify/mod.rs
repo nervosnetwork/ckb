@@ -824,10 +824,13 @@ mod clock_integration_tests {
             })
             .await
             .expect("identify protocol did not connect");
-            clock.advance(Duration::from_secs(8) - Duration::from_nanos(1));
             let previous_reads = reads.load(Ordering::SeqCst);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while reads.load(Ordering::SeqCst) == previous_reads {
+            clock.advance(Duration::from_secs(8) - Duration::from_nanos(1));
+            // A read can be in flight when the clock advances. Waiting for three
+            // subsequent reads ensures a notify at the new time has completed:
+            // protocol callbacks run serially, so the next read follows it.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while reads.load(Ordering::SeqCst) - previous_reads < 3 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
