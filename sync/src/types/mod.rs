@@ -24,7 +24,7 @@ use ckb_shared::{
     types::{HeaderIndex, HeaderIndexView, SHRINK_THRESHOLD},
 };
 use ckb_store::{ChainDB, ChainStore};
-use ckb_systemtime::unix_time_as_millis;
+use ckb_systemtime::{Instant, unix_time_as_millis};
 use ckb_traits::{HeaderFields, HeaderFieldsProvider};
 use ckb_tx_pool::service::TxVerificationResult;
 use ckb_types::BlockNumberAndHash;
@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{cmp, fmt, iter};
 
 const GET_HEADERS_CACHE_SIZE: usize = 10000;
@@ -1001,6 +1001,24 @@ impl SyncShared {
         sync_config: SyncConfig,
         tx_relay_receiver: Receiver<TxVerificationResult>,
     ) -> SyncShared {
+        Self::new_with_mono_clock(
+            shared,
+            sync_config,
+            tx_relay_receiver,
+            Arc::new(ckb_systemtime::SystemMonoClock),
+        )
+    }
+
+    /// Create a SyncShared using `mono_clock` for timeout-driven P2P state.
+    ///
+    /// Production callers should use [`Self::new`]. This constructor seam is
+    /// for deterministic tests and simulation.
+    pub fn new_with_mono_clock(
+        shared: Shared,
+        sync_config: SyncConfig,
+        tx_relay_receiver: Receiver<TxVerificationResult>,
+        mono_clock: ckb_systemtime::SharedMonoClock,
+    ) -> SyncShared {
         let (total_difficulty, header) = {
             let snapshot = shared.snapshot();
             (
@@ -1018,6 +1036,7 @@ impl SyncShared {
             shared_best_header,
             tx_filter: Mutex::new(TtlFilter::default()),
             unknown_tx_hashes: Mutex::new(KeyedPriorityQueue::new()),
+            mono_clock,
             peers: Peers::default(),
             pending_get_block_proposals: DashMap::new(),
             pending_compact_blocks: tokio::sync::Mutex::new(HashMap::default()),
@@ -1292,16 +1311,20 @@ impl UnknownTxHashPriority {
     }
 
     pub fn next_request_peer(&mut self) -> Option<PeerIndex> {
+        self.next_request_peer_at(Instant::now())
+    }
+
+    fn next_request_peer_at(&mut self, now: Instant) -> Option<PeerIndex> {
         if self.requested {
             if self.peers.len() > 1 {
-                self.request_time = Instant::now();
+                self.request_time = now;
                 self.peers.swap_remove(0);
                 self.peers.first().cloned()
             } else {
                 None
             }
         } else {
-            self.request_time = Instant::now();
+            self.request_time = now;
             self.requested = true;
             self.peers.first().cloned()
         }
@@ -1341,6 +1364,7 @@ pub struct SyncState {
 
     // The priority is ordering by timestamp (reversed), means do not ask the tx before this timestamp (timeout).
     unknown_tx_hashes: Mutex<KeyedPriorityQueue<Byte32, UnknownTxHashPriority>>,
+    mono_clock: ckb_systemtime::SharedMonoClock,
 
     /* Status relevant to peers */
     peers: Peers,
@@ -1490,7 +1514,7 @@ impl SyncState {
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
-        let now = Instant::now();
+        let now = self.mono_clock.now();
 
         if !unknown_tx_hashes
             .peek()
@@ -1506,7 +1530,7 @@ impl SyncState {
                 break;
             }
 
-            if let Some(peer_index) = priority.next_request_peer() {
+            if let Some(peer_index) = priority.next_request_peer_at(self.mono_clock.now()) {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
                 unknown_tx_hashes.push(tx_hash, priority);
             }
@@ -1529,9 +1553,9 @@ impl SyncState {
                         entry.set_priority(priority);
                     }
                 }
-                keyed_priority_queue::Entry::Vacant(entry) => {
-                    entry.set_priority(UnknownTxHashPriority::new(peer_index, Instant::now()))
-                }
+                keyed_priority_queue::Entry::Vacant(entry) => entry.set_priority(
+                    UnknownTxHashPriority::new(peer_index, self.mono_clock.now()),
+                ),
             }
         }
 
@@ -1961,12 +1985,7 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        let key = (peer, block_number_and_hash.hash());
-        let recorded = {
-            let mut pending_get_headers = self.state().pending_get_headers.write();
-            let now = Instant::now();
-            Self::try_record_pending_getheaders_request(&mut pending_get_headers, key, now)
-        };
+        let recorded = self.try_record_getheaders_request((peer, block_number_and_hash.hash()));
         if !recorded {
             debug!(
                 "Last get_headers request to peer {} is less than {:?}; Ignore it.",
@@ -1992,11 +2011,9 @@ impl ActiveChain {
         });
     }
 
-    pub(crate) fn try_record_pending_getheaders_request(
-        pending_get_headers: &mut LruCache<(PeerIndex, Byte32), Instant>,
-        key: (PeerIndex, Byte32),
-        now: Instant,
-    ) -> bool {
+    pub(crate) fn try_record_getheaders_request(&self, key: (PeerIndex, Byte32)) -> bool {
+        let mut pending_get_headers = self.state().pending_get_headers.write();
+        let now = self.state().mono_clock.now();
         if let Some(last_time) = pending_get_headers.get(&key)
             && last_time
                 .checked_add(GET_HEADERS_TIMEOUT)

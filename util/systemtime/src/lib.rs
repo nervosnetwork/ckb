@@ -1,5 +1,6 @@
 //! ckb_systemtime provide real system timestamp, and faketime when `enable_faketime` feature is enabled.
 mod test_faketime;
+mod test_monotonic;
 mod test_realtime;
 
 #[cfg(feature = "enable_faketime")]
@@ -8,6 +9,78 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub use std::time::{Duration, Instant, SystemTime};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub use web_time::{Duration, Instant, SystemTime};
+
+use std::sync::{Arc, Mutex};
+
+/// Source of monotonic time used by timeout-driven state machines.
+///
+/// This is deliberately separate from [`unix_time_as_millis`]: the latter is
+/// wall-clock time and can be controlled by the existing `faketime` test
+/// support, while protocol timeouts must use a monotonic clock.
+pub trait MonoClock: Send + Sync + 'static {
+    /// Return the current monotonic instant.
+    fn now(&self) -> Instant;
+}
+
+/// Shared monotonic clock handle used at P2P state-machine boundaries.
+pub type SharedMonoClock = Arc<dyn MonoClock>;
+
+/// The production monotonic clock.
+#[derive(Default)]
+pub struct SystemMonoClock;
+
+impl MonoClock for SystemMonoClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// A monotonic clock whose time advances only when requested by the caller.
+///
+/// It is intended for deterministic tests and simulation. It has no effect on
+/// [`unix_time_as_millis`] or the `faketime` facility.
+#[derive(Clone)]
+pub struct ManualMonoClock {
+    now: Arc<Mutex<Instant>>,
+}
+
+impl ManualMonoClock {
+    /// Create a manual clock starting at the current monotonic instant.
+    pub fn new() -> Self {
+        Self::with_now(Instant::now())
+    }
+
+    /// Create a manual clock starting at `now`.
+    pub fn with_now(now: Instant) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(now)),
+        }
+    }
+
+    /// Move the clock forward by `duration`.
+    pub fn advance(&self, duration: Duration) {
+        let mut now = self
+            .now
+            .lock()
+            .expect("manual monotonic clock lock poisoned");
+        *now += duration;
+    }
+}
+
+impl Default for ManualMonoClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonoClock for ManualMonoClock {
+    fn now(&self) -> Instant {
+        *self
+            .now
+            .lock()
+            .expect("manual monotonic clock lock poisoned")
+    }
+}
 
 // Store faketime timestamp here
 #[cfg(feature = "enable_faketime")]

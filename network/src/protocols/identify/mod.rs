@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ckb_logger::{debug, error, trace, warn};
-use ckb_systemtime::{Duration, Instant};
+use ckb_systemtime::{Duration, Instant, SharedMonoClock, SystemMonoClock};
 use p2p::{
     SessionId, async_trait,
     bytes::Bytes,
@@ -105,6 +105,7 @@ pub struct IdentifyProtocol<T> {
     callback: T,
     remote_infos: HashMap<SessionId, RemoteInfo>,
     global_ip_only: bool,
+    mono_clock: SharedMonoClock,
 }
 
 impl<T: Callback> IdentifyProtocol<T> {
@@ -113,7 +114,18 @@ impl<T: Callback> IdentifyProtocol<T> {
             callback,
             remote_infos: HashMap::default(),
             global_ip_only: true,
+            mono_clock: Arc::new(SystemMonoClock),
         }
+    }
+
+    /// Use `mono_clock` for identify timeout bookkeeping.
+    ///
+    /// Production callers should use [`Self::new`]. This constructor seam is
+    /// for deterministic tests and simulation.
+    #[allow(dead_code)]
+    pub(crate) fn with_mono_clock(mut self, mono_clock: SharedMonoClock) -> Self {
+        self.mono_clock = mono_clock;
+        self
     }
 
     #[cfg(test)]
@@ -192,10 +204,10 @@ pub(crate) struct RemoteInfo {
 }
 
 impl RemoteInfo {
-    fn new(session: SessionContext, timeout: Duration) -> RemoteInfo {
+    fn new(session: SessionContext, timeout: Duration, connected_at: Instant) -> RemoteInfo {
         RemoteInfo {
             session,
-            connected_at: Instant::now(),
+            connected_at,
             timeout,
             has_received: false,
         }
@@ -221,7 +233,11 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, version: &str) {
         let session = context.session;
         debug!("IdentifyProtocol connected, session: {:?}", session);
-        let remote_info = RemoteInfo::new(session.clone(), Duration::from_secs(DEFAULT_TIMEOUT));
+        let remote_info = RemoteInfo::new(
+            session.clone(),
+            Duration::from_secs(DEFAULT_TIMEOUT),
+            self.mono_clock.now(),
+        );
         self.remote_infos.insert(session.id, remote_info);
         let listen_addrs = if self.callback.register(&context, version) {
             Vec::new()
@@ -330,7 +346,7 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
         // Check each peer's deadline against the same clock snapshot.
-        let now = Instant::now();
+        let now = self.mono_clock.now();
         for (session_id, info) in &self.remote_infos {
             if is_identify_timeout_due(info.has_received, info.connected_at, info.timeout, now) {
                 let misbehave_result = self.callback.misbehave(&info.session, Misbehavior::Timeout);
@@ -600,31 +616,40 @@ bitflags::bitflags! {
 #[cfg(test)]
 mod tests {
     use super::{is_identify_timeout_due, is_remote_listen_addr_allowed};
-    use ckb_systemtime::{Duration, Instant};
+    use ckb_systemtime::{Duration, ManualMonoClock, MonoClock};
     use p2p::multiaddr::Multiaddr;
 
     #[test]
-    fn test_identify_timeout_boundary_uses_the_supplied_clock_snapshot() {
-        let connected_at = Instant::now();
+    fn test_identify_timeout_boundary_uses_manual_clock() {
+        let clock = ManualMonoClock::new();
+        let connected_at = clock.now();
         let timeout = Duration::from_secs(8);
 
         assert!(!is_identify_timeout_due(
             false,
             connected_at,
             timeout,
-            connected_at + timeout - Duration::from_nanos(1)
+            clock.now(),
         ));
+        clock.advance(timeout - Duration::from_nanos(1));
+        assert!(!is_identify_timeout_due(
+            false,
+            connected_at,
+            timeout,
+            clock.now(),
+        ));
+        clock.advance(Duration::from_nanos(1));
         assert!(is_identify_timeout_due(
             false,
             connected_at,
             timeout,
-            connected_at + timeout
+            clock.now(),
         ));
         assert!(!is_identify_timeout_due(
             true,
             connected_at,
             timeout,
-            connected_at + timeout
+            clock.now(),
         ));
     }
 
@@ -673,5 +698,152 @@ mod tests {
 
         assert!(is_remote_listen_addr_allowed(&onion_addr, true));
         assert!(is_remote_listen_addr_allowed(&onion_addr, false));
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod clock_integration_tests {
+    use super::{Callback, IdentifyProtocol, MisbehaveResult, Misbehavior};
+    use ckb_systemtime::{Duration, Instant, ManualMonoClock, MonoClock};
+    use p2p::{
+        SessionId, async_trait,
+        builder::{MetaBuilder, ServiceBuilder},
+        context::{ProtocolContextMutRef, SessionContext},
+        multiaddr::Multiaddr,
+        secio::NoopKeyProvider,
+        service::{ProtocolHandle, TargetProtocol},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    struct CountingClock {
+        clock: ManualMonoClock,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl MonoClock for CountingClock {
+        fn now(&self) -> Instant {
+            let now = self.clock.now();
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            now
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestCallback {
+        connected: mpsc::Sender<()>,
+        timed_out: mpsc::Sender<()>,
+    }
+
+    #[async_trait]
+    impl Callback for TestCallback {
+        fn register(&self, _: &ProtocolContextMutRef, _: &str) -> bool {
+            self.connected.send(()).unwrap();
+            true
+        }
+        fn unregister(&self, _: &ProtocolContextMutRef) {}
+        async fn received_identify(
+            &mut self,
+            _: &mut ProtocolContextMutRef<'_>,
+            _: &[u8],
+        ) -> MisbehaveResult {
+            MisbehaveResult::Continue
+        }
+        fn identify(&mut self) -> &[u8] {
+            &[]
+        }
+        fn local_listen_addrs(&mut self) -> Vec<Multiaddr> {
+            Vec::new()
+        }
+        fn add_remote_listen_addrs(&mut self, _: &SessionContext, _: Vec<Multiaddr>) {}
+        fn add_observed_addr(&mut self, _: Multiaddr, _: SessionId) -> MisbehaveResult {
+            MisbehaveResult::Continue
+        }
+        fn misbehave(&mut self, _: &SessionContext, kind: Misbehavior) -> MisbehaveResult {
+            if matches!(kind, Misbehavior::Timeout) {
+                self.timed_out.send(()).unwrap();
+            }
+            MisbehaveResult::Continue
+        }
+    }
+
+    #[test]
+    fn identify_connected_and_notify_use_injected_clock() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let clock = ManualMonoClock::new();
+            let reads = Arc::new(AtomicUsize::new(0));
+            clock.advance(Duration::from_secs(100));
+            let (connected_tx, connected_rx) = mpsc::channel();
+            let (timeout_tx, timeout_rx) = mpsc::channel();
+            let callback = TestCallback {
+                connected: connected_tx,
+                timed_out: timeout_tx,
+            };
+            let meta = MetaBuilder::new()
+                .service_handle(|| {
+                    ProtocolHandle::Callback(Box::new(
+                        IdentifyProtocol::new(callback).with_mono_clock(Arc::new(CountingClock {
+                            clock: clock.clone(),
+                            reads: Arc::clone(&reads),
+                        })),
+                    ))
+                })
+                .build();
+            let mut server = ServiceBuilder::<NoopKeyProvider>::default()
+                .insert_protocol(meta)
+                .forever(true)
+                .build(());
+            let addr = server
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let server_task = tokio::spawn(async move { server.run().await });
+            let mut client = ServiceBuilder::<NoopKeyProvider>::default()
+                .insert_protocol(MetaBuilder::new().build())
+                .forever(true)
+                .build(());
+            client
+                .control()
+                .dial(addr, TargetProtocol::All)
+                .await
+                .unwrap();
+            let client_task = tokio::spawn(async move { client.run().await });
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while connected_rx.try_recv().is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("identify protocol did not connect");
+            clock.advance(Duration::from_secs(8) - Duration::from_nanos(1));
+            let previous_reads = reads.load(Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while reads.load(Ordering::SeqCst) == previous_reads {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("identify notify did not run");
+            assert!(timeout_rx.try_recv().is_err());
+            clock.advance(Duration::from_nanos(1));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while timeout_rx.try_recv().is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("identify timeout was not reported");
+            server_task.abort();
+            client_task.abort();
+        });
     }
 }
