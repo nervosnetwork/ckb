@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "ckb"
-version = "0.211.0-rc5"
+version = "0.211.0-rc6"
 dependencies = [
  "ckb-bin",
  "ckb-build-info",
