@@ -1,3 +1,5 @@
+use ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE;
+use ckb_network::PeerIndex;
 use ckb_shared::types::HeaderIndexView;
 use ckb_types::{
     U256,
@@ -11,11 +13,126 @@ use std::{
         AtomicUsize,
         Ordering::{Acquire, SeqCst},
     },
+    time::{Duration, Instant},
 };
 
-use crate::types::{FILTER_TTL, TtlFilter};
+use crate::{
+    tests::util::build_chain,
+    types::{FILTER_TTL, TtlFilter, UnknownTxHashPriority},
+};
 
 const SKIPLIST_LENGTH: u64 = 10_000;
+
+#[test]
+fn pop_ask_for_txs_returns_empty_for_empty_queue() {
+    let (shared, _chain) = build_chain(0);
+    assert!(shared.state().pop_ask_for_txs().is_empty());
+}
+
+#[test]
+fn pop_ask_for_txs_keeps_not_yet_due_entry() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let hash = Byte32::zero();
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(60);
+    state.unknown_tx_hashes().push(
+        hash.clone(),
+        UnknownTxHashPriority::for_test(PeerIndex::from(0), deadline, false),
+    );
+
+    assert!(state.pop_ask_for_txs().is_empty());
+    let queue = state.unknown_tx_hashes();
+    let priority = queue.get_priority(&hash).expect("entry remains queued");
+    assert_eq!(priority.next_request_at(), deadline);
+    assert_eq!(priority.requesting_peer(), None);
+}
+
+#[test]
+fn pop_ask_for_txs_requests_due_entry_and_keeps_it_queued() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let hash = Byte32::zero();
+    let peer = PeerIndex::from(0);
+    let now = Instant::now();
+    let queued_at = now - Duration::from_secs(1);
+    state.unknown_tx_hashes().push(
+        hash.clone(),
+        UnknownTxHashPriority::for_test(peer, queued_at, false),
+    );
+
+    assert_eq!(
+        state.pop_ask_for_txs().get(&peer),
+        Some(&vec![hash.clone()])
+    );
+    let queue = state.unknown_tx_hashes();
+    let priority = queue.get_priority(&hash).expect("entry awaits a reply");
+    assert_eq!(priority.requesting_peer(), Some(peer));
+}
+
+#[test]
+fn pop_ask_for_txs_groups_due_entries_by_peer() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let peer = PeerIndex::from(0);
+    let first = Byte32::zero();
+    let second = Byte32::from([1u8; 32]);
+    let now = Instant::now();
+    let queued_at = now - Duration::from_secs(1);
+    {
+        let mut queue = state.unknown_tx_hashes();
+        for hash in [&first, &second] {
+            queue.push(
+                hash.clone(),
+                UnknownTxHashPriority::for_test(peer, queued_at, false),
+            );
+        }
+    }
+
+    let requests = state.pop_ask_for_txs();
+    assert_eq!(requests.len(), 1);
+    let hashes = requests.get(&peer).expect("peer has a request batch");
+    assert_eq!(hashes.len(), 2);
+    assert!(hashes.contains(&first));
+    assert!(hashes.contains(&second));
+}
+
+#[test]
+fn pop_ask_for_txs_discards_expired_entry_without_another_peer() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let hash = Byte32::zero();
+    let now = Instant::now();
+    let requested_at = now - RETRY_ASK_TX_TIMEOUT_INCREASE - Duration::from_secs(1);
+    state.unknown_tx_hashes().push(
+        hash.clone(),
+        UnknownTxHashPriority::for_test(PeerIndex::from(0), requested_at, true),
+    );
+
+    assert!(state.pop_ask_for_txs().is_empty());
+    assert!(state.unknown_tx_hashes().get_priority(&hash).is_none());
+}
+
+#[test]
+fn pop_ask_for_txs_retries_with_another_peer() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let hash = Byte32::zero();
+    let first_peer = PeerIndex::from(0);
+    let second_peer = PeerIndex::from(1);
+    let now = Instant::now();
+    let requested_at = now - RETRY_ASK_TX_TIMEOUT_INCREASE - Duration::from_secs(1);
+    let mut priority = UnknownTxHashPriority::for_test(first_peer, requested_at, true);
+    priority.push_peer(second_peer);
+    state.unknown_tx_hashes().push(hash.clone(), priority);
+
+    let requests = state.pop_ask_for_txs();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.get(&second_peer), Some(&vec![hash.clone()]));
+    let queue = state.unknown_tx_hashes();
+    let priority = queue.get_priority(&hash).expect("retry awaits a reply");
+    assert_eq!(priority.requesting_peer(), Some(second_peer));
+}
 
 #[test]
 fn test_get_ancestor_use_skip_list() {

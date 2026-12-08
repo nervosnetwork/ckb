@@ -1262,6 +1262,15 @@ pub struct UnknownTxHashPriority {
 }
 
 impl UnknownTxHashPriority {
+    #[cfg(test)]
+    pub(crate) fn for_test(peer: PeerIndex, request_time: Instant, requested: bool) -> Self {
+        Self {
+            request_time,
+            peers: vec![peer],
+            requested,
+        }
+    }
+
     pub fn should_request(&self, now: Instant) -> bool {
         self.next_request_at() < now
     }
@@ -1459,10 +1468,7 @@ impl SyncState {
         self.tx_filter.lock().remove(hash);
     }
 
-    // maybe someday we can use
-    // where T: Iterator<Item=Byte32>,
-    // for<'a> &'a T: Iterator<Item=&'a Byte32>,
-    pub fn mark_as_known_txs(&self, hashes: impl Iterator<Item = Byte32> + std::clone::Clone) {
+    pub fn mark_as_known_txs(&self, hashes: impl Iterator<Item = Byte32>) {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut tx_filter = self.tx_filter.lock();
 
@@ -1479,24 +1485,21 @@ impl SyncState {
 
         if !unknown_tx_hashes
             .peek()
-            .map(|(_tx_hash, priority)| priority.should_request(now))
+            .map(|(_, priority)| priority.should_request(now))
             .unwrap_or_default()
         {
             return result;
         }
 
         while let Some((tx_hash, mut priority)) = unknown_tx_hashes.pop() {
-            if priority.should_request(now) {
-                if let Some(peer_index) = priority.next_request_peer() {
-                    result
-                        .entry(peer_index)
-                        .and_modify(|hashes| hashes.push(tx_hash.clone()))
-                        .or_insert_with(|| vec![tx_hash.clone()]);
-                    unknown_tx_hashes.push(tx_hash, priority);
-                }
-            } else {
+            if !priority.should_request(now) {
                 unknown_tx_hashes.push(tx_hash, priority);
                 break;
+            }
+
+            if let Some(peer_index) = priority.next_request_peer() {
+                result.entry(peer_index).or_default().push(tx_hash.clone());
+                unknown_tx_hashes.push(tx_hash, priority);
             }
         }
         result
