@@ -1987,7 +1987,7 @@ dependencies = [
 [[package]]
 name = "ckb-vm"
 version = "0.24.15"
-source = "git+ssh://git@github.com/nervosnetwork/ckb-vm-private?branch=release-0.24#8f7601c4c2094138b7aaa119e12eded23eee0357"
+source = "git+ssh://git@github.com/nervosnetwork/ckb-vm-private?branch=release-0.24#51e5372065ad6b2a4d26c1e01d49804f6769004c"
 dependencies = [
  "byteorder",
  "bytes",
@@ -2004,7 +2004,7 @@ dependencies = [
 [[package]]
 name = "ckb-vm-definitions"
 version = "0.24.15"
-source = "git+ssh://git@github.com/nervosnetwork/ckb-vm-private?branch=release-0.24#8f7601c4c2094138b7aaa119e12eded23eee0357"
+source = "git+ssh://git@github.com/nervosnetwork/ckb-vm-private?branch=release-0.24#51e5372065ad6b2a4d26c1e01d49804f6769004c"
 dependencies = [
  "paste",
 ]
