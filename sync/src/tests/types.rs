@@ -1,7 +1,7 @@
 use ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE;
 use ckb_network::PeerIndex;
 use ckb_shared::types::HeaderIndexView;
-use ckb_systemtime::{ManualMonoClock, MonoClock};
+use ckb_systemtime::{Instant, ManualMonoClock, MonoClock};
 use ckb_types::{
     U256,
     core::{BlockNumber, EpochNumberWithFraction, HeaderBuilder},
@@ -19,7 +19,7 @@ use std::{
 };
 
 use crate::{
-    tests::util::build_chain_with_mono_clock,
+    tests::util::{build_chain, build_chain_with_mono_clock},
     types::{FILTER_TTL, TtlFilter, UnknownTxHashPriority},
 };
 
