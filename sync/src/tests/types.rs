@@ -140,12 +140,12 @@ fn old_unknown_tx_survives_its_first_request() {
     let state = shared.state();
     let peer = PeerIndex::from(0);
     let hash = Byte32::zero();
-    let queued_at = Instant::now() - RETRY_ASK_TX_TIMEOUT_INCREASE - Duration::from_secs(1);
+    let now = Instant::now();
+    let queued_at = now - RETRY_ASK_TX_TIMEOUT_INCREASE - Duration::from_secs(1);
     state
         .unknown_tx_hashes()
         .push(hash.clone(), UnknownTxHashPriority::new(peer, queued_at));
 
-    let before = Instant::now();
     assert_eq!(
         state.pop_ask_for_txs().get(&peer),
         Some(&vec![hash.clone()])
@@ -155,7 +155,7 @@ fn old_unknown_tx_survives_its_first_request() {
         .get_priority(&hash)
         .expect("waiting for the first reply");
     assert_eq!(priority.requesting_peer(), Some(peer));
-    assert!(priority.next_request_at() >= before + RETRY_ASK_TX_TIMEOUT_INCREASE);
+    assert!(priority.next_request_at() >= now + RETRY_ASK_TX_TIMEOUT_INCREASE);
 }
 
 #[test]
