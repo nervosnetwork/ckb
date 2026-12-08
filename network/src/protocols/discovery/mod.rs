@@ -324,17 +324,17 @@ pub struct DiscoveryAddressManager {
 impl AddressManager for DiscoveryAddressManager {
     // Register open discovery protocol
     fn register(&self, id: SessionId, pid: ProtocolId, version: &str) -> bool {
-        let is_anchor = self
-            .network_state
-            .with_peer_registry(|reg| reg.is_anchor(id));
-        if !is_anchor {
-            self.network_state.with_peer_registry_mut(|reg| {
-                reg.get_peer_mut(id).map(|peer| {
-                    peer.protocols.insert(pid, version.to_owned());
-                })
-            });
-        }
-        !is_anchor
+        self.network_state.with_peer_registry_mut(|reg| {
+            if reg.is_anchor(id) {
+                return false;
+            }
+            if let Some(peer) = reg.get_peer_mut(id) {
+                peer.protocols.insert(pid, version.to_owned());
+                true
+            } else {
+                false
+            }
+        })
     }
 
     // remove registered discovery protocol

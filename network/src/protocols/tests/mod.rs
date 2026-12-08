@@ -1036,3 +1036,234 @@ fn test_identify_outbound_frame_budget_with_many_long_addrs() {
             .is_empty()
     );
 }
+
+#[test]
+fn test_inbound_peer_cannot_bypass_accept_peer_via_pending_feeler() {
+    let victim = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let attacker = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+
+    // Simulate OutboundPeerService::dial_feeler having inserted attacker's PeerId
+    // into victim's feeler_peers before an inbound connection races in.
+    let attacker_peer_id = attacker.network_state.local_peer_id().to_base58();
+    let tarpit_feeler_addr: Multiaddr = format!("/ip4/203.0.113.1/tcp/8115/p2p/{attacker_peer_id}")
+        .parse()
+        .unwrap();
+    victim.network_state.with_peer_registry_mut(|reg| {
+        reg.add_feeler(&tarpit_feeler_addr);
+    });
+
+    // 1. Attacker connects INBOUND using the same PeerId: must be admitted into
+    // PeerRegistry (not a ghost session), and must remain bannable.
+    attacker.dial(
+        &victim,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+    wait_connect_state(&victim, 1);
+    wait_connect_state(&attacker, 1);
+
+    // Pending feeler entry must remain untouched by the inbound session.
+    assert!(
+        victim
+            .network_state
+            .with_peer_registry(|reg| reg.is_feeler(&tarpit_feeler_addr))
+    );
+
+    // Banning the attacker removes and disconnects it cleanly (including PeerStore.connected_peers).
+    victim.ban_all();
+    wait_connect_state(&victim, 0);
+    wait_connect_state(&attacker, 0);
+    assert_eq!(
+        victim
+            .network_state
+            .with_peer_store_mut(|ps| ps.peer_status(attacker.network_state.local_peer_id())),
+        crate::peer_store::Status::Disconnected
+    );
+
+    // 2. While banned AND the pending feeler is still present, a second inbound
+    // connection with the same PeerId must be rejected by accept_peer (no ghost session).
+    assert!(
+        victim
+            .network_state
+            .with_peer_registry(|reg| reg.is_feeler(&tarpit_feeler_addr))
+    );
+    attacker.dial(
+        &victim,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+    thread::sleep(Duration::from_secs(1));
+    wait_connect_state(&victim, 0);
+    wait_connect_state(&attacker, 0);
+}
+
+#[test]
+fn test_feeler_ban_wrong_network_bans_addr() {
+    let node1 = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let node2 = net_service_start(
+        "/test/2".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+
+    // Dial node2 as a feeler: Identify detects the network mismatch and calls ban_session.
+    // Because dial_feeler registers before dialing and ban_session checks active feelers,
+    // node2's address must be banned in peer_store and the feeler entry cleaned up.
+    node1
+        .network_state
+        .dial_feeler(&node1.control, node2.listen_addr.clone());
+
+    assert!(
+        wait_until(5, || {
+            node1
+                .network_state
+                .with_peer_store_mut(|ps| ps.is_addr_banned(&node2.listen_addr))
+        }),
+        "wrong-network feeler address should be banned in peer_store"
+    );
+    assert!(wait_until(5, || {
+        !node1
+            .network_state
+            .with_peer_registry(|reg| reg.is_feeler(&node2.listen_addr))
+    }));
+    wait_connect_state(&node1, 0);
+}
+
+#[test]
+fn test_unregistered_session_ckb_handler_does_not_fire_disconnected() {
+    use crate::{CKBProtocol, CKBProtocolContext, CKBProtocolHandler, PeerIndex, async_trait};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingHandler {
+        connected: Arc<AtomicUsize>,
+        disconnected: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl CKBProtocolHandler for CountingHandler {
+        async fn init(&mut self, _nc: Arc<dyn CKBProtocolContext + Sync>) {}
+
+        async fn connected(
+            &mut self,
+            _nc: Arc<dyn CKBProtocolContext + Sync>,
+            _peer_index: PeerIndex,
+            _version: &str,
+        ) {
+            self.connected.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn disconnected(
+            &mut self,
+            _nc: Arc<dyn CKBProtocolContext + Sync>,
+            _peer_index: PeerIndex,
+        ) {
+            self.disconnected.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let start_with_ckb_protocol = || {
+        let tmp_dir = tempdir().unwrap();
+        let config = NetworkConfig {
+            max_peers: 19,
+            max_outbound_peers: 5,
+            path: tmp_dir.path().to_path_buf(),
+            ping_interval_secs: 15,
+            ping_timeout_secs: 20,
+            connect_outbound_interval_secs: 1,
+            discovery_local_address: true,
+            bootnode_mode: false,
+            reuse_port_on_linux: true,
+            ..Default::default()
+        };
+        let network_state =
+            Arc::new(NetworkState::from_config(config).expect("Init network state failed"));
+        let connected = Arc::new(AtomicUsize::new(0));
+        let disconnected = Arc::new(AtomicUsize::new(0));
+        let proto_id = ProtocolId::new(199);
+        let ckb_proto = CKBProtocol::new(
+            "test_pairing".to_string(),
+            proto_id,
+            &["1".to_string()],
+            1024,
+            Box::new(CountingHandler {
+                connected: Arc::clone(&connected),
+                disconnected: Arc::clone(&disconnected),
+            }),
+            Arc::clone(&network_state),
+        );
+        let mut p2p_service = ServiceBuilder::default()
+            .insert_protocol(ckb_proto.build())
+            .handshake_type(network_state.local_private_key().clone().into())
+            .forever(true)
+            .build(EventHandler {
+                network_state: Arc::clone(&network_state),
+            });
+        let peer_id = network_state.local_peer_id().clone();
+        let control: ServiceControl = p2p_service.control().clone().into();
+        let (addr_sender, addr_receiver) = std::sync::mpsc::channel();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.spawn(async move {
+            let mut listen_addr = p2p_service
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            listen_addr.push(Protocol::P2P(Cow::Owned(peer_id.into_bytes())));
+            addr_sender.send(listen_addr).unwrap();
+            p2p_service.run().await
+        });
+        let listen_addr = addr_receiver.recv().unwrap();
+        (
+            Node {
+                listen_addr,
+                control,
+                network_state,
+                _tmp_dir: tmp_dir,
+            },
+            connected,
+            disconnected,
+            rt,
+        )
+    };
+
+    let (node1, connected1, disconnected1, _rt1) = start_with_ckb_protocol();
+    let (node2, _connected2, _disconnected2, _rt2) = start_with_ckb_protocol();
+
+    // Register node2 as a pending feeler on node1, then open the CKB protocol directly so
+    // node1's SessionOpen binds it as a feeler (unregistered in PeerRegistry::peers).
+    node1.network_state.with_peer_registry_mut(|reg| {
+        reg.add_feeler(&node2.listen_addr);
+    });
+    node1.dial(&node2, TargetProtocol::Single(ProtocolId::new(199)));
+
+    // CKBHandler::connected must disconnect the unregistered feeler session immediately,
+    // without invoking either connected() or disconnected() on the inner CKBProtocolHandler.
+    assert!(
+        wait_until(5, || {
+            !node1
+                .network_state
+                .with_peer_registry(|reg| reg.is_feeler(&node2.listen_addr))
+        }),
+        "unregistered feeler session opening CKB protocol should be disconnected"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(connected1.load(Ordering::SeqCst), 0);
+    assert_eq!(disconnected1.load(Ordering::SeqCst), 0);
+}

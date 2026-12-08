@@ -1,15 +1,19 @@
 //! Peer registry
 use crate::Flags;
 use crate::network_group::Group;
-use crate::peer_store::PeerStore;
+use crate::peer_store::{PeerStore, base_addr};
 use crate::{
     Peer, PeerId, SessionType,
     errors::{Error, PeerError},
     extract_peer_id,
 };
 use ckb_logger::debug;
-use ckb_systemtime::Instant;
-use p2p::{SessionId, multiaddr::Multiaddr, service::SessionType as RawSessionType};
+use ckb_systemtime::{Duration, Instant};
+use p2p::{
+    SessionId,
+    multiaddr::{Multiaddr, Protocol},
+    service::SessionType as RawSessionType,
+};
 use rand::seq::SliceRandom;
 use rand::thread_rng;
 use std::collections::{HashMap, HashSet};
@@ -17,6 +21,76 @@ use std::collections::{HashMap, HashSet};
 pub(crate) const EVICTION_PROTECT_PEERS: usize = 8;
 
 pub(crate) const MAX_OUTBOUND_BLOCK_RELAY: u32 = 2;
+
+#[derive(Clone, Debug)]
+enum FeelerState {
+    Pending {
+        created_at: Instant,
+    },
+    Active {
+        session_id: SessionId,
+        connected_at: Instant,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct FeelerEntry {
+    addr: Multiaddr,
+    flags: Flags,
+    state: FeelerState,
+}
+
+impl FeelerEntry {
+    fn is_active_session(&self, session_id: SessionId) -> bool {
+        matches!(
+            self.state,
+            FeelerState::Active {
+                session_id: active_id,
+                ..
+            } if active_id == session_id
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BanTarget {
+    Whitelisted,
+    Registered(Multiaddr),
+    Unregistered,
+}
+
+fn feeler_target_matches(dialed_addr: &Multiaddr, connected_addr: &Multiaddr) -> bool {
+    let dialed_base = base_addr(dialed_addr);
+    let connected_base = base_addr(connected_addr);
+    if dialed_base == connected_base {
+        return true;
+    }
+    // Tentacle resolves DNS multiaddrs (`Dns4`/`Dns6`) into IP multiaddrs before
+    // firing `SessionOpen`. When the pending feeler targeted a DNS address, verify
+    // the resolved session connects to an IP address on the same TCP port.
+    let mut dialed_has_dns = false;
+    let mut dialed_tcp_port = None;
+    for proto in dialed_base.iter() {
+        match proto {
+            Protocol::Dns4(_) | Protocol::Dns6(_) => dialed_has_dns = true,
+            Protocol::Tcp(port) => dialed_tcp_port = Some(port),
+            _ => {}
+        }
+    }
+    if !dialed_has_dns {
+        return false;
+    }
+    let mut connected_has_ip = false;
+    let mut connected_tcp_port = None;
+    for proto in connected_base.iter() {
+        match proto {
+            Protocol::Ip4(_) | Protocol::Ip6(_) => connected_has_ip = true,
+            Protocol::Tcp(port) => connected_tcp_port = Some(port),
+            _ => {}
+        }
+    }
+    connected_has_ip && dialed_tcp_port.is_some() && dialed_tcp_port == connected_tcp_port
+}
 
 /// Memory records of opened session information
 pub struct PeerRegistry {
@@ -31,7 +105,7 @@ pub struct PeerRegistry {
     // Only whitelist peers or allow all peers.
     whitelist_only: bool,
     whitelist_peers: HashSet<PeerId>,
-    feeler_peers: HashMap<PeerId, Flags>,
+    feeler_peers: HashMap<PeerId, FeelerEntry>,
     disable_block_relay_only_connection: bool,
 }
 
@@ -210,19 +284,66 @@ impl PeerRegistry {
         })
     }
 
-    /// Add feeler dail task
+    /// Add feeler dial task
     pub fn add_feeler(&mut self, addr: &Multiaddr) {
         if let Some(peer_id) = extract_peer_id(addr) {
-            self.feeler_peers.insert(peer_id, Flags::COMPATIBILITY);
+            self.feeler_peers.insert(
+                peer_id,
+                FeelerEntry {
+                    addr: addr.clone(),
+                    flags: Flags::COMPATIBILITY,
+                    state: FeelerState::Pending {
+                        created_at: Instant::now(),
+                    },
+                },
+            );
         }
+    }
+
+    /// Bind an opened outbound session to a pending feeler dial matching both PeerId and target base address.
+    pub(crate) fn open_feeler_session(&mut self, session_id: SessionId, addr: &Multiaddr) -> bool {
+        let Some(peer_id) = extract_peer_id(addr) else {
+            return false;
+        };
+        let Some(entry) = self.feeler_peers.get_mut(&peer_id) else {
+            return false;
+        };
+        if !matches!(entry.state, FeelerState::Pending { .. })
+            || !feeler_target_matches(&entry.addr, addr)
+        {
+            return false;
+        }
+        entry.addr = addr.clone();
+        entry.state = FeelerState::Active {
+            session_id,
+            connected_at: Instant::now(),
+        };
+        true
     }
 
     /// Identify change feeler flags
     pub fn change_feeler_flags(&mut self, addr: &Multiaddr, flags: Flags) -> bool {
         if let Some(peer_id) = extract_peer_id(addr)
-            && let Some(i) = self.feeler_peers.get_mut(&peer_id)
+            && let Some(entry) = self.feeler_peers.get_mut(&peer_id)
         {
-            *i = flags;
+            entry.flags = flags;
+            return true;
+        }
+        false
+    }
+
+    /// Update flags only if `session_id` is the active feeler session for `addr`.
+    pub(crate) fn change_feeler_flags_for_session(
+        &mut self,
+        session_id: SessionId,
+        addr: &Multiaddr,
+        flags: Flags,
+    ) -> bool {
+        if let Some(peer_id) = extract_peer_id(addr)
+            && let Some(entry) = self.feeler_peers.get_mut(&peer_id)
+            && entry.is_active_session(session_id)
+        {
+            entry.flags = flags;
             return true;
         }
         false
@@ -230,14 +351,121 @@ impl PeerRegistry {
 
     /// Get feeler session flags
     pub fn feeler_flags(&self, addr: &Multiaddr) -> Option<Flags> {
-        extract_peer_id(addr).and_then(|peer_id| self.feeler_peers.get(&peer_id).cloned())
+        extract_peer_id(addr).and_then(|peer_id| self.feeler_peers.get(&peer_id).map(|e| e.flags))
     }
 
-    /// Remove feeler dail task on session disconnects or fails
+    /// Get feeler flags only if `session_id` is the active feeler session for `addr`.
+    pub(crate) fn feeler_flags_for_session(
+        &self,
+        session_id: SessionId,
+        addr: &Multiaddr,
+    ) -> Option<Flags> {
+        extract_peer_id(addr).and_then(|peer_id| {
+            self.feeler_peers
+                .get(&peer_id)
+                .filter(|entry| entry.is_active_session(session_id))
+                .map(|entry| entry.flags)
+        })
+    }
+
+    /// Remove feeler dial task on session disconnects or fails
     pub fn remove_feeler(&mut self, addr: &Multiaddr) {
         if let Some(peer_id) = extract_peer_id(addr) {
             self.feeler_peers.remove(&peer_id);
         }
+    }
+
+    /// Remove a pending (not yet opened) feeler dial when dialing fails.
+    pub(crate) fn remove_pending_feeler(&mut self, addr: &Multiaddr) {
+        if let Some(peer_id) = extract_peer_id(addr)
+            && self.feeler_peers.get(&peer_id).is_some_and(|entry| {
+                matches!(entry.state, FeelerState::Pending { .. })
+                    && feeler_target_matches(&entry.addr, addr)
+            })
+        {
+            self.feeler_peers.remove(&peer_id);
+        }
+    }
+
+    fn find_active_feeler(&self, session_id: SessionId) -> Option<(PeerId, Multiaddr)> {
+        self.feeler_peers
+            .iter()
+            .find(|(_, entry)| entry.is_active_session(session_id))
+            .map(|(peer_id, entry)| (peer_id.clone(), entry.addr.clone()))
+    }
+
+    /// Look up and remove a non-whitelisted peer or active feeler session for banning.
+    pub(crate) fn take_ban_target(&mut self, session_id: SessionId) -> BanTarget {
+        if let Some(peer) = self.peers.get(&session_id) {
+            if peer.is_whitelist {
+                return BanTarget::Whitelisted;
+            }
+            let addr = peer.connected_addr.clone();
+            self.peers.remove(&session_id);
+            return BanTarget::Registered(addr);
+        }
+
+        if let Some((peer_id, addr)) = self.find_active_feeler(session_id) {
+            if self.whitelist_peers.contains(&peer_id) {
+                return BanTarget::Whitelisted;
+            }
+            self.feeler_peers.remove(&peer_id);
+            return BanTarget::Registered(addr);
+        }
+
+        BanTarget::Unregistered
+    }
+
+    /// Remove the feeler entry bound to `session_id`, leaving any unrelated pending feeler intact.
+    pub(crate) fn remove_feeler_session(&mut self, session_id: SessionId) -> bool {
+        if let Some((peer_id, _)) = self.find_active_feeler(session_id) {
+            self.feeler_peers.remove(&peer_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove pending (unopened) feeler dials older than `timeout` and return their PeerIds.
+    pub(crate) fn remove_expired_pending_feelers(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<PeerId> {
+        let expired: Vec<PeerId> = self
+            .feeler_peers
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.state,
+                    FeelerState::Pending { created_at }
+                        if now.saturating_duration_since(created_at) >= timeout
+                )
+            })
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+        for peer_id in &expired {
+            self.feeler_peers.remove(peer_id);
+        }
+        expired
+    }
+
+    /// Return active feeler sessions that have remained open for at least `timeout`.
+    pub(crate) fn expired_feeler_sessions(
+        &self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<SessionId> {
+        self.feeler_peers
+            .values()
+            .filter_map(|entry| match entry.state {
+                FeelerState::Active {
+                    session_id,
+                    connected_at,
+                } if now.saturating_duration_since(connected_at) >= timeout => Some(session_id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether this session is feeler session

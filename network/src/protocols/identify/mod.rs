@@ -436,7 +436,11 @@ impl Callback for IdentifyCallback {
                     });
 
                     if self.network_state.with_peer_registry_mut(|reg| {
-                        reg.change_feeler_flags(&context.session.address, flags)
+                        reg.change_feeler_flags_for_session(
+                            context.session.id,
+                            &context.session.address,
+                            flags,
+                        )
                     }) {
                         let _ = context
                             .open_protocols(
