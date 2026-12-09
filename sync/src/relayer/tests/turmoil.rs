@@ -38,6 +38,115 @@ fn simulated_context_reports_full_outbound_queue() {
 }
 
 #[test]
+fn relay_retries_failed_send_at_virtual_timeout() {
+    let (_chain, mut relayer, _) = build_chain(0);
+    let (outbound, mut receiver) = tokio::sync::mpsc::channel(1);
+    let context = Arc::new(MockProtocolContext::with_outbound(
+        SupportProtocols::RelayV3,
+        outbound,
+    ));
+    let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+    let first = PeerIndex::from(0);
+    let second = PeerIndex::from(1);
+    let third = PeerIndex::from(2);
+    let hash = ckb_types::core::TransactionBuilder::default()
+        .build()
+        .hash();
+    let announcement = packed::RelayMessage::new_builder()
+        .set(
+            packed::RelayTransactionHashes::new_builder()
+                .tx_hashes(vec![hash.clone()])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(65))
+        .build();
+    sim.client("relay", async move {
+        relayer.shared().state().use_simulation_clock();
+        assert!(!relayer.shared().active_chain().is_initial_block_download());
+        for peer in [first, second, third] {
+            relayer
+                .shared()
+                .state()
+                .peers()
+                .sync_connected(peer, false, false, false);
+            relayer
+                .received(Arc::clone(&protocol), peer, announcement.clone())
+                .await;
+        }
+        let start = tokio::time::Instant::now();
+        // Fill the transport so the first request fails synchronously.
+        context.send_message_to(first, vec![0].into()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert_eq!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .unwrap()
+                .requesting_peer(),
+            Some(first)
+        );
+        assert_eq!(receiver.try_recv().unwrap().2.as_ref(), &[0]);
+        assert!(receiver.try_recv().is_err());
+
+        tokio::time::sleep_until(start + ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "request must not retry at the exact deadline"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let (_, destination, bytes) = receiver.try_recv().expect("retry request");
+        assert_eq!(destination, third);
+        let message = packed::RelayMessageReader::from_slice(&bytes).unwrap();
+        let packed::RelayMessageUnionReader::GetRelayTransactions(request) = message.to_enum()
+        else {
+            panic!("expected transaction request")
+        };
+        assert_eq!(
+            request
+                .tx_hashes()
+                .iter()
+                .map(|item| item.to_entity())
+                .collect::<Vec<_>>(),
+            vec![hash.clone()]
+        );
+        let retried_at = tokio::time::Instant::now();
+        tokio::time::sleep_until(retried_at + ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE)
+            .await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "next retry must wait until after its own deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let (_, destination, _) = receiver.try_recv().expect("second retry request");
+        assert_eq!(destination, second);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+#[test]
 fn relay_receives_transaction_announcement_over_simulated_tcp() {
     run_relay(7, false);
 }
@@ -102,6 +211,7 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
     let sender_trace = Arc::clone(&trace);
 
     sim.client("receiver", async move {
+        relayer.shared().state().use_simulation_clock();
         relayer.init(Arc::clone(&protocol)).await;
         let interval = context
             .take_notifications()
@@ -436,6 +546,7 @@ fn run_sync(hold_headers: bool) {
         ));
         let mut sync = Synchronizer::new(chain.chain_controller().clone(), shared);
         sync.inline_blocking_for_simulation();
+        sync.shared().state().use_simulation_clock();
         let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
         let mut relayer =
             crate::Relayer::new(chain.chain_controller().clone(), Arc::clone(sync.shared()));

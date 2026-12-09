@@ -1026,6 +1026,8 @@ impl SyncShared {
             pending_get_headers: RwLock::new(LruCache::new(GET_HEADERS_CACHE_SIZE)),
             tx_relay_receiver,
             min_chain_work: sync_config.min_chain_work,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            simulation_clock: std::sync::atomic::AtomicBool::new(false),
         };
 
         SyncShared {
@@ -1284,9 +1286,13 @@ impl UnknownTxHashPriority {
     }
 
     pub fn next_request_peer(&mut self) -> Option<PeerIndex> {
+        self.next_request_peer_with_clock(Instant::now)
+    }
+
+    fn next_request_peer_with_clock(&mut self, now: impl FnOnce() -> Instant) -> Option<PeerIndex> {
         if self.requested {
             if self.peers.len() > 1 {
-                self.request_time = Instant::now();
+                self.request_time = now();
                 self.peers.swap_remove(0);
                 self.peers.first().cloned()
             } else {
@@ -1348,9 +1354,29 @@ pub struct SyncState {
     /* cached for sending bulk */
     tx_relay_receiver: Receiver<TxVerificationResult>,
     min_chain_work: U256,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    simulation_clock: std::sync::atomic::AtomicBool,
 }
 
 impl SyncState {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn use_simulation_clock(&self) {
+        let queued = self.unknown_tx_hashes.lock();
+        assert!(
+            queued.is_empty(),
+            "set simulation clock before enqueueing transactions"
+        );
+        self.simulation_clock.store(true, Ordering::Relaxed);
+    }
+
+    fn transaction_clock_now(&self) -> Instant {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if self.simulation_clock.load(Ordering::Relaxed) {
+            return tokio::time::Instant::now().into_std();
+        }
+        Instant::now()
+    }
+
     pub fn min_chain_work(&self) -> &U256 {
         &self.min_chain_work
     }
@@ -1489,7 +1515,7 @@ impl SyncState {
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
-        let now = Instant::now();
+        let now = self.transaction_clock_now();
 
         if !unknown_tx_hashes
             .peek()
@@ -1505,7 +1531,9 @@ impl SyncState {
                 break;
             }
 
-            if let Some(peer_index) = priority.next_request_peer() {
+            if let Some(peer_index) =
+                priority.next_request_peer_with_clock(|| self.transaction_clock_now())
+            {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
                 unknown_tx_hashes.push(tx_hash, priority);
             }
@@ -1530,7 +1558,7 @@ impl SyncState {
                 }
                 keyed_priority_queue::Entry::Vacant(entry) => {
                     entry.set_priority(UnknownTxHashPriority {
-                        request_time: Instant::now(),
+                        request_time: self.transaction_clock_now(),
                         peers: vec![peer_index],
                         requested: false,
                     })
