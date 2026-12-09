@@ -12,6 +12,12 @@ request queue through its retry boundary. The hook must be installed before any
 transaction is queued and all accesses to that simulated node must remain on the
 same simulated runtime. Production and ordinary tests use the system clock.
 
+The block in-flight tracker has a separate test-only simulated millisecond clock.
+The three-block scenario drops one response and verifies that the request remains
+in flight at the exact timeout and is retried after the boundary. This clock also
+requires accesses on the same simulated runtime; it does not virtualize wall-clock
+reads elsewhere in Sync or the real chain service.
+
 This is a protocol-level experiment, not a full node simulator. A recording protocol
 context forwards outgoing messages through a bounded queue to a Turmoil TCP writer;
 the test routes inbound messages to protocol handlers.

@@ -147,6 +147,41 @@ fn relay_retries_failed_send_at_virtual_timeout() {
 }
 
 #[test]
+fn inflight_block_timeout_follows_simulated_time() {
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(35))
+        .build();
+    sim.client("sync", async {
+        let mut inflight = crate::types::InflightBlocks::default();
+        let peer = PeerIndex::from(0);
+        let block: ckb_types::BlockNumberAndHash = (1, packed::Byte32::zero()).into();
+        inflight.use_simulation_time(1_000);
+        assert!(inflight.insert(peer, block.clone()));
+        assert_eq!(
+            inflight.inflight_state_by_block(&block).unwrap().timestamp,
+            1_000
+        );
+        tokio::time::sleep(Duration::from_millis(
+            ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT,
+        ))
+        .await;
+        inflight.prune(0);
+        assert!(inflight.inflight_state_by_block(&block).is_some());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        inflight.prune(0);
+        assert!(inflight.inflight_state_by_block(&block).is_none());
+        assert!(inflight.insert(peer, block.clone()));
+        assert_eq!(
+            inflight.inflight_state_by_block(&block).unwrap().timestamp,
+            1_000 + ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT + 1
+        );
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+#[test]
 fn relay_receives_transaction_announcement_over_simulated_tcp() {
     run_relay(7, false);
 }
@@ -406,15 +441,20 @@ fn sync_received_requires_a_multithread_runtime() {
 
 #[test]
 fn sync_and_relay_complete_over_simulated_tcp() {
-    run_sync(false);
+    run_sync(false, false);
 }
 
 #[test]
 fn sync_recovers_after_simulated_header_delay() {
-    run_sync(true);
+    run_sync(true, false);
 }
 
-fn run_sync(hold_headers: bool) {
+#[test]
+fn sync_retries_lost_block_after_virtual_timeout() {
+    run_sync(false, true);
+}
+
+fn run_sync(hold_headers: bool, drop_block: bool) {
     use crate::synchronizer::Synchronizer;
     use ckb_chain::ChainServiceScope;
     use ckb_shared::SharedBuilder;
@@ -474,6 +514,15 @@ fn run_sync(hold_headers: bool) {
         .build()
         .as_bytes();
     let block_request_len = block_request.len();
+    let single_block_request_len = packed::SyncMessage::new_builder()
+        .set(
+            packed::GetBlocks::new_builder()
+                .block_hashes(vec![expected_tip_hash.clone()])
+                .build(),
+        )
+        .build()
+        .as_bytes()
+        .len();
     let expected_blocks: std::collections::HashSet<_> = blocks
         .iter()
         .map(|block| {
@@ -521,7 +570,10 @@ fn run_sync(hold_headers: bool) {
     let seed = std::env::var("CKB_TURMOIL_SYNC_REPLAY")
         .map(|value| value.parse().expect("integer replay seed"))
         .unwrap_or(7);
-    let mut sim = turmoil::Builder::new().rng_seed(seed).build();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .simulation_duration(Duration::from_secs(65))
+        .build();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let leader_trace = Arc::clone(&trace);
     let follower_trace = Arc::clone(&trace);
@@ -547,6 +599,10 @@ fn run_sync(hold_headers: bool) {
         let mut sync = Synchronizer::new(chain.chain_controller().clone(), shared);
         sync.inline_blocking_for_simulation();
         sync.shared().state().use_simulation_clock();
+        sync.shared()
+            .state()
+            .write_inflight_blocks()
+            .use_simulation_time(1_000);
         let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
         let mut relayer =
             crate::Relayer::new(chain.chain_controller().clone(), Arc::clone(sync.shared()));
@@ -574,8 +630,10 @@ fn run_sync(hold_headers: bool) {
         let listener = TcpListener::bind("0.0.0.0:2345").await?;
         let (socket, _) = listener.accept().await?;
         let (mut reader, mut writer) = tokio::io::split(socket);
+        let writer_trace = Arc::clone(&leader_trace);
         let writer_task = tokio::spawn(async move {
-            for index in 0..(BLOCKS + 2) {
+            let mut dropped = false;
+            for index in 0..(BLOCKS + 2 + u64::from(drop_block)) {
                 let (protocol_id, destination, bytes) =
                     outgoing.recv().await.expect("outbound message");
                 assert_eq!(destination, peer);
@@ -588,6 +646,14 @@ fn run_sync(hold_headers: bool) {
                         message.to_enum(),
                         packed::SyncMessageUnionReader::SendBlock(_)
                     ) {
+                        if drop_block && !dropped {
+                            dropped = true;
+                            writer_trace
+                                .lock()
+                                .unwrap()
+                                .push((turmoil::elapsed(), "block dropped"));
+                            continue;
+                        }
                         writer.write_u32(bytes.len().try_into().unwrap()).await?;
                     }
                 }
@@ -622,7 +688,8 @@ fn run_sync(hold_headers: bool) {
             .push((turmoil::elapsed(), "headers sent"));
         let mut get_blocks = vec![0; block_request_len];
         reader.read_exact(&mut get_blocks).await?;
-        sync.received(protocol, peer, get_blocks.into()).await;
+        sync.received(Arc::clone(&protocol), peer, get_blocks.into())
+            .await;
         for _ in 0..1000 {
             if context.sent_messages_len() >= BLOCKS as usize {
                 break;
@@ -637,6 +704,21 @@ fn run_sync(hold_headers: bool) {
             .push((turmoil::elapsed(), "block sent"));
         for (_, destination, _) in blocks {
             assert_eq!(destination, peer);
+        }
+        if drop_block {
+            let mut retry = vec![0; single_block_request_len];
+            reader.read_exact(&mut retry).await?;
+            sync.received(Arc::clone(&protocol), peer, retry.into())
+                .await;
+            for _ in 0..1000 {
+                if context.sent_messages_len() > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let retry_blocks = context.take_sent_messages();
+            assert_eq!(retry_blocks.len(), 1);
+            assert_eq!(retry_blocks[0].1, peer);
         }
         let mut announced = vec![0; announcement_len];
         reader.read_exact(&mut announced).await?;
@@ -690,6 +772,11 @@ fn run_sync(hold_headers: bool) {
         ));
         let mut follower = Synchronizer::new(chain.chain_controller().clone(), shared);
         follower.inline_blocking_for_simulation();
+        follower
+            .shared()
+            .state()
+            .write_inflight_blocks()
+            .use_simulation_time(1_000);
         follower
             .shared()
             .state()
@@ -758,6 +845,7 @@ fn run_sync(hold_headers: bool) {
             .pending_compact_blocks()
             .await
             .clear();
+        let fetch_started = tokio::time::Instant::now();
         follower
             .notify(
                 Arc::clone(&protocol),
@@ -776,7 +864,7 @@ fn run_sync(hold_headers: bool) {
         assert_eq!(requests[0].2, block_request);
         socket.write_all(&requests[0].2).await?;
         let mut expected_blocks = expected_blocks;
-        for _ in 0..BLOCKS {
+        for _ in 0..(BLOCKS - u64::from(drop_block)) {
             let length = socket.read_u32().await? as usize;
             assert!(length <= 1_000_000, "unexpected block response size");
             let mut block_bytes = vec![0; length];
@@ -785,6 +873,99 @@ fn run_sync(hold_headers: bool) {
             follower
                 .received(Arc::clone(&protocol), peer, block_bytes.into())
                 .await;
+        }
+        if drop_block {
+            assert_eq!(expected_blocks.len(), 1);
+            let missing = expected_blocks.iter().next().unwrap();
+            let message = packed::SyncMessageReader::from_compatible_slice(missing).unwrap();
+            let packed::SyncMessageUnionReader::SendBlock(block) = message.to_enum() else {
+                panic!("expected block")
+            };
+            let missing_hash = block.block().calc_header_hash();
+            let missing_number: u64 = block.block().header().raw().number().unpack();
+            let missing_key = (missing_number, missing_hash.clone()).into();
+            let original_timestamp = follower
+                .shared()
+                .state()
+                .read_inflight_blocks()
+                .inflight_state_by_block(&missing_key)
+                .unwrap()
+                .timestamp;
+            tokio::time::sleep_until(
+                fetch_started + Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT),
+            )
+            .await;
+            follower
+                .notify(
+                    Arc::clone(&protocol),
+                    crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
+                )
+                .await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                context.take_sent_messages().is_empty(),
+                "block request retried at the exact timeout"
+            );
+            assert_eq!(
+                follower
+                    .shared()
+                    .state()
+                    .read_inflight_blocks()
+                    .inflight_state_by_block(&missing_key)
+                    .unwrap()
+                    .timestamp,
+                original_timestamp
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            follower
+                .notify(
+                    Arc::clone(&protocol),
+                    crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
+                )
+                .await;
+            for _ in 0..1000 {
+                if context.sent_messages_len() > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let retries = context.take_sent_messages();
+            assert_eq!(retries.len(), 1);
+            assert!(
+                follower
+                    .shared()
+                    .state()
+                    .read_inflight_blocks()
+                    .inflight_state_by_block(&missing_key)
+                    .unwrap()
+                    .timestamp
+                    > original_timestamp
+            );
+            let expected_retry = packed::SyncMessage::new_builder()
+                .set(
+                    packed::GetBlocks::new_builder()
+                        .block_hashes(vec![missing_hash])
+                        .build(),
+                )
+                .build()
+                .as_bytes();
+            assert_eq!(retries[0].1, peer);
+            assert_eq!(retries[0].2, expected_retry);
+            socket.write_all(&retries[0].2).await?;
+            let length = socket.read_u32().await? as usize;
+            assert!(length <= 1_000_000);
+            let mut bytes = vec![0; length];
+            socket.read_exact(&mut bytes).await?;
+            assert!(expected_blocks.remove(bytes.as_slice()));
+            follower
+                .received(Arc::clone(&protocol), peer, bytes.into())
+                .await;
+            follower_trace
+                .lock()
+                .unwrap()
+                .push((turmoil::elapsed(), "lost block retried"));
         }
         assert!(expected_blocks.is_empty());
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -845,6 +1026,7 @@ fn sync_simulation_replays_across_processes() {
     for test in [
         "relayer::tests::turmoil::sync_and_relay_complete_over_simulated_tcp",
         "relayer::tests::turmoil::sync_recovers_after_simulated_header_delay",
+        "relayer::tests::turmoil::sync_retries_lost_block_after_virtual_timeout",
     ] {
         for seed in [7, 19] {
             assert_eq!(run(test, seed), run(test, seed), "{test}, seed {seed}");

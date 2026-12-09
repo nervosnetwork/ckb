@@ -392,11 +392,8 @@ pub struct InflightState {
 }
 
 impl InflightState {
-    fn new(peer: PeerIndex) -> Self {
-        Self {
-            peer,
-            timestamp: unix_time_as_millis(),
-        }
+    fn new(peer: PeerIndex, timestamp: u64) -> Self {
+        Self { peer, timestamp }
     }
 }
 
@@ -541,6 +538,8 @@ pub struct InflightBlocks {
     time_analyzer: TimeAnalyzer,
     pub(crate) adjustment: bool,
     pub(crate) protect_num: usize,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    simulation_time: Option<(u64, tokio::time::Instant)>,
 }
 
 impl Default for InflightBlocks {
@@ -553,6 +552,8 @@ impl Default for InflightBlocks {
             time_analyzer: TimeAnalyzer::default(),
             adjustment: true,
             protect_num: MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            simulation_time: None,
         }
     }
 }
@@ -588,6 +589,28 @@ impl fmt::Debug for InflightBlocks {
 }
 
 impl InflightBlocks {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn use_simulation_time(&mut self, unix_time: u64) {
+        assert!(
+            self.inflight_states.is_empty(),
+            "set simulation time before creating requests"
+        );
+        self.simulation_time = Some((unix_time, tokio::time::Instant::now()));
+    }
+
+    fn now_millis(&self) -> u64 {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if let Some((base, start)) = self.simulation_time {
+            return base.saturating_add(
+                tokio::time::Instant::now()
+                    .saturating_duration_since(start)
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            );
+        }
+        unix_time_as_millis()
+    }
     pub fn blocks_iter(&self) -> impl Iterator<Item = (&PeerIndex, &HashSet<BlockNumberAndHash>)> {
         self.download_schedulers.iter().map(|(k, v)| (k, &v.hashes))
     }
@@ -627,7 +650,7 @@ impl InflightBlocks {
     }
 
     pub fn mark_slow_block(&mut self, tip: BlockNumber) {
-        let now = ckb_systemtime::unix_time_as_millis();
+        let now = self.now_millis();
         for key in self.inflight_states.keys() {
             if key.number > tip + 1 {
                 break;
@@ -637,7 +660,7 @@ impl InflightBlocks {
     }
 
     pub fn prune(&mut self, tip: BlockNumber) -> HashSet<PeerIndex> {
-        let now = unix_time_as_millis();
+        let now = self.now_millis();
         let mut disconnect_list = HashSet::new();
         // Since statistics are currently disturbed by the processing block time, when the number
         // of transactions increases, the node will be accidentally evicted.
@@ -747,17 +770,18 @@ impl InflightBlocks {
     }
 
     pub fn insert(&mut self, peer: PeerIndex, block: BlockNumberAndHash) -> bool {
+        let now = self.now_millis();
         let state = self.inflight_states.entry(block.clone());
         match state {
             Entry::Occupied(_entry) => return false,
-            Entry::Vacant(entry) => entry.insert(InflightState::new(peer)),
+            Entry::Vacant(entry) => entry.insert(InflightState::new(peer, now)),
         };
 
         if self.restart_number >= block.number {
             // All new requests smaller than restart_number mean that they are cleaned up and
             // cannot be immediately marked as cleaned up again.
-            self.trace_number
-                .insert(block.clone(), unix_time_as_millis());
+            let trace_now = self.now_millis();
+            self.trace_number.insert(block.clone(), trace_now);
         }
 
         let download_scheduler = self.download_schedulers.entry(peer).or_default();
@@ -785,14 +809,15 @@ impl InflightBlocks {
 
     pub fn remove_by_block(&mut self, block: BlockNumberAndHash) -> bool {
         let should_punish = self.download_schedulers.len() > self.protect_num;
+        let state = self.inflight_states.remove(&block);
+        let now = self.now_millis();
         let download_schedulers = &mut self.download_schedulers;
         let trace = &mut self.trace_number;
         let time_analyzer = &mut self.time_analyzer;
         let adjustment = self.adjustment;
-        self.inflight_states
-            .remove(&block)
+        state
             .map(|state| {
-                let elapsed = unix_time_as_millis().saturating_sub(state.timestamp);
+                let elapsed = now.saturating_sub(state.timestamp);
                 if let Some(set) = download_schedulers.get_mut(&state.peer) {
                     set.hashes.remove(&block);
                     if adjustment {
