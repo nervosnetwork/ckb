@@ -9,6 +9,26 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use turmoil::net::{TcpListener, TcpStream};
 
+fn simulated_unix_time() -> Option<u64> {
+    turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap())
+}
+
+#[test]
+fn wall_clock_follows_simulation_and_is_restored() {
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("clock", async {
+        let start = ckb_systemtime::unix_time_as_millis();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(ckb_systemtime::unix_time_as_millis(), start + 5_000);
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+    // Outside a simulated host the provider falls back to the ordinary clock.
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || {
+        assert!(ckb_systemtime::unix_time_as_millis() > 1_000_000);
+    });
+}
+
 fn simulated_peer(peer: PeerIndex) -> ckb_network::Peer {
     ckb_network::Peer::new(
         peer,
@@ -156,7 +176,7 @@ fn relay_retries_failed_send_at_virtual_timeout() {
         assert_eq!(destination, second);
         Ok(())
     });
-    sim.run().unwrap();
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
 }
 
 #[test]
@@ -191,7 +211,7 @@ fn inflight_block_timeout_follows_simulated_time() {
         );
         Ok(())
     });
-    sim.run().unwrap();
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
 }
 
 #[test]
@@ -237,7 +257,7 @@ fn getheaders_dedup_follows_simulated_time() {
         assert_eq!(retry, first);
         Ok(())
     });
-    sim.run().unwrap();
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
 }
 
 #[test]
@@ -424,7 +444,7 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         socket.write_all(&transaction_reply).await?;
         Ok(())
     });
-    sim.run().unwrap();
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
     Arc::try_unwrap(trace).unwrap().into_inner().unwrap()
 }
 
@@ -499,7 +519,7 @@ fn sync_received_requires_a_multithread_runtime() {
         );
         Ok(())
     });
-    sim.run().unwrap();
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
 }
 
 #[test]
@@ -896,7 +916,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                     (
                         packed::CompactBlock::new_builder().build(),
                         Default::default(),
-                        u64::MAX,
+                        ckb_systemtime::unix_time_as_millis(),
                     ),
                 );
             }
@@ -911,12 +931,18 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             context.take_sent_messages().is_empty(),
             "pending compact block should suppress download"
         );
+        tokio::time::sleep(Duration::from_secs(2)).await;
         follower
-            .shared()
-            .state()
-            .pending_compact_blocks()
-            .await
-            .clear();
+            .notify(
+                Arc::clone(&protocol),
+                crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
+            )
+            .await;
+        assert!(
+            context.take_sent_messages().is_empty(),
+            "pending compact block remains protected at the boundary"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
         let fetch_started = tokio::time::Instant::now();
         follower
             .notify(
@@ -1076,7 +1102,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         assert_eq!(&ack, b"ok");
         Ok(())
     });
-    sim.run().unwrap();
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
     if std::env::var_os("CKB_TURMOIL_SYNC_REPLAY").is_some() {
         eprintln!("SYNC_TRACE={:?}", trace.lock().unwrap());
     }

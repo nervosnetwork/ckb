@@ -16,7 +16,15 @@ The block in-flight tracker has a separate test-only simulated millisecond clock
 The three-block scenario drops one response and verifies that the request remains
 in flight at the exact timeout and is retried after the boundary. This clock also
 requires accesses on the same simulated runtime; it does not virtualize wall-clock
-reads elsewhere in Sync or the real chain service.
+reads in real chain-service threads.
+
+The `ckb-systemtime` simulation feature additionally installs a scoped, thread-local
+Unix clock around each simulation run, following Fiber's simulation-clock approach.
+Calls made inside a Turmoil host observe its virtual epoch and elapsed time; calls
+outside a host fall back to the normal clock. This lets block selection check the
+two-second pending compact-block deadline with simulated time. The hook is not
+propagated to other threads and does not cover direct `SystemTime` reads. The
+separate in-flight clock and monotonic node clock are still required.
 
 This is a protocol-level experiment, not a full node simulator. A recording protocol
 context forwards outgoing messages through a bounded queue to a Turmoil TCP writer;
