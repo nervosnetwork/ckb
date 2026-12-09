@@ -55,6 +55,14 @@ This is application-message loss, not TCP packet loss. Chain verification still
 runs on real OS threads, so these cases do not establish deterministic replay of
 all node behavior. The older scripted three-block scenario triggers its block fetch
 notifications explicitly and separately checks exact timeout boundaries.
+
+A further case synchronizes enough blocks for a spendable cellbase, submits a real
+transaction to the leader's tx pool, and checks that the follower's tx pool contains
+it after the Relay hash, request and transaction messages. For the synchronous tx
+verification branch, the tx-pool simulation feature runs the verifier inline only
+inside a simulated host; this can block the simulated world and does not reproduce
+production thread scheduling. Node initialization also uses real blocking threads
+for chain setup.
 The fixtures still use real chain service threads, storage and other system time. The relay
 transaction assertion checks that the requested transaction becomes known to Sync;
 it does not assert successful tx-pool verification or persistence. These real-world

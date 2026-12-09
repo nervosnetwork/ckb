@@ -252,6 +252,30 @@ fn simulated_context_reports_full_outbound_queue() {
 }
 
 #[test]
+fn simulated_broadcast_respects_target_selection() {
+    let (outbound, mut receiver) = tokio::sync::mpsc::channel(4);
+    let context = MockProtocolContext::with_outbound(SupportProtocols::RelayV3, outbound);
+    for index in 0..3 {
+        let mut peer = simulated_peer(PeerIndex::from(index));
+        if index != 2 {
+            peer.protocols
+                .insert(SupportProtocols::RelayV3.protocol_id(), "3".to_owned());
+        }
+        context.add_peer(peer);
+    }
+    context
+        .quick_filter_broadcast(
+            ckb_network::TargetSession::Filter(Box::new(|peer| *peer == PeerIndex::from(1))),
+            vec![9].into(),
+        )
+        .unwrap();
+    let (_, destination, data) = receiver.try_recv().unwrap();
+    assert_eq!(destination, PeerIndex::from(1));
+    assert_eq!(data.as_ref(), &[9]);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
 fn relay_retries_failed_send_at_virtual_timeout() {
     let (chain, mut relayer, _) = build_chain(0);
     let mut sync = crate::synchronizer::Synchronizer::new(
@@ -490,6 +514,10 @@ struct SyncNodeConfig {
     dropped: Arc<AtomicBool>,
     dropped_hash: Arc<Mutex<Option<packed::Byte32>>>,
     block_requests: Arc<AtomicUsize>,
+    relay_messages: Arc<AtomicUsize>,
+    transaction: Option<ckb_types::core::TransactionView>,
+    chain_ready: tokio::sync::watch::Sender<bool>,
+    chain_notification: tokio::sync::watch::Receiver<bool>,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -506,6 +534,10 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         dropped,
         dropped_hash,
         block_requests,
+        relay_messages,
+        transaction,
+        chain_ready,
+        mut chain_notification,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
@@ -516,15 +548,19 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
     let controller = chain.chain_controller().clone();
     *scope.lock().unwrap() = Some(chain);
+    pack.take_tx_pool_builder().start(network);
     for block in blocks {
-        controller
-            .blocking_process_block_with_switch(
+        let controller = controller.clone();
+        tokio::task::spawn_blocking(move || {
+            controller.blocking_process_block_with_switch(
                 Arc::new(block),
                 ckb_verification_traits::Switch::DISABLE_ALL,
             )
-            .unwrap();
+        })
+        .await
+        .unwrap()
+        .unwrap();
     }
-    pack.take_tx_pool_builder().start(network);
     let shared = Arc::new(crate::SyncShared::new(
         shared,
         Default::default(),
@@ -550,7 +586,16 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     let sync_protocol: Arc<dyn CKBProtocolContext + Sync> = sync_context.clone();
     let relay_protocol: Arc<dyn CKBProtocolContext + Sync> = relay_context.clone();
     let peer = PeerIndex::from(0);
-    sync_context.add_peer(simulated_peer(peer));
+    let mut sync_peer = simulated_peer(peer);
+    sync_peer
+        .protocols
+        .insert(SupportProtocols::Sync.protocol_id(), "3".to_owned());
+    sync_context.add_peer(sync_peer);
+    let mut relay_peer = simulated_peer(peer);
+    relay_peer
+        .protocols
+        .insert(SupportProtocols::RelayV3.protocol_id(), "3".to_owned());
+    relay_context.add_peer(relay_peer);
     sync.init(Arc::clone(&sync_protocol)).await;
     relay.init(Arc::clone(&relay_protocol)).await;
     sync.connected(Arc::clone(&sync_protocol), peer, "3").await;
@@ -571,16 +616,32 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             }
         }
     });
+    let mut transaction_sent = false;
+    let mut chain_synchronized = false;
+    let mut rejects = shared
+        .shared()
+        .notify_controller()
+        .subscribe_reject_transaction("dst-test")
+        .await;
     loop {
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
+            Some((_, reason)) = rejects.recv() => { panic!("transaction rejected: {reason:?}"); },
+            _ = chain_notification.changed(), if !observe_tip && transaction.is_some() && !transaction_sent => {
+                shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.unwrap();
+                transaction_sent = true;
+            }
             frame = incoming.recv() => {
                 let (id, bytes) = frame.expect("reader stopped")?;
                 if id == SupportProtocols::Sync.protocol_id() {
                     sync.received(Arc::clone(&sync_protocol), peer, bytes.into()).await;
+                    let bans = sync_context.take_bans();
+                    assert!(bans.is_empty(), "sync rejected message: {bans:?}");
                 } else if id == SupportProtocols::RelayV3.protocol_id() {
                     relay.received(Arc::clone(&relay_protocol), peer, bytes.into()).await;
+                    let bans = relay_context.take_bans();
+                    assert!(bans.is_empty(), "relay rejected message: {bans:?}");
                 } else {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unknown protocol"));
                 }
@@ -615,13 +676,41 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         }
                         _ => {}
                     }
+                } else if id == SupportProtocols::RelayV3.protocol_id() {
+                    let message = packed::RelayMessageReader::from_compatible_slice(&bytes).unwrap();
+                    let bit = match message.to_enum() {
+                        packed::RelayMessageUnionReader::RelayTransactionHashes(_) => 1,
+                        packed::RelayMessageUnionReader::GetRelayTransactions(_) => 2,
+                        packed::RelayMessageUnionReader::RelayTransactions(_) => 4,
+                        _ => 0,
+                    };
+                    relay_messages.fetch_or(bit, Ordering::Relaxed);
                 }
                 write_frame(&mut writer, id, &bytes).await?;
             }
         }
         if observe_tip && shared.active_chain().tip_header().hash() == expected_tip {
-            finished.send(true).unwrap();
-            break;
+            if !chain_synchronized {
+                chain_ready.send(true).unwrap();
+                chain_synchronized = true;
+            }
+            let transaction_received = if let Some(tx) = &transaction {
+                !shared
+                    .shared()
+                    .tx_pool_controller()
+                    .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()]))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            } else {
+                true
+            };
+            if transaction_received {
+                let bans = sync_context.take_bans();
+                assert!(bans.is_empty(), "sync unexpectedly banned peer: {bans:?}");
+                finished.send(true).unwrap();
+                break;
+            }
         }
     }
     reader_task.abort();
@@ -634,27 +723,48 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
 #[test]
 fn two_simulated_nodes_sync_real_blocks() {
     for seed in [7, 19] {
-        run_two_nodes(false, seed);
+        run_two_nodes(false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_retry_a_lost_block() {
     for seed in [7, 19] {
-        run_two_nodes(true, seed);
+        run_two_nodes(true, false, seed);
     }
 }
 
-fn run_two_nodes(drop_block: bool, seed: u64) {
+#[test]
+fn two_simulated_nodes_relay_verified_transaction() {
+    for seed in [7, 19] {
+        run_two_nodes(false, true, seed);
+    }
+}
+
+#[test]
+fn two_simulated_nodes_relay_after_block_loss() {
+    run_two_nodes(true, true, 7);
+}
+
+fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
     use ckb_store::ChainStore;
-    let (fixture_chain, fixture_relayer, _) = build_chain(0);
+    let (fixture_chain, fixture_relayer, always_success) = build_chain(0);
+    let height = if relay_tx {
+        fixture_relayer
+            .shared()
+            .consensus()
+            .finalization_delay_length()
+            + 1
+    } else {
+        3
+    };
     crate::tests::util::generate_blocks(
         fixture_relayer.shared().shared(),
         fixture_chain.chain_controller(),
-        3,
+        height,
     );
     let consensus = fixture_relayer.shared().consensus().clone();
-    let blocks: Vec<_> = (1..=3)
+    let blocks: Vec<_> = (1..=height)
         .map(|number| {
             let hash = fixture_relayer
                 .shared()
@@ -665,6 +775,9 @@ fn run_two_nodes(drop_block: bool, seed: u64) {
         })
         .collect();
     let expected_tip = blocks.last().unwrap().hash();
+    let transaction =
+        relay_tx.then(|| super::helper::new_transaction(&fixture_relayer, 0, &always_success));
+    let leader_transaction = transaction.clone();
     let leader_network = super::helper::dummy_network(fixture_relayer.shared().shared());
     let follower_network = leader_network.clone();
     let leader_consensus = consensus.clone();
@@ -674,18 +787,24 @@ fn run_two_nodes(drop_block: bool, seed: u64) {
     let leader_slot = Arc::clone(&leader_scope);
     let follower_slot = Arc::clone(&follower_scope);
     let (finished, stopped) = tokio::sync::watch::channel(false);
+    let (chain_ready, chain_notification) = tokio::sync::watch::channel(false);
+    let leader_chain_ready = chain_ready.clone();
+    let leader_chain_notification = chain_notification.clone();
     let observer = stopped.clone();
     let leader_finished = finished.clone();
     let leader_stopped = stopped.clone();
     let dropped = Arc::new(AtomicBool::new(false));
     let dropped_hash = Arc::new(Mutex::new(None));
     let block_requests = Arc::new(AtomicUsize::new(0));
+    let relay_messages = Arc::new(AtomicUsize::new(0));
     let leader_dropped = Arc::clone(&dropped);
     let follower_dropped = Arc::clone(&dropped);
     let leader_dropped_hash = Arc::clone(&dropped_hash);
     let follower_dropped_hash = Arc::clone(&dropped_hash);
     let leader_requests = Arc::clone(&block_requests);
     let follower_requests = Arc::clone(&block_requests);
+    let leader_relay_messages = Arc::clone(&relay_messages);
+    let follower_relay_messages = Arc::clone(&relay_messages);
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .simulation_duration(Duration::from_secs(80))
@@ -708,6 +827,10 @@ fn run_two_nodes(drop_block: bool, seed: u64) {
                 dropped: leader_dropped,
                 dropped_hash: leader_dropped_hash,
                 block_requests: leader_requests,
+                relay_messages: leader_relay_messages,
+                transaction: leader_transaction,
+                chain_ready: leader_chain_ready,
+                chain_notification: leader_chain_notification,
             },
         )
         .await?;
@@ -731,6 +854,10 @@ fn run_two_nodes(drop_block: bool, seed: u64) {
                 dropped: follower_dropped,
                 dropped_hash: follower_dropped_hash,
                 block_requests: follower_requests,
+                relay_messages: follower_relay_messages,
+                transaction,
+                chain_ready,
+                chain_notification,
             },
         )
         .await?;
@@ -750,6 +877,13 @@ fn run_two_nodes(drop_block: bool, seed: u64) {
         assert!(
             block_requests.load(Ordering::Relaxed) >= 1,
             "missing block was not requested again"
+        );
+    }
+    if relay_tx {
+        assert_eq!(
+            relay_messages.load(Ordering::Relaxed) & 7,
+            7,
+            "missing Relay transaction exchange"
         );
     }
 }

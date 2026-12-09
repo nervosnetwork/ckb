@@ -378,6 +378,39 @@ impl MockProtocolContext {
         Ok(())
     }
 
+    fn record_broadcast(
+        &self,
+        proto_id: ProtocolId,
+        target: TargetSession,
+        data: P2pBytes,
+    ) -> Result<(), Error> {
+        let registered = || {
+            let mut peers: Vec<_> = self
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, peer)| peer.protocols.contains_key(&proto_id))
+                .map(|(index, _)| *index)
+                .collect();
+            peers.sort();
+            peers
+        };
+        let peers: Vec<_> = match target {
+            TargetSession::All => registered(),
+            TargetSession::Single(peer) => vec![peer],
+            TargetSession::Multi(peers) => peers.collect(),
+            TargetSession::Filter(mut filter) => registered()
+                .into_iter()
+                .filter(|peer| filter(peer))
+                .collect(),
+        };
+        for peer in peers {
+            self.record_sent(proto_id, peer, data.clone())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_sent(
         &self,
         protocol_id: ProtocolId,
@@ -507,19 +540,7 @@ impl CKBProtocolContext for MockProtocolContext {
         target: TargetSession,
         data: Bytes,
     ) -> Result<(), Error> {
-        match target {
-            TargetSession::All => unimplemented!(),
-            TargetSession::Multi(peers) => {
-                for peer in peers {
-                    self.record_sent(proto_id, peer, data.clone())?;
-                }
-            }
-            TargetSession::Single(peer) => {
-                self.record_sent(proto_id, peer, data)?;
-            }
-            TargetSession::Filter(_filter) => {}
-        }
-        Ok(())
+        self.record_broadcast(proto_id, target, data)
     }
     async fn async_disconnect(&self, _peer_index: PeerIndex, _message: &str) -> Result<(), Error> {
         unimplemented!();
@@ -535,16 +556,16 @@ impl CKBProtocolContext for MockProtocolContext {
     fn quick_send_message_to(&self, peer_index: PeerIndex, data: P2pBytes) -> Result<(), Error> {
         self.send_message_to(peer_index, data)
     }
-    fn quick_filter_broadcast(&self, _target: TargetSession, _data: P2pBytes) -> Result<(), Error> {
-        Ok(())
+    fn quick_filter_broadcast(&self, target: TargetSession, data: P2pBytes) -> Result<(), Error> {
+        self.record_broadcast(self.protocol_id(), target, data)
     }
     fn quick_filter_broadcast_with_proto(
         &self,
-        _proto_id: ProtocolId,
-        _target: TargetSession,
-        _data: Bytes,
+        proto_id: ProtocolId,
+        target: TargetSession,
+        data: Bytes,
     ) -> Result<(), Error> {
-        Ok(())
+        self.record_broadcast(proto_id, target, data)
     }
     fn future_task(
         &self,
@@ -582,7 +603,18 @@ impl CKBProtocolContext for MockProtocolContext {
         vec![]
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        let mut peers: Vec<_> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, peer)| {
+                peer.protocols.contains_key(&self.protocol_id()) && !peer.is_block_relay_only()
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        peers.sort();
+        peers
     }
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
