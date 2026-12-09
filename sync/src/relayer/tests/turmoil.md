@@ -2,7 +2,7 @@
 
 Run the focused tests with `cargo test -p ckb-sync --lib relayer::tests::turmoil::`.
 The scenarios exercise the real Relay and Sync handlers over Turmoil TCP, including
-transaction announcements, requests and replies, held links, and a one-block
+transaction announcements, requests and replies, held links, and a three-block
 exchange between independent Sync states. Two tests compare selected event traces
 from fresh processes with the same seed.
 

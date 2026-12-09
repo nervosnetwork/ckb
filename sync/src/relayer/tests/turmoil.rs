@@ -272,17 +272,25 @@ fn run_sync(hold_headers: bool) {
     use ckb_store::ChainStore;
     use ckb_verification_traits::Switch;
 
+    const BLOCKS: u64 = 3;
     let (source_chain, relayer, _) = build_chain(0);
     crate::tests::util::generate_blocks(
         relayer.shared().shared(),
         source_chain.chain_controller(),
-        1,
+        BLOCKS,
     );
     let consensus = relayer.shared().consensus().clone();
     let follower_consensus = consensus.clone();
     let tip = relayer.shared().active_chain().tip_header();
     let expected_tip_hash = tip.hash();
-    let block = relayer.shared().store().get_block(&tip.hash()).unwrap();
+    let blocks: Vec<_> = (1..=BLOCKS)
+        .map(|number| {
+            let hash = relayer.shared().store().get_block_hash(number).unwrap();
+            relayer.shared().store().get_block(&hash).unwrap()
+        })
+        .collect();
+    let hashes: Vec<_> = blocks.iter().map(|block| block.hash()).collect();
+    let follower_hashes = hashes.clone();
     let peer = PeerIndex::from(0);
     let genesis = consensus.genesis_hash();
     let request = packed::SyncMessage::new_builder()
@@ -297,7 +305,12 @@ fn run_sync(hold_headers: bool) {
     let expected = packed::SyncMessage::new_builder()
         .set(
             packed::SendHeaders::new_builder()
-                .headers(vec![tip.data()])
+                .headers(
+                    blocks
+                        .iter()
+                        .map(|block| block.header().data())
+                        .collect::<Vec<_>>(),
+                )
                 .build(),
         )
         .build()
@@ -306,17 +319,21 @@ fn run_sync(hold_headers: bool) {
     let block_request = packed::SyncMessage::new_builder()
         .set(
             packed::GetBlocks::new_builder()
-                .block_hashes(vec![expected_tip_hash.clone()])
+                .block_hashes(hashes)
                 .build(),
         )
         .build()
         .as_bytes();
     let block_request_len = block_request.len();
-    let block_response = packed::SyncMessage::new_builder()
-        .set(packed::SendBlock::new_builder().block(block.data()).build())
-        .build()
-        .as_bytes();
-    let block_response_len = block_response.len();
+    let expected_blocks: std::collections::HashSet<_> = blocks
+        .iter()
+        .map(|block| {
+            packed::SyncMessage::new_builder()
+                .set(packed::SendBlock::new_builder().block(block.data()).build())
+                .build()
+                .as_bytes()
+        })
+        .collect();
     let transaction = ckb_types::core::TransactionBuilder::default().build();
     let transaction_hash = transaction.hash();
     let leader_transaction_hash = transaction_hash.clone();
@@ -367,10 +384,12 @@ fn run_sync(hold_headers: bool) {
             .build()
             .unwrap();
         let chain = ChainServiceScope::new(pack.take_chain_services_builder());
-        chain
-            .chain_controller()
-            .blocking_process_block_with_switch(Arc::new(block), Switch::DISABLE_ALL)
-            .unwrap();
+        for block in blocks {
+            chain
+                .chain_controller()
+                .blocking_process_block_with_switch(Arc::new(block), Switch::DISABLE_ALL)
+                .unwrap();
+        }
         let shared = Arc::new(crate::SyncShared::new(
             shared,
             Default::default(),
@@ -430,19 +449,22 @@ fn run_sync(hold_headers: bool) {
         socket.read_exact(&mut get_blocks).await?;
         sync.received(protocol, peer, get_blocks.into()).await;
         for _ in 0..1000 {
-            if context.sent_messages_len() > 0 {
+            if context.sent_messages_len() >= BLOCKS as usize {
                 break;
             }
             tokio::task::yield_now().await;
         }
         let blocks = context.take_sent_messages();
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].1, peer);
+        assert_eq!(blocks.len(), BLOCKS as usize);
         leader_trace
             .lock()
             .unwrap()
             .push((turmoil::elapsed(), "block sent"));
-        socket.write_all(&blocks[0].2).await?;
+        for (_, destination, bytes) in blocks {
+            assert_eq!(destination, peer);
+            socket.write_u32(bytes.len().try_into().unwrap()).await?;
+            socket.write_all(&bytes).await?;
+        }
         let mut announced = vec![0; announcement_len];
         socket.read_exact(&mut announced).await?;
         relayer
@@ -536,15 +558,16 @@ fn run_sync(hold_headers: bool) {
             .push((turmoil::elapsed(), "best header advanced"));
         {
             let mut pending = follower.shared().state().pending_compact_blocks().await;
-            pending.insert(
-                expected_tip_hash.clone(),
-                (
-                    packed::CompactBlock::new_builder().build(),
-                    Default::default(),
-                    // Keep this entry unexpired regardless of real test scheduling.
-                    u64::MAX,
-                ),
-            );
+            for hash in &follower_hashes {
+                pending.insert(
+                    hash.clone(),
+                    (
+                        packed::CompactBlock::new_builder().build(),
+                        Default::default(),
+                        u64::MAX,
+                    ),
+                );
+            }
         }
         follower
             .notify(
@@ -561,7 +584,7 @@ fn run_sync(hold_headers: bool) {
             .state()
             .pending_compact_blocks()
             .await
-            .remove(&expected_tip_hash);
+            .clear();
         follower
             .notify(
                 Arc::clone(&protocol),
@@ -579,10 +602,18 @@ fn run_sync(hold_headers: bool) {
         assert_eq!(requests[0].1, peer);
         assert_eq!(requests[0].2, block_request);
         socket.write_all(&requests[0].2).await?;
-        let mut block_bytes = vec![0; block_response_len];
-        socket.read_exact(&mut block_bytes).await?;
-        assert_eq!(block_bytes.as_slice(), block_response.as_ref());
-        follower.received(protocol, peer, block_bytes.into()).await;
+        let mut expected_blocks = expected_blocks;
+        for _ in 0..BLOCKS {
+            let length = socket.read_u32().await? as usize;
+            assert!(length <= 1_000_000, "unexpected block response size");
+            let mut block_bytes = vec![0; length];
+            socket.read_exact(&mut block_bytes).await?;
+            assert!(expected_blocks.remove(block_bytes.as_slice()));
+            follower
+                .received(Arc::clone(&protocol), peer, block_bytes.into())
+                .await;
+        }
+        assert!(expected_blocks.is_empty());
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while follower.shared().active_chain().tip_header().hash() != expected_tip_hash {
             let bans = context.take_bans();
