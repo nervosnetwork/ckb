@@ -36,6 +36,11 @@ about Tentacle's production limits. The adapter reports full or closed queues
 immediately; it does not model Tentacle framing, backpressure or handshake. Tests explicitly call
 the real protocol `connected` callbacks after creating simulated peer metadata;
 the actual Tentacle connection lifecycle is not exercised.
+The standalone Relay scenario dispatches incoming frames, outbound messages and
+the protocol-registered transaction-request timer in one event loop. A dedicated
+reader keeps partial frames across timer ticks, and the simulated connection calls
+the real disconnect callbacks on shutdown. Other registered timers and the Sync
+scenario are not yet driven by this loop.
 The fixtures still use real chain service threads, storage and other system time. The relay
 transaction assertion checks that the requested transaction becomes known to Sync;
 it does not assert successful tx-pool verification or persistence. These real-world

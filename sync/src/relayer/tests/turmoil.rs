@@ -391,7 +391,6 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         )
         .build()
         .as_bytes();
-    let transaction_reply_length = transaction_reply.len();
     let message = packed::RelayMessage::new_builder()
         .set(
             packed::RelayTransactionHashes::new_builder()
@@ -400,7 +399,6 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         )
         .build();
     let bytes = message.as_bytes();
-    let length = bytes.len();
     let expected_request = packed::RelayMessage::new_builder()
         .set(
             packed::GetRelayTransactions::new_builder()
@@ -409,7 +407,6 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         )
         .build()
         .as_bytes();
-    let request_length = expected_request.len();
     let mut sim = turmoil::Builder::new().rng_seed(seed).build();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let receiver_trace = Arc::clone(&trace);
@@ -428,81 +425,67 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         let listener = TcpListener::bind("0.0.0.0:1234").await?;
         let (socket, _) = listener.accept().await?;
         let (mut reader, mut writer) = tokio::io::split(socket);
-        let writer_task = tokio::spawn(async move {
-            let (protocol_id, destination, bytes) = outgoing.recv().await.expect("relay request");
-            assert_eq!(protocol_id, SupportProtocols::RelayV3.protocol_id());
-            assert_eq!(destination, PeerIndex::from(0));
-            writer.write_all(&bytes).await
+        let (inbound, mut incoming) = tokio::sync::mpsc::channel(16);
+        // A dedicated reader retains partial frames across timer events.
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let frame = read_frame(&mut reader).await;
+                let failed = frame.is_err();
+                if inbound.send(frame).await.is_err() || failed {
+                    break;
+                }
+            }
         });
-        let mut received = vec![0; length];
         let peer = PeerIndex::from(0);
         assert!(!relayer.shared().active_chain().is_initial_block_download());
         sync_context.add_peer(simulated_peer(peer));
-        sync.connected(Arc::clone(&sync_context) as _, peer, "3")
-            .await;
+        sync.connected(Arc::clone(&sync_context) as _, peer, "3").await;
         relayer.connected(Arc::clone(&protocol), peer, "3").await;
-        let mut received_length = 0;
+        let mut announced = false;
         let mut ticks_before_announcement = 0;
-        while received_length < length {
+        loop {
             tokio::select! {
-                result = reader.read(&mut received[received_length..]) => {
-                    let count = result?;
-                    assert_ne!(count, 0, "connection closed before announcement");
-                    received_length += count;
+                biased;
+                frame = incoming.recv() => {
+                    let (id, bytes) = frame.expect("reader stopped")?;
+                    assert_eq!(id, SupportProtocols::RelayV3.protocol_id());
+                    if !announced {
+                        if hold_network {
+                            assert!(ticks_before_announcement > 0);
+                            receiver_trace.lock().unwrap().push((turmoil::elapsed(), "announcement delayed"));
+                        }
+                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "announcement received"));
+                        announced = true;
+                    }
+                    relayer.received(Arc::clone(&protocol), peer, bytes.into()).await;
+                    if relayer.shared().state().already_known_tx(&expected_hash) {
+                        assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_none());
+                        break;
+                    }
+                    assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_some());
                 }
                 _ = ticker.tick() => {
                     relayer.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
-                    ticks_before_announcement += 1;
-                    assert!(context.take_sent_messages().is_empty());
+                    if !announced {
+                        ticks_before_announcement += 1;
+                        assert!(context.take_sent_messages().is_empty());
+                    }
+                }
+                message = outgoing.recv() => {
+                    let (id, destination, bytes) = message.expect("outbound closed");
+                    assert_eq!(id, SupportProtocols::RelayV3.protocol_id());
+                    assert_eq!(destination, peer);
+                    let sent = context.take_sent_messages();
+                    assert_eq!(sent.len(), 1);
+                    receiver_trace.lock().unwrap().push((turmoil::elapsed(), "request sent"));
+                    write_frame(&mut writer, id, &bytes).await?;
                 }
             }
         }
-        if hold_network {
-            assert!(ticks_before_announcement > 0);
-            receiver_trace
-                .lock()
-                .unwrap()
-                .push((turmoil::elapsed(), "announcement delayed"));
-        }
-        receiver_trace
-            .lock()
-            .unwrap()
-            .push((turmoil::elapsed(), "announcement received"));
-        relayer
-            .received(Arc::clone(&protocol), peer, received.into())
-            .await;
-        assert!(
-            relayer
-                .shared()
-                .state()
-                .unknown_tx_hashes()
-                .get_priority(&expected_hash)
-                .is_some()
-        );
-        ticker.tick().await;
-        relayer
-            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
-            .await;
-        let sent = context.take_sent_messages();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1, peer);
-        receiver_trace
-            .lock()
-            .unwrap()
-            .push((turmoil::elapsed(), "request sent"));
-        writer_task.await.unwrap()?;
-        let mut reply = vec![0; transaction_reply_length];
-        reader.read_exact(&mut reply).await?;
-        relayer.received(protocol, peer, reply.into()).await;
-        assert!(relayer.shared().state().already_known_tx(&expected_hash));
-        assert!(
-            relayer
-                .shared()
-                .state()
-                .unknown_tx_hashes()
-                .get_priority(&expected_hash)
-                .is_none()
-        );
+        reader_task.abort();
+        let _ = reader_task.await;
+        relayer.disconnected(Arc::clone(&protocol), peer).await;
+        sync.disconnected(Arc::clone(&sync_context) as _, peer).await;
         receiver_trace
             .lock()
             .unwrap()
@@ -515,19 +498,24 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         if hold_network {
             turmoil::hold("sender", "receiver");
         }
-        socket.write_all(&bytes).await?;
+        write_frame(&mut socket, SupportProtocols::RelayV3.protocol_id(), &bytes).await?;
         if hold_network {
             tokio::time::sleep(Duration::from_millis(250)).await;
             turmoil::release("sender", "receiver");
         }
-        let mut response = vec![0; request_length];
-        socket.read_exact(&mut response).await?;
+        let (id, response) = read_frame(&mut socket).await?;
+        assert_eq!(id, SupportProtocols::RelayV3.protocol_id());
         assert_eq!(response.as_slice(), expected_request.as_ref());
         sender_trace
             .lock()
             .unwrap()
             .push((turmoil::elapsed(), "request received"));
-        socket.write_all(&transaction_reply).await?;
+        write_frame(
+            &mut socket,
+            SupportProtocols::RelayV3.protocol_id(),
+            &transaction_reply,
+        )
+        .await?;
         Ok(())
     });
     ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
