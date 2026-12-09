@@ -1391,10 +1391,14 @@ impl SyncState {
             queued.is_empty(),
             "set simulation clock before enqueueing transactions"
         );
+        assert!(
+            self.pending_get_headers.read().is_empty(),
+            "set simulation clock before requesting headers"
+        );
         self.simulation_clock.store(true, Ordering::Relaxed);
     }
 
-    fn transaction_clock_now(&self) -> Instant {
+    fn protocol_clock_now(&self) -> Instant {
         #[cfg(all(test, not(target_family = "wasm")))]
         if self.simulation_clock.load(Ordering::Relaxed) {
             return tokio::time::Instant::now().into_std();
@@ -1540,7 +1544,7 @@ impl SyncState {
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
-        let now = self.transaction_clock_now();
+        let now = self.protocol_clock_now();
 
         if !unknown_tx_hashes
             .peek()
@@ -1557,7 +1561,7 @@ impl SyncState {
             }
 
             if let Some(peer_index) =
-                priority.next_request_peer_with_clock(|| self.transaction_clock_now())
+                priority.next_request_peer_with_clock(|| self.protocol_clock_now())
             {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
                 unknown_tx_hashes.push(tx_hash, priority);
@@ -1583,7 +1587,7 @@ impl SyncState {
                 }
                 keyed_priority_queue::Entry::Vacant(entry) => {
                     entry.set_priority(UnknownTxHashPriority {
-                        request_time: self.transaction_clock_now(),
+                        request_time: self.protocol_clock_now(),
                         peers: vec![peer_index],
                         requested: false,
                     })
@@ -2023,7 +2027,7 @@ impl ActiveChain {
             .write()
             .get(&(peer, block_number_and_hash.hash()))
         {
-            let now = Instant::now();
+            let now = self.state().protocol_clock_now();
             if last_time
                 .checked_add(GET_HEADERS_TIMEOUT)
                 .map(|deadline| now < deadline)
@@ -2041,10 +2045,10 @@ impl ActiveChain {
                 );
             }
         }
-        self.state()
-            .pending_get_headers
-            .write()
-            .put((peer, block_number_and_hash.hash()), Instant::now());
+        self.state().pending_get_headers.write().put(
+            (peer, block_number_and_hash.hash()),
+            self.state().protocol_clock_now(),
+        );
 
         debug!(
             "send_getheaders_to_peer peer={}, hash={}",

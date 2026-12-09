@@ -6,11 +6,11 @@ transaction announcements, requests and replies, held links, and a three-block
 exchange between independent Sync states. Two tests compare selected event traces
 from fresh processes with the same seed.
 
-The Relay retry scenario also enables a test-only node clock backed by the
-current Tokio runtime. Advancing Turmoil time then drives the unknown-transaction
-request queue through its retry boundary. The hook must be installed before any
-transaction is queued and all accesses to that simulated node must remain on the
-same simulated runtime. Production and ordinary tests use the system clock.
+The Relay retry and GetHeaders dedup scenarios enable a test-only node clock backed
+by the current Tokio runtime. Advancing Turmoil time drives the unknown-transaction
+request queue and GetHeaders dedup deadlines. The hook must be installed before
+either state is populated, and all accesses to that simulated node must remain on
+the same simulated runtime. Production and ordinary tests use the system clock.
 
 The block in-flight tracker has a separate test-only simulated millisecond clock.
 The three-block scenario drops one response and verifies that the request remains

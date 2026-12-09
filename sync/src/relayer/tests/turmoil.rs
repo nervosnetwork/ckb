@@ -182,6 +182,52 @@ fn inflight_block_timeout_follows_simulated_time() {
 }
 
 #[test]
+fn getheaders_dedup_follows_simulated_time() {
+    use ckb_shared::SharedBuilder;
+    let (_chain, relayer, _) = build_chain(0);
+    let consensus = relayer.shared().consensus().clone();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(20))
+        .build();
+    sim.client("sync", async move {
+        let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+        let (shared, mut pack) = SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+            .build()
+            .unwrap();
+        let shared =
+            crate::SyncShared::new(shared, Default::default(), pack.take_relay_tx_receiver());
+        shared.state().use_simulation_clock();
+        let (outbound, mut receiver) = tokio::sync::mpsc::channel(4);
+        let context: Arc<dyn CKBProtocolContext + Sync> = Arc::new(
+            MockProtocolContext::with_outbound(SupportProtocols::Sync, outbound),
+        );
+        let peer = PeerIndex::from(0);
+        let active = shared.active_chain();
+        let tip = active.tip_header();
+        let start = tokio::time::Instant::now();
+        active.send_getheaders_to_peer(&context, peer, tip.clone().into());
+        let (_, target, first) = receiver.recv().await.expect("first GetHeaders");
+        assert_eq!(target, peer);
+        tokio::time::sleep_until(start + Duration::from_secs(15) - Duration::from_millis(1)).await;
+        active.send_getheaders_to_peer(&context, peer, tip.clone().into());
+        assert!(
+            receiver.try_recv().is_err(),
+            "request before the deadline must be suppressed"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        active.send_getheaders_to_peer(&context, peer, tip.into());
+        let (_, target, retry) = receiver.recv().await.expect("GetHeaders retry at deadline");
+        assert_eq!(target, peer);
+        assert_eq!(retry, first);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+#[test]
 fn relay_receives_transaction_announcement_over_simulated_tcp() {
     run_relay(7, false);
 }
@@ -772,6 +818,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         ));
         let mut follower = Synchronizer::new(chain.chain_controller().clone(), shared);
         follower.inline_blocking_for_simulation();
+        follower.shared().state().use_simulation_clock();
         follower
             .shared()
             .state()
@@ -782,11 +829,21 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             .state()
             .peers()
             .sync_connected(peer, false, false, false);
-        let context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+        let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
+        let context = Arc::new(MockProtocolContext::with_outbound(
+            SupportProtocols::Sync,
+            outbound,
+        ));
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         tokio::time::sleep(Duration::from_millis(10)).await;
         let mut socket = TcpStream::connect(("sync", 2345)).await?;
-        socket.write_all(&request).await?;
+        let active = follower.shared().active_chain();
+        active.send_getheaders_to_peer(&protocol, peer, active.tip_header().into());
+        let (_, destination, outgoing_request) = outgoing.recv().await.expect("GetHeaders send");
+        assert_eq!(destination, peer);
+        assert_eq!(outgoing_request, request);
+        assert_eq!(context.take_sent_messages().len(), 1);
+        socket.write_all(&outgoing_request).await?;
         let mut response = vec![0; expected_len];
         if hold_headers {
             assert!(
@@ -862,7 +919,10 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].1, peer);
         assert_eq!(requests[0].2, block_request);
-        socket.write_all(&requests[0].2).await?;
+        let (_, destination, outgoing_request) = outgoing.recv().await.expect("GetBlocks send");
+        assert_eq!(destination, peer);
+        assert_eq!(outgoing_request, requests[0].2);
+        socket.write_all(&outgoing_request).await?;
         let mut expected_blocks = expected_blocks;
         for _ in 0..(BLOCKS - u64::from(drop_block)) {
             let length = socket.read_u32().await? as usize;
@@ -908,6 +968,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                 context.take_sent_messages().is_empty(),
                 "block request retried at the exact timeout"
             );
+            assert!(outgoing.try_recv().is_err());
             assert_eq!(
                 follower
                     .shared()
@@ -953,7 +1014,11 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                 .as_bytes();
             assert_eq!(retries[0].1, peer);
             assert_eq!(retries[0].2, expected_retry);
-            socket.write_all(&retries[0].2).await?;
+            let (_, destination, outgoing_request) =
+                outgoing.recv().await.expect("GetBlocks retry send");
+            assert_eq!(destination, peer);
+            assert_eq!(outgoing_request, retries[0].2);
+            socket.write_all(&outgoing_request).await?;
             let length = socket.read_u32().await? as usize;
             assert!(length <= 1_000_000);
             let mut bytes = vec![0; length];
