@@ -307,6 +307,8 @@ pub(crate) struct MockProtocolContext {
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
     notifications: Mutex<Vec<(Duration, u64)>>,
     bans: Mutex<Vec<String>>,
+    #[cfg(not(target_family = "wasm"))]
+    outbound: Option<tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>>,
 }
 
 impl MockProtocolContext {
@@ -316,7 +318,52 @@ impl MockProtocolContext {
             sent_messages: Default::default(),
             notifications: Default::default(),
             bans: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            outbound: None,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn with_outbound(
+        protocol: SupportProtocols,
+        outbound: tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>,
+    ) -> Self {
+        Self {
+            outbound: Some(outbound),
+            ..Self::new(protocol)
+        }
+    }
+
+    fn record_sent(
+        &self,
+        proto_id: ProtocolId,
+        peer: PeerIndex,
+        data: P2pBytes,
+    ) -> Result<(), Error> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(outbound) = &self.outbound {
+            outbound
+                .try_send((proto_id, peer, data.clone()))
+                .map_err(|error| {
+                    let kind = match error {
+                        tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                            std::io::ErrorKind::WouldBlock
+                        }
+                        tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                            std::io::ErrorKind::BrokenPipe
+                        }
+                    };
+                    Error::Io(std::io::Error::new(
+                        kind,
+                        "simulation transport unavailable",
+                    ))
+                })?;
+        }
+        self.sent_messages
+            .lock()
+            .unwrap()
+            .push((proto_id, peer, data));
+        Ok(())
     }
 
     pub(crate) fn has_sent(
@@ -392,11 +439,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages
-            .lock()
-            .unwrap()
-            .push((proto_id, peer_index, data));
-        Ok(())
+        self.record_sent(proto_id, peer_index, data)
     }
     async fn async_send_message_to(
         &self,
@@ -433,17 +476,11 @@ impl CKBProtocolContext for MockProtocolContext {
             TargetSession::All => unimplemented!(),
             TargetSession::Multi(peers) => {
                 for peer in peers {
-                    self.sent_messages
-                        .lock()
-                        .unwrap()
-                        .push((proto_id, peer, data.clone()));
+                    self.record_sent(proto_id, peer, data.clone())?;
                 }
             }
             TargetSession::Single(peer) => {
-                self.sent_messages
-                    .lock()
-                    .unwrap()
-                    .push((proto_id, peer, data));
+                self.record_sent(proto_id, peer, data)?;
             }
             TargetSession::Filter(_filter) => {}
         }
@@ -487,11 +524,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages
-            .lock()
-            .unwrap()
-            .push((proto_id, peer_index, data));
-        Ok(())
+        self.record_sent(proto_id, peer_index, data)
     }
     fn send_message_to(&self, peer_index: PeerIndex, data: P2pBytes) -> Result<(), Error> {
         let protocol_id = self.protocol_id();

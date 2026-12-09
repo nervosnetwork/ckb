@@ -6,10 +6,12 @@ transaction announcements, requests and replies, held links, and a three-block
 exchange between independent Sync states. Two tests compare selected event traces
 from fresh processes with the same seed.
 
-This is a protocol-level experiment, not a full node simulator. Tests explicitly
-forward messages between a recording protocol context and Turmoil sockets; they do
-not exercise Tentacle framing, handshake or actual connection callbacks. The
-fixtures still use real chain service threads, storage and system time. The relay
+This is a protocol-level experiment, not a full node simulator. A recording protocol
+context forwards outgoing messages through a bounded queue to a Turmoil TCP writer;
+the test routes inbound messages to protocol handlers.
+The adapter uses test framing and reports full or closed queues immediately; it
+does not model Tentacle framing, backpressure, handshake or connection callbacks.
+The fixtures still use real chain service threads, storage and system time. The relay
 transaction assertion checks that the requested transaction becomes known to Sync;
 it does not assert successful tx-pool verification or persistence. These real-world
 components can introduce nondeterminism that the selected trace cannot observe.
