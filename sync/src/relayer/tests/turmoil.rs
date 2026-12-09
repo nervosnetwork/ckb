@@ -1,10 +1,11 @@
-use super::helper::{MockProtocolContext, build_chain};
+use super::helper::{MockProtocolContext, TimerUpdate, build_chain};
 use crate::relayer::ASK_FOR_TXS_TOKEN;
 use ckb_network::{
     CKBProtocolContext, CKBProtocolHandler, PeerIndex, ProtocolId, SupportProtocols,
 };
 use ckb_types::{packed, prelude::*};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -12,6 +13,101 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use turmoil::net::{TcpListener, TcpStream};
 
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+// Tentacle schedules one delayed event per registration and reschedules after
+// each callback. Removing a token does not cancel events already in flight.
+#[derive(Default)]
+struct SimulationTimers {
+    intervals: BTreeMap<(ProtocolId, u64), Duration>,
+    pending: BTreeMap<(tokio::time::Instant, u64), (ProtocolId, u64)>,
+    sequence: u64,
+}
+
+impl SimulationTimers {
+    fn schedule(&mut self, key: (ProtocolId, u64)) {
+        if let Some(interval) = self.intervals.get(&key) {
+            let deadline = tokio::time::Instant::now() + *interval;
+            let sequence = self.sequence;
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .expect("timer sequence overflow");
+            self.pending.insert((deadline, sequence), key);
+        }
+    }
+
+    fn update(&mut self, context: &MockProtocolContext) {
+        let protocol = context.protocol_id();
+        for update in context.take_timer_updates() {
+            match update {
+                TimerUpdate::Set(interval, token) => {
+                    assert!(!interval.is_zero(), "zero interval is not supported");
+                    let key = (protocol, token);
+                    self.intervals.entry(key).or_insert(interval);
+                    self.schedule(key);
+                }
+                TimerUpdate::Remove(token) => {
+                    self.intervals.remove(&(protocol, token));
+                }
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending
+            .first_key_value()
+            .map(|((deadline, _), _)| *deadline)
+    }
+
+    fn pop_due(&mut self) -> Option<(ProtocolId, u64)> {
+        if self.next_deadline()? > tokio::time::Instant::now() {
+            return None;
+        }
+        self.pending.pop_first().map(|(_, key)| key)
+    }
+}
+
+#[test]
+fn simulation_timers_preserve_pending_events_after_removal() {
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("timers", async {
+        let sync = MockProtocolContext::new(SupportProtocols::Sync);
+        let relay = MockProtocolContext::new(SupportProtocols::RelayV3);
+        let mut timers = SimulationTimers::default();
+        sync.set_notify(Duration::from_millis(100), 1)
+            .await
+            .unwrap();
+        relay
+            .set_notify(Duration::from_millis(100), 1)
+            .await
+            .unwrap();
+        timers.update(&sync);
+        timers.update(&relay);
+        sync.remove_notify(1).await.unwrap();
+        timers.update(&sync);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = timers.pop_due().unwrap();
+        let second = timers.pop_due().unwrap();
+        assert_eq!(first, (SupportProtocols::Sync.protocol_id(), 1));
+        assert_eq!(second, (SupportProtocols::RelayV3.protocol_id(), 1));
+        timers.schedule(first);
+        timers.schedule(second);
+        assert!(timers.pop_due().is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(timers.pop_due(), Some(second));
+        assert!(timers.pop_due().is_none());
+        // Tentacle retains the first interval for an already registered token.
+        relay
+            .set_notify(Duration::from_millis(300), 1)
+            .await
+            .unwrap();
+        timers.update(&relay);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(timers.pop_due(), Some(second));
+        Ok(())
+    });
+    sim.run().unwrap();
+}
 
 async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -363,11 +459,9 @@ fn relay_resumes_after_simulated_network_delay() {
 }
 
 fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
-    let (chain, mut relayer, _) = build_chain(0);
-    let mut sync = crate::synchronizer::Synchronizer::new(
-        chain.chain_controller().clone(),
-        Arc::clone(relayer.shared()),
-    );
+    let (_fixture_chain, fixture_relayer, _) = build_chain(0);
+    let consensus = fixture_relayer.shared().consensus().clone();
+    let network = super::helper::dummy_network(fixture_relayer.shared().shared());
     let sync_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
     let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
     let context = Arc::new(MockProtocolContext::with_outbound(
@@ -407,12 +501,33 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         )
         .build()
         .as_bytes();
+    // ChainServiceScope joins OS threads in Drop. Move it out of the simulated
+    // runtime so shutdown does not block tasks that still hold its controller.
+    let chain_scope = Arc::new(Mutex::new(None));
+    let receiver_chain_scope = Arc::clone(&chain_scope);
     let mut sim = turmoil::Builder::new().rng_seed(seed).build();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let receiver_trace = Arc::clone(&trace);
     let sender_trace = Arc::clone(&trace);
 
     sim.client("receiver", async move {
+        let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+            .build()
+            .unwrap();
+        pack.take_tx_pool_builder().start(network);
+        let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
+        let chain_controller = chain.chain_controller().clone();
+        *receiver_chain_scope.lock().unwrap() = Some(chain);
+        let shared = Arc::new(crate::SyncShared::new(
+            shared,
+            Default::default(),
+            pack.take_relay_tx_receiver(),
+        ));
+        let mut relayer = crate::Relayer::new(chain_controller.clone(), Arc::clone(&shared));
+        let mut sync = crate::synchronizer::Synchronizer::new(chain_controller, shared);
         relayer.shared().state().use_simulation_clock();
         relayer.init(Arc::clone(&protocol)).await;
         let interval = context
@@ -421,7 +536,8 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
             .find_map(|(interval, token)| (token == ASK_FOR_TXS_TOKEN).then_some(interval))
             .expect("transaction request timer registered");
         assert_eq!(interval, Duration::from_millis(100));
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        let mut timers = SimulationTimers::default();
+        timers.update(&context);
         let listener = TcpListener::bind("0.0.0.0:1234").await?;
         let (socket, _) = listener.accept().await?;
         let (mut reader, mut writer) = tokio::io::split(socket);
@@ -464,9 +580,13 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
                     }
                     assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_some());
                 }
-                _ = ticker.tick() => {
-                    relayer.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
-                    if !announced {
+                _ = tokio::time::sleep_until(timers.next_deadline().expect("Relay timers")) => {
+                    let (id, token) = timers.pop_due().expect("due Relay timer");
+                    assert_eq!(id, SupportProtocols::RelayV3.protocol_id());
+                    relayer.notify(Arc::clone(&protocol), token).await;
+                    timers.schedule((id, token));
+                    timers.update(&context);
+                    if !announced && token == ASK_FOR_TXS_TOKEN {
                         ticks_before_announcement += 1;
                         assert!(context.take_sent_messages().is_empty());
                     }
@@ -518,7 +638,10 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         .await?;
         Ok(())
     });
-    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+    let result = ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run());
+    drop(sim);
+    drop(chain_scope.lock().unwrap().take());
+    result.unwrap();
     Arc::try_unwrap(trace).unwrap().into_inner().unwrap()
 }
 

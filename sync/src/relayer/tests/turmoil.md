@@ -37,12 +37,13 @@ immediately; it does not model Tentacle framing, backpressure or handshake. Test
 the real protocol `connected` callbacks after creating simulated peer metadata;
 the actual Tentacle connection lifecycle is not exercised.
 The standalone Relay scenario dispatches incoming frames, outbound messages and
-the protocol-registered transaction-request timer in one event loop. A dedicated
-reader keeps partial frames across timer ticks, and the simulated connection calls
-the real disconnect callbacks on shutdown. Other registered timers and the Sync
-scenario are not yet driven by this loop. In the combined scenario, the first
-GetHeaders is initiated by Sync's registered header timer and `notify` callback;
-block fetch notifications are still triggered explicitly by the test.
+all Relay-registered timers in one event loop. Its transaction-pool async service
+uses the simulated runtime; the network controller, chain threads and storage still
+use real services. A dedicated reader keeps partial frames across timer ticks, and
+the simulated connection calls the real disconnect callbacks on shutdown. Timer
+removal leaves already scheduled callbacks in flight, as in Tentacle. The combined
+scenario is not yet driven by this loop: its first GetHeaders uses Sync's registered
+header timer, while block fetch notifications are triggered explicitly by the test.
 The fixtures still use real chain service threads, storage and other system time. The relay
 transaction assertion checks that the requested transaction becomes known to Sync;
 it does not assert successful tx-pool verification or persistence. These real-world

@@ -306,10 +306,18 @@ pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
     notifications: Mutex<Vec<(Duration, u64)>>,
+    #[cfg(not(target_family = "wasm"))]
+    timer_updates: Mutex<Vec<TimerUpdate>>,
     bans: Mutex<Vec<String>>,
     peers: Mutex<std::collections::HashMap<PeerIndex, Peer>>,
     #[cfg(not(target_family = "wasm"))]
     outbound: Option<tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) enum TimerUpdate {
+    Set(Duration, u64),
+    Remove(u64),
 }
 
 impl MockProtocolContext {
@@ -318,6 +326,8 @@ impl MockProtocolContext {
             protocol,
             sent_messages: Default::default(),
             notifications: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            timer_updates: Default::default(),
             bans: Default::default(),
             peers: Default::default(),
             #[cfg(not(target_family = "wasm"))]
@@ -392,6 +402,11 @@ impl MockProtocolContext {
         std::mem::take(&mut self.notifications.lock().unwrap())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn take_timer_updates(&self) -> Vec<TimerUpdate> {
+        std::mem::take(&mut self.timer_updates.lock().unwrap())
+    }
+
     pub(crate) fn take_bans(&self) -> Vec<String> {
         std::mem::take(&mut self.bans.lock().unwrap())
     }
@@ -405,10 +420,24 @@ impl MockProtocolContext {
 impl CKBProtocolContext for MockProtocolContext {
     async fn set_notify(&self, interval: Duration, token: u64) -> Result<(), Error> {
         self.notifications.lock().unwrap().push((interval, token));
+        #[cfg(not(target_family = "wasm"))]
+        self.timer_updates
+            .lock()
+            .unwrap()
+            .push(TimerUpdate::Set(interval, token));
         Ok(())
     }
-    async fn remove_notify(&self, _token: u64) -> Result<(), Error> {
-        unimplemented!()
+    async fn remove_notify(&self, token: u64) -> Result<(), Error> {
+        self.notifications
+            .lock()
+            .unwrap()
+            .retain(|(_, registered)| *registered != token);
+        #[cfg(not(target_family = "wasm"))]
+        self.timer_updates
+            .lock()
+            .unwrap()
+            .push(TimerUpdate::Remove(token));
+        Ok(())
     }
     async fn async_quick_send_message(
         &self,
