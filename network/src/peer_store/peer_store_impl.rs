@@ -221,18 +221,21 @@ impl PeerStore {
     {
         // Get info:
         // 1. Not already connected
-        // 2. Not already tried in a minute
-        // 3. Not connected within 3 days
+        // 2. Not banned
+        // 3. Not already tried in a minute
+        // 4. Not connected within 3 days
 
         let now_ms = ckb_systemtime::unix_time_as_millis();
         let addr_expired_ms = now_ms.saturating_sub(ADDR_TRY_TIMEOUT_MS);
         let peers = &self.connected_peers;
+        let ban_list = &self.ban_list;
 
         let filter = |peer_addr: &AddrInfo| {
             filter(peer_addr)
                 && extract_peer_id(&peer_addr.addr)
                     .map(|peer_id| !peers.contains_key(&peer_id))
                     .unwrap_or_default()
+                && !ban_list.is_addr_banned(&peer_addr.addr)
                 && !peer_addr.tried_in_last_minute(now_ms)
                 && !peer_addr.connected(|t| t > addr_expired_ms)
         };
