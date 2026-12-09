@@ -39,15 +39,22 @@ pub fn with_simulation_clock<T>(clock: fn() -> Option<u64>, run: impl FnOnce() -
     run()
 }
 
+/// Whether this thread is currently executing inside a simulated host.
+#[cfg(feature = "simulation")]
+pub fn simulation_clock_active() -> bool {
+    SIMULATION_CLOCK.get().and_then(|clock| clock()).is_some()
+}
+
 #[cfg(all(test, feature = "simulation"))]
 mod simulation_tests {
-    use super::{unix_time_as_millis, with_simulation_clock};
+    use super::{simulation_clock_active, unix_time_as_millis, with_simulation_clock};
 
     #[test]
     fn clock_is_thread_local_and_restored_after_nested_panic() {
         with_simulation_clock(
             || Some(1_234_567_891_234),
             || {
+                assert!(simulation_clock_active());
                 assert_eq!(unix_time_as_millis(), 1_234_567_891_234);
                 std::thread::spawn(|| {
                     assert_ne!(unix_time_as_millis(), 1_234_567_891_234);
@@ -65,8 +72,10 @@ mod simulation_tests {
                 });
                 assert!(result.is_err());
                 assert_eq!(unix_time_as_millis(), 1_234_567_891_234);
+                with_simulation_clock(|| None, || assert!(!simulation_clock_active()));
             },
         );
+        assert!(!simulation_clock_active());
         assert_ne!(unix_time_as_millis(), 1_234_567_891_234);
     }
 }

@@ -53,7 +53,7 @@ faux.workspace = true
 ckb-systemtime = { workspace = true, features = ["enable_faketime", "simulation"] }
 ckb-proposal-table.workspace = true
 ckb-logger-service.workspace = true
-ckb-tx-pool = { workspace = true, features = ["internal"] }
+ckb-tx-pool = { workspace = true, features = ["internal", "simulation"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 turmoil = "=0.7.2"
