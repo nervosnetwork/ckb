@@ -29,8 +29,11 @@ separate in-flight clock and monotonic node clock are still required.
 This is a protocol-level experiment, not a full node simulator. A recording protocol
 context forwards outgoing messages through a bounded queue to a Turmoil TCP writer;
 the test routes inbound messages to protocol handlers.
-The adapter uses test framing and reports full or closed queues immediately; it
-does not model Tentacle framing, backpressure or handshake. Tests explicitly call
+The combined Sync/Relay scenario uses length-delimited test frames carrying the
+protocol ID, so receivers no longer need the expected message size to delimit
+messages. Frames are capped at 16 MiB by the test adapter; this is not a claim
+about Tentacle's production limits. The adapter reports full or closed queues
+immediately; it does not model Tentacle framing, backpressure or handshake. Tests explicitly call
 the real protocol `connected` callbacks after creating simulated peer metadata;
 the actual Tentacle connection lifecycle is not exercised.
 The fixtures still use real chain service threads, storage and other system time. The relay

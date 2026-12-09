@@ -1,13 +1,99 @@
 use super::helper::{MockProtocolContext, build_chain};
 use crate::relayer::ASK_FOR_TXS_TOKEN;
-use ckb_network::{CKBProtocolContext, CKBProtocolHandler, PeerIndex, SupportProtocols};
+use ckb_network::{
+    CKBProtocolContext, CKBProtocolHandler, PeerIndex, ProtocolId, SupportProtocols,
+};
 use ckb_types::{packed, prelude::*};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use turmoil::net::{TcpListener, TcpStream};
+
+const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    protocol: ProtocolId,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if bytes.len() > MAX_FRAME_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "frame too large",
+        ));
+    }
+    let protocol = u32::try_from(protocol.value()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "protocol id too large")
+    })?;
+    writer.write_u32(protocol).await?;
+    writer.write_u32(bytes.len() as u32).await?;
+    writer.write_all(bytes).await
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(ProtocolId, Vec<u8>)> {
+    let protocol = ProtocolId::new(reader.read_u32().await? as usize);
+    let length = reader.read_u32().await? as usize;
+    if length > MAX_FRAME_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await?;
+    Ok((protocol, bytes))
+}
+
+#[test]
+fn transport_frames_preserve_protocols_and_reject_oversize() {
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("frames", async {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let send = tokio::spawn(async move {
+            let protocol = SupportProtocols::Sync.protocol_id();
+            // Split the first header and body across writes, then write a second frame.
+            writer
+                .write_all(&(protocol.value() as u32).to_be_bytes()[..2])
+                .await?;
+            tokio::task::yield_now().await;
+            writer
+                .write_all(&(protocol.value() as u32).to_be_bytes()[2..])
+                .await?;
+            writer.write_u32(3).await?;
+            writer.write_all(&[1]).await?;
+            tokio::task::yield_now().await;
+            writer.write_all(&[2, 3]).await?;
+            write_frame(
+                &mut writer,
+                SupportProtocols::RelayV3.protocol_id(),
+                &[4, 5],
+            )
+            .await?;
+            writer.write_u32(0).await?;
+            writer.write_u32((MAX_FRAME_SIZE + 1) as u32).await?;
+            Ok::<_, std::io::Error>(())
+        });
+        assert_eq!(
+            read_frame(&mut reader).await?,
+            (SupportProtocols::Sync.protocol_id(), vec![1, 2, 3])
+        );
+        assert_eq!(
+            read_frame(&mut reader).await?,
+            (SupportProtocols::RelayV3.protocol_id(), vec![4, 5])
+        );
+        assert_eq!(
+            read_frame(&mut reader).await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        send.await.unwrap()?;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
 
 fn simulated_unix_time() -> Option<u64> {
     turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap())
@@ -573,7 +659,6 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         )
         .build()
         .as_bytes();
-    let request_len = request.len();
     let expected = packed::SyncMessage::new_builder()
         .set(
             packed::SendHeaders::new_builder()
@@ -587,7 +672,6 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         )
         .build()
         .as_bytes();
-    let expected_len = expected.len();
     let block_request = packed::SyncMessage::new_builder()
         .set(
             packed::GetBlocks::new_builder()
@@ -596,16 +680,6 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         )
         .build()
         .as_bytes();
-    let block_request_len = block_request.len();
-    let single_block_request_len = packed::SyncMessage::new_builder()
-        .set(
-            packed::GetBlocks::new_builder()
-                .block_hashes(vec![expected_tip_hash.clone()])
-                .build(),
-        )
-        .build()
-        .as_bytes()
-        .len();
     let expected_blocks: std::collections::HashSet<_> = blocks
         .iter()
         .map(|block| {
@@ -626,7 +700,6 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         )
         .build()
         .as_bytes();
-    let announcement_len = announcement.len();
     let relay_request = packed::RelayMessage::new_builder()
         .set(
             packed::GetRelayTransactions::new_builder()
@@ -635,7 +708,6 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         )
         .build()
         .as_bytes();
-    let relay_request_len = relay_request.len();
     let transaction_reply = packed::RelayMessage::new_builder()
         .set(
             packed::RelayTransactions::new_builder()
@@ -649,7 +721,6 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         )
         .build()
         .as_bytes();
-    let transaction_reply_len = transaction_reply.len();
     let seed = std::env::var("CKB_TURMOIL_SYNC_REPLAY")
         .map(|value| value.parse().expect("integer replay seed"))
         .unwrap_or(7);
@@ -729,19 +800,18 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                     if matches!(
                         message.to_enum(),
                         packed::SyncMessageUnionReader::SendBlock(_)
-                    ) {
-                        if drop_block && !dropped {
-                            dropped = true;
-                            writer_trace
-                                .lock()
-                                .unwrap()
-                                .push((turmoil::elapsed(), "block dropped"));
-                            continue;
-                        }
-                        writer.write_u32(bytes.len().try_into().unwrap()).await?;
+                    ) && drop_block
+                        && !dropped
+                    {
+                        dropped = true;
+                        writer_trace
+                            .lock()
+                            .unwrap()
+                            .push((turmoil::elapsed(), "block dropped"));
+                        continue;
                     }
                 }
-                writer.write_all(&bytes).await?;
+                write_frame(&mut writer, protocol_id, &bytes).await?;
                 if index == 0 && hold_headers {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     turmoil::release("sync", "peer");
@@ -749,8 +819,8 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             }
             Ok::<_, std::io::Error>(writer)
         });
-        let mut incoming = vec![0; request_len];
-        reader.read_exact(&mut incoming).await?;
+        let (incoming_protocol, incoming) = read_frame(&mut reader).await?;
+        assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
         leader_trace
             .lock()
             .unwrap()
@@ -770,8 +840,8 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             .lock()
             .unwrap()
             .push((turmoil::elapsed(), "headers sent"));
-        let mut get_blocks = vec![0; block_request_len];
-        reader.read_exact(&mut get_blocks).await?;
+        let (incoming_protocol, get_blocks) = read_frame(&mut reader).await?;
+        assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
         sync.received(Arc::clone(&protocol), peer, get_blocks.into())
             .await;
         for _ in 0..1000 {
@@ -790,8 +860,8 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             assert_eq!(destination, peer);
         }
         if drop_block {
-            let mut retry = vec![0; single_block_request_len];
-            reader.read_exact(&mut retry).await?;
+            let (incoming_protocol, retry) = read_frame(&mut reader).await?;
+            assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
             sync.received(Arc::clone(&protocol), peer, retry.into())
                 .await;
             for _ in 0..1000 {
@@ -804,8 +874,8 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             assert_eq!(retry_blocks.len(), 1);
             assert_eq!(retry_blocks[0].1, peer);
         }
-        let mut announced = vec![0; announcement_len];
-        reader.read_exact(&mut announced).await?;
+        let (incoming_protocol, announced) = read_frame(&mut reader).await?;
+        assert_eq!(incoming_protocol, SupportProtocols::RelayV3.protocol_id());
         relayer
             .received(Arc::clone(&relay_protocol), peer, announced.into())
             .await;
@@ -824,8 +894,8 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         let relay_sent = relay_context.take_sent_messages();
         assert_eq!(relay_sent.len(), 1);
         assert_eq!(relay_sent[0].1, peer);
-        let mut reply = vec![0; transaction_reply_len];
-        reader.read_exact(&mut reply).await?;
+        let (incoming_protocol, reply) = read_frame(&mut reader).await?;
+        assert_eq!(incoming_protocol, SupportProtocols::RelayV3.protocol_id());
         relayer.received(relay_protocol, peer, reply.into()).await;
         assert!(
             relayer
@@ -878,20 +948,29 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         assert_eq!(destination, peer);
         assert_eq!(outgoing_request, request);
         assert_eq!(context.take_sent_messages().len(), 1);
-        socket.write_all(&outgoing_request).await?;
-        let mut response = vec![0; expected_len];
-        if hold_headers {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), socket.read_exact(&mut response))
-                    .await
-                    .is_err()
-            );
-            follower_trace
-                .lock()
-                .unwrap()
-                .push((turmoil::elapsed(), "headers delayed"));
-        }
-        socket.read_exact(&mut response).await?;
+        write_frame(
+            &mut socket,
+            SupportProtocols::Sync.protocol_id(),
+            &outgoing_request,
+        )
+        .await?;
+        let (response_protocol, response) = {
+            let read = read_frame(&mut socket);
+            tokio::pin!(read);
+            if hold_headers {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), &mut read)
+                        .await
+                        .is_err()
+                );
+                follower_trace
+                    .lock()
+                    .unwrap()
+                    .push((turmoil::elapsed(), "headers delayed"));
+            }
+            read.await?
+        };
+        assert_eq!(response_protocol, SupportProtocols::Sync.protocol_id());
         assert_eq!(response.as_slice(), expected.as_ref());
         follower_trace
             .lock()
@@ -963,13 +1042,16 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         let (_, destination, outgoing_request) = outgoing.recv().await.expect("GetBlocks send");
         assert_eq!(destination, peer);
         assert_eq!(outgoing_request, requests[0].2);
-        socket.write_all(&outgoing_request).await?;
+        write_frame(
+            &mut socket,
+            SupportProtocols::Sync.protocol_id(),
+            &outgoing_request,
+        )
+        .await?;
         let mut expected_blocks = expected_blocks;
         for _ in 0..(BLOCKS - u64::from(drop_block)) {
-            let length = socket.read_u32().await? as usize;
-            assert!(length <= 1_000_000, "unexpected block response size");
-            let mut block_bytes = vec![0; length];
-            socket.read_exact(&mut block_bytes).await?;
+            let (response_protocol, block_bytes) = read_frame(&mut socket).await?;
+            assert_eq!(response_protocol, SupportProtocols::Sync.protocol_id());
             assert!(expected_blocks.remove(block_bytes.as_slice()));
             follower
                 .received(Arc::clone(&protocol), peer, block_bytes.into())
@@ -1059,11 +1141,14 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                 outgoing.recv().await.expect("GetBlocks retry send");
             assert_eq!(destination, peer);
             assert_eq!(outgoing_request, retries[0].2);
-            socket.write_all(&outgoing_request).await?;
-            let length = socket.read_u32().await? as usize;
-            assert!(length <= 1_000_000);
-            let mut bytes = vec![0; length];
-            socket.read_exact(&mut bytes).await?;
+            write_frame(
+                &mut socket,
+                SupportProtocols::Sync.protocol_id(),
+                &outgoing_request,
+            )
+            .await?;
+            let (response_protocol, bytes) = read_frame(&mut socket).await?;
+            assert_eq!(response_protocol, SupportProtocols::Sync.protocol_id());
             assert!(expected_blocks.remove(bytes.as_slice()));
             follower
                 .received(Arc::clone(&protocol), peer, bytes.into())
@@ -1092,11 +1177,21 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             .lock()
             .unwrap()
             .push((turmoil::elapsed(), "block verified"));
-        socket.write_all(&announcement).await?;
-        let mut actual_request = vec![0; relay_request_len];
-        socket.read_exact(&mut actual_request).await?;
+        write_frame(
+            &mut socket,
+            SupportProtocols::RelayV3.protocol_id(),
+            &announcement,
+        )
+        .await?;
+        let (response_protocol, actual_request) = read_frame(&mut socket).await?;
+        assert_eq!(response_protocol, SupportProtocols::RelayV3.protocol_id());
         assert_eq!(actual_request.as_slice(), relay_request.as_ref());
-        socket.write_all(&transaction_reply).await?;
+        write_frame(
+            &mut socket,
+            SupportProtocols::RelayV3.protocol_id(),
+            &transaction_reply,
+        )
+        .await?;
         let mut ack = [0; 2];
         socket.read_exact(&mut ack).await?;
         assert_eq!(&ack, b"ok");
