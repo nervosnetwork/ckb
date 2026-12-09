@@ -135,6 +135,145 @@ fn pop_ask_for_txs_retries_with_another_peer() {
 }
 
 #[test]
+fn unknown_tx_does_not_request_from_disconnected_peer() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let disconnected = PeerIndex::from(0);
+    let connected = PeerIndex::from(1);
+    let hash = Byte32::zero();
+    state
+        .peers()
+        .sync_connected(disconnected, false, false, false);
+    state.peers().sync_connected(connected, false, false, false);
+    state.peers().relay_connected(disconnected);
+    state.peers().relay_connected(connected);
+    assert!(
+        state
+            .add_ask_for_txs(disconnected, vec![hash.clone()])
+            .is_ok()
+    );
+    assert!(state.add_ask_for_txs(connected, vec![hash.clone()]).is_ok());
+
+    let requests = state.pop_ask_for_txs_at(
+        || Instant::now() + Duration::from_millis(1),
+        || Some([connected].into_iter().collect()),
+    );
+    assert!(
+        !requests.contains_key(&disconnected),
+        "request selected disconnected peer"
+    );
+    assert_eq!(requests.get(&connected), Some(&vec![hash]));
+}
+
+#[test]
+fn unknown_tx_retries_connected_peer_after_requesting_peer_disconnects() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let first = PeerIndex::from(0);
+    let second = PeerIndex::from(1);
+    let hash = Byte32::zero();
+    state.peers().sync_connected(first, false, false, false);
+    state.peers().sync_connected(second, false, false, false);
+    state.peers().relay_connected(first);
+    state.peers().relay_connected(second);
+    assert!(state.add_ask_for_txs(first, vec![hash.clone()]).is_ok());
+    assert!(state.add_ask_for_txs(second, vec![hash.clone()]).is_ok());
+    assert_eq!(
+        state
+            .pop_ask_for_txs_at(
+                || Instant::now() + Duration::from_millis(1),
+                || Some([first, second].into_iter().collect())
+            )
+            .get(&first),
+        Some(&vec![hash.clone()])
+    );
+    let requests = state.pop_ask_for_txs_at(
+        || Instant::now() + Duration::from_secs(31),
+        || Some([second].into_iter().collect()),
+    );
+    assert!(!requests.contains_key(&first));
+    assert_eq!(requests.get(&second), Some(&vec![hash.clone()]));
+    assert_eq!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&hash)
+            .unwrap()
+            .requesting_peer(),
+        Some(second)
+    );
+}
+
+#[test]
+fn unknown_tx_keeps_remaining_peers_when_requesting_peer_disconnects() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let first = PeerIndex::from(0);
+    let second = PeerIndex::from(1);
+    let third = PeerIndex::from(2);
+    let hash = Byte32::zero();
+    for peer in [first, second, third] {
+        state.peers().sync_connected(peer, false, false, false);
+        assert!(state.add_ask_for_txs(peer, vec![hash.clone()]).is_ok());
+    }
+
+    let requests = state.pop_ask_for_txs_at(
+        || Instant::now() + Duration::from_millis(1),
+        || Some([first, second, third].into_iter().collect()),
+    );
+    assert_eq!(requests.get(&first), Some(&vec![hash.clone()]));
+
+    let requests = state.pop_ask_for_txs_at(
+        || Instant::now() + Duration::from_secs(31),
+        || Some([second, third].into_iter().collect()),
+    );
+    assert_eq!(requests.get(&third), Some(&vec![hash.clone()]));
+
+    let requests = state.pop_ask_for_txs_at(
+        || Instant::now() + Duration::from_secs(62),
+        || Some([second, third].into_iter().collect()),
+    );
+    assert_eq!(requests.get(&second), Some(&vec![hash]));
+}
+
+#[test]
+fn unknown_tx_removes_entry_when_all_peers_disconnect() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let peer = PeerIndex::from(0);
+    let hash = Byte32::zero();
+    state.peers().sync_connected(peer, false, false, false);
+    state.peers().relay_connected(peer);
+    assert!(state.add_ask_for_txs(peer, vec![hash.clone()]).is_ok());
+    assert!(
+        state
+            .pop_ask_for_txs_at(
+                || Instant::now() + Duration::from_millis(1),
+                || Some(Default::default())
+            )
+            .is_empty()
+    );
+    assert!(state.unknown_tx_hashes().get_priority(&hash).is_none());
+}
+
+#[test]
+fn unknown_tx_remains_requestable_when_only_sync_disconnects() {
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let peer = PeerIndex::from(0);
+    let hash = Byte32::zero();
+    state.peers().sync_connected(peer, false, false, false);
+    state.peers().relay_connected(peer);
+    assert!(state.add_ask_for_txs(peer, vec![hash.clone()]).is_ok());
+    state.disconnected(peer);
+
+    let requests = state.pop_ask_for_txs_at(
+        || Instant::now() + Duration::from_millis(1),
+        || Some([peer].into_iter().collect()),
+    );
+    assert_eq!(requests.get(&peer), Some(&vec![hash]));
+}
+
+#[test]
 fn test_get_ancestor_use_skip_list() {
     let mut header_map: HashMap<Byte32, HeaderIndexView> = HashMap::default();
     let mut hashes: BTreeMap<BlockNumber, Byte32> = BTreeMap::default();

@@ -300,6 +300,7 @@ pub(crate) fn gen_block(
 pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: RefCell<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    connected_peers: RefCell<Vec<PeerIndex>>,
 }
 
 // test mock context with single thread
@@ -312,6 +313,7 @@ impl MockProtocolContext {
         Self {
             protocol,
             sent_messages: Default::default(),
+            connected_peers: Default::default(),
         }
     }
 
@@ -328,6 +330,10 @@ impl MockProtocolContext {
 
     pub(crate) fn sent_messages_len(&self) -> usize {
         self.sent_messages.borrow().len()
+    }
+
+    pub(crate) fn set_connected_peers(&self, peers: Vec<PeerIndex>) {
+        *self.connected_peers.borrow_mut() = peers;
     }
 }
 
@@ -487,7 +493,7 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.connected_peers.borrow().clone()
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
         vec![]
