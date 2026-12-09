@@ -1412,3 +1412,108 @@ fn test_compact_block_received_rejects_nested_molecule_extra_fields() {
         "Canonical V1 CompactBlock must not be banned at ingress decoding"
     );
 }
+
+#[test]
+fn test_compact_block_with_colliding_short_ids_passes_verifier_and_reconstructs() {
+    use crate::relayer::compact_block_verifier::CompactBlockVerifier;
+
+    let (_chain_scope, relayer, _) = build_chain(5);
+    let tip = relayer.shared.active_chain().tip_header();
+
+    let cellbase = TransactionBuilder::default()
+        .input(CellInput::new_cellbase_input(tip.number() + 1))
+        .witness(packed::Bytes::default())
+        .build();
+    let colliding_tx_a = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new(packed::Byte32::zero(), 1), 0))
+        .build();
+    let colliding_tx_b = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new(packed::Byte32::zero(), 2), 0))
+        .build();
+    let unique_tx = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new(packed::Byte32::zero(), 3), 0))
+        .build();
+
+    // Build a valid block with distinct raw transactions so the header's transactions_root
+    // matches the raw transactions during relayer reconstruction.
+    let valid_block = BlockBuilder::default()
+        .header(new_header_builder(relayer.shared.shared(), &tip).build())
+        .transaction(cellbase.clone())
+        .transaction(colliding_tx_a.clone())
+        .transaction(colliding_tx_b.clone())
+        .transaction(unique_tx.clone())
+        .build();
+
+    // Synthesize an 80-bit ProposalShortId collision between distinct transactions:
+    // keep colliding_tx_b's raw data while assigning a distinct 256-bit cached hash that
+    // shares colliding_tx_a's 10-byte ProposalShortId prefix.
+    let mut colliding_hash_bytes = colliding_tx_a.hash().raw_data().to_vec();
+    *colliding_hash_bytes.last_mut().unwrap() ^= 0x01;
+    let colliding_tx_b_hash = packed::Byte32::from_slice(&colliding_hash_bytes).unwrap();
+    assert_ne!(colliding_tx_a.hash(), colliding_tx_b_hash);
+    assert_eq!(
+        colliding_tx_a.proposal_short_id(),
+        ProposalShortId::from_tx_hash(&colliding_tx_b_hash)
+    );
+
+    let block = BlockView::new_unchecked(
+        valid_block.header(),
+        valid_block.uncles(),
+        vec![
+            cellbase.clone(),
+            colliding_tx_a.clone(),
+            colliding_tx_b.clone().fake_hash(colliding_tx_b_hash),
+            unique_tx.clone(),
+        ],
+        valid_block.data().proposals(),
+    );
+
+    for prefilled in [HashSet::new(), HashSet::from([1])] {
+        let cb = CompactBlock::build_from_block(&block, &prefilled);
+
+        // Must pass PrefilledVerifier, ShortIdsVerifier (neither 403 nor 405), and BodyCommitmentsVerifier.
+        assert_eq!(CompactBlockVerifier::verify(&cb), Status::ok());
+
+        let prefilled_indexes: Vec<usize> = cb
+            .prefilled_transactions()
+            .into_iter()
+            .map(|pt| pt.index().into())
+            .collect();
+        assert_eq!(prefilled_indexes, vec![0, 1, 2]);
+        assert_eq!(
+            cb.short_ids().into_iter().collect::<Vec<_>>(),
+            vec![unique_tx.proposal_short_id()]
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let active_chain = relayer.shared.active_chain();
+        let reconstructed = rt.block_on(relayer.reconstruct_block(
+            &active_chain,
+            &cb,
+            vec![unique_tx.clone()],
+            &[],
+            &[],
+        ));
+        match reconstructed {
+            crate::relayer::ReconstructionResult::Block(reconstructed_block) => {
+                assert_eq!(
+                    reconstructed_block
+                        .transactions()
+                        .into_iter()
+                        .map(|tx| tx.hash())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        cellbase.hash(),
+                        colliding_tx_a.hash(),
+                        colliding_tx_b.hash(),
+                        unique_tx.hash(),
+                    ]
+                );
+            }
+            other => panic!("expected full block reconstruction, got {other:?}"),
+        }
+    }
+}
