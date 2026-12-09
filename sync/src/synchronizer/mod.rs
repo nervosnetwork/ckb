@@ -354,6 +354,8 @@ pub struct Synchronizer {
     /// Sync shared state
     pub shared: Arc<SyncShared>,
     fetch_channel: Option<channel::Sender<FetchCMD>>,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    inline_blocking_for_simulation: bool,
 }
 
 impl Synchronizer {
@@ -365,12 +367,29 @@ impl Synchronizer {
             chain,
             shared,
             fetch_channel: None,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            inline_blocking_for_simulation: false,
         }
     }
 
     /// Get shared state
     pub fn shared(&self) -> &Arc<SyncShared> {
         &self.shared
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn inline_blocking_for_simulation(&mut self) {
+        // Turmoil uses a current-thread runtime, where block_in_place panics.
+        // Simulation runs synchronous protocol handlers inline instead.
+        self.inline_blocking_for_simulation = true;
+    }
+
+    fn run_blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        if self.inline_blocking_for_simulation {
+            return f();
+        }
+        tokio::task::block_in_place(f)
     }
 
     async fn try_process(
@@ -390,19 +409,13 @@ impl Synchronizer {
 
         match message {
             packed::SyncMessageUnionReader::GetHeaders(reader) => {
-                tokio::task::block_in_place(|| {
-                    GetHeadersProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| GetHeadersProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::SendHeaders(reader) => {
-                tokio::task::block_in_place(|| {
-                    HeadersProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| HeadersProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::GetBlocks(reader) => {
-                tokio::task::block_in_place(|| {
-                    GetBlocksProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| GetBlocksProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::SendBlock(reader) => {
                 if reader.check_data() {
@@ -728,7 +741,11 @@ impl Synchronizer {
         peers
     }
 
-    fn find_blocks_to_fetch(&mut self, nc: &Arc<dyn CKBProtocolContext + Sync>, ibd: IBDState) {
+    async fn find_blocks_to_fetch(
+        &mut self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        ibd: IBDState,
+    ) {
         if self.chain.is_verifying_unverified_blocks_on_startup() {
             trace!(
                 "skip find_blocks_to_fetch, ckb_chain is verifying unverified blocks on startup"
@@ -831,9 +848,17 @@ impl Synchronizer {
             },
             None => {
                 for peer in self.get_peers_to_fetch(ibd, &disconnect_list) {
-                    if let Some(fetch) =
-                        tokio::task::block_in_place(|| self.get_blocks_to_fetch(peer, ibd))
-                    {
+                    #[cfg(all(test, not(target_family = "wasm")))]
+                    let fetch = if self.inline_blocking_for_simulation {
+                        BlockFetcher::new(Arc::clone(&self.shared), peer, ibd)
+                            .fetch_for_simulation(BlockNumber::MAX)
+                            .await
+                    } else {
+                        self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd))
+                    };
+                    #[cfg(not(all(test, not(target_family = "wasm"))))]
+                    let fetch = self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd));
+                    if let Some(fetch) = fetch {
                         for item in fetch {
                             self.send_getblocks(item, nc, peer);
                         }
@@ -995,7 +1020,7 @@ impl CKBProtocolHandler for Synchronizer {
                 }
                 IBD_BLOCK_FETCH_TOKEN => {
                     if self.shared.active_chain().is_initial_block_download() {
-                        self.find_blocks_to_fetch(&nc, IBDState::In);
+                        self.find_blocks_to_fetch(&nc, IBDState::In).await;
                     } else {
                         {
                             self.shared.state().write_inflight_blocks().adjustment = false;
@@ -1009,7 +1034,7 @@ impl CKBProtocolHandler for Synchronizer {
                 NOT_IBD_BLOCK_FETCH_TOKEN
                     if !self.shared.active_chain().is_initial_block_download() =>
                 {
-                    self.find_blocks_to_fetch(&nc, IBDState::Out);
+                    self.find_blocks_to_fetch(&nc, IBDState::Out).await;
                 }
                 TIMEOUT_EVICTION_TOKEN => {
                     self.eviction(&nc);

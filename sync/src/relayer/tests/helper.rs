@@ -32,7 +32,12 @@ use ckb_types::{
 };
 use ckb_verification_traits::Switch;
 use std::collections::HashSet;
-use std::{cell::RefCell, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub(crate) fn new_index_transaction(index: usize) -> IndexTransaction {
     let transaction = TransactionBuilder::default()
@@ -299,19 +304,18 @@ pub(crate) fn gen_block(
 
 pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
-    sent_messages: RefCell<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    notifications: Mutex<Vec<(Duration, u64)>>,
+    bans: Mutex<Vec<String>>,
 }
-
-// test mock context with single thread
-unsafe impl Send for MockProtocolContext {}
-
-unsafe impl Sync for MockProtocolContext {}
 
 impl MockProtocolContext {
     pub(crate) fn new(protocol: SupportProtocols) -> Self {
         Self {
             protocol,
             sent_messages: Default::default(),
+            notifications: Default::default(),
+            bans: Default::default(),
         }
     }
 
@@ -322,23 +326,33 @@ impl MockProtocolContext {
         data: P2pBytes,
     ) -> bool {
         self.sent_messages
-            .borrow()
+            .lock()
+            .unwrap()
             .contains(&(protocol_id, peer_index, data))
     }
 
     pub(crate) fn sent_messages_len(&self) -> usize {
-        self.sent_messages.borrow().len()
+        self.sent_messages.lock().unwrap().len()
     }
 
     pub(crate) fn take_sent_messages(&self) -> Vec<(ProtocolId, PeerIndex, P2pBytes)> {
-        std::mem::take(&mut self.sent_messages.borrow_mut())
+        std::mem::take(&mut self.sent_messages.lock().unwrap())
+    }
+
+    pub(crate) fn take_notifications(&self) -> Vec<(Duration, u64)> {
+        std::mem::take(&mut self.notifications.lock().unwrap())
+    }
+
+    pub(crate) fn take_bans(&self) -> Vec<String> {
+        std::mem::take(&mut self.bans.lock().unwrap())
     }
 }
 
 #[async_trait]
 impl CKBProtocolContext for MockProtocolContext {
-    async fn set_notify(&self, _interval: Duration, _token: u64) -> Result<(), Error> {
-        unimplemented!()
+    async fn set_notify(&self, interval: Duration, token: u64) -> Result<(), Error> {
+        self.notifications.lock().unwrap().push((interval, token));
+        Ok(())
     }
     async fn remove_notify(&self, _token: u64) -> Result<(), Error> {
         unimplemented!()
@@ -379,7 +393,8 @@ impl CKBProtocolContext for MockProtocolContext {
         data: P2pBytes,
     ) -> Result<(), Error> {
         self.sent_messages
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((proto_id, peer_index, data));
         Ok(())
     }
@@ -419,12 +434,16 @@ impl CKBProtocolContext for MockProtocolContext {
             TargetSession::Multi(peers) => {
                 for peer in peers {
                     self.sent_messages
-                        .borrow_mut()
+                        .lock()
+                        .unwrap()
                         .push((proto_id, peer, data.clone()));
                 }
             }
             TargetSession::Single(peer) => {
-                self.sent_messages.borrow_mut().push((proto_id, peer, data));
+                self.sent_messages
+                    .lock()
+                    .unwrap()
+                    .push((proto_id, peer, data));
             }
             TargetSession::Filter(_filter) => {}
         }
@@ -469,7 +488,8 @@ impl CKBProtocolContext for MockProtocolContext {
         data: P2pBytes,
     ) -> Result<(), Error> {
         self.sent_messages
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((proto_id, peer_index, data));
         Ok(())
     }
@@ -499,8 +519,8 @@ impl CKBProtocolContext for MockProtocolContext {
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
     }
-    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, _reason: String) {
-        unimplemented!();
+    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, reason: String) {
+        self.bans.lock().unwrap().push(reason);
     }
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()

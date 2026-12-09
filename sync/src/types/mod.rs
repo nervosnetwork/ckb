@@ -1371,6 +1371,14 @@ impl SyncState {
 
     pub fn compare_with_pending_compact(&self, hash: &Byte32, now: u64) -> bool {
         let pending = self.pending_compact_blocks.blocking_lock();
+        Self::compare_pending_compact(&pending, hash, now)
+    }
+
+    pub(crate) fn compare_pending_compact(
+        pending: &PendingCompactBlockMap,
+        hash: &Byte32,
+        now: u64,
+    ) -> bool {
         // After compact block request 2s or pending is empty, sync can create tasks
         pending.is_empty()
             || pending

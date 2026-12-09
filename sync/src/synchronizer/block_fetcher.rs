@@ -104,6 +104,35 @@ impl BlockFetcher {
     }
 
     pub fn fetch(self, fetch_end: BlockNumber) -> Option<Vec<Vec<packed::Byte32>>> {
+        let shared = Arc::clone(&self.sync_shared);
+        self.fetch_with_pending_check(fetch_end, |hash, now| {
+            shared.state().compare_with_pending_compact(hash, now)
+        })
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) async fn fetch_for_simulation(
+        self,
+        fetch_end: BlockNumber,
+    ) -> Option<Vec<Vec<packed::Byte32>>> {
+        // The simulation is single-threaded: obtain a snapshot asynchronously,
+        // then run the synchronous decision without yielding.
+        let pending = self
+            .sync_shared
+            .state()
+            .pending_compact_blocks()
+            .await
+            .clone();
+        self.fetch_with_pending_check(fetch_end, |hash, now| {
+            crate::types::SyncState::compare_pending_compact(&pending, hash, now)
+        })
+    }
+
+    fn fetch_with_pending_check(
+        self,
+        fetch_end: BlockNumber,
+        compare_pending: impl Fn(&packed::Byte32, u64) -> bool,
+    ) -> Option<Vec<Vec<packed::Byte32>>> {
         let _trace_timecost: Option<HistogramTimer> = {
             ckb_metrics::handle().map(|handle| handle.ckb_sync_block_fetch_duration.start_timer())
         };
@@ -268,8 +297,7 @@ impl BlockFetcher {
                     break;
                 } else if status.contains(BlockStatus::BLOCK_RECEIVED) {
                     // Do not download repeatedly
-                } else if (matches!(self.ibd, IBDState::In)
-                    || state.compare_with_pending_compact(&hash, now))
+                } else if (matches!(self.ibd, IBDState::In) || compare_pending(&hash, now))
                     && state
                         .write_inflight_blocks()
                         .insert(self.peer, (header.number(), hash).into())

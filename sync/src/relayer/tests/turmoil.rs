@@ -2,17 +2,50 @@ use super::helper::{MockProtocolContext, build_chain};
 use crate::relayer::ASK_FOR_TXS_TOKEN;
 use ckb_network::{CKBProtocolContext, CKBProtocolHandler, PeerIndex, SupportProtocols};
 use ckb_types::{packed, prelude::*};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use turmoil::net::{TcpListener, TcpStream};
 
 #[test]
 fn relay_receives_transaction_announcement_over_simulated_tcp() {
+    run_relay(7, false);
+}
+
+#[test]
+fn relay_resumes_after_simulated_network_delay() {
+    let trace = run_relay(7, true);
+    assert!(
+        trace
+            .iter()
+            .any(|(_, event)| *event == "announcement delayed")
+    );
+    assert!(trace.iter().any(|(_, event)| *event == "request received"));
+}
+
+fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
     let (_chain, mut relayer, _) = build_chain(0);
     let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
     let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
-    let hash = packed::Byte32::zero();
+    let tx = ckb_types::core::TransactionBuilder::default().build();
+    let hash = tx.hash();
     let expected_hash = hash.clone();
+    let transaction_reply = packed::RelayMessage::new_builder()
+        .set(
+            packed::RelayTransactions::new_builder()
+                .transactions(vec![
+                    packed::RelayTransaction::new_builder()
+                        .transaction(tx.data())
+                        .cycles(0u64)
+                        .build(),
+                ])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let transaction_reply_length = transaction_reply.len();
     let message = packed::RelayMessage::new_builder()
         .set(
             packed::RelayTransactionHashes::new_builder()
@@ -31,13 +64,23 @@ fn relay_receives_transaction_announcement_over_simulated_tcp() {
         .build()
         .as_bytes();
     let request_length = expected_request.len();
-    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    let mut sim = turmoil::Builder::new().rng_seed(seed).build();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let receiver_trace = Arc::clone(&trace);
+    let sender_trace = Arc::clone(&trace);
 
     sim.client("receiver", async move {
+        relayer.init(Arc::clone(&protocol)).await;
+        let interval = context
+            .take_notifications()
+            .into_iter()
+            .find_map(|(interval, token)| (token == ASK_FOR_TXS_TOKEN).then_some(interval))
+            .expect("transaction request timer registered");
+        assert_eq!(interval, Duration::from_millis(100));
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         let listener = TcpListener::bind("0.0.0.0:1234").await?;
         let (mut socket, _) = listener.accept().await?;
         let mut received = vec![0; length];
-        socket.read_exact(&mut received).await?;
         let peer = PeerIndex::from(0);
         assert!(!relayer.shared().active_chain().is_initial_block_download());
         relayer
@@ -45,6 +88,33 @@ fn relay_receives_transaction_announcement_over_simulated_tcp() {
             .state()
             .peers()
             .sync_connected(peer, false, false, false);
+        let mut received_length = 0;
+        let mut ticks_before_announcement = 0;
+        while received_length < length {
+            tokio::select! {
+                result = socket.read(&mut received[received_length..]) => {
+                    let count = result?;
+                    assert_ne!(count, 0, "connection closed before announcement");
+                    received_length += count;
+                }
+                _ = ticker.tick() => {
+                    relayer.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
+                    ticks_before_announcement += 1;
+                    assert!(context.take_sent_messages().is_empty());
+                }
+            }
+        }
+        if hold_network {
+            assert!(ticks_before_announcement > 0);
+            receiver_trace
+                .lock()
+                .unwrap()
+                .push((turmoil::elapsed(), "announcement delayed"));
+        }
+        receiver_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "announcement received"));
         relayer
             .received(Arc::clone(&protocol), peer, received.into())
             .await;
@@ -56,22 +126,524 @@ fn relay_receives_transaction_announcement_over_simulated_tcp() {
                 .get_priority(&expected_hash)
                 .is_some()
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        relayer.notify(protocol, ASK_FOR_TXS_TOKEN).await;
+        ticker.tick().await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
         let sent = context.take_sent_messages();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1, peer);
+        receiver_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "request sent"));
         socket.write_all(&sent[0].2).await?;
+        let mut reply = vec![0; transaction_reply_length];
+        socket.read_exact(&mut reply).await?;
+        relayer.received(protocol, peer, reply.into()).await;
+        assert!(relayer.shared().state().already_known_tx(&expected_hash));
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&expected_hash)
+                .is_none()
+        );
+        receiver_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "transaction accepted"));
         Ok(())
     });
     sim.client("sender", async move {
         tokio::time::sleep(Duration::from_millis(10)).await;
         let mut socket = TcpStream::connect(("receiver", 1234)).await?;
+        if hold_network {
+            turmoil::hold("sender", "receiver");
+        }
         socket.write_all(&bytes).await?;
+        if hold_network {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            turmoil::release("sender", "receiver");
+        }
         let mut response = vec![0; request_length];
         socket.read_exact(&mut response).await?;
         assert_eq!(response.as_slice(), expected_request.as_ref());
+        sender_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "request received"));
+        socket.write_all(&transaction_reply).await?;
         Ok(())
     });
     sim.run().unwrap();
+    Arc::try_unwrap(trace).unwrap().into_inner().unwrap()
+}
+
+#[test]
+fn relay_simulation_replays_across_processes() {
+    const CHILD: &str = "CKB_TURMOIL_RELAY_REPLAY";
+    if let Ok(seed) = std::env::var(CHILD) {
+        eprintln!("RELAY_TRACE={:?}", run_relay(seed.parse().unwrap(), true));
+        return;
+    }
+    let run = |seed: u64| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relayer::tests::turmoil::relay_simulation_replays_across_processes",
+                "--nocapture",
+            ])
+            .env(CHILD, seed.to_string())
+            .output()
+            .expect("run simulation child");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("RELAY_TRACE="))
+            .expect("relay trace")
+            .to_owned()
+    };
+    for seed in [7, 19] {
+        assert_eq!(run(seed), run(seed), "seed {seed}");
+    }
+}
+
+#[test]
+fn sync_received_requires_a_multithread_runtime() {
+    use crate::synchronizer::Synchronizer;
+    use futures::FutureExt;
+
+    let (chain, relayer, _) = build_chain(0);
+    let mut sync = Synchronizer::new(
+        chain.chain_controller().clone(),
+        Arc::clone(relayer.shared()),
+    );
+    let context: Arc<dyn CKBProtocolContext + Sync> =
+        Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+    let request = packed::SyncMessage::new_builder()
+        .set(packed::GetHeaders::new_builder().build())
+        .build();
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("sync", async move {
+        let result = std::panic::AssertUnwindSafe(sync.received(
+            context,
+            PeerIndex::from(0),
+            request.as_bytes(),
+        ))
+        .catch_unwind()
+        .await;
+        let panic = result.expect_err("Sync unexpectedly ran on a single-thread runtime");
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        assert!(
+            message.contains("can call blocking only when running on the multi-threaded runtime"),
+            "unexpected panic: {message}"
+        );
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+#[test]
+fn sync_and_relay_complete_over_simulated_tcp() {
+    run_sync(false);
+}
+
+#[test]
+fn sync_recovers_after_simulated_header_delay() {
+    run_sync(true);
+}
+
+fn run_sync(hold_headers: bool) {
+    use crate::synchronizer::Synchronizer;
+    use ckb_chain::ChainServiceScope;
+    use ckb_shared::SharedBuilder;
+    use ckb_store::ChainStore;
+    use ckb_verification_traits::Switch;
+
+    let (source_chain, relayer, _) = build_chain(0);
+    crate::tests::util::generate_blocks(
+        relayer.shared().shared(),
+        source_chain.chain_controller(),
+        1,
+    );
+    let consensus = relayer.shared().consensus().clone();
+    let follower_consensus = consensus.clone();
+    let tip = relayer.shared().active_chain().tip_header();
+    let expected_tip_hash = tip.hash();
+    let block = relayer.shared().store().get_block(&tip.hash()).unwrap();
+    let peer = PeerIndex::from(0);
+    let genesis = consensus.genesis_hash();
+    let request = packed::SyncMessage::new_builder()
+        .set(
+            packed::GetHeaders::new_builder()
+                .block_locator_hashes(vec![genesis])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let request_len = request.len();
+    let expected = packed::SyncMessage::new_builder()
+        .set(
+            packed::SendHeaders::new_builder()
+                .headers(vec![tip.data()])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let expected_len = expected.len();
+    let block_request = packed::SyncMessage::new_builder()
+        .set(
+            packed::GetBlocks::new_builder()
+                .block_hashes(vec![expected_tip_hash.clone()])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let block_request_len = block_request.len();
+    let block_response = packed::SyncMessage::new_builder()
+        .set(packed::SendBlock::new_builder().block(block.data()).build())
+        .build()
+        .as_bytes();
+    let block_response_len = block_response.len();
+    let transaction = ckb_types::core::TransactionBuilder::default().build();
+    let transaction_hash = transaction.hash();
+    let leader_transaction_hash = transaction_hash.clone();
+    let announcement = packed::RelayMessage::new_builder()
+        .set(
+            packed::RelayTransactionHashes::new_builder()
+                .tx_hashes(vec![transaction_hash.clone()])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let announcement_len = announcement.len();
+    let relay_request = packed::RelayMessage::new_builder()
+        .set(
+            packed::GetRelayTransactions::new_builder()
+                .tx_hashes(vec![transaction_hash])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let relay_request_len = relay_request.len();
+    let transaction_reply = packed::RelayMessage::new_builder()
+        .set(
+            packed::RelayTransactions::new_builder()
+                .transactions(vec![
+                    packed::RelayTransaction::new_builder()
+                        .transaction(transaction.data())
+                        .cycles(0u64)
+                        .build(),
+                ])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let transaction_reply_len = transaction_reply.len();
+    let seed = std::env::var("CKB_TURMOIL_SYNC_REPLAY")
+        .map(|value| value.parse().expect("integer replay seed"))
+        .unwrap_or(7);
+    let mut sim = turmoil::Builder::new().rng_seed(seed).build();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let leader_trace = Arc::clone(&trace);
+    let follower_trace = Arc::clone(&trace);
+    sim.client("sync", async move {
+        let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+        let (shared, mut pack) = SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+            .build()
+            .unwrap();
+        let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+        chain
+            .chain_controller()
+            .blocking_process_block_with_switch(Arc::new(block), Switch::DISABLE_ALL)
+            .unwrap();
+        let shared = Arc::new(crate::SyncShared::new(
+            shared,
+            Default::default(),
+            pack.take_relay_tx_receiver(),
+        ));
+        let mut sync = Synchronizer::new(chain.chain_controller().clone(), shared);
+        sync.inline_blocking_for_simulation();
+        let mut relayer =
+            crate::Relayer::new(chain.chain_controller().clone(), Arc::clone(sync.shared()));
+        let relay_context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let relay_protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&relay_context) as _;
+        relayer.init(Arc::clone(&relay_protocol)).await;
+        let relay_interval = relay_context
+            .take_notifications()
+            .into_iter()
+            .find_map(|(interval, token)| (token == ASK_FOR_TXS_TOKEN).then_some(interval))
+            .unwrap();
+        sync.shared()
+            .state()
+            .peers()
+            .sync_connected(peer, false, false, false);
+        assert!(!sync.shared().active_chain().is_initial_block_download());
+        let context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+        let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        let listener = TcpListener::bind("0.0.0.0:2345").await?;
+        let (mut socket, _) = listener.accept().await?;
+        let mut incoming = vec![0; request_len];
+        socket.read_exact(&mut incoming).await?;
+        leader_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "getheaders received"));
+        sync.received(Arc::clone(&protocol), peer, incoming.into())
+            .await;
+        for _ in 0..1000 {
+            if context.sent_messages_len() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let sent = context.take_sent_messages();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, peer);
+        leader_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "headers sent"));
+        if hold_headers {
+            turmoil::hold("sync", "peer");
+        }
+        socket.write_all(&sent[0].2).await?;
+        if hold_headers {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            turmoil::release("sync", "peer");
+        }
+        let mut get_blocks = vec![0; block_request_len];
+        socket.read_exact(&mut get_blocks).await?;
+        sync.received(protocol, peer, get_blocks.into()).await;
+        for _ in 0..1000 {
+            if context.sent_messages_len() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let blocks = context.take_sent_messages();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].1, peer);
+        leader_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "block sent"));
+        socket.write_all(&blocks[0].2).await?;
+        let mut announced = vec![0; announcement_len];
+        socket.read_exact(&mut announced).await?;
+        relayer
+            .received(Arc::clone(&relay_protocol), peer, announced.into())
+            .await;
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&leader_transaction_hash)
+                .is_some()
+        );
+        tokio::time::sleep(relay_interval).await;
+        relayer
+            .notify(Arc::clone(&relay_protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let relay_sent = relay_context.take_sent_messages();
+        assert_eq!(relay_sent.len(), 1);
+        assert_eq!(relay_sent[0].1, peer);
+        socket.write_all(&relay_sent[0].2).await?;
+        let mut reply = vec![0; transaction_reply_len];
+        socket.read_exact(&mut reply).await?;
+        relayer.received(relay_protocol, peer, reply.into()).await;
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .already_known_tx(&leader_transaction_hash)
+        );
+        leader_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "transaction accepted"));
+        socket.write_all(b"ok").await?;
+        Ok(())
+    });
+    sim.client("peer", async move {
+        let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+        let (shared, mut pack) = SharedBuilder::with_temp_db()
+            .consensus(follower_consensus)
+            .async_handle(handle)
+            .build()
+            .unwrap();
+        let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+        let shared = Arc::new(crate::SyncShared::new(
+            shared,
+            Default::default(),
+            pack.take_relay_tx_receiver(),
+        ));
+        let mut follower = Synchronizer::new(chain.chain_controller().clone(), shared);
+        follower.inline_blocking_for_simulation();
+        follower
+            .shared()
+            .state()
+            .peers()
+            .sync_connected(peer, false, false, false);
+        let context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+        let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut socket = TcpStream::connect(("sync", 2345)).await?;
+        socket.write_all(&request).await?;
+        let mut response = vec![0; expected_len];
+        if hold_headers {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), socket.read_exact(&mut response))
+                    .await
+                    .is_err()
+            );
+            follower_trace
+                .lock()
+                .unwrap()
+                .push((turmoil::elapsed(), "headers delayed"));
+        }
+        socket.read_exact(&mut response).await?;
+        assert_eq!(response.as_slice(), expected.as_ref());
+        follower_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "headers received"));
+        follower
+            .received(Arc::clone(&protocol), peer, response.into())
+            .await;
+        assert_eq!(
+            follower.shared().state().shared_best_header().hash(),
+            expected_tip_hash
+        );
+        follower_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "best header advanced"));
+        {
+            let mut pending = follower.shared().state().pending_compact_blocks().await;
+            pending.insert(
+                expected_tip_hash.clone(),
+                (
+                    packed::CompactBlock::new_builder().build(),
+                    Default::default(),
+                    // Keep this entry unexpired regardless of real test scheduling.
+                    u64::MAX,
+                ),
+            );
+        }
+        follower
+            .notify(
+                Arc::clone(&protocol),
+                crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
+            )
+            .await;
+        assert!(
+            context.take_sent_messages().is_empty(),
+            "pending compact block should suppress download"
+        );
+        follower
+            .shared()
+            .state()
+            .pending_compact_blocks()
+            .await
+            .remove(&expected_tip_hash);
+        follower
+            .notify(
+                Arc::clone(&protocol),
+                crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
+            )
+            .await;
+        for _ in 0..1000 {
+            if context.sent_messages_len() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let requests = context.take_sent_messages();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, peer);
+        assert_eq!(requests[0].2, block_request);
+        socket.write_all(&requests[0].2).await?;
+        let mut block_bytes = vec![0; block_response_len];
+        socket.read_exact(&mut block_bytes).await?;
+        assert_eq!(block_bytes.as_slice(), block_response.as_ref());
+        follower.received(protocol, peer, block_bytes.into()).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while follower.shared().active_chain().tip_header().hash() != expected_tip_hash {
+            let bans = context.take_bans();
+            assert!(bans.is_empty(), "block rejected: {bans:?}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "block validation did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            context.take_bans().is_empty(),
+            "peer was unexpectedly banned"
+        );
+        follower_trace
+            .lock()
+            .unwrap()
+            .push((turmoil::elapsed(), "block verified"));
+        socket.write_all(&announcement).await?;
+        let mut actual_request = vec![0; relay_request_len];
+        socket.read_exact(&mut actual_request).await?;
+        assert_eq!(actual_request.as_slice(), relay_request.as_ref());
+        socket.write_all(&transaction_reply).await?;
+        let mut ack = [0; 2];
+        socket.read_exact(&mut ack).await?;
+        assert_eq!(&ack, b"ok");
+        Ok(())
+    });
+    sim.run().unwrap();
+    if std::env::var_os("CKB_TURMOIL_SYNC_REPLAY").is_some() {
+        eprintln!("SYNC_TRACE={:?}", trace.lock().unwrap());
+    }
+}
+
+#[test]
+fn sync_simulation_replays_across_processes() {
+    let run = |test_name: &str, seed: u64| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("CKB_TURMOIL_SYNC_REPLAY", seed.to_string())
+            .output()
+            .expect("run sync simulation child");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("SYNC_TRACE="))
+            .expect("sync trace")
+            .to_owned()
+    };
+    for test in [
+        "relayer::tests::turmoil::sync_and_relay_complete_over_simulated_tcp",
+        "relayer::tests::turmoil::sync_recovers_after_simulated_header_delay",
+    ] {
+        for seed in [7, 19] {
+            assert_eq!(run(test, seed), run(test, seed), "{test}, seed {seed}");
+        }
+    }
 }
