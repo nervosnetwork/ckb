@@ -1499,7 +1499,7 @@ impl SyncState {
             return result;
         }
 
-        // Snapshot RelayV3 peers after locking the queue, so a newly enqueued
+        // Snapshot Relay peers after locking the queue, so a newly enqueued
         // hash cannot be compared against an older peer snapshot.
         let connected = connected();
         let mut requested = Vec::new();
