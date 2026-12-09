@@ -537,9 +537,10 @@ impl ServiceProtocol for CKBHandler {
         if !self.network_state.is_active() {
             return;
         }
-        if self
-            .network_state
-            .with_peer_registry(|reg| reg.get_peer(context.session.id).is_none())
+        if !self.connected_sessions.contains(&context.session.id)
+            || self
+                .network_state
+                .with_peer_registry(|reg| reg.get_peer(context.session.id).is_none())
         {
             debug!(
                 "Ignore protocol {} message from unregistered session {:?}",

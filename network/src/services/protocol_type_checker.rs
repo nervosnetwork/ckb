@@ -10,7 +10,7 @@
 /// Other protocols will be closed after a timeout.
 use crate::{
     NetworkState, Peer, ProtocolId, SupportProtocols,
-    network::{DIAL_HANG_TIMEOUT, disconnect_with_message},
+    network::{DIAL_HANG_TIMEOUT, disconnect_session, disconnect_with_message},
 };
 use ckb_logger::debug;
 use ckb_systemtime::{Duration, Instant};
@@ -88,11 +88,7 @@ impl ProtocolTypeCheckerService {
         self.network_state.with_peer_registry(|reg| {
             for session_id in reg.expired_feeler_sessions(now, TIMEOUT) {
                 debug!("Close expired feeler session {:?}", session_id);
-                if let Err(err) = disconnect_with_message(
-                    &self.p2p_control,
-                    session_id,
-                    "feeler connection timeout",
-                ) {
+                if let Err(err) = disconnect_session(&self.p2p_control, session_id) {
                     debug!("Disconnect failed {session_id:?}, error: {err:?}");
                 }
             }

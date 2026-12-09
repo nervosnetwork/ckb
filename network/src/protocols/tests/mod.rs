@@ -1267,3 +1267,217 @@ fn test_unregistered_session_ckb_handler_does_not_fire_disconnected() {
     assert_eq!(connected1.load(Ordering::SeqCst), 0);
     assert_eq!(disconnected1.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn test_can_dial_enforces_whitelist_only_and_ban_list() {
+    let whitelisted_addr: Multiaddr = format!(
+        "/ip4/8.8.4.4/tcp/8115/p2p/{}",
+        crate::PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    let other_addr: Multiaddr = format!(
+        "/ip4/8.8.8.8/tcp/8115/p2p/{}",
+        crate::PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+
+    // 1. whitelist_only = true blocks non-whitelisted dials while allowing whitelisted peers.
+    let tmp_dir1 = tempdir().unwrap();
+    let wl_state = NetworkState::from_config(NetworkConfig {
+        path: tmp_dir1.path().to_path_buf(),
+        whitelist_only: true,
+        whitelist_peers: vec![whitelisted_addr.clone()],
+        ..Default::default()
+    })
+    .expect("init whitelist_only state");
+    assert!(wl_state.can_dial(&whitelisted_addr));
+    assert!(!wl_state.can_dial(&other_addr));
+
+    // Whitelisted peers remain dialable even if their IP is in the ban_list.
+    wl_state.with_peer_store_mut(|ps| {
+        ps.ban_addr(&whitelisted_addr, 60_000, "test".into());
+    });
+    assert!(wl_state.can_dial(&whitelisted_addr));
+
+    // 2. whitelist_only = false blocks banned non-whitelisted addresses.
+    let tmp_dir2 = tempdir().unwrap();
+    let open_state = NetworkState::from_config(NetworkConfig {
+        path: tmp_dir2.path().to_path_buf(),
+        whitelist_only: false,
+        ..Default::default()
+    })
+    .expect("init open state");
+    assert!(open_state.can_dial(&other_addr));
+    open_state.with_peer_store_mut(|ps| {
+        ps.ban_addr(&other_addr, 60_000, "banned".into());
+    });
+    assert!(!open_state.can_dial(&other_addr));
+}
+
+#[test]
+fn test_discovery_register_distinguishes_registered_anchor_and_unregistered() {
+    use crate::protocols::discovery::RegisterResult;
+    use p2p::service::SessionType as RawSessionType;
+
+    let tmp_dir = tempdir().unwrap();
+    let state = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: tmp_dir.path().to_path_buf(),
+            max_peers: 2,
+            max_outbound_peers: 1,
+            ..Default::default()
+        })
+        .expect("init state"),
+    );
+    let manager = DiscoveryAddressManager {
+        network_state: Arc::clone(&state),
+        discovery_local_address: true,
+    };
+    let proto_id = SupportProtocols::Discovery.protocol_id();
+
+    let peer_addr: Multiaddr = format!(
+        "/ip4/8.8.8.8/tcp/8115/p2p/{}",
+        crate::PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    let anchor_addr: Multiaddr = format!(
+        "/ip4/8.8.4.4/tcp/8115/p2p/{}",
+        crate::PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+    let feeler_addr: Multiaddr = format!(
+        "/ip4/1.1.1.1/tcp/8115/p2p/{}",
+        crate::PeerId::random().to_base58()
+    )
+    .parse()
+    .unwrap();
+
+    // Unregistered session -> Unregistered
+    assert_eq!(
+        manager.register(99.into(), proto_id, "1"),
+        RegisterResult::Unregistered
+    );
+
+    // First outbound peer fills max_outbound_peers (1) -> Registered
+    state.with_peer_store_mut(|ps| {
+        state.with_peer_registry_mut(|reg| {
+            reg.accept_peer(peer_addr, 1.into(), RawSessionType::Outbound, ps)
+                .expect("accept normal outbound");
+            // Second outbound peer exceeds max_outbound_peers -> BlockRelayOnly (Anchor)
+            reg.accept_peer(anchor_addr, 2.into(), RawSessionType::Outbound, ps)
+                .expect("accept anchor outbound");
+            // Active feeler is not in PeerRegistry::peers -> Unregistered for Discovery
+            reg.add_feeler(&feeler_addr);
+            assert!(reg.open_feeler_session(3.into(), &feeler_addr, ps));
+        });
+    });
+
+    assert_eq!(
+        manager.register(1.into(), proto_id, "1"),
+        RegisterResult::Registered
+    );
+    assert!(manager.is_registered(1.into()));
+    assert_eq!(
+        manager.register(2.into(), proto_id, "1"),
+        RegisterResult::Anchor
+    );
+    assert!(!manager.is_registered(2.into()));
+    assert_eq!(
+        manager.register(3.into(), proto_id, "1"),
+        RegisterResult::Unregistered
+    );
+    assert!(!manager.is_registered(3.into()));
+}
+
+#[test]
+fn test_banned_inbound_peer_cannot_inject_identify_listen_addrs() {
+    let victim = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let attacker = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+
+    // Advertise a synthetic public listen address from attacker.
+    let injected_addr: Multiaddr = format!(
+        "/ip4/203.0.113.55/tcp/8115/p2p/{}",
+        attacker.network_state.local_peer_id().to_base58()
+    )
+    .parse()
+    .unwrap();
+    attacker
+        .network_state
+        .listened_addrs
+        .write()
+        .push(injected_addr.clone());
+
+    // Ban attacker's IP on victim before attacker connects.
+    victim.network_state.with_peer_store_mut(|ps| {
+        ps.ban_addr(&attacker.listen_addr, 60_000, "pre-banned".into());
+    });
+
+    // Attacker dials victim with Identify; victim must reject on SessionOpen and
+    // IdentifyProtocol::connected/received must drop any pipelined Identify frame
+    // without inserting attacker's listen_addrs into victim's PeerStore.
+    attacker.dial(
+        &victim,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+    thread::sleep(Duration::from_millis(500));
+    wait_connect_state(&victim, 0);
+    wait_connect_state(&attacker, 0);
+
+    let stored = victim
+        .network_state
+        .with_peer_store_mut(|ps| ps.addr_manager().get(&injected_addr).is_some());
+    assert!(
+        !stored,
+        "banned inbound peer must not inject listen addresses via Identify"
+    );
+}
+
+#[test]
+fn test_active_feeler_opening_discovery_is_disconnected() {
+    let node1 = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let node2 = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+
+    // Register node2 as a pending feeler on node1, then open Discovery directly.
+    // DiscoveryProtocol::connected must treat the active feeler as Unregistered and disconnect it.
+    node1.network_state.with_peer_registry_mut(|reg| {
+        reg.add_feeler(&node2.listen_addr);
+    });
+    node1.dial(
+        &node2,
+        TargetProtocol::Single(SupportProtocols::Discovery.protocol_id()),
+    );
+
+    assert!(
+        wait_until(5, || {
+            !node1
+                .network_state
+                .with_peer_registry(|reg| reg.is_feeler(&node2.listen_addr))
+        }),
+        "active feeler opening Discovery protocol should be disconnected"
+    );
+    wait_connect_state(&node1, 0);
+}

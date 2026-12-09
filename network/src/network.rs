@@ -267,7 +267,7 @@ impl NetworkState {
                     session_id
                 );
             }
-            BanTarget::Registered(addr) => {
+            BanTarget::Peer(addr) => {
                 info!(
                     "Ban peer {:?} for {} seconds, reason: {}",
                     addr,
@@ -289,16 +289,46 @@ impl NetworkState {
                     debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
                 }
             }
+            BanTarget::Feeler(addr) => {
+                info!(
+                    "Ban feeler peer {:?} for {} seconds, reason: {}",
+                    addr,
+                    duration.as_secs(),
+                    reason
+                );
+                if let Some(metrics) = ckb_metrics::handle() {
+                    metrics.ckb_network_ban_peer.inc();
+                }
+                let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+                {
+                    let mut peer_store = self.peer_store.lock();
+                    peer_store.remove_disconnected_peer(&addr);
+                    peer_store.ban_addr(&addr, duration_ms, reason);
+                }
+                if let Err(err) = disconnect_session(p2p_control, session_id) {
+                    debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
+                }
+            }
             BanTarget::Unregistered => {
                 debug!(
                     "Ban session({}) not found in peer registry; forcing disconnect",
                     session_id
                 );
-                if let Err(err) = p2p_control.disconnect(session_id) {
+                if let Err(err) = disconnect_session(p2p_control, session_id) {
                     debug!("Disconnect failed {:?}, error: {:?}", session_id, err);
                 }
             }
         }
+    }
+
+    pub(crate) fn open_feeler_session(&self, session_context: &SessionContext) -> bool {
+        // Keep the same lock order as `accept_peer`: lock `peer_store` before `peer_registry`.
+        let peer_store = self.peer_store.lock();
+        self.peer_registry.write().open_feeler_session(
+            session_context.id,
+            &session_context.address,
+            &peer_store,
+        )
     }
 
     pub(crate) fn accept_peer(
@@ -437,11 +467,26 @@ impl NetworkState {
             return false;
         }
 
-        let peer_in_registry = self.with_peer_registry(|reg| {
-            reg.get_key_by_peer_id(peer_id).is_some() || reg.is_feeler(addr)
+        let (peer_in_registry, is_whitelist, whitelist_only) = self.with_peer_registry(|reg| {
+            (
+                reg.get_key_by_peer_id(peer_id).is_some() || reg.is_feeler(addr),
+                reg.is_whitelist(peer_id),
+                reg.is_whitelist_only(),
+            )
         });
         if peer_in_registry {
             trace!("Do not dial peer in registry: {:?}, {}", peer_id, addr);
+            return false;
+        }
+        if whitelist_only && !is_whitelist {
+            trace!(
+                "Do not dial non-whitelist peer in whitelist_only mode: {:?}, {}",
+                peer_id, addr
+            );
+            return false;
+        }
+        if !is_whitelist && self.peer_store.lock().is_addr_banned(addr) {
+            trace!("Do not dial banned peer: {:?}, {}", peer_id, addr);
             return false;
         }
 
@@ -519,16 +564,19 @@ impl NetworkState {
             )));
         };
 
-        debug!("Dialing {addr}");
         let is_feeler = matches!(mode, DialMode::Feeler);
-        self.dialing_addrs
-            .write()
-            .insert(peer_id.clone(), Instant::now());
-        if is_feeler {
-            self.with_peer_registry_mut(|reg| {
-                reg.add_feeler(&addr);
-            });
+        {
+            let mut dialing_addrs = self.dialing_addrs.write();
+            if dialing_addrs.contains_key(&peer_id) {
+                return Err(Error::Dial(format!("ignore repeated dialing addr {addr}")));
+            }
+            dialing_addrs.insert(peer_id.clone(), Instant::now());
         }
+        if is_feeler && !self.with_peer_registry_mut(|reg| reg.try_add_feeler(&addr)) {
+            self.dialing_addrs.write().remove(&peer_id);
+            return Err(Error::Dial(format!("ignore feeler dialing addr {addr}")));
+        }
+        debug!("Dialing {addr}");
         let target = TargetProtocol::Single(SupportProtocols::Identify.protocol_id());
         if let Err(err) = p2p_control.dial(addr.clone(), target) {
             if is_feeler {
@@ -813,9 +861,7 @@ impl ServiceHandle for EventHandler {
                 }
 
                 if session_context.ty.is_outbound()
-                    && self.network_state.with_peer_registry_mut(|reg| {
-                        reg.open_feeler_session(session_context.id, &session_context.address)
-                    })
+                    && self.network_state.open_feeler_session(&session_context)
                 {
                     debug!(
                         "Feeler connected {} => {}",
@@ -848,11 +894,7 @@ impl ServiceHandle for EventHandler {
                                 "Peer registry failed {:?}. Disconnect {} => {}",
                                 err, session_context.id, session_context.address,
                             );
-                            if let Err(err) = disconnect_with_message(
-                                &control,
-                                session_context.id,
-                                "reject peer connection",
-                            ) {
+                            if let Err(err) = disconnect_session(&control, session_context.id) {
                                 debug!(
                                     "Disconnect failed {:?}, error: {:?}",
                                     session_context.id, err
@@ -1686,6 +1728,55 @@ impl NetworkController {
     }
 }
 
+/// Disconnect a session without sending a disconnect message, falling back to an
+/// async task (or bounded retry off-runtime) if tentacle's command queue is full.
+pub(crate) fn disconnect_session(
+    control: &ServiceControl,
+    peer_index: SessionId,
+) -> Result<(), SendErrorKind> {
+    match control.disconnect(peer_index) {
+        Ok(()) => Ok(()),
+        Err(SendErrorKind::WouldBlock) => {
+            let async_control: ServiceAsyncControl = control.clone().into();
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if let Err(err) = async_control.disconnect(peer_index).await {
+                            debug!("Async disconnect failed {:?}, error: {:?}", peer_index, err);
+                        }
+                    });
+                    return Ok(());
+                }
+                let now = Instant::now();
+                loop {
+                    thread::sleep(P2P_TRY_SEND_INTERVAL);
+                    match control.disconnect(peer_index) {
+                        Ok(()) => return Ok(()),
+                        Err(SendErrorKind::WouldBlock) => {
+                            if Instant::now().saturating_duration_since(now) > P2P_SEND_TIMEOUT {
+                                warn!("Disconnect peer {:?} timeout", peer_index);
+                                return Err(SendErrorKind::WouldBlock);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                p2p::runtime::spawn(async move {
+                    if let Err(err) = async_control.disconnect(peer_index).await {
+                        debug!("Async disconnect failed {:?}, error: {:?}", peer_index, err);
+                    }
+                });
+                Ok(())
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 // Send an optional message before disconnect a peer
 pub(crate) fn disconnect_with_message(
     control: &ServiceControl,
@@ -1695,13 +1786,19 @@ pub(crate) fn disconnect_with_message(
     if !message.is_empty() {
         let data = Bytes::from(message.as_bytes().to_vec());
         // Must quick send, otherwise this message will be dropped.
-        control.quick_send_message_to(
+        // Best-effort only: never abort the disconnect if the send queue is full.
+        if let Err(err) = control.quick_send_message_to(
             peer_index,
             SupportProtocols::DisconnectMessage.protocol_id(),
             data,
-        )?;
+        ) {
+            debug!(
+                "Send disconnect message to {:?} failed: {:?}",
+                peer_index, err
+            );
+        }
     }
-    control.disconnect(peer_index)
+    disconnect_session(control, peer_index)
 }
 
 pub(crate) async fn async_disconnect_with_message(
@@ -1712,13 +1809,19 @@ pub(crate) async fn async_disconnect_with_message(
     if !message.is_empty() {
         let data = Bytes::from(message.as_bytes().to_vec());
         // Must quick send, otherwise this message will be dropped.
-        control
+        if let Err(err) = control
             .quick_send_message_to(
                 peer_index,
                 SupportProtocols::DisconnectMessage.protocol_id(),
                 data,
             )
-            .await?;
+            .await
+        {
+            debug!(
+                "Send disconnect message to {:?} failed: {:?}",
+                peer_index, err
+            );
+        }
     }
     control.disconnect(peer_index).await
 }

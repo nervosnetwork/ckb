@@ -71,12 +71,25 @@ impl MisbehaveResult {
     }
 }
 
+/// Result of registering a session with the Identify protocol
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterResult {
+    /// Registered peer or active feeler that may exchange listen addresses
+    Registered,
+    /// Anchor (block-relay-only) peer that should not receive listen addresses
+    Anchor,
+    /// Unregistered session that must be disconnected immediately
+    Unregistered,
+}
+
 /// The trait to communicate with underlying peer storage
 #[async_trait]
 pub trait Callback: Clone + Send {
-    // Register open protocol
-    fn register(&self, context: &ProtocolContextMutRef, version: &str) -> bool;
-    // remove registered identify protocol
+    /// Register open protocol
+    fn register(&self, context: &ProtocolContextMutRef, version: &str) -> RegisterResult;
+    /// Whether `session_id` is still known to the peer registry (registered peer or active feeler)
+    fn is_known_session(&self, session_id: SessionId) -> bool;
+    /// Remove registered identify protocol
     fn unregister(&self, context: &ProtocolContextMutRef);
     /// Received custom message
     async fn received_identify(
@@ -214,19 +227,27 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     async fn connected(&mut self, context: ProtocolContextMutRef<'_>, version: &str) {
         let session = context.session;
         debug!("IdentifyProtocol connected, session: {:?}", session);
-        let remote_info = RemoteInfo::new(session.clone(), Duration::from_secs(DEFAULT_TIMEOUT));
-        self.remote_infos.insert(session.id, remote_info);
-        let listen_addrs = if self.callback.register(&context, version) {
-            Vec::new()
-        } else {
-            self.callback
+        let listen_addrs = match self.callback.register(&context, version) {
+            RegisterResult::Unregistered => {
+                debug!(
+                    "IdentifyProtocol disconnect unregistered session: {:?}",
+                    session
+                );
+                let _ = context.disconnect(session.id).await;
+                return;
+            }
+            RegisterResult::Anchor => Vec::new(),
+            RegisterResult::Registered => self
+                .callback
                 .local_listen_addrs()
                 .iter()
                 .filter(|addr| is_allowed_remote_addr(addr, self.global_ip_only))
                 .take(MAX_ADDRS)
                 .cloned()
-                .collect()
+                .collect(),
         };
+        let remote_info = RemoteInfo::new(session.clone(), Duration::from_secs(DEFAULT_TIMEOUT));
+        self.remote_infos.insert(session.id, remote_info);
 
         let identify = self.callback.identify();
         let max_frame_length = SupportProtocols::Identify.max_frame_length();
@@ -250,21 +271,28 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     }
 
     async fn disconnected(&mut self, context: ProtocolContextMutRef<'_>) {
-        if self.remote_infos.remove(&context.session.id).is_none() {
-            warn!(
-                "IdentifyProtocol disconnected without remote info, session: {:?}",
-                context.session
-            );
-        }
+        let was_registered = self.remote_infos.remove(&context.session.id).is_some();
         debug!(
-            "IdentifyProtocol disconnected, session: {:?}",
-            context.session
+            "IdentifyProtocol disconnected, session: {:?}, registered: {}",
+            context.session, was_registered
         );
-        self.callback.unregister(&context);
+        if was_registered {
+            self.callback.unregister(&context);
+        }
     }
 
     async fn received(&mut self, mut context: ProtocolContextMutRef<'_>, data: Bytes) {
         let session = context.session;
+        if !self.remote_infos.contains_key(&session.id)
+            || !self.callback.is_known_session(session.id)
+        {
+            debug!(
+                "IdentifyProtocol ignore message from unregistered session: {:?}",
+                session.id
+            );
+            let _ = context.disconnect(session.id).await;
+            return;
+        }
 
         match IdentifyMessage::decode(&data) {
             Some(message) => {
@@ -368,14 +396,27 @@ impl IdentifyCallback {
 
 #[async_trait]
 impl Callback for IdentifyCallback {
-    fn register(&self, context: &ProtocolContextMutRef, version: &str) -> bool {
+    fn register(&self, context: &ProtocolContextMutRef, version: &str) -> RegisterResult {
         let session_id = context.session.id;
         self.network_state.with_peer_registry_mut(|reg| {
             if let Some(peer) = reg.get_peer_mut(session_id) {
                 peer.protocols.insert(context.proto_id, version.to_owned());
+                if peer.is_block_relay_only() {
+                    RegisterResult::Anchor
+                } else {
+                    RegisterResult::Registered
+                }
+            } else if reg.is_active_feeler_session(session_id) {
+                RegisterResult::Registered
+            } else {
+                RegisterResult::Unregistered
             }
-            reg.is_anchor(session_id)
         })
+    }
+
+    fn is_known_session(&self, session_id: SessionId) -> bool {
+        self.network_state
+            .with_peer_registry(|reg| reg.is_known_session(session_id))
     }
 
     fn unregister(&self, context: &ProtocolContextMutRef) {
@@ -410,18 +451,33 @@ impl Callback for IdentifyCallback {
                 MisbehaveResult::Disconnect
             }
             Some((flags, client_version)) => {
-                let registry_client_version = |version: String| {
-                    self.network_state.with_peer_registry_mut(|registry| {
-                        if let Some(peer) = registry.get_peer_mut(context.session.id) {
-                            peer.identify_info = Some(PeerIdentifyInfo {
-                                client_version: version,
-                                flags,
-                            })
-                        }
+                let is_registered_peer = self.network_state.with_peer_registry_mut(|registry| {
+                    if let Some(peer) = registry.get_peer_mut(context.session.id) {
+                        peer.identify_info = Some(PeerIdentifyInfo {
+                            client_version,
+                            flags,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let is_active_feeler = !is_registered_peer
+                    && context.session.ty.is_outbound()
+                    && self.network_state.with_peer_registry_mut(|reg| {
+                        reg.change_feeler_flags_for_session(
+                            context.session.id,
+                            &context.session.address,
+                            flags,
+                        )
                     });
-                };
-
-                registry_client_version(client_version);
+                if !is_registered_peer && !is_active_feeler {
+                    debug!(
+                        "IdentifyProtocol ignore identify from unregistered session: {:?}",
+                        context.session.id
+                    );
+                    return MisbehaveResult::Disconnect;
+                }
 
                 let required_flags = self.network_state.required_flags;
 
@@ -435,13 +491,7 @@ impl Callback for IdentifyCallback {
                         peer_store.add_outbound_addr(context.session.address.clone(), flags);
                     });
 
-                    if self.network_state.with_peer_registry_mut(|reg| {
-                        reg.change_feeler_flags_for_session(
-                            context.session.id,
-                            &context.session.address,
-                            flags,
-                        )
-                    }) {
+                    if is_active_feeler {
                         let _ = context
                             .open_protocols(
                                 context.session.id,
@@ -491,17 +541,25 @@ impl Callback for IdentifyCallback {
             "IdentifyProtocol add remote listening addresses, session: {:?}, addresses : {:?}",
             session, addrs,
         );
-        let flags = self.network_state.with_peer_registry_mut(|reg| {
+        let Some(flags) = self.network_state.with_peer_registry_mut(|reg| {
             if let Some(peer) = reg.get_peer_mut(session.id) {
                 peer.listened_addrs = addrs.clone();
-                peer.identify_info
-                    .as_ref()
-                    .map(|a| a.flags)
-                    .unwrap_or(Flags::COMPATIBILITY)
+                Some(
+                    peer.identify_info
+                        .as_ref()
+                        .map(|a| a.flags)
+                        .unwrap_or(Flags::COMPATIBILITY),
+                )
             } else {
-                Flags::COMPATIBILITY
+                reg.feeler_flags_for_session(session.id, &session.address)
             }
-        });
+        }) else {
+            debug!(
+                "IdentifyProtocol ignore listen addrs from unregistered session: {:?}",
+                session.id
+            );
+            return;
+        };
         self.network_state.with_peer_store_mut(|peer_store| {
             for addr in addrs {
                 if let Err(err) = peer_store.add_addr(addr.clone(), flags) {

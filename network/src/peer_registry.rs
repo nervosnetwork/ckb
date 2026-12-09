@@ -55,7 +55,8 @@ impl FeelerEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BanTarget {
     Whitelisted,
-    Registered(Multiaddr),
+    Peer(Multiaddr),
+    Feeler(Multiaddr),
     Unregistered,
 }
 
@@ -65,9 +66,10 @@ fn feeler_target_matches(dialed_addr: &Multiaddr, connected_addr: &Multiaddr) ->
     if dialed_base == connected_base {
         return true;
     }
-    // Tentacle resolves DNS multiaddrs (`Dns4`/`Dns6`) into IP multiaddrs before
-    // firing `SessionOpen`. When the pending feeler targeted a DNS address, verify
-    // the resolved session connects to an IP address on the same TCP port.
+    // Tentacle currently preserves original DNS multiaddrs (`Dns4`/`Dns6`) on
+    // `SessionOpen`, while `DialerError` or transport-resolved paths can report the
+    // resolved IP address. When the pending feeler targeted a DNS address, allow a
+    // resolved IP multiaddr on the same TCP port as a defensive fallback.
     let mut dialed_has_dns = false;
     let mut dialed_tcp_port = None;
     for proto in dialed_base.iter() {
@@ -287,6 +289,13 @@ impl PeerRegistry {
     /// Add feeler dial task
     pub fn add_feeler(&mut self, addr: &Multiaddr) {
         if let Some(peer_id) = extract_peer_id(addr) {
+            if self
+                .feeler_peers
+                .get(&peer_id)
+                .is_some_and(|entry| matches!(entry.state, FeelerState::Active { .. }))
+            {
+                return;
+            }
             self.feeler_peers.insert(
                 peer_id,
                 FeelerEntry {
@@ -300,25 +309,63 @@ impl PeerRegistry {
         }
     }
 
-    /// Bind an opened outbound session to a pending feeler dial matching both PeerId and target base address.
-    pub(crate) fn open_feeler_session(&mut self, session_id: SessionId, addr: &Multiaddr) -> bool {
+    /// Register a pending feeler dial only if the peer is not already connected,
+    /// has no active or pending feeler entry, and is allowed by `whitelist_only`.
+    pub(crate) fn try_add_feeler(&mut self, addr: &Multiaddr) -> bool {
         let Some(peer_id) = extract_peer_id(addr) else {
             return false;
         };
-        let Some(entry) = self.feeler_peers.get_mut(&peer_id) else {
-            return false;
-        };
-        if !matches!(entry.state, FeelerState::Pending { .. })
-            || !feeler_target_matches(&entry.addr, addr)
-        {
+        if self.whitelist_only && !self.whitelist_peers.contains(&peer_id) {
             return false;
         }
-        entry.addr = addr.clone();
-        entry.state = FeelerState::Active {
-            session_id,
-            connected_at: Instant::now(),
-        };
+        if self.get_key_by_peer_id(&peer_id).is_some() || self.feeler_peers.contains_key(&peer_id) {
+            return false;
+        }
+        self.feeler_peers.insert(
+            peer_id,
+            FeelerEntry {
+                addr: addr.clone(),
+                flags: Flags::COMPATIBILITY,
+                state: FeelerState::Pending {
+                    created_at: Instant::now(),
+                },
+            },
+        );
         true
+    }
+
+    /// Bind an opened outbound session to a pending feeler dial matching both PeerId and target base address.
+    pub(crate) fn open_feeler_session(
+        &mut self,
+        session_id: SessionId,
+        addr: &Multiaddr,
+        peer_store: &PeerStore,
+    ) -> bool {
+        let Some(peer_id) = extract_peer_id(addr) else {
+            return false;
+        };
+        let matches_pending = self.feeler_peers.get(&peer_id).is_some_and(|entry| {
+            matches!(entry.state, FeelerState::Pending { .. })
+                && feeler_target_matches(&entry.addr, addr)
+        });
+        if !matches_pending {
+            return false;
+        }
+        let is_whitelist = self.whitelist_peers.contains(&peer_id);
+        if !is_whitelist && (self.whitelist_only || peer_store.is_addr_banned(addr)) {
+            self.feeler_peers.remove(&peer_id);
+            return false;
+        }
+        if let Some(entry) = self.feeler_peers.get_mut(&peer_id) {
+            entry.addr = addr.clone();
+            entry.state = FeelerState::Active {
+                session_id,
+                connected_at: Instant::now(),
+            };
+            true
+        } else {
+            false
+        }
     }
 
     /// Identify change feeler flags
@@ -402,7 +449,7 @@ impl PeerRegistry {
             }
             let addr = peer.connected_addr.clone();
             self.peers.remove(&session_id);
-            return BanTarget::Registered(addr);
+            return BanTarget::Peer(addr);
         }
 
         if let Some((peer_id, addr)) = self.find_active_feeler(session_id) {
@@ -410,10 +457,30 @@ impl PeerRegistry {
                 return BanTarget::Whitelisted;
             }
             self.feeler_peers.remove(&peer_id);
-            return BanTarget::Registered(addr);
+            return BanTarget::Feeler(addr);
         }
 
         BanTarget::Unregistered
+    }
+
+    /// Whether `session_id` belongs to a registered peer or an active feeler session.
+    pub(crate) fn is_known_session(&self, session_id: SessionId) -> bool {
+        self.peers.contains_key(&session_id) || self.find_active_feeler(session_id).is_some()
+    }
+
+    /// Whether `session_id` is currently bound to an active feeler session.
+    pub(crate) fn is_active_feeler_session(&self, session_id: SessionId) -> bool {
+        self.find_active_feeler(session_id).is_some()
+    }
+
+    /// Whether the registry only allows whitelisted peers.
+    pub(crate) fn is_whitelist_only(&self) -> bool {
+        self.whitelist_only
+    }
+
+    /// Whether `peer_id` is in the whitelist.
+    pub(crate) fn is_whitelist(&self, peer_id: &PeerId) -> bool {
+        self.whitelist_peers.contains(peer_id)
     }
 
     /// Remove the feeler entry bound to `session_id`, leaving any unrelated pending feeler intact.

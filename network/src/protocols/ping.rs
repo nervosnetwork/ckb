@@ -210,7 +210,16 @@ impl ServiceProtocol for PingHandler {
 
     async fn received(&mut self, context: ProtocolContextMutRef<'_>, data: Bytes) {
         let session = context.session;
-        if !self.connected_session_ids.contains_key(&session.id) {
+        if !self.connected_session_ids.contains_key(&session.id)
+            || self
+                .network_state
+                .with_peer_registry(|reg| reg.get_peer(session.id).is_none())
+        {
+            debug!(
+                "Ignore ping message from unregistered session {:?}",
+                session.id
+            );
+            let _ = context.disconnect(session.id).await;
             return;
         }
         match PingMessage::decode(data.as_ref()) {

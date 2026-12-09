@@ -13,7 +13,7 @@ use rand::seq::SliceRandom;
 use super::is_allowed_remote_addr;
 
 pub use self::{
-    addr::{AddressManager, MisbehaveResult, Misbehavior},
+    addr::{AddressManager, MisbehaveResult, Misbehavior, RegisterResult},
     protocol::{DiscoveryMessage, Node, Nodes},
     state::SessionState,
 };
@@ -74,12 +74,24 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
             session, version
         );
 
-        if self
+        match self
             .addr_mgr
             .register(session.id, context.proto_id, version)
         {
-            self.sessions
-                .insert(session.id, SessionState::new(context, &self.addr_mgr).await);
+            RegisterResult::Registered => {
+                self.sessions
+                    .insert(session.id, SessionState::new(context, &self.addr_mgr).await);
+            }
+            RegisterResult::Anchor => {}
+            RegisterResult::Unregistered => {
+                debug!(
+                    "DiscoveryProtocol disconnect unregistered session: {:?}",
+                    session.id
+                );
+                if context.disconnect(session.id).await.is_err() {
+                    debug!("Disconnect {:?} msg failed to send", session.id);
+                }
+            }
         }
     }
 
@@ -92,6 +104,9 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
 
     async fn received(&mut self, context: ProtocolContextMutRef<'_>, data: bytes::Bytes) {
         let session = context.session;
+        if !self.sessions.contains_key(&session.id) || !self.addr_mgr.is_registered(session.id) {
+            return;
+        }
         trace!("[received message]: length={}", data.len());
 
         let mgr = &mut self.addr_mgr;
@@ -323,18 +338,23 @@ pub struct DiscoveryAddressManager {
 
 impl AddressManager for DiscoveryAddressManager {
     // Register open discovery protocol
-    fn register(&self, id: SessionId, pid: ProtocolId, version: &str) -> bool {
+    fn register(&self, id: SessionId, pid: ProtocolId, version: &str) -> RegisterResult {
         self.network_state.with_peer_registry_mut(|reg| {
             if reg.is_anchor(id) {
-                return false;
+                return RegisterResult::Anchor;
             }
             if let Some(peer) = reg.get_peer_mut(id) {
                 peer.protocols.insert(pid, version.to_owned());
-                true
+                RegisterResult::Registered
             } else {
-                false
+                RegisterResult::Unregistered
             }
         })
+    }
+
+    fn is_registered(&self, id: SessionId) -> bool {
+        self.network_state
+            .with_peer_registry(|reg| reg.get_peer(id).is_some() && !reg.is_anchor(id))
     }
 
     // remove registered discovery protocol
