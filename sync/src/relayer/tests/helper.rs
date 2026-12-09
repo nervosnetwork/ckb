@@ -329,6 +329,10 @@ impl MockProtocolContext {
     pub(crate) fn sent_messages_len(&self) -> usize {
         self.sent_messages.borrow().len()
     }
+
+    pub(crate) fn take_sent_messages(&self) -> Vec<(ProtocolId, PeerIndex, P2pBytes)> {
+        std::mem::take(&mut self.sent_messages.borrow_mut())
+    }
 }
 
 #[async_trait]
