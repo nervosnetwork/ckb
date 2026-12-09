@@ -307,6 +307,7 @@ pub(crate) struct MockProtocolContext {
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
     notifications: Mutex<Vec<(Duration, u64)>>,
     bans: Mutex<Vec<String>>,
+    peers: Mutex<std::collections::HashMap<PeerIndex, Peer>>,
     #[cfg(not(target_family = "wasm"))]
     outbound: Option<tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>>,
 }
@@ -318,6 +319,7 @@ impl MockProtocolContext {
             sent_messages: Default::default(),
             notifications: Default::default(),
             bans: Default::default(),
+            peers: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             outbound: None,
         }
@@ -392,6 +394,10 @@ impl MockProtocolContext {
 
     pub(crate) fn take_bans(&self) -> Vec<String> {
         std::mem::take(&mut self.bans.lock().unwrap())
+    }
+
+    pub(crate) fn add_peer(&self, peer: Peer) {
+        self.peers.lock().unwrap().insert(peer.session_id, peer);
     }
 }
 
@@ -537,8 +543,8 @@ impl CKBProtocolContext for MockProtocolContext {
     fn disconnect(&self, _peer_index: PeerIndex, _message: &str) -> Result<(), Error> {
         unimplemented!();
     }
-    fn get_peer(&self, _peer_index: PeerIndex) -> Option<Peer> {
-        unimplemented!();
+    fn get_peer(&self, peer_index: PeerIndex) -> Option<Peer> {
+        self.peers.lock().unwrap().get(&peer_index).cloned()
     }
     fn with_peer_mut(&self, _peer_index: PeerIndex, _f: Box<dyn FnOnce(&mut Peer)>) {
         unimplemented!();

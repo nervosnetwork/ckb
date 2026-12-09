@@ -22,7 +22,9 @@ This is a protocol-level experiment, not a full node simulator. A recording prot
 context forwards outgoing messages through a bounded queue to a Turmoil TCP writer;
 the test routes inbound messages to protocol handlers.
 The adapter uses test framing and reports full or closed queues immediately; it
-does not model Tentacle framing, backpressure, handshake or connection callbacks.
+does not model Tentacle framing, backpressure or handshake. Tests explicitly call
+the real protocol `connected` callbacks after creating simulated peer metadata;
+the actual Tentacle connection lifecycle is not exercised.
 The fixtures still use real chain service threads, storage and other system time. The relay
 transaction assertion checks that the requested transaction becomes known to Sync;
 it does not assert successful tx-pool verification or persistence. These real-world

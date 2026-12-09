@@ -9,6 +9,15 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use turmoil::net::{TcpListener, TcpStream};
 
+fn simulated_peer(peer: PeerIndex) -> ckb_network::Peer {
+    ckb_network::Peer::new(
+        peer,
+        ckb_network::SessionType::Inbound,
+        "/ip4/127.0.0.1/tcp/2345".parse().unwrap(),
+        false,
+    )
+}
+
 #[test]
 fn simulated_context_reports_closed_outbound_queue() {
     let (outbound, receiver) = tokio::sync::mpsc::channel(1);
@@ -39,7 +48,12 @@ fn simulated_context_reports_full_outbound_queue() {
 
 #[test]
 fn relay_retries_failed_send_at_virtual_timeout() {
-    let (_chain, mut relayer, _) = build_chain(0);
+    let (chain, mut relayer, _) = build_chain(0);
+    let mut sync = crate::synchronizer::Synchronizer::new(
+        chain.chain_controller().clone(),
+        Arc::clone(relayer.shared()),
+    );
+    let sync_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
     let (outbound, mut receiver) = tokio::sync::mpsc::channel(1);
     let context = Arc::new(MockProtocolContext::with_outbound(
         SupportProtocols::RelayV3,
@@ -68,11 +82,10 @@ fn relay_retries_failed_send_at_virtual_timeout() {
         relayer.shared().state().use_simulation_clock();
         assert!(!relayer.shared().active_chain().is_initial_block_download());
         for peer in [first, second, third] {
-            relayer
-                .shared()
-                .state()
-                .peers()
-                .sync_connected(peer, false, false, false);
+            sync_context.add_peer(simulated_peer(peer));
+            sync.connected(Arc::clone(&sync_context) as _, peer, "3")
+                .await;
+            relayer.connected(Arc::clone(&protocol), peer, "3").await;
             relayer
                 .received(Arc::clone(&protocol), peer, announcement.clone())
                 .await;
@@ -244,7 +257,12 @@ fn relay_resumes_after_simulated_network_delay() {
 }
 
 fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
-    let (_chain, mut relayer, _) = build_chain(0);
+    let (chain, mut relayer, _) = build_chain(0);
+    let mut sync = crate::synchronizer::Synchronizer::new(
+        chain.chain_controller().clone(),
+        Arc::clone(relayer.shared()),
+    );
+    let sync_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
     let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
     let context = Arc::new(MockProtocolContext::with_outbound(
         SupportProtocols::RelayV3,
@@ -313,11 +331,10 @@ fn run_relay(seed: u64, hold_network: bool) -> Vec<(Duration, &'static str)> {
         let mut received = vec![0; length];
         let peer = PeerIndex::from(0);
         assert!(!relayer.shared().active_chain().is_initial_block_download());
-        relayer
-            .shared()
-            .state()
-            .peers()
-            .sync_connected(peer, false, false, false);
+        sync_context.add_peer(simulated_peer(peer));
+        sync.connected(Arc::clone(&sync_context) as _, peer, "3")
+            .await;
+        relayer.connected(Arc::clone(&protocol), peer, "3").await;
         let mut received_length = 0;
         let mut ticks_before_announcement = 0;
         while received_length < length {
@@ -663,16 +680,17 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             .into_iter()
             .find_map(|(interval, token)| (token == ASK_FOR_TXS_TOKEN).then_some(interval))
             .unwrap();
-        sync.shared()
-            .state()
-            .peers()
-            .sync_connected(peer, false, false, false);
         assert!(!sync.shared().active_chain().is_initial_block_download());
         let context = Arc::new(MockProtocolContext::with_outbound(
             SupportProtocols::Sync,
             outbound,
         ));
+        context.add_peer(simulated_peer(peer));
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        sync.connected(Arc::clone(&protocol), peer, "3").await;
+        relayer
+            .connected(Arc::clone(&relay_protocol), peer, "3")
+            .await;
         let listener = TcpListener::bind("0.0.0.0:2345").await?;
         let (socket, _) = listener.accept().await?;
         let (mut reader, mut writer) = tokio::io::split(socket);
@@ -824,17 +842,14 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             .state()
             .write_inflight_blocks()
             .use_simulation_time(1_000);
-        follower
-            .shared()
-            .state()
-            .peers()
-            .sync_connected(peer, false, false, false);
         let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
         let context = Arc::new(MockProtocolContext::with_outbound(
             SupportProtocols::Sync,
             outbound,
         ));
+        context.add_peer(simulated_peer(peer));
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        follower.connected(Arc::clone(&protocol), peer, "3").await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         let mut socket = TcpStream::connect(("sync", 2345)).await?;
         let active = follower.shared().active_chain();
