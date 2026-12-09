@@ -524,6 +524,7 @@ struct SyncNodeConfig {
     chain_notification: tokio::sync::watch::Receiver<bool>,
     disconnected: Arc<AtomicBool>,
     database_dir: Option<std::path::PathBuf>,
+    initial_tip: Option<packed::Byte32>,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -546,6 +547,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         mut chain_notification,
         disconnected,
         database_dir,
+        initial_tip,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let builder = if let Some(path) = &database_dir {
@@ -560,6 +562,9 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             .async_handle(handle)
     };
     let (shared, mut pack) = builder.build().unwrap();
+    if let Some(expected) = initial_tip {
+        assert_eq!(shared.snapshot().tip_header().hash(), expected);
+    }
     let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
     let controller = chain.chain_controller().clone();
     *scope.lock().unwrap() = Some(chain);
@@ -816,6 +821,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 chain_notification,
                 disconnected: node_disconnected,
                 database_dir: None,
+                initial_tip: None,
             },
         )
         .await;
@@ -870,6 +876,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
         relay_tx.then(|| super::helper::new_transaction(&fixture_relayer, 0, &always_success));
     let leader_transaction = transaction.clone();
     let leader_network = super::helper::dummy_network(fixture_relayer.shared().shared());
+    let restart_network = leader_network.clone();
     let follower_network = leader_network.clone();
     let database_dir = persist.then(|| tempfile::tempdir().unwrap());
     let follower_database = database_dir.as_ref().map(|dir| dir.path().join("db"));
@@ -944,6 +951,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 chain_notification: leader_chain_notification,
                 disconnected: leader_disconnected_flag,
                 database_dir: None,
+                initial_tip: None,
             },
         )
         .await?;
@@ -973,6 +981,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 chain_notification,
                 disconnected: follower_disconnected_flag,
                 database_dir: follower_database,
+                initial_tip: None,
             },
         )
         .await?;
@@ -1015,14 +1024,126 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
             &db,
             None,
             ckb_async_runtime::new_background_runtime(),
-            verify_consensus,
+            verify_consensus.clone(),
         )
         .unwrap()
         .build()
         .unwrap();
         assert_eq!(shared.snapshot().tip_header().hash(), verify_tip);
         assert!(shared.store().get_block(&verify_tip).is_some());
+        drop(_pack);
+        drop(shared);
+        crate::tests::util::generate_blocks(
+            fixture_relayer.shared().shared(),
+            fixture_chain.chain_controller(),
+            height + 1,
+        );
+        let blocks = (1..=height + 1)
+            .map(|number| {
+                let hash = fixture_relayer
+                    .shared()
+                    .store()
+                    .get_block_hash(number)
+                    .unwrap();
+                fixture_relayer.shared().store().get_block(&hash).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let next_tip = blocks.last().unwrap().hash();
+        resume_persisted_node(
+            verify_consensus,
+            restart_network,
+            blocks,
+            verify_tip,
+            next_tip,
+            db_path,
+        );
     }
+}
+
+fn resume_persisted_node(
+    consensus: ckb_chain_spec::consensus::Consensus,
+    network: ckb_network::NetworkController,
+    blocks: Vec<ckb_types::core::BlockView>,
+    initial_tip: packed::Byte32,
+    expected_tip: packed::Byte32,
+    database_dir: std::path::PathBuf,
+) {
+    let leader_scope = Arc::new(Mutex::new(None));
+    let follower_scope = Arc::new(Mutex::new(None));
+    let (finished, stopped) = tokio::sync::watch::channel(false);
+    let observer = stopped.clone();
+    let (ready, notification) = tokio::sync::watch::channel(false);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_hash = Arc::new(Mutex::new(None));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let relay_messages = Arc::new(AtomicUsize::new(0));
+    let leader = SyncNodeConfig {
+        consensus: consensus.clone(),
+        network: network.clone(),
+        blocks,
+        expected_tip: expected_tip.clone(),
+        observe_tip: false,
+        finished: finished.clone(),
+        stopped: stopped.clone(),
+        scope: Arc::clone(&leader_scope),
+        drop_block: false,
+        dropped: Arc::clone(&dropped),
+        dropped_hash: Arc::clone(&dropped_hash),
+        block_requests: Arc::clone(&requests),
+        relay_messages: Arc::clone(&relay_messages),
+        transaction: None,
+        chain_ready: ready.clone(),
+        chain_notification: notification.clone(),
+        disconnected: Arc::new(AtomicBool::new(false)),
+        database_dir: None,
+        initial_tip: None,
+    };
+    let follower = SyncNodeConfig {
+        consensus,
+        network,
+        blocks: Vec::new(),
+        expected_tip,
+        observe_tip: true,
+        finished,
+        stopped,
+        scope: Arc::clone(&follower_scope),
+        drop_block: false,
+        dropped,
+        dropped_hash,
+        block_requests: requests,
+        relay_messages,
+        transaction: None,
+        chain_ready: ready,
+        chain_notification: notification,
+        disconnected: Arc::new(AtomicBool::new(false)),
+        database_dir: Some(database_dir),
+        initial_tip: Some(initial_tip),
+    };
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(19)
+        .simulation_duration(Duration::from_secs(80))
+        .build();
+    sim.client("leader", async move {
+        let listener = TcpListener::bind("0.0.0.0:2345").await?;
+        let (socket, _) = listener.accept().await?;
+        drive_real_sync_node(socket, leader).await?;
+        Ok(())
+    });
+    sim.client("follower", async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let socket = TcpStream::connect(("leader", 2345)).await?;
+        drive_real_sync_node(socket, follower).await?;
+        Ok(())
+    });
+    let result = ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run());
+    drop(sim);
+    drop(leader_scope.lock().unwrap().take());
+    drop(follower_scope.lock().unwrap().take());
+    result.unwrap();
+    assert!(
+        *observer.borrow(),
+        "restarted node did not sync the next block"
+    );
 }
 
 #[test]

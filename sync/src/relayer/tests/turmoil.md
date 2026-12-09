@@ -62,7 +62,9 @@ it after the Relay hash, request and transaction messages. Another holds the lin
 for two virtual seconds and checks that the two nodes resume synchronization and
 relay after release. The persistence case uses a separate real RocksDB directory,
 then closes the simulation and reopens the database to check the stored tip and
-block. It tests normal shutdown and reopen, not a simulated disk crash or fault.
+block. It starts a fresh simulated follower from that database and verifies it
+continues to synchronize a new block. This tests normal shutdown and restart, not
+a simulated disk crash or fault.
 For the synchronous tx
 verification branch, the tx-pool simulation feature runs the verifier inline only
 inside a simulated host; this can block the simulated world and does not reproduce
