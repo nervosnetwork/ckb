@@ -482,10 +482,10 @@ impl CKBProtocolContext for MockProtocolContext {
     }
     async fn async_quick_send_message_to(
         &self,
-        _peer_index: PeerIndex,
-        _data: P2pBytes,
+        peer_index: PeerIndex,
+        data: P2pBytes,
     ) -> Result<(), Error> {
-        unimplemented!();
+        self.quick_send_message_to(peer_index, data)
     }
     async fn async_quick_filter_broadcast(
         &self,
@@ -600,7 +600,16 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        let mut peers: Vec<_> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, peer)| peer.protocols.contains_key(&self.protocol_id()))
+            .map(|(index, _)| *index)
+            .collect();
+        peers.sort();
+        peers
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
         let mut peers: Vec<_> = self

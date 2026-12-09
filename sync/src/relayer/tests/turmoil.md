@@ -58,7 +58,12 @@ notifications explicitly and separately checks exact timeout boundaries.
 
 A further case synchronizes enough blocks for a spendable cellbase, submits a real
 transaction to the leader's tx pool, and checks that the follower's tx pool contains
-it after the Relay hash, request and transaction messages. For the synchronous tx
+it after the Relay hash, request and transaction messages. Another holds the link
+for two virtual seconds and checks that the two nodes resume synchronization and
+relay after release. The persistence case uses a separate real RocksDB directory,
+then closes the simulation and reopens the database to check the stored tip and
+block. It tests normal shutdown and reopen, not a simulated disk crash or fault.
+For the synchronous tx
 verification branch, the tx-pool simulation feature runs the verifier inline only
 inside a simulated host; this can block the simulated world and does not reproduce
 production thread scheduling. Node initialization also uses real blocking threads

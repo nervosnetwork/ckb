@@ -263,6 +263,10 @@ fn simulated_broadcast_respects_target_selection() {
         }
         context.add_peer(peer);
     }
+    assert_eq!(
+        context.connected_peers(),
+        vec![PeerIndex::from(0), PeerIndex::from(1)]
+    );
     context
         .quick_filter_broadcast(
             ckb_network::TargetSession::Filter(Box::new(|peer| *peer == PeerIndex::from(1))),
@@ -518,6 +522,8 @@ struct SyncNodeConfig {
     transaction: Option<ckb_types::core::TransactionView>,
     chain_ready: tokio::sync::watch::Sender<bool>,
     chain_notification: tokio::sync::watch::Receiver<bool>,
+    disconnected: Arc<AtomicBool>,
+    database_dir: Option<std::path::PathBuf>,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -538,13 +544,22 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         transaction,
         chain_ready,
         mut chain_notification,
+        disconnected,
+        database_dir,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-    let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
-        .consensus(consensus)
-        .async_handle(handle)
-        .build()
-        .unwrap();
+    let builder = if let Some(path) = &database_dir {
+        let db = ckb_app_config::DBConfig {
+            path: path.clone(),
+            ..Default::default()
+        };
+        ckb_shared::SharedBuilder::new("ckb", path, &db, None, handle, consensus).unwrap()
+    } else {
+        ckb_shared::SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+    };
+    let (shared, mut pack) = builder.build().unwrap();
     let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
     let controller = chain.chain_controller().clone();
     *scope.lock().unwrap() = Some(chain);
@@ -623,6 +638,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         .notify_controller()
         .subscribe_reject_transaction("dst-test")
         .await;
+    let result = async {
     loop {
         tokio::select! {
             biased;
@@ -662,6 +678,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 let (id, target, bytes) = message.expect("node outbound closed");
                 assert_eq!(target, peer);
                 if id == SupportProtocols::Sync.protocol_id() {
+                    sync_context.take_sent_messages();
                     let message = packed::SyncMessageReader::from_compatible_slice(&bytes).unwrap();
                     match message.to_enum() {
                         packed::SyncMessageUnionReader::GetBlocks(request) => {
@@ -677,6 +694,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         _ => {}
                     }
                 } else if id == SupportProtocols::RelayV3.protocol_id() {
+                    relay_context.take_sent_messages();
                     let message = packed::RelayMessageReader::from_compatible_slice(&bytes).unwrap();
                     let bit = match message.to_enum() {
                         packed::RelayMessageUnionReader::RelayTransactionHashes(_) => 1,
@@ -713,40 +731,111 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             }
         }
     }
+    Ok::<(), std::io::Error>(())
+    }.await;
     reader_task.abort();
     let _ = reader_task.await;
     relay.disconnected(relay_protocol, peer).await;
     sync.disconnected(sync_protocol, peer).await;
-    Ok(())
+    assert!(!shared.state().peers().state.contains_key(&peer));
+    disconnected.store(true, Ordering::Relaxed);
+    result
 }
 
 #[test]
 fn two_simulated_nodes_sync_real_blocks() {
     for seed in [7, 19] {
-        run_two_nodes(false, false, seed);
+        run_two_nodes(false, false, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_retry_a_lost_block() {
     for seed in [7, 19] {
-        run_two_nodes(true, false, seed);
+        run_two_nodes(true, false, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_relay_verified_transaction() {
     for seed in [7, 19] {
-        run_two_nodes(false, true, seed);
+        run_two_nodes(false, true, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_relay_after_block_loss() {
-    run_two_nodes(true, true, 7);
+    run_two_nodes(true, true, false, false, 7);
 }
 
-fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
+#[test]
+fn two_simulated_nodes_resume_after_link_hold() {
+    for seed in [7, 19] {
+        run_two_nodes(false, true, true, false, seed);
+    }
+}
+
+#[test]
+fn simulated_node_persists_synced_chain() {
+    run_two_nodes(false, true, false, true, 7);
+}
+
+#[test]
+fn simulated_node_cleans_up_after_invalid_protocol() {
+    let (_fixture_chain, fixture_relayer, _) = build_chain(0);
+    let consensus = fixture_relayer.shared().consensus().clone();
+    let network = super::helper::dummy_network(fixture_relayer.shared().shared());
+    let scope = Arc::new(Mutex::new(None));
+    let node_scope = Arc::clone(&scope);
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let node_disconnected = Arc::clone(&disconnected);
+    let (finished, stopped) = tokio::sync::watch::channel(false);
+    let (chain_ready, chain_notification) = tokio::sync::watch::channel(false);
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("node", async move {
+        let listener = TcpListener::bind("0.0.0.0:2345").await?;
+        let (socket, _) = listener.accept().await?;
+        let result = drive_real_sync_node(
+            socket,
+            SyncNodeConfig {
+                consensus,
+                network,
+                blocks: Vec::new(),
+                expected_tip: packed::Byte32::zero(),
+                observe_tip: false,
+                finished,
+                stopped,
+                scope: node_scope,
+                drop_block: false,
+                dropped: Arc::new(AtomicBool::new(false)),
+                dropped_hash: Arc::new(Mutex::new(None)),
+                block_requests: Arc::new(AtomicUsize::new(0)),
+                relay_messages: Arc::new(AtomicUsize::new(0)),
+                transaction: None,
+                chain_ready,
+                chain_notification,
+                disconnected: node_disconnected,
+                database_dir: None,
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        Ok(())
+    });
+    sim.client("peer", async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut socket = TcpStream::connect(("node", 2345)).await?;
+        write_frame(&mut socket, ProtocolId::new(u32::MAX as usize), &[1]).await?;
+        Ok(())
+    });
+    let result = ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run());
+    drop(sim);
+    drop(scope.lock().unwrap().take());
+    result.unwrap();
+    assert!(disconnected.load(Ordering::Relaxed));
+}
+
+fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: bool, seed: u64) {
     use ckb_store::ChainStore;
     let (fixture_chain, fixture_relayer, always_success) = build_chain(0);
     let height = if relay_tx {
@@ -764,6 +853,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
         height,
     );
     let consensus = fixture_relayer.shared().consensus().clone();
+    let verify_consensus = consensus.clone();
     let blocks: Vec<_> = (1..=height)
         .map(|number| {
             let hash = fixture_relayer
@@ -775,11 +865,14 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
         })
         .collect();
     let expected_tip = blocks.last().unwrap().hash();
+    let verify_tip = expected_tip.clone();
     let transaction =
         relay_tx.then(|| super::helper::new_transaction(&fixture_relayer, 0, &always_success));
     let leader_transaction = transaction.clone();
     let leader_network = super::helper::dummy_network(fixture_relayer.shared().shared());
     let follower_network = leader_network.clone();
+    let database_dir = persist.then(|| tempfile::tempdir().unwrap());
+    let follower_database = database_dir.as_ref().map(|dir| dir.path().join("db"));
     let leader_consensus = consensus.clone();
     let leader_tip = expected_tip.clone();
     let leader_scope = Arc::new(Mutex::new(None));
@@ -791,12 +884,17 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
     let leader_chain_ready = chain_ready.clone();
     let leader_chain_notification = chain_notification.clone();
     let observer = stopped.clone();
+    let fault_observer = stopped.clone();
     let leader_finished = finished.clone();
     let leader_stopped = stopped.clone();
     let dropped = Arc::new(AtomicBool::new(false));
     let dropped_hash = Arc::new(Mutex::new(None));
     let block_requests = Arc::new(AtomicUsize::new(0));
     let relay_messages = Arc::new(AtomicUsize::new(0));
+    let leader_disconnected = Arc::new(AtomicBool::new(false));
+    let follower_disconnected = Arc::new(AtomicBool::new(false));
+    let leader_disconnected_flag = Arc::clone(&leader_disconnected);
+    let follower_disconnected_flag = Arc::clone(&follower_disconnected);
     let leader_dropped = Arc::clone(&dropped);
     let follower_dropped = Arc::clone(&dropped);
     let leader_dropped_hash = Arc::clone(&dropped_hash);
@@ -809,6 +907,19 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
         .rng_seed(seed)
         .simulation_duration(Duration::from_secs(80))
         .build();
+    if hold_link {
+        sim.client("fault", async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            turmoil::hold("leader", "follower");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !*fault_observer.borrow(),
+                "sync completed while its link was held"
+            );
+            turmoil::release("leader", "follower");
+            Ok(())
+        });
+    }
     sim.client("leader", async move {
         let listener = TcpListener::bind("0.0.0.0:2345").await?;
         let (socket, _) = listener.accept().await?;
@@ -831,6 +942,8 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
                 transaction: leader_transaction,
                 chain_ready: leader_chain_ready,
                 chain_notification: leader_chain_notification,
+                disconnected: leader_disconnected_flag,
+                database_dir: None,
             },
         )
         .await?;
@@ -858,6 +971,8 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
                 transaction,
                 chain_ready,
                 chain_notification,
+                disconnected: follower_disconnected_flag,
+                database_dir: follower_database,
             },
         )
         .await?;
@@ -872,6 +987,8 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
         *observer.borrow(),
         "follower did not verify the advertised blocks"
     );
+    assert!(leader_disconnected.load(Ordering::Relaxed));
+    assert!(follower_disconnected.load(Ordering::Relaxed));
     if drop_block {
         assert!(dropped.load(Ordering::Relaxed));
         assert!(
@@ -885,6 +1002,26 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, seed: u64) {
             7,
             "missing Relay transaction exchange"
         );
+    }
+    if let Some(dir) = database_dir {
+        let db_path = dir.path().join("db");
+        let db = ckb_app_config::DBConfig {
+            path: db_path.clone(),
+            ..Default::default()
+        };
+        let (shared, _pack) = ckb_shared::SharedBuilder::new(
+            "ckb",
+            &db_path,
+            &db,
+            None,
+            ckb_async_runtime::new_background_runtime(),
+            verify_consensus,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(shared.snapshot().tip_header().hash(), verify_tip);
+        assert!(shared.store().get_block(&verify_tip).is_some());
     }
 }
 
