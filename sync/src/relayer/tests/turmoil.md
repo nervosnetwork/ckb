@@ -36,14 +36,25 @@ about Tentacle's production limits. The adapter reports full or closed queues
 immediately; it does not model Tentacle framing, backpressure or handshake. Tests explicitly call
 the real protocol `connected` callbacks after creating simulated peer metadata;
 the actual Tentacle connection lifecycle is not exercised.
-The standalone Relay scenario dispatches incoming frames, outbound messages and
-all Relay-registered timers in one event loop. Its transaction-pool async service
+The event-driven scenario dispatches incoming frames, outbound messages and all
+Relay-registered timers in one event loop; one variant also drives all Sync
+timers and exchanges GetHeaders/SendHeaders before the Relay transaction exchange.
+Its transaction-pool async service
 uses the simulated runtime; the network controller, chain threads and storage still
 use real services. A dedicated reader keeps partial frames across timer ticks, and
 the simulated connection calls the real disconnect callbacks on shutdown. Timer
-removal leaves already scheduled callbacks in flight, as in Tentacle. The combined
-scenario is not yet driven by this loop: its first GetHeaders uses Sync's registered
-header timer, while block fetch notifications are triggered explicitly by the test.
+removal leaves already scheduled callbacks in flight, as in Tentacle. Its other
+endpoint remains a scripted peer.
+
+A separate two-node scenario drives the actual Sync and Relay handlers, their
+registered timers and transaction pools on both simulated runtimes. Starting from
+independent chain states, the follower downloads and verifies three blocks. A
+second case discards one outbound SendBlock at the adapter and verifies a later
+GetBlocks request contains that block's hash before the follower reaches the tip.
+This is application-message loss, not TCP packet loss. Chain verification still
+runs on real OS threads, so these cases do not establish deterministic replay of
+all node behavior. The older scripted three-block scenario triggers its block fetch
+notifications explicitly and separately checks exact timeout boundaries.
 The fixtures still use real chain service threads, storage and other system time. The relay
 transaction assertion checks that the requested transaction becomes known to Sync;
 it does not assert successful tx-pool verification or persistence. These real-world
