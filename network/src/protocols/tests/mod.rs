@@ -1,4 +1,5 @@
 use super::{
+    MAX_TLS_DOMAIN_LEN,
     disconnect_message::DisconnectMessageProtocol,
     discovery::{AddressManager, DiscoveryAddressManager, DiscoveryProtocol},
     feeler::Feeler,
@@ -366,10 +367,12 @@ fn remote_addr_policy_rejects_protocol_fusion_and_non_global_ranges() {
     assert!(!is_allowed_remote_addr(&multi_ip, false));
 
     // Valid transport overlays and IANA globally reachable ranges (incl. RFC 6052 NAT64 and RFC 9374 DRIP) remain accepted.
+    let max_tls_domain = "a".repeat(MAX_TLS_DOMAIN_LEN);
     for valid in [
         format!("/ip4/8.8.8.8/tcp/8115/ws/p2p/{peer_id}"),
         format!("/ip4/8.8.8.8/tcp/8115/p2p/{peer_id}/ws"),
         format!("/ip4/8.8.8.8/tcp/8115/tls/example.com/wss/p2p/{peer_id}"),
+        format!("/ip4/8.8.8.8/tcp/8115/tls/{max_tls_domain}/p2p/{peer_id}"),
         format!("/ip4/192.0.0.9/tcp/8115/p2p/{peer_id}"),
         format!("/ip4/192.0.0.10/tcp/8115/p2p/{peer_id}"),
         format!("/ip6/64:ff9b::8.8.8.8/tcp/8115/p2p/{peer_id}"),
@@ -380,6 +383,19 @@ fn remote_addr_policy_rejects_protocol_fusion_and_non_global_ranges() {
     ] {
         let addr: Multiaddr = valid.parse().unwrap();
         assert!(is_allowed_remote_addr(&addr, true), "{addr}");
+    }
+
+    // Empty /tls component (produced by Tentacle TLS listener) remains accepted;
+    // oversized /tls domains (> MAX_TLS_DOMAIN_LEN) are rejected.
+    let mut empty_tls: Multiaddr = "/ip4/8.8.8.8/tcp/8115".parse().unwrap();
+    empty_tls.push(Protocol::Tls(Cow::Borrowed("")));
+    assert!(is_allowed_remote_addr(&empty_tls, true));
+
+    for oversized_len in [MAX_TLS_DOMAIN_LEN + 1, 1950] {
+        let mut oversized_tls: Multiaddr = "/ip4/8.8.8.8/tcp/8115".parse().unwrap();
+        oversized_tls.push(Protocol::Tls(Cow::Owned("a".repeat(oversized_len))));
+        assert!(!is_allowed_remote_addr(&oversized_tls, true));
+        assert!(!is_allowed_remote_addr(&oversized_tls, false));
     }
 
     // RFC 6751 / 6890 / 8190 / 9602 / 9637 / 9780 non-globally-reachable ranges missed by tentacle::is_reachable.
@@ -954,4 +970,69 @@ fn test_dont_reset_peer_flags_on_disconnect() {
 
     check_flags(&node1);
     check_flags(&node2);
+}
+
+#[test]
+fn test_identify_outbound_frame_budget_with_many_long_addrs() {
+    let victim = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+    let honest = net_service_start(
+        "/test/1".to_string(),
+        false,
+        Flags::COMPATIBILITY,
+        Flags::COMPATIBILITY,
+    );
+
+    // Seed 10 valid-length /tls/<253B> entries (~310B each, > 3KB combined) so
+    // an unbudgeted outbound IdentifyMessage would exceed the 2048B codec limit.
+    let victim_peer_id = victim.network_state.local_peer_id().to_base58();
+    for i in 1..=10u8 {
+        let domain = format!("{:0>width$}", i, width = MAX_TLS_DOMAIN_LEN);
+        let addr: Multiaddr = format!("/ip4/8.8.8.{i}/tcp/8115/tls/{domain}/p2p/{victim_peer_id}")
+            .parse()
+            .unwrap();
+        victim
+            .network_state
+            .add_observed_addr((100 + i as usize).into(), addr);
+    }
+
+    honest.dial(
+        &victim,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+
+    wait_connect_state(&honest, 1);
+    wait_connect_state(&victim, 1);
+
+    let identified = |node: &Node| {
+        node.connected_sessions()
+            .into_iter()
+            .any(|id| node.session_version(id).is_some())
+    };
+    assert!(
+        wait_until(5, || identified(&honest) && identified(&victim)),
+        "Identify handshake should complete within 2048B frame limit"
+    );
+    assert!(
+        victim
+            .network_state
+            .peer_store
+            .lock()
+            .ban_list()
+            .get_banned_addrs()
+            .is_empty()
+    );
+    assert!(
+        honest
+            .network_state
+            .peer_store
+            .lock()
+            .ban_list()
+            .get_banned_addrs()
+            .is_empty()
+    );
 }
