@@ -40,7 +40,9 @@ The standalone Relay scenario dispatches incoming frames, outbound messages and
 the protocol-registered transaction-request timer in one event loop. A dedicated
 reader keeps partial frames across timer ticks, and the simulated connection calls
 the real disconnect callbacks on shutdown. Other registered timers and the Sync
-scenario are not yet driven by this loop.
+scenario are not yet driven by this loop. In the combined scenario, the first
+GetHeaders is initiated by Sync's registered header timer and `notify` callback;
+block fetch notifications are still triggered explicitly by the test.
 The fixtures still use real chain service threads, storage and other system time. The relay
 transaction assertion checks that the requested transaction becomes known to Sync;
 it does not assert successful tx-pool verification or persistence. These real-world

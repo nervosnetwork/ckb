@@ -927,11 +927,24 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         ));
         context.add_peer(simulated_peer(peer));
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        follower.init(Arc::clone(&protocol)).await;
+        let sync_interval = context
+            .take_notifications()
+            .into_iter()
+            .find_map(|(interval, token)| {
+                (token == crate::synchronizer::SEND_GET_HEADERS_TOKEN).then_some(interval)
+            })
+            .expect("header sync timer registered");
         follower.connected(Arc::clone(&protocol), peer, "3").await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         let mut socket = TcpStream::connect(("sync", 2345)).await?;
-        let active = follower.shared().active_chain();
-        active.send_getheaders_to_peer(&protocol, peer, active.tip_header().into());
+        tokio::time::sleep(sync_interval).await;
+        follower
+            .notify(
+                Arc::clone(&protocol),
+                crate::synchronizer::SEND_GET_HEADERS_TOKEN,
+            )
+            .await;
         let (_, destination, outgoing_request) = outgoing.recv().await.expect("GetHeaders send");
         assert_eq!(destination, peer);
         assert_eq!(outgoing_request, request);
