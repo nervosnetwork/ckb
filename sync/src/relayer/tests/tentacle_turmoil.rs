@@ -302,14 +302,9 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         })
         .unwrap(),
     );
-    let (dial_sender, mut dial_receiver) = tokio::sync::mpsc::unbounded_channel();
-    if auto_dial.is_some() {
-        state.set_simulation_dialer(move |addr, target| {
-            dial_sender
-                .send((addr, target))
-                .map_err(|err| err.to_string())
-        });
-    }
+    let mut dial_receiver = auto_dial
+        .as_ref()
+        .map(|_| ckb_network::simulation::dial_requests(&state));
     let light_handler: Box<dyn ckb_network::CKBProtocolHandler + Send> = if leader {
         Box::new(ckb_light_client_protocol_server::LightClientProtocol::new(
             shared.shared().clone(),
@@ -476,20 +471,13 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
-            Some((addr, target)) = dial_receiver.recv(), if auto_dial.is_some() => {
+            Some((addr, target)) = async { dial_receiver.as_mut().unwrap().recv().await }, if dial_receiver.is_some() => {
                 if dial_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
                     // Model a failed connection before the outbound service retries.
                     state.simulation_dial_failed(&addr);
                     continue;
                 }
-                match TcpStream::connect(("leader", 7891)).await {
-                    Ok(socket) => {
-                        if control.raw_session(socket, addr.clone(), RawSessionInfo::outbound(target)).await.is_err() {
-                            state.simulation_dial_failed(&addr);
-                        }
-                    }
-                    Err(_) => state.simulation_dial_failed(&addr),
-                }
+                let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
             }
             Some(socket) = async { incoming.as_mut().unwrap().recv().await }, if incoming.is_some() => {
                 let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
@@ -744,6 +732,12 @@ fn run_pair(
     let light_replies = Arc::new(AtomicUsize::new(0));
     let filter_replies = Arc::new(AtomicUsize::new(0));
     let genesis_filter = Arc::new(Mutex::new(None));
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(SIMULATION_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(80))
+        .build();
+    let leader_ip = sim.lookup("leader");
     let leader_network_dir =
         (fault == LinkFault::AutoReconnect).then(|| tempfile::tempdir().unwrap());
     let auto_dial = leader_network_dir.as_ref().map(|dir| {
@@ -753,8 +747,7 @@ fn run_pair(
         };
         ckb_app_config::write_secret_to_file(&[1; 32], config.secret_key_path()).unwrap();
         let peer = config.fetch_private_key().unwrap().peer_id();
-        let mut addr: ckb_network::multiaddr::Multiaddr =
-            "/ip4/192.0.2.1/tcp/7891".parse().unwrap();
+        let mut addr = socketaddr_to_multiaddr(std::net::SocketAddr::new(leader_ip, 7891));
         addr.push(ckb_network::multiaddr::Protocol::P2P(
             std::borrow::Cow::Owned(peer.as_bytes().to_vec()),
         ));
@@ -816,11 +809,6 @@ fn run_pair(
         filter_replies,
         genesis_filter,
     };
-    let mut sim = turmoil::Builder::new()
-        .rng_seed(seed)
-        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(SIMULATION_EPOCH_MS))
-        .simulation_duration(Duration::from_secs(80))
-        .build();
     if !matches!(
         fault,
         LinkFault::None | LinkFault::Reconnect | LinkFault::AutoReconnect | LinkFault::Fork

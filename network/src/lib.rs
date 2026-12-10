@@ -57,6 +57,10 @@ pub use p2p::{
 };
 pub use tokio;
 
+/// Virtual TCP adapters for the simulated network service.
+#[cfg(all(feature = "turmoil-transport", not(target_family = "wasm")))]
+pub mod simulation;
+
 fn monotonic_now() -> ckb_systemtime::Instant {
     #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
     if ckb_systemtime::simulation_clock_active() {

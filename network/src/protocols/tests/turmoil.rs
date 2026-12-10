@@ -786,7 +786,7 @@ fn discovery_exchanges_addresses_over_turmoil() {
     .unwrap();
 }
 
-#[cfg(feature = "simulation")]
+#[cfg(feature = "turmoil-transport")]
 #[test]
 fn outbound_service_dials_through_simulation_transport() {
     let first_dir = tempfile::tempdir().unwrap();
@@ -800,7 +800,13 @@ fn outbound_service_dials_through_simulation_transport() {
         })
         .unwrap(),
     );
-    let mut address: p2p::multiaddr::Multiaddr = "/ip4/192.0.2.1/tcp/7897".parse().unwrap();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(15))
+        .build();
+    let listener_ip = sim.lookup("listener");
+    let mut address =
+        p2p::utils::socketaddr_to_multiaddr(std::net::SocketAddr::new(listener_ip, 7897));
     address.push(p2p::multiaddr::Protocol::P2P(std::borrow::Cow::Owned(
         first.local_peer_id().as_bytes().to_vec(),
     )));
@@ -815,12 +821,8 @@ fn outbound_service_dials_through_simulation_transport() {
         })
         .unwrap(),
     );
-    let (dial_tx, mut dial_rx) = tokio::sync::mpsc::unbounded_channel();
     let (finished, mut stopped) = tokio::sync::watch::channel(false);
-    let mut sim = turmoil::Builder::new()
-        .rng_seed(7)
-        .simulation_duration(Duration::from_secs(15))
-        .build();
+    let (listening, mut listener_ready) = tokio::sync::watch::channel(false);
     sim.client("listener", async move {
         let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
         let service = crate::NetworkService::new(
@@ -832,13 +834,9 @@ fn outbound_service_dials_through_simulation_transport() {
         );
         let (_network, control, task) = service.start_simulation();
         let listener = turmoil::net::TcpListener::bind("0.0.0.0:7897").await?;
-        let (socket, _) = listener.accept().await?;
-        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
-        let local = p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?);
-        control
-            .raw_session(socket, remote, RawSessionInfo::inbound(local))
-            .await
-            .map_err(std::io::Error::other)?;
+        let _blocked_listener = turmoil::net::TcpListener::bind("0.0.0.0:7899").await?;
+        listening.send(true)?;
+        crate::simulation::accept(&listener, &control).await?;
         stopped.changed().await?;
         control.shutdown().await.map_err(std::io::Error::other)?;
         task.await.map_err(std::io::Error::other)?;
@@ -871,9 +869,57 @@ fn outbound_service_dials_through_simulation_transport() {
             second.can_dial(&address),
             "immediate failure callback left a pending dial"
         );
-        second.set_simulation_dialer(move |addr, target| {
-            dial_tx.send((addr, target)).map_err(|err| err.to_string())
+        let mut dial_rx = crate::simulation::dial_requests(&second);
+        listener_ready.changed().await?;
+        let mut failed_addr = address.clone();
+        let peer_id = failed_addr.pop().unwrap();
+        failed_addr.pop();
+        failed_addr.push(p2p::multiaddr::Protocol::Tcp(7898));
+        failed_addr.push(peer_id);
+        second.dial_identify(&p2p_control, failed_addr.clone());
+        let (addr, target) = dial_rx.recv().await.unwrap();
+        assert_eq!(addr, failed_addr);
+        assert!(
+            crate::simulation::dial(&second, &control, addr, target)
+                .await
+                .is_err()
+        );
+        assert!(
+            second.can_dial(&failed_addr),
+            "failed virtual connect left a pending dial"
+        );
+        second.dial_identify(&p2p_control, failed_addr.clone());
+        let (addr, target) = dial_rx.recv().await.unwrap();
+        let unpolled = crate::simulation::dial(&second, &control, addr, target);
+        drop(unpolled);
+        assert!(
+            second.can_dial(&failed_addr),
+            "unpolled virtual connect left a pending dial"
+        );
+        let mut blocked_addr = address.clone();
+        let peer_id = blocked_addr.pop().unwrap();
+        blocked_addr.pop();
+        blocked_addr.push(p2p::multiaddr::Protocol::Tcp(7899));
+        blocked_addr.push(peer_id);
+        second.dial_identify(&p2p_control, blocked_addr.clone());
+        let (addr, target) = dial_rx.recv().await.unwrap();
+        assert_eq!(addr, blocked_addr);
+        let state = Arc::clone(&second);
+        let dial_control = control.clone();
+        let dial = tokio::spawn(async move {
+            crate::simulation::dial(&state, &dial_control, addr, target).await
         });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !dial.is_finished(),
+            "unaccepted connect unexpectedly finished"
+        );
+        dial.abort();
+        let _ = dial.await;
+        assert!(
+            second.can_dial(&blocked_addr),
+            "cancelled virtual connect left a pending dial"
+        );
         let (dial_addr, target) = tokio::time::timeout(Duration::from_secs(5), dial_rx.recv())
             .await?
             .unwrap();
@@ -882,11 +928,7 @@ fn outbound_service_dials_through_simulation_transport() {
             !second.can_dial(&address),
             "pending dial was not registered"
         );
-        let socket = turmoil::net::TcpStream::connect(("listener", 7897)).await?;
-        control
-            .raw_session(socket, dial_addr, RawSessionInfo::outbound(target))
-            .await
-            .map_err(std::io::Error::other)?;
+        crate::simulation::dial(&second, &control, dial_addr, target).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !second.with_peer_registry(|registry| {
                 registry

@@ -37,7 +37,7 @@ immediately; it does not model Tentacle framing, backpressure or handshake. Test
 the real protocol `connected` callbacks after creating simulated peer metadata;
 the actual Tentacle connection lifecycle is not exercised.
 
-`cargo test -p ckb-network --features simulation --lib protocols::tests::turmoil::` uses
+`cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil::` uses
 Tentacle `raw_session` with Turmoil TCP to exercise the real encrypted handshake,
 Identify, Discovery address exchange, peer registry, CKB framing, notifications, Identify timeout and disconnect
 callbacks. Another scenario reconnects the same two network services and checks
@@ -81,7 +81,10 @@ remains supplied by the harness.
 The simulation entry point runs the protocol and network background services;
 the harness supplies the listener. The network test also routes the real outbound
 peer service's selected dial through an injected simulation transport, including
-failure cleanup and duplicate-dial checks. The real protocol checker is separately exercised against
+failure cleanup and duplicate-dial checks. The reusable `ckb_network::simulation`
+adapter provides the dial queue and Turmoil/Tentacle connect and accept operations;
+the harness owns the loops and their lifetimes. A dropped or failed dial releases
+its pending state. The real protocol checker is separately exercised against
 an incomplete peer with virtual time. The Sync/Relay fixture uses fixed test-only
 node identity keys, genesis timestamp and Turmoil epoch. Discovery selection, handshake randomness, chain threads and
 storage are not controlled by the simulation seed, so this is not whole-node

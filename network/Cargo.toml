@@ -49,6 +49,7 @@ p2p = { workspace = true, default-features = false, features = [
 ] }
 socket2 = "0.6"
 governor.workspace = true
+turmoil = { version = "=0.7.2", optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 p2p = { workspace = true, default-features = false, features = ["wasm-timer"] }
@@ -61,6 +62,7 @@ with_sentry = ["sentry"]
 with_dns_seeding = ["bs58", "faster-hex", "hickory-resolver", "secp256k1"]
 fuzz = []
 simulation = ["ckb-systemtime/simulation"]
+turmoil-transport = ["simulation", "dep:turmoil"]
 
 [dev-dependencies]
 tempfile.workspace = true
