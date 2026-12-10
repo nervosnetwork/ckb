@@ -54,6 +54,24 @@ impl axum::serve::Listener for SimulatedHttpListener {
     }
 }
 
+async fn http_exchange(request: &str) -> Result<(u16, String)> {
+    let mut stream = turmoil::net::TcpStream::connect("leader:8116").await?;
+    stream.write_all(request.as_bytes()).await?;
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await?;
+    let response = std::str::from_utf8(&bytes)?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .context("invalid HTTP response")?;
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .context("missing HTTP status")?
+        .parse()?;
+    Ok((status, body.to_owned()))
+}
+
 async fn check_http_rpc(
     available: Arc<AtomicBool>,
     mined: Arc<AtomicBool>,
@@ -63,24 +81,31 @@ async fn check_http_rpc(
     while !available.load(Ordering::Acquire) || !mined.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let mut stream = turmoil::net::TcpStream::connect("leader:8116").await?;
+    let (status, body) =
+        http_exchange("GET /ping HTTP/1.1\r\nHost: leader\r\nConnection: close\r\n\r\n").await?;
+    ensure!(status == 200 && body == "pong", "HTTP health check failed");
+    let (status, _) =
+        http_exchange("GET / HTTP/1.1\r\nHost: leader\r\nConnection: close\r\n\r\n").await?;
+    ensure!(status == 405, "HTTP RPC accepted an unsupported method");
+    let malformed = "{";
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: leader\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{malformed}",
+        malformed.len()
+    );
+    let (status, body) = http_exchange(&request).await?;
+    let error: serde_json::Value = serde_json::from_str(&body)?;
+    ensure!(
+        status == 200 && error["error"]["code"] == -32700 && error["id"].is_null(),
+        "invalid JSON did not return a parse error: {error}"
+    );
     let body = r#"{"jsonrpc":"2.0","id":12,"method":"get_tip_header","params":[]}"#;
     let request = format!(
         "POST / HTTP/1.1\r\nHost: leader\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(request.as_bytes()).await?;
-    let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).await?;
-    let response = std::str::from_utf8(&bytes)?;
-    let (headers, body) = response
-        .split_once("\r\n\r\n")
-        .context("invalid HTTP response")?;
-    ensure!(
-        headers.starts_with("HTTP/1.1 200 "),
-        "HTTP RPC failed: {headers}"
-    );
-    let response: serde_json::Value = serde_json::from_str(body)?;
+    let (status, body) = http_exchange(&request).await?;
+    ensure!(status == 200, "HTTP RPC failed with status {status}");
+    let response: serde_json::Value = serde_json::from_str(&body)?;
     let header: ckb_jsonrpc_types::HeaderView =
         serde_json::from_value(response["result"].clone()).context("invalid HTTP RPC header")?;
     let expected: ckb_types::H256 = target.lock().unwrap().unpack();

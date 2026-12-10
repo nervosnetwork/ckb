@@ -61,7 +61,8 @@ seed and are not part of its compared outcome fingerprints.
 Both TCP and WebSocket subscription scenarios also generate another block after
 unsubscribe and require no subsequent notification during a short virtual window.
 `mine-http` runs the production Axum HTTP RPC router on a Turmoil listener and
-queries the source chain tip from a separate simulated client. `mine-websocket`
+checks health, invalid method, invalid JSON and the source chain tip from a
+separate simulated client. `mine-websocket`
 uses the production WebSocket route to subscribe, receive a mined header and
 unsubscribe; WebSocket handshake randomness remains outside the scenario seed.
 `mine-reject` first submits a transaction whose output exceeds its input, checks
