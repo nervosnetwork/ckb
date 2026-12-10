@@ -38,6 +38,9 @@ tip and committed transaction. A further simulation reopens that database,
 reconstructs a source from the recovered chain and syncs one additional block.
 The recovered blocks are exported as a fixture and inserted into the source
 with verification disabled. This does not simulate power loss or disk failures.
+Use `mine-indexer` to run the follower's real Indexer with a RocksDB secondary
+database, then query its tip and the committed transaction output over RPC. Its
+storage operations and blocking sync workers run outside virtual scheduling.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

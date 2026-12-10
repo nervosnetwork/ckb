@@ -162,6 +162,7 @@ async fn query_simulated_rpc(
     verified: Arc<AtomicBool>,
     target: Arc<Mutex<packed::Byte32>>,
     expected_peer: String,
+    indexed_transaction: Option<TransactionView>,
     hold: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
 ) -> Result<()> {
     while !ready.load(Ordering::Acquire) {
@@ -178,6 +179,22 @@ async fn query_simulated_rpc(
     write
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_peers\",\"params\":[]}\n")
         .await?;
+    if let Some(tx) = &indexed_transaction {
+        write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"get_indexer_tip\",\"params\":[]}\n",
+            )
+            .await?;
+        let script: ckb_jsonrpc_types::Script = tx
+            .outputs()
+            .get(0)
+            .context("indexed transaction output missing")?
+            .lock()
+            .into();
+        let request = serde_json::json!({"jsonrpc":"2.0", "id":6, "method":"get_cells", "params":[{"script":script, "script_type":"lock", "script_search_mode":"exact"}, "asc", "0x64"]});
+        write.write_all(request.to_string().as_bytes()).await?;
+        write.write_all(b"\n").await?;
+    }
     if let Some((_, _, sent)) = &hold {
         sent.store(true, Ordering::Release);
     }
@@ -204,6 +221,30 @@ async fn query_simulated_rpc(
                 .is_some_and(|peers| peers.iter().any(|peer| peer["node_id"] == expected_peer)),
         "RPC did not report the expected connected peer"
     );
+    if let Some(tx) = &indexed_transaction {
+        response.clear();
+        read.read_line(&mut response).await?;
+        let indexed: serde_json::Value = serde_json::from_str(&response)?;
+        let hash: ckb_types::H256 = serde_json::from_value(indexed["result"]["block_hash"].clone())
+            .context("invalid indexer tip")?;
+        ensure!(
+            indexed["id"] == 5 && hash == expected,
+            "indexer RPC tip differs from chain tip"
+        );
+        response.clear();
+        read.read_line(&mut response).await?;
+        let cells: serde_json::Value = serde_json::from_str(&response)?;
+        let expected_hash = format!("{:#x}", tx.hash());
+        ensure!(
+            cells["id"] == 6
+                && cells["result"]["objects"]
+                    .as_array()
+                    .is_some_and(|cells| cells
+                        .iter()
+                        .any(|cell| cell["out_point"]["tx_hash"] == expected_hash)),
+            "indexer did not return the committed transaction output: {cells}"
+        );
+    }
     verified.store(true, Ordering::Release);
     Ok(())
 }
@@ -481,6 +522,7 @@ struct NodeConfig {
     known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
     rpc_target: Arc<Mutex<packed::Byte32>>,
     wallet: tokio::sync::mpsc::Sender<WalletRequest>,
+    indexer_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -526,6 +568,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         known_tips,
         rpc_target,
         wallet,
+        indexer_dir,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -541,6 +584,11 @@ async fn node(config: NodeConfig) -> Result<()> {
         notify_timeout_millis: 800,
         notify_auth_token: None,
     };
+    let database = database.or_else(|| indexer_dir.as_ref().map(|dir| dir.path().join("chain")));
+    let db_config = database.as_ref().map(|path| ckb_app_config::DBConfig {
+        path: path.clone(),
+        ..Default::default()
+    });
     let builder = if let Some(path) = database {
         let db = ckb_app_config::DBConfig {
             path: path.clone(),
@@ -587,6 +635,7 @@ async fn node(config: NodeConfig) -> Result<()> {
             RpcModule::Net,
             RpcModule::Miner,
             RpcModule::Pool,
+            RpcModule::Indexer,
         ],
         reject_ill_transactions: true,
         enable_deprecated_rpc: false,
@@ -682,23 +731,34 @@ async fn node(config: NodeConfig) -> Result<()> {
         TransportType::Tcp,
     );
     let (network, control, service_task) = service.start_simulation();
-    let rpc = Arc::new(
-        ckb_rpc::ServiceBuilder::new(&rpc_config)
-            .enable_chain(shared.shared().clone())
-            .enable_pool(shared.shared().clone(), vec![], vec![])
-            .enable_miner(
-                shared.shared().clone(),
-                network.clone(),
-                controller.clone(),
-                true,
-            )
-            .enable_net(
-                network.clone(),
-                Arc::clone(&shared),
-                Arc::new(controller.clone()),
-            )
-            .build(),
-    );
+    let mut rpc_builder = ckb_rpc::ServiceBuilder::new(&rpc_config)
+        .enable_chain(shared.shared().clone())
+        .enable_pool(shared.shared().clone(), vec![], vec![])
+        .enable_miner(
+            shared.shared().clone(),
+            network.clone(),
+            controller.clone(),
+            true,
+        )
+        .enable_net(
+            network.clone(),
+            Arc::clone(&shared),
+            Arc::new(controller.clone()),
+        );
+    if let Some(dir) = &indexer_dir {
+        let indexer_config = ckb_app_config::IndexerConfig {
+            store: dir.path().join("index"),
+            secondary_path: dir.path().join("secondary"),
+            poll_interval: 1,
+            ..Default::default()
+        };
+        rpc_builder = rpc_builder.enable_indexer(
+            shared.shared().clone(),
+            db_config.as_ref().expect("indexer database"),
+            &indexer_config,
+        );
+    }
+    let rpc = Arc::new(rpc_builder.build());
     let rpc_server = if leader {
         let listener = turmoil::net::TcpListener::bind("0.0.0.0:8115").await?;
         let handler = Arc::new(simulation_rpc_handler(&rpc));
@@ -899,7 +959,14 @@ async fn node(config: NodeConfig) -> Result<()> {
                     }
                     let mining_complete = !mine || (mine_done.load(Ordering::Acquire) && expected_mined.as_ref() == Some(&tip) && proposal_seen.load(Ordering::Acquire));
                     let tx_complete = if mine { !accepted } else { accepted };
-                    if tx_complete && mining_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    let indexer_complete = if indexer_dir.is_some() && mining_complete {
+                        let response = rpc.handle_request(r#"{"jsonrpc":"2.0","id":5,"method":"get_indexer_tip","params":[]}"#, None).await.context("missing indexer RPC response")?;
+                        let response: serde_json::Value = serde_json::from_str(&response)?;
+                        ensure!(response.get("error").is_none(), "indexer RPC error: {response}");
+                        let expected: ckb_types::H256 = tip.unpack();
+                        serde_json::from_value::<ckb_types::H256>(response["result"]["block_hash"].clone()).ok() == Some(expected)
+                    } else { indexer_dir.is_none() };
+                    if tx_complete && mining_complete && indexer_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower completed without an identified peer");
                         if mine {
                             let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
@@ -1151,6 +1218,7 @@ fn main() -> Result<()> {
             "mine-reconnect",
             "mine-wallet-hold",
             "mine-crash",
+            "mine-indexer",
             "fork",
             "multi-peer",
             "reconnect",
@@ -1159,7 +1227,7 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, mine-wallet-hold, mine-crash, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, mine-wallet-hold, mine-crash, mine-indexer, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -1172,7 +1240,12 @@ fn main() -> Result<()> {
     ensure!(
         !matches!(
             fault.as_str(),
-            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold" | "mine-crash"
+            "mine"
+                | "mine-hold"
+                | "mine-reconnect"
+                | "mine-wallet-hold"
+                | "mine-crash"
+                | "mine-indexer"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -1182,7 +1255,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|mine-wallet-hold|mine-crash|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|mine-wallet-hold|mine-crash|mine-indexer|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash" | "mine-crash") {
         let dir = tempfile::tempdir()?;
@@ -1316,6 +1389,16 @@ fn main() -> Result<()> {
     let light_replies = Arc::new(AtomicUsize::new(0));
     let filter_replies = Arc::new(AtomicUsize::new(0));
     let genesis_filter = Arc::new(Mutex::new(None));
+    let indexer_dir = if fault == "mine-indexer" {
+        Some(Arc::new(tempfile::tempdir()?))
+    } else {
+        None
+    };
+    let indexed_transaction = if indexer_dir.is_some() {
+        transaction.clone()
+    } else {
+        None
+    };
     let rpc_ready = Arc::new(AtomicBool::new(false));
     let rpc_verified = Arc::new(AtomicBool::new(false));
     let proposal_verified = Arc::new(AtomicBool::new(transaction.is_none()));
@@ -1391,7 +1474,7 @@ fn main() -> Result<()> {
         proposal_verified: Arc::clone(&proposal_verified),
         mine: matches!(
             fault.as_str(),
-            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold"
+            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold" | "mine-indexer"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1402,6 +1485,7 @@ fn main() -> Result<()> {
         known_tips: Arc::clone(&known_tips),
         rpc_target: Arc::clone(&rpc_target),
         wallet: wallet.clone(),
+        indexer_dir: None,
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -1449,7 +1533,7 @@ fn main() -> Result<()> {
         proposal_verified: Arc::clone(&proposal_verified),
         mine: matches!(
             fault.as_str(),
-            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold"
+            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold" | "mine-indexer"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1460,6 +1544,7 @@ fn main() -> Result<()> {
         known_tips: Arc::clone(&known_tips),
         rpc_target: Arc::clone(&rpc_target),
         wallet: wallet.clone(),
+        indexer_dir: indexer_dir.clone(),
     };
     drop(wallet);
     let mut wallet_hold = (fault == "mine-wallet-hold").then(|| Arc::new(WalletHold::default()));
@@ -1767,6 +1852,7 @@ fn main() -> Result<()> {
             rpc_verified,
             rpc_target,
             rpc_expected_peer,
+            indexed_transaction,
             rpc_hold,
         )
         .await
