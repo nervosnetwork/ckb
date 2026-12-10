@@ -52,6 +52,10 @@ timeout before releasing the link. These timing scenarios use the inline block
 fetch adapter described below. A restart case instead uses the real block-download
 thread, checks that it exits when its queue closes, reopens a real RocksDB and
 continues synchronization; its thread scheduling and clock are not simulated.
+Another case disconnects before the follower reaches the tip, reconnects the same
+running services, and waits for the follower to synchronize and receive a
+transaction submitted after both replacement sessions open. The harness initiates
+the reconnect; this does not test production outbound peer selection.
 The simulation entry point
 runs the protocol and network background services; listener and initial dial are
 provided by the harness. The real protocol checker is separately exercised against

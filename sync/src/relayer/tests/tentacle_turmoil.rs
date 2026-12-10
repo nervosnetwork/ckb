@@ -38,6 +38,8 @@ struct NodeConfig {
     weak: Arc<Mutex<Option<std::sync::Weak<SyncShared>>>>,
     use_worker: bool,
     expect_ping_timeout: bool,
+    reconnect: bool,
+    incoming: Option<tokio::sync::mpsc::UnboundedReceiver<TcpStream>>,
 }
 
 async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> {
@@ -58,6 +60,8 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
         weak,
         use_worker,
         expect_ping_timeout,
+        reconnect,
+        mut incoming,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let builder = if let Some(path) = database_dir {
@@ -167,15 +171,42 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
     let mut synchronized = false;
     let mut submitted = false;
     let mut observed_connection = false;
+    let mut disconnect_requested = false;
+    let mut reconnect_started = false;
     loop {
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
-            _ = ready.changed(), if leader && !submitted && transaction.is_some() => {
+            Some(socket) = async { incoming.as_mut().unwrap().recv().await }, if incoming.is_some() => {
+                let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
+                let local = socketaddr_to_multiaddr(socket.local_addr()?);
+                control.raw_session(socket, remote, RawSessionInfo::inbound(local)).await.map_err(std::io::Error::other)?;
+                incoming = None;
+            }
+            _ = ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connected.load(Ordering::Relaxed) >= 4) => {
                 shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.unwrap();
                 submitted = true;
             }
             _ = poll.tick() => {
+                if reconnect && leader && !disconnect_requested && connected.load(Ordering::Relaxed) >= 2 {
+                    assert!(!*chain_ready.borrow(), "follower already synchronized before disconnect");
+                    let peer = state.with_peer_registry(|registry| registry.peers().keys().next().copied());
+                    if let Some(peer) = peer {
+                        control.disconnect(peer).await.map_err(std::io::Error::other)?;
+                        disconnect_requested = true;
+                    }
+                }
+                if reconnect && observed_connection && state.with_peer_registry(|registry| registry.peers().is_empty()) {
+                    observed_connection = false;
+                    if !leader && !reconnect_started {
+                        let socket = TcpStream::connect(("leader", 7891)).await?;
+                        let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
+                        control.raw_session(socket, remote, RawSessionInfo::outbound(TargetProtocol::Single(
+                            SupportProtocols::Identify.protocol_id(),
+                        ))).await.map_err(std::io::Error::other)?;
+                        reconnect_started = true;
+                    }
+                }
                 if observed_connection && expect_ping_timeout && state.with_peer_registry(|registry| registry.peers().is_empty()) {
                     finished.send(true).unwrap();
                     break;
@@ -208,7 +239,7 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
                             .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()])).await.unwrap().is_empty()
                     } else { true };
                     let ping_received = state.with_peer_registry(|registry| registry.peers().values().any(|peer| peer.ping_rtt.is_some()));
-                    if transaction_received && ping_received {
+                    if transaction_received && ping_received && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
                         finished.send(true).unwrap();
                         break;
                     }
@@ -252,12 +283,20 @@ fn real_tentacle_disconnects_after_ping_timeout() {
     run_scenario(7, LinkFault::PingTimeout, false);
 }
 
+#[test]
+fn real_tentacle_sync_and_relay_after_reconnect() {
+    for seed in [7, 19] {
+        run_scenario(seed, LinkFault::Reconnect, false);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkFault {
     None,
     HoldAfterConnect,
     HoldBlocks,
     PingTimeout,
+    Reconnect,
 }
 
 fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
@@ -361,6 +400,8 @@ fn run_pair(
         weak: Arc::clone(&weak_leader),
         use_worker,
         expect_ping_timeout: fault == LinkFault::PingTimeout,
+        reconnect: fault == LinkFault::Reconnect,
+        incoming: None,
     };
     let follower = NodeConfig {
         consensus,
@@ -379,12 +420,14 @@ fn run_pair(
         weak: Arc::clone(&weak_follower),
         use_worker,
         expect_ping_timeout: fault == LinkFault::PingTimeout,
+        reconnect: fault == LinkFault::Reconnect,
+        incoming: None,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .simulation_duration(Duration::from_secs(80))
         .build();
-    if fault != LinkFault::None {
+    if fault != LinkFault::None && fault != LinkFault::Reconnect {
         let connected = Arc::clone(&connected);
         let follower_state = Arc::clone(&weak_follower);
         sim.client("fault", async move {
@@ -458,6 +501,16 @@ fn run_pair(
     sim.client("leader", async move {
         let listener = TcpListener::bind("0.0.0.0:7891").await?;
         let (socket, _) = listener.accept().await?;
+        let mut leader = leader;
+        if leader.reconnect {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            leader.incoming = Some(receiver);
+            tokio::spawn(async move {
+                if let Ok((socket, _)) = listener.accept().await {
+                    let _ = sender.send(socket);
+                }
+            });
+        }
         run_node(socket, leader).await?;
         Ok(())
     });
@@ -514,5 +567,8 @@ fn run_pair(
         *observer.borrow(),
         "follower did not synchronize and accept the transaction"
     );
-    assert_eq!(connected.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        connected.load(Ordering::Relaxed),
+        if fault == LinkFault::Reconnect { 4 } else { 2 }
+    );
 }
