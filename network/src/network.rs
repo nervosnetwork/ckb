@@ -77,6 +77,8 @@ pub struct NetworkState {
     /// Node listened addresses
     pub(crate) listened_addrs: RwLock<Vec<Multiaddr>>,
     dialing_addrs: RwLock<HashMap<PeerId, Instant>>,
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    simulation_dialer: RwLock<Option<Arc<SimulationDialer>>>,
     /// Node public addresses by config
     public_addrs: RwLock<HashSet<Multiaddr>>,
     observed_addrs: RwLock<HashMap<PeerIndex, Multiaddr>>,
@@ -90,6 +92,9 @@ pub struct NetworkState {
     pub(crate) protocols: RwLock<Vec<(ProtocolId, String, Vec<String>)>>,
     pub(crate) required_flags: Flags,
 }
+
+#[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+type SimulationDialer = dyn Fn(Multiaddr, TargetProtocol) -> Result<(), String> + Send + Sync;
 
 impl NetworkState {
     /// Init from config
@@ -146,6 +151,8 @@ impl NetworkState {
             bootnodes,
             peer_registry: RwLock::new(peer_registry),
             dialing_addrs: RwLock::new(HashMap::default()),
+            #[cfg(feature = "simulation")]
+            simulation_dialer: RwLock::new(None),
             public_addrs: RwLock::new(public_addrs),
             listened_addrs: RwLock::new(Vec::new()),
             observed_addrs: RwLock::new(HashMap::default()),
@@ -462,6 +469,21 @@ impl NetworkState {
         }
     }
 
+    /// Route outgoing dial requests through a simulation transport.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn set_simulation_dialer(
+        &self,
+        dialer: impl Fn(Multiaddr, TargetProtocol) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        *self.simulation_dialer.write() = Some(Arc::new(dialer));
+    }
+
+    /// Clear pending dial and feeler state after a simulated connection failure.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn simulation_dial_failed(&self, addr: &Multiaddr) {
+        self.dial_failed(addr);
+    }
+
     /// Dial
     /// return value indicates the dialing is actually sent or denied.
     fn dial_inner(
@@ -475,6 +497,21 @@ impl NetworkState {
         }
 
         debug!("Dialing {addr}");
+        #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+        let simulation_dialer = self.simulation_dialer.read().clone();
+        #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+        if let Some(dialer) = simulation_dialer {
+            // Register before invoking the hook: it may report failure immediately.
+            self.dialing_addrs.write().insert(
+                extract_peer_id(&addr).expect("verified addr"),
+                crate::monotonic_now(),
+            );
+            if let Err(err) = dialer(addr.clone(), target) {
+                self.dial_failed(&addr);
+                return Err(Error::Dial(err));
+            }
+            return Ok(());
+        }
         p2p_control.dial(addr.clone(), target)?;
         self.dialing_addrs.write().insert(
             extract_peer_id(&addr).expect("verified addr"),

@@ -785,3 +785,131 @@ fn discovery_exchanges_addresses_over_turmoil() {
     )
     .unwrap();
 }
+
+#[cfg(feature = "simulation")]
+#[test]
+fn outbound_service_dials_through_simulation_transport() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let first = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: first_dir.path().to_path_buf(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut address: p2p::multiaddr::Multiaddr = "/ip4/192.0.2.1/tcp/7897".parse().unwrap();
+    address.push(p2p::multiaddr::Protocol::P2P(std::borrow::Cow::Owned(
+        first.local_peer_id().as_bytes().to_vec(),
+    )));
+    let second = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: second_dir.path().to_path_buf(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            connect_outbound_interval_secs: 1,
+            whitelist_peers: vec![address.clone()],
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (dial_tx, mut dial_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finished, mut stopped) = tokio::sync::watch::channel(false);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(15))
+        .build();
+    sim.client("listener", async move {
+        let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
+        let service = crate::NetworkService::new(
+            first,
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_network, control, task) = service.start_simulation();
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7897").await?;
+        let (socket, _) = listener.accept().await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        let local = p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?);
+        control
+            .raw_session(socket, remote, RawSessionInfo::inbound(local))
+            .await
+            .map_err(std::io::Error::other)?;
+        stopped.changed().await?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
+        let service = crate::NetworkService::new(
+            Arc::clone(&second),
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_network, control, task) = service.start_simulation();
+        let p2p_control: crate::ServiceControl = control.clone().into();
+        second.set_simulation_dialer(|_, _| Err("injected failure".into()));
+        second.dial_identify(&p2p_control, address.clone());
+        assert!(
+            second.can_dial(&address),
+            "failed enqueue left a pending dial"
+        );
+        let weak = Arc::downgrade(&second);
+        second.set_simulation_dialer(move |addr, _| {
+            weak.upgrade().unwrap().simulation_dial_failed(&addr);
+            Ok(())
+        });
+        second.dial_identify(&p2p_control, address.clone());
+        assert!(
+            second.can_dial(&address),
+            "immediate failure callback left a pending dial"
+        );
+        second.set_simulation_dialer(move |addr, target| {
+            dial_tx.send((addr, target)).map_err(|err| err.to_string())
+        });
+        let (dial_addr, target) = tokio::time::timeout(Duration::from_secs(5), dial_rx.recv())
+            .await?
+            .unwrap();
+        assert_eq!(dial_addr, address);
+        assert!(
+            !second.can_dial(&address),
+            "pending dial was not registered"
+        );
+        let socket = turmoil::net::TcpStream::connect(("listener", 7897)).await?;
+        control
+            .raw_session(socket, dial_addr, RawSessionInfo::outbound(target))
+            .await
+            .map_err(std::io::Error::other)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !second.with_peer_registry(|registry| {
+                registry
+                    .peers()
+                    .values()
+                    .any(|peer| peer.identify_info.is_some())
+            }) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?;
+        assert!(
+            !second.can_dial(&address),
+            "connected peer should not be dialed again"
+        );
+        finished.send(true)?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(
+        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+        || sim.run(),
+    )
+    .unwrap();
+}
