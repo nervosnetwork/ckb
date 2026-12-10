@@ -162,7 +162,6 @@ impl RpcServer {
         let listener = TcpListener::bind(tcp_listen_address).await?;
         let tcp_address = listener.local_addr()?;
         handler.spawn(async move {
-            let codec = LinesCodec::new_with_max_length(2 * 1024 * 1024);
             let stream_config = StreamServerConfig::default()
                 .with_channel_size(4)
                 .with_pipeline_size(4)
@@ -176,18 +175,9 @@ impl RpcServer {
                         while let Ok((stream, _)) = listener.accept().await {
                             let rpc = Arc::clone(&rpc);
                             let stream_config = stream_config.clone();
-                            let codec = codec.clone();
                             tokio::spawn(async move {
                                 let (r, w) = stream.into_split();
-                                let r = FramedRead::new(r, codec.clone()).map_ok(StreamMsg::Str);
-                                let w = FramedWrite::new(w, codec).with(|msg| async move {
-                                    Ok::<_, LinesCodecError>(match msg {
-                                        StreamMsg::Str(msg) => msg,
-                                        _ => "".into(),
-                                    })
-                                });
-                                tokio::pin!(w);
-                                if let Err(err) = serve_stream_sink(&rpc, w, r, stream_config).await {
+                                if let Err(err) = serve_tcp_stream(&rpc, r, w, stream_config).await {
                                     info!("TCP RPCServer error: {:?}", err);
                                 }
                             });
@@ -199,6 +189,46 @@ impl RpcServer {
             }
         });
         Ok(tcp_address)
+    }
+}
+
+async fn serve_tcp_stream<R, W>(
+    rpc: &IoHandler,
+    read: R,
+    write: W,
+    config: StreamServerConfig,
+) -> Result<(), LinesCodecError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let codec = LinesCodec::new_with_max_length(2 * 1024 * 1024);
+    let read = FramedRead::new(read, codec.clone()).map_ok(StreamMsg::Str);
+    let write = FramedWrite::new(write, codec).with(|msg| async move {
+        Ok::<_, LinesCodecError>(match msg {
+            StreamMsg::Str(msg) => msg,
+            _ => "".into(),
+        })
+    });
+    tokio::pin!(write);
+    serve_stream_sink(rpc, write, read, config).await
+}
+
+#[cfg(feature = "simulation")]
+impl RpcServer {
+    /// Serves one simulated TCP connection using the production RPC stream handler.
+    pub async fn serve_simulation_connection<S>(
+        rpc: &IoHandler,
+        stream: S,
+    ) -> Result<(), LinesCodecError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let (read, write) = tokio::io::split(stream);
+        let config = StreamServerConfig::default()
+            .with_channel_size(4)
+            .with_pipeline_size(4);
+        serve_tcp_stream(rpc, read, write, config).await
     }
 }
 

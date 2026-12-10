@@ -18,7 +18,7 @@ ckb-light-client-protocol-server.workspace = true
 ckb-jsonrpc-types.workspace = true
 ckb-network = { workspace = true, features = ["turmoil-transport"] }
 ckb-reward-calculator.workspace = true
-ckb-rpc.workspace = true
+ckb-rpc = { workspace = true, features = ["simulation"] }
 ckb-shared = { workspace = true, features = ["simulation"] }
 ckb-store.workspace = true
 ckb-sync = { workspace = true, features = ["simulation"] }

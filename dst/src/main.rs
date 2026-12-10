@@ -29,6 +29,29 @@ use ckb_types::{
     packed,
     prelude::*,
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+async fn rpc_tip_via_simulated_tcp(
+    rpc: Arc<ckb_rpc::IoHandler>,
+) -> Result<ckb_jsonrpc_types::HeaderView> {
+    let listener = turmoil::net::TcpListener::bind("127.0.0.1:8114").await?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        ckb_rpc::RpcServer::serve_simulation_connection(&rpc, stream).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let stream = turmoil::net::TcpStream::connect("127.0.0.1:8114").await?;
+    let (read, mut write) = tokio::io::split(stream);
+    write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n")
+        .await?;
+    write.shutdown().await?;
+    let mut response = String::new();
+    BufReader::new(read).read_line(&mut response).await?;
+    server.await??;
+    let response: serde_json::Value = serde_json::from_str(&response)?;
+    serde_json::from_value(response["result"].clone()).context("invalid get_tip_header response")
+}
 
 fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockView> {
     let snapshot = shared.snapshot();
@@ -350,9 +373,11 @@ async fn node(config: NodeConfig) -> Result<()> {
         extra_well_known_lock_scripts: vec![],
         extra_well_known_type_scripts: vec![],
     };
-    let rpc = ckb_rpc::ServiceBuilder::new(&rpc_config)
-        .enable_chain(shared.shared().clone())
-        .build();
+    let rpc = Arc::new(
+        ckb_rpc::ServiceBuilder::new(&rpc_config)
+            .enable_chain(shared.shared().clone())
+            .build(),
+    );
     let mut sync = Synchronizer::new(controller.clone(), Arc::clone(&shared));
     sync.inline_blocking_for_simulation();
     let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
@@ -563,13 +588,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
                     if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
-                        let response = rpc.handle_request(
-                            r#"{"jsonrpc":"2.0","id":1,"method":"get_tip_header","params":[]}"#,
-                            None,
-                        ).await.context("missing RPC response")?;
-                        let response: serde_json::Value = serde_json::from_str(&response)?;
-                        let header: ckb_jsonrpc_types::HeaderView = serde_json::from_value(response["result"].clone())
-                            .context("invalid get_tip_header response")?;
+                        let header = tokio::time::timeout(Duration::from_secs(10), rpc_tip_via_simulated_tcp(Arc::clone(&rpc))).await??;
                         let expected: ckb_jsonrpc_types::HeaderView = shared.active_chain().tip_header().clone().into();
                         ensure!(header == expected, "RPC tip differs from synchronized chain tip");
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
