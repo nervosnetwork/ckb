@@ -53,6 +53,6 @@ thread, while the simulated watcher performs subsequent builds inline.
 Both nodes also start the real block assembler. Before connecting peers, the
 source obtains a block template and verifies that its parent matches the tip;
 the synchronous template request itself runs on a real blocking thread.
-After synchronization the follower queries `get_tip_header` over a Turmoil
-loopback TCP connection and checks the synchronized tip. It uses the production
+After synchronization a separate simulated client queries the follower's
+`get_tip_header` over Turmoil TCP and checks the synchronized tip. It uses the production
 TCP RPC framing and handler; the HTTP and WebSocket servers are not exercised.

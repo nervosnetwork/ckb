@@ -31,16 +31,30 @@ use ckb_types::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-async fn rpc_tip_via_simulated_tcp(
+async fn serve_simulated_rpc(
     rpc: Arc<ckb_rpc::IoHandler>,
-) -> Result<ckb_jsonrpc_types::HeaderView> {
-    let listener = turmoil::net::TcpListener::bind("127.0.0.1:8114").await?;
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await?;
-        ckb_rpc::RpcServer::serve_simulation_connection(&rpc, stream).await?;
-        Ok::<_, anyhow::Error>(())
-    });
-    let stream = turmoil::net::TcpStream::connect("127.0.0.1:8114").await?;
+    ready: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+) -> Result<()> {
+    let listener = turmoil::net::TcpListener::bind("0.0.0.0:8114").await?;
+    ready.store(true, Ordering::Release);
+    let (stream, _) = listener.accept().await?;
+    ckb_rpc::RpcServer::serve_simulation_connection(&rpc, stream).await?;
+    while !verified.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+async fn query_simulated_rpc(
+    ready: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+    target: packed::Byte32,
+) -> Result<()> {
+    while !ready.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stream = turmoil::net::TcpStream::connect("follower:8114").await?;
     let (read, mut write) = tokio::io::split(stream);
     write
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n")
@@ -48,9 +62,16 @@ async fn rpc_tip_via_simulated_tcp(
     write.shutdown().await?;
     let mut response = String::new();
     BufReader::new(read).read_line(&mut response).await?;
-    server.await??;
     let response: serde_json::Value = serde_json::from_str(&response)?;
-    serde_json::from_value(response["result"].clone()).context("invalid get_tip_header response")
+    let header: ckb_jsonrpc_types::HeaderView = serde_json::from_value(response["result"].clone())
+        .context("invalid get_tip_header response")?;
+    let expected: ckb_types::H256 = target.unpack();
+    ensure!(
+        header.hash == expected,
+        "RPC tip differs from synchronized chain tip"
+    );
+    verified.store(true, Ordering::Release);
+    Ok(())
 }
 
 fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockView> {
@@ -279,6 +300,8 @@ struct NodeConfig {
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
+    rpc_ready: Arc<AtomicBool>,
+    rpc_verified: Arc<AtomicBool>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -311,6 +334,8 @@ async fn node(config: NodeConfig) -> Result<()> {
         finished,
         mut stopped,
         scope,
+        rpc_ready,
+        rpc_verified,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -588,9 +613,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
                     if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
-                        let header = tokio::time::timeout(Duration::from_secs(10), rpc_tip_via_simulated_tcp(Arc::clone(&rpc))).await??;
-                        let expected: ckb_jsonrpc_types::HeaderView = shared.active_chain().tip_header().clone().into();
-                        ensure!(header == expected, "RPC tip differs from synchronized chain tip");
+                        tokio::time::timeout(Duration::from_secs(10), serve_simulated_rpc(Arc::clone(&rpc), Arc::clone(&rpc_ready), Arc::clone(&rpc_verified))).await??;
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
                             std::fs::write(marker, b"ready")?;
                             // A bounded real-time pause keeps the child alive for the supervisor
@@ -831,6 +854,9 @@ fn main() -> Result<()> {
     let light_replies = Arc::new(AtomicUsize::new(0));
     let filter_replies = Arc::new(AtomicUsize::new(0));
     let genesis_filter = Arc::new(Mutex::new(None));
+    let rpc_ready = Arc::new(AtomicBool::new(false));
+    let rpc_verified = Arc::new(AtomicBool::new(false));
+    let rpc_target = target.clone();
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -881,6 +907,8 @@ fn main() -> Result<()> {
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
+        rpc_ready: Arc::clone(&rpc_ready),
+        rpc_verified: Arc::clone(&rpc_verified),
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -923,6 +951,8 @@ fn main() -> Result<()> {
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),
+        rpc_ready: Arc::clone(&rpc_ready),
+        rpc_verified: Arc::clone(&rpc_verified),
     };
     if fault == "hold" {
         sim.client("fault", async move {
@@ -1092,6 +1122,12 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
+    sim.client("rpc-client", async move {
+        query_simulated_rpc(rpc_ready, rpc_verified, rpc_target)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+        Ok(())
+    });
     sim.client("leader", async move {
         node(leader)
             .await
