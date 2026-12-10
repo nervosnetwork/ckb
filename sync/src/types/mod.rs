@@ -538,7 +538,7 @@ pub struct InflightBlocks {
     time_analyzer: TimeAnalyzer,
     pub(crate) adjustment: bool,
     pub(crate) protect_num: usize,
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     simulation_time: Option<(u64, tokio::time::Instant)>,
 }
 
@@ -552,7 +552,7 @@ impl Default for InflightBlocks {
             time_analyzer: TimeAnalyzer::default(),
             adjustment: true,
             protect_num: MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT,
-            #[cfg(all(test, not(target_family = "wasm")))]
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
             simulation_time: None,
         }
     }
@@ -589,7 +589,7 @@ impl fmt::Debug for InflightBlocks {
 }
 
 impl InflightBlocks {
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     pub(crate) fn use_simulation_time(&mut self, unix_time: u64) {
         assert!(
             self.inflight_states.is_empty(),
@@ -599,7 +599,7 @@ impl InflightBlocks {
     }
 
     fn now_millis(&self) -> u64 {
-        #[cfg(all(test, not(target_family = "wasm")))]
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
         if let Some((base, start)) = self.simulation_time {
             return base.saturating_add(
                 tokio::time::Instant::now()
@@ -1051,7 +1051,7 @@ impl SyncShared {
             pending_get_headers: RwLock::new(LruCache::new(GET_HEADERS_CACHE_SIZE)),
             tx_relay_receiver,
             min_chain_work: sync_config.min_chain_work,
-            #[cfg(all(test, not(target_family = "wasm")))]
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
             simulation_clock: std::sync::atomic::AtomicBool::new(false),
         };
 
@@ -1082,6 +1082,16 @@ impl SyncShared {
     /// Get sync state
     pub fn state(&self) -> &SyncState {
         &self.state
+    }
+
+    /// Configure node-local simulation clocks before any requests are created.
+    /// All accesses must remain on the same simulated Tokio runtime thread.
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub fn use_simulation_clock(&self, inflight_epoch_ms: u64) {
+        self.state.use_simulation_clock();
+        self.state
+            .write_inflight_blocks()
+            .use_simulation_time(inflight_epoch_ms);
     }
 
     /// Get consensus config
@@ -1379,12 +1389,12 @@ pub struct SyncState {
     /* cached for sending bulk */
     tx_relay_receiver: Receiver<TxVerificationResult>,
     min_chain_work: U256,
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     simulation_clock: std::sync::atomic::AtomicBool,
 }
 
 impl SyncState {
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     pub(crate) fn use_simulation_clock(&self) {
         let queued = self.unknown_tx_hashes.lock();
         assert!(
@@ -1399,7 +1409,7 @@ impl SyncState {
     }
 
     fn protocol_clock_now(&self) -> Instant {
-        #[cfg(all(test, not(target_family = "wasm")))]
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
         if self.simulation_clock.load(Ordering::Relaxed) {
             return tokio::time::Instant::now().into_std();
         }

@@ -270,11 +270,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         pack.take_relay_tx_receiver(),
     ));
     *weak.lock().unwrap() = Some(Arc::downgrade(&shared));
-    shared.state().use_simulation_clock();
-    shared
-        .state()
-        .write_inflight_blocks()
-        .use_simulation_time(1_000);
+    shared.use_simulation_clock(1_000);
     let mut sync = Synchronizer::new(controller.clone(), Arc::clone(&shared));
     sync.inline_blocking_for_simulation();
     if use_worker {

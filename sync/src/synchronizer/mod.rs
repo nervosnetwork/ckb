@@ -355,9 +355,9 @@ pub struct Synchronizer {
     /// Sync shared state
     pub shared: Arc<SyncShared>,
     fetch_channel: Option<channel::Sender<FetchCMD>>,
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     inline_blocking_for_simulation: bool,
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     simulation_use_download_worker: bool,
 }
 
@@ -370,9 +370,9 @@ impl Synchronizer {
             chain,
             shared,
             fetch_channel: None,
-            #[cfg(all(test, not(target_family = "wasm")))]
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
             inline_blocking_for_simulation: false,
-            #[cfg(all(test, not(target_family = "wasm")))]
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
             simulation_use_download_worker: false,
         }
     }
@@ -382,8 +382,10 @@ impl Synchronizer {
         &self.shared
     }
 
-    #[cfg(all(test, not(target_family = "wasm")))]
-    pub(crate) fn inline_blocking_for_simulation(&mut self) {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    /// Run synchronous work and block fetching inline on a simulated host.
+    /// This changes scheduling and must not be used with a production runtime.
+    pub fn inline_blocking_for_simulation(&mut self) {
         // Turmoil uses a current-thread runtime, where block_in_place panics.
         // Simulation runs synchronous protocol handlers inline instead.
         self.inline_blocking_for_simulation = true;
@@ -395,7 +397,7 @@ impl Synchronizer {
     }
 
     fn run_blocking<T>(&self, f: impl FnOnce() -> T) -> T {
-        #[cfg(all(test, not(target_family = "wasm")))]
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
         if self.inline_blocking_for_simulation {
             return f();
         }
@@ -812,14 +814,14 @@ impl Synchronizer {
 
         // fetch use a lot of cpu time, especially in ibd state
         // so, the fetch function use another thread
-        #[cfg(all(test, not(target_family = "wasm")))]
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
         let raw_control =
             if self.inline_blocking_for_simulation && !self.simulation_use_download_worker {
                 None
             } else {
                 nc.p2p_control()
             };
-        #[cfg(not(all(test, not(target_family = "wasm"))))]
+        #[cfg(not(all(any(test, feature = "simulation"), not(target_family = "wasm"))))]
         let raw_control = nc.p2p_control();
         match raw_control {
             Some(raw) => match self.fetch_channel {
@@ -867,7 +869,7 @@ impl Synchronizer {
             },
             None => {
                 for peer in self.get_peers_to_fetch(ibd, &disconnect_list) {
-                    #[cfg(all(test, not(target_family = "wasm")))]
+                    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
                     let fetch = if self.inline_blocking_for_simulation {
                         BlockFetcher::new(Arc::clone(&self.shared), peer, ibd)
                             .fetch_for_simulation(BlockNumber::MAX)
@@ -875,7 +877,10 @@ impl Synchronizer {
                     } else {
                         self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd))
                     };
-                    #[cfg(not(all(test, not(target_family = "wasm"))))]
+                    #[cfg(not(all(
+                        any(test, feature = "simulation"),
+                        not(target_family = "wasm")
+                    )))]
                     let fetch = self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd));
                     if let Some(fetch) = fetch {
                         for item in fetch {

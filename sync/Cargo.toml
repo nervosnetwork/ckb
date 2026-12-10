@@ -65,5 +65,6 @@ turmoil = "=0.7.2"
 
 [features]
 default = []
+simulation = ["ckb-network/turmoil-transport", "ckb-systemtime/simulation", "ckb-tx-pool/simulation", "ckb-shared/simulation"]
 stats = []
 with_sentry = ["sentry"]

@@ -110,7 +110,7 @@ impl BlockFetcher {
         })
     }
 
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     pub(crate) async fn fetch_for_simulation(
         self,
         fetch_end: BlockNumber,
