@@ -266,9 +266,14 @@ fn tentacle_reconnects_with_a_new_session() {
     }
 }
 
-fn run_reconnect_simulation(seed: u64) {
+type ReconnectEvent = (usize, &'static str, &'static str, Option<PeerIndex>);
+type ReconnectTrace = Arc<Mutex<Vec<ReconnectEvent>>>;
+
+fn run_reconnect_simulation(seed: u64) -> Vec<ReconnectEvent> {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
+    ckb_app_config::write_secret_to_file(&[1; 32], first_dir.path().join("secret_key")).unwrap();
+    ckb_app_config::write_secret_to_file(&[2; 32], second_dir.path().join("secret_key")).unwrap();
     let state = |path: &std::path::Path| {
         Arc::new(
             NetworkState::from_config(NetworkConfig {
@@ -284,25 +289,39 @@ fn run_reconnect_simulation(seed: u64) {
     let second = state(second_dir.path());
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let other_barrier = Arc::clone(&barrier);
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let listener_trace = Arc::clone(&trace);
+    let dialer_trace = Arc::clone(&trace);
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .simulation_duration(Duration::from_secs(20))
         .build();
     sim.client("listener", async move {
-        reconnecting_node(first, true, barrier).await?;
+        reconnecting_node(first, true, barrier, listener_trace).await?;
         Ok(())
     });
     sim.client("dialer", async move {
-        reconnecting_node(second, false, other_barrier).await?;
+        reconnecting_node(second, false, other_barrier, dialer_trace).await?;
         Ok(())
     });
+    #[cfg(feature = "simulation")]
+    crate::with_simulation_seed(seed, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+    })
+    .unwrap();
+    #[cfg(not(feature = "simulation"))]
     sim.run().unwrap();
+    trace.lock().unwrap().clone()
 }
 
 async fn reconnecting_node(
     state: Arc<NetworkState>,
     listen: bool,
     barrier: Arc<tokio::sync::Barrier>,
+    trace: ReconnectTrace,
 ) -> std::io::Result<()> {
     let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let peer = Arc::new(Mutex::new(None));
@@ -343,7 +362,7 @@ async fn reconnecting_node(
         None
     };
     let mut previous = None;
-    for _ in 0..2 {
+    for round in 0..2 {
         barrier.wait().await;
         let (socket, info) = if let Some(listener) = &listener {
             let (socket, _) = listener.accept().await?;
@@ -367,7 +386,17 @@ async fn reconnecting_node(
             let mut connected = false;
             let mut received = false;
             while !connected || !received {
-                match receiver.recv().await.expect("protocol event channel") {
+                let event = receiver.recv().await.expect("protocol event channel");
+                let session = (event == "connected")
+                    .then(|| *peer.lock().unwrap())
+                    .flatten();
+                trace.lock().unwrap().push((
+                    round,
+                    if listen { "listener" } else { "dialer" },
+                    event,
+                    session,
+                ));
+                match event {
                     "connected" => connected = true,
                     "received" => received = true,
                     "disconnected" => panic!("disconnected before exchange"),
@@ -388,7 +417,18 @@ async fn reconnecting_node(
                 .map_err(std::io::Error::other)?;
         }
         tokio::time::timeout(Duration::from_secs(5), async {
-            while receiver.recv().await.expect("protocol event channel") != "disconnected" {}
+            loop {
+                let event = receiver.recv().await.expect("protocol event channel");
+                trace.lock().unwrap().push((
+                    round,
+                    if listen { "listener" } else { "dialer" },
+                    event,
+                    None,
+                ));
+                if event == "disconnected" {
+                    break;
+                }
+            }
         })
         .await
         .map_err(std::io::Error::other)?;
@@ -398,6 +438,55 @@ async fn reconnecting_node(
     control.shutdown().await.map_err(std::io::Error::other)?;
     task.await.map_err(std::io::Error::other)?;
     Ok(())
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn tentacle_reconnect_trace_replays_across_processes() {
+    const CHILD: &str = "CKB_DST_RECONNECT_TRACE";
+    if let Ok(seed) = std::env::var(CHILD) {
+        let trace = run_reconnect_simulation(seed.parse().unwrap());
+        for round in 0..2 {
+            for host in ["listener", "dialer"] {
+                for event in ["connected", "received", "disconnected"] {
+                    assert!(
+                        trace.iter().any(|(r, h, e, session)| *r == round
+                            && *h == host
+                            && *e == event
+                            && (event != "connected" || session.is_some())),
+                        "missing {round} {host} {event}"
+                    );
+                }
+            }
+        }
+        eprintln!("RECONNECT_TRACE={trace:?}");
+        return;
+    }
+    let run = |seed: u64| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "protocols::tests::turmoil::tentacle_reconnect_trace_replays_across_processes",
+                "--nocapture",
+            ])
+            .env(CHILD, seed.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        stderr
+            .lines()
+            .find(|line| line.starts_with("RECONNECT_TRACE="))
+            .unwrap()
+            .to_owned()
+    };
+    for seed in [7, 19] {
+        assert_eq!(run(seed), run(seed), "seed {seed}");
+    }
 }
 
 fn run_simulation(seed: u64, hold_link: bool) -> Vec<(&'static str, &'static str)> {

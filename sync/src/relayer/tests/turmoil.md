@@ -47,6 +47,9 @@ the test clients for both endpoints (connection, received message, timer and
 disconnection) across fresh processes with fixed identities and seeds, both with
 and without an initial link hold. This is
 a selected test-observer trace, not a complete transport or node event log.
+`tentacle_reconnect_trace_replays_across_processes` compares the observed event
+order and session IDs for two successive connections and checks that the new
+connection uses a different session on each endpoint.
 `cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
 connects real Identify, Ping, Discovery, Time, Sync, Relay, Filter and LightClient server handlers and transaction pools through the same
 Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified
