@@ -29,6 +29,9 @@ block, require the next mined block to remain undelivered, then release the link
 and complete transaction commitment.
 Use `mine-reconnect` to disconnect after the proposal block, wait for the real
 outbound service to reconnect, then continue transaction commitment.
+Use `mine-wallet-hold` to hold the wallet-to-node link after transaction
+submission is written, release it after two virtual seconds, and complete the
+relay and mining workload.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

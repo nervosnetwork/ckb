@@ -85,6 +85,14 @@ type WalletRequest = (
     tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
 );
 
+#[derive(Default)]
+struct WalletHold {
+    connected: AtomicBool,
+    held: AtomicBool,
+    sent: AtomicBool,
+    completed: AtomicBool,
+}
+
 async fn call_remote_rpc(
     sender: &tokio::sync::mpsc::Sender<WalletRequest>,
     node: u8,
@@ -101,20 +109,37 @@ async fn call_remote_rpc(
         .map_err(anyhow::Error::msg)
 }
 
-async fn wallet_request(node: u8, request: String) -> Result<serde_json::Value> {
+async fn wallet_request(
+    node: u8,
+    request: String,
+    hold: Option<Arc<WalletHold>>,
+) -> Result<serde_json::Value> {
     let address = match node {
         1 => "leader:8115",
         3 => "backup:8115",
         _ => anyhow::bail!("unsupported RPC wallet target {node}"),
     };
     let stream = turmoil::net::TcpStream::connect(address).await?;
+    if let Some(hold) = &hold {
+        hold.connected.store(true, Ordering::Release);
+        while !hold.held.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     let (read, mut write) = tokio::io::split(stream);
     write.write_all(request.as_bytes()).await?;
     write.write_all(b"\n").await?;
+    if let Some(hold) = &hold {
+        hold.sent.store(true, Ordering::Release);
+    }
     write.shutdown().await?;
     let mut response = String::new();
     BufReader::new(read).read_line(&mut response).await?;
-    serde_json::from_str(&response).context("invalid RPC response")
+    let response = serde_json::from_str(&response).context("invalid RPC response")?;
+    if let Some(hold) = &hold {
+        hold.completed.store(true, Ordering::Release);
+    }
+    Ok(response)
 }
 
 async fn serve_simulated_rpc(
@@ -972,6 +997,7 @@ fn main() -> Result<()> {
             "mine",
             "mine-hold",
             "mine-reconnect",
+            "mine-wallet-hold",
             "fork",
             "multi-peer",
             "reconnect",
@@ -980,7 +1006,7 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, mine-wallet-hold, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -991,7 +1017,10 @@ fn main() -> Result<()> {
         "fork workload requires height >= 4"
     );
     ensure!(
-        !matches!(fault.as_str(), "mine" | "mine-hold" | "mine-reconnect") || workload == "relay",
+        !matches!(
+            fault.as_str(),
+            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold"
+        ) || workload == "relay",
         "mining requires the relay workload"
     );
     ensure!(
@@ -1000,7 +1029,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|mine-wallet-hold|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash") {
         let dir = tempfile::tempdir()?;
@@ -1174,7 +1203,10 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
-        mine: matches!(fault.as_str(), "mine" | "mine-hold" | "mine-reconnect"),
+        mine: matches!(
+            fault.as_str(),
+            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold"
+        ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
         mined_observed: Arc::clone(&mined_observed),
@@ -1229,7 +1261,10 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
-        mine: matches!(fault.as_str(), "mine" | "mine-hold" | "mine-reconnect"),
+        mine: matches!(
+            fault.as_str(),
+            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold"
+        ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
         mined_observed: Arc::clone(&mined_observed),
@@ -1241,9 +1276,29 @@ fn main() -> Result<()> {
         wallet: wallet.clone(),
     };
     drop(wallet);
+    let mut wallet_hold = (fault == "mine-wallet-hold").then(|| Arc::new(WalletHold::default()));
+    if let Some(hold) = wallet_hold.clone() {
+        sim.client("wallet-fault", async move {
+            while !hold.connected.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            turmoil::hold("rpc-wallet", "leader");
+            hold.held.store(true, Ordering::Release);
+            while !hold.sent.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !hold.completed.load(Ordering::Acquire),
+                "wallet RPC completed while the link was held"
+            );
+            turmoil::release("rpc-wallet", "leader");
+            Ok(())
+        });
+    }
     sim.client("rpc-wallet", async move {
         while let Some((node, request, reply)) = wallet_requests.recv().await {
-            let result = wallet_request(node, request)
+            let result = wallet_request(node, request, wallet_hold.take())
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = reply.send(result);
