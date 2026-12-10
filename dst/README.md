@@ -46,8 +46,8 @@ Use `fork-indexer` to wait until the follower's Indexer has indexed a divergent
 chain and its unique output, then synchronize the longer chain and check the
 Indexer catches up and removes that fork-only output. It requires height 12–99
 and constructs the source one block higher than the requested fixture height.
-The fork-only output is part of the unverified fixture, not a claim that this
-modified fork block passes full consensus verification.
+The fork-only output comes from a distinct miner reward script; the fork blocks
+are validated during fixture construction and again by the follower.
 `mine-rich-indexer` and `fork-rich-indexer` exercise the same transaction and
 rollback checks with the real SQLite-backed Rich Indexer. SQLite and the
 blocking initialization and sync workers remain outside virtual scheduling;
@@ -89,7 +89,7 @@ scripted client. Completion requires a Time message and a LightClient response
 matching the source tip. Fixture construction inserts blocks with verification
 disabled; the source node then verifies them through the normal chain path, and
 the follower downloads through normal Sync. Divergent follower fixture blocks
-are still inserted with verification disabled. The runner binds
+are also fully verified. The runner binds
 the virtual listener, and the real outbound peer service initiates the initial
 connection through the Turmoil transport adapter. Blocking chain workers, storage,
 handshake randomness and some scheduling remain outside Turmoil, so a seed does

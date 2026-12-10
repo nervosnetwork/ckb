@@ -20,7 +20,9 @@ use ckb_reward_calculator::RewardCalculator;
 use ckb_shared::{Shared, SharedBuilder};
 use ckb_store::ChainStore;
 use ckb_sync::{Relayer, SyncShared, Synchronizer};
-use ckb_test_chain_utils::{always_success_cellbase, always_success_consensus};
+use ckb_test_chain_utils::{
+    always_success_cell, always_success_cellbase, always_success_consensus,
+};
 use ckb_types::{
     core::{
         BlockBuilder, BlockView, Capacity, HeaderView, TransactionBuilder, TransactionView,
@@ -568,9 +570,16 @@ fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockVi
         .next_epoch_ext(parent, &snapshot.borrow_as_data_loader())
         .context("next epoch")?
         .epoch();
-    let (_, reward) = RewardCalculator::new(snapshot.consensus(), snapshot.as_ref())
+    let (reward_lock, reward) = RewardCalculator::new(snapshot.consensus(), snapshot.as_ref())
         .block_reward_to_finalize(parent)?;
-    let cellbase = always_success_cellbase(next, reward.total, snapshot.consensus());
+    let mut cellbase = always_success_cellbase(next, reward.total, snapshot.consensus());
+    if let Some(output) = cellbase.outputs().get(0) {
+        let output = output.as_builder().lock(reward_lock).build();
+        cellbase = cellbase
+            .as_advanced_builder()
+            .set_outputs(vec![output])
+            .build();
+    }
     let resolved = resolve_transaction(
         cellbase.clone(),
         &mut HashSet::new(),
@@ -618,10 +627,51 @@ fn fixture(
             )?;
         blocks.push(block);
     }
-    let follower_blocks = if fork {
-        let prefix = if late_fork { blocks.len() - 2 } else { 2 };
-        let mut follower = blocks[..prefix].to_vec();
-        follower.push(make_block(&shared, &blocks[prefix - 1].header(), 3)?);
+    let follower_blocks = if fork && late_fork {
+        let (fork_shared, mut fork_pack) = SharedBuilder::with_temp_db()
+            .consensus(consensus.clone())
+            .build()
+            .map_err(|error| anyhow::anyhow!("fork fixture initialization: {error:?}"))?;
+        let fork_chain = ChainServiceScope::new(fork_pack.take_chain_services_builder());
+        let reward_target = consensus
+            .finalize_target(height - 1)
+            .context("fork reward target")?;
+        ensure!(reward_target > 0, "fork reward target must follow genesis");
+        let mut follower = Vec::new();
+        for number in 1..height {
+            let mut block = make_block(&fork_shared, fork_shared.snapshot().tip_header(), 3)?;
+            if number == reward_target {
+                let cellbase = block
+                    .transactions()
+                    .first()
+                    .cloned()
+                    .context("missing fork cellbase")?;
+                let (_, _, lock) = always_success_cell();
+                let lock = lock.clone()
+                    .as_builder()
+                    .args(ckb_types::bytes::Bytes::from_static(b"dst-fork-only").pack())
+                    .build();
+                let tx = cellbase
+                    .as_advanced_builder()
+                    .set_witnesses(vec![lock.into_witness()])
+                    .build();
+                block = block
+                    .as_advanced_builder()
+                    .set_transactions(vec![tx])
+                    .build();
+            }
+            let inserted = fork_chain
+                .chain_controller()
+                .blocking_process_block(Arc::new(block.clone()))?;
+            ensure!(inserted, "fork fixture block was already known");
+            follower.push(block);
+        }
+        drop(fork_pack);
+        drop(fork_chain);
+        follower
+    } else if fork {
+        let mut follower = blocks[..2].to_vec();
+        follower.push(make_block(&shared, &blocks[1].header(), 3)?);
         follower
     } else {
         Vec::new()
@@ -1176,17 +1226,9 @@ async fn node(config: NodeConfig) -> Result<()> {
     };
     for block in blocks {
         let controller = controller.clone();
-        let inserted = tokio::task::spawn_blocking(move || {
-            if leader {
-                controller.blocking_process_block(Arc::new(block))
-            } else {
-                controller.blocking_process_block_with_switch(
-                    Arc::new(block),
-                    ckb_verification_traits::Switch::DISABLE_ALL,
-                )
-            }
-        })
-        .await??;
+        let inserted =
+            tokio::task::spawn_blocking(move || controller.blocking_process_block(Arc::new(block)))
+                .await??;
         ensure!(inserted, "fixture block was already known");
     }
     if let Some(fork_tip) = starting_tip {
@@ -1724,7 +1766,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let (consensus, blocks, mut follower_blocks) =
+    let (consensus, blocks, follower_blocks) =
         if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
             recovery_fixture(std::path::Path::new(&path))?
         } else {
@@ -1742,28 +1784,15 @@ fn main() -> Result<()> {
             )?
         };
     let fork_transaction = if matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer") {
-        let block = follower_blocks.last_mut().context("missing fork block")?;
-        let cellbase = block
-            .transactions()
-            .first()
-            .cloned()
-            .context("missing fork cellbase")?;
-        let output = cellbase.outputs().get(0).context("missing fork output")?;
-        let lock = output
-            .lock()
-            .as_builder()
-            .args(ckb_types::bytes::Bytes::from_static(b"dst-fork-only").pack())
-            .build();
-        let output = output.as_builder().lock(lock).build();
-        let tx = cellbase
-            .as_advanced_builder()
-            .set_outputs(vec![output])
-            .build();
-        *block = block
-            .as_advanced_builder()
-            .set_transactions(vec![tx.clone()])
-            .build();
-        Some(tx)
+        Some(
+            follower_blocks
+                .last()
+                .context("missing fork block")?
+                .transactions()
+                .first()
+                .cloned()
+                .context("missing fork cellbase")?,
+        )
     } else {
         None
     };
