@@ -1,0 +1,26 @@
+[package]
+name = "ckb-dst"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+ckb-app-config.workspace = true
+ckb-async-runtime.workspace = true
+ckb-chain.workspace = true
+ckb-chain-spec.workspace = true
+ckb-dao.workspace = true
+ckb-network = { workspace = true, features = ["turmoil-transport"] }
+ckb-reward-calculator.workspace = true
+ckb-shared = { workspace = true, features = ["simulation"] }
+ckb-store.workspace = true
+ckb-sync = { workspace = true, features = ["simulation"] }
+ckb-systemtime = { workspace = true, features = ["simulation"] }
+ckb-test-chain-utils.workspace = true
+ckb-types.workspace = true
+ckb-verification-traits.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }
+turmoil = "=0.7.2"

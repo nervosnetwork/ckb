@@ -106,6 +106,7 @@ members = [
   "block-filter",
   "chain",
   "sync",
+  "dst",
   "util/instrument",
   "rpc",
   "util/light-client-protocol-server",

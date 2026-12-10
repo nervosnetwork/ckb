@@ -1,0 +1,13 @@
+# CKB simulation runner
+
+Run `cargo run -p ckb-dst -- 7 3` to synchronize a three-block fixture between
+two nodes over Turmoil TCP. The arguments are the seed and the fixture height
+(1–100). `cargo test -p ckb-dst` checks the executable in a separate process.
+
+The nodes run real Tentacle, Identify, Ping, Discovery, Sync, Relay, transaction
+pool and chain services. The fixture inserts source blocks with verification
+disabled; the follower downloads through the normal Sync path. The listener and
+initial connection are provided by the runner. Blocking chain workers, storage,
+handshake randomness and some scheduling remain outside Turmoil, so a seed does
+not yet guarantee full deterministic replay. For the broader integration tests
+and their limits, see `sync/src/relayer/tests/turmoil.md`.

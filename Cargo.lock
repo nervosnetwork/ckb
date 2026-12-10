@@ -968,6 +968,30 @@ name = "ckb-db-schema"
 version = "1.1.1"
 
 [[package]]
+name = "ckb-dst"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ckb-app-config",
+ "ckb-async-runtime",
+ "ckb-chain",
+ "ckb-chain-spec",
+ "ckb-dao",
+ "ckb-network",
+ "ckb-reward-calculator",
+ "ckb-shared",
+ "ckb-store",
+ "ckb-sync",
+ "ckb-systemtime",
+ "ckb-test-chain-utils",
+ "ckb-types",
+ "ckb-verification-traits",
+ "tempfile",
+ "tokio",
+ "turmoil",
+]
+
+[[package]]
 name = "ckb-error"
 version = "1.1.1"
 dependencies = [

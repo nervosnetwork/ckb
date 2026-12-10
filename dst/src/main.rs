@@ -1,0 +1,285 @@
+//! A small standalone two-node CKB simulation runner.
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use ckb_app_config::{NetworkConfig, SupportProtocol};
+use ckb_chain::ChainServiceScope;
+use ckb_dao::DaoCalculator;
+use ckb_network::{
+    CKBProtocol, Flags, NetworkService, NetworkState, RawSessionInfo, SupportProtocols,
+    TargetProtocol, network::TransportType, socketaddr_to_multiaddr,
+};
+use ckb_reward_calculator::RewardCalculator;
+use ckb_shared::SharedBuilder;
+use ckb_store::ChainStore;
+use ckb_sync::{Relayer, SyncShared, Synchronizer};
+use ckb_test_chain_utils::{always_success_cellbase, always_success_consensus};
+use ckb_types::{
+    core::{BlockBuilder, BlockView, cell::resolve_transaction},
+    packed,
+    prelude::*,
+};
+
+fn fixture(height: u64) -> Result<(ckb_chain_spec::consensus::Consensus, Vec<BlockView>)> {
+    let consensus = always_success_consensus();
+    let (shared, mut pack) = SharedBuilder::with_temp_db()
+        .consensus(consensus.clone())
+        .build()
+        .map_err(|e| anyhow::anyhow!("shared initialization: {e:?}"))?;
+    let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+    let mut blocks = Vec::new();
+    for _ in 0..height {
+        let snapshot = shared.snapshot();
+        let parent = snapshot.tip_header();
+        let next = parent.number() + 1;
+        let epoch = snapshot
+            .consensus()
+            .next_epoch_ext(parent, &snapshot.borrow_as_data_loader())
+            .context("next epoch")?
+            .epoch();
+        let (_, reward) = RewardCalculator::new(snapshot.consensus(), snapshot.as_ref())
+            .block_reward_to_finalize(parent)?;
+        let cellbase = always_success_cellbase(next, reward.total, snapshot.consensus());
+        let resolved = resolve_transaction(
+            cellbase.clone(),
+            &mut HashSet::new(),
+            snapshot.as_ref(),
+            snapshot.as_ref(),
+        )?;
+        let dao = DaoCalculator::new(shared.consensus(), &snapshot.borrow_as_data_loader())
+            .dao_field([&resolved].into_iter(), parent)?;
+        let root = snapshot.chain_root_mmr(parent.number()).get_root()?;
+        let block = BlockBuilder::default()
+            .parent_hash(parent.hash())
+            .number(next)
+            .timestamp(parent.timestamp() + 1)
+            .epoch(epoch.number_with_fraction(next))
+            .compact_target(epoch.compact_target())
+            .dao(dao)
+            .transaction(cellbase)
+            .extension(Some(root.calc_mmr_hash().as_bytes().into()))
+            .build();
+        chain
+            .chain_controller()
+            .blocking_process_block_with_switch(
+                Arc::new(block.clone()),
+                ckb_verification_traits::Switch::DISABLE_ALL,
+            )?;
+        blocks.push(block);
+    }
+    drop(pack);
+    drop(chain);
+    Ok((consensus, blocks))
+}
+
+struct NodeConfig {
+    consensus: ckb_chain_spec::consensus::Consensus,
+    blocks: Vec<BlockView>,
+    target: packed::Byte32,
+    leader: bool,
+    finished: tokio::sync::watch::Sender<bool>,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    scope: Arc<Mutex<Option<ChainServiceScope>>>,
+}
+
+async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()> {
+    let NodeConfig {
+        consensus,
+        blocks,
+        target,
+        leader,
+        finished,
+        mut stopped,
+        scope,
+    } = config;
+    let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+    let (shared, mut pack) = SharedBuilder::with_temp_db()
+        .consensus(consensus)
+        .async_handle(handle)
+        .build()
+        .map_err(|e| anyhow::anyhow!("shared initialization: {e:?}"))?;
+    let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+    let controller = chain.chain_controller().clone();
+    *scope.lock().unwrap() = Some(chain);
+    let shared = Arc::new(SyncShared::new(
+        shared,
+        Default::default(),
+        pack.take_relay_tx_receiver(),
+    ));
+    shared.use_simulation_clock(1_000);
+    let mut sync = Synchronizer::new(controller.clone(), Arc::clone(&shared));
+    sync.inline_blocking_for_simulation();
+    let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
+    let dir = tempfile::tempdir()?;
+    ckb_app_config::write_secret_to_file(
+        &[if leader { 1 } else { 2 }; 32],
+        dir.path().join("secret_key"),
+    )?;
+    let state = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: dir.path().to_path_buf(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
+            connect_outbound_interval_secs: 0,
+            ping_interval_secs: 1,
+            ping_timeout_secs: 60,
+            ..Default::default()
+        })
+        .map_err(|e| anyhow::anyhow!("network initialization: {e:?}"))?,
+    );
+    let protocols = vec![
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::Sync,
+            Box::new(sync),
+            Arc::clone(&state),
+        ),
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::RelayV3,
+            Box::new(relay),
+            Arc::clone(&state),
+        ),
+    ];
+    let service = NetworkService::new(
+        Arc::clone(&state),
+        protocols,
+        vec![
+            SupportProtocols::Identify.protocol_id(),
+            SupportProtocols::Sync.protocol_id(),
+            SupportProtocols::RelayV3.protocol_id(),
+        ],
+        (
+            "dst".into(),
+            "ckb-dst".into(),
+            Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
+        ),
+        TransportType::Tcp,
+    );
+    let (network, control, service_task) = service.start_simulation();
+    pack.take_tx_pool_builder().start(network);
+    for block in blocks {
+        let controller = controller.clone();
+        tokio::task::spawn_blocking(move || {
+            controller.blocking_process_block_with_switch(
+                Arc::new(block),
+                ckb_verification_traits::Switch::DISABLE_ALL,
+            )
+        })
+        .await??;
+    }
+    let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
+    let info = if leader {
+        RawSessionInfo::inbound(socketaddr_to_multiaddr(socket.local_addr()?))
+    } else {
+        RawSessionInfo::outbound(TargetProtocol::Single(
+            SupportProtocols::Identify.protocol_id(),
+        ))
+    };
+    control
+        .raw_session(socket, remote, info)
+        .await
+        .map_err(|e| anyhow::anyhow!("raw session: {e}"))?;
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            _ = poll.tick() => {
+                if !leader && shared.active_chain().tip_header().hash() == target {
+                    ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower reached tip without an identified peer");
+                    finished.send(true)?;
+                    break;
+                }
+            }
+        }
+    }
+    control
+        .shutdown()
+        .await
+        .map_err(|e| anyhow::anyhow!("shutdown: {e}"))?;
+    service_task.await?;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let seed: u64 = args
+        .next()
+        .as_deref()
+        .unwrap_or("7")
+        .parse()
+        .context("seed must be a u64")?;
+    let height: u64 = args
+        .next()
+        .as_deref()
+        .unwrap_or("3")
+        .parse()
+        .context("height must be a u64")?;
+    ensure!(
+        height > 0 && height <= 100,
+        "height must be between 1 and 100"
+    );
+    ensure!(args.next().is_none(), "usage: ckb-dst [seed] [height]");
+    let (consensus, blocks) = fixture(height)?;
+    let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
+    let target = blocks.last().unwrap().hash();
+    let leader_scope = Arc::new(Mutex::new(None));
+    let follower_scope = Arc::new(Mutex::new(None));
+    let (finished, stopped) = tokio::sync::watch::channel(false);
+    let observer = stopped.clone();
+    let leader = NodeConfig {
+        consensus: consensus.clone(),
+        blocks,
+        target: target.clone(),
+        leader: true,
+        finished: finished.clone(),
+        stopped: stopped.clone(),
+        scope: Arc::clone(&leader_scope),
+    };
+    let follower = NodeConfig {
+        consensus,
+        blocks: vec![],
+        target,
+        leader: false,
+        finished,
+        stopped,
+        scope: Arc::clone(&follower_scope),
+    };
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
+        .simulation_duration(Duration::from_secs(80))
+        .build();
+    sim.client("leader", async move {
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7891").await?;
+        let (socket, _) = listener.accept().await?;
+        node(socket, leader)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+        Ok(())
+    });
+    sim.client("follower", async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let socket = turmoil::net::TcpStream::connect(("leader", 7891)).await?;
+        node(socket, follower)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+        Ok(())
+    });
+    let result = ckb_network::with_simulation_seed(seed, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+    });
+    drop(sim);
+    drop(leader_scope.lock().unwrap().take());
+    drop(follower_scope.lock().unwrap().take());
+    result.map_err(|e| anyhow::anyhow!("simulation failed: {e}"))?;
+    ensure!(*observer.borrow(), "follower did not reach the target tip");
+    println!("seed={seed} height={height}: follower synchronized");
+    Ok(())
+}
