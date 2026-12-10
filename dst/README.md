@@ -20,9 +20,10 @@ to adopt each block before building the next; it is not a concurrent mining test
 The simulated miner sets each block's timestamp to its parent timestamp plus one
 millisecond, removing template generation timing from this workload's outcome.
 Pool and Miner RPC requests use Turmoil TCP from a separate simulated wallet
-and the production stream handler. Their blocking methods are dispatched to real blocking threads by a
-simulation adapter; those threads do not inherit the simulated thread-local
-clock, so their time and scheduling are not fully virtualized.
+and the production stream handler. Their blocking methods are dispatched to real
+blocking threads by a simulation adapter, with the simulated wall-clock time
+sampled at dispatch and scoped to that call. Other threads and scheduling are
+not fully virtualized.
 The harness directs the wallet's requests through an in-process command channel.
 Use `mine-hold` to pause the P2P link after the follower adopts the proposal
 block, require the next mined block to remain undelivered, then release the link
@@ -66,6 +67,8 @@ unsubscribe; WebSocket handshake randomness remains outside the scenario seed.
 `mine-reject` first submits a transaction whose output exceeds its input, checks
 the RPC rejection and absence from the source pool, then completes the valid
 transaction workload.
+`mine-future` submits a block too far ahead of simulated time through Miner RPC,
+requires a timestamp rejection, and then commits the valid workload.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

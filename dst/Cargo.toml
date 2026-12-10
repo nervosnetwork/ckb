@@ -27,6 +27,7 @@ ckb-sync = { workspace = true, features = ["simulation"] }
 ckb-systemtime = { workspace = true, features = ["simulation"] }
 ckb-test-chain-utils.workspace = true
 ckb-types.workspace = true
+ckb-verification.workspace = true
 ckb-verification-traits.workspace = true
 jsonrpc-core.workspace = true
 serde_json.workspace = true

@@ -183,6 +183,28 @@ async fn follow_ws_tip(
     Ok(())
 }
 
+thread_local! {
+    static RPC_WORKER_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn rpc_worker_time() -> Option<u64> {
+    RPC_WORKER_TIME.get()
+}
+
+fn with_rpc_worker_time<T>(now: Option<u64>, run: impl FnOnce() -> T) -> T {
+    let Some(now) = now else {
+        return run();
+    };
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RPC_WORKER_TIME.set(self.0);
+        }
+    }
+    let _restore = Restore(RPC_WORKER_TIME.replace(Some(now)));
+    ckb_systemtime::with_simulation_clock(rpc_worker_time, run)
+}
+
 fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
     let mut handler = ckb_rpc::IoHandler::with_compatibility(jsonrpc_core::Compatibility::V2);
     handler.extend_with(
@@ -200,8 +222,12 @@ fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
         handler.add_method_with_meta(name, move |params, meta| {
             let method = Arc::clone(&method);
             async move {
+                let now = ckb_systemtime::simulation_clock_active()
+                    .then(ckb_systemtime::unix_time_as_millis);
                 tokio::task::spawn_blocking(move || {
-                    futures::executor::block_on(method.call(params, meta))
+                    with_rpc_worker_time(now, || {
+                        futures::executor::block_on(method.call(params, meta))
+                    })
                 })
                 .await
                 .map_err(|_| jsonrpc_core::Error::internal_error())?
@@ -213,6 +239,49 @@ fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
 
 #[cfg(test)]
 mod rpc_adapter_tests {
+    #[test]
+    fn worker_clock_restores_after_panic() {
+        let result = std::panic::catch_unwind(|| {
+            super::with_rpc_worker_time(Some(123), || {
+                assert_eq!(ckb_systemtime::unix_time_as_millis(), 123);
+                panic!("exercise clock restoration");
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(super::rpc_worker_time(), None);
+        assert!(!ckb_systemtime::simulation_clock_active());
+    }
+
+    #[test]
+    fn blocking_rpc_uses_simulated_time_snapshot() {
+        let mut sim = turmoil::Builder::new()
+            .epoch(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000))
+            .build();
+        sim.client("rpc", async {
+            let mut rpc = ckb_rpc::IoHandler::default();
+            rpc.add_method("send_transaction", |_| async {
+                Ok(ckb_systemtime::unix_time_as_millis().into())
+            });
+            rpc.add_method("submit_block", |_| async { Ok(serde_json::Value::Null) });
+            let handler = super::simulation_rpc_handler(&rpc);
+            let expected = ckb_systemtime::unix_time_as_millis();
+            let response = handler
+                .handle_request(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"send_transaction","params":[]}"#,
+                    None,
+                )
+                .await
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["result"], expected);
+            Ok(())
+        });
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| time.as_millis() as u64),
+            || sim.run(),
+        )
+        .unwrap();
+    }
     #[tokio::test]
     async fn blocking_method_adapter_preserves_results_and_errors() {
         let mut rpc = ckb_rpc::IoHandler::default();
@@ -924,6 +993,7 @@ struct NodeConfig {
     http_available: Arc<AtomicBool>,
     http_verified: Arc<AtomicBool>,
     reject_first: bool,
+    reject_future: bool,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -982,6 +1052,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         http_available,
         http_verified,
         reject_first,
+        reject_future,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -1324,6 +1395,7 @@ async fn node(config: NodeConfig) -> Result<()> {
     let mut submitted = false;
     let mut mined = false;
     let mut proposal_height = None;
+    let mut future_checked = false;
     let mut last_peer = None;
     loop {
         tokio::select! {
@@ -1390,6 +1462,15 @@ async fn node(config: NodeConfig) -> Result<()> {
                             Some(height) => template.number.value() < height || contains_tx,
                         };
                         if ready {
+                            if reject_future && !future_checked {
+                                let future = ckb_systemtime::unix_time_as_millis() + ckb_verification::ALLOWED_FUTURE_BLOCKTIME + 60_000;
+                                let future_block = packed::Block::from(template.clone()).as_advanced_builder().timestamp(future).build();
+                                let json_block: ckb_jsonrpc_types::Block = future_block.data().into();
+                                let request = serde_json::json!({"jsonrpc":"2.0", "id":14, "method":"submit_block", "params":["0", json_block]}).to_string();
+                                let response = tokio::time::timeout(Duration::from_secs(10), call_remote_rpc(&wallet, node_key, request)).await??;
+                                ensure!(response["id"] == 14 && response["error"]["code"] == ckb_rpc::RPCError::Invalid as i64 && response["error"]["data"].as_str().is_some_and(|data| data.contains("BlockTimeTooNew")), "future block was not rejected for its timestamp: {response}");
+                                future_checked = true;
+                            }
                             let packed: packed::Block = template.into();
                             // The simulated miner chooses a stable valid timestamp rather than
                             // inheriting the time at which the template happened to be built.
@@ -1702,6 +1783,7 @@ fn main() -> Result<()> {
             "mine-http",
             "mine-websocket",
             "mine-reject",
+            "mine-future",
             "fork",
             "fork-indexer",
             "fork-rich-indexer",
@@ -1744,6 +1826,7 @@ fn main() -> Result<()> {
                 | "mine-http"
                 | "mine-websocket"
                 | "mine-reject"
+                | "mine-future"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -2023,6 +2106,7 @@ fn main() -> Result<()> {
                 | "mine-http"
                 | "mine-websocket"
                 | "mine-reject"
+                | "mine-future"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -2046,6 +2130,7 @@ fn main() -> Result<()> {
         http_available: Arc::clone(&http_available),
         http_verified: Arc::clone(&http_verified),
         reject_first: fault == "mine-reject",
+        reject_future: fault == "mine-future",
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -2103,6 +2188,7 @@ fn main() -> Result<()> {
                 | "mine-http"
                 | "mine-websocket"
                 | "mine-reject"
+                | "mine-future"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -2126,6 +2212,7 @@ fn main() -> Result<()> {
         http_available: Arc::clone(&http_available),
         http_verified: Arc::clone(&http_verified),
         reject_first: false,
+        reject_future: false,
     };
     drop(wallet);
     if http_check_mode {

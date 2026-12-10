@@ -991,6 +991,7 @@ dependencies = [
  "ckb-systemtime",
  "ckb-test-chain-utils",
  "ckb-types",
+ "ckb-verification",
  "ckb-verification-traits",
  "futures",
  "jsonrpc-core",
