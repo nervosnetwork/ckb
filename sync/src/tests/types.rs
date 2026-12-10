@@ -18,10 +18,89 @@ use std::{
 
 use crate::{
     tests::util::build_chain,
-    types::{FILTER_TTL, TtlFilter, UnknownTxHashPriority},
+    types::{FILTER_TTL, HeadersSyncController, TtlFilter, UnknownTxHashPriority},
 };
 
 const SKIPLIST_LENGTH: u64 = 10_000;
+
+#[test]
+fn near_tip_without_header_progress_retries_getheaders_periodically() {
+    // A request was sent at start, but no newer header arrives.
+    let tip_timestamp = 1_000_000;
+    let start = tip_timestamp + 1_000;
+    let mut controller =
+        HeadersSyncController::new(start, tip_timestamp, start, tip_timestamp, false);
+    let initial = Instant::now();
+
+    // Some(false) means no retry or eviction; None asks the caller to retry.
+    assert_eq!(
+        controller.is_timeout_at(tip_timestamp, start, initial),
+        Some(false)
+    );
+    assert_eq!(
+        controller.is_timeout_at(
+            tip_timestamp,
+            start + 59_999,
+            initial + Duration::from_millis(59_999)
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        controller.is_timeout_at(
+            tip_timestamp,
+            start + 60_000,
+            initial + Duration::from_secs(60)
+        ),
+        None
+    );
+    assert_eq!(
+        controller.is_timeout_at(
+            tip_timestamp,
+            start + 60_001,
+            initial + Duration::from_secs(60)
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        controller.is_timeout_at(
+            tip_timestamp,
+            start + 120_000,
+            initial + Duration::from_secs(120)
+        ),
+        None
+    );
+}
+
+#[test]
+fn near_tip_probe_uses_monotonic_time_when_wall_clock_moves_backwards() {
+    let tip = 1_000_000;
+    let start = tip + 1_000;
+    let initial = Instant::now();
+    let mut controller = HeadersSyncController::new(start, tip, start, tip, false);
+    assert_eq!(controller.is_timeout_at(tip, start, initial), Some(false));
+    assert_eq!(
+        controller.is_timeout_at(tip, tip - 1, initial + Duration::from_secs(60)),
+        None
+    );
+}
+
+#[test]
+fn near_tip_falling_far_behind_keeps_existing_resync_behavior() {
+    let tip = 1_000_000;
+    let start = tip + 1_000;
+    let initial = Instant::now();
+    let mut controller = HeadersSyncController::new(start, tip, start, tip, false);
+    assert_eq!(controller.is_timeout_at(tip, start, initial), Some(false));
+    let boundary = ckb_constant::sync::HEADERS_DOWNLOAD_HEADERS_PER_SECOND
+        * ckb_constant::sync::HEADERS_DOWNLOAD_INSPECT_WINDOW
+        * ckb_constant::sync::POW_INTERVAL
+        / 1_000;
+    assert_eq!(
+        controller.is_timeout_at(tip, tip + boundary + 1, initial),
+        None
+    );
+    assert!(!controller.is_close_to_the_end);
+}
 
 #[test]
 fn pop_ask_for_txs_returns_empty_for_empty_queue() {
