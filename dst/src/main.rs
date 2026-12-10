@@ -1176,13 +1176,18 @@ async fn node(config: NodeConfig) -> Result<()> {
     };
     for block in blocks {
         let controller = controller.clone();
-        tokio::task::spawn_blocking(move || {
-            controller.blocking_process_block_with_switch(
-                Arc::new(block),
-                ckb_verification_traits::Switch::DISABLE_ALL,
-            )
+        let inserted = tokio::task::spawn_blocking(move || {
+            if leader {
+                controller.blocking_process_block(Arc::new(block))
+            } else {
+                controller.blocking_process_block_with_switch(
+                    Arc::new(block),
+                    ckb_verification_traits::Switch::DISABLE_ALL,
+                )
+            }
         })
         .await??;
+        ensure!(inserted, "fixture block was already known");
     }
     if let Some(fork_tip) = starting_tip {
         ensure!(

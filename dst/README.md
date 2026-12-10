@@ -36,8 +36,9 @@ Use `mine-crash` to kill the simulation process after the follower commits the
 transaction, then open the same database in a new process and check the saved
 tip and committed transaction. A further simulation reopens that database,
 reconstructs a source from the recovered chain and syncs one additional block.
-The recovered blocks are exported as a fixture and inserted into the source
-with verification disabled. This does not simulate power loss or disk failures.
+The recovered blocks are exported to construct a fixture with verification
+disabled; the restarted source verifies them before serving the follower. This
+does not simulate power loss or disk failures.
 Use `mine-indexer` to run the follower's real Indexer with a RocksDB secondary
 database, then query its tip and the committed transaction output over RPC. Its
 storage operations and blocking sync workers run outside virtual scheduling.
@@ -85,8 +86,10 @@ spendable cellbase; the default fourth argument is `sync`.
 The nodes run real Tentacle, Identify, Ping, Discovery, Time, Sync, Relay,
 transaction pool and chain services, plus a real LightClient server queried by a
 scripted client. Completion requires a Time message and a LightClient response
-matching the source tip. The fixture inserts source blocks with verification
-disabled; the follower downloads through the normal Sync path. The runner binds
+matching the source tip. Fixture construction inserts blocks with verification
+disabled; the source node then verifies them through the normal chain path, and
+the follower downloads through normal Sync. Divergent follower fixture blocks
+are still inserted with verification disabled. The runner binds
 the virtual listener, and the real outbound peer service initiates the initial
 connection through the Turmoil transport adapter. Blocking chain workers, storage,
 handshake randomness and some scheduling remain outside Turmoil, so a seed does
