@@ -19,8 +19,10 @@ and require it to appear in the follower's transaction pool. For example,
 `cargo run -p ckb-dst -- 7 12 hold relay`. This workload needs a height with a
 spendable cellbase; the default fourth argument is `sync`.
 
-The nodes run real Tentacle, Identify, Ping, Discovery, Sync, Relay, transaction
-pool and chain services. The fixture inserts source blocks with verification
+The nodes run real Tentacle, Identify, Ping, Discovery, Time, Sync, Relay,
+transaction pool and chain services, plus a real LightClient server queried by a
+scripted client. Completion requires a Time message and a LightClient response
+matching the source tip. The fixture inserts source blocks with verification
 disabled; the follower downloads through the normal Sync path. The runner binds
 the virtual listener, and the real outbound peer service initiates the initial
 connection through the Turmoil transport adapter. Blocking chain workers, storage,

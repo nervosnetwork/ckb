@@ -85,6 +85,80 @@ fn fixture(height: u64) -> Result<(ckb_chain_spec::consensus::Consensus, Vec<Blo
 type NetworkHandle = Arc<Mutex<Option<(Arc<NetworkState>, ckb_network::ServiceAsyncControl)>>>;
 type SyncHandle = Arc<Mutex<Option<Weak<SyncShared>>>>;
 
+struct TimeObserver {
+    protocol: ckb_sync::NetTimeProtocol,
+    received: Arc<AtomicUsize>,
+}
+
+#[ckb_network::async_trait]
+impl ckb_network::CKBProtocolHandler for TimeObserver {
+    async fn init(&mut self, context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {
+        self.protocol.init(context).await;
+    }
+    async fn connected(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        version: &str,
+    ) {
+        self.protocol.connected(context, peer, version).await;
+    }
+    async fn received(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        data: ckb_network::bytes::Bytes,
+    ) {
+        assert!(
+            packed::TimeReader::from_slice(&data).is_ok(),
+            "invalid time message"
+        );
+        self.protocol.received(context, peer, data).await;
+        self.received.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct LightClientProbe {
+    target: packed::Byte32,
+    replies: Arc<AtomicUsize>,
+}
+
+#[ckb_network::async_trait]
+impl ckb_network::CKBProtocolHandler for LightClientProbe {
+    async fn init(&mut self, _context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {}
+    async fn connected(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        _version: &str,
+    ) {
+        let message = packed::LightClientMessage::new_builder()
+            .set(packed::GetLastState::new_builder().build())
+            .build();
+        context
+            .async_send_message_to(peer, message.as_bytes())
+            .await
+            .unwrap();
+    }
+    async fn received(
+        &mut self,
+        _context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        _peer: ckb_network::PeerIndex,
+        data: ckb_network::bytes::Bytes,
+    ) {
+        let message = packed::LightClientMessageReader::from_slice(&data)
+            .expect("valid light client message");
+        let packed::LightClientMessageUnionReader::SendLastState(state) = message.to_enum() else {
+            panic!("expected light client tip response");
+        };
+        assert_eq!(
+            state.last_header().header().to_entity().into_view().hash(),
+            self.target
+        );
+        self.replies.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct NodeConfig {
     consensus: ckb_chain_spec::consensus::Consensus,
     blocks: Vec<BlockView>,
@@ -101,6 +175,8 @@ struct NodeConfig {
     connections: Arc<AtomicUsize>,
     leader_network: NetworkHandle,
     follower_sync: SyncHandle,
+    time_messages: Arc<AtomicUsize>,
+    light_replies: Arc<AtomicUsize>,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
@@ -123,6 +199,8 @@ async fn node(config: NodeConfig) -> Result<()> {
         connections,
         leader_network,
         follower_sync,
+        time_messages,
+        light_replies,
         finished,
         mut stopped,
         scope,
@@ -170,6 +248,16 @@ async fn node(config: NodeConfig) -> Result<()> {
     let mut dial_requests = dial_addr
         .as_ref()
         .map(|_| ckb_network::simulation::dial_requests(&state));
+    let light: Box<dyn ckb_network::CKBProtocolHandler + Send> = if leader {
+        Box::new(ckb_light_client_protocol_server::LightClientProtocol::new(
+            shared.shared().clone(),
+        ))
+    } else {
+        Box::new(LightClientProbe {
+            target: target.clone(),
+            replies: Arc::clone(&light_replies),
+        })
+    };
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::Sync,
@@ -181,6 +269,19 @@ async fn node(config: NodeConfig) -> Result<()> {
             Box::new(relay),
             Arc::clone(&state),
         ),
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::Time,
+            Box::new(TimeObserver {
+                protocol: ckb_sync::NetTimeProtocol::default(),
+                received: Arc::clone(&time_messages),
+            }),
+            Arc::clone(&state),
+        ),
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::LightClient,
+            light,
+            Arc::clone(&state),
+        ),
     ];
     let service = NetworkService::new(
         Arc::clone(&state),
@@ -189,6 +290,8 @@ async fn node(config: NodeConfig) -> Result<()> {
             SupportProtocols::Identify.protocol_id(),
             SupportProtocols::Sync.protocol_id(),
             SupportProtocols::RelayV3.protocol_id(),
+            SupportProtocols::Time.protocol_id(),
+            SupportProtocols::LightClient.protocol_id(),
         ],
         (
             "dst".into(),
@@ -255,7 +358,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let accepted = if let Some(tx) = &transaction {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
-                    if accepted && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         finished.send(true)?;
                         break;
                     }
@@ -358,6 +461,8 @@ fn main() -> Result<()> {
     ));
     let leader_network = Arc::new(Mutex::new(None));
     let follower_sync = Arc::new(Mutex::new(None));
+    let time_messages = Arc::new(AtomicUsize::new(0));
+    let light_replies = Arc::new(AtomicUsize::new(0));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -387,6 +492,8 @@ fn main() -> Result<()> {
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         follower_sync: Arc::clone(&follower_sync),
+        time_messages: Arc::clone(&time_messages),
+        light_replies: Arc::clone(&light_replies),
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
@@ -407,6 +514,8 @@ fn main() -> Result<()> {
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         follower_sync: Arc::clone(&follower_sync),
+        time_messages,
+        light_replies,
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),

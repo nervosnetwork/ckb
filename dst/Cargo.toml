@@ -13,6 +13,7 @@ ckb-chain.workspace = true
 ckb-chain-spec.workspace = true
 ckb-constant.workspace = true
 ckb-dao.workspace = true
+ckb-light-client-protocol-server.workspace = true
 ckb-network = { workspace = true, features = ["turmoil-transport"] }
 ckb-reward-calculator.workspace = true
 ckb-shared = { workspace = true, features = ["simulation"] }
