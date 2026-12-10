@@ -13,10 +13,10 @@ link and completing synchronization.
 Use `hold-rpc` to hold the established RPC connection after the request is
 written, require that it remains incomplete for two virtual seconds, then
 release the link and verify the responses.
-Use `mine` with the relay workload to build and fully verify a block from the
-source's real template, broadcast its compact block, and require the follower
-to adopt it with the transaction proposal. This mode does not yet commit the
-transaction in a later block.
+Use `mine` with the relay workload to build and fully verify blocks from the
+source's real templates, broadcast compact blocks, and require the follower to
+adopt the proposal and transaction commitment. The harness waits for the follower
+to adopt each block before building the next; it is not a concurrent mining test.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove
@@ -61,8 +61,8 @@ Both nodes also start the real block assembler. Before connecting peers, the
 source obtains a block template and verifies that its parent matches the tip;
 the synchronous template request itself runs on a real blocking thread.
 For the relay workload, a source must also produce a template proposing the
-relayed transaction before the scenario can finish. The transaction is not yet
-committed to a mined block by this workload.
+relayed transaction before the scenario can finish. Only the `mine` mode then
+continues through proposal and commitment blocks.
 After synchronization a separate simulated client queries the follower's
 `get_tip_header` and `get_peers` over Turmoil TCP and checks the synchronized
 tip and connected peer list. It uses the production

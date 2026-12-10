@@ -329,6 +329,9 @@ struct NodeConfig {
     mine: bool,
     relayed: Arc<AtomicBool>,
     mined_tip: Arc<Mutex<Option<packed::Byte32>>>,
+    mined_observed: Arc<Mutex<Option<packed::Byte32>>>,
+    mine_done: Arc<AtomicBool>,
+    proposal_seen: Arc<AtomicBool>,
     rpc_target: Arc<Mutex<packed::Byte32>>,
 }
 
@@ -368,6 +371,9 @@ async fn node(config: NodeConfig) -> Result<()> {
         mine,
         relayed,
         mined_tip,
+        mined_observed,
+        mine_done,
+        proposal_seen,
         rpc_target,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -612,6 +618,7 @@ async fn node(config: NodeConfig) -> Result<()> {
     let mut synchronized = false;
     let mut submitted = false;
     let mut mined = false;
+    let mut proposal_height = None;
     let mut last_peer = None;
     loop {
         tokio::select! {
@@ -645,12 +652,22 @@ async fn node(config: NodeConfig) -> Result<()> {
                         }
                     }
                 }
-                if leader && mine && !mined && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
+                let previous_mined = mined_tip.lock().unwrap().clone();
+                let previous_observed = mined_observed.lock().unwrap().clone();
+                if leader && mine && !mined && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
                     let pool = shared.shared().tx_pool_controller().clone();
                     let template = tokio::task::spawn_blocking(move || pool.get_block_template(None, None, None)).await?;
                     if let Some(template) = template.ok().and_then(Result::ok) {
                         let proposal: ckb_jsonrpc_types::ProposalShortId = transaction.as_ref().expect("mining transaction").proposal_short_id().into();
-                        if template.proposals.contains(&proposal) {
+                        let tx_hash: ckb_types::H256 = transaction.as_ref().expect("mining transaction").hash().unpack();
+                        let contains_tx = template.transactions.iter().any(|tx| tx.hash == tx_hash);
+                        let current_parent: ckb_types::H256 = shared.active_chain().tip_header().hash().unpack();
+                        let commit_height = proposal_height.map(|height| height + shared.consensus().tx_proposal_window().closest());
+                        let ready = template.parent_hash == current_parent && match commit_height {
+                            None => template.proposals.contains(&proposal),
+                            Some(height) => template.number.value() < height || contains_tx,
+                        };
+                        if ready {
                             let packed: packed::Block = template.into();
                             let block = Arc::new(packed.as_advanced_builder().build());
                             let chain = controller.clone();
@@ -658,12 +675,14 @@ async fn node(config: NodeConfig) -> Result<()> {
                             let is_new = tokio::task::spawn_blocking(move || chain.blocking_process_block(candidate)).await?
                                 .map_err(|e| anyhow::anyhow!("mined block rejected: {e}"))?;
                             ensure!(is_new, "mined block was already known");
+                            if proposal_height.is_none() { proposal_height = Some(block.number()); }
                             *rpc_target.lock().unwrap() = block.hash();
                             *mined_tip.lock().unwrap() = Some(block.hash());
+                            if contains_tx { mine_done.store(true, Ordering::Release); }
                             let compact = packed::CompactBlock::build_from_block(&block, &HashSet::new());
                             let message = packed::RelayMessage::new_builder().set(compact).build();
                             network.quick_broadcast_with_handle(SupportProtocols::RelayV3.protocol_id(), message.as_bytes(), shared.shared().async_handle());
-                            mined = true;
+                            mined = contains_tx;
                         }
                     }
                 }
@@ -686,12 +705,19 @@ async fn node(config: NodeConfig) -> Result<()> {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
                     if accepted { relayed.store(true, Ordering::Release); }
-                    let mining_complete = !mine || expected_mined.as_ref() == Some(&tip);
-                    if accepted && mining_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if mine && expected_mined.as_ref() == Some(&tip) {
+                        let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
+                        let proposal = transaction.as_ref().expect("mining transaction").proposal_short_id();
+                        if block.data().proposals().into_iter().any(|id| id == proposal) { proposal_seen.store(true, Ordering::Release); }
+                        *mined_observed.lock().unwrap() = Some(tip.clone());
+                    }
+                    let mining_complete = !mine || (mine_done.load(Ordering::Acquire) && expected_mined.as_ref() == Some(&tip) && proposal_seen.load(Ordering::Acquire));
+                    let tx_complete = if mine { !accepted } else { accepted };
+                    if tx_complete && mining_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         if mine {
                             let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
-                            let proposal = transaction.as_ref().expect("mining transaction").proposal_short_id();
-                            ensure!(block.data().proposals().into_iter().any(|id| id == proposal), "mined block did not contain the transaction proposal");
+                            let hash = transaction.as_ref().expect("mining transaction").hash();
+                            ensure!(block.transactions().iter().any(|tx| tx.hash() == hash), "mined block did not commit the transaction");
                         }
                         tokio::time::timeout(Duration::from_secs(10), serve_simulated_rpc(Arc::clone(&rpc), Arc::clone(&rpc_ready), Arc::clone(&rpc_verified))).await??;
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
@@ -946,6 +972,9 @@ fn main() -> Result<()> {
     let rpc_target = Arc::new(Mutex::new(target.clone()));
     let relayed = Arc::new(AtomicBool::new(false));
     let mined_tip = Arc::new(Mutex::new(None));
+    let mined_observed = Arc::new(Mutex::new(None));
+    let mine_done = Arc::new(AtomicBool::new(false));
+    let proposal_seen = Arc::new(AtomicBool::new(false));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -1008,6 +1037,9 @@ fn main() -> Result<()> {
         mine: fault == "mine",
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
+        mined_observed: Arc::clone(&mined_observed),
+        mine_done: Arc::clone(&mine_done),
+        proposal_seen: Arc::clone(&proposal_seen),
         rpc_target: Arc::clone(&rpc_target),
     };
     let backup = if fault == "multi-peer" {
@@ -1057,6 +1089,9 @@ fn main() -> Result<()> {
         mine: fault == "mine",
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
+        mined_observed: Arc::clone(&mined_observed),
+        mine_done: Arc::clone(&mine_done),
+        proposal_seen: Arc::clone(&proposal_seen),
         rpc_target: Arc::clone(&rpc_target),
     };
     if fault == "hold" {
