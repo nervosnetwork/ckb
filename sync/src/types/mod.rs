@@ -2181,8 +2181,8 @@ mod near_tip_recovery_tests {
         );
         let follower_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
         let leader_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
-        let follower_nc: Arc<dyn CKBProtocolContext + Sync> = follower_context.clone();
-        let leader_nc: Arc<dyn CKBProtocolContext + Sync> = leader_context.clone();
+        let follower_nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&follower_context) as _;
+        let leader_nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&leader_context) as _;
         sync.eviction(&follower_nc);
         if initially_throttled {
             let key = (peer, follower.active_chain().tip_header().hash());
