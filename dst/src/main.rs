@@ -2080,9 +2080,10 @@ fn main() -> Result<()> {
     let block_fault_observer = stopped.clone();
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
-    let fault_done = Arc::new(AtomicBool::new(
-        fault != "hold-connected" && fault != "hold-block" && fault != "multi-peer",
-    ));
+    let fault_done = Arc::new(AtomicBool::new(!matches!(
+        fault.as_str(),
+        "hold-connected" | "hold-block" | "multi-peer" | "reconnect" | "message-reconnect"
+    )));
     let leader_network = Arc::new(Mutex::new(None));
     let follower_network = Arc::new(Mutex::new(None));
     let block_primary = Arc::new(AtomicBool::new(false));
@@ -2414,6 +2415,7 @@ fn main() -> Result<()> {
     if matches!(fault.as_str(), "reconnect" | "message-reconnect") {
         let send_message = fault == "message-reconnect";
         let connections = Arc::clone(&connections);
+        let fault_done = Arc::clone(&fault_done);
         let leader_network = Arc::clone(&leader_network);
         sim.client("fault", async move {
             while connections.load(Ordering::Relaxed) < 2 {
@@ -2449,6 +2451,22 @@ fn main() -> Result<()> {
                     .await?;
             } else {
                 control.disconnect(peer).await?;
+            }
+            loop {
+                let reconnected = state.with_peer_registry(|registry| {
+                    registry.peers().iter().any(|(id, connected)| {
+                        *id != peer
+                            && connected.identify_info.is_some()
+                            && connected
+                                .protocols
+                                .contains_key(&SupportProtocols::Sync.protocol_id())
+                    })
+                });
+                if reconnected {
+                    fault_done.store(true, Ordering::Release);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Ok(())
         });
