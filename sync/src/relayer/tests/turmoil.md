@@ -207,6 +207,19 @@ the reannouncement is supplied by the test, not a claim that production sends on
 automatically.
 These cases do not reproduce a live chain worker's scheduling or Tentacle behavior.
 
+`controlled_block_sync_replays_across_processes` covers dynamic block download
+with a test-only chain boundary. Real Sync handlers enqueue received blocks; the
+adapter waits until a block's parent is stored, then synchronously submits it to
+the real chain service and invokes the original verification callback. It runs
+without a transaction pool or Relay timers. The loss scenario drops the first
+SendBlock, checks that later children wait, and verifies that retrying the parent
+allows all three blocks to be processed in order. For seeds 7 and 19, independent
+processes compare the selected timed protocol and chain trace. Synchronous
+submission blocks the simulated world and serializes verification; the queue does
+not implement the production orphan pool's limits, eviction or timing. This is a
+restricted model, not replay of production chain-thread interleavings. The regular
+two-node tests below retain the real asynchronous path.
+
 Starting from independent chain states, the follower downloads and verifies three blocks. A
 second case discards one outbound SendBlock at the adapter and verifies a later
 GetBlocks request contains that block's hash before the follower reaches the tip.

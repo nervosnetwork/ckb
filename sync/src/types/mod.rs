@@ -1023,6 +1023,8 @@ pub(crate) type PendingCompactBlockMap = HashMap<
 pub struct SyncShared {
     shared: Shared,
     state: Arc<SyncState>,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    controlled_blocks: Arc<Mutex<Option<Vec<RemoteBlock>>>>,
 }
 
 impl SyncShared {
@@ -1064,7 +1066,37 @@ impl SyncShared {
         SyncShared {
             shared,
             state: Arc::new(state),
+            #[cfg(all(test, not(target_family = "wasm")))]
+            controlled_blocks: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn use_controlled_block_processing(&self) {
+        let mut blocks = self.controlled_blocks.lock();
+        assert!(
+            blocks.is_none(),
+            "controlled block processing already enabled"
+        );
+        *blocks = Some(Vec::new());
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn take_ready_controlled_block(&self) -> Option<RemoteBlock> {
+        let mut blocks = self.controlled_blocks.lock();
+        let blocks = blocks.as_mut()?;
+        let index = blocks.iter().position(|block| {
+            self.shared
+                .store()
+                .get_block(&block.block.header().parent_hash())
+                .is_some()
+        })?;
+        Some(blocks.remove(index))
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn controlled_block_count(&self) -> usize {
+        self.controlled_blocks.lock().as_ref().map_or(0, Vec::len)
     }
 
     /// Shared chain db/config
@@ -1127,6 +1159,14 @@ impl SyncShared {
             }
         }
 
+        #[cfg(all(test, not(target_family = "wasm")))]
+        {
+            let mut blocks = self.controlled_blocks.lock();
+            if let Some(blocks) = blocks.as_mut() {
+                blocks.push(remote_block);
+                return;
+            }
+        }
         chain.asynchronous_process_remote_block(remote_block)
     }
 
