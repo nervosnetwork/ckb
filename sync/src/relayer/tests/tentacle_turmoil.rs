@@ -11,6 +11,7 @@ use ckb_store::ChainStore;
 use ckb_types::{
     core::{BlockView, TransactionView},
     packed,
+    prelude::*,
 };
 use std::{
     sync::{
@@ -20,6 +21,40 @@ use std::{
     time::Duration,
 };
 use turmoil::net::{TcpListener, TcpStream};
+
+struct ObservedTimeProtocol {
+    inner: crate::net_time_checker::NetTimeProtocol,
+    received: Arc<AtomicUsize>,
+}
+
+#[ckb_network::async_trait]
+impl ckb_network::CKBProtocolHandler for ObservedTimeProtocol {
+    async fn init(&mut self, context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {
+        self.inner.init(context).await;
+    }
+    async fn connected(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        version: &str,
+    ) {
+        self.inner.connected(context, peer, version).await;
+    }
+
+    async fn received(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        data: ckb_network::bytes::Bytes,
+    ) {
+        assert!(
+            packed::TimeReader::from_slice(&data).is_ok(),
+            "invalid time message"
+        );
+        self.inner.received(context, peer, data).await;
+        self.received.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn simulation_seeds() -> Vec<u64> {
     match std::env::var("CKB_DST_SEEDS") {
@@ -62,6 +97,7 @@ struct NodeConfig {
     network_dir: Option<std::path::PathBuf>,
     auto_dial: Option<ckb_network::multiaddr::Multiaddr>,
     dial_attempts: Arc<AtomicUsize>,
+    time_messages: Arc<AtomicUsize>,
 }
 
 async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Result<()> {
@@ -87,6 +123,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         network_dir,
         auto_dial,
         dial_attempts,
+        time_messages,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let builder = if let Some(path) = database_dir {
@@ -163,6 +200,14 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             Box::new(relay),
             Arc::clone(&state),
         ),
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::Time,
+            Box::new(ObservedTimeProtocol {
+                inner: crate::net_time_checker::NetTimeProtocol::default(),
+                received: Arc::clone(&time_messages),
+            }),
+            Arc::clone(&state),
+        ),
     ];
     let network = NetworkService::new(
         Arc::clone(&state),
@@ -173,6 +218,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             SupportProtocols::Discovery.protocol_id(),
             SupportProtocols::Sync.protocol_id(),
             SupportProtocols::RelayV3.protocol_id(),
+            SupportProtocols::Time.protocol_id(),
         ],
         (
             "dst".to_owned(),
@@ -296,7 +342,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                             .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()])).await.unwrap().is_empty()
                     } else { true };
                     let ping_received = state.with_peer_registry(|registry| registry.peers().values().any(|peer| peer.ping_rtt.is_some()));
-                    if transaction_received && ping_received && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
+                    if transaction_received && ping_received && time_messages.load(Ordering::Relaxed) > 0 && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
                         finished.send(true).unwrap();
                         break;
                     }
@@ -450,6 +496,7 @@ fn run_pair(
     let weak_leader = Arc::new(Mutex::new(None));
     let weak_follower = Arc::new(Mutex::new(None));
     let dial_attempts = Arc::new(AtomicUsize::new(0));
+    let time_messages = Arc::new(AtomicUsize::new(0));
     let leader_network_dir =
         (fault == LinkFault::AutoReconnect).then(|| tempfile::tempdir().unwrap());
     let auto_dial = leader_network_dir.as_ref().map(|dir| {
@@ -490,6 +537,7 @@ fn run_pair(
             .map(|dir| dir.path().to_path_buf()),
         auto_dial: None,
         dial_attempts: Arc::clone(&dial_attempts),
+        time_messages: Arc::clone(&time_messages),
     };
     let follower = NodeConfig {
         consensus,
@@ -513,6 +561,7 @@ fn run_pair(
         network_dir: None,
         auto_dial,
         dial_attempts: Arc::clone(&dial_attempts),
+        time_messages,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
