@@ -7,6 +7,8 @@ Add `hold` as a third argument to hold the link for two virtual seconds before
 releasing it, then require synchronization to complete. The default is `none`.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes.
+Use `dial-failure` to fail the first outbound attempt and require a later retry
+to connect and complete the workload.
 Add `relay` as the fourth argument to submit a transaction after synchronization
 and require it to appear in the follower's transaction pool. For example,
 `cargo run -p ckb-dst -- 7 12 hold relay`. This workload needs a height with a

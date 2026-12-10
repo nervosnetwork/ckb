@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -94,6 +94,8 @@ struct NodeConfig {
     chain_ready: tokio::sync::watch::Receiver<bool>,
     dial_addr: Option<ckb_network::multiaddr::Multiaddr>,
     reconnect: bool,
+    fail_first_dial: bool,
+    dial_failed: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     leader_network: NetworkHandle,
     finished: tokio::sync::watch::Sender<bool>,
@@ -112,6 +114,8 @@ async fn node(config: NodeConfig) -> Result<()> {
         mut chain_ready,
         dial_addr,
         reconnect,
+        fail_first_dial,
+        dial_failed,
         connections,
         leader_network,
         finished,
@@ -216,6 +220,10 @@ async fn node(config: NodeConfig) -> Result<()> {
                 result?;
             }
             Some((addr, target)) = async { dial_requests.as_mut().unwrap().recv().await }, if dial_requests.is_some() => {
+                if fail_first_dial && !dial_failed.swap(true, Ordering::Relaxed) {
+                    state.simulation_dial_failed(&addr);
+                    continue;
+                }
                 let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
             }
             _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
@@ -276,8 +284,8 @@ fn main() -> Result<()> {
         "workload must be sync or relay"
     );
     ensure!(
-        fault == "none" || fault == "hold" || fault == "reconnect",
-        "fault must be none, hold or reconnect"
+        fault == "none" || fault == "hold" || fault == "reconnect" || fault == "dial-failure",
+        "fault must be none, hold, reconnect or dial-failure"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -285,7 +293,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|reconnect] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|reconnect|dial-failure] [sync|relay]"
     );
     let (consensus, blocks) = fixture(height)?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
@@ -326,6 +334,7 @@ fn main() -> Result<()> {
     let observer = stopped.clone();
     let fault_observer = stopped.clone();
     let connections = Arc::new(AtomicUsize::new(0));
+    let dial_failed = Arc::new(AtomicBool::new(false));
     let leader_network = Arc::new(Mutex::new(None));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
@@ -350,6 +359,8 @@ fn main() -> Result<()> {
         chain_ready: chain_ready.clone(),
         dial_addr: None,
         reconnect: fault == "reconnect",
+        fail_first_dial: false,
+        dial_failed: Arc::clone(&dial_failed),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         finished: finished.clone(),
@@ -366,6 +377,8 @@ fn main() -> Result<()> {
         chain_ready,
         dial_addr: Some(leader_addr),
         reconnect: fault == "reconnect",
+        fail_first_dial: fault == "dial-failure",
+        dial_failed: Arc::clone(&dial_failed),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         finished,
@@ -426,6 +439,12 @@ fn main() -> Result<()> {
     drop(follower_scope.lock().unwrap().take());
     result.map_err(|e| anyhow::anyhow!("simulation failed: {e}"))?;
     ensure!(*observer.borrow(), "follower did not reach the target tip");
+    if fault == "dial-failure" {
+        ensure!(
+            dial_failed.load(Ordering::Relaxed),
+            "dial failure was not injected"
+        );
+    }
     println!(
         "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
     );
