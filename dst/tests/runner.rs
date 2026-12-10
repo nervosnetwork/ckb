@@ -13,7 +13,12 @@ fn standalone_runner_exercises_node_scenarios() {
     run_case("12", "hold-rpc", "relay");
     run_case("12", "mine", "relay");
     run_case("12", "mine-hold", "relay");
-    run_case("12", "mine-reconnect", "relay");
+    let mined_first = run_case("12", "mine-reconnect", "relay");
+    let mined_second = run_case("12", "mine-reconnect", "relay");
+    assert_eq!(
+        mined_first, mined_second,
+        "same seed produced different mined results"
+    );
     run_case("12", "fork", "relay");
     let first = run_case("12", "multi-peer", "relay");
     let second = run_case("12", "multi-peer", "relay");

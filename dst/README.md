@@ -17,6 +17,8 @@ Use `mine` with the relay workload to build and fully verify blocks from the
 source's real templates, submit them through Miner RPC, and require the follower to
 adopt the proposal and transaction commitment. The harness waits for the follower
 to adopt each block before building the next; it is not a concurrent mining test.
+The simulated miner sets each block's timestamp to its parent timestamp plus one
+millisecond, removing template generation timing from this workload's outcome.
 Pool and Miner RPC requests use Turmoil loopback TCP and the production stream
 handler. Their blocking methods are dispatched to real blocking threads by a
 simulation adapter; those threads do not inherit the simulated thread-local

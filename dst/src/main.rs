@@ -763,7 +763,10 @@ async fn node(config: NodeConfig) -> Result<()> {
                         };
                         if ready {
                             let packed: packed::Block = template.into();
-                            let block = Arc::new(packed.as_advanced_builder().build());
+                            // The simulated miner chooses a stable valid timestamp rather than
+                            // inheriting the time at which the template happened to be built.
+                            let timestamp = shared.active_chain().tip_header().timestamp() + 1;
+                            let block = Arc::new(packed.as_advanced_builder().timestamp(timestamp).build());
                             let json_block: ckb_jsonrpc_types::Block = block.data().into();
                             let request = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"submit_block", "params":["0", json_block]}).to_string();
                             let response = tokio::time::timeout(Duration::from_secs(10), call_local_rpc(Arc::clone(&rpc), request)).await??;
