@@ -587,7 +587,23 @@ fn trace_message_kind(id: ProtocolId, bytes: &[u8]) -> String {
             .unwrap_or_else(|_| "invalid".into())
     } else if id == SupportProtocols::RelayV3.protocol_id() {
         packed::RelayMessageReader::from_compatible_slice(bytes)
-            .map(|message| message.to_enum().item_name().to_owned())
+            .map(|message| {
+                let message = message.to_enum();
+                match message {
+                    packed::RelayMessageUnionReader::RelayTransactionHashes(reader) => {
+                        format!("{} count={}", message.item_name(), reader.tx_hashes().len())
+                    }
+                    packed::RelayMessageUnionReader::GetRelayTransactions(reader) => {
+                        format!("{} count={}", message.item_name(), reader.tx_hashes().len())
+                    }
+                    packed::RelayMessageUnionReader::RelayTransactions(reader) => format!(
+                        "{} count={}",
+                        message.item_name(),
+                        reader.transactions().len()
+                    ),
+                    _ => message.item_name().to_owned(),
+                }
+            })
             .unwrap_or_else(|_| "invalid".into())
     } else {
         "unknown".into()
@@ -609,6 +625,7 @@ struct SyncNodeConfig {
     block_requests: Arc<AtomicUsize>,
     relay_messages: Arc<AtomicUsize>,
     transaction: Option<ckb_types::core::TransactionView>,
+    extra_transaction: Option<ckb_types::core::TransactionView>,
     chain_ready: tokio::sync::watch::Sender<bool>,
     chain_notification: tokio::sync::watch::Receiver<bool>,
     disconnected: Arc<AtomicBool>,
@@ -636,6 +653,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         block_requests,
         relay_messages,
         transaction,
+        extra_transaction,
         chain_ready,
         mut chain_notification,
         disconnected,
@@ -762,7 +780,9 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             _ = stopped.changed() => break,
             Some((_, reason)) = rejects.recv() => { panic!("transaction rejected: {reason:?}"); },
             _ = chain_notification.changed(), if !observe_tip && transaction.is_some() && !transaction_sent => {
-                shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.unwrap();
+                let mut transactions = vec![transaction.clone().unwrap()];
+                transactions.extend(extra_transaction.clone());
+                shared.shared().tx_pool_controller().notify_txs_async(transactions).await.unwrap();
                 transaction_sent = true;
             }
             frame = incoming.recv() => {
@@ -846,13 +866,11 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 chain_synchronized = true;
             }
             let transaction_received = if let Some(tx) = &transaction {
-                !shared
-                    .shared()
-                    .tx_pool_controller()
-                    .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()]))
-                    .await
-                    .unwrap()
-                    .is_empty()
+                let mut expected = std::collections::HashSet::from([tx.hash()]);
+                if let Some(extra) = &extra_transaction { expected.insert(extra.hash()); }
+                let count = expected.len();
+                shared.shared().tx_pool_controller().fetch_txs_with_cycles(expected)
+                    .await.unwrap().len() == count
             } else {
                 true
             };
@@ -1002,6 +1020,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 block_requests: Arc::new(AtomicUsize::new(0)),
                 relay_messages: Arc::new(AtomicUsize::new(0)),
                 transaction: None,
+                extra_transaction: None,
                 chain_ready,
                 chain_notification,
                 disconnected: node_disconnected,
@@ -1041,16 +1060,17 @@ fn idle_two_nodes_replay_across_processes() {
         let relay_tx = std::env::var("CKB_DST_IDLE_RELAY").as_deref() == Ok("1");
         let hold_link = std::env::var("CKB_DST_IDLE_HOLD").as_deref() == Ok("1");
         let drop_request = std::env::var("CKB_DST_IDLE_DROP_REQUEST").as_deref() == Ok("1");
+        let batch = std::env::var("CKB_DST_IDLE_BATCH").as_deref() == Ok("1");
         std::fs::write(
             path,
-            run_idle_two_nodes(seed, relay_tx, hold_link, drop_request).join("\n"),
+            run_idle_two_nodes(seed, relay_tx, hold_link, drop_request, batch).join("\n"),
         )
         .unwrap();
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("idle.trace");
-    let run = |seed: u64, relay_tx: bool, hold_link: bool, drop_request: bool| {
+    let run = |seed: u64, relay_tx: bool, hold_link: bool, drop_request: bool, batch: bool| {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1067,6 +1087,7 @@ fn idle_two_nodes_replay_across_processes() {
                 "CKB_DST_IDLE_DROP_REQUEST",
                 if drop_request { "1" } else { "0" },
             )
+            .env("CKB_DST_IDLE_BATCH", if batch { "1" } else { "0" })
             .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
@@ -1092,14 +1113,15 @@ fn idle_two_nodes_replay_across_processes() {
         }
         std::fs::read_to_string(&path).unwrap()
     };
-    for (relay_tx, hold_link, drop_request) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (relay_tx, hold_link, drop_request, batch) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
     ] {
         for seed in [7, 19] {
-            let first = run(seed, relay_tx, hold_link, drop_request);
+            let first = run(seed, relay_tx, hold_link, drop_request, batch);
             for expected in [
                 "leader connected",
                 "follower connected",
@@ -1131,6 +1153,16 @@ fn idle_two_nodes_replay_across_processes() {
                     assert!(first.contains(expected), "seed {seed}: missing {expected}");
                 }
             }
+            if batch {
+                for expected in [
+                    "leader outgoing protocol=101 kind=RelayTransactionHashes count=2",
+                    "follower outgoing protocol=101 kind=GetRelayTransactions count=2",
+                    "leader outgoing protocol=101 kind=RelayTransactions count=2",
+                    "follower transaction-verified",
+                ] {
+                    assert!(first.contains(expected), "seed {seed}: missing {expected}");
+                }
+            }
             if drop_request {
                 for expected in [
                     "leader outgoing protocol=101 kind=RelayTransactionHashes",
@@ -1155,7 +1187,7 @@ fn idle_two_nodes_replay_across_processes() {
                     "announcement must be sent while held and received after release"
                 );
             }
-            let second = run(seed, relay_tx, hold_link, drop_request);
+            let second = run(seed, relay_tx, hold_link, drop_request, batch);
             if first != second {
                 let first_lines: Vec<_> = first.lines().collect();
                 let second_lines: Vec<_> = second.lines().collect();
@@ -1165,7 +1197,7 @@ fn idle_two_nodes_replay_across_processes() {
                     .position(|(a, b)| a != b)
                     .unwrap_or(first_lines.len().min(second_lines.len()));
                 panic!(
-                    "seed {seed}, relay={relay_tx}, hold={hold_link}, drop={drop_request}: traces differ at event {index}: {:?} vs {:?}",
+                    "seed {seed}, relay={relay_tx}, hold={hold_link}, drop={drop_request}, batch={batch}: traces differ at event {index}: {:?} vs {:?}",
                     first_lines.get(index),
                     second_lines.get(index)
                 );
@@ -1181,6 +1213,7 @@ fn run_idle_two_nodes(
     relay_tx: bool,
     hold_link: bool,
     drop_request: bool,
+    batch: bool,
 ) -> Vec<String> {
     use ckb_store::ChainStore;
     let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, REPLAY_EPOCH_MS);
@@ -1189,7 +1222,7 @@ fn run_idle_two_nodes(
             .shared()
             .consensus()
             .finalization_delay_length()
-            + 1
+            + if batch { 2 } else { 1 }
     } else {
         3
     };
@@ -1200,6 +1233,26 @@ fn run_idle_two_nodes(
     );
     let transaction =
         relay_tx.then(|| super::helper::new_transaction(&fixture_relayer, 0, &always_success));
+    let extra_transaction = if batch {
+        let store = fixture_relayer.shared().store();
+        let previous = store
+            .get_block(&store.get_block_hash(height - 1).unwrap())
+            .unwrap();
+        let input = ckb_types::packed::CellInput::new(
+            previous.transactions()[0].output_pts()[0].clone(),
+            0,
+        );
+        Some(
+            transaction
+                .as_ref()
+                .unwrap()
+                .as_advanced_builder()
+                .set_inputs(vec![input])
+                .build(),
+        )
+    } else {
+        None
+    };
     let blocks: Vec<_> = (1..=height)
         .map(|number| {
             let store = fixture_relayer.shared().store();
@@ -1238,6 +1291,7 @@ fn run_idle_two_nodes(
         block_requests: Arc::clone(&block_requests),
         relay_messages: Arc::clone(&relay_messages),
         transaction: transaction.clone(),
+        extra_transaction: extra_transaction.clone(),
         chain_ready: chain_ready.clone(),
         chain_notification: chain_notification.clone(),
         disconnected,
@@ -1439,6 +1493,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 block_requests: leader_requests,
                 relay_messages: leader_relay_messages,
                 transaction: leader_transaction,
+                extra_transaction: None,
                 chain_ready: leader_chain_ready,
                 chain_notification: leader_chain_notification,
                 disconnected: leader_disconnected_flag,
@@ -1473,6 +1528,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 block_requests: follower_requests,
                 relay_messages: follower_relay_messages,
                 transaction,
+                extra_transaction: None,
                 chain_ready,
                 chain_notification,
                 disconnected: follower_disconnected_flag,
@@ -1595,6 +1651,7 @@ fn resume_persisted_node(
         block_requests: Arc::clone(&requests),
         relay_messages: Arc::clone(&relay_messages),
         transaction: None,
+        extra_transaction: None,
         chain_ready: ready.clone(),
         chain_notification: notification.clone(),
         disconnected: Arc::new(AtomicBool::new(false)),
@@ -1620,6 +1677,7 @@ fn resume_persisted_node(
         block_requests: requests,
         relay_messages,
         transaction: None,
+        extra_transaction: None,
         chain_ready: ready,
         chain_notification: notification,
         disconnected: Arc::new(AtomicBool::new(false)),

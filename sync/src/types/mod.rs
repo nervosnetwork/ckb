@@ -1414,6 +1414,11 @@ impl SyncState {
         self.simulation_clock.store(true, Ordering::Relaxed);
     }
 
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub(crate) fn simulation_clock_active(&self) -> bool {
+        self.simulation_clock.load(Ordering::Relaxed)
+    }
+
     fn protocol_clock_now(&self) -> Instant {
         #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
         if self.simulation_clock.load(Ordering::Relaxed) {
