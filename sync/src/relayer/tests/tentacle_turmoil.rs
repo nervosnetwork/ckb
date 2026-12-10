@@ -106,9 +106,14 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
     }
     let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
     let dir = tempfile::tempdir()?;
+    let network_path = network_dir.unwrap_or_else(|| dir.path().to_path_buf());
+    let key_path = network_path.join("secret_key");
+    if !key_path.exists() {
+        ckb_app_config::write_secret_to_file(&[if leader { 1 } else { 2 }; 32], key_path)?;
+    }
     let state = Arc::new(
         NetworkState::from_config(NetworkConfig {
-            path: network_dir.unwrap_or_else(|| dir.path().to_path_buf()),
+            path: network_path,
             max_peers: 19,
             max_outbound_peers: 5,
             support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
@@ -432,6 +437,7 @@ fn run_pair(
             path: dir.path().to_path_buf(),
             ..Default::default()
         };
+        ckb_app_config::write_secret_to_file(&[1; 32], config.secret_key_path()).unwrap();
         let peer = config.fetch_private_key().unwrap().peer_id();
         let mut addr: ckb_network::multiaddr::Multiaddr =
             "/ip4/192.0.2.1/tcp/7891".parse().unwrap();

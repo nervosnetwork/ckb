@@ -64,8 +64,10 @@ The simulation entry point runs the protocol and network background services;
 the harness supplies the listener. The network test also routes the real outbound
 peer service's selected dial through an injected simulation transport, including
 failure cleanup and duplicate-dial checks. The real protocol checker is separately exercised against
-an incomplete peer with virtual time. Discovery selection and cryptographic randomness, chain threads and storage are not
-controlled by the simulation seed, so this is not whole-node deterministic replay.
+an incomplete peer with virtual time. The Sync/Relay fixture uses fixed test-only
+node identity keys. Discovery selection, handshake randomness, chain threads and
+storage are not controlled by the simulation seed, so this is not whole-node
+deterministic replay.
 Turmoil 0.7.2 drops TCP segments during `partition` without retransmission;
 after repair, subsequent segments can remain blocked behind the missing sequence.
 `turmoil_partition_does_not_retransmit_tcp_data` demonstrates this directly.
