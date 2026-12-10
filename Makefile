@@ -31,6 +31,7 @@ test-dst-p2p: ## Run P2P deterministic simulation tests
 	cargo test -p ckb-sync --lib relayer::tests::turmoil:: -- --test-threads=1
 	cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil:: -- --test-threads=1
 	cargo test -p ckb-dst --test runner standalone_runner_exercises_p2p_scenarios
+	cargo test -p ckb-dst --test runner protocol_trace
 
 .PHONY: doc-test
 doc-test: ## Run doc tests

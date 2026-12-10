@@ -18,6 +18,51 @@ fn standalone_runner_exercises_extended_scenarios() {
     }
 }
 
+#[test]
+fn standalone_runner_protocol_trace_records_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p2p-trace.txt");
+    run_case_with_trace(7, "12", "none", "relay", Some(&path));
+    let trace = std::fs::read_to_string(path).unwrap();
+    assert!(trace.starts_with("seed=7 height=12 fault=none workload=relay\n"));
+    for protocol in ["sync", "relay"] {
+        for event in [
+            "connected peer=",
+            "received peer=",
+            "received-complete peer=",
+            "notify token=",
+        ] {
+            assert!(
+                trace
+                    .lines()
+                    .any(|line| line.contains(&format!("protocol={protocol} {event}"))),
+                "missing {protocol} {event}"
+            );
+        }
+    }
+    for event in [
+        "rpc=send_transaction dispatch",
+        "rpc=send_transaction complete ok=true",
+        "node=2 chain-notification",
+    ] {
+        assert!(trace.contains(event), "missing {event}");
+    }
+}
+
+#[test]
+fn protocol_trace_rejects_multi_process_scenarios() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p2p-trace.txt");
+    let output = Command::new(env!("CARGO_BIN_EXE_ckb-dst"))
+        .args(["7", "3", "restart", "sync"])
+        .env("CKB_DST_PROTOCOL_TRACE", &path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("protocol tracing does not support"));
+    assert!(!path.exists());
+}
+
 fn simulation_seeds() -> Vec<u64> {
     match std::env::var("CKB_DST_SEEDS") {
         Ok(seeds) => seeds
@@ -82,18 +127,33 @@ fn run_extended_scenarios(seed: u64) {
 }
 
 fn run_case(seed: u64, height: &str, fault: &str, workload: &str) -> String {
+    run_case_with_trace(seed, height, fault, workload, None)
+}
+
+fn run_case_with_trace(
+    seed: u64,
+    height: &str,
+    fault: &str,
+    workload: &str,
+    trace: Option<&std::path::Path>,
+) -> String {
     let seed = seed.to_string();
     let command = format!("cargo run -p ckb-dst -- {seed} {height} {fault} {workload}");
     // The child may log enough to fill a pipe before it exits. Files let the
     // watchdog continue polling without blocking the child on unread output.
     let mut stdout = tempfile::tempfile().unwrap();
     let mut stderr = tempfile::tempfile().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ckb-dst"))
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+    process
         .args([seed.as_str(), height, fault, workload])
         .stdout(Stdio::from(stdout.try_clone().unwrap()))
-        .stderr(Stdio::from(stderr.try_clone().unwrap()))
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::from(stderr.try_clone().unwrap()));
+    if let Some(path) = trace {
+        process.env("CKB_DST_PROTOCOL_TRACE", path);
+    } else {
+        process.env_remove("CKB_DST_PROTOCOL_TRACE");
+    }
+    let mut child = process.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(50);
     loop {
         if child.try_wait().unwrap().is_some() {

@@ -230,7 +230,11 @@ fn with_rpc_worker_time<T>(now: Option<u64>, run: impl FnOnce() -> T) -> T {
     ckb_systemtime::with_simulation_clock(rpc_worker_time, run)
 }
 
-fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
+fn simulation_rpc_handler(
+    rpc: &ckb_rpc::IoHandler,
+    node: u8,
+    trace: Option<ProtocolTrace>,
+) -> ckb_rpc::IoHandler {
     let mut handler = ckb_rpc::IoHandler::with_compatibility(jsonrpc_core::Compatibility::V2);
     handler.extend_with(
         rpc.iter()
@@ -244,18 +248,30 @@ fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
             panic!("missing simulation RPC method {name}");
         };
         let method = Arc::clone(method);
+        let trace = trace.clone();
         handler.add_method_with_meta(name, move |params, meta| {
             let method = Arc::clone(&method);
+            let trace = trace.clone();
             async move {
                 let now = ckb_systemtime::simulation_clock_active()
                     .then(ckb_systemtime::unix_time_as_millis);
-                tokio::task::spawn_blocking(move || {
+                if trace.is_some() {
+                    record_trace(&trace, format!("node={node} rpc={name} dispatch"));
+                }
+                let result = tokio::task::spawn_blocking(move || {
                     with_rpc_worker_time(now, || {
                         futures::executor::block_on(method.call(params, meta))
                     })
                 })
                 .await
-                .map_err(|_| jsonrpc_core::Error::internal_error())?
+                .map_err(|_| jsonrpc_core::Error::internal_error())?;
+                if trace.is_some() {
+                    record_trace(
+                        &trace,
+                        format!("node={node} rpc={name} complete ok={}", result.is_ok()),
+                    );
+                }
+                result
             }
         });
     }
@@ -291,7 +307,7 @@ mod rpc_adapter_tests {
             rpc.add_method("get_block_template", |_| async {
                 Ok(serde_json::Value::Null)
             });
-            let handler = super::simulation_rpc_handler(&rpc);
+            let handler = super::simulation_rpc_handler(&rpc, 0, None);
             let expected = ckb_systemtime::unix_time_as_millis();
             let response = handler
                 .handle_request(
@@ -319,7 +335,7 @@ mod rpc_adapter_tests {
         rpc.add_method("submit_block", |_| async { Ok("accepted".into()) });
         rpc.add_method("get_block_template", |_| async { Ok("template".into()) });
         rpc.add_method("get_peers", |_| async { Ok("unwrapped".into()) });
-        let wrapped = super::simulation_rpc_handler(&rpc);
+        let wrapped = super::simulation_rpc_handler(&rpc, 0, None);
         for method in [
             "send_transaction",
             "get_block_template",
@@ -890,6 +906,106 @@ fn recovery_fixture(
 
 type NetworkHandle = Arc<Mutex<Option<(Arc<NetworkState>, ckb_network::ServiceAsyncControl)>>>;
 type SyncHandle = Arc<Mutex<Option<Weak<SyncShared>>>>;
+type ProtocolTrace = Arc<Mutex<Vec<String>>>;
+
+fn record_trace(trace: &Option<ProtocolTrace>, event: String) {
+    if let Some(trace) = trace {
+        let time = turmoil::since_epoch().map(|time| time.as_millis());
+        trace.lock().unwrap().push(format!("{time:?} {event}"));
+    }
+}
+
+struct TracedProtocol {
+    node: u8,
+    protocol: &'static str,
+    inner: Box<dyn ckb_network::CKBProtocolHandler>,
+    trace: ProtocolTrace,
+}
+
+impl TracedProtocol {
+    fn record(&self, event: String) {
+        let time = turmoil::since_epoch().map(|time| time.as_millis());
+        self.trace.lock().unwrap().push(format!(
+            "{time:?} node={} protocol={} {event}",
+            self.node, self.protocol
+        ));
+    }
+}
+
+#[ckb_network::async_trait]
+impl ckb_network::CKBProtocolHandler for TracedProtocol {
+    async fn init(&mut self, context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {
+        self.record("init".into());
+        self.inner.init(context).await;
+    }
+
+    async fn connected(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        version: &str,
+    ) {
+        self.record(format!("connected peer={peer:?} version={version}"));
+        self.inner.connected(context, peer, version).await;
+    }
+
+    async fn disconnected(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+    ) {
+        self.record(format!("disconnected peer={peer:?}"));
+        self.inner.disconnected(context, peer).await;
+    }
+
+    async fn received(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        data: ckb_network::bytes::Bytes,
+    ) {
+        self.record(format!(
+            "received peer={peer:?} len={} hash={:?}",
+            data.len(),
+            ckb_hash::blake2b_256(&data)
+        ));
+        self.inner.received(context, peer, data).await;
+        self.record(format!("received-complete peer={peer:?}"));
+    }
+
+    async fn notify(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        token: u64,
+    ) {
+        self.record(format!("notify token={token}"));
+        self.inner.notify(context, token).await;
+    }
+
+    async fn poll(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+    ) -> Option<()> {
+        self.inner.poll(context).await
+    }
+}
+
+fn trace_protocol(
+    node: u8,
+    protocol: &'static str,
+    inner: Box<dyn ckb_network::CKBProtocolHandler>,
+    trace: &Option<ProtocolTrace>,
+) -> Box<dyn ckb_network::CKBProtocolHandler> {
+    match trace {
+        Some(trace) => Box::new(TracedProtocol {
+            node,
+            protocol,
+            inner,
+            trace: Arc::clone(trace),
+        }),
+        None => inner,
+    }
+}
 
 struct TimeObserver {
     protocol: ckb_sync::NetTimeProtocol,
@@ -1073,6 +1189,7 @@ struct NodeConfig {
     http_verified: Arc<AtomicBool>,
     reject_first: bool,
     reject_future: bool,
+    protocol_trace: Option<ProtocolTrace>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -1132,6 +1249,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         http_verified,
         reject_first,
         reject_future,
+        protocol_trace,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -1258,12 +1376,12 @@ async fn node(config: NodeConfig) -> Result<()> {
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::Sync,
-            Box::new(sync),
+            trace_protocol(node_key, "sync", Box::new(sync), &protocol_trace),
             Arc::clone(&state),
         ),
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::RelayV3,
-            Box::new(relay),
+            trace_protocol(node_key, "relay", Box::new(relay), &protocol_trace),
             Arc::clone(&state),
         ),
         CKBProtocol::new_with_support_protocol(
@@ -1351,7 +1469,11 @@ async fn node(config: NodeConfig) -> Result<()> {
     });
     let rpc_server = if leader {
         let listener = turmoil::net::TcpListener::bind("0.0.0.0:8115").await?;
-        let handler = Arc::new(simulation_rpc_handler(&rpc));
+        let handler = Arc::new(simulation_rpc_handler(
+            &rpc,
+            node_key,
+            protocol_trace.clone(),
+        ));
         Some(tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let handler = Arc::clone(&handler);
@@ -1367,7 +1489,11 @@ async fn node(config: NodeConfig) -> Result<()> {
         let listener =
             SimulatedHttpListener(turmoil::net::TcpListener::bind("0.0.0.0:8116").await?);
         let app = ckb_rpc::RpcServer::simulation_http_router(
-            Arc::new(simulation_rpc_handler(&rpc)),
+            Arc::new(simulation_rpc_handler(
+                &rpc,
+                node_key,
+                protocol_trace.clone(),
+            )),
             websocket_mode,
         );
         http_available.store(true, Ordering::Release);
@@ -1467,6 +1593,24 @@ async fn node(config: NodeConfig) -> Result<()> {
             subscription_available.store(true, Ordering::Release);
         }
     }
+    let chain_trace_task = if let Some(trace) = protocol_trace.clone() {
+        let mut watch = shared
+            .shared()
+            .notify_controller()
+            .watch_new_block(format!("dst-trace-{node_key}"))
+            .await;
+        Some(tokio::spawn(async move {
+            while watch.changed().await.is_ok() {
+                let hash = watch.borrow_and_update().clone();
+                record_trace(
+                    &Some(Arc::clone(&trace)),
+                    format!("node={node_key} chain-notification hash={hash:#x}"),
+                );
+            }
+        }))
+    } else {
+        None
+    };
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let mut synchronized = false;
     let mut submitted = false;
@@ -1492,6 +1636,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
             }
             _ = chain_ready.changed(), if leader && !submitted && subscription_ready.load(Ordering::Acquire) && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
+                if protocol_trace.is_some() { record_trace(&protocol_trace, format!("node={node_key} follower-ready-observed")); }
                 let tx = transaction.as_ref().expect("relay transaction");
                 if reject_first {
                     let output = tx.outputs().get(0).context("transaction output missing")?.as_builder().capacity(u64::MAX).build();
@@ -1574,6 +1719,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 let expected_mined = mined_tip.lock().unwrap().clone();
                 if !leader && (tip == target || expected_mined.as_ref() == Some(&tip)) {
                     if !synchronized {
+                        if protocol_trace.is_some() { record_trace(&protocol_trace, format!("node={node_key} tip-synchronized")); }
                         ready.send(true)?;
                         synchronized = true;
                     }
@@ -1621,6 +1767,10 @@ async fn node(config: NodeConfig) -> Result<()> {
     }
     if let Some(task) = rpc_server {
         task.abort();
+    }
+    if let Some(task) = chain_trace_task {
+        task.abort();
+        let _ = task.await;
     }
     if let Some(task) = http_server {
         task.abort();
@@ -1920,6 +2070,11 @@ fn main() -> Result<()> {
         args.next().is_none(),
         "usage: ckb-dst [seed] [height] [scenario] [sync|relay]"
     );
+    ensure!(
+        std::env::var_os("CKB_DST_PROTOCOL_TRACE").is_none()
+            || !matches!(fault.as_str(), "restart" | "crash" | "mine-crash"),
+        "protocol tracing does not support multi-process restart scenarios"
+    );
     if matches!(fault.as_str(), "restart" | "crash" | "mine-crash") {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("follower");
@@ -2098,6 +2253,10 @@ fn main() -> Result<()> {
     let light_replies = Arc::new(AtomicUsize::new(0));
     let filter_replies = Arc::new(AtomicUsize::new(0));
     let genesis_filter = Arc::new(Mutex::new(None));
+    let protocol_trace_path = std::env::var_os("CKB_DST_PROTOCOL_TRACE");
+    let protocol_trace = protocol_trace_path
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(Vec::new())));
     let rich_indexer = matches!(fault.as_str(), "mine-rich-indexer" | "fork-rich-indexer");
     let indexer_dir = if matches!(
         fault.as_str(),
@@ -2238,6 +2397,7 @@ fn main() -> Result<()> {
         http_verified: Arc::clone(&http_verified),
         reject_first: fault == "mine-reject",
         reject_future: fault == "mine-future",
+        protocol_trace: protocol_trace.clone(),
     };
     let backup = if matches!(fault.as_str(), "multi-peer" | "multi-peer-hold") {
         let mut backup = leader.clone();
@@ -2321,6 +2481,7 @@ fn main() -> Result<()> {
         http_verified: Arc::clone(&http_verified),
         reject_first: false,
         reject_future: false,
+        protocol_trace: protocol_trace.clone(),
     };
     drop(wallet);
     if http_check_mode {
@@ -2389,11 +2550,21 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
+    let wallet_trace = protocol_trace.clone();
     sim.client("rpc-wallet", async move {
         while let Some((node, request, reply)) = wallet_requests.recv().await {
-            let is_submission = serde_json::from_str::<serde_json::Value>(&request)
-                .ok()
-                .is_some_and(|value| value["method"] == "send_transaction");
+            let request_value = serde_json::from_str::<serde_json::Value>(&request).ok();
+            let method = request_value
+                .as_ref()
+                .and_then(|value| value["method"].as_str())
+                .unwrap_or("unknown");
+            let is_submission = method == "send_transaction";
+            if wallet_trace.is_some() {
+                record_trace(
+                    &wallet_trace,
+                    format!("wallet node={node} rpc={method} start"),
+                );
+            }
             let hold = if is_submission {
                 wallet_hold.take()
             } else {
@@ -2402,6 +2573,15 @@ fn main() -> Result<()> {
             let result = wallet_request(node, request, hold)
                 .await
                 .map_err(|error| format!("{error:#}"));
+            if wallet_trace.is_some() {
+                record_trace(
+                    &wallet_trace,
+                    format!(
+                        "wallet node={node} rpc={method} complete ok={}",
+                        result.is_ok()
+                    ),
+                );
+            }
             let _ = reply.send(result);
         }
         Ok(())
@@ -2771,6 +2951,13 @@ fn main() -> Result<()> {
     drop(leader_scope.lock().unwrap().take());
     drop(follower_scope.lock().unwrap().take());
     drop(backup_scope.lock().unwrap().take());
+    if let (Some(path), Some(trace)) = (protocol_trace_path, protocol_trace) {
+        let events = trace.lock().unwrap().join("\n");
+        std::fs::write(
+            path,
+            format!("seed={seed} height={height} fault={fault} workload={workload}\n{events}\n"),
+        )?;
+    }
     result.map_err(|e| anyhow::anyhow!("simulation failed: {e}"))?;
     ensure!(*observer.borrow(), "follower did not reach the target tip");
     if fault == "dial-failure" {

@@ -38,6 +38,16 @@ two nodes over Turmoil TCP. The arguments are the seed and the fixture height
 Set `CKB_DST_SEEDS=1,2,3` to run all standalone scenarios for each listed seed;
 the default is seed 7. A failure prints the command for the failing scenario.
 The same seed and arguments do not guarantee identical scheduling or replay.
+To inspect Sync and Relay handler entry events, set a trace file path, for
+example `CKB_DST_PROTOCOL_TRACE=/tmp/ckb-p2p.trace cargo run -p ckb-dst -- 7 12 none relay`.
+The file includes the scenario, simulated timestamps, connection and timer
+events, hashes of received messages, chain notifications and ready markers,
+wallet requests and dispatch/completion of simulated blocking RPC calls.
+Notifications may be coalesced and are observed after publication. The log
+omits outgoing messages, other protocols, task scheduling and wire bytes; it is
+an observation log, not a complete replay. Existing OS threads can make the log
+differ for the same seed, and enabling observation itself can affect scheduling.
+Tracing is not supported for the multi-process restart and crash scenarios.
 Add `hold` as a third argument to hold the link for two virtual seconds before
 releasing it, then require synchronization to complete. The default is `none`.
 Use `hold-connected` to hold an established connection for two virtual seconds;
