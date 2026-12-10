@@ -421,14 +421,28 @@ fn recorded_sync_relay_session_replays_in_new_process() {
         "failed-send-retry",
     ] {
         for seed in [7, 19] {
-            for mode in [RECORD, REPLAY] {
+            let mut first_recording = None;
+            for mode in [RECORD, RECORD, REPLAY] {
                 let output = child(mode, seed, scenario);
                 assert!(
                     output.status.success(),
-                    "{mode}, seed {seed}:\n{}\n{}",
+                    "{mode}, scenario {scenario}, seed {seed}:\n{}\n{}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
+                if mode == RECORD {
+                    let recorded = std::fs::read(&path).unwrap();
+                    if let Some(first) = &first_recording {
+                        assert!(
+                            *first == recorded,
+                            "scenario {scenario}, seed {seed}: recordings differ (hashes {:?} and {:?})",
+                            ckb_hash::blake2b_256(first),
+                            ckb_hash::blake2b_256(&recorded),
+                        );
+                    } else {
+                        first_recording = Some(recorded);
+                    }
+                }
             }
             let original: ReplayCase =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

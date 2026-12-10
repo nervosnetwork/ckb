@@ -18,7 +18,8 @@ its fixture version, scenario, seed, epoch, connection and disconnection, timed 
 timer firings, exact expected output bytes and transaction acceptance. Replay drives the real Sync
 and Relay handlers with the simulated protocol context, checks timer order,
 output bytes and final transaction state, and rejects an altered timer or output
-or a missing connection. It does not replay Tentacle, sockets, arbitrary node scheduling or
+or a missing connection. For each of the controlled scenarios and seeds 7 and 19,
+the test also compares two recordings generated in separate processes byte for byte. It does not replay Tentacle, sockets, arbitrary node scheduling or
 all chain-service behavior.
 The case records delivery times after the initial link hold; replay injects the
 recorded messages at those times rather than reproducing the hold itself.
