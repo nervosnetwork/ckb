@@ -332,6 +332,7 @@ struct NodeConfig {
     mined_observed: Arc<Mutex<Option<packed::Byte32>>>,
     mine_done: Arc<AtomicBool>,
     proposal_seen: Arc<AtomicBool>,
+    mine_gate: Arc<AtomicBool>,
     rpc_target: Arc<Mutex<packed::Byte32>>,
 }
 
@@ -374,6 +375,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         mined_observed,
         mine_done,
         proposal_seen,
+        mine_gate,
         rpc_target,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -654,7 +656,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 }
                 let previous_mined = mined_tip.lock().unwrap().clone();
                 let previous_observed = mined_observed.lock().unwrap().clone();
-                if leader && mine && !mined && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
+                if leader && mine && !mined && (previous_mined.is_none() || mine_gate.load(Ordering::Acquire)) && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
                     let pool = shared.shared().tx_pool_controller().clone();
                     let template = tokio::task::spawn_blocking(move || pool.get_block_template(None, None, None)).await?;
                     if let Some(template) = template.ok().and_then(Result::ok) {
@@ -838,6 +840,7 @@ fn main() -> Result<()> {
             "hold-block",
             "hold-rpc",
             "mine",
+            "mine-hold",
             "fork",
             "multi-peer",
             "reconnect",
@@ -846,7 +849,7 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -857,8 +860,8 @@ fn main() -> Result<()> {
         "fork workload requires height >= 4"
     );
     ensure!(
-        fault != "mine" || workload == "relay",
-        "mine requires the relay workload"
+        !matches!(fault.as_str(), "mine" | "mine-hold") || workload == "relay",
+        "mining requires the relay workload"
     );
     ensure!(
         !matches!(fault.as_str(), "restart" | "crash") || height < 100,
@@ -866,7 +869,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash") {
         let dir = tempfile::tempdir()?;
@@ -975,6 +978,7 @@ fn main() -> Result<()> {
     let mined_observed = Arc::new(Mutex::new(None));
     let mine_done = Arc::new(AtomicBool::new(false));
     let proposal_seen = Arc::new(AtomicBool::new(false));
+    let mine_gate = Arc::new(AtomicBool::new(fault != "mine-hold"));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -1034,12 +1038,13 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
-        mine: fault == "mine",
+        mine: matches!(fault.as_str(), "mine" | "mine-hold"),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
         mined_observed: Arc::clone(&mined_observed),
         mine_done: Arc::clone(&mine_done),
         proposal_seen: Arc::clone(&proposal_seen),
+        mine_gate: Arc::clone(&mine_gate),
         rpc_target: Arc::clone(&rpc_target),
     };
     let backup = if fault == "multi-peer" {
@@ -1086,12 +1091,13 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
-        mine: fault == "mine",
+        mine: matches!(fault.as_str(), "mine" | "mine-hold"),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
         mined_observed: Arc::clone(&mined_observed),
         mine_done: Arc::clone(&mine_done),
         proposal_seen: Arc::clone(&proposal_seen),
+        mine_gate: Arc::clone(&mine_gate),
         rpc_target: Arc::clone(&rpc_target),
     };
     if fault == "hold" {
@@ -1259,6 +1265,37 @@ fn main() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             fault_done.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+    }
+    if fault == "mine-hold" {
+        let produced = Arc::clone(&mined_tip);
+        let observed = Arc::clone(&mined_observed);
+        let gate = Arc::clone(&mine_gate);
+        sim.client("mining-fault", async move {
+            let first = loop {
+                let candidate = produced.lock().unwrap().clone();
+                if candidate.is_some() && candidate == *observed.lock().unwrap() {
+                    break candidate;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            turmoil::hold("leader", "follower");
+            gate.store(true, Ordering::Release);
+            let second = loop {
+                let candidate = produced.lock().unwrap().clone();
+                if candidate.is_some() && candidate != first {
+                    break candidate;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_ne!(
+                *observed.lock().unwrap(),
+                second,
+                "follower adopted the held block"
+            );
+            turmoil::release("leader", "follower");
             Ok(())
         });
     }

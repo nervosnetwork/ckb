@@ -17,6 +17,9 @@ Use `mine` with the relay workload to build and fully verify blocks from the
 source's real templates, broadcast compact blocks, and require the follower to
 adopt the proposal and transaction commitment. The harness waits for the follower
 to adopt each block before building the next; it is not a concurrent mining test.
+Use `mine-hold` to pause the P2P link after the follower adopts the proposal
+block, require the next mined block to remain undelivered, then release the link
+and complete transaction commitment.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove
