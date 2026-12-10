@@ -1,7 +1,10 @@
 //! A small standalone two-node CKB simulation runner.
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -79,6 +82,8 @@ fn fixture(height: u64) -> Result<(ckb_chain_spec::consensus::Consensus, Vec<Blo
     Ok((consensus, blocks))
 }
 
+type NetworkHandle = Arc<Mutex<Option<(Arc<NetworkState>, ckb_network::ServiceAsyncControl)>>>;
+
 struct NodeConfig {
     consensus: ckb_chain_spec::consensus::Consensus,
     blocks: Vec<BlockView>,
@@ -88,6 +93,9 @@ struct NodeConfig {
     ready: tokio::sync::watch::Sender<bool>,
     chain_ready: tokio::sync::watch::Receiver<bool>,
     dial_addr: Option<ckb_network::multiaddr::Multiaddr>,
+    reconnect: bool,
+    connections: Arc<AtomicUsize>,
+    leader_network: NetworkHandle,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
@@ -103,6 +111,9 @@ async fn node(config: NodeConfig) -> Result<()> {
         ready,
         mut chain_ready,
         dial_addr,
+        reconnect,
+        connections,
+        leader_network,
         finished,
         mut stopped,
         scope,
@@ -175,6 +186,9 @@ async fn node(config: NodeConfig) -> Result<()> {
         TransportType::Tcp,
     );
     let (network, control, service_task) = service.start_simulation();
+    if leader {
+        *leader_network.lock().unwrap() = Some((Arc::clone(&state), control.clone()));
+    }
     pack.take_tx_pool_builder().start(network);
     let listener = if leader {
         Some(turmoil::net::TcpListener::bind("0.0.0.0:7891").await?)
@@ -194,22 +208,28 @@ async fn node(config: NodeConfig) -> Result<()> {
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let mut synchronized = false;
     let mut submitted = false;
-    let mut accepted = false;
+    let mut last_peer = None;
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
-            result = async { ckb_network::simulation::accept(listener.as_ref().unwrap(), &control).await }, if listener.is_some() && !accepted => {
+            result = async { ckb_network::simulation::accept(listener.as_ref().unwrap(), &control).await }, if listener.is_some() => {
                 result?;
-                accepted = true;
             }
             Some((addr, target)) = async { dial_requests.as_mut().unwrap().recv().await }, if dial_requests.is_some() => {
                 let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
             }
-            _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() => {
+            _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
                 shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.map_err(|e| anyhow::anyhow!("submit transaction: {e}"))?;
                 submitted = true;
             }
             _ = poll.tick() => {
+                let peer = state.with_peer_registry(|registry| registry.peers().iter().find_map(|(id, peer)| {
+                    (peer.identify_info.is_some() && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id()) && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())).then_some(*id)
+                }));
+                if peer != last_peer {
+                    if peer.is_some() { connections.fetch_add(1, Ordering::Relaxed); }
+                    last_peer = peer;
+                }
                 if !leader && shared.active_chain().tip_header().hash() == target {
                     ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower reached tip without an identified peer");
                     if !synchronized {
@@ -219,7 +239,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let accepted = if let Some(tx) = &transaction {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
-                    if accepted {
+                    if accepted && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         finished.send(true)?;
                         break;
                     }
@@ -256,8 +276,8 @@ fn main() -> Result<()> {
         "workload must be sync or relay"
     );
     ensure!(
-        fault == "none" || fault == "hold",
-        "fault must be none or hold"
+        fault == "none" || fault == "hold" || fault == "reconnect",
+        "fault must be none, hold or reconnect"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -265,7 +285,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|reconnect] [sync|relay]"
     );
     let (consensus, blocks) = fixture(height)?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
@@ -305,6 +325,8 @@ fn main() -> Result<()> {
     let (ready, chain_ready) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
     let fault_observer = stopped.clone();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let leader_network = Arc::new(Mutex::new(None));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -327,6 +349,9 @@ fn main() -> Result<()> {
         ready: ready.clone(),
         chain_ready: chain_ready.clone(),
         dial_addr: None,
+        reconnect: fault == "reconnect",
+        connections: Arc::clone(&connections),
+        leader_network: Arc::clone(&leader_network),
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
@@ -340,6 +365,9 @@ fn main() -> Result<()> {
         ready,
         chain_ready,
         dial_addr: Some(leader_addr),
+        reconnect: fault == "reconnect",
+        connections: Arc::clone(&connections),
+        leader_network: Arc::clone(&leader_network),
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),
@@ -353,6 +381,25 @@ fn main() -> Result<()> {
                 "synchronization completed while link was held"
             );
             turmoil::release("leader", "follower");
+            Ok(())
+        });
+    }
+    if fault == "reconnect" {
+        let connections = Arc::clone(&connections);
+        let leader_network = Arc::clone(&leader_network);
+        sim.client("fault", async move {
+            while connections.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let (state, control) = leader_network
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("leader network started");
+            let peer = state
+                .with_peer_registry(|registry| registry.peers().keys().next().copied())
+                .expect("connected peer");
+            control.disconnect(peer).await?;
             Ok(())
         });
     }

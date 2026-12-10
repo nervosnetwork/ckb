@@ -8,6 +8,7 @@ fn standalone_runner_synchronizes_two_nodes() {
     run_case("3", "none", "sync");
     run_case("3", "hold", "sync");
     run_case("12", "hold", "relay");
+    run_case("12", "reconnect", "relay");
 }
 
 fn run_case(height: &str, fault: &str, workload: &str) {

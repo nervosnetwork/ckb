@@ -5,6 +5,8 @@ two nodes over Turmoil TCP. The arguments are the seed and the fixture height
 (1–100). `cargo test -p ckb-dst` checks the executable in a separate process.
 Add `hold` as a third argument to hold the link for two virtual seconds before
 releasing it, then require synchronization to complete. The default is `none`.
+Use `reconnect` to disconnect an established session and require the outbound
+service to reconnect before the workload completes.
 Add `relay` as the fourth argument to submit a transaction after synchronization
 and require it to appear in the follower's transaction pool. For example,
 `cargo run -p ckb-dst -- 7 12 hold relay`. This workload needs a height with a
