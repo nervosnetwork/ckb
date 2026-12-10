@@ -31,6 +31,76 @@ use ckb_types::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
+    let mut handler = ckb_rpc::IoHandler::with_compatibility(jsonrpc_core::Compatibility::V2);
+    handler.extend_with(
+        rpc.iter()
+            .map(|(name, method)| (name.clone(), method.clone())),
+    );
+    for name in ["send_transaction", "submit_block"] {
+        let Some(jsonrpc_core::RemoteProcedure::Method(method)) = rpc
+            .iter()
+            .find_map(|(key, method)| (key == name).then_some(method))
+        else {
+            panic!("missing simulation RPC method {name}");
+        };
+        let method = Arc::clone(method);
+        handler.add_method_with_meta(name, move |params, meta| {
+            let method = Arc::clone(&method);
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    futures::executor::block_on(method.call(params, meta))
+                })
+                .await
+                .map_err(|_| jsonrpc_core::Error::internal_error())?
+            }
+        });
+    }
+    handler
+}
+
+#[cfg(test)]
+mod rpc_adapter_tests {
+    #[tokio::test]
+    async fn blocking_method_adapter_preserves_results_and_errors() {
+        let mut rpc = ckb_rpc::IoHandler::default();
+        rpc.add_method("send_transaction", |_| async {
+            Err(jsonrpc_core::Error::invalid_params("rejected"))
+        });
+        rpc.add_method("submit_block", |_| async { Ok("accepted".into()) });
+        rpc.add_method("get_peers", |_| async { Ok("unwrapped".into()) });
+        let wrapped = super::simulation_rpc_handler(&rpc);
+        for method in ["send_transaction", "submit_block", "get_peers"] {
+            let request = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+            let expected = rpc.handle_request(&request, None).await;
+            let actual = wrapped.handle_request(&request, None).await;
+            assert_eq!(actual, expected, "RPC result changed for {method}");
+        }
+    }
+}
+
+async fn call_local_rpc(
+    rpc: Arc<ckb_rpc::IoHandler>,
+    request: String,
+) -> Result<serde_json::Value> {
+    let listener = turmoil::net::TcpListener::bind("127.0.0.1:8115").await?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let handler = simulation_rpc_handler(&rpc);
+        ckb_rpc::RpcServer::serve_simulation_connection(&handler, stream).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let stream = turmoil::net::TcpStream::connect("127.0.0.1:8115").await?;
+    let (read, mut write) = tokio::io::split(stream);
+    write.write_all(request.as_bytes()).await?;
+    write.write_all(b"\n").await?;
+    write.shutdown().await?;
+    let mut response = String::new();
+    BufReader::new(read).read_line(&mut response).await?;
+    server.await??;
+    serde_json::from_str(&response).context("invalid RPC response")
+}
+
 async fn serve_simulated_rpc(
     rpc: Arc<ckb_rpc::IoHandler>,
     ready: Arc<AtomicBool>,
@@ -655,10 +725,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 let tx = transaction.as_ref().expect("relay transaction");
                 let json_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
                 let request = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"send_transaction", "params":[json_tx, "passthrough"]}).to_string();
-                let pool_rpc = Arc::clone(&rpc);
-                let response = tokio::task::spawn_blocking(move || pool_rpc.handle_request_sync(&request, None)).await?
-                    .context("missing send_transaction response")?;
-                let response: serde_json::Value = serde_json::from_str(&response)?;
+                let response = tokio::time::timeout(Duration::from_secs(10), call_local_rpc(Arc::clone(&rpc), request)).await??;
                 let submitted_hash: ckb_types::H256 = serde_json::from_value(response["result"].clone())
                     .with_context(|| format!("send_transaction rejected transaction: {response}"))?;
                 let expected_hash: ckb_types::H256 = tx.hash().unpack();
@@ -696,10 +763,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                             let block = Arc::new(packed.as_advanced_builder().build());
                             let json_block: ckb_jsonrpc_types::Block = block.data().into();
                             let request = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"submit_block", "params":["0", json_block]}).to_string();
-                            let miner_rpc = Arc::clone(&rpc);
-                            let response = tokio::task::spawn_blocking(move || miner_rpc.handle_request_sync(&request, None)).await?
-                                .context("missing submit_block response")?;
-                            let response: serde_json::Value = serde_json::from_str(&response)?;
+                            let response = tokio::time::timeout(Duration::from_secs(10), call_local_rpc(Arc::clone(&rpc), request)).await??;
                             let submitted: ckb_types::H256 = serde_json::from_value(response["result"].clone())
                                 .with_context(|| format!("submit_block rejected candidate: {response}"))?;
                             let expected: ckb_types::H256 = block.hash().unpack();

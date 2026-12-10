@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+futures.workspace = true
 ckb-app-config.workspace = true
 ckb-async-runtime.workspace = true
 ckb-block-filter = { workspace = true, features = ["simulation"] }
@@ -26,6 +27,7 @@ ckb-systemtime = { workspace = true, features = ["simulation"] }
 ckb-test-chain-utils.workspace = true
 ckb-types.workspace = true
 ckb-verification-traits.workspace = true
+jsonrpc-core.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }

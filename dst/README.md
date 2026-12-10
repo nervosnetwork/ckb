@@ -17,10 +17,10 @@ Use `mine` with the relay workload to build and fully verify blocks from the
 source's real templates, submit them through Miner RPC, and require the follower to
 adopt the proposal and transaction commitment. The harness waits for the follower
 to adopt each block before building the next; it is not a concurrent mining test.
-Miner RPC is invoked in process on a real blocking thread, which does not inherit
-the simulated thread-local clock; this does not test Miner RPC transport or fully
-virtualize its time and scheduling.
-Pool RPC submission is likewise invoked on a real blocking thread.
+Pool and Miner RPC requests use Turmoil loopback TCP and the production stream
+handler. Their blocking methods are dispatched to real blocking threads by a
+simulation adapter; those threads do not inherit the simulated thread-local
+clock, so their time and scheduling are not fully virtualized.
 Use `mine-hold` to pause the P2P link after the follower adopts the proposal
 block, require the next mined block to remain undelivered, then release the link
 and complete transaction commitment.
