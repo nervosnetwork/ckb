@@ -1,0 +1,360 @@
+//! Record and replay a single controlled Sync/Relay protocol session.
+//!
+//! This tests handler inputs and outputs, not Tentacle framing or real sockets.
+
+use super::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ReplayCase {
+    version: u8,
+    seed: u64,
+    epoch_ms: u64,
+    fixture: String,
+    scenario: String,
+    actions: Vec<ReplayAction>,
+}
+
+fn replay_case(case: ReplayCase) -> Result<(), String> {
+    if case.version != 1
+        || case.epoch_ms != REPLAY_EPOCH_MS
+        || case.fixture != "single-peer-sync-relay-v1"
+        || case.scenario != "initial-link-hold"
+        || case.actions.is_empty()
+    {
+        return Err("unsupported or empty replay case".into());
+    }
+    if case
+        .actions
+        .windows(2)
+        .any(|pair| pair[0].at_ns() > pair[1].at_ns())
+    {
+        return Err("replay times are not monotonic".into());
+    }
+
+    let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let consensus = fixture_relayer.shared().consensus().clone();
+    let network = super::super::helper::dummy_network(fixture_relayer.shared().shared());
+    let chain_scope = Arc::new(Mutex::new(None));
+    let receiver_chain_scope = Arc::clone(&chain_scope);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(case.seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .build();
+
+    sim.client("receiver", async move {
+        let result: std::io::Result<()> = async {
+            let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+            let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+                .consensus(consensus)
+                .async_handle(handle)
+                .build()
+                .map_err(|error| std::io::Error::other(format!("shared: {error:?}")))?;
+            pack.take_tx_pool_builder().start(network);
+            let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
+            let controller = chain.chain_controller().clone();
+            *receiver_chain_scope.lock().unwrap() = Some(chain);
+            let shared = Arc::new(crate::SyncShared::new(
+                shared,
+                Default::default(),
+                pack.take_relay_tx_receiver(),
+            ));
+            let mut relayer = crate::Relayer::new(controller.clone(), Arc::clone(&shared));
+            let mut sync = crate::synchronizer::Synchronizer::new(controller, shared);
+            sync.inline_blocking_for_simulation();
+            relayer.shared().state().use_simulation_clock();
+            let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
+            let sync_context = Arc::new(MockProtocolContext::with_outbound(
+                SupportProtocols::Sync,
+                outbound.clone(),
+            ));
+            let relay_context = Arc::new(MockProtocolContext::with_outbound(
+                SupportProtocols::RelayV3,
+                outbound,
+            ));
+            let sync_protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&sync_context) as _;
+            let relay_protocol: Arc<dyn CKBProtocolContext + Sync> =
+                Arc::clone(&relay_context) as _;
+            relayer.init(Arc::clone(&relay_protocol)).await;
+            sync.init(Arc::clone(&sync_protocol)).await;
+            let mut timers = SimulationTimers::default();
+            timers.update(&relay_context);
+            timers.update(&sync_context);
+            let peer = PeerIndex::from(0);
+            let expected_hash = ckb_types::core::TransactionBuilder::default()
+                .build()
+                .hash();
+            let mut connected = false;
+            let mut accepted = false;
+            let start = tokio::time::Instant::now()
+                .checked_sub(turmoil::elapsed())
+                .ok_or_else(|| std::io::Error::other("simulation epoch is out of range"))?;
+
+            for (index, action) in case.actions.into_iter().enumerate() {
+                let at = Duration::from_nanos(action.at_ns());
+                let deadline = start.checked_add(at).ok_or_else(|| {
+                    std::io::Error::other(format!("action {index} time is out of range"))
+                })?;
+                tokio::time::sleep_until(deadline).await;
+                if start.elapsed() != at {
+                    return Err(std::io::Error::other(format!(
+                        "action {index} missed its recorded time: expected {at:?}, observed {:?}",
+                        start.elapsed()
+                    )));
+                }
+                match action {
+                    ReplayAction::Connected {
+                        peer: recorded_peer,
+                        version,
+                        ..
+                    } if !connected && !accepted && recorded_peer == peer.value() => {
+                        sync_context.add_peer(simulated_peer(peer));
+                        sync.connected(Arc::clone(&sync_protocol), peer, &version)
+                            .await;
+                        relayer
+                            .connected(Arc::clone(&relay_protocol), peer, &version)
+                            .await;
+                        connected = true;
+                    }
+                    ReplayAction::Incoming {
+                        protocol,
+                        peer: recorded_peer,
+                        bytes,
+                        ..
+                    } if connected && !accepted && recorded_peer == peer.value() => {
+                        let id = ProtocolId::new(protocol);
+                        if id == SupportProtocols::Sync.protocol_id() {
+                            sync.received(Arc::clone(&sync_protocol), peer, bytes.into())
+                                .await;
+                        } else if id == SupportProtocols::RelayV3.protocol_id() {
+                            relayer
+                                .received(Arc::clone(&relay_protocol), peer, bytes.into())
+                                .await;
+                        } else {
+                            return Err(std::io::Error::other("unexpected input protocol"));
+                        }
+                    }
+                    ReplayAction::Timer {
+                        protocol, token, ..
+                    } if connected && !accepted => {
+                        let id = ProtocolId::new(protocol);
+                        let due = timers.pop_due();
+                        if due != Some((id, token)) {
+                            return Err(std::io::Error::other(format!(
+                                "action {index}: recorded timer ({id:?}, {token}) differs from next due {due:?}"
+                            )));
+                        }
+                        if id == SupportProtocols::Sync.protocol_id() {
+                            sync.notify(Arc::clone(&sync_protocol), token).await;
+                            timers.schedule((id, token));
+                            timers.update(&sync_context);
+                        } else if id == SupportProtocols::RelayV3.protocol_id() {
+                            relayer.notify(Arc::clone(&relay_protocol), token).await;
+                            timers.schedule((id, token));
+                            timers.update(&relay_context);
+                        } else {
+                            return Err(std::io::Error::other("unexpected timer protocol"));
+                        }
+                    }
+                    ReplayAction::Outgoing {
+                        protocol,
+                        peer: destination,
+                        bytes,
+                        ..
+                    } if connected && !accepted => {
+                        let (actual_protocol, actual_peer, actual_bytes) =
+                            tokio::time::timeout(Duration::from_secs(1), outgoing.recv())
+                                .await
+                                .map_err(std::io::Error::other)?
+                                .ok_or_else(|| std::io::Error::other("outgoing queue closed"))?;
+                        if actual_protocol.value() != protocol
+                            || actual_peer.value() != destination
+                            || actual_bytes.as_ref() != bytes
+                            || start.elapsed() != at
+                        {
+                            return Err(std::io::Error::other(format!(
+                                "action {index}: outgoing message differs from recording: expected protocol={protocol} peer={destination} len={} hash={:?}; observed protocol={actual_protocol:?} peer={actual_peer:?} len={} hash={:?} at {:?}",
+                                bytes.len(), ckb_hash::blake2b_256(&bytes), actual_bytes.len(), ckb_hash::blake2b_256(&actual_bytes), start.elapsed()
+                            )));
+                        }
+                        sync_context.take_sent_messages();
+                        relay_context.take_sent_messages();
+                    }
+                    ReplayAction::Accepted { tx_hash, .. } if connected && !accepted => {
+                        if tx_hash != expected_hash.as_slice()
+                            || !relayer.shared().state().already_known_tx(&expected_hash)
+                            || relayer
+                                .shared()
+                                .state()
+                                .unknown_tx_hashes()
+                                .get_priority(&expected_hash)
+                                .is_some()
+                        {
+                            return Err(std::io::Error::other(
+                                "transaction acceptance differs from recording",
+                            ));
+                        }
+                        accepted = true;
+                    }
+                    ReplayAction::Disconnected {
+                        peer: recorded_peer,
+                        ..
+                    } if connected && accepted && recorded_peer == peer.value() => {
+                        relayer
+                            .disconnected(Arc::clone(&relay_protocol), peer)
+                            .await;
+                        sync.disconnected(Arc::clone(&sync_protocol), peer).await;
+                        connected = false;
+                    }
+                    _ => return Err(std::io::Error::other(format!("action {index}: invalid replay action order"))),
+                }
+            }
+            if connected || !accepted || outgoing.try_recv().is_ok() {
+                return Err(std::io::Error::other(
+                    "replay ended with incomplete or unexpected state",
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+    });
+    let result = ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run());
+    drop(sim);
+    drop(chain_scope.lock().unwrap().take());
+    result.map_err(|error| error.to_string())
+}
+
+#[test]
+fn pinned_sync_relay_case_replays() {
+    let case = serde_json::from_slice(include_bytes!("fixtures/sync-relay-hold-seed7.json"))
+        .expect("valid pinned replay case");
+    replay_case(case).expect("pinned Sync/Relay case replay");
+}
+
+#[test]
+fn recorded_sync_relay_session_replays_in_new_process() {
+    const RECORD: &str = "CKB_DST_RECORD_CASE";
+    const REPLAY: &str = "CKB_DST_REPLAY_CASE";
+    if let Some(path) = std::env::var_os(RECORD) {
+        let seed = std::env::var("CKB_DST_REPLAY_SEED")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        run_relay_with_recording(seed, true, true, Some(Arc::clone(&actions)));
+        let actions = Arc::try_unwrap(actions).unwrap().into_inner().unwrap();
+        std::fs::write(
+            path,
+            serde_json::to_vec(&ReplayCase {
+                version: 1,
+                seed,
+                epoch_ms: REPLAY_EPOCH_MS,
+                fixture: "single-peer-sync-relay-v1".into(),
+                scenario: "initial-link-hold".into(),
+                actions,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        return;
+    }
+    if let Some(path) = std::env::var_os(REPLAY) {
+        let case = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        replay_case(case).expect("recorded session replay");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let child = |mode: &str, seed: u64| {
+        use std::io::{Read, Seek};
+        let mut stdout = tempfile::tempfile().unwrap();
+        let mut stderr = tempfile::tempfile().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "relayer::tests::turmoil::replay::recorded_sync_relay_session_replays_in_new_process", "--nocapture"])
+            .env(mode, &path)
+            .env("CKB_DST_REPLAY_SEED", seed.to_string())
+            .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                stderr.rewind().unwrap();
+                let mut error = String::new();
+                let _ = stderr.read_to_string(&mut error);
+                panic!("{mode}, seed {seed}: replay child timed out: {error}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = child.wait().unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        stdout.rewind().unwrap();
+        stderr.rewind().unwrap();
+        stdout.read_to_end(&mut out).unwrap();
+        stderr.read_to_end(&mut err).unwrap();
+        std::process::Output {
+            status,
+            stdout: out,
+            stderr: err,
+        }
+    };
+    for seed in [7, 19] {
+        for mode in [RECORD, REPLAY] {
+            let output = child(mode, seed);
+            assert!(
+                output.status.success(),
+                "{mode}, seed {seed}:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let original: ReplayCase = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut case = original.clone();
+        let bytes = case
+            .actions
+            .iter_mut()
+            .find_map(|action| match action {
+                ReplayAction::Outgoing { bytes, .. } if !bytes.is_empty() => Some(bytes),
+                _ => None,
+            })
+            .expect("recorded outgoing message");
+        bytes[0] ^= 1;
+        std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+        let output = child(REPLAY, seed);
+        assert!(!output.status.success(), "altered output must fail replay");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("outgoing message differs from recording")
+        );
+        let mut case = original.clone();
+        let token = case
+            .actions
+            .iter_mut()
+            .find_map(|action| match action {
+                ReplayAction::Timer { token, .. } => Some(token),
+                _ => None,
+            })
+            .expect("recorded timer");
+        *token ^= 1;
+        std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+        let output = child(REPLAY, seed);
+        assert!(!output.status.success(), "altered timer must fail replay");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("differs from next due"));
+
+        let mut case = original;
+        case.actions
+            .retain(|action| !matches!(action, ReplayAction::Connected { .. }));
+        std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+        let output = child(REPLAY, seed);
+        assert!(
+            !output.status.success(),
+            "missing connection must fail replay"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid replay action order"));
+    }
+}

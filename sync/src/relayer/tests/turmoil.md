@@ -8,6 +8,30 @@ from fresh processes with the same seed, including timer firings and hashes of
 inbound and outbound protocol messages. Their genesis timestamp and simulated
 epoch are fixed so the block locator is comparable across processes.
 
+`recorded_sync_relay_session_replays_in_new_process` also records one controlled
+single-peer session as JSON and replays it in a fresh process. The case stores
+its fixture version, scenario, seed, epoch, connection and disconnection, timed inputs,
+timer firings, exact expected output bytes and transaction acceptance. Replay drives the real Sync
+and Relay handlers with the simulated protocol context, checks timer order,
+output bytes and final transaction state, and rejects an altered timer or output
+or a missing connection. It does not replay Tentacle, sockets, arbitrary node scheduling or
+all chain-service behavior.
+The case records delivery times after the initial link hold; replay injects the
+recorded messages at those times rather than reproducing the hold itself.
+
+To keep a test-generated case for inspection and replay it separately:
+
+```sh
+CKB_DST_RECORD_CASE=/tmp/ckb-relay-case.json CKB_DST_REPLAY_SEED=7 cargo test -p ckb-sync --lib recorded_sync_relay_session_replays_in_new_process -- --nocapture
+CKB_DST_REPLAY_CASE=/tmp/ckb-relay-case.json cargo test -p ckb-sync --lib recorded_sync_relay_session_replays_in_new_process -- --nocapture
+```
+
+The case contains the test fixture's complete protocol message bytes. The format
+is versioned for this fixture and is not a stable interchange format across CKB
+versions.
+`fixtures/sync-relay-hold-seed7.json` is a pinned test-generated case replayed by
+the suite; it contains no live-node data.
+
 The Relay retry and GetHeaders dedup scenarios enable a node clock backed
 by the current Tokio runtime. Advancing Turmoil time drives the unknown-transaction
 request queue and GetHeaders dedup deadlines. The hook must be installed before

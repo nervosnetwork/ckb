@@ -16,6 +16,70 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use turmoil::net::{TcpListener, TcpStream};
 
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+const REPLAY_EPOCH_MS: u64 = 1_700_000_000_000;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum ReplayAction {
+    Connected {
+        at_ns: u64,
+        peer: usize,
+        version: String,
+    },
+    Incoming {
+        at_ns: u64,
+        protocol: usize,
+        peer: usize,
+        bytes: Vec<u8>,
+    },
+    Timer {
+        at_ns: u64,
+        protocol: usize,
+        token: u64,
+    },
+    Outgoing {
+        at_ns: u64,
+        protocol: usize,
+        peer: usize,
+        bytes: Vec<u8>,
+    },
+    Accepted {
+        at_ns: u64,
+        tx_hash: Vec<u8>,
+    },
+    Disconnected {
+        at_ns: u64,
+        peer: usize,
+    },
+}
+
+impl ReplayAction {
+    fn at_ns(&self) -> u64 {
+        match self {
+            Self::Connected { at_ns, .. }
+            | Self::Incoming { at_ns, .. }
+            | Self::Timer { at_ns, .. }
+            | Self::Outgoing { at_ns, .. }
+            | Self::Accepted { at_ns, .. }
+            | Self::Disconnected { at_ns, .. } => *at_ns,
+        }
+    }
+}
+
+fn replay_now_ns() -> u64 {
+    u64::try_from(turmoil::elapsed().as_nanos()).expect("simulation elapsed time fits u64")
+}
+
+fn record_replay_action(
+    script: &Option<Arc<Mutex<Vec<ReplayAction>>>>,
+    action: impl FnOnce() -> ReplayAction,
+) {
+    if let Some(script) = script {
+        script.lock().unwrap().push(action());
+    }
+}
+
+#[path = "replay.rs"]
+mod replay;
 
 // Tentacle schedules one delayed event per registration and reschedules after
 // each callback. Removing a token does not cancel events already in flight.
@@ -1185,8 +1249,16 @@ fn sync_and_relay_node_replays_across_processes() {
 }
 
 fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, String)> {
-    const EPOCH_MS: u64 = 1_700_000_000_000;
-    let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, EPOCH_MS);
+    run_relay_with_recording(seed, hold_network, drive_sync, None)
+}
+
+fn run_relay_with_recording(
+    seed: u64,
+    hold_network: bool,
+    drive_sync: bool,
+    script: Option<Arc<Mutex<Vec<ReplayAction>>>>,
+) -> Vec<(Duration, String)> {
+    let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
     let consensus = fixture_relayer.shared().consensus().clone();
     let network = super::helper::dummy_network(fixture_relayer.shared().shared());
     let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
@@ -1237,11 +1309,12 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
     let receiver_chain_scope = Arc::clone(&chain_scope);
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
-        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(EPOCH_MS))
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
         .build();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let receiver_trace = Arc::clone(&trace);
     let sender_trace = Arc::clone(&trace);
+    let receiver_script = script.clone();
 
     sim.client("receiver", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -1293,6 +1366,7 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
         let peer = PeerIndex::from(0);
         assert!(!relayer.shared().active_chain().is_initial_block_download());
         sync_context.add_peer(simulated_peer(peer));
+        record_replay_action(&receiver_script, || ReplayAction::Connected { at_ns: replay_now_ns(), peer: peer.value(), version: "3".into() });
         sync.connected(Arc::clone(&sync_context) as _, peer, "3").await;
         relayer.connected(Arc::clone(&protocol), peer, "3").await;
         let mut announced = false;
@@ -1302,6 +1376,7 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
                 biased;
                 frame = incoming.recv() => {
                     let (id, bytes) = frame.expect("reader stopped")?;
+                    record_replay_action(&receiver_script, || ReplayAction::Incoming { at_ns: replay_now_ns(), protocol: id.value(), peer: peer.value(), bytes: bytes.to_vec() });
                     receiver_trace.lock().unwrap().push((turmoil::elapsed(), format!("incoming protocol={id:?} len={} hash={:?}", bytes.len(), ckb_hash::blake2b_256(&bytes))));
                     if id == SupportProtocols::Sync.protocol_id() {
                         sync.received(Arc::clone(&sync_context) as _, peer, bytes.into()).await;
@@ -1320,12 +1395,14 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
                     relayer.received(Arc::clone(&protocol), peer, bytes.into()).await;
                     if relayer.shared().state().already_known_tx(&expected_hash) {
                         assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_none());
+                        record_replay_action(&receiver_script, || ReplayAction::Accepted { at_ns: replay_now_ns(), tx_hash: expected_hash.as_slice().to_vec() });
                         break;
                     }
                     assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_some());
                 }
                 _ = tokio::time::sleep_until(timers.next_deadline().expect("Relay timers")) => {
                     let (id, token) = timers.pop_due().expect("due Relay timer");
+                    record_replay_action(&receiver_script, || ReplayAction::Timer { at_ns: replay_now_ns(), protocol: id.value(), token });
                     receiver_trace.lock().unwrap().push((turmoil::elapsed(), format!("timer protocol={id:?} token={token}")));
                     if id == SupportProtocols::Sync.protocol_id() {
                         sync.notify(Arc::clone(&sync_context) as _, token).await;
@@ -1345,6 +1422,7 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
                 message = outgoing.recv() => {
                     let (id, destination, bytes) = message.expect("outbound closed");
                     assert_eq!(destination, peer);
+                    record_replay_action(&receiver_script, || ReplayAction::Outgoing { at_ns: replay_now_ns(), protocol: id.value(), peer: destination.value(), bytes: bytes.to_vec() });
                     receiver_trace.lock().unwrap().push((turmoil::elapsed(), format!("outgoing protocol={id:?} peer={destination:?} len={} hash={:?}", bytes.len(), ckb_hash::blake2b_256(&bytes))));
                     if id == SupportProtocols::Sync.protocol_id() {
                         sync_context.take_sent_messages();
@@ -1361,6 +1439,7 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
         }
         reader_task.abort();
         let _ = reader_task.await;
+        record_replay_action(&receiver_script, || ReplayAction::Disconnected { at_ns: replay_now_ns(), peer: peer.value() });
         relayer.disconnected(Arc::clone(&protocol), peer).await;
         sync.disconnected(Arc::clone(&sync_context) as _, peer).await;
         receiver_trace

@@ -1802,6 +1802,8 @@ dependencies = [
  "lru",
  "rand 0.8.6",
  "sentry",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "turmoil",

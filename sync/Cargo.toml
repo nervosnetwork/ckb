@@ -41,6 +41,8 @@ keyed_priority_queue.workspace = true
 itertools.workspace = true
 
 [dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 ckb-async-runtime.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 ckb-test-chain-utils.workspace = true
