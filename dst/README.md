@@ -70,6 +70,10 @@ the RPC rejection and absence from the source pool, then completes the valid
 transaction workload.
 `mine-future` submits a block too far ahead of simulated time through Miner RPC,
 requires a timestamp rejection, and then commits the valid workload.
+`mine-epoch` uses a shortened dummy consensus epoch and verifies that the source
+and follower synchronize and commit a transaction across epoch boundaries. It
+requires height at least 22; the runner test uses height 80 and checks at least
+two boundaries. This is not a mainnet consensus configuration.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

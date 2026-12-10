@@ -755,12 +755,25 @@ fn fixture(
     height: u64,
     fork: bool,
     late_fork: bool,
+    short_epoch: bool,
 ) -> Result<(
     ckb_chain_spec::consensus::Consensus,
     Vec<BlockView>,
     Vec<BlockView>,
 )> {
-    let consensus = always_success_consensus();
+    let mut consensus = always_success_consensus();
+    if short_epoch {
+        let epoch = &consensus.genesis_epoch_ext;
+        consensus.genesis_epoch_ext = ckb_chain_spec::consensus::build_genesis_epoch_ext(
+            epoch.primary_reward(),
+            epoch.compact_target(),
+            20,
+            240,
+            (1, 40),
+        );
+        consensus.epoch_duration_target = 240;
+        consensus.permanent_difficulty_in_dummy = true;
+    }
     let (shared, mut pack) = SharedBuilder::with_temp_db()
         .consensus(consensus.clone())
         .build()
@@ -1825,6 +1838,7 @@ fn main() -> Result<()> {
             "mine-websocket",
             "mine-reject",
             "mine-future",
+            "mine-epoch",
             "fork",
             "fork-indexer",
             "fork-rich-indexer",
@@ -1868,12 +1882,17 @@ fn main() -> Result<()> {
                 | "mine-websocket"
                 | "mine-reject"
                 | "mine-future"
+                | "mine-epoch"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
     ensure!(
         !matches!(fault.as_str(), "restart" | "crash") || height < 100,
         "restart and crash workloads require height < 100"
+    );
+    ensure!(
+        fault != "mine-epoch" || height >= 22,
+        "mine-epoch requires height at least 22"
     );
     ensure!(
         args.next().is_none(),
@@ -1947,8 +1966,16 @@ fn main() -> Result<()> {
                     "fork" | "fork-indexer" | "fork-rich-indexer"
                 ),
                 matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer"),
+                fault == "mine-epoch",
             )?
         };
+    if fault == "mine-epoch" {
+        let epoch = blocks.last().unwrap().header().epoch().number();
+        ensure!(
+            epoch > 0 && (height < 80 || epoch >= 2),
+            "fixture did not cross the expected epoch boundaries"
+        );
+    }
     let fork_transaction = if matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer") {
         Some(
             follower_blocks
@@ -2148,6 +2175,7 @@ fn main() -> Result<()> {
                 | "mine-websocket"
                 | "mine-reject"
                 | "mine-future"
+                | "mine-epoch"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -2230,6 +2258,7 @@ fn main() -> Result<()> {
                 | "mine-websocket"
                 | "mine-reject"
                 | "mine-future"
+                | "mine-epoch"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
