@@ -61,6 +61,9 @@ seed and are not part of its compared outcome fingerprints.
 queries the source chain tip from a separate simulated client. `mine-websocket`
 uses the production WebSocket route to subscribe, receive a mined header and
 unsubscribe; WebSocket handshake randomness remains outside the scenario seed.
+`mine-reject` first submits a transaction whose output exceeds its input, checks
+the RPC rejection and absence from the source pool, then completes the valid
+transaction workload.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

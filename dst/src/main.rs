@@ -647,7 +647,8 @@ fn fixture(
                     .cloned()
                     .context("missing fork cellbase")?;
                 let (_, _, lock) = always_success_cell();
-                let lock = lock.clone()
+                let lock = lock
+                    .clone()
                     .as_builder()
                     .args(ckb_types::bytes::Bytes::from_static(b"dst-fork-only").pack())
                     .build();
@@ -896,6 +897,7 @@ struct NodeConfig {
     websocket_mode: bool,
     http_available: Arc<AtomicBool>,
     http_verified: Arc<AtomicBool>,
+    reject_first: bool,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -952,6 +954,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         websocket_mode,
         http_available,
         http_verified,
+        reject_first,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -1314,6 +1317,16 @@ async fn node(config: NodeConfig) -> Result<()> {
             }
             _ = chain_ready.changed(), if leader && !submitted && subscription_ready.load(Ordering::Acquire) && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
                 let tx = transaction.as_ref().expect("relay transaction");
+                if reject_first {
+                    let output = tx.outputs().get(0).context("transaction output missing")?.as_builder().capacity(u64::MAX).build();
+                    let invalid = tx.as_advanced_builder().set_outputs(vec![output]).build();
+                    let json_tx: ckb_jsonrpc_types::Transaction = invalid.data().into();
+                    let request = serde_json::json!({"jsonrpc":"2.0", "id":13, "method":"send_transaction", "params":[json_tx, "passthrough"]}).to_string();
+                    let response = tokio::time::timeout(Duration::from_secs(10), call_remote_rpc(&wallet, node_key, request)).await??;
+                    ensure!(response["id"] == 13 && response["error"]["code"] == ckb_rpc::RPCError::PoolRejectedMalformedTransaction as i64 && response["error"]["data"].as_str().is_some_and(|data| data.contains("outputs capacity")), "transaction was not rejected for excess capacity: {response}");
+                    let present = shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([invalid.hash()])).await.map_err(|e| anyhow::anyhow!("fetch rejected transaction: {e}"))?;
+                    ensure!(present.is_empty(), "rejected transaction entered the pool");
+                }
                 let json_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
                 let request = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"send_transaction", "params":[json_tx, "passthrough"]}).to_string();
                 let response = tokio::time::timeout(Duration::from_secs(10), call_remote_rpc(&wallet, node_key, request)).await??;
@@ -1661,6 +1674,7 @@ fn main() -> Result<()> {
             "mine-subscription",
             "mine-http",
             "mine-websocket",
+            "mine-reject",
             "fork",
             "fork-indexer",
             "fork-rich-indexer",
@@ -1702,6 +1716,7 @@ fn main() -> Result<()> {
                 | "mine-subscription"
                 | "mine-http"
                 | "mine-websocket"
+                | "mine-reject"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -1979,6 +1994,7 @@ fn main() -> Result<()> {
                 | "mine-subscription"
                 | "mine-http"
                 | "mine-websocket"
+                | "mine-reject"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -2000,6 +2016,7 @@ fn main() -> Result<()> {
         websocket_mode,
         http_available: Arc::clone(&http_available),
         http_verified: Arc::clone(&http_verified),
+        reject_first: fault == "mine-reject",
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -2056,6 +2073,7 @@ fn main() -> Result<()> {
                 | "mine-subscription"
                 | "mine-http"
                 | "mine-websocket"
+                | "mine-reject"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -2077,6 +2095,7 @@ fn main() -> Result<()> {
         websocket_mode: false,
         http_available: Arc::clone(&http_available),
         http_verified: Arc::clone(&http_verified),
+        reject_first: false,
     };
     drop(wallet);
     if http_check_mode {
