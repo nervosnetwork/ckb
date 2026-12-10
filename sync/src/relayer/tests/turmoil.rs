@@ -686,6 +686,7 @@ struct SyncNodeConfig {
     reconnect_transport: Option<SimulatedReconnect>,
     reannounce_after_reconnect: bool,
     controlled_blocks: bool,
+    controlled_tx_pool: bool,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -718,6 +719,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         mut reconnect_transport,
         reannounce_after_reconnect,
         controlled_blocks,
+        controlled_tx_pool,
     } = config;
     let node = if observe_tip { "follower" } else { "leader" };
     let record = |event: &dyn Fn() -> String| {
@@ -747,13 +749,13 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
     let controller = chain.chain_controller().clone();
     *scope.lock().unwrap() = Some(chain);
-    if controlled_blocks {
+    if !controlled_blocks || controlled_tx_pool {
+        pack.take_tx_pool_builder().start(network);
+    } else {
         assert!(
-            transaction.is_none(),
+            transaction.is_none() && extra_transaction.is_none(),
             "controlled chain fixture does not run a transaction pool"
         );
-    } else {
-        pack.take_tx_pool_builder().start(network);
     }
     for block in blocks {
         let controller = controller.clone();
@@ -810,7 +812,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         .insert(SupportProtocols::RelayV3.protocol_id(), "3".to_owned());
     relay_context.add_peer(relay_peer);
     sync.init(Arc::clone(&sync_protocol)).await;
-    if !controlled_blocks {
+    if !controlled_blocks || controlled_tx_pool {
         relay.init(Arc::clone(&relay_protocol)).await;
     }
     record(&|| "connected".into());
@@ -906,7 +908,27 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                     sync.received(Arc::clone(&sync_protocol), peer, bytes.into()).await;
                     if controlled_blocks {
                         while let Some(remote) = shared.take_ready_controlled_block() {
-                            let result = controller.blocking_process_block(Arc::clone(&remote.block));
+                            let started = tokio::time::Instant::now();
+                            let result = if controlled_tx_pool {
+                                let controller = controller.clone();
+                                let block = Arc::clone(&remote.block);
+                                let task = tokio::task::spawn_blocking(move || controller.blocking_process_block(block));
+                                // Keep this host runnable so its paused runtime can process
+                                // tx-pool requests without advancing the simulation tick.
+                                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                                while !task.is_finished() {
+                                    if std::time::Instant::now() >= deadline {
+                                        return Err(std::io::Error::other("controlled chain processing timed out"));
+                                    }
+                                    tokio::task::yield_now().await;
+                                }
+                                task.await.map_err(std::io::Error::other)?
+                            } else {
+                                controller.blocking_process_block(Arc::clone(&remote.block))
+                            };
+                            if tokio::time::Instant::now() != started {
+                                return Err(std::io::Error::other("virtual time advanced during controlled chain processing"));
+                            }
                             record(&|| format!("chain-processed number={} hash={} result={result:?}", remote.block.number(), remote.block.hash()));
                             (remote.verify_callback)(result);
                         }
@@ -1174,6 +1196,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 reconnect_transport: None,
                 reannounce_after_reconnect: false,
                 controlled_blocks: false,
+                controlled_tx_pool: false,
             },
         )
         .await;
@@ -1197,9 +1220,11 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
 fn controlled_block_sync_replays_across_processes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("blocks.trace");
-    let run = |seed: u64, lose_block: bool| {
+    let run = |seed: u64, lose_block: bool, relay_tx: bool| {
         let test = if lose_block {
             "two_simulated_nodes_retry_a_lost_block"
+        } else if relay_tx {
+            "two_simulated_nodes_relay_verified_transaction"
         } else {
             "two_simulated_nodes_sync_real_blocks"
         };
@@ -1214,6 +1239,10 @@ fn controlled_block_sync_replays_across_processes() {
             .env("CKB_DST_SEEDS", seed.to_string())
             .env("CKB_DST_TWO_NODE_TRACE", &path)
             .env("CKB_DST_CONTROLLED_BLOCKS", "1")
+            .env(
+                "CKB_DST_CONTROLLED_TX_POOL",
+                if relay_tx { "1" } else { "0" },
+            )
             .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
@@ -1239,9 +1268,9 @@ fn controlled_block_sync_replays_across_processes() {
         }
         std::fs::read_to_string(&path).unwrap()
     };
-    for lose_block in [false, true] {
+    for (lose_block, relay_tx) in [(false, false), (true, false), (false, true)] {
         for seed in [7, 19] {
-            let first = run(seed, lose_block);
+            let first = run(seed, lose_block, relay_tx);
             for expected in [
                 "follower outgoing protocol=100 kind=GetBlocks",
                 "leader outgoing protocol=100 kind=SendBlock",
@@ -1275,7 +1304,17 @@ fn controlled_block_sync_replays_across_processes() {
                     "missing block retry"
                 );
             }
-            let second = run(seed, lose_block);
+            if relay_tx {
+                for expected in [
+                    "leader outgoing protocol=101 kind=RelayTransactionHashes",
+                    "follower outgoing protocol=101 kind=GetRelayTransactions",
+                    "leader outgoing protocol=101 kind=RelayTransactions",
+                    "follower transaction-verified",
+                ] {
+                    assert!(first.contains(expected), "seed {seed}: missing {expected}");
+                }
+            }
+            let second = run(seed, lose_block, relay_tx);
             if first != second {
                 let a: Vec<_> = first.lines().collect();
                 let b: Vec<_> = second.lines().collect();
@@ -1285,7 +1324,7 @@ fn controlled_block_sync_replays_across_processes() {
                     .position(|(a, b)| a != b)
                     .unwrap_or(a.len().min(b.len()));
                 panic!(
-                    "controlled block trace differs: seed {seed}, loss={lose_block}, event {index}: {:?} vs {:?}",
+                    "controlled block trace differs: seed {seed}, loss={lose_block}, relay={relay_tx}, event {index}: {:?} vs {:?}",
                     a.get(index),
                     b.get(index)
                 );
@@ -1623,6 +1662,7 @@ fn run_seeded_two_nodes(
         reconnect_transport: None,
         reannounce_after_reconnect: drop_request && reconnect && !observe_tip,
         controlled_blocks: false,
+        controlled_tx_pool: false,
     };
     let mut leader = config(
         false,
@@ -1725,14 +1765,19 @@ fn run_seeded_two_nodes(
 fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: bool, seed: u64) {
     use ckb_store::ChainStore;
     let trace_path = std::env::var_os("CKB_DST_TWO_NODE_TRACE");
-    let controlled_blocks = std::env::var_os("CKB_DST_CONTROLLED_BLOCKS").is_some();
+    let controlled_blocks = std::env::var("CKB_DST_CONTROLLED_BLOCKS").as_deref() == Ok("1");
+    let controlled_tx_pool = std::env::var("CKB_DST_CONTROLLED_TX_POOL").as_deref() == Ok("1");
     assert!(
         !controlled_blocks || trace_path.is_some(),
         "controlled block fixture needs fixed epoch"
     );
     assert!(
-        !controlled_blocks || !relay_tx,
-        "controlled block fixture does not run a transaction pool"
+        !controlled_tx_pool || controlled_blocks,
+        "controlled pool requires controlled blocks"
+    );
+    assert!(
+        !controlled_blocks || controlled_tx_pool || !relay_tx,
+        "controlled block fixture needs a transaction pool for relay"
     );
     let trace = trace_path
         .as_ref()
@@ -1865,6 +1910,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 reconnect_transport: None,
                 reannounce_after_reconnect: false,
                 controlled_blocks,
+                controlled_tx_pool,
             },
         )
         .await?;
@@ -1904,6 +1950,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 reconnect_transport: None,
                 reannounce_after_reconnect: false,
                 controlled_blocks,
+                controlled_tx_pool,
             },
         )
         .await?;
@@ -2031,6 +2078,7 @@ fn resume_persisted_node(
         reconnect_transport: None,
         reannounce_after_reconnect: false,
         controlled_blocks: false,
+        controlled_tx_pool: false,
     };
     let follower = SyncNodeConfig {
         consensus,
@@ -2061,6 +2109,7 @@ fn resume_persisted_node(
         reconnect_transport: None,
         reannounce_after_reconnect: false,
         controlled_blocks: false,
+        controlled_tx_pool: false,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(19)
