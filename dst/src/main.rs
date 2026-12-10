@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ckb_app_config::{NetworkConfig, SupportProtocol};
+use ckb_app_config::{NetworkConfig, RpcConfig, RpcModule, SupportProtocol};
 use ckb_chain::ChainServiceScope;
 use ckb_dao::DaoCalculator;
 use ckb_network::{
@@ -337,6 +337,22 @@ async fn node(config: NodeConfig) -> Result<()> {
         *follower_sync.lock().unwrap() = Some(Arc::downgrade(&shared));
     }
     shared.use_simulation_clock(1_000);
+    let rpc_config = RpcConfig {
+        listen_address: "127.0.0.1:0".into(),
+        tcp_listen_address: None,
+        ws_listen_address: None,
+        max_request_body_size: 20_000_000,
+        threads: None,
+        rpc_batch_limit: Some(1000),
+        modules: vec![RpcModule::Chain],
+        reject_ill_transactions: true,
+        enable_deprecated_rpc: false,
+        extra_well_known_lock_scripts: vec![],
+        extra_well_known_type_scripts: vec![],
+    };
+    let rpc = ckb_rpc::ServiceBuilder::new(&rpc_config)
+        .enable_chain(shared.shared().clone())
+        .build();
     let mut sync = Synchronizer::new(controller.clone(), Arc::clone(&shared));
     sync.inline_blocking_for_simulation();
     let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
@@ -547,6 +563,15 @@ async fn node(config: NodeConfig) -> Result<()> {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
                     if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                        let response = rpc.handle_request(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"get_tip_header","params":[]}"#,
+                            None,
+                        ).await.context("missing RPC response")?;
+                        let response: serde_json::Value = serde_json::from_str(&response)?;
+                        let header: ckb_jsonrpc_types::HeaderView = serde_json::from_value(response["result"].clone())
+                            .context("invalid get_tip_header response")?;
+                        let expected: ckb_jsonrpc_types::HeaderView = shared.active_chain().tip_header().clone().into();
+                        ensure!(header == expected, "RPC tip differs from synchronized chain tip");
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
                             std::fs::write(marker, b"ready")?;
                             // A bounded real-time pause keeps the child alive for the supervisor

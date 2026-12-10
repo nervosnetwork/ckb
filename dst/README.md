@@ -53,3 +53,6 @@ thread, while the simulated watcher performs subsequent builds inline.
 Both nodes also start the real block assembler. Before connecting peers, the
 source obtains a block template and verifies that its parent matches the tip;
 the synchronous template request itself runs on a real blocking thread.
+After synchronization the follower calls the real Chain RPC handler and checks
+that `get_tip_header` returns the synchronized tip. This calls the JSON-RPC
+handler in process; it does not exercise the RPC server's network transport.

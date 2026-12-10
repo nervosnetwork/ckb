@@ -18,6 +18,7 @@ ckb-light-client-protocol-server.workspace = true
 ckb-jsonrpc-types.workspace = true
 ckb-network = { workspace = true, features = ["turmoil-transport"] }
 ckb-reward-calculator.workspace = true
+ckb-rpc.workspace = true
 ckb-shared = { workspace = true, features = ["simulation"] }
 ckb-store.workspace = true
 ckb-sync = { workspace = true, features = ["simulation"] }
@@ -25,6 +26,7 @@ ckb-systemtime = { workspace = true, features = ["simulation"] }
 ckb-test-chain-utils.workspace = true
 ckb-types.workspace = true
 ckb-verification-traits.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }
 turmoil = "=0.7.2"
