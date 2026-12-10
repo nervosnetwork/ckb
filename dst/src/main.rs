@@ -327,6 +327,7 @@ async fn follow_new_tip(
     verified: Arc<AtomicBool>,
     known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
     initial_height: u64,
+    transaction_hash: packed::Byte32,
 ) -> Result<()> {
     while !available.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -346,8 +347,22 @@ async fn follow_new_tip(
         .get("result")
         .context("missing subscription id")?
         .clone();
+    write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"subscribe\",\"params\":[\"new_transaction\"]}\n").await?;
+    line.clear();
+    read.read_line(&mut line).await?;
+    let reply: serde_json::Value = serde_json::from_str(&line)?;
+    ensure!(
+        reply["id"] == 10 && reply.get("error").is_none(),
+        "transaction subscription failed: {reply}"
+    );
+    let tx_subscription = reply
+        .get("result")
+        .context("missing transaction subscription id")?
+        .clone();
     ready.store(true, Ordering::Release);
-    let header = loop {
+    let mut header_hash = None;
+    let mut transaction_seen = false;
+    while header_hash.is_none() || !transaction_seen {
         line.clear();
         ensure!(
             read.read_line(&mut line).await? > 0,
@@ -358,39 +373,49 @@ async fn follow_new_tip(
             notification["method"] == "subscribe",
             "unexpected subscription notification: {notification}"
         );
-        ensure!(
-            notification["params"]["subscription"] == subscription,
-            "subscription id changed"
-        );
+        let id = &notification["params"]["subscription"];
         // Existing CKB notifications encode the JSON value as a string. Accept a
         // structured value too, so this test permits a wire-format fix.
         let result = &notification["params"]["result"];
-        let header: ckb_jsonrpc_types::HeaderView = if let Some(text) = result.as_str() {
+        let value: serde_json::Value = if let Some(text) = result.as_str() {
             serde_json::from_str(text)?
         } else {
-            serde_json::from_value(result.clone())?
+            result.clone()
         };
-        if header.inner.number.value() > initial_height {
-            break header;
+        if *id == subscription {
+            let header: ckb_jsonrpc_types::HeaderView = serde_json::from_value(value)?;
+            if header.inner.number.value() > initial_height {
+                header_hash = Some(header.hash.pack());
+            }
+        } else if *id == tx_subscription {
+            let entry: ckb_jsonrpc_types::PoolTransactionEntry = serde_json::from_value(value)?;
+            let expected: ckb_types::H256 = transaction_hash.unpack();
+            if entry.transaction.hash == expected {
+                transaction_seen = true;
+            }
+        } else {
+            anyhow::bail!("unknown subscription id: {notification}");
         }
-    };
-    let hash: packed::Byte32 = header.hash.pack();
+    }
+    let hash: packed::Byte32 = header_hash.expect("observed mined header");
     while !known_tips.lock().unwrap().contains(&hash) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let request = serde_json::json!({"jsonrpc":"2.0", "id":9, "method":"unsubscribe", "params":[subscription]});
-    write.write_all(request.to_string().as_bytes()).await?;
-    write.write_all(b"\n").await?;
-    loop {
-        line.clear();
-        ensure!(
-            read.read_line(&mut line).await? > 0,
-            "subscription closed before unsubscribe"
-        );
-        let response: serde_json::Value = serde_json::from_str(&line)?;
-        if response["id"] == 9 {
-            ensure!(response["result"] == true, "unsubscribe failed: {response}");
-            break;
+    for (id, subscription) in [(9, subscription), (11, tx_subscription)] {
+        let request = serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"unsubscribe", "params":[subscription]});
+        write.write_all(request.to_string().as_bytes()).await?;
+        write.write_all(b"\n").await?;
+        loop {
+            line.clear();
+            ensure!(
+                read.read_line(&mut line).await? > 0,
+                "subscription closed before unsubscribe"
+            );
+            let response: serde_json::Value = serde_json::from_str(&line)?;
+            if response["id"] == id {
+                ensure!(response["result"] == true, "unsubscribe failed: {response}");
+                break;
+            }
         }
     }
     verified.store(true, Ordering::Release);
@@ -1080,7 +1105,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 }
                 let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
             }
-            _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
+            _ = chain_ready.changed(), if leader && !submitted && subscription_ready.load(Ordering::Acquire) && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
                 let tx = transaction.as_ref().expect("relay transaction");
                 let json_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
                 let request = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"send_transaction", "params":[json_tx, "passthrough"]}).to_string();
@@ -1621,6 +1646,7 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|tx| format!("{:#x}", tx.hash()))
         .unwrap_or_else(|| "none".into());
+    let subscription_transaction = transaction.as_ref().map(TransactionView::hash);
     let leader_scope = Arc::new(Mutex::new(None));
     let follower_scope = Arc::new(Mutex::new(None));
     let backup_scope = Arc::new(Mutex::new(None));
@@ -1840,8 +1866,9 @@ fn main() -> Result<()> {
         let ready = Arc::clone(&subscription_ready);
         let verified = Arc::clone(&subscription_verified);
         let tips = Arc::clone(&known_tips);
+        let tx = subscription_transaction.context("subscription transaction missing")?;
         sim.client("rpc-subscriber", async move {
-            follow_new_tip(available, ready, verified, tips, initial_height)
+            follow_new_tip(available, ready, verified, tips, initial_height, tx)
                 .await
                 .map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })?;
             Ok(())
