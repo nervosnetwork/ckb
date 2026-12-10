@@ -12,6 +12,9 @@ the runner requires the block request timestamp to advance before releasing the
 link and completing synchronization.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
+Use `multi-peer` to connect the follower to two equivalent source nodes, remove
+the primary connection and suppress its redial, then complete the workload
+with the backup peer. With `relay`, the transaction is submitted after failover.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes.
 Use `dial-failure` to fail the first outbound attempt and require a later retry

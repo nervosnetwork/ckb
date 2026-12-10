@@ -226,6 +226,7 @@ impl ckb_network::CKBProtocolHandler for LightClientProbe {
     }
 }
 
+#[derive(Clone)]
 struct NodeConfig {
     consensus: ckb_chain_spec::consensus::Consensus,
     blocks: Vec<BlockView>,
@@ -234,13 +235,17 @@ struct NodeConfig {
     transaction: Option<TransactionView>,
     ready: tokio::sync::watch::Sender<bool>,
     chain_ready: tokio::sync::watch::Receiver<bool>,
-    dial_addr: Option<ckb_network::multiaddr::Multiaddr>,
+    dial_addrs: Vec<ckb_network::multiaddr::Multiaddr>,
+    node_key: u8,
+    primary_peer: ckb_network::PeerId,
+    block_primary: Arc<AtomicBool>,
     reconnect: bool,
     fail_first_dial: bool,
     dial_failed: Arc<AtomicBool>,
     fault_done: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     leader_network: NetworkHandle,
+    follower_network: NetworkHandle,
     follower_sync: SyncHandle,
     time_messages: Arc<AtomicUsize>,
     light_replies: Arc<AtomicUsize>,
@@ -262,13 +267,17 @@ async fn node(config: NodeConfig) -> Result<()> {
         transaction,
         ready,
         mut chain_ready,
-        dial_addr,
+        dial_addrs,
+        node_key,
+        primary_peer,
+        block_primary,
         reconnect,
         fail_first_dial,
         dial_failed,
         fault_done,
         connections,
         leader_network,
+        follower_network,
         follower_sync,
         time_messages,
         light_replies,
@@ -332,27 +341,23 @@ async fn node(config: NodeConfig) -> Result<()> {
     sync.inline_blocking_for_simulation();
     let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
     let dir = tempfile::tempdir()?;
-    ckb_app_config::write_secret_to_file(
-        &[if leader { 1 } else { 2 }; 32],
-        dir.path().join("secret_key"),
-    )?;
+    ckb_app_config::write_secret_to_file(&[node_key; 32], dir.path().join("secret_key"))?;
     let state = Arc::new(
         NetworkState::from_config(NetworkConfig {
             path: dir.path().to_path_buf(),
             max_peers: 19,
             max_outbound_peers: 5,
             support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
-            connect_outbound_interval_secs: if dial_addr.is_some() { 1 } else { 0 },
-            whitelist_peers: dial_addr.iter().cloned().collect(),
+            connect_outbound_interval_secs: if dial_addrs.is_empty() { 0 } else { 1 },
+            whitelist_peers: dial_addrs.clone(),
             ping_interval_secs: 1,
             ping_timeout_secs: 60,
             ..Default::default()
         })
         .map_err(|e| anyhow::anyhow!("network initialization: {e:?}"))?,
     );
-    let mut dial_requests = dial_addr
-        .as_ref()
-        .map(|_| ckb_network::simulation::dial_requests(&state));
+    let mut dial_requests =
+        (!dial_addrs.is_empty()).then(|| ckb_network::simulation::dial_requests(&state));
     let light: Box<dyn ckb_network::CKBProtocolHandler + Send> = if leader {
         Box::new(ckb_light_client_protocol_server::LightClientProtocol::new(
             shared.shared().clone(),
@@ -421,8 +426,10 @@ async fn node(config: NodeConfig) -> Result<()> {
         TransportType::Tcp,
     );
     let (network, control, service_task) = service.start_simulation();
-    if leader {
+    if node_key == 1 {
         *leader_network.lock().unwrap() = Some((Arc::clone(&state), control.clone()));
+    } else if !leader {
+        *follower_network.lock().unwrap() = Some((Arc::clone(&state), control.clone()));
     }
     pack.take_tx_pool_builder().start(network);
     let listener = if leader {
@@ -508,6 +515,10 @@ async fn node(config: NodeConfig) -> Result<()> {
                 result?;
             }
             Some((addr, target)) = async { dial_requests.as_mut().unwrap().recv().await }, if dial_requests.is_some() => {
+                if block_primary.load(Ordering::Relaxed) && ckb_network::extract_peer_id(&addr).as_ref() == Some(&primary_peer) {
+                    state.simulation_dial_failed(&addr);
+                    continue;
+                }
                 if fail_first_dial && !dial_failed.swap(true, Ordering::Relaxed) {
                     state.simulation_dial_failed(&addr);
                     continue;
@@ -653,13 +664,14 @@ fn main() -> Result<()> {
             "hold-connected",
             "hold-block",
             "fork",
+            "multi-peer",
             "reconnect",
             "dial-failure",
             "restart",
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, fork, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -675,7 +687,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash") {
         let dir = tempfile::tempdir()?;
@@ -750,6 +762,7 @@ fn main() -> Result<()> {
     };
     let leader_scope = Arc::new(Mutex::new(None));
     let follower_scope = Arc::new(Mutex::new(None));
+    let backup_scope = Arc::new(Mutex::new(None));
     let (finished, stopped) = tokio::sync::watch::channel(false);
     let (ready, chain_ready) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
@@ -759,9 +772,11 @@ fn main() -> Result<()> {
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
     let fault_done = Arc::new(AtomicBool::new(
-        fault != "hold-connected" && fault != "hold-block",
+        fault != "hold-connected" && fault != "hold-block" && fault != "multi-peer",
     ));
     let leader_network = Arc::new(Mutex::new(None));
+    let follower_network = Arc::new(Mutex::new(None));
+    let block_primary = Arc::new(AtomicBool::new(false));
     let follower_sync = Arc::new(Mutex::new(None));
     let time_messages = Arc::new(AtomicUsize::new(0));
     let light_replies = Arc::new(AtomicUsize::new(0));
@@ -780,6 +795,14 @@ fn main() -> Result<()> {
     leader_addr.push(ckb_network::multiaddr::Protocol::P2P(
         std::borrow::Cow::Owned(identity.as_bytes().to_vec()),
     ));
+    let backup_identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([3; 32])
+        .map_err(|e| anyhow::anyhow!("backup identity: {e}"))?
+        .peer_id();
+    let backup_ip = sim.lookup("backup");
+    let mut backup_addr = socketaddr_to_multiaddr(std::net::SocketAddr::new(backup_ip, 7891));
+    backup_addr.push(ckb_network::multiaddr::Protocol::P2P(
+        std::borrow::Cow::Owned(backup_identity.as_bytes().to_vec()),
+    ));
     let leader = NodeConfig {
         consensus: consensus.clone(),
         blocks,
@@ -788,13 +811,17 @@ fn main() -> Result<()> {
         transaction: transaction.clone(),
         ready: ready.clone(),
         chain_ready: chain_ready.clone(),
-        dial_addr: None,
+        dial_addrs: vec![],
+        node_key: 1,
+        primary_peer: identity.clone(),
+        block_primary: Arc::clone(&block_primary),
         reconnect: fault == "reconnect",
         fail_first_dial: false,
         dial_failed: Arc::clone(&dial_failed),
         fault_done: Arc::clone(&fault_done),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
+        follower_network: Arc::clone(&follower_network),
         follower_sync: Arc::clone(&follower_sync),
         time_messages: Arc::clone(&time_messages),
         light_replies: Arc::clone(&light_replies),
@@ -806,6 +833,14 @@ fn main() -> Result<()> {
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
     };
+    let backup = if fault == "multi-peer" {
+        let mut backup = leader.clone();
+        backup.node_key = 3;
+        backup.scope = Arc::clone(&backup_scope);
+        Some(backup)
+    } else {
+        None
+    };
     let follower = NodeConfig {
         consensus,
         blocks: follower_blocks,
@@ -814,13 +849,21 @@ fn main() -> Result<()> {
         transaction,
         ready,
         chain_ready,
-        dial_addr: Some(leader_addr),
+        dial_addrs: if backup.is_some() {
+            vec![leader_addr, backup_addr]
+        } else {
+            vec![leader_addr]
+        },
+        node_key: 2,
+        primary_peer: identity.clone(),
+        block_primary: Arc::clone(&block_primary),
         reconnect: fault == "reconnect",
         fail_first_dial: fault == "dial-failure",
         dial_failed: Arc::clone(&dial_failed),
         fault_done: Arc::clone(&fault_done),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
+        follower_network: Arc::clone(&follower_network),
         follower_sync: Arc::clone(&follower_sync),
         time_messages,
         light_replies,
@@ -933,12 +976,87 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
+    if fault == "multi-peer" {
+        let follower_network = Arc::clone(&follower_network);
+        let leader_network = Arc::clone(&leader_network);
+        let block_primary = Arc::clone(&block_primary);
+        let fault_done = Arc::clone(&fault_done);
+        let primary = identity.clone();
+        let backup = backup_identity.clone();
+        sim.client("fault", async move {
+            loop {
+                let ready = follower_network
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(state, _)| {
+                        state.with_peer_registry(|registry| {
+                            [&primary, &backup].into_iter().all(|id| {
+                                registry
+                                    .get_key_by_peer_id(id)
+                                    .and_then(|key| registry.peers().get(&key))
+                                    .is_some_and(|peer| {
+                                        peer.identify_info.is_some()
+                                            && peer
+                                                .protocols
+                                                .contains_key(&SupportProtocols::Sync.protocol_id())
+                                            && peer.protocols.contains_key(
+                                                &SupportProtocols::RelayV3.protocol_id(),
+                                            )
+                                    })
+                            })
+                        })
+                    });
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            block_primary.store(true, Ordering::Relaxed);
+            let (state, control) = leader_network
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("primary network started");
+            let peer = state
+                .with_peer_registry(|registry| registry.peers().keys().next().copied())
+                .expect("primary connection");
+            control.disconnect(peer).await?;
+            loop {
+                let failed_over =
+                    follower_network
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|(state, _)| {
+                            state.with_peer_registry(|registry| {
+                                registry.get_key_by_peer_id(&primary).is_none()
+                                    && registry.get_key_by_peer_id(&backup).is_some()
+                            })
+                        });
+                if failed_over {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            fault_done.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+    }
     sim.client("leader", async move {
         node(leader)
             .await
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
     });
+    if let Some(backup) = backup {
+        sim.client("backup", async move {
+            node(backup)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            Ok(())
+        });
+    }
     sim.client("follower", async move {
         node(follower)
             .await
@@ -954,6 +1072,7 @@ fn main() -> Result<()> {
     drop(sim);
     drop(leader_scope.lock().unwrap().take());
     drop(follower_scope.lock().unwrap().take());
+    drop(backup_scope.lock().unwrap().take());
     result.map_err(|e| anyhow::anyhow!("simulation failed: {e}"))?;
     ensure!(*observer.borrow(), "follower did not reach the target tip");
     if fault == "dial-failure" {

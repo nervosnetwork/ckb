@@ -4,13 +4,14 @@ use std::{
 };
 
 #[test]
-fn standalone_runner_synchronizes_two_nodes() {
+fn standalone_runner_exercises_node_scenarios() {
     run_case("3", "none", "sync");
     run_case("3", "hold", "sync");
     run_case("12", "hold", "relay");
     run_case("12", "hold-connected", "relay");
     run_case("12", "hold-block", "relay");
     run_case("12", "fork", "relay");
+    run_case("12", "multi-peer", "relay");
     run_case("12", "reconnect", "relay");
     run_case("12", "dial-failure", "relay");
     run_case("12", "restart", "relay");
