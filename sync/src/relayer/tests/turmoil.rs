@@ -610,6 +610,43 @@ fn trace_message_kind(id: ProtocolId, bytes: &[u8]) -> String {
     }
 }
 
+struct FramedConnection {
+    writer: tokio::io::WriteHalf<TcpStream>,
+    incoming: tokio::sync::mpsc::Receiver<std::io::Result<(ProtocolId, Vec<u8>)>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl FramedConnection {
+    fn new(socket: TcpStream) -> Self {
+        let (mut reader, writer) = tokio::io::split(socket);
+        let (inbound, incoming) = tokio::sync::mpsc::channel(64);
+        let reader = tokio::spawn(async move {
+            loop {
+                let frame = read_frame(&mut reader).await;
+                let failed = frame.is_err();
+                if inbound.send(frame).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            writer,
+            incoming,
+            reader,
+        }
+    }
+
+    async fn close(self) {
+        self.reader.abort();
+        let _ = self.reader.await;
+    }
+}
+
+enum SimulatedReconnect {
+    Listen(TcpListener),
+    Dial,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SimulatedSessionEvent {
     Idle,
@@ -646,6 +683,7 @@ struct SyncNodeConfig {
         tokio::sync::watch::Receiver<SimulatedSessionEvent>,
         tokio::sync::mpsc::UnboundedSender<()>,
     )>,
+    reconnect_transport: Option<SimulatedReconnect>,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -675,6 +713,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         hold_completion,
         drop_relay_request,
         mut session_events,
+        mut reconnect_transport,
     } = config;
     let node = if observe_tip { "follower" } else { "leader" };
     let record = |event: &dyn Fn() -> String| {
@@ -766,17 +805,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     let mut timers = SimulationTimers::default();
     timers.update(&sync_context);
     timers.update(&relay_context);
-    let (mut reader, mut writer) = tokio::io::split(socket);
-    let (inbound, mut incoming) = tokio::sync::mpsc::channel(64);
-    let reader_task = tokio::spawn(async move {
-        loop {
-            let frame = read_frame(&mut reader).await;
-            let failed = frame.is_err();
-            if inbound.send(frame).await.is_err() || failed {
-                break;
-            }
-        }
-    });
+    let mut connection = Some(FramedConnection::new(socket));
     let mut transaction_sent = false;
     let mut transaction_observed = false;
     let mut transaction_retained = false;
@@ -800,6 +829,8 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             } => {
                 match event {
                     Some(SimulatedSessionEvent::Disconnect) if session_connected => {
+                        connection.take().expect("connected stream").close().await;
+                        record(&|| "transport-disconnected".into());
                         record(&|| format!("session-disconnected peer={}", peer.value()));
                         relay.disconnected(Arc::clone(&relay_protocol), peer).await;
                         sync.disconnected(Arc::clone(&sync_protocol), peer).await;
@@ -808,6 +839,12 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         session_connected = false;
                     }
                     Some(SimulatedSessionEvent::Reconnect) if !session_connected => {
+                        let socket = match reconnect_transport.as_mut().expect("reconnect transport") {
+                            SimulatedReconnect::Listen(listener) => listener.accept().await?.0,
+                            SimulatedReconnect::Dial => TcpStream::connect(("leader", 2345)).await?,
+                        };
+                        connection = Some(FramedConnection::new(socket));
+                        record(&|| "transport-reconnected".into());
                         peer = PeerIndex::from(1);
                         let mut sync_peer = simulated_peer(peer);
                         sync_peer.protocols.insert(SupportProtocols::Sync.protocol_id(), "3".into());
@@ -832,7 +869,12 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 shared.shared().tx_pool_controller().notify_txs_async(transactions).await.unwrap();
                 transaction_sent = true;
             }
-            frame = incoming.recv() => {
+            frame = async {
+                match &mut connection {
+                    Some(connection) => connection.incoming.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let (id, bytes) = frame.expect("reader stopped")?;
                 if !session_connected { return Err(std::io::Error::other("frame arrived while disconnected")); }
                 record(&|| format!("incoming protocol={} kind={} len={} hash={:?}", id.value(), trace_message_kind(id, &bytes), bytes.len(), ckb_hash::blake2b_256(&bytes)));
@@ -897,7 +939,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         continue;
                     }
                 }
-                write_frame(&mut writer, id, &bytes).await?;
+                write_frame(&mut connection.as_mut().expect("connected stream").writer, id, &bytes).await?;
             }
         }
         if drop_relay_request && !request_expired && turmoil::elapsed() >= Duration::from_secs(32)
@@ -941,8 +983,9 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     }
     Ok::<(), std::io::Error>(())
     }.await;
-    reader_task.abort();
-    let _ = reader_task.await;
+    if let Some(connection) = connection.take() {
+        connection.close().await;
+    }
     if session_connected {
         record(&|| "disconnected".into());
         relay.disconnected(relay_protocol, peer).await;
@@ -1086,6 +1129,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 hold_completion: false,
                 drop_relay_request: false,
                 session_events: None,
+                reconnect_transport: None,
             },
         )
         .await;
@@ -1250,7 +1294,18 @@ fn seeded_two_nodes_replay_across_processes() {
                     let connected = first
                         .find(&format!("{node} session-reconnected peer=1"))
                         .expect("new session connected");
-                    assert!(verified < disconnected && disconnected < connected);
+                    let transport_closed = first
+                        .find(&format!("{node} transport-disconnected"))
+                        .expect("old stream closed");
+                    let transport_opened = first
+                        .find(&format!("{node} transport-reconnected"))
+                        .expect("new stream connected");
+                    assert!(
+                        verified < transport_closed
+                            && transport_closed < disconnected
+                            && disconnected < transport_opened
+                            && transport_opened < connected
+                    );
                     last_connected = last_connected.max(connected);
                 }
                 let after_reconnect = &first[last_connected..];
@@ -1397,6 +1452,7 @@ fn run_seeded_two_nodes(
         hold_completion: true,
         drop_relay_request: drop_request && observe_tip,
         session_events: None,
+        reconnect_transport: None,
     };
     let mut leader = config(
         false,
@@ -1425,12 +1481,18 @@ fn run_seeded_two_nodes(
     sim.client("leader", async move {
         let listener = TcpListener::bind("0.0.0.0:2345").await?;
         let (socket, _) = listener.accept().await?;
+        if reconnect {
+            leader.reconnect_transport = Some(SimulatedReconnect::Listen(listener));
+        }
         drive_real_sync_node(socket, leader).await?;
         Ok(())
     });
     sim.client("follower", async move {
         tokio::time::sleep(Duration::from_millis(10)).await;
         let socket = TcpStream::connect(("leader", 2345)).await?;
+        if reconnect {
+            follower.reconnect_transport = Some(SimulatedReconnect::Dial);
+        }
         drive_real_sync_node(socket, follower).await?;
         Ok(())
     });
@@ -1621,6 +1683,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 hold_completion: false,
                 drop_relay_request: false,
                 session_events: None,
+                reconnect_transport: None,
             },
         )
         .await?;
@@ -1657,6 +1720,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 hold_completion: false,
                 drop_relay_request: false,
                 session_events: None,
+                reconnect_transport: None,
             },
         )
         .await?;
@@ -1781,6 +1845,7 @@ fn resume_persisted_node(
         hold_completion: false,
         drop_relay_request: false,
         session_events: None,
+        reconnect_transport: None,
     };
     let follower = SyncNodeConfig {
         consensus,
@@ -1808,6 +1873,7 @@ fn resume_persisted_node(
         hold_completion: false,
         drop_relay_request: false,
         session_events: None,
+        reconnect_transport: None,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(19)

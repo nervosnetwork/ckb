@@ -198,8 +198,9 @@ to remain unavailable. This is application-message loss, not TCP packet loss.
 A further variant sends disconnect callbacks to both nodes, then reconnects their
 existing protocol state with a new session ID. It checks that the verified
 transaction remains in the follower's pool and both sides exchange GetHeaders
-after reconnecting. The test adapter reuses the socket while modeling the session
-callbacks; it does not exercise a real socket or Tentacle reconnection.
+after reconnecting. The test adapter closes the old simulated TCP stream and
+opens a new one, then models the session callbacks; it does not exercise Tentacle
+handshake or its real reconnection lifecycle.
 These cases do not reproduce a live chain worker's scheduling or Tentacle behavior.
 
 Starting from independent chain states, the follower downloads and verifies three blocks. A
