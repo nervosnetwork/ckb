@@ -79,25 +79,41 @@ mod rpc_adapter_tests {
     }
 }
 
-async fn call_local_rpc(
-    rpc: Arc<ckb_rpc::IoHandler>,
+type WalletRequest = (
+    u8,
+    String,
+    tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
+);
+
+async fn call_remote_rpc(
+    sender: &tokio::sync::mpsc::Sender<WalletRequest>,
+    node: u8,
     request: String,
 ) -> Result<serde_json::Value> {
-    let listener = turmoil::net::TcpListener::bind("127.0.0.1:8115").await?;
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await?;
-        let handler = simulation_rpc_handler(&rpc);
-        ckb_rpc::RpcServer::serve_simulation_connection(&handler, stream).await?;
-        Ok::<_, anyhow::Error>(())
-    });
-    let stream = turmoil::net::TcpStream::connect("127.0.0.1:8115").await?;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    sender
+        .send((node, request, reply))
+        .await
+        .map_err(|_| anyhow::anyhow!("RPC wallet stopped"))?;
+    response
+        .await
+        .context("RPC wallet dropped response")?
+        .map_err(anyhow::Error::msg)
+}
+
+async fn wallet_request(node: u8, request: String) -> Result<serde_json::Value> {
+    let address = match node {
+        1 => "leader:8115",
+        3 => "backup:8115",
+        _ => anyhow::bail!("unsupported RPC wallet target {node}"),
+    };
+    let stream = turmoil::net::TcpStream::connect(address).await?;
     let (read, mut write) = tokio::io::split(stream);
     write.write_all(request.as_bytes()).await?;
     write.write_all(b"\n").await?;
     write.shutdown().await?;
     let mut response = String::new();
     BufReader::new(read).read_line(&mut response).await?;
-    server.await??;
     serde_json::from_str(&response).context("invalid RPC response")
 }
 
@@ -406,6 +422,7 @@ struct NodeConfig {
     mine_gate: Arc<AtomicBool>,
     known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
     rpc_target: Arc<Mutex<packed::Byte32>>,
+    wallet: tokio::sync::mpsc::Sender<WalletRequest>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -450,6 +467,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         mine_gate,
         known_tips,
         rpc_target,
+        wallet,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -623,6 +641,20 @@ async fn node(config: NodeConfig) -> Result<()> {
             )
             .build(),
     );
+    let rpc_server = if leader {
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:8115").await?;
+        let handler = Arc::new(simulation_rpc_handler(&rpc));
+        Some(tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let _ = ckb_rpc::RpcServer::serve_simulation_connection(&handler, stream).await;
+                });
+            }
+        }))
+    } else {
+        None
+    };
     if node_key == 1 {
         *leader_network.lock().unwrap() = Some((Arc::clone(&state), control.clone()));
     } else if !leader {
@@ -728,7 +760,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 let tx = transaction.as_ref().expect("relay transaction");
                 let json_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
                 let request = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"send_transaction", "params":[json_tx, "passthrough"]}).to_string();
-                let response = tokio::time::timeout(Duration::from_secs(10), call_local_rpc(Arc::clone(&rpc), request)).await??;
+                let response = tokio::time::timeout(Duration::from_secs(10), call_remote_rpc(&wallet, node_key, request)).await??;
                 let submitted_hash: ckb_types::H256 = serde_json::from_value(response["result"].clone())
                     .with_context(|| format!("send_transaction rejected transaction: {response}"))?;
                 let expected_hash: ckb_types::H256 = tx.hash().unpack();
@@ -769,7 +801,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                             let block = Arc::new(packed.as_advanced_builder().timestamp(timestamp).build());
                             let json_block: ckb_jsonrpc_types::Block = block.data().into();
                             let request = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"submit_block", "params":["0", json_block]}).to_string();
-                            let response = tokio::time::timeout(Duration::from_secs(10), call_local_rpc(Arc::clone(&rpc), request)).await??;
+                            let response = tokio::time::timeout(Duration::from_secs(10), call_remote_rpc(&wallet, node_key, request)).await??;
                             let submitted: ckb_types::H256 = serde_json::from_value(response["result"].clone())
                                 .with_context(|| format!("submit_block rejected candidate: {response}"))?;
                             let expected: ckb_types::H256 = block.hash().unpack();
@@ -830,6 +862,9 @@ async fn node(config: NodeConfig) -> Result<()> {
                 }
             }
         }
+    }
+    if let Some(task) = rpc_server {
+        task.abort();
     }
     control
         .shutdown()
@@ -1048,6 +1083,7 @@ fn main() -> Result<()> {
     let backup_scope = Arc::new(Mutex::new(None));
     let (finished, stopped) = tokio::sync::watch::channel(false);
     let (ready, chain_ready) = tokio::sync::watch::channel(false);
+    let (wallet, mut wallet_requests) = tokio::sync::mpsc::channel::<WalletRequest>(8);
     let observer = stopped.clone();
     let fault_observer = stopped.clone();
     let connected_fault_observer = stopped.clone();
@@ -1147,6 +1183,7 @@ fn main() -> Result<()> {
         mine_gate: Arc::clone(&mine_gate),
         known_tips: Arc::clone(&known_tips),
         rpc_target: Arc::clone(&rpc_target),
+        wallet: wallet.clone(),
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -1201,7 +1238,18 @@ fn main() -> Result<()> {
         mine_gate: Arc::clone(&mine_gate),
         known_tips: Arc::clone(&known_tips),
         rpc_target: Arc::clone(&rpc_target),
+        wallet: wallet.clone(),
     };
+    drop(wallet);
+    sim.client("rpc-wallet", async move {
+        while let Some((node, request, reply)) = wallet_requests.recv().await {
+            let result = wallet_request(node, request)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = reply.send(result);
+        }
+        Ok(())
+    });
     if fault == "hold" {
         sim.client("fault", async move {
             turmoil::hold("leader", "follower");
