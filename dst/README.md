@@ -32,6 +32,10 @@ outbound service to reconnect, then continue transaction commitment.
 Use `mine-wallet-hold` to hold the wallet-to-node link after transaction
 submission is written, release it after two virtual seconds, and complete the
 relay and mining workload.
+Use `mine-crash` to kill the simulation process after the follower commits the
+transaction, then open the same database in a new process and check the saved
+tip and committed transaction. The recovery check does not restart networking
+or simulate power loss or disk failures.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

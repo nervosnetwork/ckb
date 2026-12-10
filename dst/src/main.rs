@@ -875,7 +875,11 @@ async fn node(config: NodeConfig) -> Result<()> {
                         }
                         tokio::time::timeout(Duration::from_secs(10), serve_simulated_rpc(Arc::clone(&rpc), Arc::clone(&rpc_ready), Arc::clone(&rpc_verified))).await??;
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
-                            std::fs::write(marker, b"ready")?;
+                            let tx = transaction.as_ref().map(|tx| format!("{:#x}", tx.hash()));
+                            let marker = std::path::PathBuf::from(marker);
+                            let temporary = marker.with_extension("tmp");
+                            std::fs::write(&temporary, serde_json::to_vec(&serde_json::json!({"tip": format!("{tip:#x}"), "tx": tx}))?)?;
+                            std::fs::rename(temporary, marker)?;
                             // A bounded real-time pause keeps the child alive for the supervisor
                             // to kill at this checkpoint, even if the supervisor disappears.
                             std::thread::sleep(Duration::from_secs(10));
@@ -906,13 +910,14 @@ fn run_restart_stage(
     db: &std::path::Path,
     previous_height: Option<u64>,
     crash_marker: Option<&std::path::Path>,
+    scenario: &str,
 ) -> Result<()> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
         .args([
             seed.to_string(),
             height.to_string(),
-            "none".into(),
+            scenario.into(),
             workload.into(),
         ])
         .env("CKB_DST_INTERNAL_DB", db)
@@ -967,7 +972,83 @@ fn run_restart_stage(
     Ok(())
 }
 
+fn verify_mined_recovery(marker: &std::path::Path) -> Result<()> {
+    let checkpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(marker)?)?;
+    let expected_tip: ckb_types::H256 = serde_json::from_value(checkpoint["tip"].clone())?;
+    let expected_tx: ckb_types::H256 = serde_json::from_value(checkpoint["tx"].clone())?;
+    let db = std::env::var_os("CKB_DST_INTERNAL_DB").context("missing recovery database")?;
+    let db = std::path::PathBuf::from(db);
+    let config = ckb_app_config::DBConfig {
+        path: db.clone(),
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let _guard = runtime.enter();
+    let handle = ckb_async_runtime::Handle::new(runtime.handle().clone(), None);
+    let (shared, pack) = SharedBuilder::new(
+        "ckb",
+        &db,
+        &config,
+        None,
+        handle,
+        always_success_consensus(),
+    )
+    .map_err(|e| anyhow::anyhow!("recovery database initialization: {e:?}"))?
+    .build()
+    .map_err(|e| anyhow::anyhow!("recovery shared initialization: {e:?}"))?;
+    let tip: ckb_types::H256 = shared.snapshot().tip_header().hash().unpack();
+    ensure!(
+        tip == expected_tip,
+        "recovered tip differs from committed checkpoint"
+    );
+    let tx_hash: packed::Byte32 = expected_tx.pack();
+    let (transaction, block_hash) = shared
+        .store()
+        .get_transaction(&tx_hash)
+        .context("committed transaction missing after recovery")?;
+    ensure!(
+        transaction.hash() == tx_hash && block_hash == expected_tip.pack(),
+        "recovered transaction has an unexpected block"
+    );
+    drop(pack);
+    drop(shared);
+    Ok(())
+}
+
+fn run_mined_recovery(db: &std::path::Path, marker: &std::path::Path) -> Result<()> {
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .env("CKB_DST_INTERNAL_DB", db)
+        .env("CKB_DST_VERIFY_MINED", marker)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while child.try_wait()?.is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output()?;
+            anyhow::bail!(
+                "mined recovery timed out: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "mined recovery failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if let Some(marker) = std::env::var_os("CKB_DST_VERIFY_MINED") {
+        return verify_mined_recovery(std::path::Path::new(&marker));
+    }
     let mut args = std::env::args().skip(1);
     let seed: u64 = args
         .next()
@@ -998,6 +1079,7 @@ fn main() -> Result<()> {
             "mine-hold",
             "mine-reconnect",
             "mine-wallet-hold",
+            "mine-crash",
             "fork",
             "multi-peer",
             "reconnect",
@@ -1006,7 +1088,7 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, mine-wallet-hold, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, mine-wallet-hold, mine-crash, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -1019,7 +1101,7 @@ fn main() -> Result<()> {
     ensure!(
         !matches!(
             fault.as_str(),
-            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold"
+            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold" | "mine-crash"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -1029,9 +1111,9 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|mine-wallet-hold|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|mine-wallet-hold|mine-crash|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
-    if matches!(fault.as_str(), "restart" | "crash") {
+    if matches!(fault.as_str(), "restart" | "crash" | "mine-crash") {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("follower");
         let marker = dir.path().join("crash-checkpoint");
@@ -1041,8 +1123,20 @@ fn main() -> Result<()> {
             &workload,
             &db,
             None,
-            (fault == "crash").then_some(marker.as_path()),
+            (fault != "restart").then_some(marker.as_path()),
+            if fault == "mine-crash" {
+                "mine"
+            } else {
+                "none"
+            },
         )?;
+        if fault == "mine-crash" {
+            run_mined_recovery(&db, &marker)?;
+            println!(
+                "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
+            );
+            return Ok(());
+        }
         run_restart_stage(
             seed.wrapping_add(1),
             height + 1,
@@ -1050,6 +1144,7 @@ fn main() -> Result<()> {
             &db,
             Some(height),
             None,
+            "none",
         )?;
         println!(
             "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"

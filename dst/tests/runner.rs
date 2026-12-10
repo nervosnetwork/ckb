@@ -14,6 +14,7 @@ fn standalone_runner_exercises_node_scenarios() {
     run_case("12", "mine", "relay");
     run_case("12", "mine-hold", "relay");
     run_case("12", "mine-wallet-hold", "relay");
+    run_case("12", "mine-crash", "relay");
     let mined_first = run_case("12", "mine-reconnect", "relay");
     let mined_second = run_case("12", "mine-reconnect", "relay");
     assert_eq!(
