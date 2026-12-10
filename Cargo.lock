@@ -972,6 +972,7 @@ name = "ckb-dst"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum 0.8.9",
  "ckb-app-config",
  "ckb-async-runtime",
  "ckb-block-filter",

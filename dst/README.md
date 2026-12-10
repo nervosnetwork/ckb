@@ -56,6 +56,9 @@ TCP, checks both notifications and unsubscribes. The client accepts both the exi
 JSON-string payload and a structured payload; the existing double encoding is
 tracked in `CODE_AUDIT.md`. Subscription IDs use randomness outside this runner's
 seed and are not part of its compared outcome fingerprints.
+`mine-http` runs the production Axum HTTP RPC router on a Turmoil listener and
+queries the source chain tip from a separate simulated client. WebSocket remains
+outside this scenario.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

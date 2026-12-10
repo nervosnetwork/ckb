@@ -100,33 +100,7 @@ impl RpcServer {
         handler: Handle,
         enable_websocket: bool,
     ) -> Result<SocketAddr, AnyError> {
-        let stream_config = StreamServerConfig::default()
-            .with_keep_alive(true)
-            .with_pipeline_size(4)
-            .with_shutdown(async move {
-                new_tokio_exit_rx().cancelled().await;
-            });
-
-        // HTTP and WS server.
-        let post_router = post(handle_jsonrpc::<Option<Session>>);
-        let get_router = if enable_websocket {
-            get(handle_jsonrpc_ws::<Option<Session>>)
-        } else {
-            get(get_error_handler)
-        };
-        let method_router = post_router.merge(get_router);
-
-        let app = Router::new()
-            .route("/", method_router.clone())
-            .route("/{*path}", method_router)
-            .route("/ping", get(ping_handler))
-            .layer(Extension(Arc::clone(rpc)))
-            .layer(CorsLayer::permissive())
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                Duration::from_secs(30),
-            ))
-            .layer(Extension(stream_config));
+        let app = rpc_router(Arc::clone(rpc), enable_websocket);
 
         let (tx_addr, rx_addr) = tokio::sync::oneshot::channel::<SocketAddr>();
 
@@ -192,6 +166,31 @@ impl RpcServer {
     }
 }
 
+fn rpc_router(rpc: Arc<IoHandler>, enable_websocket: bool) -> Router {
+    let stream_config = StreamServerConfig::default()
+        .with_keep_alive(true)
+        .with_pipeline_size(4)
+        .with_shutdown(async move { new_tokio_exit_rx().cancelled().await });
+    let post_router = post(handle_jsonrpc::<Option<Session>>);
+    let get_router = if enable_websocket {
+        get(handle_jsonrpc_ws::<Option<Session>>)
+    } else {
+        get(get_error_handler)
+    };
+    let method_router = post_router.merge(get_router);
+    Router::new()
+        .route("/", method_router.clone())
+        .route("/{*path}", method_router)
+        .route("/ping", get(ping_handler))
+        .layer(Extension(rpc))
+        .layer(CorsLayer::permissive())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
+        .layer(Extension(stream_config))
+}
+
 async fn serve_tcp_stream<R, W>(
     rpc: &IoHandler,
     read: R,
@@ -216,6 +215,11 @@ where
 
 #[cfg(feature = "simulation")]
 impl RpcServer {
+    /// Builds the production HTTP/WebSocket router for a simulated listener.
+    pub fn simulation_http_router(rpc: Arc<IoHandler>, enable_websocket: bool) -> Router {
+        rpc_router(rpc, enable_websocket)
+    }
+
     /// Serves one simulated TCP connection using the production RPC stream handler.
     pub async fn serve_simulation_connection<S>(
         rpc: &IoHandler,

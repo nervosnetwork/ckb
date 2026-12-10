@@ -29,7 +29,65 @@ use ckb_types::{
     packed,
     prelude::*,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+struct SimulatedHttpListener(turmoil::net::TcpListener);
+
+impl axum::serve::Listener for SimulatedHttpListener {
+    type Io = turmoil::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok(connection) => return connection,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+async fn check_http_rpc(
+    available: Arc<AtomicBool>,
+    mined: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+    target: Arc<Mutex<packed::Byte32>>,
+) -> Result<()> {
+    while !available.load(Ordering::Acquire) || !mined.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut stream = turmoil::net::TcpStream::connect("leader:8116").await?;
+    let body = r#"{"jsonrpc":"2.0","id":12,"method":"get_tip_header","params":[]}"#;
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: leader\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await?;
+    let response = std::str::from_utf8(&bytes)?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .context("invalid HTTP response")?;
+    ensure!(
+        headers.starts_with("HTTP/1.1 200 "),
+        "HTTP RPC failed: {headers}"
+    );
+    let response: serde_json::Value = serde_json::from_str(body)?;
+    let header: ckb_jsonrpc_types::HeaderView =
+        serde_json::from_value(response["result"].clone()).context("invalid HTTP RPC header")?;
+    let expected: ckb_types::H256 = target.lock().unwrap().unpack();
+    ensure!(
+        response["id"] == 12 && header.hash == expected,
+        "HTTP RPC returned the wrong tip"
+    );
+    verified.store(true, Ordering::Release);
+    Ok(())
+}
 
 fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
     let mut handler = ckb_rpc::IoHandler::with_compatibility(jsonrpc_core::Compatibility::V2);
@@ -704,6 +762,9 @@ struct NodeConfig {
     subscription_available: Arc<AtomicBool>,
     subscription_ready: Arc<AtomicBool>,
     subscription_verified: Arc<AtomicBool>,
+    http_mode: bool,
+    http_available: Arc<AtomicBool>,
+    http_verified: Arc<AtomicBool>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -756,6 +817,9 @@ async fn node(config: NodeConfig) -> Result<()> {
         subscription_available,
         subscription_ready,
         subscription_verified,
+        http_mode,
+        http_available,
+        http_verified,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -980,6 +1044,20 @@ async fn node(config: NodeConfig) -> Result<()> {
     } else {
         None
     };
+    let http_server = if leader && http_mode {
+        let listener =
+            SimulatedHttpListener(turmoil::net::TcpListener::bind("0.0.0.0:8116").await?);
+        let app = ckb_rpc::RpcServer::simulation_http_router(
+            Arc::new(simulation_rpc_handler(&rpc)),
+            false,
+        );
+        http_available.store(true, Ordering::Release);
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(listener, app.into_make_service()).await;
+        }))
+    } else {
+        None
+    };
     if node_key == 1 {
         *leader_network.lock().unwrap() = Some((Arc::clone(&state), control.clone()));
     } else if !leader {
@@ -1194,7 +1272,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                         let expected: ckb_types::H256 = tip.unpack();
                         indexer_tip(&rpc).await? == Some(expected)
                     } else { indexer_dir.is_none() };
-                    if tx_complete && mining_complete && indexer_complete && subscription_verified.load(Ordering::Acquire) && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if tx_complete && mining_complete && indexer_complete && subscription_verified.load(Ordering::Acquire) && http_verified.load(Ordering::Acquire) && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower completed without an identified peer");
                         if mine {
                             let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
@@ -1221,6 +1299,9 @@ async fn node(config: NodeConfig) -> Result<()> {
         }
     }
     if let Some(task) = rpc_server {
+        task.abort();
+    }
+    if let Some(task) = http_server {
         task.abort();
     }
     control
@@ -1449,6 +1530,7 @@ fn main() -> Result<()> {
             "mine-indexer",
             "mine-rich-indexer",
             "mine-subscription",
+            "mine-http",
             "fork",
             "fork-indexer",
             "fork-rich-indexer",
@@ -1488,6 +1570,7 @@ fn main() -> Result<()> {
                 | "mine-indexer"
                 | "mine-rich-indexer"
                 | "mine-subscription"
+                | "mine-http"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -1703,6 +1786,9 @@ fn main() -> Result<()> {
     let subscription_available = Arc::new(AtomicBool::new(false));
     let subscription_ready = Arc::new(AtomicBool::new(!subscription_mode));
     let subscription_verified = Arc::new(AtomicBool::new(!subscription_mode));
+    let http_mode = fault == "mine-http";
+    let http_available = Arc::new(AtomicBool::new(false));
+    let http_verified = Arc::new(AtomicBool::new(!http_mode));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -1771,6 +1857,7 @@ fn main() -> Result<()> {
                 | "mine-indexer"
                 | "mine-rich-indexer"
                 | "mine-subscription"
+                | "mine-http"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1788,6 +1875,9 @@ fn main() -> Result<()> {
         subscription_available: Arc::clone(&subscription_available),
         subscription_ready: Arc::clone(&subscription_ready),
         subscription_verified: Arc::clone(&subscription_verified),
+        http_mode,
+        http_available: Arc::clone(&http_available),
+        http_verified: Arc::clone(&http_verified),
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -1842,6 +1932,7 @@ fn main() -> Result<()> {
                 | "mine-indexer"
                 | "mine-rich-indexer"
                 | "mine-subscription"
+                | "mine-http"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1859,8 +1950,23 @@ fn main() -> Result<()> {
         subscription_available: Arc::clone(&subscription_available),
         subscription_ready: Arc::clone(&subscription_ready),
         subscription_verified: Arc::clone(&subscription_verified),
+        http_mode: false,
+        http_available: Arc::clone(&http_available),
+        http_verified: Arc::clone(&http_verified),
     };
     drop(wallet);
+    if http_mode {
+        let available = Arc::clone(&http_available);
+        let mined = Arc::clone(&mine_done);
+        let verified = Arc::clone(&http_verified);
+        let target = Arc::clone(&rpc_target);
+        sim.client("http-client", async move {
+            check_http_rpc(available, mined, verified, target)
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })?;
+            Ok(())
+        });
+    }
     if subscription_mode {
         let available = Arc::clone(&subscription_available);
         let ready = Arc::clone(&subscription_ready);

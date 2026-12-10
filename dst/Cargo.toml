@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 futures.workspace = true
 ckb-app-config.workspace = true
 ckb-async-runtime.workspace = true
