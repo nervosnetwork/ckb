@@ -232,8 +232,9 @@ impl BlockFetchCMD {
         loop {
             select! {
                 recv(self.recv) -> msg => {
-                    if let Ok(cmd) = msg {
-                        self.process_fetch_cmd(cmd)
+                    match msg {
+                        Ok(cmd) => self.process_fetch_cmd(cmd),
+                        Err(_) => return,
                     }
                 }
                 recv(stop_signal) -> _ => {
