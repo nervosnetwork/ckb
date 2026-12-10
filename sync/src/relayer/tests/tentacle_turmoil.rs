@@ -27,6 +27,49 @@ struct ObservedTimeProtocol {
     received: Arc<AtomicUsize>,
 }
 
+struct LightClientProbe {
+    tip: packed::Byte32,
+    replies: Arc<AtomicUsize>,
+}
+
+#[ckb_network::async_trait]
+impl ckb_network::CKBProtocolHandler for LightClientProbe {
+    async fn init(&mut self, _context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {}
+
+    async fn connected(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        _version: &str,
+    ) {
+        let request = packed::LightClientMessage::new_builder()
+            .set(packed::GetLastState::new_builder().build())
+            .build();
+        context
+            .async_send_message_to(peer, request.as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn received(
+        &mut self,
+        _context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        _peer: ckb_network::PeerIndex,
+        data: ckb_network::bytes::Bytes,
+    ) {
+        let message = packed::LightClientMessageReader::from_slice(&data)
+            .expect("valid light client message");
+        let packed::LightClientMessageUnionReader::SendLastState(state) = message.to_enum() else {
+            panic!("expected light client tip response");
+        };
+        assert_eq!(
+            state.last_header().header().to_entity().into_view().hash(),
+            self.tip
+        );
+        self.replies.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[ckb_network::async_trait]
 impl ckb_network::CKBProtocolHandler for ObservedTimeProtocol {
     async fn init(&mut self, context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {
@@ -98,6 +141,7 @@ struct NodeConfig {
     auto_dial: Option<ckb_network::multiaddr::Multiaddr>,
     dial_attempts: Arc<AtomicUsize>,
     time_messages: Arc<AtomicUsize>,
+    light_replies: Arc<AtomicUsize>,
 }
 
 async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Result<()> {
@@ -124,6 +168,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         auto_dial,
         dial_attempts,
         time_messages,
+        light_replies,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let builder = if let Some(path) = database_dir {
@@ -189,6 +234,16 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                 .map_err(|err| err.to_string())
         });
     }
+    let light_handler: Box<dyn ckb_network::CKBProtocolHandler + Send> = if leader {
+        Box::new(ckb_light_client_protocol_server::LightClientProtocol::new(
+            shared.shared().clone(),
+        ))
+    } else {
+        Box::new(LightClientProbe {
+            tip: target_tip.clone(),
+            replies: Arc::clone(&light_replies),
+        })
+    };
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::Sync,
@@ -208,6 +263,11 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             }),
             Arc::clone(&state),
         ),
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::LightClient,
+            light_handler,
+            Arc::clone(&state),
+        ),
     ];
     let network = NetworkService::new(
         Arc::clone(&state),
@@ -219,6 +279,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             SupportProtocols::Sync.protocol_id(),
             SupportProtocols::RelayV3.protocol_id(),
             SupportProtocols::Time.protocol_id(),
+            SupportProtocols::LightClient.protocol_id(),
         ],
         (
             "dst".to_owned(),
@@ -342,7 +403,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                             .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()])).await.unwrap().is_empty()
                     } else { true };
                     let ping_received = state.with_peer_registry(|registry| registry.peers().values().any(|peer| peer.ping_rtt.is_some()));
-                    if transaction_received && ping_received && time_messages.load(Ordering::Relaxed) > 0 && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
+                    if transaction_received && ping_received && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
                         finished.send(true).unwrap();
                         break;
                     }
@@ -497,6 +558,7 @@ fn run_pair(
     let weak_follower = Arc::new(Mutex::new(None));
     let dial_attempts = Arc::new(AtomicUsize::new(0));
     let time_messages = Arc::new(AtomicUsize::new(0));
+    let light_replies = Arc::new(AtomicUsize::new(0));
     let leader_network_dir =
         (fault == LinkFault::AutoReconnect).then(|| tempfile::tempdir().unwrap());
     let auto_dial = leader_network_dir.as_ref().map(|dir| {
@@ -538,6 +600,7 @@ fn run_pair(
         auto_dial: None,
         dial_attempts: Arc::clone(&dial_attempts),
         time_messages: Arc::clone(&time_messages),
+        light_replies: Arc::clone(&light_replies),
     };
     let follower = NodeConfig {
         consensus,
@@ -562,6 +625,7 @@ fn run_pair(
         auto_dial,
         dial_attempts: Arc::clone(&dial_attempts),
         time_messages,
+        light_replies,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)

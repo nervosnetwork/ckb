@@ -43,9 +43,10 @@ Identify, Discovery address exchange, peer registry, CKB framing, notifications,
 callbacks. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
 `cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
-connects real Identify, Ping, Discovery, Time, Sync and Relay handlers and transaction pools through the same
+connects real Identify, Ping, Discovery, Time, Sync, Relay and LightClient server handlers and transaction pools through the same
 Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified
-transaction and exchange a valid time message, including with a temporarily held link. A separate held-link case
+transaction, exchange a valid time message and answer a scripted light-client
+`GetLastState` request with the source tip, including with a temporarily held link. A separate held-link case
 checks disconnection after the virtual Ping timeout. A long hold after a block
 request checks that the actual request is retried after the virtual download
 timeout before releasing the link. These timing scenarios use the inline block
