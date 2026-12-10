@@ -96,6 +96,7 @@ struct NodeConfig {
     reconnect: bool,
     fail_first_dial: bool,
     dial_failed: Arc<AtomicBool>,
+    fault_done: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     leader_network: NetworkHandle,
     finished: tokio::sync::watch::Sender<bool>,
@@ -116,6 +117,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         reconnect,
         fail_first_dial,
         dial_failed,
+        fault_done,
         connections,
         leader_network,
         finished,
@@ -226,7 +228,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 }
                 let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
             }
-            _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
+            _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
                 shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.map_err(|e| anyhow::anyhow!("submit transaction: {e}"))?;
                 submitted = true;
             }
@@ -247,7 +249,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let accepted = if let Some(tx) = &transaction {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
-                    if accepted && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if accepted && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         finished.send(true)?;
                         break;
                     }
@@ -284,8 +286,15 @@ fn main() -> Result<()> {
         "workload must be sync or relay"
     );
     ensure!(
-        fault == "none" || fault == "hold" || fault == "reconnect" || fault == "dial-failure",
-        "fault must be none, hold, reconnect or dial-failure"
+        [
+            "none",
+            "hold",
+            "hold-connected",
+            "reconnect",
+            "dial-failure"
+        ]
+        .contains(&fault.as_str()),
+        "fault must be none, hold, hold-connected, reconnect or dial-failure"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -293,7 +302,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|reconnect|dial-failure] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|reconnect|dial-failure] [sync|relay]"
     );
     let (consensus, blocks) = fixture(height)?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
@@ -333,8 +342,10 @@ fn main() -> Result<()> {
     let (ready, chain_ready) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
     let fault_observer = stopped.clone();
+    let connected_fault_observer = stopped.clone();
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
+    let fault_done = Arc::new(AtomicBool::new(fault != "hold-connected"));
     let leader_network = Arc::new(Mutex::new(None));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
@@ -361,6 +372,7 @@ fn main() -> Result<()> {
         reconnect: fault == "reconnect",
         fail_first_dial: false,
         dial_failed: Arc::clone(&dial_failed),
+        fault_done: Arc::clone(&fault_done),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         finished: finished.clone(),
@@ -379,6 +391,7 @@ fn main() -> Result<()> {
         reconnect: fault == "reconnect",
         fail_first_dial: fault == "dial-failure",
         dial_failed: Arc::clone(&dial_failed),
+        fault_done: Arc::clone(&fault_done),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         finished,
@@ -413,6 +426,24 @@ fn main() -> Result<()> {
                 .with_peer_registry(|registry| registry.peers().keys().next().copied())
                 .expect("connected peer");
             control.disconnect(peer).await?;
+            Ok(())
+        });
+    }
+    if fault == "hold-connected" {
+        let connections = Arc::clone(&connections);
+        let fault_done = Arc::clone(&fault_done);
+        sim.client("fault", async move {
+            while connections.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            turmoil::hold("leader", "follower");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !*connected_fault_observer.borrow(),
+                "workload completed while link was held"
+            );
+            turmoil::release("leader", "follower");
+            fault_done.store(true, Ordering::Relaxed);
             Ok(())
         });
     }
