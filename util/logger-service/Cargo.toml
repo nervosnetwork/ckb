@@ -1,13 +1,13 @@
 [package]
 name = "ckb-logger-service"
-version = "1.0.2"
+version = "1.1.2"
 license = "MIT"
 authors = ["Nervos <dev@nervos.org>"]
 edition = "2024"
 description = "CKB logger and logging service"
 homepage = "https://github.com/nervosnetwork/ckb"
 repository = "https://github.com/nervosnetwork/ckb"
-rust-version = "1.92.0"
+rust-version = "1.95.0"
 
 [dependencies]
 ckb-util.workspace = true
@@ -20,7 +20,7 @@ regex.workspace = true
 backtrace.workspace = true
 sentry = { workspace = true, features = ["log"], optional = true }
 time = { workspace = true, features = ["formatting"] }
-
+ckb-notify.workspace = true
 [dev-dependencies]
 ckb-logger.workspace = true
 tempfile.workspace = true

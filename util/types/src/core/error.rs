@@ -38,6 +38,19 @@ pub enum OutPointError {
     OverMaxDepExpansionLimit,
 }
 
+impl OutPointError {
+    /// Attempt to retrieve the out_point from the error.
+    pub fn out_point(&self) -> Option<&OutPoint> {
+        match self {
+            Self::Dead(out_point)
+            | Self::Unknown(out_point)
+            | Self::OutOfOrder(out_point)
+            | Self::InvalidDepGroup(out_point) => Some(out_point),
+            _ => None,
+        }
+    }
+}
+
 impl From<OutPointError> for Error {
     fn from(error: OutPointError) -> Self {
         ErrorKind::OutPoint.because(error)
@@ -197,6 +210,13 @@ pub enum TransactionError {
         index: usize,
     },
 
+    /// Nervos DAO output data mismatch.
+    #[error("The DAO output data at index {} is inconsistent", index)]
+    DaoOutputDataMismatch {
+        /// The index of inconsistent DAO output data.
+        index: usize,
+    },
+
     /// The lock script hash type is not permitted by the current consensus rules.
     #[error(
         "The lock script hash type {} is not permitted by the current consensus rules.",
@@ -239,6 +259,7 @@ impl TransactionError {
             | TransactionError::ExceededMaximumBlockBytes { .. }
             | TransactionError::InvalidScriptHashType { .. }
             | TransactionError::ScriptHashTypeNotPermitted { .. }
+            | TransactionError::DaoOutputDataMismatch { .. }
             | TransactionError::OutputsDataLengthMismatch { .. } => true,
 
             TransactionError::Immature { .. }

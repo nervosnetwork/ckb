@@ -12,11 +12,13 @@ pub enum Module {
     Experiment,
     Stats,
     IntegrationTest,
+    /// Deprecated. The alert RPC module has been removed and this value is ignored.
     Alert,
     Subscription,
     Debug,
     Indexer,
     RichIndexer,
+    Terminal,
 }
 
 /// RPC config options.
@@ -100,14 +102,14 @@ impl Config {
         self.modules.contains(&Module::IntegrationTest)
     }
 
-    /// Checks whether the Alert module is enabled.
-    pub fn alert_enable(&self) -> bool {
-        self.modules.contains(&Module::Alert)
-    }
-
     /// Checks whether the Debug module is enabled.
     pub fn debug_enable(&self) -> bool {
         self.modules.contains(&Module::Debug)
+    }
+
+    /// Checks whether the Terminal module is enabled.
+    pub fn terminal_enable(&self) -> bool {
+        self.modules.contains(&Module::Terminal)
     }
 
     /// Checks whether the Indexer module is enabled.

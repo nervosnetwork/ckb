@@ -18,7 +18,6 @@ macro_rules! generate_docs {
 
 pub(crate) fn all_rpc_docs() -> Vec<(String, Value)> {
     generate_docs!(
-        alert_rpc_doc,
         net_rpc_doc,
         subscription_rpc_doc,
         debug_rpc_doc,
@@ -30,6 +29,7 @@ pub(crate) fn all_rpc_docs() -> Vec<(String, Value)> {
         indexer_rpc_doc,
         rich_indexer_rpc_doc,
         experiment_rpc_doc,
+        terminal_rpc_doc,
     )
     .into()
 }

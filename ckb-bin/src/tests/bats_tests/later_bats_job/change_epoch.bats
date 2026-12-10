@@ -50,7 +50,7 @@ function tip_header_number() {
 
 function block_kill() {
   kill $1
-  while kill -0 $1; do
+  while kill -0 $1 &>/dev/null; do
       echo "waiting for $1 to exit"
       sleep 1
   done
@@ -75,7 +75,10 @@ function ckb_change_epoch_length_for_dumm_mode { #@test
 
   block_kill ${CKB_NODE_PID}
 
-  wget https://raw.githubusercontent.com/nervosnetwork/ckb/develop/resource/specs/mainnet.toml
+  if [ ! -f mainnet.toml ]; then
+    echo "mainnet.toml is missing in testbed"
+    return 1
+  fi
 
   ckb init -c dev --import-spec mainnet.toml --force
 

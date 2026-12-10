@@ -154,7 +154,7 @@ impl BlockFetchCMD {
                     info!(
                         "best known header {}-{}, \
                                  CKB is syncing to latest Header to find the assume valid target: {}. \
-                                 Please wait. {}",
+                                 {}",
                         number,
                         best_known.hash(),
                         assume_valid_target,
@@ -166,13 +166,21 @@ impl BlockFetchCMD {
     }
 
     fn reaming_headers_sync_log(&self) -> String {
-        if let Some(remaining_headers_needed) = self.calc_time_need_to_reach_latest_tip_header() {
-            format!(
-                "Need {} minutes to sync to the latest Header.",
-                remaining_headers_needed.as_secs() / 60
-            )
-        } else {
-            "".to_string()
+        match self.calc_time_need_to_reach_latest_tip_header() {
+            Some(remaining) => {
+                let secs = remaining.as_secs();
+                match secs {
+                    0 => "ETA: almost synced.".to_string(),
+                    1..=59 => format!("ETA: {} seconds.", secs),
+                    60..=3599 => format!("ETA: {} minutes.", secs / 60),
+                    _ => {
+                        let hours = secs / 3600;
+                        let minutes = (secs % 3600) / 60;
+                        format!("ETA: {} hours {} minutes.", hours, minutes)
+                    }
+                }
+            }
+            None => "".to_string(),
         }
     }
 
@@ -200,20 +208,24 @@ impl BlockFetchCMD {
 
         let now_timestamp = unix_time_as_millis();
 
-        let ckb_chain_age = now_timestamp.checked_sub(genesis_timestamp)?;
+        // Use floating point to avoid integer division precision loss
+        let ckb_chain_age = now_timestamp.checked_sub(genesis_timestamp)? as f64;
+        let ckb_process_age = now_timestamp.checked_sub(ckb_process_start_timestamp)? as f64;
+        let has_synced_headers_age = shared_best_timestamp.checked_sub(genesis_timestamp)? as f64;
 
-        let ckb_process_age = now_timestamp.checked_sub(ckb_process_start_timestamp)?;
+        if ckb_process_age <= 0.0 || has_synced_headers_age <= 0.0 {
+            return None;
+        }
 
-        let has_synced_headers_age = shared_best_timestamp.checked_sub(genesis_timestamp)?;
+        let ckb_sync_header_speed = has_synced_headers_age / ckb_process_age;
+        let sync_all_headers_timecost = ckb_chain_age / ckb_sync_header_speed;
+        let sync_remaining_headers_needed = sync_all_headers_timecost - ckb_process_age;
 
-        let ckb_sync_header_speed = has_synced_headers_age.checked_div(ckb_process_age)?;
-
-        let sync_all_headers_timecost = ckb_chain_age.checked_div(ckb_sync_header_speed)?;
-
-        let sync_remaining_headers_needed =
-            sync_all_headers_timecost.checked_sub(ckb_process_age)?;
-
-        Some(Duration::from_millis(sync_remaining_headers_needed))
+        if sync_remaining_headers_needed <= 0.0 {
+            Some(Duration::from_millis(0))
+        } else {
+            Some(Duration::from_millis(sync_remaining_headers_needed as u64))
+        }
     }
 
     fn run(&mut self, stop_signal: Receiver<()>) {
@@ -591,7 +603,7 @@ impl Synchronizer {
                     // that for the first time, OR this peer was able to catch up to some earlier point
                     // where we checked against our tip.
                     // Either way, set a new timeout based on current tip.
-                    state.chain_sync.timeout = now + CHAIN_SYNC_TIMEOUT;
+                    state.chain_sync.timeout = now.saturating_add(CHAIN_SYNC_TIMEOUT);
                     state.chain_sync.work_header = Some(tip_header);
                     state.chain_sync.total_difficulty = Some(local_total_difficulty);
                     state.chain_sync.sent_getheaders = false;
@@ -609,7 +621,8 @@ impl Synchronizer {
                         }
                     } else {
                         state.chain_sync.sent_getheaders = true;
-                        state.chain_sync.timeout = now + EVICTION_HEADERS_RESPONSE_TIME;
+                        state.chain_sync.timeout =
+                            now.saturating_add(EVICTION_HEADERS_RESPONSE_TIME);
                         active_chain.send_getheaders_to_peer(
                             nc,
                             *peer,
@@ -993,10 +1006,10 @@ impl CKBProtocolHandler for Synchronizer {
                         }
                     }
                 }
-                NOT_IBD_BLOCK_FETCH_TOKEN => {
-                    if !self.shared.active_chain().is_initial_block_download() {
-                        self.find_blocks_to_fetch(&nc, IBDState::Out);
-                    }
+                NOT_IBD_BLOCK_FETCH_TOKEN
+                    if !self.shared.active_chain().is_initial_block_download() =>
+                {
+                    self.find_blocks_to_fetch(&nc, IBDState::Out);
                 }
                 TIMEOUT_EVICTION_TOKEN => {
                     self.eviction(&nc);

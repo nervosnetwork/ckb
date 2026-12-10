@@ -127,7 +127,7 @@ pub fn main_test() {
         } else {
             logger_config.log_to_file = false;
         }
-        ckb_logger_service::init(None, logger_config)
+        ckb_logger_service::init(None, logger_config, None)
             .unwrap_or_else(|err| panic!("failed to init the logger service since {err}"))
     };
 
@@ -216,6 +216,7 @@ pub fn main_test() {
                 spec_name,
                 seconds,
                 node_log_paths,
+                node_paths,
             } => {
                 test_results.push(TestResult {
                     spec_name: spec_name.clone(),
@@ -234,11 +235,18 @@ pub fn main_test() {
                     info!("[{}] Error", spec_name);
                     tail_node_logs(&node_log_paths);
                 }
+                // `--keep-tmp-data` is set: preserve the test directories for post-mortem analysis.
+                if !clean_tmp {
+                    for path in node_paths {
+                        path.leak();
+                    }
+                }
             }
             Notify::Panick {
                 spec_name,
                 seconds,
                 node_log_paths,
+                node_paths,
             } => {
                 test_results.push(TestResult {
                     spec_name: spec_name.clone(),
@@ -256,6 +264,12 @@ pub fn main_test() {
                 if verbose {
                     info!("[{}] Panic", spec_name);
                     print_panicked_logs(&node_log_paths);
+                }
+                // same as above
+                if !clean_tmp {
+                    for path in node_paths {
+                        path.leak();
+                    }
                 }
             }
             Notify::Done {
@@ -279,6 +293,11 @@ pub fn main_test() {
                         if let Err(err) = fs::remove_dir_all(&path) {
                             warn!("failed to remove directory [{:?}] since {}", path, err);
                         }
+                    }
+                } else {
+                    // same as above
+                    for path in node_paths {
+                        path.leak();
                     }
                 }
             }
@@ -586,7 +605,6 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
             ScriptHashType::Type,
         )),
         Box::<crate::specs::CheckTypical2In2OutTx>::default(),
-        Box::<crate::specs::AlertPropagation>::default(),
         // TODO These cases will fail occasionally because of some unknown
         // asynchronous issues.
         Box::new(IBDProcess),

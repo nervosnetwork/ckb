@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2](https://github.com/nervosnetwork/ckb/compare/ckb-rational-v1.1.1...ckb-rational-v1.1.2) - 2026-07-28
+
+### Changed
+
+- enable needless_lifetimes and extra_unused_lifetimes lints (#5281) (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
+## [1.1.1](https://github.com/nervosnetwork/ckb/compare/ckb-rational-v1.1.0...ckb-rational-v1.1.1) - 2026-06-08
+
+### Changed
+
+- [rust-toolchain] Upgrade Rust toolchain to 1.95.0 (#5175) (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
+## [1.1.0](https://github.com/nervosnetwork/ckb/compare/ckb-rational-v1.0.2...ckb-rational-v1.1.0) - 2026-03-02
+
+### Added
+
+- bump crates MSRV to 1.92.0 ([#5076](https://github.com/nervosnetwork/ckb/pull/5076)) (by @doitian)
+
+### Contributors
+
+- @doitian
+
 ## [1.0.1](https://github.com/nervosnetwork/ckb/compare/ckb-rational-v1.0.0...ckb-rational-v1.0.1) - 2025-12-10
 
 ### Other

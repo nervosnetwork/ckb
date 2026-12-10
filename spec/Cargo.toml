@@ -1,13 +1,13 @@
 [package]
 name = "ckb-chain-spec"
-version = "1.0.2"
+version = "1.1.3"
 license = "MIT"
 authors = ["Nervos Core Dev <dev@nervos.org>"]
 edition = "2024"
 description = "The Chain Specification"
 homepage = "https://github.com/nervosnetwork/ckb"
 repository = "https://github.com/nervosnetwork/ckb"
-rust-version = "1.92.0"
+rust-version = "1.95.0"
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
@@ -28,7 +28,6 @@ ckb-logger.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 cacache = { version = "13.0.0", default-features = false, features = [
   "tokio-runtime",
-  "mmap",
 ] }
 
 [dev-dependencies]

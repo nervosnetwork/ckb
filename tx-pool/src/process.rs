@@ -7,14 +7,14 @@ use crate::pool::TxPool;
 use crate::service::{BlockAssemblerMessage, TxPoolService, TxVerificationResult};
 use crate::try_or_return_with_snapshot;
 use crate::util::{
-    check_tx_fee, check_txid_collision, is_missing_input, non_contextual_verify,
+    check_duplicate_proposal_id, check_tx_fee, is_missing_input, non_contextual_verify,
     time_relative_verify, verify_rtx,
 };
 use ckb_error::{AnyError, InternalErrorKind};
 use ckb_fee_estimator::FeeEstimator;
 use ckb_jsonrpc_types::BlockTemplate;
 use ckb_logger::Level::Trace;
-use ckb_logger::{debug, error, info, log_enabled_target, trace_target};
+use ckb_logger::{debug, error, info, log_enabled_target, trace_target, warn};
 use ckb_network::PeerIndex;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
@@ -29,10 +29,13 @@ use ckb_types::{
 use ckb_util::LinkedHashSet;
 use ckb_verification::{
     TxVerifyEnv,
-    cache::{CacheEntry, Completed},
+    cache::{
+        CachedScriptCycles, Completed, FetchedTxVerificationCache, TxVerificationCacheLookup,
+        VerifyCacheKey,
+    },
 };
 use std::collections::HashSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -73,22 +76,25 @@ impl TxPoolService {
         }
     }
 
-    pub(crate) async fn fetch_tx_verify_cache(&self, tx: &TransactionView) -> Option<CacheEntry> {
+    pub(crate) async fn fetch_tx_verify_cache(
+        &self,
+        tx: &TransactionView,
+    ) -> Option<CachedScriptCycles> {
         let guard = self.txs_verify_cache.read().await;
-        guard.peek(&tx.witness_hash()).cloned()
+        guard.get_by_wtx_hash(&VerifyCacheKey::from(tx)).cloned()
     }
 
     async fn fetch_txs_verify_cache(
         &self,
         txs: impl Iterator<Item = &TransactionView>,
-    ) -> HashMap<Byte32, CacheEntry> {
+    ) -> FetchedTxVerificationCache {
         let guard = self.txs_verify_cache.read().await;
         txs.filter_map(|tx| {
-            let wtx_hash = tx.witness_hash();
+            let key = VerifyCacheKey::from(tx);
             guard
-                .peek(&wtx_hash)
+                .get_by_wtx_hash(&key)
                 .cloned()
-                .map(|value| (wtx_hash, value))
+                .map(|value| (key, value))
         })
         .collect()
     }
@@ -158,7 +164,7 @@ impl TxPoolService {
                         let mut queue = self_clone.verify_queue.write().await;
                         for tx in may_recovered_txs {
                             debug!("recover back: {:?}", tx.proposal_short_id());
-                            let _ = queue.add_tx(tx, None);
+                            let _ = queue.add_tx(tx, false, None);
                         }
                     });
                 }
@@ -171,28 +177,16 @@ impl TxPoolService {
 
     pub(crate) async fn notify_block_assembler(&self, status: TxStatus) {
         if self.should_notify_block_assembler() {
-            match status {
-                TxStatus::Fresh => {
-                    if self
-                        .block_assembler_sender
-                        .send(BlockAssemblerMessage::Pending)
-                        .await
-                        .is_err()
-                    {
-                        error!("block_assembler receiver dropped");
-                    }
-                }
-                TxStatus::Proposed => {
-                    if self
-                        .block_assembler_sender
-                        .send(BlockAssemblerMessage::Proposed)
-                        .await
-                        .is_err()
-                    {
-                        error!("block_assembler receiver dropped");
-                    }
-                }
-                _ => {}
+            let message = match status {
+                TxStatus::Fresh => Some(BlockAssemblerMessage::Pending),
+                TxStatus::Proposed => Some(BlockAssemblerMessage::Proposed),
+                _ => None,
+            };
+
+            if let Some(message) = message
+                && self.block_assembler_sender.send(message).await.is_err()
+            {
+                error!("block_assembler receiver dropped");
             }
         }
     }
@@ -289,9 +283,8 @@ impl TxPoolService {
             .with_tx_pool_read_lock(|tx_pool, snapshot| {
                 let tip_hash = snapshot.tip_hash();
 
-                // Same txid means exactly the same transaction, including inputs, outputs, witnesses, etc.
-                // It's also not possible for RBF, reject it directly
-                check_txid_collision(tx_pool, tx)?;
+                // Transactions already represented in the pool are not RBF candidates.
+                check_duplicate_proposal_id(tx_pool, tx)?;
 
                 // Try normal path first, if double-spending check success we don't need RBF check
                 // this make sure RBF won't introduce extra performance cost for hot path
@@ -347,6 +340,7 @@ impl TxPoolService {
     pub(crate) async fn resumeble_process_tx(
         &self,
         tx: TransactionView,
+        is_proposal_tx: bool,
         remote: Option<(Cycle, PeerIndex)>,
     ) -> Result<bool, Reject> {
         // non contextual verify first
@@ -360,7 +354,38 @@ impl TxPoolService {
         if self.verify_queue_contains(&tx).await {
             return Err(Reject::Duplicated(tx.hash()));
         }
-        self.enqueue_verify_queue(tx, remote).await
+        self.enqueue_verify_queue(tx, is_proposal_tx, remote).await
+    }
+
+    async fn resumeble_process_tx_and_notify_full_reject(
+        &self,
+        tx: TransactionView,
+        is_proposal_tx: bool,
+        remote: Option<(Cycle, PeerIndex)>,
+    ) -> Result<bool, Reject> {
+        let tx_hash = tx.hash();
+        let ret = self.resumeble_process_tx(tx, is_proposal_tx, remote).await;
+
+        if matches!(ret, Err(Reject::Full(_))) {
+            self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
+        }
+
+        ret
+    }
+
+    pub(crate) async fn submit_remote_tx(
+        &self,
+        tx: TransactionView,
+        declared_cycles: Cycle,
+        peer: PeerIndex,
+    ) -> Result<bool, Reject> {
+        self.resumeble_process_tx_and_notify_full_reject(tx, false, Some((declared_cycles, peer)))
+            .await
+    }
+
+    pub(crate) async fn notify_tx(&self, tx: TransactionView) -> Result<bool, Reject> {
+        self.resumeble_process_tx_and_notify_full_reject(tx, true, None)
+            .await
     }
 
     pub(crate) async fn test_accept_tx(&self, tx: TransactionView) -> Result<Completed, Reject> {
@@ -418,21 +443,20 @@ impl TxPoolService {
     }
 
     pub(crate) async fn remove_tx(&self, tx_hash: Byte32) -> bool {
-        let id = ProposalShortId::from_tx_hash(&tx_hash);
         {
             let mut queue = self.verify_queue.write().await;
-            if queue.remove_tx(&id).is_some() {
+            if queue.remove_tx_by_hash(&tx_hash).is_some() {
                 return true;
             }
         }
         {
             let mut orphan = self.orphan.write().await;
-            if orphan.remove_orphan_tx(&id).is_some() {
+            if orphan.remove_orphan_tx_by_hash(&tx_hash).is_some() {
                 return true;
             }
         }
         let mut tx_pool = self.tx_pool.write().await;
-        tx_pool.remove_tx(&id)
+        tx_pool.remove_tx_by_hash(&tx_hash)
     }
 
     pub(crate) async fn after_process(
@@ -480,7 +504,7 @@ impl TxPoolService {
                     self.process_orphan_tx(&tx).await;
                 }
                 Err(reject) => {
-                    info!(
+                    debug!(
                         "after_process {} {} remote reject: {} ",
                         tx_hash, peer, reject
                     );
@@ -561,8 +585,8 @@ impl TxPoolService {
             .collect::<Vec<_>>()
     }
 
-    pub(crate) async fn remove_orphan_tx(&self, id: &ProposalShortId) {
-        self.orphan.write().await.remove_orphan_tx(id);
+    pub(crate) async fn remove_orphan_tx_by_hash(&self, tx_hash: &Byte32) {
+        self.orphan.write().await.remove_orphan_tx_by_hash(tx_hash);
     }
 
     /// Remove all orphans which are resolved by the given transaction
@@ -581,14 +605,32 @@ impl TxPoolService {
                         orphan.tx.hash(),
                         tx.hash(),
                     );
-                    self.remove_orphan_tx(&orphan.tx.proposal_short_id()).await;
-                    self.enqueue_verify_queue(orphan.tx, Some((orphan.cycle, orphan.peer)))
+                    let orphan_hash = orphan.tx.hash();
+                    match self
+                        .enqueue_verify_queue(
+                            orphan.tx.clone(),
+                            false,
+                            Some((orphan.cycle, orphan.peer)),
+                        )
                         .await
-                        .expect("enqueue suspended tx");
+                    {
+                        Ok(_) => {
+                            self.remove_orphan_tx_by_hash(&orphan_hash).await;
+                        }
+                        Err(reject) => {
+                            warn!(
+                                "process_orphan {} failed to enqueue verify queue: {}; keep orphan from {}",
+                                orphan.tx.hash(),
+                                reject,
+                                tx.hash(),
+                            );
+                        }
+                    }
                 } else if let Some((ret, _snapshot)) = self
                     ._process_tx(orphan.tx.clone(), Some(orphan.cycle), None)
                     .await
                 {
+                    let orphan_hash = orphan.tx.hash();
                     match ret {
                         Ok(_) => {
                             self.send_result_to_relayer(TxVerificationResult::Ok {
@@ -600,7 +642,7 @@ impl TxPoolService {
                                 orphan.tx.hash(),
                                 tx.hash()
                             );
-                            self.remove_orphan_tx(&orphan.tx.proposal_short_id()).await;
+                            self.remove_orphan_tx_by_hash(&orphan_hash).await;
                             orphan_queue.push_back(orphan.tx);
                         }
                         Err(reject) => {
@@ -612,7 +654,7 @@ impl TxPoolService {
                             );
 
                             if !is_missing_input(&reject) {
-                                self.remove_orphan_tx(&orphan.tx.proposal_short_id()).await;
+                                self.remove_orphan_tx_by_hash(&orphan_hash).await;
                                 if reject.is_malformed_tx() {
                                     self.ban_malformed(orphan.peer, format!("reject {reject}"))
                                         .await;
@@ -671,7 +713,7 @@ impl TxPoolService {
         declared_cycles: Option<Cycle>,
         command_rx: Option<&mut watch::Receiver<ChunkCommand>>,
     ) -> Option<(Result<Completed, Reject>, Arc<Snapshot>)> {
-        let wtx_hash = tx.witness_hash();
+        let verify_cache_key = VerifyCacheKey::from(&tx);
         let instant = Instant::now();
         let is_sync_process = command_rx.is_none();
 
@@ -700,8 +742,10 @@ impl TxPoolService {
             && declared != verified.cycles
         {
             info!(
-                "process_tx declared cycles not match verified cycles, declared: {:?} verified: {:?}, tx: {:?}",
-                declared, verified.cycles, tx
+                "process_tx declared cycles not match verified cycles, declared: {}, verified: {}, tx_hash: {}",
+                declared,
+                verified.cycles,
+                tx.hash()
             );
             return Some((
                 Err(Reject::DeclaredWrongCycles(declared, verified.cycles)),
@@ -721,7 +765,7 @@ impl TxPoolService {
             let txs_verify_cache = Arc::clone(&self.txs_verify_cache);
             tokio::spawn(async move {
                 let mut guard = txs_verify_cache.write().await;
-                guard.put(wtx_hash, verified);
+                guard.put(verify_cache_key, CachedScriptCycles::new(verified.cycles));
             });
         }
 
@@ -814,41 +858,45 @@ impl TxPoolService {
         self.remove_orphan_txs_by_attach(&attached).await;
         {
             let mut queue = self.verify_queue.write().await;
-            queue.remove_txs(attached.iter().map(|tx| tx.proposal_short_id()));
+            for tx in &attached {
+                queue.remove_tx_by_hash(&tx.hash());
+            }
         }
     }
 
     async fn enqueue_verify_queue(
         &self,
         tx: TransactionView,
+        is_proposal_tx: bool,
         remote: Option<(Cycle, PeerIndex)>,
     ) -> Result<bool, Reject> {
         let mut queue = self.verify_queue.write().await;
-        queue.add_tx(tx, remote)
+        queue.add_tx(tx, is_proposal_tx, remote)
     }
 
-    async fn remove_orphan_txs_by_attach<'a>(&self, txs: &LinkedHashSet<TransactionView>) {
+    async fn remove_orphan_txs_by_attach(&self, txs: &LinkedHashSet<TransactionView>) {
         for tx in txs.iter() {
             self.process_orphan_tx(tx).await;
         }
         let mut orphan = self.orphan.write().await;
-        orphan.remove_orphan_txs(txs.iter().map(|tx| tx.proposal_short_id()));
+        orphan.remove_orphan_txs_by_hash(txs.iter().map(TransactionView::hash));
     }
 
     async fn readd_detached_tx(
         &self,
         tx_pool: &mut TxPool,
         txs: Vec<TransactionView>,
-        fetched_cache: HashMap<Byte32, CacheEntry>,
+        fetched_cache: FetchedTxVerificationCache,
     ) {
         let max_cycles = self.tx_pool_config.max_tx_verify_cycles;
         for tx in txs {
             let tx_size = tx.data().serialized_size_in_block();
             let tx_hash = tx.hash();
+            let verify_cache_key = VerifyCacheKey::from(&tx);
             if let Ok((rtx, status)) = resolve_tx(tx_pool, tx_pool.snapshot(), tx, false)
                 && let Ok(fee) = check_tx_fee(tx_pool, tx_pool.snapshot(), &rtx, tx_size)
             {
-                let verify_cache = fetched_cache.get(&tx_hash).cloned();
+                let verify_cache = fetched_cache.get_by_wtx_hash(&verify_cache_key).cloned();
                 let snapshot = tx_pool.cloned_snapshot();
                 let tip_header = snapshot.tip_header();
                 let tx_env = Arc::new(status.with_env(tip_header));

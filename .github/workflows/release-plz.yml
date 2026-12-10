@@ -8,12 +8,21 @@ on:
 jobs:
   release-plz-release:
     name: Release-plz release
-    runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'nervosnetwork' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    if: ${{ github.repository == 'nervosnetwork/ckb' }}
     permissions:
       contents: write
       id-token: write
     steps:
+      - &free-up-disk-space
+        name: Free up disk space
+        if: github.repository_owner != 'nervosnetwork'
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
       - &checkout
         name: Checkout repository
         uses: actions/checkout@v6
@@ -24,14 +33,14 @@ jobs:
         name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.85.0
+          toolchain: 1.95.0
           components: rustfmt
       - &generate-token
         name: Generate GitHub token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         id: generate-token
         with:
-          app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
+          client-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
           private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
       - name: Run release-plz
         uses: release-plz/action@v0.5
@@ -43,7 +52,7 @@ jobs:
   release-plz-pr:
     name: Release-plz PR
     runs-on: ubuntu-latest
-    if: ${{ github.repository_owner == 'nervosnetwork' }}
+    if: ${{ github.repository == 'nervosnetwork/ckb' }}
     permissions:
       pull-requests: write
       contents: write
@@ -51,6 +60,7 @@ jobs:
       group: release-plz-${{ github.ref }}
       cancel-in-progress: false
     steps:
+      - *free-up-disk-space
       - *checkout
       - *install-rust
       - *generate-token

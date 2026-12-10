@@ -1,13 +1,13 @@
 [package]
 name = "ckb-rpc"
-version = "1.1.1"
+version = "1.3.1"
 license = "MIT"
 authors = ["Nervos Core Dev <dev@nervos.org>"]
 edition = "2024"
 description = "CKB RPC server"
 homepage = "https://github.com/nervosnetwork/ckb"
 repository = "https://github.com/nervosnetwork/ckb"
-rust-version = "1.92.0"
+rust-version = "1.95.0"
 
 [dependencies]
 ckb-chain-spec.workspace = true
@@ -20,7 +20,6 @@ ckb-sync.workspace = true
 ckb-chain.workspace = true
 ckb-logger.workspace = true
 ckb-logger-service.workspace = true
-ckb-network-alert.workspace = true
 ckb-app-config.workspace = true
 ckb-constant.workspace = true
 jsonrpc-core.workspace = true
@@ -43,6 +42,8 @@ ckb-indexer.workspace = true
 ckb-indexer-sync.workspace = true
 ckb-rich-indexer.workspace = true
 ckb-stop-handler.workspace = true
+ckb-dao-utils.workspace = true
+ckb-db-schema.workspace = true
 itertools.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
@@ -53,6 +54,10 @@ tower-http = { workspace = true, features = ["timeout", "cors"] }
 async-stream.workspace = true
 ckb-async-runtime.workspace = true
 schemars.workspace = true
+sysinfo.workspace = true
+bitflags.workspace = true
+lru.workspace = true
+
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["blocking", "json"] }

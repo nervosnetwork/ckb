@@ -1,13 +1,13 @@
 [package]
 name = "ckb-launcher"
-version = "1.1.1"
+version = "1.3.1"
 license = "MIT"
 authors = ["Nervos Core Dev <dev@nervos.org>"]
 edition = "2024"
 description = "CKB launcher"
 homepage = "https://github.com/nervosnetwork/ckb"
 repository = "https://github.com/nervosnetwork/ckb"
-rust-version = "1.92.0"
+rust-version = "1.95.0"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -22,7 +22,6 @@ ckb-shared.workspace = true
 ckb-network.workspace = true
 ckb-rpc.workspace = true
 ckb-resource.workspace = true
-ckb-network-alert.workspace = true
 ckb-sync.workspace = true
 ckb-verification.workspace = true
 ckb-verification-traits.workspace = true

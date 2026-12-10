@@ -110,7 +110,6 @@
 //! JSON, `Status` can be one of "pending", "proposed" or "committed".
 #![allow(deprecated)]
 
-mod alert;
 pub(crate) mod chain;
 mod debug;
 mod experiment;
@@ -121,9 +120,9 @@ pub(crate) mod pool;
 mod rich_indexer;
 mod stats;
 mod subscription;
+mod terminal;
 mod test;
 
-pub(crate) use self::alert::AlertRpcImpl;
 pub(crate) use self::chain::ChainRpcImpl;
 pub(crate) use self::debug::DebugRpcImpl;
 pub(crate) use self::experiment::ExperimentRpcImpl;
@@ -134,9 +133,9 @@ pub(crate) use self::pool::PoolRpcImpl;
 pub(crate) use self::rich_indexer::RichIndexerRpcImpl;
 pub(crate) use self::stats::StatsRpcImpl;
 pub(crate) use self::subscription::SubscriptionRpcImpl;
+pub(crate) use self::terminal::TerminalRpcImpl;
 pub(crate) use self::test::IntegrationTestRpcImpl;
 
-pub use self::alert::{AlertRpc, add_alert_rpc_methods, alert_rpc_doc};
 pub use self::chain::{ChainRpc, add_chain_rpc_methods, chain_rpc_doc};
 pub use self::debug::{DebugRpc, add_debug_rpc_methods, debug_rpc_doc};
 pub use self::experiment::{ExperimentRpc, add_experiment_rpc_methods, experiment_rpc_doc};
@@ -147,6 +146,7 @@ pub use self::pool::{PoolRpc, add_pool_rpc_methods, pool_rpc_doc};
 pub use self::rich_indexer::{RichIndexerRpc, add_rich_indexer_rpc_methods, rich_indexer_rpc_doc};
 pub use self::stats::{StatsRpc, add_stats_rpc_methods, stats_rpc_doc};
 pub use self::subscription::{SubscriptionRpc, add_subscription_rpc_methods, subscription_rpc_doc};
+pub use self::terminal::{TerminalCache, TerminalRpc, add_terminal_rpc_methods, terminal_rpc_doc};
 pub use self::test::{
     IntegrationTestRpc, add_integration_test_rpc_methods, integration_test_rpc_doc,
 };
