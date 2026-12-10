@@ -49,7 +49,7 @@ async fn serve_simulated_rpc(
 async fn query_simulated_rpc(
     ready: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
-    target: packed::Byte32,
+    target: Arc<Mutex<packed::Byte32>>,
     expected_peer: String,
     hold: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
 ) -> Result<()> {
@@ -78,7 +78,7 @@ async fn query_simulated_rpc(
     let header: ckb_jsonrpc_types::HeaderView =
         serde_json::from_value(header_response["result"].clone())
             .context("invalid get_tip_header response")?;
-    let expected: ckb_types::H256 = target.unpack();
+    let expected: ckb_types::H256 = target.lock().unwrap().unpack();
     ensure!(
         header.hash == expected,
         "RPC tip differs from synchronized chain tip"
@@ -326,6 +326,10 @@ struct NodeConfig {
     rpc_ready: Arc<AtomicBool>,
     rpc_verified: Arc<AtomicBool>,
     proposal_verified: Arc<AtomicBool>,
+    mine: bool,
+    relayed: Arc<AtomicBool>,
+    mined_tip: Arc<Mutex<Option<packed::Byte32>>>,
+    rpc_target: Arc<Mutex<packed::Byte32>>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -361,6 +365,10 @@ async fn node(config: NodeConfig) -> Result<()> {
         rpc_ready,
         rpc_verified,
         proposal_verified,
+        mine,
+        relayed,
+        mined_tip,
+        rpc_target,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -527,7 +535,7 @@ async fn node(config: NodeConfig) -> Result<()> {
     } else if !leader {
         *follower_network.lock().unwrap() = Some((Arc::clone(&state), control.clone()));
     }
-    pack.take_tx_pool_builder().start(network);
+    pack.take_tx_pool_builder().start(network.clone());
     let listener = if leader {
         Some(turmoil::net::TcpListener::bind("0.0.0.0:7891").await?)
     } else {
@@ -603,6 +611,7 @@ async fn node(config: NodeConfig) -> Result<()> {
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let mut synchronized = false;
     let mut submitted = false;
+    let mut mined = false;
     let mut last_peer = None;
     loop {
         tokio::select! {
@@ -636,6 +645,28 @@ async fn node(config: NodeConfig) -> Result<()> {
                         }
                     }
                 }
+                if leader && mine && !mined && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
+                    let pool = shared.shared().tx_pool_controller().clone();
+                    let template = tokio::task::spawn_blocking(move || pool.get_block_template(None, None, None)).await?;
+                    if let Some(template) = template.ok().and_then(Result::ok) {
+                        let proposal: ckb_jsonrpc_types::ProposalShortId = transaction.as_ref().expect("mining transaction").proposal_short_id().into();
+                        if template.proposals.contains(&proposal) {
+                            let packed: packed::Block = template.into();
+                            let block = Arc::new(packed.as_advanced_builder().build());
+                            let chain = controller.clone();
+                            let candidate = Arc::clone(&block);
+                            let is_new = tokio::task::spawn_blocking(move || chain.blocking_process_block(candidate)).await?
+                                .map_err(|e| anyhow::anyhow!("mined block rejected: {e}"))?;
+                            ensure!(is_new, "mined block was already known");
+                            *rpc_target.lock().unwrap() = block.hash();
+                            *mined_tip.lock().unwrap() = Some(block.hash());
+                            let compact = packed::CompactBlock::build_from_block(&block, &HashSet::new());
+                            let message = packed::RelayMessage::new_builder().set(compact).build();
+                            network.quick_broadcast_with_handle(SupportProtocols::RelayV3.protocol_id(), message.as_bytes(), shared.shared().async_handle());
+                            mined = true;
+                        }
+                    }
+                }
                 let peer = state.with_peer_registry(|registry| registry.peers().iter().find_map(|(id, peer)| {
                     (peer.identify_info.is_some() && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id()) && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())).then_some(*id)
                 }));
@@ -643,7 +674,9 @@ async fn node(config: NodeConfig) -> Result<()> {
                     if peer.is_some() { connections.fetch_add(1, Ordering::Relaxed); }
                     last_peer = peer;
                 }
-                if !leader && shared.active_chain().tip_header().hash() == target {
+                let tip = shared.active_chain().tip_header().hash();
+                let expected_mined = mined_tip.lock().unwrap().clone();
+                if !leader && (tip == target || expected_mined.as_ref() == Some(&tip)) {
                     ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower reached tip without an identified peer");
                     if !synchronized {
                         ready.send(true)?;
@@ -652,7 +685,14 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let accepted = if let Some(tx) = &transaction {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
-                    if accepted && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if accepted { relayed.store(true, Ordering::Release); }
+                    let mining_complete = !mine || expected_mined.as_ref() == Some(&tip);
+                    if accepted && mining_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                        if mine {
+                            let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
+                            let proposal = transaction.as_ref().expect("mining transaction").proposal_short_id();
+                            ensure!(block.data().proposals().into_iter().any(|id| id == proposal), "mined block did not contain the transaction proposal");
+                        }
                         tokio::time::timeout(Duration::from_secs(10), serve_simulated_rpc(Arc::clone(&rpc), Arc::clone(&rpc_ready), Arc::clone(&rpc_verified))).await??;
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
                             std::fs::write(marker, b"ready")?;
@@ -771,6 +811,7 @@ fn main() -> Result<()> {
             "hold-connected",
             "hold-block",
             "hold-rpc",
+            "mine",
             "fork",
             "multi-peer",
             "reconnect",
@@ -779,7 +820,7 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, hold-rpc, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -790,12 +831,16 @@ fn main() -> Result<()> {
         "fork workload requires height >= 4"
     );
     ensure!(
+        fault != "mine" || workload == "relay",
+        "mine requires the relay workload"
+    );
+    ensure!(
         !matches!(fault.as_str(), "restart" | "crash") || height < 100,
         "restart and crash workloads require height < 100"
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash") {
         let dir = tempfile::tempdir()?;
@@ -898,7 +943,9 @@ fn main() -> Result<()> {
     let rpc_ready = Arc::new(AtomicBool::new(false));
     let rpc_verified = Arc::new(AtomicBool::new(false));
     let proposal_verified = Arc::new(AtomicBool::new(transaction.is_none()));
-    let rpc_target = target.clone();
+    let rpc_target = Arc::new(Mutex::new(target.clone()));
+    let relayed = Arc::new(AtomicBool::new(false));
+    let mined_tip = Arc::new(Mutex::new(None));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -958,6 +1005,10 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
+        mine: fault == "mine",
+        relayed: Arc::clone(&relayed),
+        mined_tip: Arc::clone(&mined_tip),
+        rpc_target: Arc::clone(&rpc_target),
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -1003,6 +1054,10 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
+        mine: fault == "mine",
+        relayed: Arc::clone(&relayed),
+        mined_tip: Arc::clone(&mined_tip),
+        rpc_target: Arc::clone(&rpc_target),
     };
     if fault == "hold" {
         sim.client("fault", async move {
@@ -1250,6 +1305,12 @@ fn main() -> Result<()> {
             "dial failure was not injected"
         );
     }
+    let target_fingerprint = mined_tip
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|tip| format!("{tip:#x}"))
+        .unwrap_or(target_fingerprint);
     println!(
         "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload}) tip={target_fingerprint} tx={transaction_fingerprint}"
     );

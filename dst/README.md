@@ -13,6 +13,10 @@ link and completing synchronization.
 Use `hold-rpc` to hold the established RPC connection after the request is
 written, require that it remains incomplete for two virtual seconds, then
 release the link and verify the responses.
+Use `mine` with the relay workload to build and fully verify a block from the
+source's real template, broadcast its compact block, and require the follower
+to adopt it with the transaction proposal. This mode does not yet commit the
+transaction in a later block.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove
