@@ -63,6 +63,9 @@ Both nodes also start the real transaction-pool block assembler; the source's
 template is checked against its current chain tip after adding blocks. The
 blocking template request runs on a real thread, while synchronous assembler
 computations on the simulated host run inline.
+The header-map spill path also runs inline when the simulation clock is active.
+`cargo test -p ckb-shared --features simulation --lib spills_headers_in_single_thread_simulation`
+checks that excess headers reach the real Sled backend and remain readable.
 Another case disconnects before the follower reaches the tip, reconnects the same
 running services, and waits for the follower to synchronize and receive a
 transaction submitted after both replacement sessions open. The harness initiates

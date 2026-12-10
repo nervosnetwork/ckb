@@ -49,6 +49,7 @@ ckb-dao.workspace = true
 ckb-dao-utils.workspace = true
 ckb-reward-calculator.workspace = true
 ckb-chain = { workspace = true, features = ["mock"] }
+ckb-shared = { workspace = true, features = ["simulation"] }
 faux.workspace = true
 ckb-systemtime = { workspace = true, features = ["enable_faketime", "simulation"] }
 ckb-proposal-table.workspace = true

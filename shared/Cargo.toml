@@ -43,6 +43,7 @@ dashmap.workspace = true
 ckb-systemtime = { workspace = true, features = ["enable_faketime"] }
 
 [features]
+simulation = ["ckb-systemtime/simulation"]
 portable = [
     "ckb-db/portable",
     "ckb-store/portable",
