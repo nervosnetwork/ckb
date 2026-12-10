@@ -779,11 +779,13 @@ fn discovery_exchanges_addresses_over_turmoil() {
         task.await.map_err(std::io::Error::other)?;
         Ok(())
     });
-    ckb_systemtime::with_simulation_clock(
-        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
-        || sim.run(),
-    )
-    .unwrap();
+    crate::with_simulation_seed(7, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+        .unwrap();
+    });
 }
 
 #[cfg(feature = "turmoil-transport")]

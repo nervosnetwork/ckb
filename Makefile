@@ -22,6 +22,8 @@ GRCOV_EXCL_LINE = \s*(((log|ckg_logger)::)?(trace|debug|info|warn|error)|(debug_
 ##@ Testing
 .PHONY: test-dst-p2p
 test-dst-p2p: ## Run P2P deterministic simulation tests
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::addr::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::tests::simulation_session_order -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil:: -- --test-threads=1
 	cargo test -p ckb-sync --lib relayer::tests::turmoil:: -- --test-threads=1
 	cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil:: -- --test-threads=1

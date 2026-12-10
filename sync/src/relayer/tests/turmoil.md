@@ -94,7 +94,9 @@ that normally run seeds 7 and 19. A failing test prints its current seed. This
 is a seed sweep, not a guarantee of complete replay.
 Peer-store shuffles, bootnode selection, network address selection, peer eviction
 sampling and Discovery shuffles use the scoped simulation seed on the simulated
-thread. Some hash iteration, Discovery bloom-filter randomness and real OS threads remain
+thread. Discovery's simulation-only Bloom filter also uses seeded randomness,
+and its timer processes sessions in session-ID order. Ordinary nodes retain the
+dependency's filter and existing iteration order. Other hash iteration and real OS threads remain
 uncontrolled; `StdRng` also does not promise replay across dependency versions.
 Turmoil 0.7.2 drops TCP segments during `partition` without retransmission;
 after repair, subsequent segments can remain blocked behind the missing sequence.
