@@ -21,6 +21,25 @@ use std::{
 };
 use turmoil::net::{TcpListener, TcpStream};
 
+fn simulation_seeds() -> Vec<u64> {
+    match std::env::var("CKB_DST_SEEDS") {
+        Ok(seeds) => {
+            let parsed: Vec<_> = seeds
+                .split(',')
+                .map(|seed| {
+                    seed.trim()
+                        .parse()
+                        .expect("CKB_DST_SEEDS must contain comma-separated u64 values")
+                })
+                .collect();
+            assert!(!parsed.is_empty(), "CKB_DST_SEEDS must not be empty");
+            parsed
+        }
+        Err(std::env::VarError::NotPresent) => vec![7, 19],
+        Err(err) => panic!("invalid CKB_DST_SEEDS: {err}"),
+    }
+}
+
 struct NodeConfig {
     consensus: ckb_chain_spec::consensus::Consensus,
     blocks: Vec<BlockView>,
@@ -292,14 +311,14 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
 
 #[test]
 fn real_tentacle_sync_and_relay_over_turmoil() {
-    for seed in [7, 19] {
+    for seed in simulation_seeds() {
         run_scenario(seed, LinkFault::None, false);
     }
 }
 
 #[test]
 fn real_tentacle_sync_and_relay_resume_after_hold() {
-    for seed in [7, 19] {
+    for seed in simulation_seeds() {
         run_scenario(seed, LinkFault::HoldAfterConnect, false);
     }
 }
@@ -311,7 +330,7 @@ fn real_tentacle_node_restarts_and_continues_sync() {
 
 #[test]
 fn real_tentacle_retries_blocks_after_long_link_hold() {
-    for seed in [7, 19] {
+    for seed in simulation_seeds() {
         run_scenario(seed, LinkFault::HoldBlocks, false);
     }
 }
@@ -323,14 +342,14 @@ fn real_tentacle_disconnects_after_ping_timeout() {
 
 #[test]
 fn real_tentacle_sync_and_relay_after_reconnect() {
-    for seed in [7, 19] {
+    for seed in simulation_seeds() {
         run_scenario(seed, LinkFault::Reconnect, false);
     }
 }
 
 #[test]
 fn real_outbound_service_reconnects_and_resumes_sync() {
-    for seed in [7, 19] {
+    for seed in simulation_seeds() {
         run_scenario(seed, LinkFault::AutoReconnect, false);
     }
 }
@@ -346,6 +365,7 @@ enum LinkFault {
 }
 
 fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
+    eprintln!("running real-network simulation with seed {seed}");
     let (fixture_chain, fixture_relayer, always_success) = build_chain(0);
     let height = fixture_relayer
         .shared()

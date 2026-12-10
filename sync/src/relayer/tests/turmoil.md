@@ -68,6 +68,9 @@ an incomplete peer with virtual time. The Sync/Relay fixture uses fixed test-onl
 node identity keys. Discovery selection, handshake randomness, chain threads and
 storage are not controlled by the simulation seed, so this is not whole-node
 deterministic replay.
+Set `CKB_DST_SEEDS=1,2,3` to select seeds for real-network Sync/Relay scenarios
+that normally run seeds 7 and 19. A failing test prints its current seed. This
+is a seed sweep, not a guarantee of complete replay.
 The peer-store address shuffle uses the scoped simulation seed on the simulated
 thread. Other random choices, hash iteration order and real OS threads remain
 uncontrolled; `StdRng` also does not promise replay across dependency versions.
