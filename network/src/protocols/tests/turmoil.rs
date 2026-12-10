@@ -571,11 +571,13 @@ fn identify_timeout_follows_turmoil_time() {
         task.await?;
         Ok(())
     });
-    ckb_systemtime::with_simulation_clock(
-        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
-        || sim.run(),
-    )
-    .unwrap();
+    crate::with_simulation_seed(7, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+        .unwrap();
+    });
 }
 
 #[cfg(feature = "simulation")]

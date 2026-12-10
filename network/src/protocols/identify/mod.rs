@@ -320,13 +320,34 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
     }
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
-        for (session_id, info) in &self.remote_infos {
-            if !info.has_received && (info.connected_at + info.timeout) <= crate::monotonic_now() {
-                let misbehave_result = self.callback.misbehave(&info.session, Misbehavior::Timeout);
-                if misbehave_result.is_disconnect() {
-                    let _ = context.disconnect(*session_id).await;
-                }
+        if crate::seeded_network_rng_active() {
+            for id in simulation_timeout_order(&self.remote_infos) {
+                check_timeout(&mut self.callback, context, id, &self.remote_infos[&id]).await;
             }
+        } else {
+            for (session_id, info) in &self.remote_infos {
+                check_timeout(&mut self.callback, context, *session_id, info).await;
+            }
+        }
+    }
+}
+
+fn simulation_timeout_order<T>(infos: &HashMap<SessionId, T>) -> Vec<SessionId> {
+    let mut ids: Vec<_> = infos.keys().copied().collect();
+    ids.sort();
+    ids
+}
+
+async fn check_timeout<T: Callback>(
+    callback: &mut T,
+    context: &mut ProtocolContext,
+    session_id: SessionId,
+    info: &RemoteInfo,
+) {
+    if !info.has_received && (info.connected_at + info.timeout) <= crate::monotonic_now() {
+        let result = callback.misbehave(&info.session, Misbehavior::Timeout);
+        if result.is_disconnect() {
+            let _ = context.disconnect(session_id).await;
         }
     }
 }
@@ -588,8 +609,26 @@ bitflags::bitflags! {
 
 #[cfg(test)]
 mod tests {
-    use super::is_remote_listen_addr_allowed;
+    use super::{is_remote_listen_addr_allowed, simulation_timeout_order};
     use p2p::multiaddr::Multiaddr;
+
+    #[test]
+    fn simulation_timeout_order_is_independent_of_map_insertion_order() {
+        use p2p::SessionId;
+        use std::collections::HashMap;
+
+        let first: HashMap<_, _> = [4, 1, 3, 2]
+            .into_iter()
+            .map(|id| (SessionId::from(id), ()))
+            .collect();
+        let second: HashMap<_, _> = [2, 3, 1, 4]
+            .into_iter()
+            .map(|id| (SessionId::from(id), ()))
+            .collect();
+        let expected: Vec<_> = [1, 2, 3, 4].into_iter().map(SessionId::from).collect();
+        assert_eq!(simulation_timeout_order(&first), expected);
+        assert_eq!(simulation_timeout_order(&second), expected);
+    }
 
     #[test]
     fn test_identify_rejects_dns_loopback_listen_addr() {
