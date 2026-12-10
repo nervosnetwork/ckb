@@ -19,7 +19,10 @@ use ckb_store::ChainStore;
 use ckb_sync::{Relayer, SyncShared, Synchronizer};
 use ckb_test_chain_utils::{always_success_cellbase, always_success_consensus};
 use ckb_types::{
-    core::{BlockBuilder, BlockView, cell::resolve_transaction},
+    core::{
+        BlockBuilder, BlockView, Capacity, TransactionBuilder, TransactionView,
+        cell::resolve_transaction,
+    },
     packed,
     prelude::*,
 };
@@ -81,6 +84,9 @@ struct NodeConfig {
     blocks: Vec<BlockView>,
     target: packed::Byte32,
     leader: bool,
+    transaction: Option<TransactionView>,
+    ready: tokio::sync::watch::Sender<bool>,
+    chain_ready: tokio::sync::watch::Receiver<bool>,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
@@ -92,6 +98,9 @@ async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()>
         blocks,
         target,
         leader,
+        transaction,
+        ready,
+        mut chain_ready,
         finished,
         mut stopped,
         scope,
@@ -184,14 +193,29 @@ async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()>
         .await
         .map_err(|e| anyhow::anyhow!("raw session: {e}"))?;
     let mut poll = tokio::time::interval(Duration::from_millis(100));
+    let mut synchronized = false;
+    let mut submitted = false;
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
+            _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() => {
+                shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.map_err(|e| anyhow::anyhow!("submit transaction: {e}"))?;
+                submitted = true;
+            }
             _ = poll.tick() => {
                 if !leader && shared.active_chain().tip_header().hash() == target {
                     ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower reached tip without an identified peer");
-                    finished.send(true)?;
-                    break;
+                    if !synchronized {
+                        ready.send(true)?;
+                        synchronized = true;
+                    }
+                    let accepted = if let Some(tx) = &transaction {
+                        !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
+                    } else { true };
+                    if accepted {
+                        finished.send(true)?;
+                        break;
+                    }
                 }
             }
         }
@@ -219,6 +243,11 @@ fn main() -> Result<()> {
         .parse()
         .context("height must be a u64")?;
     let fault = args.next().unwrap_or_else(|| "none".to_owned());
+    let workload = args.next().unwrap_or_else(|| "sync".to_owned());
+    ensure!(
+        workload == "sync" || workload == "relay",
+        "workload must be sync or relay"
+    );
     ensure!(
         fault == "none" || fault == "hold",
         "fault must be none or hold"
@@ -229,14 +258,44 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold]"
+        "usage: ckb-dst [seed] [height] [none|hold] [sync|relay]"
     );
     let (consensus, blocks) = fixture(height)?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
+    let transaction = if workload == "relay" {
+        let cellbase = blocks
+            .last()
+            .unwrap()
+            .transactions()
+            .first()
+            .cloned()
+            .context("tip cellbase")?;
+        let previous = cellbase
+            .output_pts()
+            .first()
+            .cloned()
+            .context("relay workload needs a spendable tip cellbase; increase height")?;
+        let dep = consensus.genesis_block().transactions()[0].output_pts()[0].clone();
+        Some(
+            TransactionBuilder::default()
+                .input(packed::CellInput::new(previous, 0))
+                .output(
+                    packed::CellOutput::new_builder()
+                        .capacity(Capacity::bytes(500)?)
+                        .build(),
+                )
+                .output_data(ckb_types::bytes::Bytes::new())
+                .cell_dep(packed::CellDep::new_builder().out_point(dep).build())
+                .build(),
+        )
+    } else {
+        None
+    };
     let leader_scope = Arc::new(Mutex::new(None));
     let follower_scope = Arc::new(Mutex::new(None));
     let (finished, stopped) = tokio::sync::watch::channel(false);
+    let (ready, chain_ready) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
     let fault_observer = stopped.clone();
     let leader = NodeConfig {
@@ -244,6 +303,9 @@ fn main() -> Result<()> {
         blocks,
         target: target.clone(),
         leader: true,
+        transaction: transaction.clone(),
+        ready: ready.clone(),
+        chain_ready: chain_ready.clone(),
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
@@ -253,6 +315,9 @@ fn main() -> Result<()> {
         blocks: vec![],
         target,
         leader: false,
+        transaction,
+        ready,
+        chain_ready,
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),
@@ -301,6 +366,8 @@ fn main() -> Result<()> {
     drop(follower_scope.lock().unwrap().take());
     result.map_err(|e| anyhow::anyhow!("simulation failed: {e}"))?;
     ensure!(*observer.borrow(), "follower did not reach the target tip");
-    println!("seed={seed} height={height}: follower synchronized (fault={fault})");
+    println!(
+        "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
+    );
     Ok(())
 }
