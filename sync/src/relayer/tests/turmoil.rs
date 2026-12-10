@@ -617,6 +617,7 @@ struct SyncNodeConfig {
     trace: Option<Arc<Mutex<Vec<String>>>>,
     start_barrier: Option<Arc<tokio::sync::Barrier>>,
     hold_completion: bool,
+    drop_relay_request: bool,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -643,6 +644,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         trace,
         start_barrier,
         hold_completion,
+        drop_relay_request,
     } = config;
     let node = if observe_tip { "follower" } else { "leader" };
     let record = |event: &dyn Fn() -> String| {
@@ -746,6 +748,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     });
     let mut transaction_sent = false;
     let mut transaction_observed = false;
+    let mut request_expired = false;
     let mut chain_synchronized = false;
     let mut rejects = shared
         .shared()
@@ -820,9 +823,21 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         _ => 0,
                     };
                     relay_messages.fetch_or(bit, Ordering::Relaxed);
+                    if drop_relay_request && bit == 2 && !dropped.swap(true, Ordering::Relaxed) {
+                        record(&|| "fault drop-get-relay-transactions".into());
+                        continue;
+                    }
                 }
                 write_frame(&mut writer, id, &bytes).await?;
             }
+        }
+        if drop_relay_request && !request_expired && turmoil::elapsed() >= Duration::from_secs(32)
+            && let Some(tx) = &transaction
+            && !shared.state().already_known_tx(&tx.hash())
+            && shared.state().unknown_tx_hashes().get_priority(&tx.hash()).is_none()
+        {
+            record(&|| "transaction-request-expired".into());
+            request_expired = true;
         }
         if observe_tip && shared.active_chain().tip_header().hash() == expected_tip {
             if !chain_synchronized {
@@ -995,6 +1010,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 trace: None,
                 start_barrier: None,
                 hold_completion: false,
+                drop_relay_request: false,
             },
         )
         .await;
@@ -1024,16 +1040,17 @@ fn idle_two_nodes_replay_across_processes() {
             .unwrap();
         let relay_tx = std::env::var("CKB_DST_IDLE_RELAY").as_deref() == Ok("1");
         let hold_link = std::env::var("CKB_DST_IDLE_HOLD").as_deref() == Ok("1");
+        let drop_request = std::env::var("CKB_DST_IDLE_DROP_REQUEST").as_deref() == Ok("1");
         std::fs::write(
             path,
-            run_idle_two_nodes(seed, relay_tx, hold_link).join("\n"),
+            run_idle_two_nodes(seed, relay_tx, hold_link, drop_request).join("\n"),
         )
         .unwrap();
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("idle.trace");
-    let run = |seed: u64, relay_tx: bool, hold_link: bool| {
+    let run = |seed: u64, relay_tx: bool, hold_link: bool, drop_request: bool| {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1046,6 +1063,10 @@ fn idle_two_nodes_replay_across_processes() {
             .env("CKB_DST_REPLAY_SEED", seed.to_string())
             .env("CKB_DST_IDLE_RELAY", if relay_tx { "1" } else { "0" })
             .env("CKB_DST_IDLE_HOLD", if hold_link { "1" } else { "0" })
+            .env(
+                "CKB_DST_IDLE_DROP_REQUEST",
+                if drop_request { "1" } else { "0" },
+            )
             .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
@@ -1071,9 +1092,14 @@ fn idle_two_nodes_replay_across_processes() {
         }
         std::fs::read_to_string(&path).unwrap()
     };
-    for (relay_tx, hold_link) in [(false, false), (true, false), (true, true)] {
+    for (relay_tx, hold_link, drop_request) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         for seed in [7, 19] {
-            let first = run(seed, relay_tx, hold_link);
+            let first = run(seed, relay_tx, hold_link, drop_request);
             for expected in [
                 "leader connected",
                 "follower connected",
@@ -1092,7 +1118,7 @@ fn idle_two_nodes_replay_across_processes() {
             ] {
                 assert!(first.contains(expected), "seed {seed}: missing {expected}");
             }
-            if relay_tx {
+            if relay_tx && !drop_request {
                 for expected in [
                     "leader outgoing protocol=101 kind=RelayTransactionHashes",
                     "follower incoming protocol=101 kind=RelayTransactionHashes",
@@ -1101,6 +1127,16 @@ fn idle_two_nodes_replay_across_processes() {
                     "leader outgoing protocol=101 kind=RelayTransactions",
                     "follower incoming protocol=101 kind=RelayTransactions",
                     "follower transaction-verified",
+                ] {
+                    assert!(first.contains(expected), "seed {seed}: missing {expected}");
+                }
+            }
+            if drop_request {
+                for expected in [
+                    "leader outgoing protocol=101 kind=RelayTransactionHashes",
+                    "follower incoming protocol=101 kind=RelayTransactionHashes",
+                    "follower outgoing protocol=101 kind=GetRelayTransactions",
+                    "fault drop-get-relay-transactions",
                 ] {
                     assert!(first.contains(expected), "seed {seed}: missing {expected}");
                 }
@@ -1119,7 +1155,7 @@ fn idle_two_nodes_replay_across_processes() {
                     "announcement must be sent while held and received after release"
                 );
             }
-            let second = run(seed, relay_tx, hold_link);
+            let second = run(seed, relay_tx, hold_link, drop_request);
             if first != second {
                 let first_lines: Vec<_> = first.lines().collect();
                 let second_lines: Vec<_> = second.lines().collect();
@@ -1129,7 +1165,7 @@ fn idle_two_nodes_replay_across_processes() {
                     .position(|(a, b)| a != b)
                     .unwrap_or(first_lines.len().min(second_lines.len()));
                 panic!(
-                    "seed {seed}, relay={relay_tx}, hold={hold_link}: traces differ at event {index}: {:?} vs {:?}",
+                    "seed {seed}, relay={relay_tx}, hold={hold_link}, drop={drop_request}: traces differ at event {index}: {:?} vs {:?}",
                     first_lines.get(index),
                     second_lines.get(index)
                 );
@@ -1140,7 +1176,12 @@ fn idle_two_nodes_replay_across_processes() {
 
 // Both nodes begin with the same immutable chain fixture. The startup barrier
 // keeps real database initialization outside the timed protocol exchange.
-fn run_idle_two_nodes(seed: u64, relay_tx: bool, hold_link: bool) -> Vec<String> {
+fn run_idle_two_nodes(
+    seed: u64,
+    relay_tx: bool,
+    hold_link: bool,
+    drop_request: bool,
+) -> Vec<String> {
     use ckb_store::ChainStore;
     let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, REPLAY_EPOCH_MS);
     let height = if relay_tx {
@@ -1205,6 +1246,7 @@ fn run_idle_two_nodes(seed: u64, relay_tx: bool, hold_link: bool) -> Vec<String>
         trace: Some(Arc::clone(&trace)),
         start_barrier: Some(Arc::clone(&barrier)),
         hold_completion: true,
+        drop_relay_request: drop_request && observe_tip,
     };
     let leader = config(
         false,
@@ -1221,7 +1263,7 @@ fn run_idle_two_nodes(seed: u64, relay_tx: bool, hold_link: bool) -> Vec<String>
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
-        .simulation_duration(Duration::from_secs(10))
+        .simulation_duration(Duration::from_secs(if drop_request { 45 } else { 10 }))
         .build();
     sim.client("leader", async move {
         let listener = TcpListener::bind("0.0.0.0:2345").await?;
@@ -1250,7 +1292,7 @@ fn run_idle_two_nodes(seed: u64, relay_tx: bool, hold_link: bool) -> Vec<String>
                 .push(format!("{} fault release", replay_now_ns()));
             turmoil::release("leader", "follower");
         }
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        tokio::time::sleep(Duration::from_secs(if drop_request { 34 } else { 4 })).await;
         stop.send(true).unwrap();
         Ok(())
     });
@@ -1261,11 +1303,17 @@ fn run_idle_two_nodes(seed: u64, relay_tx: bool, hold_link: bool) -> Vec<String>
     result.unwrap();
     assert!(leader_disconnected.load(Ordering::Relaxed));
     assert!(follower_disconnected.load(Ordering::Relaxed));
-    if relay_tx {
+    if relay_tx && !drop_request {
         assert_eq!(
             relay_messages.load(Ordering::Relaxed) & 7,
             7,
             "missing Relay transaction exchange"
+        );
+    }
+    if drop_request {
+        assert!(
+            dropped.load(Ordering::Relaxed),
+            "transaction request was not dropped"
         );
     }
     trace.lock().unwrap().clone()
@@ -1399,6 +1447,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 trace: leader_trace,
                 start_barrier: None,
                 hold_completion: false,
+                drop_relay_request: false,
             },
         )
         .await?;
@@ -1432,6 +1481,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 trace: follower_trace,
                 start_barrier: None,
                 hold_completion: false,
+                drop_relay_request: false,
             },
         )
         .await?;
@@ -1553,6 +1603,7 @@ fn resume_persisted_node(
         trace: None,
         start_barrier: None,
         hold_completion: false,
+        drop_relay_request: false,
     };
     let follower = SyncNodeConfig {
         consensus,
@@ -1577,6 +1628,7 @@ fn resume_persisted_node(
         trace: None,
         start_barrier: None,
         hold_completion: false,
+        drop_relay_request: false,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(19)

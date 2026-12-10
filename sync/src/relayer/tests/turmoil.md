@@ -186,8 +186,11 @@ handlers and transaction pools while the chain remains unchanged. A held-link
 variant checks that the leader emits its transaction announcement while the link
 is held, the follower receives it only after release, and relay succeeds; it also
 compares the recorded traces across processes. `hold` models delay, not packet
-loss. These cases do not reproduce a live chain worker's scheduling or Tentacle
-behavior.
+loss. Another variant discards one complete `GetRelayTransactions` message at the
+adapter and records the subsequent events through the retry window. The test
+requires the drop to occur and compares traces; it does not require the transaction
+to remain unavailable. This is application-message loss, not TCP packet loss.
+These cases do not reproduce a live chain worker's scheduling or Tentacle behavior.
 
 Starting from independent chain states, the follower downloads and verifies three blocks. A
 second case discards one outbound SendBlock at the adapter and verifies a later
