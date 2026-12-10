@@ -5,8 +5,13 @@ use std::{
 
 #[test]
 fn standalone_runner_synchronizes_two_nodes() {
+    run_case("none");
+    run_case("hold");
+}
+
+fn run_case(fault: &str) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ckb-dst"))
-        .args(["7", "3"])
+        .args(["7", "3", fault])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

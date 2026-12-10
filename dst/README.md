@@ -3,6 +3,8 @@
 Run `cargo run -p ckb-dst -- 7 3` to synchronize a three-block fixture between
 two nodes over Turmoil TCP. The arguments are the seed and the fixture height
 (1–100). `cargo test -p ckb-dst` checks the executable in a separate process.
+Add `hold` as a third argument to hold the link for two virtual seconds before
+releasing it, then require synchronization to complete. The default is `none`.
 
 The nodes run real Tentacle, Identify, Ping, Discovery, Sync, Relay, transaction
 pool and chain services. The fixture inserts source blocks with verification

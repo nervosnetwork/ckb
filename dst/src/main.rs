@@ -218,11 +218,19 @@ fn main() -> Result<()> {
         .unwrap_or("3")
         .parse()
         .context("height must be a u64")?;
+    let fault = args.next().unwrap_or_else(|| "none".to_owned());
+    ensure!(
+        fault == "none" || fault == "hold",
+        "fault must be none or hold"
+    );
     ensure!(
         height > 0 && height <= 100,
         "height must be between 1 and 100"
     );
-    ensure!(args.next().is_none(), "usage: ckb-dst [seed] [height]");
+    ensure!(
+        args.next().is_none(),
+        "usage: ckb-dst [seed] [height] [none|hold]"
+    );
     let (consensus, blocks) = fixture(height)?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
@@ -230,6 +238,7 @@ fn main() -> Result<()> {
     let follower_scope = Arc::new(Mutex::new(None));
     let (finished, stopped) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
+    let fault_observer = stopped.clone();
     let leader = NodeConfig {
         consensus: consensus.clone(),
         blocks,
@@ -253,6 +262,18 @@ fn main() -> Result<()> {
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
         .simulation_duration(Duration::from_secs(80))
         .build();
+    if fault == "hold" {
+        sim.client("fault", async move {
+            turmoil::hold("leader", "follower");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !*fault_observer.borrow(),
+                "synchronization completed while link was held"
+            );
+            turmoil::release("leader", "follower");
+            Ok(())
+        });
+    }
     sim.client("leader", async move {
         let listener = turmoil::net::TcpListener::bind("0.0.0.0:7891").await?;
         let (socket, _) = listener.accept().await?;
@@ -280,6 +301,6 @@ fn main() -> Result<()> {
     drop(follower_scope.lock().unwrap().take());
     result.map_err(|e| anyhow::anyhow!("simulation failed: {e}"))?;
     ensure!(*observer.borrow(), "follower did not reach the target tip");
-    println!("seed={seed} height={height}: follower synchronized");
+    println!("seed={seed} height={height}: follower synchronized (fault={fault})");
     Ok(())
 }
