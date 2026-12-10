@@ -10,7 +10,6 @@ use crate::{
 use ckb_logger::debug;
 use p2p::{SessionId, multiaddr::Multiaddr, service::SessionType as RawSessionType};
 use rand::seq::SliceRandom;
-use rand::thread_rng;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const EVICTION_PROTECT_PEERS: usize = 8;
@@ -202,8 +201,7 @@ impl PeerRegistry {
             .unwrap_or_default();
 
         // randomly evict a peer
-        let mut rng = thread_rng();
-        evict_group.choose(&mut rng).map(|peer| {
+        crate::with_network_rng(|rng| evict_group.choose(rng)).map(|peer| {
             debug!("Disconnect inbound peer {:?}", peer.connected_addr);
             peer.session_id
         })

@@ -140,10 +140,9 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
 
                             let max = ::std::cmp::min(MAX_ADDR_TO_SEND, count as usize);
                             if items.len() > max {
-                                items = items
-                                    .choose_multiple(&mut rand::thread_rng(), max)
-                                    .cloned()
-                                    .collect();
+                                items = crate::with_network_rng(|rng| {
+                                    items.choose_multiple(rng, max).cloned().collect()
+                                });
                             }
 
                             state.addr_known.extend(items.iter());
@@ -238,10 +237,13 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
         }
 
         if !announce_list.is_empty() {
-            let mut rng = rand::thread_rng();
             let mut keys = self.sessions.keys().cloned().collect::<Vec<_>>();
+            if crate::seeded_network_rng_active() {
+                keys.sort();
+                announce_list.sort_by_key(|(addr, flags)| (addr.to_string(), flags.bits()));
+            }
             for announce_multiaddr in announce_list {
-                keys.shuffle(&mut rng);
+                crate::with_network_rng(|rng| keys.shuffle(rng));
                 for key in keys.iter().take(3) {
                     if let Some(value) = self.sessions.get_mut(key) {
                         trace!(

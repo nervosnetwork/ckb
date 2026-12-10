@@ -90,15 +90,27 @@ pub fn with_simulation_seed<T>(seed: u64, run: impl FnOnce() -> T) -> T {
     run()
 }
 
-fn random_index(range: std::ops::Range<usize>) -> usize {
-    use rand::Rng;
+fn with_network_rng<T>(f: impl FnOnce(&mut dyn rand::RngCore) -> T) -> T {
+    let mut f = Some(f);
     #[cfg(feature = "simulation")]
-    if let Some(value) =
-        SIMULATION_RNG.with_borrow_mut(|rng| rng.as_mut().map(|rng| rng.gen_range(range.clone())))
+    if let Some(value) = SIMULATION_RNG
+        .with_borrow_mut(|rng| rng.as_mut().map(|rng| f.take().expect("rng callback")(rng)))
     {
         return value;
     }
-    rand::thread_rng().gen_range(range)
+    f.take().expect("rng callback")(&mut rand::thread_rng())
+}
+
+fn seeded_network_rng_active() -> bool {
+    #[cfg(feature = "simulation")]
+    return SIMULATION_RNG.with_borrow(|rng| rng.is_some());
+    #[cfg(not(feature = "simulation"))]
+    false
+}
+
+fn random_index(range: std::ops::Range<usize>) -> usize {
+    use rand::Rng;
+    with_network_rng(|rng| rng.gen_range(range))
 }
 
 #[cfg(all(test, feature = "simulation"))]

@@ -86,14 +86,15 @@ adapter provides the dial queue and Turmoil/Tentacle connect and accept operatio
 the harness owns the loops and their lifetimes. A dropped or failed dial releases
 its pending state. The real protocol checker is separately exercised against
 an incomplete peer with virtual time. The Sync/Relay fixture uses fixed test-only
-node identity keys, genesis timestamp and Turmoil epoch. Discovery selection, handshake randomness, chain threads and
+node identity keys, genesis timestamp and Turmoil epoch. Some Discovery randomness, handshake randomness, chain threads and
 storage are not controlled by the simulation seed, so this is not whole-node
 deterministic replay.
 Set `CKB_DST_SEEDS=1,2,3` to select seeds for real-network Sync/Relay scenarios
 that normally run seeds 7 and 19. A failing test prints its current seed. This
 is a seed sweep, not a guarantee of complete replay.
-The peer-store address shuffle uses the scoped simulation seed on the simulated
-thread. Other random choices, hash iteration order and real OS threads remain
+Peer-store shuffles, bootnode selection, network address selection, peer eviction
+sampling and Discovery shuffles use the scoped simulation seed on the simulated
+thread. Some hash iteration, Discovery bloom-filter randomness and real OS threads remain
 uncontrolled; `StdRng` also does not promise replay across dependency versions.
 Turmoil 0.7.2 drops TCP segments during `partition` without retransmission;
 after repair, subsequent segments can remain blocked behind the missing sequence.

@@ -346,13 +346,14 @@ impl NetworkState {
 
     pub(crate) fn public_addrs(&self, count: usize) -> Vec<Multiaddr> {
         let public_addrs = self.public_addrs.read();
-        if public_addrs.len() <= count {
-            return public_addrs.iter().cloned().collect();
+        let mut addrs: Vec<_> = public_addrs.iter().cloned().collect();
+        if crate::seeded_network_rng_active() {
+            addrs.sort_by_key(ToString::to_string);
+        }
+        if addrs.len() <= count {
+            return addrs;
         } else {
-            public_addrs
-                .iter()
-                .cloned()
-                .choose_multiple(&mut rand::thread_rng(), count)
+            crate::with_network_rng(|rng| addrs.into_iter().choose_multiple(rng, count))
         }
     }
 
@@ -560,12 +561,14 @@ impl NetworkState {
             .values()
             .cloned()
             .collect::<HashSet<_>>();
-        if observed_addrs.len() <= count {
-            return observed_addrs.into_iter().collect();
+        let mut addrs: Vec<_> = observed_addrs.into_iter().collect();
+        if crate::seeded_network_rng_active() {
+            addrs.sort_by_key(ToString::to_string);
+        }
+        if addrs.len() <= count {
+            return addrs;
         } else {
-            observed_addrs
-                .into_iter()
-                .choose_multiple(&mut rand::thread_rng(), count)
+            crate::with_network_rng(|rng| addrs.into_iter().choose_multiple(rng, count))
         }
     }
 
@@ -1271,13 +1274,15 @@ impl NetworkService {
             let anchors: Vec<_> = peer_store.mut_anchors().drain().collect();
             addrs.extend(anchors);
             // Get bootnodes randomly
-            let bootnodes = self
-                .network_state
-                .bootnodes
-                .iter()
-                .choose_multiple(&mut rand::thread_rng(), count.saturating_sub(addrs.len()))
-                .into_iter()
-                .cloned();
+            let bootnodes = crate::with_network_rng(|rng| {
+                self.network_state
+                    .bootnodes
+                    .iter()
+                    .choose_multiple(rng, count.saturating_sub(addrs.len()))
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
             addrs.extend(bootnodes);
             addrs
         });
