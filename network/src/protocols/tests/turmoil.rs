@@ -210,6 +210,147 @@ fn tentacle_turmoil_tcp_recovers_after_link_hold() {
     }
 }
 
+#[test]
+fn tentacle_reconnects_with_a_new_session() {
+    for seed in [7, 19] {
+        run_reconnect_simulation(seed);
+    }
+}
+
+fn run_reconnect_simulation(seed: u64) {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let state = |path: &std::path::Path| {
+        Arc::new(
+            NetworkState::from_config(NetworkConfig {
+                path: path.to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 5,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let first = state(first_dir.path());
+    let second = state(second_dir.path());
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let other_barrier = Arc::clone(&barrier);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .simulation_duration(Duration::from_secs(20))
+        .build();
+    sim.client("listener", async move {
+        reconnecting_node(first, true, barrier).await?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        reconnecting_node(second, false, other_barrier).await?;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+async fn reconnecting_node(
+    state: Arc<NetworkState>,
+    listen: bool,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> std::io::Result<()> {
+    let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let peer = Arc::new(Mutex::new(None));
+    let protocol = CKBProtocol::new_with_support_protocol(
+        SupportProtocols::RelayV3,
+        Box::new(Probe {
+            events,
+            connected: Arc::new(AtomicUsize::new(0)),
+            disconnected: Arc::new(AtomicUsize::new(0)),
+            peer: Arc::clone(&peer),
+        }),
+        Arc::clone(&state),
+    );
+    let callback = crate::protocols::identify::IdentifyCallback::new(
+        Arc::clone(&state),
+        "dst".into(),
+        "dst-test".into(),
+        crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY,
+    );
+    let identify = SupportProtocols::Identify.build_meta_with_service_handle(move || {
+        p2p::service::ProtocolHandle::Callback(Box::new(
+            crate::protocols::identify::IdentifyProtocol::new(callback).global_ip_only(false),
+        ))
+    });
+    let mut service = ServiceBuilder::default()
+        .insert_protocol(protocol.build())
+        .insert_protocol(identify)
+        .handshake_type(state.local_private_key().clone().into())
+        .forever(true)
+        .build(EventHandler {
+            network_state: Arc::clone(&state),
+        });
+    let control = service.control().clone();
+    let task = tokio::spawn(async move { service.run().await });
+    let listener = if listen {
+        Some(turmoil::net::TcpListener::bind("0.0.0.0:7895").await?)
+    } else {
+        None
+    };
+    let mut previous = None;
+    for _ in 0..2 {
+        barrier.wait().await;
+        let (socket, info) = if let Some(listener) = &listener {
+            let (socket, _) = listener.accept().await?;
+            let local = p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?);
+            (socket, RawSessionInfo::inbound(local))
+        } else {
+            let socket = turmoil::net::TcpStream::connect(("listener", 7895)).await?;
+            (
+                socket,
+                RawSessionInfo::outbound(TargetProtocol::Single(
+                    SupportProtocols::Identify.protocol_id(),
+                )),
+            )
+        };
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        control
+            .raw_session(socket, remote, info)
+            .await
+            .map_err(std::io::Error::other)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut connected = false;
+            let mut received = false;
+            while !connected || !received {
+                match receiver.recv().await.expect("protocol event channel") {
+                    "connected" => connected = true,
+                    "received" => received = true,
+                    "disconnected" => panic!("disconnected before exchange"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        let current = peer.lock().unwrap().expect("connected peer");
+        assert_ne!(previous, Some(current), "reconnect reused the old session");
+        previous = Some(current);
+        barrier.wait().await;
+        if !listen {
+            control
+                .disconnect(current)
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while receiver.recv().await.expect("protocol event channel") != "disconnected" {}
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        assert!(state.with_peer_registry(|registry| registry.peers().is_empty()));
+        barrier.wait().await;
+    }
+    control.shutdown().await.map_err(std::io::Error::other)?;
+    task.await.map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 fn run_simulation(seed: u64, hold_link: bool) {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();

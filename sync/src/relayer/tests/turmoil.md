@@ -40,7 +40,9 @@ the actual Tentacle connection lifecycle is not exercised.
 `cargo test -p ckb-network --features simulation --lib protocols::tests::turmoil::` uses
 Tentacle `raw_session` with Turmoil TCP to exercise the real encrypted handshake,
 Identify, Discovery address exchange, peer registry, CKB framing, notifications, Identify timeout and disconnect
-callbacks. `cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
+callbacks. Another scenario reconnects the same two network services and checks
+that both endpoints receive a new session and exchange messages again.
+`cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
 connects real Identify, Ping, Discovery, Sync and Relay handlers and transaction pools through the same
 Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified
 transaction, including with a temporarily held link. A separate held-link case
