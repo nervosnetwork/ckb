@@ -50,6 +50,7 @@ async fn query_simulated_rpc(
     ready: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
     target: packed::Byte32,
+    expected_peer: String,
 ) -> Result<()> {
     while !ready.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -57,18 +58,30 @@ async fn query_simulated_rpc(
     let stream = turmoil::net::TcpStream::connect("follower:8114").await?;
     let (read, mut write) = tokio::io::split(stream);
     write
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n")
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_peers\",\"params\":[]}\n")
         .await?;
     write.shutdown().await?;
     let mut response = String::new();
-    BufReader::new(read).read_line(&mut response).await?;
-    let response: serde_json::Value = serde_json::from_str(&response)?;
-    let header: ckb_jsonrpc_types::HeaderView = serde_json::from_value(response["result"].clone())
-        .context("invalid get_tip_header response")?;
+    let mut read = BufReader::new(read);
+    read.read_line(&mut response).await?;
+    let header_response: serde_json::Value = serde_json::from_str(&response)?;
+    let header: ckb_jsonrpc_types::HeaderView =
+        serde_json::from_value(header_response["result"].clone())
+            .context("invalid get_tip_header response")?;
     let expected: ckb_types::H256 = target.unpack();
     ensure!(
         header.hash == expected,
         "RPC tip differs from synchronized chain tip"
+    );
+    response.clear();
+    read.read_line(&mut response).await?;
+    let peers: serde_json::Value = serde_json::from_str(&response)?;
+    ensure!(
+        peers["id"] == 2
+            && peers["result"]
+                .as_array()
+                .is_some_and(|peers| peers.iter().any(|peer| peer["node_id"] == expected_peer)),
+        "RPC did not report the expected connected peer"
     );
     verified.store(true, Ordering::Release);
     Ok(())
@@ -392,17 +405,12 @@ async fn node(config: NodeConfig) -> Result<()> {
         max_request_body_size: 20_000_000,
         threads: None,
         rpc_batch_limit: Some(1000),
-        modules: vec![RpcModule::Chain],
+        modules: vec![RpcModule::Chain, RpcModule::Net],
         reject_ill_transactions: true,
         enable_deprecated_rpc: false,
         extra_well_known_lock_scripts: vec![],
         extra_well_known_type_scripts: vec![],
     };
-    let rpc = Arc::new(
-        ckb_rpc::ServiceBuilder::new(&rpc_config)
-            .enable_chain(shared.shared().clone())
-            .build(),
-    );
     let mut sync = Synchronizer::new(controller.clone(), Arc::clone(&shared));
     sync.inline_blocking_for_simulation();
     let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
@@ -492,6 +500,16 @@ async fn node(config: NodeConfig) -> Result<()> {
         TransportType::Tcp,
     );
     let (network, control, service_task) = service.start_simulation();
+    let rpc = Arc::new(
+        ckb_rpc::ServiceBuilder::new(&rpc_config)
+            .enable_chain(shared.shared().clone())
+            .enable_net(
+                network.clone(),
+                Arc::clone(&shared),
+                Arc::new(controller.clone()),
+            )
+            .build(),
+    );
     if node_key == 1 {
         *leader_network.lock().unwrap() = Some((Arc::clone(&state), control.clone()));
     } else if !leader {
@@ -873,6 +891,12 @@ fn main() -> Result<()> {
     let backup_identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([3; 32])
         .map_err(|e| anyhow::anyhow!("backup identity: {e}"))?
         .peer_id();
+    let rpc_expected_peer = if fault == "multi-peer" {
+        &backup_identity
+    } else {
+        &identity
+    }
+    .to_base58();
     let backup_ip = sim.lookup("backup");
     let mut backup_addr = socketaddr_to_multiaddr(std::net::SocketAddr::new(backup_ip, 7891));
     backup_addr.push(ckb_network::multiaddr::Protocol::P2P(
@@ -1123,7 +1147,7 @@ fn main() -> Result<()> {
         });
     }
     sim.client("rpc-client", async move {
-        query_simulated_rpc(rpc_ready, rpc_verified, rpc_target)
+        query_simulated_rpc(rpc_ready, rpc_verified, rpc_target, rpc_expected_peer)
             .await
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
