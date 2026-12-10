@@ -45,7 +45,7 @@ impl PingHandler {
         network_state: Arc<NetworkState>,
     ) -> (PingHandler, Sender<()>) {
         let (control_sender, control_receiver) = channel(CONTROL_CHANNEL_BUFFER_SIZE);
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         (
             PingHandler {
                 interval,
@@ -63,13 +63,13 @@ impl PingHandler {
         trace!("received ping from: {:?}", id);
         self.network_state.with_peer_registry_mut(|reg| {
             if let Some(peer) = reg.get_peer_mut(id) {
-                peer.last_ping_protocol_message_received_at = Some(Instant::now());
+                peer.last_ping_protocol_message_received_at = Some(crate::monotonic_now());
             }
         });
     }
 
     fn pong_received(&mut self, id: SessionId, last_ping: Instant) {
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         self.network_state.with_peer_registry_mut(|reg| {
             if let Some(peer) = reg.get_peer_mut(id) {
                 peer.ping_rtt = Some(now.saturating_duration_since(last_ping));
@@ -79,7 +79,7 @@ impl PingHandler {
     }
 
     async fn ping_peers(&mut self, context: &ProtocolContext) {
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         let send_nonce = nonce(&now, self.start_time);
         let peers: HashSet<SessionId> = self
             .connected_session_ids
@@ -136,7 +136,7 @@ impl PingStatus {
 
     /// Time duration since we last send ping.
     fn elapsed(&self) -> Duration {
-        Instant::now().saturating_duration_since(self.last_ping_sent_at)
+        crate::monotonic_now().saturating_duration_since(self.last_ping_sent_at)
     }
 }
 
@@ -166,7 +166,7 @@ impl ServiceProtocol for PingHandler {
         self.connected_session_ids
             .entry(session.id)
             .or_insert_with(|| PingStatus {
-                last_ping_sent_at: Instant::now(),
+                last_ping_sent_at: crate::monotonic_now(),
                 processing: false,
                 nonce: 0,
             });

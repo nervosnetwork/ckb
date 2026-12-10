@@ -1,6 +1,6 @@
 use super::helper::{build_chain, new_transaction};
 use crate::{Relayer, SyncShared, synchronizer::Synchronizer};
-use ckb_app_config::NetworkConfig;
+use ckb_app_config::{NetworkConfig, SupportProtocol};
 use ckb_chain::ChainServiceScope;
 use ckb_network::{
     CKBProtocol, Flags, NetworkService, NetworkState, RawSessionInfo, SupportProtocols,
@@ -37,6 +37,7 @@ struct NodeConfig {
     initial_tip: Option<packed::Byte32>,
     weak: Arc<Mutex<Option<std::sync::Weak<SyncShared>>>>,
     use_worker: bool,
+    expect_ping_timeout: bool,
 }
 
 async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> {
@@ -56,6 +57,7 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
         initial_tip,
         weak,
         use_worker,
+        expect_ping_timeout,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let builder = if let Some(path) = database_dir {
@@ -99,6 +101,9 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
             path: dir.path().to_path_buf(),
             max_peers: 19,
             max_outbound_peers: 5,
+            support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
+            ping_interval_secs: 1,
+            ping_timeout_secs: if expect_ping_timeout { 3 } else { 60 },
             ..Default::default()
         })
         .unwrap(),
@@ -120,6 +125,8 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
         protocols,
         vec![
             SupportProtocols::Identify.protocol_id(),
+            SupportProtocols::Ping.protocol_id(),
+            SupportProtocols::Discovery.protocol_id(),
             SupportProtocols::Sync.protocol_id(),
             SupportProtocols::RelayV3.protocol_id(),
         ],
@@ -169,8 +176,14 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
                 submitted = true;
             }
             _ = poll.tick() => {
+                if observed_connection && expect_ping_timeout && state.with_peer_registry(|registry| registry.peers().is_empty()) {
+                    finished.send(true).unwrap();
+                    break;
+                }
                 if !observed_connection && state.with_peer_registry(|registry| registry.peers().values().any(|peer| {
                     peer.identify_info.is_some()
+                        && peer.protocols.contains_key(&SupportProtocols::Ping.protocol_id())
+                        && peer.protocols.contains_key(&SupportProtocols::Discovery.protocol_id())
                         && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id())
                         && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())
                 })) {
@@ -181,6 +194,8 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
                     if !synchronized {
                         let connected = state.with_peer_registry(|registry| registry.peers().values().any(|peer| {
                             peer.identify_info.is_some()
+                                && peer.protocols.contains_key(&SupportProtocols::Ping.protocol_id())
+                                && peer.protocols.contains_key(&SupportProtocols::Discovery.protocol_id())
                                 && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id())
                                 && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())
                         }));
@@ -192,7 +207,8 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
                         !shared.shared().tx_pool_controller()
                             .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()])).await.unwrap().is_empty()
                     } else { true };
-                    if transaction_received {
+                    let ping_received = state.with_peer_registry(|registry| registry.peers().values().any(|peer| peer.ping_rtt.is_some()));
+                    if transaction_received && ping_received {
                         finished.send(true).unwrap();
                         break;
                     }
@@ -231,11 +247,17 @@ fn real_tentacle_retries_blocks_after_long_link_hold() {
     }
 }
 
+#[test]
+fn real_tentacle_disconnects_after_ping_timeout() {
+    run_scenario(7, LinkFault::PingTimeout, false);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkFault {
     None,
     HoldAfterConnect,
     HoldBlocks,
+    PingTimeout,
 }
 
 fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
@@ -318,7 +340,7 @@ fn run_pair(
     let (chain_ready, ready) = tokio::sync::watch::channel(false);
     let (finished, stopped) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
-    let fault_observer = stopped.clone();
+    let mut fault_observer = stopped.clone();
     let connected = Arc::new(AtomicUsize::new(0));
     let weak_leader = Arc::new(Mutex::new(None));
     let weak_follower = Arc::new(Mutex::new(None));
@@ -338,6 +360,7 @@ fn run_pair(
         initial_tip: None,
         weak: Arc::clone(&weak_leader),
         use_worker,
+        expect_ping_timeout: fault == LinkFault::PingTimeout,
     };
     let follower = NodeConfig {
         consensus,
@@ -355,6 +378,7 @@ fn run_pair(
         initial_tip,
         weak: Arc::clone(&weak_follower),
         use_worker,
+        expect_ping_timeout: fault == LinkFault::PingTimeout,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
@@ -393,6 +417,7 @@ fn run_pair(
                 None
             };
             turmoil::hold("leader", "follower");
+            let held_at = tokio::time::Instant::now();
             let delay = if inflight.is_some() {
                 Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT + 2_000)
             } else {
@@ -403,6 +428,13 @@ fn run_pair(
                 !*fault_observer.borrow(),
                 "scenario finished while the link was held"
             );
+            if fault == LinkFault::PingTimeout {
+                tokio::time::timeout(Duration::from_secs(12), fault_observer.changed()).await??;
+                assert!(
+                    held_at.elapsed() >= Duration::from_secs(3),
+                    "peer disconnected before the ping timeout"
+                );
+            }
             if let Some((block, original)) = inflight {
                 let shared = follower_state
                     .lock()

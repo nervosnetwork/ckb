@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use ckb_logger::{debug, error, trace, warn};
-use ckb_systemtime::{Duration, Instant};
+use ckb_systemtime::Duration;
 use p2p::{
     SessionId, async_trait, bytes,
     context::{ProtocolContext, ProtocolContextMutRef, SessionContext},
@@ -222,7 +222,7 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
     }
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         // get announce list
         let mut announce_list = Vec::new();
         for (id, state) in self.sessions.iter_mut() {

@@ -514,3 +514,95 @@ async fn check_incomplete_peer(
     task.await.map_err(std::io::Error::other)?;
     Ok(())
 }
+
+#[cfg(feature = "simulation")]
+#[test]
+fn discovery_exchanges_addresses_over_turmoil() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let state = |path: &std::path::Path| {
+        Arc::new(
+            NetworkState::from_config(NetworkConfig {
+                path: path.to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 5,
+                support_protocols: vec![ckb_app_config::SupportProtocol::Discovery],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let first = state(first_dir.path());
+    let second = state(second_dir.path());
+    let advertised: p2p::multiaddr::Multiaddr = "/ip4/8.8.8.8/tcp/8114".parse().unwrap();
+    let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
+    first.with_peer_store_mut(|store| store.add_outbound_addr(advertised.clone(), flags));
+    let (done, mut completed) = tokio::sync::watch::channel(false);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(20))
+        .build();
+    sim.client("listener", async move {
+        let service = crate::NetworkService::new(
+            first,
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_network, control, task) = service.start_simulation();
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7894").await?;
+        let (socket, _) = listener.accept().await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        let local = p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?);
+        control
+            .raw_session(socket, remote, RawSessionInfo::inbound(local))
+            .await
+            .map_err(std::io::Error::other)?;
+        completed.changed().await.map_err(std::io::Error::other)?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        let service = crate::NetworkService::new(
+            Arc::clone(&second),
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_network, control, task) = service.start_simulation();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let socket = turmoil::net::TcpStream::connect(("listener", 7894)).await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        control
+            .raw_session(
+                socket,
+                remote,
+                RawSessionInfo::outbound(TargetProtocol::Single(
+                    SupportProtocols::Identify.protocol_id(),
+                )),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !second
+                .with_peer_store_mut(|store| store.addr_manager().get(&advertised).is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        done.send(true).map_err(std::io::Error::other)?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(
+        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+        || sim.run(),
+    )
+    .unwrap();
+}

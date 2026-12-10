@@ -8,7 +8,6 @@ use crate::{
     extract_peer_id,
 };
 use ckb_logger::debug;
-use ckb_systemtime::Instant;
 use p2p::{SessionId, multiaddr::Multiaddr, service::SessionType as RawSessionType};
 use rand::seq::SliceRandom;
 use rand::thread_rng;
@@ -169,7 +168,7 @@ impl PeerRegistry {
             &mut candidate_peers,
             EVICTION_PROTECT_PEERS,
             |peer1, peer2| {
-                let now = Instant::now();
+                let now = crate::monotonic_now();
                 let peer1_last_message = peer1
                     .last_ping_protocol_message_received_at
                     .map(|t| now.saturating_duration_since(t).as_secs())

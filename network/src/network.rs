@@ -422,7 +422,7 @@ impl NetworkState {
                 "Do not send repeated dial commands to network service: {:?}, {}",
                 peer_id, addr
             );
-            if Instant::now().saturating_duration_since(*dial_started) > DIAL_HANG_TIMEOUT {
+            if crate::monotonic_now().saturating_duration_since(*dial_started) > DIAL_HANG_TIMEOUT {
                 #[cfg(feature = "with_sentry")]
                 with_scope(
                     |scope| scope.set_fingerprint(Some(&["ckb-network", "dialing-timeout"])),
@@ -478,7 +478,7 @@ impl NetworkState {
         p2p_control.dial(addr.clone(), target)?;
         self.dialing_addrs.write().insert(
             extract_peer_id(&addr).expect("verified addr"),
-            Instant::now(),
+            crate::monotonic_now(),
         );
         Ok(())
     }
