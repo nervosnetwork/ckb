@@ -684,6 +684,7 @@ struct SyncNodeConfig {
         tokio::sync::mpsc::UnboundedSender<()>,
     )>,
     reconnect_transport: Option<SimulatedReconnect>,
+    reannounce_after_reconnect: bool,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -714,6 +715,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         drop_relay_request,
         mut session_events,
         mut reconnect_transport,
+        reannounce_after_reconnect,
     } = config;
     let node = if observe_tip { "follower" } else { "leader" };
     let record = |event: &dyn Fn() -> String| {
@@ -856,6 +858,14 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         sync.connected(Arc::clone(&sync_protocol), peer, "3").await;
                         relay.connected(Arc::clone(&relay_protocol), peer, "3").await;
                         session_connected = true;
+                        if reannounce_after_reconnect {
+                            let hash = transaction.as_ref().expect("transaction to reannounce").hash();
+                            let announcement = packed::RelayMessage::new_builder()
+                                .set(packed::RelayTransactionHashes::new_builder().tx_hashes(vec![hash]).build())
+                                .build();
+                            record(&|| "fault reannounce-transaction".into());
+                            relay_context.send_message_to(peer, announcement.as_bytes()).unwrap();
+                        }
                     }
                     None => { session_events = None; continue; }
                     _ => return Err(std::io::Error::other("invalid simulated session event")),
@@ -1130,6 +1140,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 drop_relay_request: false,
                 session_events: None,
                 reconnect_transport: None,
+                reannounce_after_reconnect: false,
             },
         )
         .await;
@@ -1228,6 +1239,7 @@ fn seeded_two_nodes_replay_across_processes() {
         (true, false, true, false, false),
         (true, false, false, true, false),
         (true, false, false, false, true),
+        (true, false, true, false, true),
     ] {
         for seed in [7, 19] {
             let first = run(seed, relay_tx, hold_link, drop_request, batch, reconnect);
@@ -1285,7 +1297,7 @@ fn seeded_two_nodes_replay_across_processes() {
             if reconnect {
                 let verified = first
                     .find("follower transaction-verified")
-                    .expect("verified before disconnect");
+                    .expect("transaction verified");
                 let mut last_connected = 0;
                 for node in ["leader", "follower"] {
                     let disconnected = first
@@ -1301,7 +1313,8 @@ fn seeded_two_nodes_replay_across_processes() {
                         .find(&format!("{node} transport-reconnected"))
                         .expect("new stream connected");
                     assert!(
-                        verified < transport_closed
+                        (!drop_request || verified > connected)
+                            && (drop_request || verified < transport_closed)
                             && transport_closed < disconnected
                             && disconnected < transport_opened
                             && transport_opened < connected
@@ -1309,6 +1322,27 @@ fn seeded_two_nodes_replay_across_processes() {
                     last_connected = last_connected.max(connected);
                 }
                 let after_reconnect = &first[last_connected..];
+                if drop_request {
+                    let injected = first
+                        .find("leader fault reannounce-transaction")
+                        .expect("reannouncement injected");
+                    assert!(
+                        injected < verified,
+                        "transaction must be verified after reannouncement"
+                    );
+                    for expected in [
+                        "follower outgoing protocol=101 kind=GetRelayTransactions",
+                        "leader incoming protocol=101 kind=GetRelayTransactions",
+                        "leader outgoing protocol=101 kind=RelayTransactions",
+                        "follower incoming protocol=101 kind=RelayTransactions",
+                        "follower transaction-verified",
+                    ] {
+                        assert!(
+                            after_reconnect.contains(expected),
+                            "seed {seed}: missing {expected} after reconnect"
+                        );
+                    }
+                }
                 for expected in [
                     "leader outgoing protocol=100 kind=GetHeaders",
                     "follower incoming protocol=100 kind=GetHeaders",
@@ -1453,6 +1487,7 @@ fn run_seeded_two_nodes(
         drop_relay_request: drop_request && observe_tip,
         session_events: None,
         reconnect_transport: None,
+        reannounce_after_reconnect: drop_request && reconnect && !observe_tip,
     };
     let mut leader = config(
         false,
@@ -1684,6 +1719,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 drop_relay_request: false,
                 session_events: None,
                 reconnect_transport: None,
+                reannounce_after_reconnect: false,
             },
         )
         .await?;
@@ -1721,6 +1757,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 drop_relay_request: false,
                 session_events: None,
                 reconnect_transport: None,
+                reannounce_after_reconnect: false,
             },
         )
         .await?;
@@ -1846,6 +1883,7 @@ fn resume_persisted_node(
         drop_relay_request: false,
         session_events: None,
         reconnect_transport: None,
+        reannounce_after_reconnect: false,
     };
     let follower = SyncNodeConfig {
         consensus,
@@ -1874,6 +1912,7 @@ fn resume_persisted_node(
         drop_relay_request: false,
         session_events: None,
         reconnect_transport: None,
+        reannounce_after_reconnect: false,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(19)

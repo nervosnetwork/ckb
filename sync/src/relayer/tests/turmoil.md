@@ -200,7 +200,11 @@ existing protocol state with a new session ID. It checks that the verified
 transaction remains in the follower's pool and both sides exchange GetHeaders
 after reconnecting. The test adapter closes the old simulated TCP stream and
 opens a new one, then models the session callbacks; it does not exercise Tentacle
-handshake or its real reconnection lifecycle.
+handshake or its real reconnection lifecycle. A combined fault case drops the
+first transaction request, reconnects, and explicitly injects a second announcement
+from the leader. It checks eventual transaction verification and compares traces;
+the reannouncement is supplied by the test, not a claim that production sends one
+automatically.
 These cases do not reproduce a live chain worker's scheduling or Tentacle behavior.
 
 Starting from independent chain states, the follower downloads and verifies three blocks. A
