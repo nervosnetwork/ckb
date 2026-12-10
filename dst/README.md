@@ -151,6 +151,9 @@ connection through the Turmoil transport adapter. Blocking chain workers, storag
 handshake randomness and some scheduling remain outside Turmoil, so a seed does
 not yet guarantee full deterministic replay. For the broader integration tests
 and their limits, see `sync/src/relayer/tests/turmoil.md`.
+Discovery's stable Bloom filter also uses uncontrolled randomness both when
+its hash kernels are initialized and inside the `bloom-filters` dependency
+when entries are inserted. A seeded outer hash alone would not make it replayable.
 The runner configures direct simulated connections and does not enable the
 HolePunching protocol. NAT traversal uses real sockets and randomness and is
 not covered. DNS seeding currently returns immediately in CKB because its
