@@ -236,7 +236,7 @@ fn simulation_rpc_handler(rpc: &ckb_rpc::IoHandler) -> ckb_rpc::IoHandler {
         rpc.iter()
             .map(|(name, method)| (name.clone(), method.clone())),
     );
-    for name in ["send_transaction", "submit_block"] {
+    for name in ["send_transaction", "get_block_template", "submit_block"] {
         let Some(jsonrpc_core::RemoteProcedure::Method(method)) = rpc
             .iter()
             .find_map(|(key, method)| (key == name).then_some(method))
@@ -288,6 +288,9 @@ mod rpc_adapter_tests {
                 Ok(ckb_systemtime::unix_time_as_millis().into())
             });
             rpc.add_method("submit_block", |_| async { Ok(serde_json::Value::Null) });
+            rpc.add_method("get_block_template", |_| async {
+                Ok(serde_json::Value::Null)
+            });
             let handler = super::simulation_rpc_handler(&rpc);
             let expected = ckb_systemtime::unix_time_as_millis();
             let response = handler
@@ -314,9 +317,15 @@ mod rpc_adapter_tests {
             Err(jsonrpc_core::Error::invalid_params("rejected"))
         });
         rpc.add_method("submit_block", |_| async { Ok("accepted".into()) });
+        rpc.add_method("get_block_template", |_| async { Ok("template".into()) });
         rpc.add_method("get_peers", |_| async { Ok("unwrapped".into()) });
         let wrapped = super::simulation_rpc_handler(&rpc);
-        for method in ["send_transaction", "submit_block", "get_peers"] {
+        for method in [
+            "send_transaction",
+            "get_block_template",
+            "submit_block",
+            "get_peers",
+        ] {
             let request = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
             let expected = rpc.handle_request(&request, None).await;
             let actual = wrapped.handle_request(&request, None).await;
@@ -353,6 +362,28 @@ async fn call_remote_rpc(
         .await
         .context("RPC wallet dropped response")?
         .map_err(anyhow::Error::msg)
+}
+
+async fn miner_template(
+    sender: &tokio::sync::mpsc::Sender<WalletRequest>,
+    node: u8,
+) -> Result<ckb_jsonrpc_types::BlockTemplate> {
+    let request =
+        r#"{"jsonrpc":"2.0","id":15,"method":"get_block_template","params":[]}"#.to_owned();
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        call_remote_rpc(sender, node, request),
+    )
+    .await??;
+    ensure!(
+        response["id"] == 15,
+        "unexpected block template response: {response}"
+    );
+    ensure!(
+        response.get("error").is_none(),
+        "get_block_template failed: {response}"
+    );
+    serde_json::from_value(response["result"].clone()).context("invalid block template")
 }
 
 async fn wallet_request(
@@ -1394,23 +1425,14 @@ async fn node(config: NodeConfig) -> Result<()> {
         let expected_parent: ckb_types::H256 = target.unpack();
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let controller = shared.shared().tx_pool_controller().clone();
-                let template = tokio::task::spawn_blocking(move || {
-                    controller.get_block_template(None, None, None)
-                })
-                .await
-                .unwrap();
-                if template
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some_and(|template| template.parent_hash == expected_parent)
-                {
+                if miner_template(&wallet, node_key).await?.parent_hash == expected_parent {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            Ok::<_, anyhow::Error>(())
         })
-        .await?;
+        .await??;
         if node_key == 1 {
             subscription_available.store(true, Ordering::Release);
         }
@@ -1462,21 +1484,16 @@ async fn node(config: NodeConfig) -> Result<()> {
             }
             _ = poll.tick() => {
                 if leader && submitted && !proposal_verified.load(Ordering::Acquire) {
-                    let controller = shared.shared().tx_pool_controller().clone();
-                    let template = tokio::task::spawn_blocking(move || controller.get_block_template(None, None, None)).await?;
-                    if let Some(template) = template.ok().and_then(Result::ok) {
+                        let template = miner_template(&wallet, node_key).await?;
                         let proposal: ckb_jsonrpc_types::ProposalShortId = transaction.as_ref().expect("submitted transaction").proposal_short_id().into();
                         if template.proposals.contains(&proposal) {
                             proposal_verified.store(true, Ordering::Release);
                         }
-                    }
                 }
                 let previous_mined = mined_tip.lock().unwrap().clone();
                 let previous_observed = mined_observed.lock().unwrap().clone();
                 if leader && mine && !mined && subscription_ready.load(Ordering::Acquire) && (proposal_height.is_none() || subscription_unsubscribed.load(Ordering::Acquire)) && (previous_mined.is_none() || mine_gate.load(Ordering::Acquire)) && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
-                    let pool = shared.shared().tx_pool_controller().clone();
-                    let template = tokio::task::spawn_blocking(move || pool.get_block_template(None, None, None)).await?;
-                    if let Some(template) = template.ok().and_then(Result::ok) {
+                        let template = miner_template(&wallet, node_key).await?;
                         let proposal: ckb_jsonrpc_types::ProposalShortId = transaction.as_ref().expect("mining transaction").proposal_short_id().into();
                         let tx_hash: ckb_types::H256 = transaction.as_ref().expect("mining transaction").hash().unpack();
                         let contains_tx = template.transactions.iter().any(|tx| tx.hash == tx_hash);
@@ -1515,7 +1532,6 @@ async fn node(config: NodeConfig) -> Result<()> {
                             if contains_tx { mine_done.store(true, Ordering::Release); }
                             mined = contains_tx;
                         }
-                    }
                 }
                 let peer = state.with_peer_registry(|registry| registry.peers().iter().find_map(|(id, peer)| {
                     (peer.identify_info.is_some() && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id()) && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())).then_some(*id)
@@ -2308,7 +2324,15 @@ fn main() -> Result<()> {
     }
     sim.client("rpc-wallet", async move {
         while let Some((node, request, reply)) = wallet_requests.recv().await {
-            let result = wallet_request(node, request, wallet_hold.take())
+            let is_submission = serde_json::from_str::<serde_json::Value>(&request)
+                .ok()
+                .is_some_and(|value| value["method"] == "send_transaction");
+            let hold = if is_submission {
+                wallet_hold.take()
+            } else {
+                None
+            };
+            let result = wallet_request(node, request, hold)
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = reply.send(result);
