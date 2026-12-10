@@ -86,6 +86,8 @@ the primary connection and suppress its redial, then complete the workload
 with the backup peer. With `relay`, the transaction is submitted after failover.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes.
+Use `message-reconnect` to send a real DisconnectMessage protocol message and
+require the remote node to disconnect and the outbound service to reconnect.
 Use `dial-failure` to fail the first outbound attempt and require a later retry
 to connect and complete the workload.
 Use `restart` to run two successive simulation processes against the same

@@ -62,6 +62,7 @@ fn run_scenarios(seed: u64) {
         "multi-peer produced different outcome fingerprints; rerun with `cargo run -p ckb-dst -- {seed} 12 multi-peer relay`"
     );
     run_case("12", "reconnect", "relay");
+    run_case("12", "message-reconnect", "relay");
     run_case("12", "dial-failure", "relay");
     run_case("12", "restart", "relay");
     run_case("12", "crash", "relay");

@@ -1221,7 +1221,11 @@ async fn node(config: NodeConfig) -> Result<()> {
             path: dir.path().to_path_buf(),
             max_peers: 19,
             max_outbound_peers: 5,
-            support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
+            support_protocols: vec![
+                SupportProtocol::Ping,
+                SupportProtocol::Discovery,
+                SupportProtocol::DisconnectMessage,
+            ],
             connect_outbound_interval_secs: if dial_addrs.is_empty() { 0 } else { 1 },
             whitelist_peers: dial_addrs.clone(),
             ping_interval_secs: 1,
@@ -1291,6 +1295,7 @@ async fn node(config: NodeConfig) -> Result<()> {
             SupportProtocols::Time.protocol_id(),
             SupportProtocols::LightClient.protocol_id(),
             SupportProtocols::Filter.protocol_id(),
+            SupportProtocols::DisconnectMessage.protocol_id(),
         ],
         (
             "dst".into(),
@@ -1857,6 +1862,7 @@ fn main() -> Result<()> {
             "fork-rich-indexer",
             "multi-peer",
             "reconnect",
+            "message-reconnect",
             "dial-failure",
             "restart",
             "crash"
@@ -2167,7 +2173,7 @@ fn main() -> Result<()> {
         node_key: 1,
         primary_peer: identity.clone(),
         block_primary: Arc::clone(&block_primary),
-        reconnect: fault == "reconnect",
+        reconnect: matches!(fault.as_str(), "reconnect" | "message-reconnect"),
         fail_first_dial: false,
         dial_failed: Arc::clone(&dial_failed),
         fault_done: Arc::clone(&fault_done),
@@ -2250,7 +2256,7 @@ fn main() -> Result<()> {
         node_key: 2,
         primary_peer: identity.clone(),
         block_primary: Arc::clone(&block_primary),
-        reconnect: fault == "reconnect",
+        reconnect: matches!(fault.as_str(), "reconnect" | "message-reconnect"),
         fail_first_dial: fault == "dial-failure",
         dial_failed: Arc::clone(&dial_failed),
         fault_done: Arc::clone(&fault_done),
@@ -2405,7 +2411,8 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
-    if fault == "reconnect" {
+    if matches!(fault.as_str(), "reconnect" | "message-reconnect") {
+        let send_message = fault == "message-reconnect";
         let connections = Arc::clone(&connections);
         let leader_network = Arc::clone(&leader_network);
         sim.client("fault", async move {
@@ -2417,10 +2424,32 @@ fn main() -> Result<()> {
                 .unwrap()
                 .clone()
                 .expect("leader network started");
-            let peer = state
-                .with_peer_registry(|registry| registry.peers().keys().next().copied())
-                .expect("connected peer");
-            control.disconnect(peer).await?;
+            let peer = loop {
+                let peer = state.with_peer_registry(|registry| {
+                    registry.peers().iter().find_map(|(id, peer)| {
+                        (!send_message
+                            || peer
+                                .protocols
+                                .contains_key(&SupportProtocols::DisconnectMessage.protocol_id()))
+                        .then_some(*id)
+                    })
+                });
+                if let Some(peer) = peer {
+                    break peer;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            if send_message {
+                control
+                    .quick_send_message_to(
+                        peer,
+                        SupportProtocols::DisconnectMessage.protocol_id(),
+                        ckb_types::bytes::Bytes::from_static(b"simulation disconnect"),
+                    )
+                    .await?;
+            } else {
+                control.disconnect(peer).await?;
+            }
             Ok(())
         });
     }
