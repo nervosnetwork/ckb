@@ -123,6 +123,56 @@ struct LightClientProbe {
     replies: Arc<AtomicUsize>,
 }
 
+struct FilterProbe {
+    genesis: packed::Byte32,
+    expected: Arc<Mutex<Option<packed::Bytes>>>,
+    replies: Arc<AtomicUsize>,
+}
+
+#[ckb_network::async_trait]
+impl ckb_network::CKBProtocolHandler for FilterProbe {
+    async fn init(&mut self, _context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {}
+    async fn connected(
+        &mut self,
+        context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        peer: ckb_network::PeerIndex,
+        _version: &str,
+    ) {
+        let message = packed::BlockFilterMessage::new_builder()
+            .set(
+                packed::GetBlockFilters::new_builder()
+                    .start_number(0u64)
+                    .build(),
+            )
+            .build();
+        context
+            .async_send_message_to(peer, message.as_bytes())
+            .await
+            .unwrap();
+    }
+    async fn received(
+        &mut self,
+        _context: Arc<dyn ckb_network::CKBProtocolContext + Sync>,
+        _peer: ckb_network::PeerIndex,
+        data: ckb_network::bytes::Bytes,
+    ) {
+        let message =
+            packed::BlockFilterMessageReader::from_slice(&data).expect("valid filter message");
+        let packed::BlockFilterMessageUnionReader::BlockFilters(filters) = message.to_enum() else {
+            panic!("expected block filter response");
+        };
+        assert_eq!(
+            filters.block_hashes().get(0).unwrap().to_entity(),
+            self.genesis
+        );
+        assert_eq!(
+            filters.filters().get(0).unwrap().to_entity(),
+            self.expected.lock().unwrap().clone().expect("built filter")
+        );
+        self.replies.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[ckb_network::async_trait]
 impl ckb_network::CKBProtocolHandler for LightClientProbe {
     async fn init(&mut self, _context: Arc<dyn ckb_network::CKBProtocolContext + Sync>) {}
@@ -177,6 +227,8 @@ struct NodeConfig {
     follower_sync: SyncHandle,
     time_messages: Arc<AtomicUsize>,
     light_replies: Arc<AtomicUsize>,
+    filter_replies: Arc<AtomicUsize>,
+    genesis_filter: Arc<Mutex<Option<packed::Bytes>>>,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
@@ -201,6 +253,8 @@ async fn node(config: NodeConfig) -> Result<()> {
         follower_sync,
         time_messages,
         light_replies,
+        filter_replies,
+        genesis_filter,
         finished,
         mut stopped,
         scope,
@@ -258,6 +312,15 @@ async fn node(config: NodeConfig) -> Result<()> {
             replies: Arc::clone(&light_replies),
         })
     };
+    let filter: Box<dyn ckb_network::CKBProtocolHandler + Send> = if leader {
+        Box::new(ckb_sync::BlockFilter::new(Arc::clone(&shared)))
+    } else {
+        Box::new(FilterProbe {
+            genesis: shared.consensus().genesis_hash(),
+            expected: Arc::clone(&genesis_filter),
+            replies: Arc::clone(&filter_replies),
+        })
+    };
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::Sync,
@@ -282,6 +345,11 @@ async fn node(config: NodeConfig) -> Result<()> {
             light,
             Arc::clone(&state),
         ),
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::Filter,
+            filter,
+            Arc::clone(&state),
+        ),
     ];
     let service = NetworkService::new(
         Arc::clone(&state),
@@ -292,6 +360,7 @@ async fn node(config: NodeConfig) -> Result<()> {
             SupportProtocols::RelayV3.protocol_id(),
             SupportProtocols::Time.protocol_id(),
             SupportProtocols::LightClient.protocol_id(),
+            SupportProtocols::Filter.protocol_id(),
         ],
         (
             "dst".into(),
@@ -310,6 +379,24 @@ async fn node(config: NodeConfig) -> Result<()> {
     } else {
         None
     };
+    if leader {
+        ckb_block_filter::filter::BlockFilter::new(shared.shared().clone())
+            .start_simulation()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(filter) = shared
+                    .store()
+                    .get_block_filter(&shared.consensus().genesis_hash())
+                {
+                    *genesis_filter.lock().unwrap() = Some(filter);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+    }
     for block in blocks {
         let controller = controller.clone();
         tokio::task::spawn_blocking(move || {
@@ -319,6 +406,14 @@ async fn node(config: NodeConfig) -> Result<()> {
             )
         })
         .await??;
+    }
+    if leader {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while shared.store().get_block_filter(&target).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
     }
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let mut synchronized = false;
@@ -358,7 +453,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let accepted = if let Some(tx) = &transaction {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
-                    if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         finished.send(true)?;
                         break;
                     }
@@ -463,6 +558,8 @@ fn main() -> Result<()> {
     let follower_sync = Arc::new(Mutex::new(None));
     let time_messages = Arc::new(AtomicUsize::new(0));
     let light_replies = Arc::new(AtomicUsize::new(0));
+    let filter_replies = Arc::new(AtomicUsize::new(0));
+    let genesis_filter = Arc::new(Mutex::new(None));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -494,6 +591,8 @@ fn main() -> Result<()> {
         follower_sync: Arc::clone(&follower_sync),
         time_messages: Arc::clone(&time_messages),
         light_replies: Arc::clone(&light_replies),
+        filter_replies: Arc::clone(&filter_replies),
+        genesis_filter: Arc::clone(&genesis_filter),
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
@@ -516,6 +615,8 @@ fn main() -> Result<()> {
         follower_sync: Arc::clone(&follower_sync),
         time_messages,
         light_replies,
+        filter_replies,
+        genesis_filter,
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),

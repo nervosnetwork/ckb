@@ -974,6 +974,7 @@ dependencies = [
  "anyhow",
  "ckb-app-config",
  "ckb-async-runtime",
+ "ckb-block-filter",
  "ckb-chain",
  "ckb-chain-spec",
  "ckb-constant",
