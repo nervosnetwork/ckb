@@ -20,6 +20,7 @@ to adopt each block before building the next; it is not a concurrent mining test
 Miner RPC is invoked in process on a real blocking thread, which does not inherit
 the simulated thread-local clock; this does not test Miner RPC transport or fully
 virtualize its time and scheduling.
+Pool RPC submission is likewise invoked on a real blocking thread.
 Use `mine-hold` to pause the P2P link after the follower adopts the proposal
 block, require the next mined block to remain undelivered, then release the link
 and complete transaction commitment.
@@ -40,8 +41,8 @@ Use `crash` to kill the first process after the follower reaches the checked
 workload checkpoint, then reopen the same database in a second process and
 continue syncing. This tests process termination at that checkpoint only; it
 does not simulate power loss, disk write failures or tx-pool persistence.
-Add `relay` as the fourth argument to submit a transaction after synchronization
-and require it to appear in the follower's transaction pool. For example,
+Add `relay` as the fourth argument to submit a transaction through Pool RPC after
+synchronization and require it to appear in the follower's transaction pool. For example,
 `cargo run -p ckb-dst -- 7 12 hold relay`. This workload needs a height with a
 spendable cellbase; the default fourth argument is `sync`.
 

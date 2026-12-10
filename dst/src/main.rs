@@ -433,7 +433,12 @@ async fn node(config: NodeConfig) -> Result<()> {
         max_request_body_size: 20_000_000,
         threads: None,
         rpc_batch_limit: Some(1000),
-        modules: vec![RpcModule::Chain, RpcModule::Net, RpcModule::Miner],
+        modules: vec![
+            RpcModule::Chain,
+            RpcModule::Net,
+            RpcModule::Miner,
+            RpcModule::Pool,
+        ],
         reject_ill_transactions: true,
         enable_deprecated_rpc: false,
         extra_well_known_lock_scripts: vec![],
@@ -531,6 +536,7 @@ async fn node(config: NodeConfig) -> Result<()> {
     let rpc = Arc::new(
         ckb_rpc::ServiceBuilder::new(&rpc_config)
             .enable_chain(shared.shared().clone())
+            .enable_pool(shared.shared().clone(), vec![], vec![])
             .enable_miner(
                 shared.shared().clone(),
                 network.clone(),
@@ -646,7 +652,17 @@ async fn node(config: NodeConfig) -> Result<()> {
                 let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
             }
             _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
-                shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.map_err(|e| anyhow::anyhow!("submit transaction: {e}"))?;
+                let tx = transaction.as_ref().expect("relay transaction");
+                let json_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
+                let request = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"send_transaction", "params":[json_tx, "passthrough"]}).to_string();
+                let pool_rpc = Arc::clone(&rpc);
+                let response = tokio::task::spawn_blocking(move || pool_rpc.handle_request_sync(&request, None)).await?
+                    .context("missing send_transaction response")?;
+                let response: serde_json::Value = serde_json::from_str(&response)?;
+                let submitted_hash: ckb_types::H256 = serde_json::from_value(response["result"].clone())
+                    .with_context(|| format!("send_transaction rejected transaction: {response}"))?;
+                let expected_hash: ckb_types::H256 = tx.hash().unpack();
+                ensure!(submitted_hash == expected_hash, "send_transaction returned a different hash");
                 submitted = true;
             }
             _ = poll.tick() => {
