@@ -68,6 +68,9 @@ proptest.workspace = true
 num_cpus.workspace = true
 ckb-systemtime = { workspace = true, features = ["enable_faketime"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+turmoil = "=0.7.2"
+
 [[bench]]
 name = "peer_store"
 harness = false

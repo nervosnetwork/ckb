@@ -1,0 +1,274 @@
+use crate::{
+    CKBProtocol, CKBProtocolContext, CKBProtocolHandler, NetworkState, PeerIndex, SupportProtocols,
+    network::EventHandler,
+};
+use ckb_app_config::NetworkConfig;
+use p2p::{
+    async_trait,
+    builder::ServiceBuilder,
+    bytes::Bytes,
+    service::{RawSessionInfo, TargetProtocol},
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+struct Probe {
+    events: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    connected: Arc<AtomicUsize>,
+    disconnected: Arc<AtomicUsize>,
+    peer: Arc<Mutex<Option<PeerIndex>>>,
+}
+
+#[async_trait]
+impl CKBProtocolHandler for Probe {
+    async fn init(&mut self, context: Arc<dyn CKBProtocolContext + Sync>) {
+        context
+            .set_notify(Duration::from_millis(100), 42)
+            .await
+            .unwrap();
+    }
+
+    async fn connected(
+        &mut self,
+        context: Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        _version: &str,
+    ) {
+        assert!(
+            context.get_peer(peer).is_some(),
+            "session must be registered before protocol opens"
+        );
+        context
+            .async_send_message_to(peer, Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        self.connected.fetch_add(1, Ordering::Relaxed);
+        *self.peer.lock().unwrap() = Some(peer);
+        self.events.send("connected").unwrap();
+    }
+
+    async fn disconnected(
+        &mut self,
+        _context: Arc<dyn CKBProtocolContext + Sync>,
+        _peer: PeerIndex,
+    ) {
+        self.disconnected.fetch_add(1, Ordering::Relaxed);
+        let _ = self.events.send("disconnected");
+    }
+
+    async fn received(
+        &mut self,
+        _context: Arc<dyn CKBProtocolContext + Sync>,
+        _peer: PeerIndex,
+        data: Bytes,
+    ) {
+        assert_eq!(data.as_ref(), b"hello");
+        self.events.send("received").unwrap();
+    }
+
+    async fn notify(&mut self, _context: Arc<dyn CKBProtocolContext + Sync>, token: u64) {
+        if token == 42 {
+            let _ = self.events.send("timer");
+        }
+    }
+}
+
+async fn run_node(
+    state: Arc<NetworkState>,
+    listen: bool,
+    connected_count: Arc<AtomicUsize>,
+    disconnected_count: Arc<AtomicUsize>,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> std::io::Result<()> {
+    let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let observed_state = Arc::clone(&state);
+    let peer = Arc::new(Mutex::new(None));
+    let meta = CKBProtocol::new_with_support_protocol(
+        SupportProtocols::RelayV3,
+        Box::new(Probe {
+            events,
+            connected: connected_count,
+            disconnected: disconnected_count,
+            peer: Arc::clone(&peer),
+        }),
+        Arc::clone(&state),
+    )
+    .build();
+    let callback = crate::protocols::identify::IdentifyCallback::new(
+        Arc::clone(&state),
+        "dst".to_owned(),
+        "dst-test".to_owned(),
+        crate::protocols::identify::Flags::SYNC
+            | crate::protocols::identify::Flags::DISCOVERY
+            | crate::protocols::identify::Flags::RELAY,
+    );
+    let identify = SupportProtocols::Identify.build_meta_with_service_handle(move || {
+        p2p::service::ProtocolHandle::Callback(Box::new(
+            crate::protocols::identify::IdentifyProtocol::new(callback).global_ip_only(false),
+        ))
+    });
+    let mut service = ServiceBuilder::default()
+        .insert_protocol(meta)
+        .insert_protocol(identify)
+        .handshake_type(state.local_private_key().clone().into())
+        .forever(true)
+        .build(EventHandler {
+            network_state: state,
+        });
+    let control = service.control().clone();
+    let task = tokio::spawn(async move { service.run().await });
+    let (socket, info) = if listen {
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7891").await?;
+        let (socket, _) = listener.accept().await?;
+        let listen_addr = p2p::utils::socketaddr_to_multiaddr(listener.local_addr()?);
+        (socket, RawSessionInfo::inbound(listen_addr))
+    } else {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let socket = turmoil::net::TcpStream::connect(("listener", 7891)).await?;
+        (
+            socket,
+            RawSessionInfo::outbound(TargetProtocol::Single(
+                SupportProtocols::Identify.protocol_id(),
+            )),
+        )
+    };
+    let remote_address = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+    control
+        .raw_session(socket, remote_address, info)
+        .await
+        .map_err(std::io::Error::other)?;
+    let mut connected = false;
+    let mut received = false;
+    let mut timer = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(connected
+            && received
+            && timer
+            && observed_state.with_peer_registry(|registry| {
+                registry.peers().values().any(|peer| {
+                    peer.identify_info
+                        .as_ref()
+                        .is_some_and(|info| info.client_version == "dst-test")
+                })
+            }))
+        {
+            match receiver.recv().await.expect("protocol event channel") {
+                "connected" => connected = true,
+                "received" => received = true,
+                "timer" => timer = true,
+                "disconnected" => panic!("peer disconnected before completing exchange"),
+                _ => unreachable!(),
+            }
+        }
+    })
+    .await
+    .map_err(|err| {
+        std::io::Error::other(format!(
+            "{err}: listen={listen}, connected={connected}, received={received}, timer={timer}"
+        ))
+    })?;
+    barrier.wait().await;
+    if !listen {
+        let peer = peer.lock().unwrap().expect("connected peer");
+        control
+            .disconnect(peer)
+            .await
+            .map_err(std::io::Error::other)?;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match receiver.recv().await.expect("protocol event channel") {
+                "disconnected" => break,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    control.shutdown().await.map_err(std::io::Error::other)?;
+    task.await.map_err(std::io::Error::other)?;
+    assert!(observed_state.with_peer_registry(|registry| registry.peers().is_empty()));
+    Ok(())
+}
+
+#[test]
+fn tentacle_turmoil_tcp_drives_ckb_protocol() {
+    for seed in [7, 19] {
+        run_simulation(seed, false);
+    }
+}
+
+#[test]
+fn tentacle_turmoil_tcp_recovers_after_link_hold() {
+    for seed in [7, 19] {
+        run_simulation(seed, true);
+    }
+}
+
+fn run_simulation(seed: u64, hold_link: bool) {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let first = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: first_dir.path().to_path_buf(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let second = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: second_dir.path().to_path_buf(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .simulation_duration(Duration::from_secs(15))
+        .build();
+    let connected = Arc::new(AtomicUsize::new(0));
+    let disconnected = Arc::new(AtomicUsize::new(0));
+    let first_connected = Arc::clone(&connected);
+    let second_connected = Arc::clone(&connected);
+    let first_disconnected = Arc::clone(&disconnected);
+    let second_disconnected = Arc::clone(&disconnected);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let other_barrier = Arc::clone(&barrier);
+    if hold_link {
+        let observed = Arc::clone(&connected);
+        sim.client("fault", async move {
+            turmoil::hold("listener", "dialer");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(observed.load(Ordering::Relaxed), 0);
+            turmoil::release("listener", "dialer");
+            Ok(())
+        });
+    }
+    sim.client("listener", async move {
+        run_node(first, true, first_connected, first_disconnected, barrier).await?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        run_node(
+            second,
+            false,
+            second_connected,
+            second_disconnected,
+            other_barrier,
+        )
+        .await?;
+        Ok(())
+    });
+    sim.run().unwrap();
+    assert_eq!(connected.load(Ordering::Relaxed), 2);
+    assert_eq!(disconnected.load(Ordering::Relaxed), 2);
+}

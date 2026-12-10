@@ -36,6 +36,13 @@ about Tentacle's production limits. The adapter reports full or closed queues
 immediately; it does not model Tentacle framing, backpressure or handshake. Tests explicitly call
 the real protocol `connected` callbacks after creating simulated peer metadata;
 the actual Tentacle connection lifecycle is not exercised.
+
+Separately, `cargo test -p ckb-network --lib protocols::tests::turmoil::` uses
+Tentacle `raw_session` with Turmoil TCP to exercise the real encrypted handshake,
+Identify, peer registry, CKB framing, notifications and disconnect callbacks.
+It uses a probe handler and does not yet connect the Sync/Relay state machines in
+this file to Tentacle. Its cryptographic randomness and network-service background
+tasks are not controlled by the simulation seed.
 The event-driven scenario dispatches incoming frames, outbound messages and all
 Relay-registered timers in one event loop; one variant also drives all Sync
 timers and exchanges GetHeaders/SendHeaders before the Relay transaction exchange.

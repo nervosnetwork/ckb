@@ -1380,6 +1380,7 @@ dependencies = [
  "tentacle",
  "tokio",
  "tokio-util",
+ "turmoil",
  "url",
 ]
 
