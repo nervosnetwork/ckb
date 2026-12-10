@@ -179,8 +179,11 @@ exchange GetHeaders/SendHeaders in both directions over simulated TCP. A startup
 barrier waits for both real databases to initialize before protocol timers begin;
 the chain does not change during the run. For seeds 7 and 19, fresh processes
 compare the selected message, timer, connection and observed-tip trace including
-virtual times. Relay timers run, but this case does not exchange a Relay transaction.
-It does not reproduce a live chain worker's scheduling or Tentacle behavior.
+virtual times. A second variant starts with a longer fixed chain, submits a real
+transaction to the leader's pool, and checks the hash announcement, transaction
+request, reply, and verification in the follower's pool. This exercises real Relay
+handlers and transaction pools while the chain remains unchanged. It does not
+reproduce a live chain worker's scheduling or Tentacle behavior.
 
 Starting from independent chain states, the follower downloads and verifies three blocks. A
 second case discards one outbound SendBlock at the adapter and verifies a later

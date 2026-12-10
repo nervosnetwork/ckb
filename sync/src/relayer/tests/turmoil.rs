@@ -745,6 +745,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         }
     });
     let mut transaction_sent = false;
+    let mut transaction_observed = false;
     let mut chain_synchronized = false;
     let mut rejects = shared
         .shared()
@@ -840,6 +841,10 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             } else {
                 true
             };
+            if transaction_received && transaction.is_some() && !transaction_observed {
+                record(&|| "transaction-verified".into());
+                transaction_observed = true;
+            }
             if transaction_received && !hold_completion {
                 let bans = sync_context.take_bans();
                 assert!(bans.is_empty(), "sync unexpectedly banned peer: {bans:?}");
@@ -1017,12 +1022,13 @@ fn idle_two_nodes_replay_across_processes() {
             .unwrap()
             .parse()
             .unwrap();
-        std::fs::write(path, run_idle_two_nodes(seed).join("\n")).unwrap();
+        let relay_tx = std::env::var("CKB_DST_IDLE_RELAY").as_deref() == Ok("1");
+        std::fs::write(path, run_idle_two_nodes(seed, relay_tx).join("\n")).unwrap();
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("idle.trace");
-    let run = |seed: u64| {
+    let run = |seed: u64, relay_tx: bool| {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1033,6 +1039,7 @@ fn idle_two_nodes_replay_across_processes() {
             ])
             .env(TRACE, &path)
             .env("CKB_DST_REPLAY_SEED", seed.to_string())
+            .env("CKB_DST_IDLE_RELAY", if relay_tx { "1" } else { "0" })
             .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
@@ -1058,55 +1065,81 @@ fn idle_two_nodes_replay_across_processes() {
         }
         std::fs::read_to_string(&path).unwrap()
     };
-    for seed in [7, 19] {
-        let first = run(seed);
-        for expected in [
-            "leader connected",
-            "follower connected",
-            "leader outgoing protocol=100 kind=GetHeaders",
-            "follower incoming protocol=100 kind=GetHeaders",
-            "follower outgoing protocol=100 kind=SendHeaders",
-            "leader incoming protocol=100 kind=SendHeaders",
-            "follower outgoing protocol=100 kind=GetHeaders",
-            "leader incoming protocol=100 kind=GetHeaders",
-            "leader outgoing protocol=100 kind=SendHeaders",
-            "follower incoming protocol=100 kind=SendHeaders",
-            "follower timer protocol=101",
-            "follower tip",
-            "leader disconnected",
-            "follower disconnected",
-        ] {
-            assert!(first.contains(expected), "seed {seed}: missing {expected}");
-        }
-        let second = run(seed);
-        if first != second {
-            let first_lines: Vec<_> = first.lines().collect();
-            let second_lines: Vec<_> = second.lines().collect();
-            let index = first_lines
-                .iter()
-                .zip(&second_lines)
-                .position(|(a, b)| a != b)
-                .unwrap_or(first_lines.len().min(second_lines.len()));
-            panic!(
-                "seed {seed}: traces differ at event {index}: {:?} vs {:?}",
-                first_lines.get(index),
-                second_lines.get(index)
-            );
+    for relay_tx in [false, true] {
+        for seed in [7, 19] {
+            let first = run(seed, relay_tx);
+            for expected in [
+                "leader connected",
+                "follower connected",
+                "leader outgoing protocol=100 kind=GetHeaders",
+                "follower incoming protocol=100 kind=GetHeaders",
+                "follower outgoing protocol=100 kind=SendHeaders",
+                "leader incoming protocol=100 kind=SendHeaders",
+                "follower outgoing protocol=100 kind=GetHeaders",
+                "leader incoming protocol=100 kind=GetHeaders",
+                "leader outgoing protocol=100 kind=SendHeaders",
+                "follower incoming protocol=100 kind=SendHeaders",
+                "follower timer protocol=101",
+                "follower tip",
+                "leader disconnected",
+                "follower disconnected",
+            ] {
+                assert!(first.contains(expected), "seed {seed}: missing {expected}");
+            }
+            if relay_tx {
+                for expected in [
+                    "leader outgoing protocol=101 kind=RelayTransactionHashes",
+                    "follower incoming protocol=101 kind=RelayTransactionHashes",
+                    "follower outgoing protocol=101 kind=GetRelayTransactions",
+                    "leader incoming protocol=101 kind=GetRelayTransactions",
+                    "leader outgoing protocol=101 kind=RelayTransactions",
+                    "follower incoming protocol=101 kind=RelayTransactions",
+                    "follower transaction-verified",
+                ] {
+                    assert!(first.contains(expected), "seed {seed}: missing {expected}");
+                }
+            }
+            let second = run(seed, relay_tx);
+            if first != second {
+                let first_lines: Vec<_> = first.lines().collect();
+                let second_lines: Vec<_> = second.lines().collect();
+                let index = first_lines
+                    .iter()
+                    .zip(&second_lines)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(first_lines.len().min(second_lines.len()));
+                panic!(
+                    "seed {seed}, relay={relay_tx}: traces differ at event {index}: {:?} vs {:?}",
+                    first_lines.get(index),
+                    second_lines.get(index)
+                );
+            }
         }
     }
 }
 
 // Both nodes begin with the same immutable chain fixture. The startup barrier
 // keeps real database initialization outside the timed protocol exchange.
-fn run_idle_two_nodes(seed: u64) -> Vec<String> {
+fn run_idle_two_nodes(seed: u64, relay_tx: bool) -> Vec<String> {
     use ckb_store::ChainStore;
-    let (fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let height = if relay_tx {
+        fixture_relayer
+            .shared()
+            .consensus()
+            .finalization_delay_length()
+            + 1
+    } else {
+        3
+    };
     crate::tests::util::generate_blocks(
         fixture_relayer.shared().shared(),
         fixture_chain.chain_controller(),
-        3,
+        height,
     );
-    let blocks: Vec<_> = (1..=3)
+    let transaction =
+        relay_tx.then(|| super::helper::new_transaction(&fixture_relayer, 0, &always_success));
+    let blocks: Vec<_> = (1..=height)
         .map(|number| {
             let store = fixture_relayer.shared().store();
             store
@@ -1143,7 +1176,7 @@ fn run_idle_two_nodes(seed: u64) -> Vec<String> {
         dropped_hash: Arc::clone(&dropped_hash),
         block_requests: Arc::clone(&block_requests),
         relay_messages: Arc::clone(&relay_messages),
-        transaction: None,
+        transaction: transaction.clone(),
         chain_ready: chain_ready.clone(),
         chain_notification: chain_notification.clone(),
         disconnected,
@@ -1194,6 +1227,13 @@ fn run_idle_two_nodes(seed: u64) -> Vec<String> {
     result.unwrap();
     assert!(leader_disconnected.load(Ordering::Relaxed));
     assert!(follower_disconnected.load(Ordering::Relaxed));
+    if relay_tx {
+        assert_eq!(
+            relay_messages.load(Ordering::Relaxed) & 7,
+            7,
+            "missing Relay transaction exchange"
+        );
+    }
     trace.lock().unwrap().clone()
 }
 
