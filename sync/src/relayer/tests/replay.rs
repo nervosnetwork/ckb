@@ -34,6 +34,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                 "disconnect-before-announcement",
                 false
             )
+            | ("multi-peer-sync-relay-v1", "failed-send-retry", false)
     );
     if case.version != 1
         || case.epoch_ms != REPLAY_EPOCH_MS
@@ -61,6 +62,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
     let mut sim = turmoil::Builder::new()
         .rng_seed(case.seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(45))
         .build();
 
     sim.client("receiver", async move {
@@ -204,6 +206,16 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         sync_context.take_sent_messages();
                         relay_context.take_sent_messages();
                     }
+                    ReplayAction::FailNextSend { .. } if !accepted => {
+                        relay_context.fail_next_send();
+                    }
+                    ReplayAction::FailedSend { protocol, peer, bytes, .. } if !accepted => {
+                        let failed = relay_context.take_failed_sends();
+                        if failed.len() != 1 || failed[0].0.value() != protocol
+                            || failed[0].1.value() != peer || failed[0].2.as_ref() != bytes {
+                            return Err(std::io::Error::other("failed send differs from recording"));
+                        }
+                    }
                     ReplayAction::Accepted { tx_hash, .. } if !connected.is_empty() && !accepted => {
                         if tx_hash != expected_hash.as_slice()
                             || !relayer.shared().state().already_known_tx(&expected_hash)
@@ -235,7 +247,8 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     _ => return Err(std::io::Error::other(format!("action {index}: invalid replay action order"))),
                 }
             }
-            if !connected.is_empty() || !accepted || outgoing.try_recv().is_ok() {
+            if !connected.is_empty() || !accepted || outgoing.try_recv().is_ok()
+                || !relay_context.take_failed_sends().is_empty() {
                 return Err(std::io::Error::other(
                     "replay ended with incomplete or unexpected state",
                 ));
@@ -286,11 +299,36 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             std::env::var("CKB_DST_REPLAY_SCENARIO").unwrap_or_else(|_| "initial-link-hold".into());
         let (fixture, sync_timers) = match scenario.as_str() {
             "initial-link-hold" => {
-                run_relay_with_recording(seed, true, true, false, Some(Arc::clone(&actions)));
+                run_relay_with_recording(
+                    seed,
+                    true,
+                    true,
+                    false,
+                    false,
+                    Some(Arc::clone(&actions)),
+                );
                 ("single-peer-sync-relay-v1", true)
             }
             "disconnect-before-announcement" => {
-                run_relay_with_recording(seed, false, false, true, Some(Arc::clone(&actions)));
+                run_relay_with_recording(
+                    seed,
+                    false,
+                    false,
+                    true,
+                    false,
+                    Some(Arc::clone(&actions)),
+                );
+                ("multi-peer-sync-relay-v1", false)
+            }
+            "failed-send-retry" => {
+                run_relay_with_recording(
+                    seed,
+                    false,
+                    false,
+                    false,
+                    true,
+                    Some(Arc::clone(&actions)),
+                );
                 ("multi-peer-sync-relay-v1", false)
             }
             _ => panic!("unknown replay scenario: {scenario}"),
@@ -357,7 +395,11 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             stderr: err,
         }
     };
-    for scenario in ["initial-link-hold", "disconnect-before-announcement"] {
+    for scenario in [
+        "initial-link-hold",
+        "disconnect-before-announcement",
+        "failed-send-retry",
+    ] {
         for seed in [7, 19] {
             for mode in [RECORD, REPLAY] {
                 let output = child(mode, seed, scenario);
@@ -417,6 +459,46 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 );
                 assert!(
                     String::from_utf8_lossy(&output.stderr).contains("invalid replay action order")
+                );
+            }
+            if scenario == "failed-send-retry" {
+                let failed = original
+                    .actions
+                    .iter()
+                    .find_map(|action| match action {
+                        ReplayAction::FailedSend { at_ns, peer, .. } => Some((*at_ns, *peer)),
+                        _ => None,
+                    })
+                    .expect("recorded failed send");
+                let retry = original
+                    .actions
+                    .iter()
+                    .find_map(|action| match action {
+                        ReplayAction::Outgoing { at_ns, peer, .. } => Some((*at_ns, *peer)),
+                        _ => None,
+                    })
+                    .expect("recorded retry");
+                assert_eq!((failed.1, retry.1), (0, 1));
+                assert!(retry.0 >= failed.0 + 30_000_000_000);
+                let mut case = original.clone();
+                let bytes = case
+                    .actions
+                    .iter_mut()
+                    .find_map(|action| match action {
+                        ReplayAction::FailedSend { bytes, .. } => Some(bytes),
+                        _ => None,
+                    })
+                    .unwrap();
+                bytes[0] ^= 1;
+                std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+                let output = child(REPLAY, seed, scenario);
+                assert!(
+                    !output.status.success(),
+                    "altered failed send must fail replay"
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("failed send differs from recording")
                 );
             }
             let mut case = original.clone();

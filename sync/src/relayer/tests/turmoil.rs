@@ -42,6 +42,15 @@ enum ReplayAction {
         peer: usize,
         bytes: Vec<u8>,
     },
+    FailNextSend {
+        at_ns: u64,
+    },
+    FailedSend {
+        at_ns: u64,
+        protocol: usize,
+        peer: usize,
+        bytes: Vec<u8>,
+    },
     Accepted {
         at_ns: u64,
         tx_hash: Vec<u8>,
@@ -59,6 +68,8 @@ impl ReplayAction {
             | Self::Incoming { at_ns, .. }
             | Self::Timer { at_ns, .. }
             | Self::Outgoing { at_ns, .. }
+            | Self::FailNextSend { at_ns, .. }
+            | Self::FailedSend { at_ns, .. }
             | Self::Accepted { at_ns, .. }
             | Self::Disconnected { at_ns, .. } => *at_ns,
         }
@@ -1249,7 +1260,7 @@ fn sync_and_relay_node_replays_across_processes() {
 }
 
 fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, String)> {
-    run_relay_with_recording(seed, hold_network, drive_sync, false, None)
+    run_relay_with_recording(seed, hold_network, drive_sync, false, false, None)
 }
 
 fn run_relay_with_recording(
@@ -1257,9 +1268,11 @@ fn run_relay_with_recording(
     hold_network: bool,
     drive_sync: bool,
     disconnect_first: bool,
+    fail_first_send: bool,
     script: Option<Arc<Mutex<Vec<ReplayAction>>>>,
 ) -> Vec<(Duration, String)> {
     assert!(!disconnect_first || !drive_sync);
+    assert!(!fail_first_send || (!drive_sync && !disconnect_first));
     let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
     let consensus = fixture_relayer.shared().consensus().clone();
     let network = super::helper::dummy_network(fixture_relayer.shared().shared());
@@ -1312,6 +1325,7 @@ fn run_relay_with_recording(
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(45))
         .build();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let receiver_trace = Arc::clone(&trace);
@@ -1383,6 +1397,13 @@ fn run_relay_with_recording(
             sync_context.remove_peer(peer);
             peer = second;
         }
+        if fail_first_send {
+            let second = PeerIndex::from(1);
+            sync_context.add_peer(simulated_peer(second));
+            record_replay_action(&receiver_script, || ReplayAction::Connected { at_ns: replay_now_ns(), peer: second.value(), version: "3".into() });
+            sync.connected(Arc::clone(&sync_context) as _, second, "3").await;
+            relayer.connected(Arc::clone(&protocol), second, "3").await;
+        }
         let mut announced = false;
         let mut ticks_before_announcement = 0;
         loop {
@@ -1406,6 +1427,16 @@ fn run_relay_with_recording(
                         receiver_trace.lock().unwrap().push((turmoil::elapsed(), "announcement received".into()));
                         announced = true;
                     }
+                    if fail_first_send && !relayer.shared().state().already_known_tx(&expected_hash)
+                        && relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_none() {
+                        relayer.received(Arc::clone(&protocol), peer, bytes.clone().into()).await;
+                        let second = PeerIndex::from(1);
+                        record_replay_action(&receiver_script, || ReplayAction::Incoming { at_ns: replay_now_ns(), protocol: id.value(), peer: second.value(), bytes: bytes.to_vec() });
+                        relayer.received(Arc::clone(&protocol), second, bytes.into()).await;
+                        record_replay_action(&receiver_script, || ReplayAction::FailNextSend { at_ns: replay_now_ns() });
+                        context.fail_next_send();
+                        continue;
+                    }
                     relayer.received(Arc::clone(&protocol), peer, bytes.into()).await;
                     if relayer.shared().state().already_known_tx(&expected_hash) {
                         assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_none());
@@ -1425,6 +1456,9 @@ fn run_relay_with_recording(
                     } else {
                         assert_eq!(id, SupportProtocols::RelayV3.protocol_id());
                         relayer.notify(Arc::clone(&protocol), token).await;
+                        for (id, destination, bytes) in context.take_failed_sends() {
+                            record_replay_action(&receiver_script, || ReplayAction::FailedSend { at_ns: replay_now_ns(), protocol: id.value(), peer: destination.value(), bytes: bytes.to_vec() });
+                        }
                         timers.schedule((id, token));
                         timers.update(&context);
                         if !announced && token == ASK_FOR_TXS_TOKEN {
@@ -1435,7 +1469,12 @@ fn run_relay_with_recording(
                 }
                 message = outgoing.recv() => {
                     let (id, destination, bytes) = message.expect("outbound closed");
-                    assert_eq!(destination, peer);
+                    if fail_first_send {
+                        assert_eq!(destination, PeerIndex::from(1));
+                        peer = destination;
+                    } else {
+                        assert_eq!(destination, peer);
+                    }
                     record_replay_action(&receiver_script, || ReplayAction::Outgoing { at_ns: replay_now_ns(), protocol: id.value(), peer: destination.value(), bytes: bytes.to_vec() });
                     receiver_trace.lock().unwrap().push((turmoil::elapsed(), format!("outgoing protocol={id:?} peer={destination:?} len={} hash={:?}", bytes.len(), ckb_hash::blake2b_256(&bytes))));
                     if id == SupportProtocols::Sync.protocol_id() {
@@ -1456,6 +1495,12 @@ fn run_relay_with_recording(
         record_replay_action(&receiver_script, || ReplayAction::Disconnected { at_ns: replay_now_ns(), peer: peer.value() });
         relayer.disconnected(Arc::clone(&protocol), peer).await;
         sync.disconnected(Arc::clone(&sync_context) as _, peer).await;
+        if fail_first_send {
+            let first = PeerIndex::from(0);
+            record_replay_action(&receiver_script, || ReplayAction::Disconnected { at_ns: replay_now_ns(), peer: first.value() });
+            relayer.disconnected(Arc::clone(&protocol), first).await;
+            sync.disconnected(Arc::clone(&sync_context) as _, first).await;
+        }
         receiver_trace
             .lock()
             .unwrap()

@@ -9,7 +9,7 @@ inbound and outbound protocol messages. Their genesis timestamp and simulated
 epoch are fixed so the block locator is comparable across processes.
 
 `recorded_sync_relay_session_replays_in_new_process` also records one controlled
-single-peer session and a two-peer disconnect scenario as JSON and replays each in a fresh process. In the latter, the first peer disconnects before the second announces the transaction; the scripted peer and a single test socket do not model two real Tentacle connections or stale queued announcements. The case stores
+single-peer session, a two-peer disconnect scenario, and a send-failure retry scenario as JSON and replays each in a fresh process. In the latter, the first peer disconnects before the second announces the transaction; the scripted peer and a single test socket do not model two real Tentacle connections or stale queued announcements. The case stores
 its fixture version, scenario, seed, epoch, connection and disconnection, timed inputs,
 timer firings, exact expected output bytes and transaction acceptance. Replay drives the real Sync
 and Relay handlers with the simulated protocol context, checks timer order,
@@ -26,7 +26,7 @@ CKB_DST_RECORD_CASE=/tmp/ckb-relay-case.json CKB_DST_REPLAY_SEED=7 cargo test -p
 CKB_DST_REPLAY_CASE=/tmp/ckb-relay-case.json cargo test -p ckb-sync --lib recorded_sync_relay_session_replays_in_new_process -- --nocapture
 ```
 
-Set `CKB_DST_REPLAY_SCENARIO=disconnect-before-announcement` on the recording command to select the two-peer scenario; the default is `initial-link-hold`.
+Set `CKB_DST_REPLAY_SCENARIO=disconnect-before-announcement` or `failed-send-retry` on the recording command; the default is `initial-link-hold`. The retry scenario injects a single send error in the test context and records the failed message before the request to the second peer. It does not simulate Tentacle backpressure.
 
 The case contains the test fixture's complete protocol message bytes. The format
 is versioned for this fixture and is not a stable interchange format across CKB

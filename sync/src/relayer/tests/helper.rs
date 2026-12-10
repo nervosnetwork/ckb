@@ -319,6 +319,10 @@ pub(crate) struct MockProtocolContext {
     peers: Mutex<std::collections::HashMap<PeerIndex, Peer>>,
     #[cfg(not(target_family = "wasm"))]
     outbound: Option<tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>>,
+    #[cfg(not(target_family = "wasm"))]
+    fail_next_send: Mutex<bool>,
+    #[cfg(not(target_family = "wasm"))]
+    failed_sends: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -339,6 +343,10 @@ impl MockProtocolContext {
             peers: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             outbound: None,
+            #[cfg(not(target_family = "wasm"))]
+            fail_next_send: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            failed_sends: Default::default(),
         }
     }
 
@@ -359,6 +367,17 @@ impl MockProtocolContext {
         peer: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
+        #[cfg(not(target_family = "wasm"))]
+        if std::mem::take(&mut *self.fail_next_send.lock().unwrap()) {
+            self.failed_sends
+                .lock()
+                .unwrap()
+                .push((proto_id, peer, data));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "injected simulation send failure",
+            )));
+        }
         #[cfg(not(target_family = "wasm"))]
         if let Some(outbound) = &self.outbound {
             outbound
@@ -449,6 +468,16 @@ impl MockProtocolContext {
 
     pub(crate) fn take_bans(&self) -> Vec<String> {
         std::mem::take(&mut self.bans.lock().unwrap())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn fail_next_send(&self) {
+        *self.fail_next_send.lock().unwrap() = true;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn take_failed_sends(&self) -> Vec<(ProtocolId, PeerIndex, P2pBytes)> {
+        std::mem::take(&mut self.failed_sends.lock().unwrap())
     }
 
     pub(crate) fn add_peer(&self, peer: Peer) {
