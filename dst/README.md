@@ -42,7 +42,11 @@ Use `mine-indexer` to run the follower's real Indexer with a RocksDB secondary
 database, then query its tip and the committed transaction output over RPC. Its
 storage operations and blocking sync workers run outside virtual scheduling.
 Use `fork-indexer` to wait until the follower's Indexer has indexed a divergent
-chain, then synchronize the longer chain and check the Indexer catches up.
+chain and its unique output, then synchronize the longer chain and check the
+Indexer catches up and removes that fork-only output. It requires height 12–99
+and constructs the source one block higher than the requested fixture height.
+The fork-only output is part of the unverified fixture, not a claim that this
+modified fork block passes full consensus verification.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

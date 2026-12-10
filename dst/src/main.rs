@@ -182,15 +182,53 @@ async fn indexer_tip(rpc: &ckb_rpc::IoHandler) -> Result<Option<ckb_types::H256>
     ))
 }
 
+fn indexer_cells_request(tx: &TransactionView, id: u64) -> Result<String> {
+    let script: ckb_jsonrpc_types::Script = tx
+        .outputs()
+        .get(0)
+        .context("indexed transaction output missing")?
+        .lock()
+        .into();
+    Ok(serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"get_cells", "params":[{"script":script, "script_type":"lock", "script_search_mode":"exact"}, "asc", "0x64"]}).to_string())
+}
+
+fn indexer_contains_transaction(
+    response: &serde_json::Value,
+    tx: &TransactionView,
+    id: u64,
+) -> Result<bool> {
+    ensure!(
+        response["id"] == id && response.get("error").is_none(),
+        "indexer cell query failed: {response}"
+    );
+    let cells = response["result"]["objects"]
+        .as_array()
+        .context("missing indexer cells")?;
+    let hash = format!("{:#x}", tx.hash());
+    Ok(cells
+        .iter()
+        .any(|cell| cell["out_point"]["tx_hash"] == hash))
+}
+
+struct IndexerChecks {
+    enabled: bool,
+    indexed_transaction: Option<TransactionView>,
+    fork_transaction: Option<TransactionView>,
+}
+
 async fn query_simulated_rpc(
     ready: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
     target: Arc<Mutex<packed::Byte32>>,
     expected_peer: String,
-    indexer: bool,
-    indexed_transaction: Option<TransactionView>,
+    checks: IndexerChecks,
     hold: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
 ) -> Result<()> {
+    let IndexerChecks {
+        enabled: indexer,
+        indexed_transaction,
+        fork_transaction,
+    } = checks;
     while !ready.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -213,14 +251,15 @@ async fn query_simulated_rpc(
             .await?;
     }
     if let Some(tx) = &indexed_transaction {
-        let script: ckb_jsonrpc_types::Script = tx
-            .outputs()
-            .get(0)
-            .context("indexed transaction output missing")?
-            .lock()
-            .into();
-        let request = serde_json::json!({"jsonrpc":"2.0", "id":6, "method":"get_cells", "params":[{"script":script, "script_type":"lock", "script_search_mode":"exact"}, "asc", "0x64"]});
-        write.write_all(request.to_string().as_bytes()).await?;
+        write
+            .write_all(indexer_cells_request(tx, 6)?.as_bytes())
+            .await?;
+        write.write_all(b"\n").await?;
+    }
+    if let Some(tx) = &fork_transaction {
+        write
+            .write_all(indexer_cells_request(tx, 7)?.as_bytes())
+            .await?;
         write.write_all(b"\n").await?;
     }
     if let Some((_, _, sent)) = &hold {
@@ -264,15 +303,18 @@ async fn query_simulated_rpc(
         response.clear();
         read.read_line(&mut response).await?;
         let cells: serde_json::Value = serde_json::from_str(&response)?;
-        let expected_hash = format!("{:#x}", tx.hash());
         ensure!(
-            cells["id"] == 6
-                && cells["result"]["objects"]
-                    .as_array()
-                    .is_some_and(|cells| cells
-                        .iter()
-                        .any(|cell| cell["out_point"]["tx_hash"] == expected_hash)),
-            "indexer did not return the committed transaction output: {cells}"
+            indexer_contains_transaction(&cells, tx, 6)?,
+            "indexer did not return the committed transaction output"
+        );
+    }
+    if let Some(tx) = &fork_transaction {
+        response.clear();
+        read.read_line(&mut response).await?;
+        let cells: serde_json::Value = serde_json::from_str(&response)?;
+        ensure!(
+            !indexer_contains_transaction(&cells, tx, 7)?,
+            "indexer retained the reverted fork output"
         );
     }
     verified.store(true, Ordering::Release);
@@ -314,6 +356,7 @@ fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockVi
 fn fixture(
     height: u64,
     fork: bool,
+    late_fork: bool,
 ) -> Result<(
     ckb_chain_spec::consensus::Consensus,
     Vec<BlockView>,
@@ -337,8 +380,9 @@ fn fixture(
         blocks.push(block);
     }
     let follower_blocks = if fork {
-        let mut follower = blocks[..2].to_vec();
-        follower.push(make_block(&shared, &blocks[1].header(), 3)?);
+        let prefix = if late_fork { blocks.len() - 2 } else { 2 };
+        let mut follower = blocks[..prefix].to_vec();
+        follower.push(make_block(&shared, &blocks[prefix - 1].header(), 3)?);
         follower
     } else {
         Vec::new()
@@ -553,6 +597,7 @@ struct NodeConfig {
     rpc_target: Arc<Mutex<packed::Byte32>>,
     wallet: tokio::sync::mpsc::Sender<WalletRequest>,
     indexer_dir: Option<Arc<tempfile::TempDir>>,
+    fork_transaction: Option<TransactionView>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -599,6 +644,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         rpc_target,
         wallet,
         indexer_dir,
+        fork_transaction,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -861,6 +907,17 @@ async fn node(config: NodeConfig) -> Result<()> {
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
+            if let Some(tx) = &fork_transaction {
+                let response = rpc
+                    .handle_request(&indexer_cells_request(tx, 7)?, None)
+                    .await
+                    .context("missing fork cell response")?;
+                let response: serde_json::Value = serde_json::from_str(&response)?;
+                ensure!(
+                    indexer_contains_transaction(&response, tx, 7)?,
+                    "indexer did not index fork output before reorganization"
+                );
+            }
         }
     }
     if leader {
@@ -1276,6 +1333,10 @@ fn main() -> Result<()> {
         "fork workload requires height >= 4"
     );
     ensure!(
+        fault != "fork-indexer" || (12..100).contains(&height),
+        "fork-indexer requires height between 12 and 99"
+    );
+    ensure!(
         !matches!(
             fault.as_str(),
             "mine"
@@ -1348,12 +1409,42 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let (consensus, blocks, follower_blocks) =
+    let (consensus, blocks, mut follower_blocks) =
         if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
             recovery_fixture(std::path::Path::new(&path))?
         } else {
-            fixture(height, matches!(fault.as_str(), "fork" | "fork-indexer"))?
+            fixture(
+                height + u64::from(fault == "fork-indexer"),
+                matches!(fault.as_str(), "fork" | "fork-indexer"),
+                fault == "fork-indexer",
+            )?
         };
+    let fork_transaction = if fault == "fork-indexer" {
+        let block = follower_blocks.last_mut().context("missing fork block")?;
+        let cellbase = block
+            .transactions()
+            .first()
+            .cloned()
+            .context("missing fork cellbase")?;
+        let output = cellbase.outputs().get(0).context("missing fork output")?;
+        let lock = output
+            .lock()
+            .as_builder()
+            .args(ckb_types::bytes::Bytes::from_static(b"dst-fork-only").pack())
+            .build();
+        let output = output.as_builder().lock(lock).build();
+        let tx = cellbase
+            .as_advanced_builder()
+            .set_outputs(vec![output])
+            .build();
+        *block = block
+            .as_advanced_builder()
+            .set_transactions(vec![tx.clone()])
+            .build();
+        Some(tx)
+    } else {
+        None
+    };
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
     let target_fingerprint = format!("{target:#x}");
@@ -1525,6 +1616,7 @@ fn main() -> Result<()> {
         rpc_target: Arc::clone(&rpc_target),
         wallet: wallet.clone(),
         indexer_dir: None,
+        fork_transaction: None,
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -1584,6 +1676,7 @@ fn main() -> Result<()> {
         rpc_target: Arc::clone(&rpc_target),
         wallet: wallet.clone(),
         indexer_dir: indexer_dir.clone(),
+        fork_transaction: fork_transaction.clone(),
     };
     drop(wallet);
     let mut wallet_hold = (fault == "mine-wallet-hold").then(|| Arc::new(WalletHold::default()));
@@ -1891,8 +1984,11 @@ fn main() -> Result<()> {
             rpc_verified,
             rpc_target,
             rpc_expected_peer,
-            has_indexer,
-            indexed_transaction,
+            IndexerChecks {
+                enabled: has_indexer,
+                indexed_transaction,
+                fork_transaction,
+            },
             rpc_hold,
         )
         .await
