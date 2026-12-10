@@ -51,6 +51,11 @@ modified fork block passes full consensus verification.
 rollback checks with the real SQLite-backed Rich Indexer. SQLite and the
 blocking initialization and sync workers remain outside virtual scheduling;
 the PostgreSQL backend is not covered.
+`mine-subscription` subscribes to source tip headers over TCP, checks a mined
+header notification and unsubscribes. The client accepts both the existing
+JSON-string payload and a structured payload; the existing double encoding is
+tracked in `CODE_AUDIT.md`. Subscription IDs use randomness outside this runner's
+seed and are not part of its compared outcome fingerprints.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

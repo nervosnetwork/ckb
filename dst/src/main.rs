@@ -321,6 +321,82 @@ async fn query_simulated_rpc(
     Ok(())
 }
 
+async fn follow_new_tip(
+    available: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+    known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
+    initial_height: u64,
+) -> Result<()> {
+    while !available.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stream = turmoil::net::TcpStream::connect("leader:8115").await?;
+    let (read, mut write) = tokio::io::split(stream);
+    let mut read = BufReader::new(read);
+    write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"subscribe\",\"params\":[\"new_tip_header\"]}\n").await?;
+    let mut line = String::new();
+    read.read_line(&mut line).await?;
+    let reply: serde_json::Value = serde_json::from_str(&line)?;
+    ensure!(
+        reply["id"] == 8 && reply.get("error").is_none(),
+        "subscription failed: {reply}"
+    );
+    let subscription = reply
+        .get("result")
+        .context("missing subscription id")?
+        .clone();
+    ready.store(true, Ordering::Release);
+    let header = loop {
+        line.clear();
+        ensure!(
+            read.read_line(&mut line).await? > 0,
+            "subscription closed before notification"
+        );
+        let notification: serde_json::Value = serde_json::from_str(&line)?;
+        ensure!(
+            notification["method"] == "subscribe",
+            "unexpected subscription notification: {notification}"
+        );
+        ensure!(
+            notification["params"]["subscription"] == subscription,
+            "subscription id changed"
+        );
+        // Existing CKB notifications encode the JSON value as a string. Accept a
+        // structured value too, so this test permits a wire-format fix.
+        let result = &notification["params"]["result"];
+        let header: ckb_jsonrpc_types::HeaderView = if let Some(text) = result.as_str() {
+            serde_json::from_str(text)?
+        } else {
+            serde_json::from_value(result.clone())?
+        };
+        if header.inner.number.value() > initial_height {
+            break header;
+        }
+    };
+    let hash: packed::Byte32 = header.hash.pack();
+    while !known_tips.lock().unwrap().contains(&hash) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let request = serde_json::json!({"jsonrpc":"2.0", "id":9, "method":"unsubscribe", "params":[subscription]});
+    write.write_all(request.to_string().as_bytes()).await?;
+    write.write_all(b"\n").await?;
+    loop {
+        line.clear();
+        ensure!(
+            read.read_line(&mut line).await? > 0,
+            "subscription closed before unsubscribe"
+        );
+        let response: serde_json::Value = serde_json::from_str(&line)?;
+        if response["id"] == 9 {
+            ensure!(response["result"] == true, "unsubscribe failed: {response}");
+            break;
+        }
+    }
+    verified.store(true, Ordering::Release);
+    Ok(())
+}
+
 fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockView> {
     let snapshot = shared.snapshot();
     let next = parent.number() + 1;
@@ -599,6 +675,10 @@ struct NodeConfig {
     indexer_dir: Option<Arc<tempfile::TempDir>>,
     rich_indexer: bool,
     fork_transaction: Option<TransactionView>,
+    subscription_mode: bool,
+    subscription_available: Arc<AtomicBool>,
+    subscription_ready: Arc<AtomicBool>,
+    subscription_verified: Arc<AtomicBool>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -647,6 +727,10 @@ async fn node(config: NodeConfig) -> Result<()> {
         indexer_dir,
         rich_indexer,
         fork_transaction,
+        subscription_mode,
+        subscription_available,
+        subscription_ready,
+        subscription_verified,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -713,6 +797,7 @@ async fn node(config: NodeConfig) -> Result<()> {
             RpcModule::Net,
             RpcModule::Miner,
             RpcModule::Pool,
+            RpcModule::Subscription,
             if rich_indexer {
                 RpcModule::RichIndexer
             } else {
@@ -846,9 +931,12 @@ async fn node(config: NodeConfig) -> Result<()> {
                 &indexer_config,
             );
         }
+        if subscription_mode {
+            rpc_builder.enable_subscription(rpc_shared.shared().clone());
+        }
         rpc_builder.build()
     };
-    let rpc = Arc::new(if rich_indexer {
+    let rpc = Arc::new(if rich_indexer || subscription_mode {
         tokio::task::spawn_blocking(build_rpc).await?
     } else {
         build_rpc()
@@ -965,6 +1053,9 @@ async fn node(config: NodeConfig) -> Result<()> {
             }
         })
         .await?;
+        if node_key == 1 {
+            subscription_available.store(true, Ordering::Release);
+        }
     }
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let mut synchronized = false;
@@ -1013,7 +1104,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 }
                 let previous_mined = mined_tip.lock().unwrap().clone();
                 let previous_observed = mined_observed.lock().unwrap().clone();
-                if leader && mine && !mined && (previous_mined.is_none() || mine_gate.load(Ordering::Acquire)) && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
+                if leader && mine && !mined && subscription_ready.load(Ordering::Acquire) && (previous_mined.is_none() || mine_gate.load(Ordering::Acquire)) && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
                     let pool = shared.shared().tx_pool_controller().clone();
                     let template = tokio::task::spawn_blocking(move || pool.get_block_template(None, None, None)).await?;
                     if let Some(template) = template.ok().and_then(Result::ok) {
@@ -1078,7 +1169,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                         let expected: ckb_types::H256 = tip.unpack();
                         indexer_tip(&rpc).await? == Some(expected)
                     } else { indexer_dir.is_none() };
-                    if tx_complete && mining_complete && indexer_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if tx_complete && mining_complete && indexer_complete && subscription_verified.load(Ordering::Acquire) && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower completed without an identified peer");
                         if mine {
                             let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
@@ -1332,6 +1423,7 @@ fn main() -> Result<()> {
             "mine-crash",
             "mine-indexer",
             "mine-rich-indexer",
+            "mine-subscription",
             "fork",
             "fork-indexer",
             "fork-rich-indexer",
@@ -1370,6 +1462,7 @@ fn main() -> Result<()> {
                 | "mine-crash"
                 | "mine-indexer"
                 | "mine-rich-indexer"
+                | "mine-subscription"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -1479,6 +1572,7 @@ fn main() -> Result<()> {
     };
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
+    let initial_height = blocks.last().unwrap().number();
     let target_fingerprint = format!("{target:#x}");
     let database = std::env::var_os("CKB_DST_INTERNAL_DB").map(std::path::PathBuf::from);
     let previous_height = std::env::var("CKB_DST_EXPECT_HEIGHT")
@@ -1579,6 +1673,10 @@ fn main() -> Result<()> {
         "mine-hold" | "mine-reconnect"
     )));
     let known_tips = Arc::new(Mutex::new(HashSet::from([target.clone()])));
+    let subscription_mode = fault == "mine-subscription";
+    let subscription_available = Arc::new(AtomicBool::new(false));
+    let subscription_ready = Arc::new(AtomicBool::new(!subscription_mode));
+    let subscription_verified = Arc::new(AtomicBool::new(!subscription_mode));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -1646,6 +1744,7 @@ fn main() -> Result<()> {
                 | "mine-wallet-hold"
                 | "mine-indexer"
                 | "mine-rich-indexer"
+                | "mine-subscription"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1659,6 +1758,10 @@ fn main() -> Result<()> {
         indexer_dir: None,
         rich_indexer: false,
         fork_transaction: None,
+        subscription_mode,
+        subscription_available: Arc::clone(&subscription_available),
+        subscription_ready: Arc::clone(&subscription_ready),
+        subscription_verified: Arc::clone(&subscription_verified),
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -1712,6 +1815,7 @@ fn main() -> Result<()> {
                 | "mine-wallet-hold"
                 | "mine-indexer"
                 | "mine-rich-indexer"
+                | "mine-subscription"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1725,8 +1829,24 @@ fn main() -> Result<()> {
         indexer_dir: indexer_dir.clone(),
         rich_indexer,
         fork_transaction: fork_transaction.clone(),
+        subscription_mode: false,
+        subscription_available: Arc::clone(&subscription_available),
+        subscription_ready: Arc::clone(&subscription_ready),
+        subscription_verified: Arc::clone(&subscription_verified),
     };
     drop(wallet);
+    if subscription_mode {
+        let available = Arc::clone(&subscription_available);
+        let ready = Arc::clone(&subscription_ready);
+        let verified = Arc::clone(&subscription_verified);
+        let tips = Arc::clone(&known_tips);
+        sim.client("rpc-subscriber", async move {
+            follow_new_tip(available, ready, verified, tips, initial_height)
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })?;
+            Ok(())
+        });
+    }
     let mut wallet_hold = (fault == "mine-wallet-hold").then(|| Arc::new(WalletHold::default()));
     if let Some(hold) = wallet_hold.clone() {
         sim.client("wallet-fault", async move {
