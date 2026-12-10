@@ -29,6 +29,7 @@ use ckb_types::{
     packed,
     prelude::*,
 };
+use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 struct SimulatedHttpListener(turmoil::net::TcpListener);
@@ -85,6 +86,85 @@ async fn check_http_rpc(
         response["id"] == 12 && header.hash == expected,
         "HTTP RPC returned the wrong tip"
     );
+    verified.store(true, Ordering::Release);
+    Ok(())
+}
+
+async fn follow_ws_tip(
+    available: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
+    known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
+    initial_height: u64,
+) -> Result<()> {
+    while !available.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stream = turmoil::net::TcpStream::connect("leader:8116").await?;
+    let (mut socket, _) = tokio_tungstenite::client_async("ws://leader:8116/", stream).await?;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"jsonrpc":"2.0","id":20,"method":"subscribe","params":["new_tip_header"]}"#.into(),
+        ))
+        .await?;
+    let message = socket
+        .next()
+        .await
+        .context("WebSocket closed before subscription")??;
+    let reply: serde_json::Value = serde_json::from_str(message.to_text()?)?;
+    ensure!(
+        reply["id"] == 20 && reply.get("error").is_none(),
+        "WebSocket subscription failed: {reply}"
+    );
+    let subscription = reply
+        .get("result")
+        .context("missing WebSocket subscription id")?
+        .clone();
+    ready.store(true, Ordering::Release);
+    let hash = loop {
+        let message = socket
+            .next()
+            .await
+            .context("WebSocket closed before notification")??;
+        let notification: serde_json::Value = serde_json::from_str(message.to_text()?)?;
+        ensure!(
+            notification["method"] == "subscribe"
+                && notification["params"]["subscription"] == subscription,
+            "unexpected WebSocket notification: {notification}"
+        );
+        let value = &notification["params"]["result"];
+        let header: ckb_jsonrpc_types::HeaderView = if let Some(text) = value.as_str() {
+            serde_json::from_str(text)?
+        } else {
+            serde_json::from_value(value.clone())?
+        };
+        if header.inner.number.value() > initial_height {
+            break header.hash.pack();
+        }
+    };
+    while !known_tips.lock().unwrap().contains(&hash) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let request = serde_json::json!({"jsonrpc":"2.0", "id":21, "method":"unsubscribe", "params":[subscription]});
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            request.to_string().into(),
+        ))
+        .await?;
+    loop {
+        let message = socket
+            .next()
+            .await
+            .context("WebSocket closed before unsubscribe")??;
+        let response: serde_json::Value = serde_json::from_str(message.to_text()?)?;
+        if response["id"] == 21 {
+            ensure!(
+                response["result"] == true,
+                "WebSocket unsubscribe failed: {response}"
+            );
+            break;
+        }
+    }
     verified.store(true, Ordering::Release);
     Ok(())
 }
@@ -763,6 +843,7 @@ struct NodeConfig {
     subscription_ready: Arc<AtomicBool>,
     subscription_verified: Arc<AtomicBool>,
     http_mode: bool,
+    websocket_mode: bool,
     http_available: Arc<AtomicBool>,
     http_verified: Arc<AtomicBool>,
 }
@@ -818,6 +899,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         subscription_ready,
         subscription_verified,
         http_mode,
+        websocket_mode,
         http_available,
         http_verified,
     } = config;
@@ -1049,7 +1131,7 @@ async fn node(config: NodeConfig) -> Result<()> {
             SimulatedHttpListener(turmoil::net::TcpListener::bind("0.0.0.0:8116").await?);
         let app = ckb_rpc::RpcServer::simulation_http_router(
             Arc::new(simulation_rpc_handler(&rpc)),
-            false,
+            websocket_mode,
         );
         http_available.store(true, Ordering::Release);
         Some(tokio::spawn(async move {
@@ -1531,6 +1613,7 @@ fn main() -> Result<()> {
             "mine-rich-indexer",
             "mine-subscription",
             "mine-http",
+            "mine-websocket",
             "fork",
             "fork-indexer",
             "fork-rich-indexer",
@@ -1571,6 +1654,7 @@ fn main() -> Result<()> {
                 | "mine-rich-indexer"
                 | "mine-subscription"
                 | "mine-http"
+                | "mine-websocket"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -1782,13 +1866,15 @@ fn main() -> Result<()> {
         "mine-hold" | "mine-reconnect"
     )));
     let known_tips = Arc::new(Mutex::new(HashSet::from([target.clone()])));
-    let subscription_mode = fault == "mine-subscription";
+    let websocket_mode = fault == "mine-websocket";
+    let subscription_mode = fault == "mine-subscription" || websocket_mode;
     let subscription_available = Arc::new(AtomicBool::new(false));
     let subscription_ready = Arc::new(AtomicBool::new(!subscription_mode));
     let subscription_verified = Arc::new(AtomicBool::new(!subscription_mode));
-    let http_mode = fault == "mine-http";
+    let http_check_mode = fault == "mine-http";
+    let http_mode = http_check_mode || websocket_mode;
     let http_available = Arc::new(AtomicBool::new(false));
-    let http_verified = Arc::new(AtomicBool::new(!http_mode));
+    let http_verified = Arc::new(AtomicBool::new(!http_check_mode));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -1858,6 +1944,7 @@ fn main() -> Result<()> {
                 | "mine-rich-indexer"
                 | "mine-subscription"
                 | "mine-http"
+                | "mine-websocket"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1876,6 +1963,7 @@ fn main() -> Result<()> {
         subscription_ready: Arc::clone(&subscription_ready),
         subscription_verified: Arc::clone(&subscription_verified),
         http_mode,
+        websocket_mode,
         http_available: Arc::clone(&http_available),
         http_verified: Arc::clone(&http_verified),
     };
@@ -1933,6 +2021,7 @@ fn main() -> Result<()> {
                 | "mine-rich-indexer"
                 | "mine-subscription"
                 | "mine-http"
+                | "mine-websocket"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1951,11 +2040,12 @@ fn main() -> Result<()> {
         subscription_ready: Arc::clone(&subscription_ready),
         subscription_verified: Arc::clone(&subscription_verified),
         http_mode: false,
+        websocket_mode: false,
         http_available: Arc::clone(&http_available),
         http_verified: Arc::clone(&http_verified),
     };
     drop(wallet);
-    if http_mode {
+    if http_check_mode {
         let available = Arc::clone(&http_available);
         let mined = Arc::clone(&mine_done);
         let verified = Arc::clone(&http_verified);
@@ -1974,9 +2064,12 @@ fn main() -> Result<()> {
         let tips = Arc::clone(&known_tips);
         let tx = subscription_transaction.context("subscription transaction missing")?;
         sim.client("rpc-subscriber", async move {
-            follow_new_tip(available, ready, verified, tips, initial_height, tx)
-                .await
-                .map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })?;
+            let result = if websocket_mode {
+                follow_ws_tip(available, ready, verified, tips, initial_height).await
+            } else {
+                follow_new_tip(available, ready, verified, tips, initial_height, tx).await
+            };
+            result.map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })?;
             Ok(())
         });
     }
