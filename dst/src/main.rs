@@ -433,7 +433,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         max_request_body_size: 20_000_000,
         threads: None,
         rpc_batch_limit: Some(1000),
-        modules: vec![RpcModule::Chain, RpcModule::Net],
+        modules: vec![RpcModule::Chain, RpcModule::Net, RpcModule::Miner],
         reject_ill_transactions: true,
         enable_deprecated_rpc: false,
         extra_well_known_lock_scripts: vec![],
@@ -531,6 +531,12 @@ async fn node(config: NodeConfig) -> Result<()> {
     let rpc = Arc::new(
         ckb_rpc::ServiceBuilder::new(&rpc_config)
             .enable_chain(shared.shared().clone())
+            .enable_miner(
+                shared.shared().clone(),
+                network.clone(),
+                controller.clone(),
+                true,
+            )
             .enable_net(
                 network.clone(),
                 Arc::clone(&shared),
@@ -672,18 +678,20 @@ async fn node(config: NodeConfig) -> Result<()> {
                         if ready {
                             let packed: packed::Block = template.into();
                             let block = Arc::new(packed.as_advanced_builder().build());
-                            let chain = controller.clone();
-                            let candidate = Arc::clone(&block);
-                            let is_new = tokio::task::spawn_blocking(move || chain.blocking_process_block(candidate)).await?
-                                .map_err(|e| anyhow::anyhow!("mined block rejected: {e}"))?;
-                            ensure!(is_new, "mined block was already known");
+                            let json_block: ckb_jsonrpc_types::Block = block.data().into();
+                            let request = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"submit_block", "params":["0", json_block]}).to_string();
+                            let miner_rpc = Arc::clone(&rpc);
+                            let response = tokio::task::spawn_blocking(move || miner_rpc.handle_request_sync(&request, None)).await?
+                                .context("missing submit_block response")?;
+                            let response: serde_json::Value = serde_json::from_str(&response)?;
+                            let submitted: ckb_types::H256 = serde_json::from_value(response["result"].clone())
+                                .with_context(|| format!("submit_block rejected candidate: {response}"))?;
+                            let expected: ckb_types::H256 = block.hash().unpack();
+                            ensure!(submitted == expected, "submit_block returned a different hash");
                             if proposal_height.is_none() { proposal_height = Some(block.number()); }
                             *rpc_target.lock().unwrap() = block.hash();
                             *mined_tip.lock().unwrap() = Some(block.hash());
                             if contains_tx { mine_done.store(true, Ordering::Release); }
-                            let compact = packed::CompactBlock::build_from_block(&block, &HashSet::new());
-                            let message = packed::RelayMessage::new_builder().set(compact).build();
-                            network.quick_broadcast_with_handle(SupportProtocols::RelayV3.protocol_id(), message.as_bytes(), shared.shared().async_handle());
                             mined = contains_tx;
                         }
                     }
