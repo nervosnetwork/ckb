@@ -31,7 +31,8 @@ configurable Sync/Relay and standalone scenarios; some protocol tests use fixed
 seeds. The extended standalone scenarios remain in a separate test;
 `cargo test -p ckb-dst` runs both. The protocol-level tests and their limits are
 described in `sync/src/relayer/tests/turmoil.md`, including how to record and
-replay a single Sync/Relay session at the simulated protocol-context boundary.
+replay controlled Sync/Relay sessions, including a send-failure retry, at the
+simulated protocol-context boundary.
 
 Run `cargo run -p ckb-dst -- 7 3` to synchronize a three-block fixture between
 two nodes over Turmoil TCP. The arguments are the seed and the fixture height
