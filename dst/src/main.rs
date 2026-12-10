@@ -157,11 +157,37 @@ async fn serve_simulated_rpc(
     Ok(())
 }
 
+async fn indexer_tip(rpc: &ckb_rpc::IoHandler) -> Result<Option<ckb_types::H256>> {
+    let response = rpc
+        .handle_request(
+            r#"{"jsonrpc":"2.0","id":5,"method":"get_indexer_tip","params":[]}"#,
+            None,
+        )
+        .await
+        .context("missing indexer RPC response")?;
+    let response: serde_json::Value = serde_json::from_str(&response)?;
+    ensure!(
+        response.get("error").is_none(),
+        "indexer RPC error: {response}"
+    );
+    ensure!(response["id"] == 5, "unexpected indexer RPC response id");
+    let result = response
+        .get("result")
+        .context("missing indexer RPC result")?;
+    if result.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(
+        serde_json::from_value(result["block_hash"].clone()).context("invalid indexer tip")?,
+    ))
+}
+
 async fn query_simulated_rpc(
     ready: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
     target: Arc<Mutex<packed::Byte32>>,
     expected_peer: String,
+    indexer: bool,
     indexed_transaction: Option<TransactionView>,
     hold: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
 ) -> Result<()> {
@@ -179,12 +205,14 @@ async fn query_simulated_rpc(
     write
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_peers\",\"params\":[]}\n")
         .await?;
-    if let Some(tx) = &indexed_transaction {
+    if indexer {
         write
             .write_all(
                 b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"get_indexer_tip\",\"params\":[]}\n",
             )
             .await?;
+    }
+    if let Some(tx) = &indexed_transaction {
         let script: ckb_jsonrpc_types::Script = tx
             .outputs()
             .get(0)
@@ -221,7 +249,7 @@ async fn query_simulated_rpc(
                 .is_some_and(|peers| peers.iter().any(|peer| peer["node_id"] == expected_peer)),
         "RPC did not report the expected connected peer"
     );
-    if let Some(tx) = &indexed_transaction {
+    if indexer {
         response.clear();
         read.read_line(&mut response).await?;
         let indexed: serde_json::Value = serde_json::from_str(&response)?;
@@ -231,6 +259,8 @@ async fn query_simulated_rpc(
             indexed["id"] == 5 && hash == expected,
             "indexer RPC tip differs from chain tip"
         );
+    }
+    if let Some(tx) = &indexed_transaction {
         response.clear();
         read.read_line(&mut response).await?;
         let cells: serde_json::Value = serde_json::from_str(&response)?;
@@ -822,6 +852,16 @@ async fn node(config: NodeConfig) -> Result<()> {
             fork_tip != target && shared.active_chain().tip_header().hash() == fork_tip,
             "follower did not start on the intended fork"
         );
+        if indexer_dir.is_some() {
+            let expected: ckb_types::H256 = fork_tip.unpack();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while indexer_tip(&rpc).await? != Some(expected.clone()) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
     }
     if leader {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -960,11 +1000,8 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let mining_complete = !mine || (mine_done.load(Ordering::Acquire) && expected_mined.as_ref() == Some(&tip) && proposal_seen.load(Ordering::Acquire));
                     let tx_complete = if mine { !accepted } else { accepted };
                     let indexer_complete = if indexer_dir.is_some() && mining_complete {
-                        let response = rpc.handle_request(r#"{"jsonrpc":"2.0","id":5,"method":"get_indexer_tip","params":[]}"#, None).await.context("missing indexer RPC response")?;
-                        let response: serde_json::Value = serde_json::from_str(&response)?;
-                        ensure!(response.get("error").is_none(), "indexer RPC error: {response}");
                         let expected: ckb_types::H256 = tip.unpack();
-                        serde_json::from_value::<ckb_types::H256>(response["result"]["block_hash"].clone()).ok() == Some(expected)
+                        indexer_tip(&rpc).await? == Some(expected)
                     } else { indexer_dir.is_none() };
                     if tx_complete && mining_complete && indexer_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower completed without an identified peer");
@@ -1220,6 +1257,7 @@ fn main() -> Result<()> {
             "mine-crash",
             "mine-indexer",
             "fork",
+            "fork-indexer",
             "multi-peer",
             "reconnect",
             "dial-failure",
@@ -1227,14 +1265,14 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, mine-wallet-hold, mine-crash, mine-indexer, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "unknown fault scenario"
     );
     ensure!(
         height > 0 && height <= 100,
         "height must be between 1 and 100"
     );
     ensure!(
-        fault != "fork" || height >= 4,
+        !matches!(fault.as_str(), "fork" | "fork-indexer") || height >= 4,
         "fork workload requires height >= 4"
     );
     ensure!(
@@ -1255,7 +1293,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|mine-wallet-hold|mine-crash|mine-indexer|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [scenario] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash" | "mine-crash") {
         let dir = tempfile::tempdir()?;
@@ -1314,7 +1352,7 @@ fn main() -> Result<()> {
         if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
             recovery_fixture(std::path::Path::new(&path))?
         } else {
-            fixture(height, fault == "fork")?
+            fixture(height, matches!(fault.as_str(), "fork" | "fork-indexer"))?
         };
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
@@ -1389,12 +1427,13 @@ fn main() -> Result<()> {
     let light_replies = Arc::new(AtomicUsize::new(0));
     let filter_replies = Arc::new(AtomicUsize::new(0));
     let genesis_filter = Arc::new(Mutex::new(None));
-    let indexer_dir = if fault == "mine-indexer" {
+    let indexer_dir = if matches!(fault.as_str(), "mine-indexer" | "fork-indexer") {
         Some(Arc::new(tempfile::tempdir()?))
     } else {
         None
     };
-    let indexed_transaction = if indexer_dir.is_some() {
+    let has_indexer = indexer_dir.is_some();
+    let indexed_transaction = if fault == "mine-indexer" {
         transaction.clone()
     } else {
         None
@@ -1852,6 +1891,7 @@ fn main() -> Result<()> {
             rpc_verified,
             rpc_target,
             rpc_expected_peer,
+            has_indexer,
             indexed_transaction,
             rpc_hold,
         )
