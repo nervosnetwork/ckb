@@ -12,8 +12,9 @@ spendable cellbase; the default fourth argument is `sync`.
 
 The nodes run real Tentacle, Identify, Ping, Discovery, Sync, Relay, transaction
 pool and chain services. The fixture inserts source blocks with verification
-disabled; the follower downloads through the normal Sync path. The listener and
-initial connection are provided by the runner. Blocking chain workers, storage,
+disabled; the follower downloads through the normal Sync path. The runner binds
+the virtual listener, and the real outbound peer service initiates the initial
+connection through the Turmoil transport adapter. Blocking chain workers, storage,
 handshake randomness and some scheduling remain outside Turmoil, so a seed does
 not yet guarantee full deterministic replay. For the broader integration tests
 and their limits, see `sync/src/relayer/tests/turmoil.md`.

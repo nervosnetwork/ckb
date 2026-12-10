@@ -10,8 +10,8 @@ use ckb_app_config::{NetworkConfig, SupportProtocol};
 use ckb_chain::ChainServiceScope;
 use ckb_dao::DaoCalculator;
 use ckb_network::{
-    CKBProtocol, Flags, NetworkService, NetworkState, RawSessionInfo, SupportProtocols,
-    TargetProtocol, network::TransportType, socketaddr_to_multiaddr,
+    CKBProtocol, Flags, NetworkService, NetworkState, SupportProtocols, network::TransportType,
+    socketaddr_to_multiaddr,
 };
 use ckb_reward_calculator::RewardCalculator;
 use ckb_shared::SharedBuilder;
@@ -87,12 +87,13 @@ struct NodeConfig {
     transaction: Option<TransactionView>,
     ready: tokio::sync::watch::Sender<bool>,
     chain_ready: tokio::sync::watch::Receiver<bool>,
+    dial_addr: Option<ckb_network::multiaddr::Multiaddr>,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
 }
 
-async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()> {
+async fn node(config: NodeConfig) -> Result<()> {
     let NodeConfig {
         consensus,
         blocks,
@@ -101,6 +102,7 @@ async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()>
         transaction,
         ready,
         mut chain_ready,
+        dial_addr,
         finished,
         mut stopped,
         scope,
@@ -134,13 +136,17 @@ async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()>
             max_peers: 19,
             max_outbound_peers: 5,
             support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
-            connect_outbound_interval_secs: 0,
+            connect_outbound_interval_secs: if dial_addr.is_some() { 1 } else { 0 },
+            whitelist_peers: dial_addr.iter().cloned().collect(),
             ping_interval_secs: 1,
             ping_timeout_secs: 60,
             ..Default::default()
         })
         .map_err(|e| anyhow::anyhow!("network initialization: {e:?}"))?,
     );
+    let mut dial_requests = dial_addr
+        .as_ref()
+        .map(|_| ckb_network::simulation::dial_requests(&state));
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::Sync,
@@ -170,6 +176,11 @@ async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()>
     );
     let (network, control, service_task) = service.start_simulation();
     pack.take_tx_pool_builder().start(network);
+    let listener = if leader {
+        Some(turmoil::net::TcpListener::bind("0.0.0.0:7891").await?)
+    } else {
+        None
+    };
     for block in blocks {
         let controller = controller.clone();
         tokio::task::spawn_blocking(move || {
@@ -180,24 +191,20 @@ async fn node(socket: turmoil::net::TcpStream, config: NodeConfig) -> Result<()>
         })
         .await??;
     }
-    let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
-    let info = if leader {
-        RawSessionInfo::inbound(socketaddr_to_multiaddr(socket.local_addr()?))
-    } else {
-        RawSessionInfo::outbound(TargetProtocol::Single(
-            SupportProtocols::Identify.protocol_id(),
-        ))
-    };
-    control
-        .raw_session(socket, remote, info)
-        .await
-        .map_err(|e| anyhow::anyhow!("raw session: {e}"))?;
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let mut synchronized = false;
     let mut submitted = false;
+    let mut accepted = false;
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
+            result = async { ckb_network::simulation::accept(listener.as_ref().unwrap(), &control).await }, if listener.is_some() && !accepted => {
+                result?;
+                accepted = true;
+            }
+            Some((addr, target)) = async { dial_requests.as_mut().unwrap().recv().await }, if dial_requests.is_some() => {
+                let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
+            }
             _ = chain_ready.changed(), if leader && !submitted && transaction.is_some() => {
                 shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.map_err(|e| anyhow::anyhow!("submit transaction: {e}"))?;
                 submitted = true;
@@ -298,6 +305,19 @@ fn main() -> Result<()> {
     let (ready, chain_ready) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
     let fault_observer = stopped.clone();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
+        .simulation_duration(Duration::from_secs(80))
+        .build();
+    let leader_ip = sim.lookup("leader");
+    let identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([1; 32])
+        .map_err(|e| anyhow::anyhow!("simulation identity: {e}"))?
+        .peer_id();
+    let mut leader_addr = socketaddr_to_multiaddr(std::net::SocketAddr::new(leader_ip, 7891));
+    leader_addr.push(ckb_network::multiaddr::Protocol::P2P(
+        std::borrow::Cow::Owned(identity.as_bytes().to_vec()),
+    ));
     let leader = NodeConfig {
         consensus: consensus.clone(),
         blocks,
@@ -306,6 +326,7 @@ fn main() -> Result<()> {
         transaction: transaction.clone(),
         ready: ready.clone(),
         chain_ready: chain_ready.clone(),
+        dial_addr: None,
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
@@ -318,15 +339,11 @@ fn main() -> Result<()> {
         transaction,
         ready,
         chain_ready,
+        dial_addr: Some(leader_addr),
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),
     };
-    let mut sim = turmoil::Builder::new()
-        .rng_seed(seed)
-        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
-        .simulation_duration(Duration::from_secs(80))
-        .build();
     if fault == "hold" {
         sim.client("fault", async move {
             turmoil::hold("leader", "follower");
@@ -340,17 +357,13 @@ fn main() -> Result<()> {
         });
     }
     sim.client("leader", async move {
-        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7891").await?;
-        let (socket, _) = listener.accept().await?;
-        node(socket, leader)
+        node(leader)
             .await
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
     });
     sim.client("follower", async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let socket = turmoil::net::TcpStream::connect(("leader", 7891)).await?;
-        node(socket, follower)
+        node(follower)
             .await
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
