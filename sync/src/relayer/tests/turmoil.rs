@@ -580,6 +580,20 @@ fn sync_and_relay_timers_share_one_simulated_node() {
     );
 }
 
+fn trace_message_kind(id: ProtocolId, bytes: &[u8]) -> String {
+    if id == SupportProtocols::Sync.protocol_id() {
+        packed::SyncMessageReader::from_compatible_slice(bytes)
+            .map(|message| message.to_enum().item_name().to_owned())
+            .unwrap_or_else(|_| "invalid".into())
+    } else if id == SupportProtocols::RelayV3.protocol_id() {
+        packed::RelayMessageReader::from_compatible_slice(bytes)
+            .map(|message| message.to_enum().item_name().to_owned())
+            .unwrap_or_else(|_| "invalid".into())
+    } else {
+        "unknown".into()
+    }
+}
+
 struct SyncNodeConfig {
     consensus: ckb_chain_spec::consensus::Consensus,
     network: ckb_network::NetworkController,
@@ -601,6 +615,8 @@ struct SyncNodeConfig {
     database_dir: Option<std::path::PathBuf>,
     initial_tip: Option<packed::Byte32>,
     trace: Option<Arc<Mutex<Vec<String>>>>,
+    start_barrier: Option<Arc<tokio::sync::Barrier>>,
+    hold_completion: bool,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -625,6 +641,8 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         database_dir,
         initial_tip,
         trace,
+        start_barrier,
+        hold_completion,
     } = config;
     let node = if observe_tip { "follower" } else { "leader" };
     let record = |event: &dyn Fn() -> String| {
@@ -666,6 +684,9 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         .await
         .unwrap()
         .unwrap();
+    }
+    if let Some(barrier) = start_barrier {
+        barrier.wait().await;
     }
     let shared = Arc::new(crate::SyncShared::new(
         shared,
@@ -742,7 +763,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             }
             frame = incoming.recv() => {
                 let (id, bytes) = frame.expect("reader stopped")?;
-                record(&|| format!("incoming protocol={} len={} hash={:?}", id.value(), bytes.len(), ckb_hash::blake2b_256(&bytes)));
+                record(&|| format!("incoming protocol={} kind={} len={} hash={:?}", id.value(), trace_message_kind(id, &bytes), bytes.len(), ckb_hash::blake2b_256(&bytes)));
                 if id == SupportProtocols::Sync.protocol_id() {
                     sync.received(Arc::clone(&sync_protocol), peer, bytes.into()).await;
                     let bans = sync_context.take_bans();
@@ -770,7 +791,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             }
             message = outgoing.recv() => {
                 let (id, target, bytes) = message.expect("node outbound closed");
-                record(&|| format!("outgoing protocol={} len={} hash={:?}", id.value(), bytes.len(), ckb_hash::blake2b_256(&bytes)));
+                record(&|| format!("outgoing protocol={} kind={} len={} hash={:?}", id.value(), trace_message_kind(id, &bytes), bytes.len(), ckb_hash::blake2b_256(&bytes)));
                 assert_eq!(target, peer);
                 if id == SupportProtocols::Sync.protocol_id() {
                     sync_context.take_sent_messages();
@@ -819,7 +840,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             } else {
                 true
             };
-            if transaction_received {
+            if transaction_received && !hold_completion {
                 let bans = sync_context.take_bans();
                 assert!(bans.is_empty(), "sync unexpectedly banned peer: {bans:?}");
                 finished.send(true).unwrap();
@@ -967,6 +988,8 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 database_dir: None,
                 initial_tip: None,
                 trace: None,
+                start_barrier: None,
+                hold_completion: false,
             },
         )
         .await;
@@ -984,6 +1007,194 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
     drop(scope.lock().unwrap().take());
     result.unwrap();
     assert!(disconnected.load(Ordering::Relaxed));
+}
+
+#[test]
+fn idle_two_nodes_replay_across_processes() {
+    const TRACE: &str = "CKB_DST_IDLE_TWO_NODE_TRACE";
+    if let Some(path) = std::env::var_os(TRACE) {
+        let seed = std::env::var("CKB_DST_REPLAY_SEED")
+            .unwrap()
+            .parse()
+            .unwrap();
+        std::fs::write(path, run_idle_two_nodes(seed).join("\n")).unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("idle.trace");
+    let run = |seed: u64| {
+        let mut stdout = tempfile::tempfile().unwrap();
+        let mut stderr = tempfile::tempfile().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relayer::tests::turmoil::idle_two_nodes_replay_across_processes",
+                "--nocapture",
+            ])
+            .env(TRACE, &path)
+            .env("CKB_DST_REPLAY_SEED", seed.to_string())
+            .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
+            .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("idle two-node child timed out for seed {seed}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = child.wait().unwrap();
+        if !status.success() {
+            use std::io::{Read, Seek};
+            let mut output = String::new();
+            stdout.rewind().unwrap();
+            stdout.read_to_string(&mut output).unwrap();
+            stderr.rewind().unwrap();
+            stderr.read_to_string(&mut output).unwrap();
+            panic!("idle two-node child failed for seed {seed}: {output}");
+        }
+        std::fs::read_to_string(&path).unwrap()
+    };
+    for seed in [7, 19] {
+        let first = run(seed);
+        for expected in [
+            "leader connected",
+            "follower connected",
+            "leader outgoing protocol=100 kind=GetHeaders",
+            "follower incoming protocol=100 kind=GetHeaders",
+            "follower outgoing protocol=100 kind=SendHeaders",
+            "leader incoming protocol=100 kind=SendHeaders",
+            "follower outgoing protocol=100 kind=GetHeaders",
+            "leader incoming protocol=100 kind=GetHeaders",
+            "leader outgoing protocol=100 kind=SendHeaders",
+            "follower incoming protocol=100 kind=SendHeaders",
+            "follower timer protocol=101",
+            "follower tip",
+            "leader disconnected",
+            "follower disconnected",
+        ] {
+            assert!(first.contains(expected), "seed {seed}: missing {expected}");
+        }
+        let second = run(seed);
+        if first != second {
+            let first_lines: Vec<_> = first.lines().collect();
+            let second_lines: Vec<_> = second.lines().collect();
+            let index = first_lines
+                .iter()
+                .zip(&second_lines)
+                .position(|(a, b)| a != b)
+                .unwrap_or(first_lines.len().min(second_lines.len()));
+            panic!(
+                "seed {seed}: traces differ at event {index}: {:?} vs {:?}",
+                first_lines.get(index),
+                second_lines.get(index)
+            );
+        }
+    }
+}
+
+// Both nodes begin with the same immutable chain fixture. The startup barrier
+// keeps real database initialization outside the timed protocol exchange.
+fn run_idle_two_nodes(seed: u64) -> Vec<String> {
+    use ckb_store::ChainStore;
+    let (fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    crate::tests::util::generate_blocks(
+        fixture_relayer.shared().shared(),
+        fixture_chain.chain_controller(),
+        3,
+    );
+    let blocks: Vec<_> = (1..=3)
+        .map(|number| {
+            let store = fixture_relayer.shared().store();
+            store
+                .get_block(&store.get_block_hash(number).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let tip = blocks.last().unwrap().hash();
+    let consensus = fixture_relayer.shared().consensus().clone();
+    let network = super::helper::dummy_network(fixture_relayer.shared().shared());
+    let leader_scope = Arc::new(Mutex::new(None));
+    let follower_scope = Arc::new(Mutex::new(None));
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (chain_ready, chain_notification) = tokio::sync::watch::channel(false);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_hash = Arc::new(Mutex::new(None));
+    let block_requests = Arc::new(AtomicUsize::new(0));
+    let relay_messages = Arc::new(AtomicUsize::new(0));
+    let leader_disconnected = Arc::new(AtomicBool::new(false));
+    let follower_disconnected = Arc::new(AtomicBool::new(false));
+    let config = |observe_tip, scope, disconnected| SyncNodeConfig {
+        consensus: consensus.clone(),
+        network: network.clone(),
+        blocks: blocks.clone(),
+        expected_tip: tip.clone(),
+        observe_tip,
+        finished: stop.clone(),
+        stopped: stopped.clone(),
+        scope,
+        drop_block: false,
+        dropped: Arc::clone(&dropped),
+        dropped_hash: Arc::clone(&dropped_hash),
+        block_requests: Arc::clone(&block_requests),
+        relay_messages: Arc::clone(&relay_messages),
+        transaction: None,
+        chain_ready: chain_ready.clone(),
+        chain_notification: chain_notification.clone(),
+        disconnected,
+        database_dir: None,
+        initial_tip: None,
+        trace: Some(Arc::clone(&trace)),
+        start_barrier: Some(Arc::clone(&barrier)),
+        hold_completion: true,
+    };
+    let leader = config(
+        false,
+        Arc::clone(&leader_scope),
+        Arc::clone(&leader_disconnected),
+    );
+    let follower = config(
+        true,
+        Arc::clone(&follower_scope),
+        Arc::clone(&follower_disconnected),
+    );
+    let control_barrier = Arc::clone(&barrier);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(10))
+        .build();
+    sim.client("leader", async move {
+        let listener = TcpListener::bind("0.0.0.0:2345").await?;
+        let (socket, _) = listener.accept().await?;
+        drive_real_sync_node(socket, leader).await?;
+        Ok(())
+    });
+    sim.client("follower", async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let socket = TcpStream::connect(("leader", 2345)).await?;
+        drive_real_sync_node(socket, follower).await?;
+        Ok(())
+    });
+    sim.client("control", async move {
+        control_barrier.wait().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        stop.send(true).unwrap();
+        Ok(())
+    });
+    let result = ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run());
+    drop(sim);
+    drop(leader_scope.lock().unwrap().take());
+    drop(follower_scope.lock().unwrap().take());
+    result.unwrap();
+    assert!(leader_disconnected.load(Ordering::Relaxed));
+    assert!(follower_disconnected.load(Ordering::Relaxed));
+    trace.lock().unwrap().clone()
 }
 
 fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: bool, seed: u64) {
@@ -1112,6 +1323,8 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 database_dir: None,
                 initial_tip: None,
                 trace: leader_trace,
+                start_barrier: None,
+                hold_completion: false,
             },
         )
         .await?;
@@ -1143,6 +1356,8 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 database_dir: follower_database,
                 initial_tip: None,
                 trace: follower_trace,
+                start_barrier: None,
+                hold_completion: false,
             },
         )
         .await?;
@@ -1262,6 +1477,8 @@ fn resume_persisted_node(
         database_dir: None,
         initial_tip: None,
         trace: None,
+        start_barrier: None,
+        hold_completion: false,
     };
     let follower = SyncNodeConfig {
         consensus,
@@ -1284,6 +1501,8 @@ fn resume_persisted_node(
         database_dir: Some(database_dir),
         initial_tip: Some(initial_tip),
         trace: None,
+        start_barrier: None,
+        hold_completion: false,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(19)
