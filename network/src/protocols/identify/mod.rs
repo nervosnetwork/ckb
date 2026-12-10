@@ -186,7 +186,7 @@ impl RemoteInfo {
     fn new(session: SessionContext, timeout: Duration) -> RemoteInfo {
         RemoteInfo {
             session,
-            connected_at: Instant::now(),
+            connected_at: crate::monotonic_now(),
             timeout,
             has_received: false,
         }
@@ -321,7 +321,7 @@ impl<T: Callback> ServiceProtocol for IdentifyProtocol<T> {
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
         for (session_id, info) in &self.remote_infos {
-            if !info.has_received && (info.connected_at + info.timeout) <= Instant::now() {
+            if !info.has_received && (info.connected_at + info.timeout) <= crate::monotonic_now() {
                 let misbehave_result = self.callback.misbehave(&info.session, Misbehavior::Timeout);
                 if misbehave_result.is_disconnect() {
                     let _ = context.disconnect(*session_id).await;

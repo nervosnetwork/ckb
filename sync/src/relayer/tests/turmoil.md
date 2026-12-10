@@ -37,12 +37,23 @@ immediately; it does not model Tentacle framing, backpressure or handshake. Test
 the real protocol `connected` callbacks after creating simulated peer metadata;
 the actual Tentacle connection lifecycle is not exercised.
 
-Separately, `cargo test -p ckb-network --lib protocols::tests::turmoil::` uses
+`cargo test -p ckb-network --features simulation --lib protocols::tests::turmoil::` uses
 Tentacle `raw_session` with Turmoil TCP to exercise the real encrypted handshake,
-Identify, peer registry, CKB framing, notifications and disconnect callbacks.
-It uses a probe handler and does not yet connect the Sync/Relay state machines in
-this file to Tentacle. Its cryptographic randomness and network-service background
-tasks are not controlled by the simulation seed.
+Identify, peer registry, CKB framing, notifications, Identify timeout and disconnect
+callbacks. `cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
+connects real Sync and Relay handlers and transaction pools through the same
+Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified
+transaction, including with a temporarily held link. A long hold after a block
+request checks that the actual request is retried after the virtual download
+timeout before releasing the link. These timing scenarios use the inline block
+fetch adapter described below. A restart case instead uses the real block-download
+thread, checks that it exits when its queue closes, reopens a real RocksDB and
+continues synchronization; its thread scheduling and clock are not simulated.
+The simulation entry point
+runs the protocol and network background services; listener and initial dial are
+provided by the harness. The real protocol checker is separately exercised against
+an incomplete peer with virtual time. Cryptographic randomness, chain threads and storage are not
+controlled by the simulation seed, so this is not whole-node deterministic replay.
 The event-driven scenario dispatches incoming frames, outbound messages and all
 Relay-registered timers in one event loop; one variant also drives all Sync
 timers and exchanges GetHeaders/SendHeaders before the Relay transaction exchange.

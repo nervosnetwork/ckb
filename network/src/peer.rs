@@ -101,7 +101,7 @@ impl Peer {
             identify_info: None,
             ping_rtt: None,
             last_ping_protocol_message_received_at: None,
-            connected_time: Instant::now(),
+            connected_time: crate::monotonic_now(),
             is_feeler: false,
             session_id,
             session_type,

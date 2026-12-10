@@ -11,4 +11,6 @@ mod get_transactions_process;
 pub(crate) mod helper;
 mod reconstruct_block;
 #[cfg(not(target_family = "wasm"))]
+mod tentacle_turmoil;
+#[cfg(not(target_family = "wasm"))]
 mod turmoil;

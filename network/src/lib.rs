@@ -39,6 +39,10 @@ pub use crate::{
         identify::Flags, support_protocols::SupportProtocols,
     },
 };
+#[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+pub use p2p::service::RawSessionInfo;
+#[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+pub use p2p::utils::socketaddr_to_multiaddr;
 pub use p2p::{
     ProtocolId, SessionId, async_trait,
     builder::ServiceBuilder,
@@ -52,6 +56,14 @@ pub use p2p::{
     utils::{extract_peer_id, multiaddr_to_socketaddr},
 };
 pub use tokio;
+
+fn monotonic_now() -> ckb_systemtime::Instant {
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    if ckb_systemtime::simulation_clock_active() {
+        return tokio::time::Instant::now().into_std();
+    }
+    ckb_systemtime::Instant::now()
+}
 
 /// Protocol version used by network protocol open
 pub type ProtocolVersion = String;

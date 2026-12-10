@@ -834,6 +834,50 @@ pub struct NetworkService {
 }
 
 impl NetworkService {
+    /// Start the protocol service on the current simulated runtime.
+    ///
+    /// The caller supplies established streams through `raw_session`. The normal
+    /// listener and initial dial are not started here; network background
+    /// services run on the current runtime and stop with the protocol service.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn start_simulation(
+        self,
+    ) -> (
+        NetworkController,
+        ServiceAsyncControl,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let Self {
+            mut p2p_service,
+            network_state,
+            ping_controller,
+            version,
+            bg_services,
+        } = self;
+        let async_control = p2p_service.control().clone();
+        let p2p_control = async_control.clone().into();
+        let task = tokio::spawn(async move {
+            let background: Vec<_> = bg_services.into_iter().map(tokio::spawn).collect();
+            p2p_service.run().await;
+            for task in &background {
+                task.abort();
+            }
+            for task in background {
+                let _ = task.await;
+            }
+        });
+        (
+            NetworkController {
+                version,
+                network_state,
+                p2p_control,
+                ping_controller,
+            },
+            async_control,
+            task,
+        )
+    }
+
     /// init with all config
     pub fn new(
         network_state: Arc<NetworkState>,

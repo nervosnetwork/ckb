@@ -272,3 +272,245 @@ fn run_simulation(seed: u64, hold_link: bool) {
     assert_eq!(connected.load(Ordering::Relaxed), 2);
     assert_eq!(disconnected.load(Ordering::Relaxed), 2);
 }
+
+#[cfg(feature = "simulation")]
+struct SilentIdentify;
+
+#[cfg(feature = "simulation")]
+#[async_trait]
+impl p2p::traits::ServiceProtocol for SilentIdentify {
+    async fn init(&mut self, _context: &mut p2p::context::ProtocolContext) {}
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn identify_timeout_follows_turmoil_time() {
+    use crate::protocols::identify::{Flags, IdentifyCallback, IdentifyProtocol};
+    use p2p::service::ProtocolHandle;
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let state = |path: &std::path::Path| {
+        Arc::new(
+            NetworkState::from_config(NetworkConfig {
+                path: path.to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 5,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let first = state(first_dir.path());
+    let second = state(second_dir.path());
+    let (finished, mut stopped) = tokio::sync::watch::channel(false);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(15))
+        .build();
+    sim.client("listener", async move {
+        let callback = IdentifyCallback::new(
+            Arc::clone(&first),
+            "dst".into(),
+            "test".into(),
+            Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
+        );
+        let meta = SupportProtocols::Identify.build_meta_with_service_handle(move || {
+            ProtocolHandle::Callback(Box::new(IdentifyProtocol::new(callback)))
+        });
+        let mut service = ServiceBuilder::default()
+            .insert_protocol(meta)
+            .handshake_type(first.local_private_key().clone().into())
+            .forever(true)
+            .build(EventHandler {
+                network_state: Arc::clone(&first),
+            });
+        let control = service.control().clone();
+        let task = tokio::spawn(async move { service.run().await });
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7892").await?;
+        let (socket, _) = listener.accept().await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        let local = p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?);
+        control
+            .raw_session(socket, remote, RawSessionInfo::inbound(local))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if first.with_peer_registry(|registry| {
+                    registry.peers().values().any(|peer| {
+                        peer.protocols
+                            .contains_key(&SupportProtocols::Identify.protocol_id())
+                    })
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(
+            first.with_peer_registry(|registry| !registry.peers().is_empty()),
+            "peer timed out too early"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while first.with_peer_registry(|registry| !registry.peers().is_empty()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        finished.send(true).unwrap();
+        control.shutdown().await?;
+        task.await?;
+        Ok(())
+    });
+    sim.client("silent", async move {
+        let meta = SupportProtocols::Identify
+            .build_meta_with_service_handle(|| ProtocolHandle::Callback(Box::new(SilentIdentify)));
+        let mut service = ServiceBuilder::default()
+            .insert_protocol(meta)
+            .handshake_type(second.local_private_key().clone().into())
+            .forever(true)
+            .build(EventHandler {
+                network_state: second,
+            });
+        let control = service.control().clone();
+        let task = tokio::spawn(async move { service.run().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let socket = turmoil::net::TcpStream::connect(("listener", 7892)).await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        control
+            .raw_session(
+                socket,
+                remote,
+                RawSessionInfo::outbound(TargetProtocol::Single(
+                    SupportProtocols::Identify.protocol_id(),
+                )),
+            )
+            .await?;
+        stopped.changed().await?;
+        control.shutdown().await?;
+        task.await?;
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(
+        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+        || sim.run(),
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn protocol_checker_disconnects_incomplete_peer_on_simulated_time() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let state = |path: &std::path::Path| {
+        Arc::new(
+            NetworkState::from_config(NetworkConfig {
+                path: path.to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 5,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let first = state(first_dir.path());
+    let second = state(second_dir.path());
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let other_barrier = Arc::clone(&barrier);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(45))
+        .build();
+    sim.client("listener", async move {
+        check_incomplete_peer(first, true, barrier).await?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        check_incomplete_peer(second, false, other_barrier).await?;
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(
+        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+        || sim.run(),
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "simulation")]
+async fn check_incomplete_peer(
+    state: Arc<NetworkState>,
+    listen: bool,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> std::io::Result<()> {
+    let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let connected = Arc::new(AtomicUsize::new(0));
+    let disconnected = Arc::new(AtomicUsize::new(0));
+    let protocol = CKBProtocol::new_with_support_protocol(
+        SupportProtocols::RelayV3,
+        Box::new(Probe {
+            events,
+            connected: Arc::clone(&connected),
+            disconnected: Arc::clone(&disconnected),
+            peer: Arc::new(Mutex::new(None)),
+        }),
+        Arc::clone(&state),
+    );
+    let service = crate::NetworkService::new(
+        Arc::clone(&state),
+        vec![protocol],
+        vec![SupportProtocols::Sync.protocol_id()],
+        (
+            "dst".into(),
+            "dst-test".into(),
+            crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY,
+        ),
+        crate::network::TransportType::Tcp,
+    );
+    let (_network, control, task) = service.start_simulation();
+    let (socket, info) = if listen {
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7893").await?;
+        let (socket, _) = listener.accept().await?;
+        let local = p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?);
+        (socket, RawSessionInfo::inbound(local))
+    } else {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let socket = turmoil::net::TcpStream::connect(("listener", 7893)).await?;
+        (
+            socket,
+            RawSessionInfo::outbound(TargetProtocol::Single(
+                SupportProtocols::Identify.protocol_id(),
+            )),
+        )
+    };
+    let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+    control
+        .raw_session(socket, remote, info)
+        .await
+        .map_err(std::io::Error::other)?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while connected.load(Ordering::Relaxed) == 0 {
+            receiver.recv().await.expect("protocol event channel");
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    barrier.wait().await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(
+        disconnected.load(Ordering::Relaxed),
+        0,
+        "checker disconnected prematurely"
+    );
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while disconnected.load(Ordering::Relaxed) == 0 {
+            receiver.recv().await.expect("protocol event channel");
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    control.shutdown().await.map_err(std::io::Error::other)?;
+    task.await.map_err(std::io::Error::other)?;
+    Ok(())
+}

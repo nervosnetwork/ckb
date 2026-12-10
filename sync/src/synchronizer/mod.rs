@@ -357,6 +357,8 @@ pub struct Synchronizer {
     fetch_channel: Option<channel::Sender<FetchCMD>>,
     #[cfg(all(test, not(target_family = "wasm")))]
     inline_blocking_for_simulation: bool,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    simulation_use_download_worker: bool,
 }
 
 impl Synchronizer {
@@ -370,6 +372,8 @@ impl Synchronizer {
             fetch_channel: None,
             #[cfg(all(test, not(target_family = "wasm")))]
             inline_blocking_for_simulation: false,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            simulation_use_download_worker: false,
         }
     }
 
@@ -383,6 +387,11 @@ impl Synchronizer {
         // Turmoil uses a current-thread runtime, where block_in_place panics.
         // Simulation runs synchronous protocol handlers inline instead.
         self.inline_blocking_for_simulation = true;
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn use_download_worker_for_simulation(&mut self) {
+        self.simulation_use_download_worker = true;
     }
 
     fn run_blocking<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -803,7 +812,16 @@ impl Synchronizer {
 
         // fetch use a lot of cpu time, especially in ibd state
         // so, the fetch function use another thread
-        match nc.p2p_control() {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        let raw_control =
+            if self.inline_blocking_for_simulation && !self.simulation_use_download_worker {
+                None
+            } else {
+                nc.p2p_control()
+            };
+        #[cfg(not(all(test, not(target_family = "wasm"))))]
+        let raw_control = nc.p2p_control();
+        match raw_control {
             Some(raw) => match self.fetch_channel {
                 Some(ref sender) => {
                     if !sender.is_full() {

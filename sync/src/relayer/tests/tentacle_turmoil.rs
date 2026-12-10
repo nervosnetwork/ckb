@@ -1,0 +1,486 @@
+use super::helper::{build_chain, new_transaction};
+use crate::{Relayer, SyncShared, synchronizer::Synchronizer};
+use ckb_app_config::NetworkConfig;
+use ckb_chain::ChainServiceScope;
+use ckb_network::{
+    CKBProtocol, Flags, NetworkService, NetworkState, RawSessionInfo, SupportProtocols,
+    TargetProtocol, network::TransportType, socketaddr_to_multiaddr,
+};
+use ckb_shared::SharedBuilder;
+use ckb_store::ChainStore;
+use ckb_types::{
+    core::{BlockView, TransactionView},
+    packed,
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use turmoil::net::{TcpListener, TcpStream};
+
+struct NodeConfig {
+    consensus: ckb_chain_spec::consensus::Consensus,
+    blocks: Vec<BlockView>,
+    target_tip: packed::Byte32,
+    transaction: Option<TransactionView>,
+    leader: bool,
+    chain_ready: tokio::sync::watch::Sender<bool>,
+    ready: tokio::sync::watch::Receiver<bool>,
+    finished: tokio::sync::watch::Sender<bool>,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    scope: Arc<Mutex<Option<ChainServiceScope>>>,
+    connected: Arc<AtomicUsize>,
+    database_dir: Option<std::path::PathBuf>,
+    initial_tip: Option<packed::Byte32>,
+    weak: Arc<Mutex<Option<std::sync::Weak<SyncShared>>>>,
+    use_worker: bool,
+}
+
+async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> {
+    let NodeConfig {
+        consensus,
+        blocks,
+        target_tip,
+        transaction,
+        leader,
+        chain_ready,
+        mut ready,
+        finished,
+        mut stopped,
+        scope,
+        connected,
+        database_dir,
+        initial_tip,
+        weak,
+        use_worker,
+    } = config;
+    let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+    let builder = if let Some(path) = database_dir {
+        let db = ckb_app_config::DBConfig {
+            path: path.clone(),
+            ..Default::default()
+        };
+        SharedBuilder::new("ckb", &path, &db, None, handle, consensus).unwrap()
+    } else {
+        SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+    };
+    let (shared, mut pack) = builder.build().unwrap();
+    if let Some(tip) = initial_tip {
+        assert_eq!(shared.snapshot().tip_header().hash(), tip);
+    }
+    let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+    let controller = chain.chain_controller().clone();
+    *scope.lock().unwrap() = Some(chain);
+    let shared = Arc::new(SyncShared::new(
+        shared,
+        Default::default(),
+        pack.take_relay_tx_receiver(),
+    ));
+    *weak.lock().unwrap() = Some(Arc::downgrade(&shared));
+    shared.state().use_simulation_clock();
+    shared
+        .state()
+        .write_inflight_blocks()
+        .use_simulation_time(1_000);
+    let mut sync = Synchronizer::new(controller.clone(), Arc::clone(&shared));
+    sync.inline_blocking_for_simulation();
+    if use_worker {
+        sync.use_download_worker_for_simulation();
+    }
+    let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
+    let dir = tempfile::tempdir()?;
+    let state = Arc::new(
+        NetworkState::from_config(NetworkConfig {
+            path: dir.path().to_path_buf(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let protocols = vec![
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::Sync,
+            Box::new(sync),
+            Arc::clone(&state),
+        ),
+        CKBProtocol::new_with_support_protocol(
+            SupportProtocols::RelayV3,
+            Box::new(relay),
+            Arc::clone(&state),
+        ),
+    ];
+    let network = NetworkService::new(
+        Arc::clone(&state),
+        protocols,
+        vec![
+            SupportProtocols::Identify.protocol_id(),
+            SupportProtocols::Sync.protocol_id(),
+            SupportProtocols::RelayV3.protocol_id(),
+        ],
+        (
+            "dst".to_owned(),
+            "dst-test".to_owned(),
+            Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
+        ),
+        TransportType::Tcp,
+    );
+    let (network_controller, control, service_task) = network.start_simulation();
+    pack.take_tx_pool_builder().start(network_controller);
+    for block in blocks {
+        let controller = controller.clone();
+        tokio::task::spawn_blocking(move || {
+            controller.blocking_process_block_with_switch(
+                Arc::new(block),
+                ckb_verification_traits::Switch::DISABLE_ALL,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
+    let info = if leader {
+        RawSessionInfo::inbound(socketaddr_to_multiaddr(socket.local_addr()?))
+    } else {
+        RawSessionInfo::outbound(TargetProtocol::Single(
+            SupportProtocols::Identify.protocol_id(),
+        ))
+    };
+    control
+        .raw_session(socket, remote, info)
+        .await
+        .map_err(std::io::Error::other)?;
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    let mut synchronized = false;
+    let mut submitted = false;
+    let mut observed_connection = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => break,
+            _ = ready.changed(), if leader && !submitted && transaction.is_some() => {
+                shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.unwrap();
+                submitted = true;
+            }
+            _ = poll.tick() => {
+                if !observed_connection && state.with_peer_registry(|registry| registry.peers().values().any(|peer| {
+                    peer.identify_info.is_some()
+                        && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id())
+                        && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())
+                })) {
+                    connected.fetch_add(1, Ordering::Relaxed);
+                    observed_connection = true;
+                }
+                if !leader && shared.active_chain().tip_header().hash() == target_tip {
+                    if !synchronized {
+                        let connected = state.with_peer_registry(|registry| registry.peers().values().any(|peer| {
+                            peer.identify_info.is_some()
+                                && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id())
+                                && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())
+                        }));
+                        assert!(connected, "real protocol sessions were not registered");
+                        chain_ready.send(true).unwrap();
+                        synchronized = true;
+                    }
+                    let transaction_received = if let Some(tx) = &transaction {
+                        !shared.shared().tx_pool_controller()
+                            .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()])).await.unwrap().is_empty()
+                    } else { true };
+                    if transaction_received {
+                        finished.send(true).unwrap();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    control.shutdown().await.map_err(std::io::Error::other)?;
+    service_task.await.map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+#[test]
+fn real_tentacle_sync_and_relay_over_turmoil() {
+    for seed in [7, 19] {
+        run_scenario(seed, LinkFault::None, false);
+    }
+}
+
+#[test]
+fn real_tentacle_sync_and_relay_resume_after_hold() {
+    for seed in [7, 19] {
+        run_scenario(seed, LinkFault::HoldAfterConnect, false);
+    }
+}
+
+#[test]
+fn real_tentacle_node_restarts_and_continues_sync() {
+    run_scenario(7, LinkFault::None, true);
+}
+
+#[test]
+fn real_tentacle_retries_blocks_after_long_link_hold() {
+    for seed in [7, 19] {
+        run_scenario(seed, LinkFault::HoldBlocks, false);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkFault {
+    None,
+    HoldAfterConnect,
+    HoldBlocks,
+}
+
+fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
+    let (fixture_chain, fixture_relayer, always_success) = build_chain(0);
+    let height = fixture_relayer
+        .shared()
+        .consensus()
+        .finalization_delay_length()
+        + 1;
+    crate::tests::util::generate_blocks(
+        fixture_relayer.shared().shared(),
+        fixture_chain.chain_controller(),
+        height,
+    );
+    let consensus = fixture_relayer.shared().consensus().clone();
+    let blocks: Vec<_> = (1..=height)
+        .map(|number| {
+            let hash = fixture_relayer
+                .shared()
+                .store()
+                .get_block_hash(number)
+                .unwrap();
+            fixture_relayer.shared().store().get_block(&hash).unwrap()
+        })
+        .collect();
+    let transaction = new_transaction(&fixture_relayer, 0, &always_success);
+    let database_dir = persist.then(|| tempfile::tempdir().unwrap());
+    let db_path = database_dir.as_ref().map(|dir| dir.path().join("db"));
+    let old_tip = blocks.last().unwrap().hash();
+    run_pair(
+        consensus.clone(),
+        blocks,
+        Some(transaction),
+        seed,
+        fault,
+        db_path.clone(),
+        None,
+    );
+    if let Some(path) = db_path {
+        crate::tests::util::generate_blocks(
+            fixture_relayer.shared().shared(),
+            fixture_chain.chain_controller(),
+            height + 1,
+        );
+        let blocks: Vec<_> = (1..=height + 1)
+            .map(|number| {
+                let hash = fixture_relayer
+                    .shared()
+                    .store()
+                    .get_block_hash(number)
+                    .unwrap();
+                fixture_relayer.shared().store().get_block(&hash).unwrap()
+            })
+            .collect();
+        run_pair(
+            consensus,
+            blocks,
+            None,
+            19,
+            LinkFault::None,
+            Some(path),
+            Some(old_tip),
+        );
+    }
+}
+
+fn run_pair(
+    consensus: ckb_chain_spec::consensus::Consensus,
+    blocks: Vec<BlockView>,
+    transaction: Option<TransactionView>,
+    seed: u64,
+    fault: LinkFault,
+    database_dir: Option<std::path::PathBuf>,
+    initial_tip: Option<packed::Byte32>,
+) {
+    let target_tip = blocks.last().unwrap().hash();
+    let use_worker = database_dir.is_some();
+    let leader_scope = Arc::new(Mutex::new(None));
+    let follower_scope = Arc::new(Mutex::new(None));
+    let (chain_ready, ready) = tokio::sync::watch::channel(false);
+    let (finished, stopped) = tokio::sync::watch::channel(false);
+    let observer = stopped.clone();
+    let fault_observer = stopped.clone();
+    let connected = Arc::new(AtomicUsize::new(0));
+    let weak_leader = Arc::new(Mutex::new(None));
+    let weak_follower = Arc::new(Mutex::new(None));
+    let leader = NodeConfig {
+        consensus: consensus.clone(),
+        blocks,
+        target_tip: target_tip.clone(),
+        transaction: transaction.clone(),
+        leader: true,
+        chain_ready: chain_ready.clone(),
+        ready: ready.clone(),
+        finished: finished.clone(),
+        stopped: stopped.clone(),
+        scope: Arc::clone(&leader_scope),
+        connected: Arc::clone(&connected),
+        database_dir: None,
+        initial_tip: None,
+        weak: Arc::clone(&weak_leader),
+        use_worker,
+    };
+    let follower = NodeConfig {
+        consensus,
+        blocks: Vec::new(),
+        target_tip,
+        transaction,
+        leader: false,
+        chain_ready,
+        ready,
+        finished,
+        stopped,
+        scope: Arc::clone(&follower_scope),
+        connected: Arc::clone(&connected),
+        database_dir,
+        initial_tip,
+        weak: Arc::clone(&weak_follower),
+        use_worker,
+    };
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .simulation_duration(Duration::from_secs(80))
+        .build();
+    if fault != LinkFault::None {
+        let connected = Arc::clone(&connected);
+        let follower_state = Arc::clone(&weak_follower);
+        sim.client("fault", async move {
+            while connected.load(Ordering::Relaxed) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let inflight = if fault == LinkFault::HoldBlocks {
+                loop {
+                    let request = follower_state
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|weak| weak.upgrade())
+                        .and_then(|shared| {
+                            let inflight = shared.state().read_inflight_blocks();
+                            let block = inflight
+                                .blocks_iter()
+                                .flat_map(|(_, blocks)| blocks.iter())
+                                .min_by_key(|block| block.number())
+                                .cloned()?;
+                            let timestamp = inflight.inflight_state_by_block(&block)?.timestamp;
+                            Some((block, timestamp))
+                        });
+                    if let Some(request) = request {
+                        break Some(request);
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } else {
+                None
+            };
+            turmoil::hold("leader", "follower");
+            let delay = if inflight.is_some() {
+                Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT + 2_000)
+            } else {
+                Duration::from_secs(2)
+            };
+            tokio::time::sleep(delay).await;
+            assert!(
+                !*fault_observer.borrow(),
+                "scenario finished while the link was held"
+            );
+            if let Some((block, original)) = inflight {
+                let shared = follower_state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap();
+                let inflight = shared.state().read_inflight_blocks();
+                assert!(
+                    inflight
+                        .inflight_state_by_block(&block)
+                        .is_some_and(|state| state.timestamp > original),
+                    "held block was not retried"
+                );
+            }
+            turmoil::release("leader", "follower");
+            Ok(())
+        });
+    }
+    sim.client("leader", async move {
+        let listener = TcpListener::bind("0.0.0.0:7891").await?;
+        let (socket, _) = listener.accept().await?;
+        run_node(socket, leader).await?;
+        Ok(())
+    });
+    sim.client("follower", async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let socket = TcpStream::connect(("leader", 7891)).await?;
+        run_node(socket, follower).await?;
+        Ok(())
+    });
+    let result = ckb_systemtime::with_simulation_clock(
+        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+        || sim.run(),
+    );
+    if result.is_err() {
+        for (name, weak) in [("leader", &weak_leader), ("follower", &weak_follower)] {
+            if let Some(shared) = weak
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|weak| weak.upgrade())
+            {
+                eprintln!(
+                    "simulation {name}: tip={}, best={}, peers={}, inflight={}",
+                    shared.active_chain().tip_number(),
+                    shared.state().shared_best_header().number(),
+                    shared.state().peers().state.len(),
+                    shared.state().read_inflight_blocks().total_inflight_count()
+                );
+            }
+        }
+    }
+    drop(sim);
+    drop(leader_scope.lock().unwrap().take());
+    drop(follower_scope.lock().unwrap().take());
+    // The production block-download workers run on OS threads. Wait for their
+    // channel-close shutdown before reopening a node's database.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    for weak in [&weak_leader, &weak_follower] {
+        while weak
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|weak| weak.strong_count() != 0)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sync state was retained after shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    result.unwrap();
+    assert!(
+        *observer.borrow(),
+        "follower did not synchronize and accept the transaction"
+    );
+    assert_eq!(connected.load(Ordering::Relaxed), 2);
+}

@@ -60,6 +60,7 @@ serde-wasm-bindgen = "0.6.5"
 with_sentry = ["sentry"]
 with_dns_seeding = ["bs58", "faster-hex", "hickory-resolver", "secp256k1"]
 fuzz = []
+simulation = ["ckb-systemtime/simulation"]
 
 [dev-dependencies]
 tempfile.workspace = true
