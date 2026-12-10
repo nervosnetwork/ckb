@@ -173,7 +173,7 @@ not payloads or every callback or chain-thread event; it is not a replay file.
 The real chain worker remains uncontrolled, and repeated same-seed traces have
 shown tip observation and subsequent timer events at different virtual times.
 
-`idle_two_nodes_replay_across_processes` is a narrower deterministic baseline:
+`seeded_two_nodes_replay_across_processes` is a narrower deterministic baseline:
 two real Sync and Relay handlers start with the same fixed three-block chain and
 exchange GetHeaders/SendHeaders in both directions over simulated TCP. A startup
 barrier waits for both real databases to initialize before protocol timers begin;
@@ -195,6 +195,11 @@ loss. Another variant discards one complete `GetRelayTransactions` message at th
 adapter and records the subsequent events through the retry window. The test
 requires the drop to occur and compares traces; it does not require the transaction
 to remain unavailable. This is application-message loss, not TCP packet loss.
+A further variant sends disconnect callbacks to both nodes, then reconnects their
+existing protocol state with a new session ID. It checks that the verified
+transaction remains in the follower's pool and both sides exchange GetHeaders
+after reconnecting. The test adapter reuses the socket while modeling the session
+callbacks; it does not exercise a real socket or Tentacle reconnection.
 These cases do not reproduce a live chain worker's scheduling or Tentacle behavior.
 
 Starting from independent chain states, the follower downloads and verifies three blocks. A

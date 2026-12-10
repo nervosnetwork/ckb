@@ -610,6 +610,13 @@ fn trace_message_kind(id: ProtocolId, bytes: &[u8]) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SimulatedSessionEvent {
+    Idle,
+    Disconnect,
+    Reconnect,
+}
+
 struct SyncNodeConfig {
     consensus: ckb_chain_spec::consensus::Consensus,
     network: ckb_network::NetworkController,
@@ -635,6 +642,10 @@ struct SyncNodeConfig {
     start_barrier: Option<Arc<tokio::sync::Barrier>>,
     hold_completion: bool,
     drop_relay_request: bool,
+    session_events: Option<(
+        tokio::sync::watch::Receiver<SimulatedSessionEvent>,
+        tokio::sync::mpsc::UnboundedSender<()>,
+    )>,
 }
 
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
@@ -663,6 +674,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         start_barrier,
         hold_completion,
         drop_relay_request,
+        mut session_events,
     } = config;
     let node = if observe_tip { "follower" } else { "leader" };
     let record = |event: &dyn Fn() -> String| {
@@ -732,7 +744,8 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     ));
     let sync_protocol: Arc<dyn CKBProtocolContext + Sync> = sync_context.clone();
     let relay_protocol: Arc<dyn CKBProtocolContext + Sync> = relay_context.clone();
-    let peer = PeerIndex::from(0);
+    let mut peer = PeerIndex::from(0);
+    let mut session_connected = true;
     let mut sync_peer = simulated_peer(peer);
     sync_peer
         .protocols
@@ -766,6 +779,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     });
     let mut transaction_sent = false;
     let mut transaction_observed = false;
+    let mut transaction_retained = false;
     let mut request_expired = false;
     let mut chain_synchronized = false;
     let mut rejects = shared
@@ -778,6 +792,39 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
+            event = async {
+                match &mut session_events {
+                    Some((receiver, _)) => receiver.changed().await.ok().map(|_| *receiver.borrow()),
+                    None => std::future::pending().await,
+                }
+            } => {
+                match event {
+                    Some(SimulatedSessionEvent::Disconnect) if session_connected => {
+                        record(&|| format!("session-disconnected peer={}", peer.value()));
+                        relay.disconnected(Arc::clone(&relay_protocol), peer).await;
+                        sync.disconnected(Arc::clone(&sync_protocol), peer).await;
+                        sync_context.remove_peer(peer);
+                        relay_context.remove_peer(peer);
+                        session_connected = false;
+                    }
+                    Some(SimulatedSessionEvent::Reconnect) if !session_connected => {
+                        peer = PeerIndex::from(1);
+                        let mut sync_peer = simulated_peer(peer);
+                        sync_peer.protocols.insert(SupportProtocols::Sync.protocol_id(), "3".into());
+                        sync_context.add_peer(sync_peer);
+                        let mut relay_peer = simulated_peer(peer);
+                        relay_peer.protocols.insert(SupportProtocols::RelayV3.protocol_id(), "3".into());
+                        relay_context.add_peer(relay_peer);
+                        record(&|| format!("session-reconnected peer={}", peer.value()));
+                        sync.connected(Arc::clone(&sync_protocol), peer, "3").await;
+                        relay.connected(Arc::clone(&relay_protocol), peer, "3").await;
+                        session_connected = true;
+                    }
+                    None => { session_events = None; continue; }
+                    _ => return Err(std::io::Error::other("invalid simulated session event")),
+                }
+                session_events.as_ref().unwrap().1.send(()).unwrap();
+            }
             Some((_, reason)) = rejects.recv() => { panic!("transaction rejected: {reason:?}"); },
             _ = chain_notification.changed(), if !observe_tip && transaction.is_some() && !transaction_sent => {
                 let mut transactions = vec![transaction.clone().unwrap()];
@@ -787,6 +834,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             }
             frame = incoming.recv() => {
                 let (id, bytes) = frame.expect("reader stopped")?;
+                if !session_connected { return Err(std::io::Error::other("frame arrived while disconnected")); }
                 record(&|| format!("incoming protocol={} kind={} len={} hash={:?}", id.value(), trace_message_kind(id, &bytes), bytes.len(), ckb_hash::blake2b_256(&bytes)));
                 if id == SupportProtocols::Sync.protocol_id() {
                     sync.received(Arc::clone(&sync_protocol), peer, bytes.into()).await;
@@ -815,6 +863,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             }
             message = outgoing.recv() => {
                 let (id, target, bytes) = message.expect("node outbound closed");
+                if !session_connected { return Err(std::io::Error::other("output while disconnected")); }
                 record(&|| format!("outgoing protocol={} kind={} len={} hash={:?}", id.value(), trace_message_kind(id, &bytes), bytes.len(), ckb_hash::blake2b_256(&bytes)));
                 assert_eq!(target, peer);
                 if id == SupportProtocols::Sync.protocol_id() {
@@ -878,6 +927,10 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 record(&|| "transaction-verified".into());
                 transaction_observed = true;
             }
+            if transaction_received && transaction.is_some() && peer == PeerIndex::from(1) && !transaction_retained {
+                record(&|| "transaction-retained-after-reconnect".into());
+                transaction_retained = true;
+            }
             if transaction_received && !hold_completion {
                 let bans = sync_context.take_bans();
                 assert!(bans.is_empty(), "sync unexpectedly banned peer: {bans:?}");
@@ -890,9 +943,11 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     }.await;
     reader_task.abort();
     let _ = reader_task.await;
-    record(&|| "disconnected".into());
-    relay.disconnected(relay_protocol, peer).await;
-    sync.disconnected(sync_protocol, peer).await;
+    if session_connected {
+        record(&|| "disconnected".into());
+        relay.disconnected(relay_protocol, peer).await;
+        sync.disconnected(sync_protocol, peer).await;
+    }
     assert!(!shared.state().peers().state.contains_key(&peer));
     disconnected.store(true, Ordering::Relaxed);
     result
@@ -1030,6 +1085,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
                 start_barrier: None,
                 hold_completion: false,
                 drop_relay_request: false,
+                session_events: None,
             },
         )
         .await;
@@ -1050,7 +1106,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
 }
 
 #[test]
-fn idle_two_nodes_replay_across_processes() {
+fn seeded_two_nodes_replay_across_processes() {
     const TRACE: &str = "CKB_DST_IDLE_TWO_NODE_TRACE";
     if let Some(path) = std::env::var_os(TRACE) {
         let seed = std::env::var("CKB_DST_REPLAY_SEED")
@@ -1061,22 +1117,29 @@ fn idle_two_nodes_replay_across_processes() {
         let hold_link = std::env::var("CKB_DST_IDLE_HOLD").as_deref() == Ok("1");
         let drop_request = std::env::var("CKB_DST_IDLE_DROP_REQUEST").as_deref() == Ok("1");
         let batch = std::env::var("CKB_DST_IDLE_BATCH").as_deref() == Ok("1");
+        let reconnect = std::env::var("CKB_DST_IDLE_RECONNECT").as_deref() == Ok("1");
         std::fs::write(
             path,
-            run_idle_two_nodes(seed, relay_tx, hold_link, drop_request, batch).join("\n"),
+            run_seeded_two_nodes(seed, relay_tx, hold_link, drop_request, batch, reconnect)
+                .join("\n"),
         )
         .unwrap();
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("idle.trace");
-    let run = |seed: u64, relay_tx: bool, hold_link: bool, drop_request: bool, batch: bool| {
+    let run = |seed: u64,
+               relay_tx: bool,
+               hold_link: bool,
+               drop_request: bool,
+               batch: bool,
+               reconnect: bool| {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "relayer::tests::turmoil::idle_two_nodes_replay_across_processes",
+                "relayer::tests::turmoil::seeded_two_nodes_replay_across_processes",
                 "--nocapture",
             ])
             .env(TRACE, &path)
@@ -1088,6 +1151,7 @@ fn idle_two_nodes_replay_across_processes() {
                 if drop_request { "1" } else { "0" },
             )
             .env("CKB_DST_IDLE_BATCH", if batch { "1" } else { "0" })
+            .env("CKB_DST_IDLE_RECONNECT", if reconnect { "1" } else { "0" })
             .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
@@ -1113,15 +1177,16 @@ fn idle_two_nodes_replay_across_processes() {
         }
         std::fs::read_to_string(&path).unwrap()
     };
-    for (relay_tx, hold_link, drop_request, batch) in [
-        (false, false, false, false),
-        (true, false, false, false),
-        (true, true, false, false),
-        (true, false, true, false),
-        (true, false, false, true),
+    for (relay_tx, hold_link, drop_request, batch, reconnect) in [
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (true, true, false, false, false),
+        (true, false, true, false, false),
+        (true, false, false, true, false),
+        (true, false, false, false, true),
     ] {
         for seed in [7, 19] {
-            let first = run(seed, relay_tx, hold_link, drop_request, batch);
+            let first = run(seed, relay_tx, hold_link, drop_request, batch, reconnect);
             for expected in [
                 "leader connected",
                 "follower connected",
@@ -1173,6 +1238,35 @@ fn idle_two_nodes_replay_across_processes() {
                     assert!(first.contains(expected), "seed {seed}: missing {expected}");
                 }
             }
+            if reconnect {
+                let verified = first
+                    .find("follower transaction-verified")
+                    .expect("verified before disconnect");
+                let mut last_connected = 0;
+                for node in ["leader", "follower"] {
+                    let disconnected = first
+                        .find(&format!("{node} session-disconnected peer=0"))
+                        .expect("old session disconnected");
+                    let connected = first
+                        .find(&format!("{node} session-reconnected peer=1"))
+                        .expect("new session connected");
+                    assert!(verified < disconnected && disconnected < connected);
+                    last_connected = last_connected.max(connected);
+                }
+                let after_reconnect = &first[last_connected..];
+                for expected in [
+                    "leader outgoing protocol=100 kind=GetHeaders",
+                    "follower incoming protocol=100 kind=GetHeaders",
+                    "follower outgoing protocol=100 kind=GetHeaders",
+                    "leader incoming protocol=100 kind=GetHeaders",
+                    "follower transaction-retained-after-reconnect",
+                ] {
+                    assert!(
+                        after_reconnect.contains(expected),
+                        "seed {seed}: missing {expected} after reconnect"
+                    );
+                }
+            }
             if hold_link {
                 let hold = first.find("fault hold").expect("link held");
                 let release = first.find("fault release").expect("link released");
@@ -1187,7 +1281,7 @@ fn idle_two_nodes_replay_across_processes() {
                     "announcement must be sent while held and received after release"
                 );
             }
-            let second = run(seed, relay_tx, hold_link, drop_request, batch);
+            let second = run(seed, relay_tx, hold_link, drop_request, batch, reconnect);
             if first != second {
                 let first_lines: Vec<_> = first.lines().collect();
                 let second_lines: Vec<_> = second.lines().collect();
@@ -1197,7 +1291,7 @@ fn idle_two_nodes_replay_across_processes() {
                     .position(|(a, b)| a != b)
                     .unwrap_or(first_lines.len().min(second_lines.len()));
                 panic!(
-                    "seed {seed}, relay={relay_tx}, hold={hold_link}, drop={drop_request}, batch={batch}: traces differ at event {index}: {:?} vs {:?}",
+                    "seed {seed}, relay={relay_tx}, hold={hold_link}, drop={drop_request}, batch={batch}, reconnect={reconnect}: traces differ at event {index}: {:?} vs {:?}",
                     first_lines.get(index),
                     second_lines.get(index)
                 );
@@ -1208,12 +1302,13 @@ fn idle_two_nodes_replay_across_processes() {
 
 // Both nodes begin with the same immutable chain fixture. The startup barrier
 // keeps real database initialization outside the timed protocol exchange.
-fn run_idle_two_nodes(
+fn run_seeded_two_nodes(
     seed: u64,
     relay_tx: bool,
     hold_link: bool,
     drop_request: bool,
     batch: bool,
+    reconnect: bool,
 ) -> Vec<String> {
     use ckb_store::ChainStore;
     let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, REPLAY_EPOCH_MS);
@@ -1301,17 +1396,25 @@ fn run_idle_two_nodes(
         start_barrier: Some(Arc::clone(&barrier)),
         hold_completion: true,
         drop_relay_request: drop_request && observe_tip,
+        session_events: None,
     };
-    let leader = config(
+    let mut leader = config(
         false,
         Arc::clone(&leader_scope),
         Arc::clone(&leader_disconnected),
     );
-    let follower = config(
+    let mut follower = config(
         true,
         Arc::clone(&follower_scope),
         Arc::clone(&follower_disconnected),
     );
+    let (session_sender, session_receiver) =
+        tokio::sync::watch::channel(SimulatedSessionEvent::Idle);
+    let (ack_sender, mut acknowledgements) = tokio::sync::mpsc::unbounded_channel();
+    if reconnect {
+        leader.session_events = Some((session_receiver.clone(), ack_sender.clone()));
+        follower.session_events = Some((session_receiver, ack_sender));
+    }
     let control_barrier = Arc::clone(&barrier);
     let control_trace = Arc::clone(&trace);
     let mut sim = turmoil::Builder::new()
@@ -1345,6 +1448,20 @@ fn run_idle_two_nodes(
                 .unwrap()
                 .push(format!("{} fault release", replay_now_ns()));
             turmoil::release("leader", "follower");
+        }
+        if reconnect {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            session_sender
+                .send(SimulatedSessionEvent::Disconnect)
+                .unwrap();
+            acknowledgements.recv().await.unwrap();
+            acknowledgements.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            session_sender
+                .send(SimulatedSessionEvent::Reconnect)
+                .unwrap();
+            acknowledgements.recv().await.unwrap();
+            acknowledgements.recv().await.unwrap();
         }
         tokio::time::sleep(Duration::from_secs(if drop_request { 34 } else { 4 })).await;
         stop.send(true).unwrap();
@@ -1503,6 +1620,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 start_barrier: None,
                 hold_completion: false,
                 drop_relay_request: false,
+                session_events: None,
             },
         )
         .await?;
@@ -1538,6 +1656,7 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
                 start_barrier: None,
                 hold_completion: false,
                 drop_relay_request: false,
+                session_events: None,
             },
         )
         .await?;
@@ -1661,6 +1780,7 @@ fn resume_persisted_node(
         start_barrier: None,
         hold_completion: false,
         drop_relay_request: false,
+        session_events: None,
     };
     let follower = SyncNodeConfig {
         consensus,
@@ -1687,6 +1807,7 @@ fn resume_persisted_node(
         start_barrier: None,
         hold_completion: false,
         drop_relay_request: false,
+        session_events: None,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(19)
