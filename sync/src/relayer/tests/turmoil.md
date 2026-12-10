@@ -55,8 +55,10 @@ thread, checks that it exits when its queue closes, reopens a real RocksDB and
 continues synchronization; its thread scheduling and clock are not simulated.
 The filter client requests the genesis filter and checks its hash and bytes
 against data produced by the real block-filter builder. The builder's initial
-work runs on a real blocking thread, outside deterministic scheduling; this does
-not test building filters after new blocks arrive during the simulation.
+work runs on a real blocking thread, outside deterministic scheduling. The
+scenario then adds blocks after registering the watcher and waits for the builder
+to store the tip filter. On the simulation host, the watcher runs synchronous
+filter building inline; production keeps its normal `block_in_place` behavior.
 Another case disconnects before the follower reaches the tip, reconnects the same
 running services, and waits for the follower to synchronize and receive a
 transaction submitted after both replacement sessions open. The harness initiates

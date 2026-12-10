@@ -43,6 +43,18 @@ impl BlockFilter {
 
     /// start background single-threaded service to create block filter data
     pub fn start(self) {
+        self.start_inner(None);
+    }
+
+    /// Start the service and report when the new-block watcher is registered.
+    #[cfg(feature = "simulation")]
+    pub fn start_simulation(self) -> tokio::sync::oneshot::Receiver<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.start_inner(Some(sender));
+        receiver
+    }
+
+    fn start_inner(self, ready: Option<tokio::sync::oneshot::Sender<()>>) {
         let notify_controller = self.shared.notify_controller().clone();
         let async_handle = self.shared.async_handle().clone();
         let stop_rx: CancellationToken = new_tokio_exit_rx();
@@ -53,11 +65,21 @@ impl BlockFilter {
 
         async_handle.spawn(async move {
             let mut new_block_watcher = notify_controller.watch_new_block(NAME.to_string()).await;
+            if let Some(ready) = ready {
+                let _ = ready.send(());
+            }
             let _build_filter_data_finished = build_filter_data.await;
 
             loop {
                 tokio::select! {
                     Ok(_) = new_block_watcher.changed() => {
+                        #[cfg(feature = "simulation")]
+                        if ckb_systemtime::simulation_clock_active() {
+                            self.build_filter_data();
+                        } else {
+                            block_in_place(|| self.build_filter_data());
+                        }
+                        #[cfg(not(feature = "simulation"))]
                         block_in_place(|| self.build_filter_data());
                         new_block_watcher.borrow_and_update();
                     }

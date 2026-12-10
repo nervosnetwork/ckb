@@ -362,6 +362,26 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
     );
     let (network_controller, control, service_task) = network.start_simulation();
     pack.take_tx_pool_builder().start(network_controller);
+    if leader {
+        ckb_block_filter::filter::BlockFilter::new(shared.shared().clone())
+            .start_simulation()
+            .await
+            .map_err(std::io::Error::other)?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(filter) = shared
+                    .store()
+                    .get_block_filter(&shared.consensus().genesis_hash())
+                {
+                    *genesis_filter.lock().unwrap() = Some(filter);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+    }
     for block in blocks {
         let controller = controller.clone();
         tokio::task::spawn_blocking(move || {
@@ -375,16 +395,8 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         .unwrap();
     }
     if leader {
-        ckb_block_filter::filter::BlockFilter::new(shared.shared().clone()).start();
         tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Some(filter) = shared
-                    .store()
-                    .get_block_filter(&shared.consensus().genesis_hash())
-                {
-                    *genesis_filter.lock().unwrap() = Some(filter);
-                    break;
-                }
+            while shared.store().get_block_filter(&target_tip).is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

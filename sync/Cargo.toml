@@ -56,7 +56,7 @@ ckb-logger-service.workspace = true
 ckb-tx-pool = { workspace = true, features = ["internal", "simulation"] }
 ckb-network = { workspace = true, features = ["simulation"] }
 ckb-light-client-protocol-server.workspace = true
-ckb-block-filter.workspace = true
+ckb-block-filter = { workspace = true, features = ["simulation"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 turmoil = "=0.7.2"
