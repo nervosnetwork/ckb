@@ -42,6 +42,11 @@ Tentacle `raw_session` with Turmoil TCP to exercise the real encrypted handshake
 Identify, Discovery address exchange, peer registry, CKB framing, notifications, Identify timeout and disconnect
 callbacks. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
+`tentacle_event_trace_replays_across_processes` compares the events observed by
+the test clients for both endpoints (connection, received message, timer and
+disconnection) across fresh processes with fixed identities and seeds, both with
+and without an initial link hold. This is
+a selected test-observer trace, not a complete transport or node event log.
 `cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
 connects real Identify, Ping, Discovery, Time, Sync, Relay, Filter and LightClient server handlers and transaction pools through the same
 Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified

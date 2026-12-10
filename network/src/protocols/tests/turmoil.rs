@@ -84,6 +84,7 @@ async fn run_node(
     connected_count: Arc<AtomicUsize>,
     disconnected_count: Arc<AtomicUsize>,
     barrier: Arc<tokio::sync::Barrier>,
+    trace: Arc<Mutex<Vec<(&'static str, &'static str)>>>,
 ) -> std::io::Result<()> {
     let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let observed_state = Arc::clone(&state);
@@ -157,7 +158,12 @@ async fn run_node(
                 })
             }))
         {
-            match receiver.recv().await.expect("protocol event channel") {
+            let event = receiver.recv().await.expect("protocol event channel");
+            trace
+                .lock()
+                .unwrap()
+                .push((if listen { "listener" } else { "dialer" }, event));
+            match event {
                 "connected" => connected = true,
                 "received" => received = true,
                 "timer" => timer = true,
@@ -182,7 +188,12 @@ async fn run_node(
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match receiver.recv().await.expect("protocol event channel") {
+            let event = receiver.recv().await.expect("protocol event channel");
+            trace
+                .lock()
+                .unwrap()
+                .push((if listen { "listener" } else { "dialer" }, event));
+            match event {
                 "disconnected" => break,
                 _ => continue,
             }
@@ -389,9 +400,11 @@ async fn reconnecting_node(
     Ok(())
 }
 
-fn run_simulation(seed: u64, hold_link: bool) {
+fn run_simulation(seed: u64, hold_link: bool) -> Vec<(&'static str, &'static str)> {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
+    ckb_app_config::write_secret_to_file(&[1; 32], first_dir.path().join("secret_key")).unwrap();
+    ckb_app_config::write_secret_to_file(&[2; 32], second_dir.path().join("secret_key")).unwrap();
     let first = Arc::new(
         NetworkState::from_config(NetworkConfig {
             path: first_dir.path().to_path_buf(),
@@ -422,6 +435,9 @@ fn run_simulation(seed: u64, hold_link: bool) {
     let second_disconnected = Arc::clone(&disconnected);
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let other_barrier = Arc::clone(&barrier);
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let listener_trace = Arc::clone(&trace);
+    let dialer_trace = Arc::clone(&trace);
     if hold_link {
         let observed = Arc::clone(&connected);
         sim.client("fault", async move {
@@ -433,7 +449,15 @@ fn run_simulation(seed: u64, hold_link: bool) {
         });
     }
     sim.client("listener", async move {
-        run_node(first, true, first_connected, first_disconnected, barrier).await?;
+        run_node(
+            first,
+            true,
+            first_connected,
+            first_disconnected,
+            barrier,
+            listener_trace,
+        )
+        .await?;
         Ok(())
     });
     sim.client("dialer", async move {
@@ -443,13 +467,71 @@ fn run_simulation(seed: u64, hold_link: bool) {
             second_connected,
             second_disconnected,
             other_barrier,
+            dialer_trace,
         )
         .await?;
         Ok(())
     });
+    #[cfg(feature = "simulation")]
+    crate::with_simulation_seed(seed, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+    })
+    .unwrap();
+    #[cfg(not(feature = "simulation"))]
     sim.run().unwrap();
     assert_eq!(connected.load(Ordering::Relaxed), 2);
     assert_eq!(disconnected.load(Ordering::Relaxed), 2);
+    trace.lock().unwrap().clone()
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn tentacle_event_trace_replays_across_processes() {
+    const CHILD: &str = "CKB_DST_TENTACLE_TRACE";
+    if let Ok(case) = std::env::var(CHILD) {
+        let (seed, hold) = case.split_once(':').expect("seed and hold flag");
+        let trace = run_simulation(seed.parse().unwrap(), hold == "hold");
+        for host in ["listener", "dialer"] {
+            for event in ["connected", "received", "disconnected"] {
+                assert!(trace.contains(&(host, event)), "missing {host} {event}");
+            }
+        }
+        eprintln!("TENTACLE_TRACE={:?}", trace);
+        return;
+    }
+    let run = |seed: u64, hold: bool| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "protocols::tests::turmoil::tentacle_event_trace_replays_across_processes",
+                "--nocapture",
+            ])
+            .env(
+                CHILD,
+                format!("{seed}:{}", if hold { "hold" } else { "none" }),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        stderr
+            .lines()
+            .find(|line| line.starts_with("TENTACLE_TRACE="))
+            .unwrap()
+            .to_owned()
+    };
+    for seed in [7, 19] {
+        for hold in [false, true] {
+            assert_eq!(run(seed, hold), run(seed, hold), "seed {seed}, hold={hold}");
+        }
+    }
 }
 
 #[cfg(feature = "simulation")]
