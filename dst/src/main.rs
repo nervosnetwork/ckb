@@ -1841,6 +1841,7 @@ fn main() -> Result<()> {
             "mine-epoch",
             "fork",
             "fork-indexer",
+            "fork-epoch-indexer",
             "fork-rich-indexer",
             "multi-peer",
             "reconnect",
@@ -1858,13 +1859,15 @@ fn main() -> Result<()> {
     ensure!(
         !matches!(
             fault.as_str(),
-            "fork" | "fork-indexer" | "fork-rich-indexer"
+            "fork" | "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
         ) || height >= 4,
         "fork workload requires height >= 4"
     );
     ensure!(
-        !matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer")
-            || (12..100).contains(&height),
+        !matches!(
+            fault.as_str(),
+            "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
+        ) || (12..100).contains(&height),
         "fork-indexer requires height between 12 and 99"
     );
     ensure!(
@@ -1891,8 +1894,8 @@ fn main() -> Result<()> {
         "restart and crash workloads require height < 100"
     );
     ensure!(
-        fault != "mine-epoch" || height >= 22,
-        "mine-epoch requires height at least 22"
+        !matches!(fault.as_str(), "mine-epoch" | "fork-epoch-indexer") || height >= 22,
+        "epoch scenarios require height at least 22"
     );
     ensure!(
         args.next().is_none(),
@@ -1959,24 +1962,30 @@ fn main() -> Result<()> {
                 height
                     + u64::from(matches!(
                         fault.as_str(),
-                        "fork-indexer" | "fork-rich-indexer"
+                        "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
                     )),
                 matches!(
                     fault.as_str(),
-                    "fork" | "fork-indexer" | "fork-rich-indexer"
+                    "fork" | "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
                 ),
-                matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer"),
-                fault == "mine-epoch",
+                matches!(
+                    fault.as_str(),
+                    "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
+                ),
+                matches!(fault.as_str(), "mine-epoch" | "fork-epoch-indexer"),
             )?
         };
-    if fault == "mine-epoch" {
+    if matches!(fault.as_str(), "mine-epoch" | "fork-epoch-indexer") {
         let epoch = blocks.last().unwrap().header().epoch().number();
         ensure!(
             epoch > 0 && (height < 80 || epoch >= 2),
             "fixture did not cross the expected epoch boundaries"
         );
     }
-    let fork_transaction = if matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer") {
+    let fork_transaction = if matches!(
+        fault.as_str(),
+        "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
+    ) {
         Some(
             follower_blocks
                 .last()
@@ -2067,7 +2076,11 @@ fn main() -> Result<()> {
     let rich_indexer = matches!(fault.as_str(), "mine-rich-indexer" | "fork-rich-indexer");
     let indexer_dir = if matches!(
         fault.as_str(),
-        "mine-indexer" | "fork-indexer" | "mine-rich-indexer" | "fork-rich-indexer"
+        "mine-indexer"
+            | "fork-indexer"
+            | "mine-rich-indexer"
+            | "fork-rich-indexer"
+            | "fork-epoch-indexer"
     ) {
         Some(Arc::new(tempfile::tempdir()?))
     } else {

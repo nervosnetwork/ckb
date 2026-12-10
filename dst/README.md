@@ -74,6 +74,8 @@ requires a timestamp rejection, and then commits the valid workload.
 and follower synchronize and commit a transaction across epoch boundaries. It
 requires height at least 22; the runner test uses height 80 and checks at least
 two boundaries. This is not a mainnet consensus configuration.
+`fork-epoch-indexer` combines that shortened epoch configuration with a fully
+verified fork and checks Indexer rollback after synchronizing the longer chain.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

@@ -23,6 +23,7 @@ fn standalone_runner_exercises_node_scenarios() {
     run_case("12", "mine-reject", "relay");
     run_case("12", "mine-future", "relay");
     run_case("80", "mine-epoch", "relay");
+    run_case("80", "fork-epoch-indexer", "relay");
     run_case("12", "fork-indexer", "relay");
     run_case("12", "fork-rich-indexer", "relay");
     let mined_first = run_case("12", "mine-reconnect", "relay");
