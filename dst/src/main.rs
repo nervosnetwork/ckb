@@ -98,6 +98,7 @@ async fn follow_ws_tip(
     verified: Arc<AtomicBool>,
     known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
     initial_height: u64,
+    unsubscribed: Arc<AtomicBool>,
 ) -> Result<()> {
     while !available.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -167,6 +168,17 @@ async fn follow_ws_tip(
             break;
         }
     }
+    let observed_tips = known_tips.lock().unwrap().len();
+    unsubscribed.store(true, Ordering::Release);
+    while known_tips.lock().unwrap().len() <= observed_tips {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ensure!(
+        tokio::time::timeout(Duration::from_millis(500), socket.next())
+            .await
+            .is_err(),
+        "WebSocket subscription emitted data after unsubscribe"
+    );
     verified.store(true, Ordering::Release);
     Ok(())
 }
@@ -468,6 +480,7 @@ async fn follow_new_tip(
     known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
     initial_height: u64,
     transaction_hash: packed::Byte32,
+    unsubscribed: Arc<AtomicBool>,
 ) -> Result<()> {
     while !available.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -558,6 +571,18 @@ async fn follow_new_tip(
             }
         }
     }
+    let observed_tips = known_tips.lock().unwrap().len();
+    unsubscribed.store(true, Ordering::Release);
+    while known_tips.lock().unwrap().len() <= observed_tips {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    line.clear();
+    ensure!(
+        tokio::time::timeout(Duration::from_millis(500), read.read_line(&mut line))
+            .await
+            .is_err(),
+        "subscription emitted data after unsubscribe: {line}"
+    );
     verified.store(true, Ordering::Release);
     Ok(())
 }
@@ -893,6 +918,7 @@ struct NodeConfig {
     subscription_available: Arc<AtomicBool>,
     subscription_ready: Arc<AtomicBool>,
     subscription_verified: Arc<AtomicBool>,
+    subscription_unsubscribed: Arc<AtomicBool>,
     http_mode: bool,
     websocket_mode: bool,
     http_available: Arc<AtomicBool>,
@@ -950,6 +976,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         subscription_available,
         subscription_ready,
         subscription_verified,
+        subscription_unsubscribed,
         http_mode,
         websocket_mode,
         http_available,
@@ -1349,7 +1376,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 }
                 let previous_mined = mined_tip.lock().unwrap().clone();
                 let previous_observed = mined_observed.lock().unwrap().clone();
-                if leader && mine && !mined && subscription_ready.load(Ordering::Acquire) && (previous_mined.is_none() || mine_gate.load(Ordering::Acquire)) && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
+                if leader && mine && !mined && subscription_ready.load(Ordering::Acquire) && (proposal_height.is_none() || subscription_unsubscribed.load(Ordering::Acquire)) && (previous_mined.is_none() || mine_gate.load(Ordering::Acquire)) && previous_mined == previous_observed && proposal_verified.load(Ordering::Acquire) && relayed.load(Ordering::Acquire) {
                     let pool = shared.shared().tx_pool_controller().clone();
                     let template = tokio::task::spawn_blocking(move || pool.get_block_template(None, None, None)).await?;
                     if let Some(template) = template.ok().and_then(Result::ok) {
@@ -1920,6 +1947,7 @@ fn main() -> Result<()> {
     let subscription_available = Arc::new(AtomicBool::new(false));
     let subscription_ready = Arc::new(AtomicBool::new(!subscription_mode));
     let subscription_verified = Arc::new(AtomicBool::new(!subscription_mode));
+    let subscription_unsubscribed = Arc::new(AtomicBool::new(!subscription_mode));
     let http_check_mode = fault == "mine-http";
     let http_mode = http_check_mode || websocket_mode;
     let http_available = Arc::new(AtomicBool::new(false));
@@ -2012,6 +2040,7 @@ fn main() -> Result<()> {
         subscription_available: Arc::clone(&subscription_available),
         subscription_ready: Arc::clone(&subscription_ready),
         subscription_verified: Arc::clone(&subscription_verified),
+        subscription_unsubscribed: Arc::clone(&subscription_unsubscribed),
         http_mode,
         websocket_mode,
         http_available: Arc::clone(&http_available),
@@ -2091,6 +2120,7 @@ fn main() -> Result<()> {
         subscription_available: Arc::clone(&subscription_available),
         subscription_ready: Arc::clone(&subscription_ready),
         subscription_verified: Arc::clone(&subscription_verified),
+        subscription_unsubscribed: Arc::clone(&subscription_unsubscribed),
         http_mode: false,
         websocket_mode: false,
         http_available: Arc::clone(&http_available),
@@ -2114,13 +2144,31 @@ fn main() -> Result<()> {
         let available = Arc::clone(&subscription_available);
         let ready = Arc::clone(&subscription_ready);
         let verified = Arc::clone(&subscription_verified);
+        let unsubscribed = Arc::clone(&subscription_unsubscribed);
         let tips = Arc::clone(&known_tips);
         let tx = subscription_transaction.context("subscription transaction missing")?;
         sim.client("rpc-subscriber", async move {
             let result = if websocket_mode {
-                follow_ws_tip(available, ready, verified, tips, initial_height).await
+                follow_ws_tip(
+                    available,
+                    ready,
+                    verified,
+                    tips,
+                    initial_height,
+                    unsubscribed,
+                )
+                .await
             } else {
-                follow_new_tip(available, ready, verified, tips, initial_height, tx).await
+                follow_new_tip(
+                    available,
+                    ready,
+                    verified,
+                    tips,
+                    initial_height,
+                    tx,
+                    unsubscribed,
+                )
+                .await
             };
             result.map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() })?;
             Ok(())

@@ -57,6 +57,8 @@ TCP, checks both notifications and unsubscribes. The client accepts both the exi
 JSON-string payload and a structured payload; the existing double encoding is
 tracked in `CODE_AUDIT.md`. Subscription IDs use randomness outside this runner's
 seed and are not part of its compared outcome fingerprints.
+Both TCP and WebSocket subscription scenarios also generate another block after
+unsubscribe and require no subsequent notification during a short virtual window.
 `mine-http` runs the production Axum HTTP RPC router on a Turmoil listener and
 queries the source chain tip from a separate simulated client. `mine-websocket`
 uses the production WebSocket route to subscribe, receive a mined header and
