@@ -518,7 +518,7 @@ async fn query_simulated_rpc(
     }
     let (read, mut write) = tokio::io::split(stream);
     write
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_peers\",\"params\":[]}\n")
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_peers\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"get_deployments_info\",\"params\":[]}\n")
         .await?;
     if indexer {
         write
@@ -564,6 +564,16 @@ async fn query_simulated_rpc(
                 .as_array()
                 .is_some_and(|peers| peers.iter().any(|peer| peer["node_id"] == expected_peer)),
         "RPC did not report the expected connected peer"
+    );
+    response.clear();
+    read.read_line(&mut response).await?;
+    let deployments: serde_json::Value = serde_json::from_str(&response)?;
+    let deployment_tip: ckb_types::H256 =
+        serde_json::from_value(deployments["result"]["hash"].clone())
+            .context("invalid deployments tip")?;
+    ensure!(
+        deployments["id"] == 3 && deployment_tip == expected,
+        "deployment RPC tip differs from synchronized chain tip"
     );
     if indexer {
         response.clear();
@@ -1186,6 +1196,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         modules: vec![
             RpcModule::Chain,
             RpcModule::Net,
+            RpcModule::Stats,
             RpcModule::Miner,
             RpcModule::Pool,
             RpcModule::Subscription,
@@ -1307,7 +1318,8 @@ async fn node(config: NodeConfig) -> Result<()> {
                 rpc_network,
                 Arc::clone(&rpc_shared),
                 Arc::new(rpc_controller),
-            );
+            )
+            .enable_stats(rpc_shared.shared().clone());
         if let Some(dir) = &rpc_dir {
             let mut indexer_config = ckb_app_config::IndexerConfig {
                 store: dir.path().join("index"),

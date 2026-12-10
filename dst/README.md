@@ -3,6 +3,9 @@
 Run `cargo run -p ckb-dst -- 7 3` to synchronize a three-block fixture between
 two nodes over Turmoil TCP. The arguments are the seed and the fixture height
 (1–100). `cargo test -p ckb-dst` checks the executable in a separate process.
+Set `CKB_DST_SEEDS=1,2,3` to run all standalone scenarios for each listed seed;
+the default is seed 7. A failure prints the command for the failing scenario.
+The same seed and arguments do not guarantee identical scheduling or replay.
 Add `hold` as a third argument to hold the link for two virtual seconds before
 releasing it, then require synchronization to complete. The default is `none`.
 Use `hold-connected` to hold an established connection for two virtual seconds;
@@ -110,6 +113,10 @@ connection through the Turmoil transport adapter. Blocking chain workers, storag
 handshake randomness and some scheduling remain outside Turmoil, so a seed does
 not yet guarantee full deterministic replay. For the broader integration tests
 and their limits, see `sync/src/relayer/tests/turmoil.md`.
+The runner configures direct simulated connections and does not enable the
+HolePunching protocol. NAT traversal uses real sockets and randomness and is
+not covered. DNS seeding currently returns immediately in CKB because its
+verification key is empty; the runner does not simulate DNS resolution.
 Successful runs print the expected tip and transaction hashes; the process test
 compares these outcome fingerprints across two runs of the same multi-peer seed.
 This does not compare event order or establish full trace replay.
@@ -125,6 +132,7 @@ For the relay workload, a source must also produce a template proposing the
 relayed transaction before the scenario can finish. Only the `mine` mode then
 continues through proposal and commitment blocks.
 After synchronization a separate simulated client queries the follower's
-`get_tip_header` and `get_peers` over Turmoil TCP and checks the synchronized
-tip and connected peer list. It uses the production
-TCP RPC framing and handler; the HTTP and WebSocket servers are not exercised.
+`get_tip_header`, `get_peers` and `get_deployments_info` over Turmoil TCP and
+checks the synchronized tip, deployment tip and connected peer list. It uses the production
+TCP RPC framing and handler. The separate `mine-http` and `mine-websocket`
+scenarios exercise the production HTTP and WebSocket routes.

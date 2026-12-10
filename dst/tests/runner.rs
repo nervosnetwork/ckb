@@ -5,6 +5,28 @@ use std::{
 
 #[test]
 fn standalone_runner_exercises_node_scenarios() {
+    for seed in simulation_seeds() {
+        run_scenarios(seed);
+    }
+}
+
+fn simulation_seeds() -> Vec<u64> {
+    match std::env::var("CKB_DST_SEEDS") {
+        Ok(seeds) => seeds
+            .split(',')
+            .map(|seed| {
+                seed.trim()
+                    .parse()
+                    .expect("CKB_DST_SEEDS must contain comma-separated u64 values")
+            })
+            .collect(),
+        Err(std::env::VarError::NotPresent) => vec![7],
+        Err(err) => panic!("invalid CKB_DST_SEEDS: {err}"),
+    }
+}
+
+fn run_scenarios(seed: u64) {
+    let run_case = |height, fault, workload| run_case(seed, height, fault, workload);
     run_case("3", "none", "sync");
     run_case("3", "hold", "sync");
     run_case("12", "hold", "relay");
@@ -30,14 +52,14 @@ fn standalone_runner_exercises_node_scenarios() {
     let mined_second = run_case("12", "mine-reconnect", "relay");
     assert_eq!(
         mined_first, mined_second,
-        "same seed produced different mined results"
+        "mine-reconnect produced different results; rerun with `cargo run -p ckb-dst -- {seed} 12 mine-reconnect relay`"
     );
     run_case("12", "fork", "relay");
     let first = run_case("12", "multi-peer", "relay");
     let second = run_case("12", "multi-peer", "relay");
     assert_eq!(
         first, second,
-        "same seed produced different outcome fingerprints"
+        "multi-peer produced different outcome fingerprints; rerun with `cargo run -p ckb-dst -- {seed} 12 multi-peer relay`"
     );
     run_case("12", "reconnect", "relay");
     run_case("12", "dial-failure", "relay");
@@ -45,9 +67,11 @@ fn standalone_runner_exercises_node_scenarios() {
     run_case("12", "crash", "relay");
 }
 
-fn run_case(height: &str, fault: &str, workload: &str) -> String {
+fn run_case(seed: u64, height: &str, fault: &str, workload: &str) -> String {
+    let seed = seed.to_string();
+    let command = format!("cargo run -p ckb-dst -- {seed} {height} {fault} {workload}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ckb-dst"))
-        .args(["7", height, fault, workload])
+        .args([seed.as_str(), height, fault, workload])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -61,7 +85,7 @@ fn run_case(height: &str, fault: &str, workload: &str) -> String {
             let _ = child.kill();
             let output = child.wait_with_output().unwrap();
             panic!(
-                "runner timed out: {}",
+                "runner timed out; rerun with `{command}`: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
@@ -70,11 +94,15 @@ fn run_case(height: &str, fault: &str, workload: &str) -> String {
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
-        "runner failed: {}",
+        "runner failed; rerun with `{command}`: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!(
-        "seed=7 height={height}: follower synchronized (fault={fault}, workload={workload})"
-    )));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!(
+            "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
+        )),
+        "runner output missing success marker; rerun with `{command}`: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     String::from_utf8(output.stdout).unwrap()
 }
