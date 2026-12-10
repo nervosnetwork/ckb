@@ -1,4 +1,4 @@
-use super::helper::{build_chain, new_transaction};
+use super::helper::{build_chain_at, new_transaction};
 use crate::{Relayer, SyncShared, synchronizer::Synchronizer};
 use ckb_app_config::{NetworkConfig, SupportProtocol};
 use ckb_chain::ChainServiceScope;
@@ -21,6 +21,9 @@ use std::{
     time::Duration,
 };
 use turmoil::net::{TcpListener, TcpStream};
+
+const GENESIS_TIME_MS: u64 = 1_700_000_000_000;
+const SIMULATION_EPOCH_MS: u64 = GENESIS_TIME_MS + 60_000;
 
 struct ObservedTimeProtocol {
     inner: crate::net_time_checker::NetTimeProtocol,
@@ -628,7 +631,7 @@ enum LinkFault {
 
 fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
     eprintln!("running real-network simulation with seed {seed}");
-    let (fixture_chain, fixture_relayer, always_success) = build_chain(0);
+    let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, GENESIS_TIME_MS);
     let height = fixture_relayer
         .shared()
         .consensus()
@@ -815,6 +818,7 @@ fn run_pair(
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(SIMULATION_EPOCH_MS))
         .simulation_duration(Duration::from_secs(80))
         .build();
     if !matches!(

@@ -83,7 +83,7 @@ the harness supplies the listener. The network test also routes the real outboun
 peer service's selected dial through an injected simulation transport, including
 failure cleanup and duplicate-dial checks. The real protocol checker is separately exercised against
 an incomplete peer with virtual time. The Sync/Relay fixture uses fixed test-only
-node identity keys. Discovery selection, handshake randomness, chain threads and
+node identity keys, genesis timestamp and Turmoil epoch. Discovery selection, handshake randomness, chain threads and
 storage are not controlled by the simulation seed, so this is not whole-node
 deterministic replay.
 Set `CKB_DST_SEEDS=1,2,3` to select seeds for real-network Sync/Relay scenarios

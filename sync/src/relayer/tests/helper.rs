@@ -139,6 +139,13 @@ pub(crate) fn dummy_network(shared: &Shared) -> NetworkController {
 }
 
 pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutPoint) {
+    build_chain_at(tip, unix_time_as_millis())
+}
+
+pub(crate) fn build_chain_at(
+    tip: BlockNumber,
+    genesis_time: u64,
+) -> (ChainServiceScope, Relayer, OutPoint) {
     let (always_success_cell, always_success_cell_data, always_success_script) =
         always_success_cell();
     let always_success_tx = TransactionBuilder::default()
@@ -152,7 +159,7 @@ pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutP
     let (shared, mut pack) = {
         let dao = genesis_dao_data(vec![&always_success_tx]).unwrap();
         let genesis = BlockBuilder::default()
-            .timestamp(unix_time_as_millis())
+            .timestamp(genesis_time)
             .dao(dao)
             .compact_target(difficulty_to_compact(U256::from(1000u64)))
             .transaction(always_success_tx)
