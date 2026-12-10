@@ -476,6 +476,11 @@ impl MockProtocolContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn send_failure_pending(&self) -> bool {
+        *self.fail_next_send.lock().unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn take_failed_sends(&self) -> Vec<(ProtocolId, PeerIndex, P2pBytes)> {
         std::mem::take(&mut self.failed_sends.lock().unwrap())
     }

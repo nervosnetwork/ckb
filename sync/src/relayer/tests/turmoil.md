@@ -9,7 +9,11 @@ inbound and outbound protocol messages. Their genesis timestamp and simulated
 epoch are fixed so the block locator is comparable across processes.
 
 `recorded_sync_relay_session_replays_in_new_process` also records one controlled
-single-peer session, a two-peer disconnect scenario, and a send-failure retry scenario as JSON and replays each in a fresh process. In the latter, the first peer disconnects before the second announces the transaction; the scripted peer and a single test socket do not model two real Tentacle connections or stale queued announcements. The case stores
+single-peer session, a two-peer disconnect scenario, and a send-failure retry
+scenario as JSON and replays each in a fresh process. In the disconnect scenario,
+the first peer disconnects before the second announces the transaction. The
+scripted peer and a single test socket do not model two real Tentacle connections
+or stale queued announcements. Each case stores
 its fixture version, scenario, seed, epoch, connection and disconnection, timed inputs,
 timer firings, exact expected output bytes and transaction acceptance. Replay drives the real Sync
 and Relay handlers with the simulated protocol context, checks timer order,

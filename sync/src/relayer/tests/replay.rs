@@ -206,7 +206,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         sync_context.take_sent_messages();
                         relay_context.take_sent_messages();
                     }
-                    ReplayAction::FailNextSend { .. } if !accepted => {
+                    ReplayAction::FailNextSend { .. } if !accepted && !relay_context.send_failure_pending() => {
                         relay_context.fail_next_send();
                     }
                     ReplayAction::FailedSend { protocol, peer, bytes, .. } if !accepted => {
@@ -248,6 +248,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                 }
             }
             if !connected.is_empty() || !accepted || outgoing.try_recv().is_ok()
+                || relay_context.send_failure_pending()
                 || !relay_context.take_failed_sends().is_empty() {
                 return Err(std::io::Error::other(
                     "replay ended with incomplete or unexpected state",
@@ -499,6 +500,25 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                     .expect("recorded retry");
                 assert_eq!((failed.1, retry.1), (0, 1));
                 assert!(retry.0 >= failed.0 + 30_000_000_000);
+                let mut case = original.clone();
+                let accepted = case
+                    .actions
+                    .iter()
+                    .position(|action| matches!(action, ReplayAction::Accepted { .. }))
+                    .unwrap();
+                let at_ns = case.actions[accepted].at_ns();
+                case.actions
+                    .insert(accepted, ReplayAction::FailNextSend { at_ns });
+                std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+                let output = child(REPLAY, seed, scenario);
+                assert!(
+                    !output.status.success(),
+                    "unconsumed failure must fail replay"
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("incomplete or unexpected state")
+                );
                 let mut case = original.clone();
                 let bytes = case
                     .actions
