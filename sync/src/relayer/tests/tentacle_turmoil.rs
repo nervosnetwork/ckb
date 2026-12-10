@@ -40,9 +40,12 @@ struct NodeConfig {
     expect_ping_timeout: bool,
     reconnect: bool,
     incoming: Option<tokio::sync::mpsc::UnboundedReceiver<TcpStream>>,
+    network_dir: Option<std::path::PathBuf>,
+    auto_dial: Option<ckb_network::multiaddr::Multiaddr>,
+    dial_attempts: Arc<AtomicUsize>,
 }
 
-async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> {
+async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Result<()> {
     let NodeConfig {
         consensus,
         blocks,
@@ -62,6 +65,9 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
         expect_ping_timeout,
         reconnect,
         mut incoming,
+        network_dir,
+        auto_dial,
+        dial_attempts,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let builder = if let Some(path) = database_dir {
@@ -102,16 +108,26 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
     let dir = tempfile::tempdir()?;
     let state = Arc::new(
         NetworkState::from_config(NetworkConfig {
-            path: dir.path().to_path_buf(),
+            path: network_dir.unwrap_or_else(|| dir.path().to_path_buf()),
             max_peers: 19,
             max_outbound_peers: 5,
             support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
             ping_interval_secs: 1,
             ping_timeout_secs: if expect_ping_timeout { 3 } else { 60 },
+            connect_outbound_interval_secs: if auto_dial.is_some() { 1 } else { 0 },
+            whitelist_peers: auto_dial.iter().cloned().collect(),
             ..Default::default()
         })
         .unwrap(),
     );
+    let (dial_sender, mut dial_receiver) = tokio::sync::mpsc::unbounded_channel();
+    if auto_dial.is_some() {
+        state.set_simulation_dialer(move |addr, target| {
+            dial_sender
+                .send((addr, target))
+                .map_err(|err| err.to_string())
+        });
+    }
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::Sync,
@@ -155,18 +171,20 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
         .unwrap()
         .unwrap();
     }
-    let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
-    let info = if leader {
-        RawSessionInfo::inbound(socketaddr_to_multiaddr(socket.local_addr()?))
-    } else {
-        RawSessionInfo::outbound(TargetProtocol::Single(
-            SupportProtocols::Identify.protocol_id(),
-        ))
-    };
-    control
-        .raw_session(socket, remote, info)
-        .await
-        .map_err(std::io::Error::other)?;
+    if let Some(socket) = socket {
+        let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
+        let info = if leader {
+            RawSessionInfo::inbound(socketaddr_to_multiaddr(socket.local_addr()?))
+        } else {
+            RawSessionInfo::outbound(TargetProtocol::Single(
+                SupportProtocols::Identify.protocol_id(),
+            ))
+        };
+        control
+            .raw_session(socket, remote, info)
+            .await
+            .map_err(std::io::Error::other)?;
+    }
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     let mut synchronized = false;
     let mut submitted = false;
@@ -177,6 +195,21 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
+            Some((addr, target)) = dial_receiver.recv(), if auto_dial.is_some() => {
+                if dial_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    // Model a failed connection before the outbound service retries.
+                    state.simulation_dial_failed(&addr);
+                    continue;
+                }
+                match TcpStream::connect(("leader", 7891)).await {
+                    Ok(socket) => {
+                        if control.raw_session(socket, addr.clone(), RawSessionInfo::outbound(target)).await.is_err() {
+                            state.simulation_dial_failed(&addr);
+                        }
+                    }
+                    Err(_) => state.simulation_dial_failed(&addr),
+                }
+            }
             Some(socket) = async { incoming.as_mut().unwrap().recv().await }, if incoming.is_some() => {
                 let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
                 let local = socketaddr_to_multiaddr(socket.local_addr()?);
@@ -198,7 +231,7 @@ async fn run_node(socket: TcpStream, config: NodeConfig) -> std::io::Result<()> 
                 }
                 if reconnect && observed_connection && state.with_peer_registry(|registry| registry.peers().is_empty()) {
                     observed_connection = false;
-                    if !leader && !reconnect_started {
+                    if !leader && !reconnect_started && auto_dial.is_none() {
                         let socket = TcpStream::connect(("leader", 7891)).await?;
                         let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
                         control.raw_session(socket, remote, RawSessionInfo::outbound(TargetProtocol::Single(
@@ -290,6 +323,13 @@ fn real_tentacle_sync_and_relay_after_reconnect() {
     }
 }
 
+#[test]
+fn real_outbound_service_reconnects_and_resumes_sync() {
+    for seed in [7, 19] {
+        run_scenario(seed, LinkFault::AutoReconnect, false);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkFault {
     None,
@@ -297,6 +337,7 @@ enum LinkFault {
     HoldBlocks,
     PingTimeout,
     Reconnect,
+    AutoReconnect,
 }
 
 fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
@@ -383,6 +424,22 @@ fn run_pair(
     let connected = Arc::new(AtomicUsize::new(0));
     let weak_leader = Arc::new(Mutex::new(None));
     let weak_follower = Arc::new(Mutex::new(None));
+    let dial_attempts = Arc::new(AtomicUsize::new(0));
+    let leader_network_dir =
+        (fault == LinkFault::AutoReconnect).then(|| tempfile::tempdir().unwrap());
+    let auto_dial = leader_network_dir.as_ref().map(|dir| {
+        let config = NetworkConfig {
+            path: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let peer = config.fetch_private_key().unwrap().peer_id();
+        let mut addr: ckb_network::multiaddr::Multiaddr =
+            "/ip4/192.0.2.1/tcp/7891".parse().unwrap();
+        addr.push(ckb_network::multiaddr::Protocol::P2P(
+            std::borrow::Cow::Owned(peer.as_bytes().to_vec()),
+        ));
+        addr
+    });
     let leader = NodeConfig {
         consensus: consensus.clone(),
         blocks,
@@ -400,8 +457,13 @@ fn run_pair(
         weak: Arc::clone(&weak_leader),
         use_worker,
         expect_ping_timeout: fault == LinkFault::PingTimeout,
-        reconnect: fault == LinkFault::Reconnect,
+        reconnect: matches!(fault, LinkFault::Reconnect | LinkFault::AutoReconnect),
         incoming: None,
+        network_dir: leader_network_dir
+            .as_ref()
+            .map(|dir| dir.path().to_path_buf()),
+        auto_dial: None,
+        dial_attempts: Arc::clone(&dial_attempts),
     };
     let follower = NodeConfig {
         consensus,
@@ -420,14 +482,20 @@ fn run_pair(
         weak: Arc::clone(&weak_follower),
         use_worker,
         expect_ping_timeout: fault == LinkFault::PingTimeout,
-        reconnect: fault == LinkFault::Reconnect,
+        reconnect: matches!(fault, LinkFault::Reconnect | LinkFault::AutoReconnect),
         incoming: None,
+        network_dir: None,
+        auto_dial,
+        dial_attempts: Arc::clone(&dial_attempts),
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .simulation_duration(Duration::from_secs(80))
         .build();
-    if fault != LinkFault::None && fault != LinkFault::Reconnect {
+    if !matches!(
+        fault,
+        LinkFault::None | LinkFault::Reconnect | LinkFault::AutoReconnect
+    ) {
         let connected = Arc::clone(&connected);
         let follower_state = Arc::clone(&weak_follower);
         sim.client("fault", async move {
@@ -511,12 +579,16 @@ fn run_pair(
                 }
             });
         }
-        run_node(socket, leader).await?;
+        run_node(Some(socket), leader).await?;
         Ok(())
     });
     sim.client("follower", async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let socket = TcpStream::connect(("leader", 7891)).await?;
+        let socket = if follower.auto_dial.is_some() {
+            None
+        } else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Some(TcpStream::connect(("leader", 7891)).await?)
+        };
         run_node(socket, follower).await?;
         Ok(())
     });
@@ -569,6 +641,16 @@ fn run_pair(
     );
     assert_eq!(
         connected.load(Ordering::Relaxed),
-        if fault == LinkFault::Reconnect { 4 } else { 2 }
+        if matches!(fault, LinkFault::Reconnect | LinkFault::AutoReconnect) {
+            4
+        } else {
+            2
+        }
     );
+    if fault == LinkFault::AutoReconnect {
+        assert!(
+            dial_attempts.load(Ordering::Relaxed) >= 3,
+            "expected a failed dial, successful dial and reconnect"
+        );
+    }
 }

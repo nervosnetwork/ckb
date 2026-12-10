@@ -55,12 +55,15 @@ continues synchronization; its thread scheduling and clock are not simulated.
 Another case disconnects before the follower reaches the tip, reconnects the same
 running services, and waits for the follower to synchronize and receive a
 transaction submitted after both replacement sessions open. The harness initiates
-the reconnect; this does not test production outbound peer selection.
+the reconnect in that case. A further case configures the leader as a whitelist
+peer and lets the production outbound peer service initiate both connections via
+the injected virtual transport. The first dial is explicitly failed; the case
+checks a retry, a successful connection and a later reconnect. Its listener
+remains supplied by the harness.
 The simulation entry point runs the protocol and network background services;
 the harness supplies the listener. The network test also routes the real outbound
 peer service's selected dial through an injected simulation transport, including
-failure cleanup and duplicate-dial checks. The Sync/Relay fixture still supplies
-its own initial dial and reconnect. The real protocol checker is separately exercised against
+failure cleanup and duplicate-dial checks. The real protocol checker is separately exercised against
 an incomplete peer with virtual time. Discovery selection and cryptographic randomness, chain threads and storage are not
 controlled by the simulation seed, so this is not whole-node deterministic replay.
 Turmoil 0.7.2 drops TCP segments during `partition` without retransmission;
