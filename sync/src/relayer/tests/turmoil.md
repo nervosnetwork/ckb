@@ -43,7 +43,7 @@ Identify, Discovery address exchange, peer registry, CKB framing, notifications,
 callbacks. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
 `cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
-connects real Identify, Ping, Discovery, Time, Sync, Relay and LightClient server handlers and transaction pools through the same
+connects real Identify, Ping, Discovery, Time, Sync, Relay, Filter and LightClient server handlers and transaction pools through the same
 Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified
 transaction, exchange a valid time message and answer a scripted light-client
 `GetLastState` request with the source tip, including with a temporarily held link. A separate held-link case
@@ -53,6 +53,9 @@ timeout before releasing the link. These timing scenarios use the inline block
 fetch adapter described below. A restart case instead uses the real block-download
 thread, checks that it exits when its queue closes, reopens a real RocksDB and
 continues synchronization; its thread scheduling and clock are not simulated.
+The filter client requests the genesis filter and checks its hash and bytes. The
+fixture inserts synthetic filter bytes directly into the database; it does not
+exercise filter construction.
 Another case disconnects before the follower reaches the tip, reconnects the same
 running services, and waits for the follower to synchronize and receive a
 transaction submitted after both replacement sessions open. The harness initiates
