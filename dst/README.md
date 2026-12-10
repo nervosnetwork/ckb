@@ -24,6 +24,8 @@ clock, so their time and scheduling are not fully virtualized.
 Use `mine-hold` to pause the P2P link after the follower adopts the proposal
 block, require the next mined block to remain undelivered, then release the link
 and complete transaction commitment.
+Use `mine-reconnect` to disconnect after the proposal block, wait for the real
+outbound service to reconnect, then continue transaction commitment.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

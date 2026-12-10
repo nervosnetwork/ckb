@@ -273,7 +273,7 @@ impl ckb_network::CKBProtocolHandler for TimeObserver {
 }
 
 struct LightClientProbe {
-    target: packed::Byte32,
+    known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
     replies: Arc<AtomicUsize>,
 }
 
@@ -355,9 +355,10 @@ impl ckb_network::CKBProtocolHandler for LightClientProbe {
         let packed::LightClientMessageUnionReader::SendLastState(state) = message.to_enum() else {
             panic!("expected light client tip response");
         };
-        assert_eq!(
-            state.last_header().header().to_entity().into_view().hash(),
-            self.target
+        let tip = state.last_header().header().to_entity().into_view().hash();
+        assert!(
+            self.known_tips.lock().unwrap().contains(&tip),
+            "unexpected light client tip {tip}"
         );
         self.replies.fetch_add(1, Ordering::Relaxed);
     }
@@ -403,6 +404,7 @@ struct NodeConfig {
     mine_done: Arc<AtomicBool>,
     proposal_seen: Arc<AtomicBool>,
     mine_gate: Arc<AtomicBool>,
+    known_tips: Arc<Mutex<HashSet<packed::Byte32>>>,
     rpc_target: Arc<Mutex<packed::Byte32>>,
 }
 
@@ -446,6 +448,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         mine_done,
         proposal_seen,
         mine_gate,
+        known_tips,
         rpc_target,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -541,7 +544,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         ))
     } else {
         Box::new(LightClientProbe {
-            target: target.clone(),
+            known_tips: Arc::clone(&known_tips),
             replies: Arc::clone(&light_replies),
         })
     };
@@ -769,6 +772,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                             let expected: ckb_types::H256 = block.hash().unpack();
                             ensure!(submitted == expected, "submit_block returned a different hash");
                             if proposal_height.is_none() { proposal_height = Some(block.number()); }
+                            known_tips.lock().unwrap().insert(block.hash());
                             *rpc_target.lock().unwrap() = block.hash();
                             *mined_tip.lock().unwrap() = Some(block.hash());
                             if contains_tx { mine_done.store(true, Ordering::Release); }
@@ -786,7 +790,6 @@ async fn node(config: NodeConfig) -> Result<()> {
                 let tip = shared.active_chain().tip_header().hash();
                 let expected_mined = mined_tip.lock().unwrap().clone();
                 if !leader && (tip == target || expected_mined.as_ref() == Some(&tip)) {
-                    ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower reached tip without an identified peer");
                     if !synchronized {
                         ready.send(true)?;
                         synchronized = true;
@@ -804,6 +807,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let mining_complete = !mine || (mine_done.load(Ordering::Acquire) && expected_mined.as_ref() == Some(&tip) && proposal_seen.load(Ordering::Acquire));
                     let tx_complete = if mine { !accepted } else { accepted };
                     if tx_complete && mining_complete && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                        ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower completed without an identified peer");
                         if mine {
                             let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
                             let hash = transaction.as_ref().expect("mining transaction").hash();
@@ -929,6 +933,7 @@ fn main() -> Result<()> {
             "hold-rpc",
             "mine",
             "mine-hold",
+            "mine-reconnect",
             "fork",
             "multi-peer",
             "reconnect",
@@ -937,7 +942,7 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, hold-rpc, mine, mine-hold, mine-reconnect, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -948,7 +953,7 @@ fn main() -> Result<()> {
         "fork workload requires height >= 4"
     );
     ensure!(
-        !matches!(fault.as_str(), "mine" | "mine-hold") || workload == "relay",
+        !matches!(fault.as_str(), "mine" | "mine-hold" | "mine-reconnect") || workload == "relay",
         "mining requires the relay workload"
     );
     ensure!(
@@ -957,7 +962,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|mine|mine-hold|mine-reconnect|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash") {
         let dir = tempfile::tempdir()?;
@@ -1066,7 +1071,11 @@ fn main() -> Result<()> {
     let mined_observed = Arc::new(Mutex::new(None));
     let mine_done = Arc::new(AtomicBool::new(false));
     let proposal_seen = Arc::new(AtomicBool::new(false));
-    let mine_gate = Arc::new(AtomicBool::new(fault != "mine-hold"));
+    let mine_gate = Arc::new(AtomicBool::new(!matches!(
+        fault.as_str(),
+        "mine-hold" | "mine-reconnect"
+    )));
+    let known_tips = Arc::new(Mutex::new(HashSet::from([target.clone()])));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -1126,13 +1135,14 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
-        mine: matches!(fault.as_str(), "mine" | "mine-hold"),
+        mine: matches!(fault.as_str(), "mine" | "mine-hold" | "mine-reconnect"),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
         mined_observed: Arc::clone(&mined_observed),
         mine_done: Arc::clone(&mine_done),
         proposal_seen: Arc::clone(&proposal_seen),
         mine_gate: Arc::clone(&mine_gate),
+        known_tips: Arc::clone(&known_tips),
         rpc_target: Arc::clone(&rpc_target),
     };
     let backup = if fault == "multi-peer" {
@@ -1179,13 +1189,14 @@ fn main() -> Result<()> {
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
         proposal_verified: Arc::clone(&proposal_verified),
-        mine: matches!(fault.as_str(), "mine" | "mine-hold"),
+        mine: matches!(fault.as_str(), "mine" | "mine-hold" | "mine-reconnect"),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
         mined_observed: Arc::clone(&mined_observed),
         mine_done: Arc::clone(&mine_done),
         proposal_seen: Arc::clone(&proposal_seen),
         mine_gate: Arc::clone(&mine_gate),
+        known_tips: Arc::clone(&known_tips),
         rpc_target: Arc::clone(&rpc_target),
     };
     if fault == "hold" {
@@ -1353,6 +1364,49 @@ fn main() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             fault_done.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+    }
+    if fault == "mine-reconnect" {
+        let produced = Arc::clone(&mined_tip);
+        let observed = Arc::clone(&mined_observed);
+        let gate = Arc::clone(&mine_gate);
+        let blocked = Arc::clone(&block_primary);
+        let leader = Arc::clone(&leader_network);
+        let follower = Arc::clone(&follower_network);
+        let connections = Arc::clone(&connections);
+        sim.client("mining-fault", async move {
+            loop {
+                let candidate = produced.lock().unwrap().clone();
+                if candidate.is_some() && candidate == *observed.lock().unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            blocked.store(true, Ordering::Release);
+            let (state, control) = leader
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("leader network started");
+            let peer = state
+                .with_peer_registry(|peers| peers.peers().keys().next().copied())
+                .expect("connected peer");
+            control.disconnect(peer).await?;
+            loop {
+                let disconnected = follower.lock().unwrap().as_ref().is_some_and(|(state, _)| {
+                    state.with_peer_registry(|peers| peers.peers().is_empty())
+                });
+                if disconnected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            blocked.store(false, Ordering::Release);
+            while connections.load(Ordering::Acquire) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            gate.store(true, Ordering::Release);
             Ok(())
         });
     }
