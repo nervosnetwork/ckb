@@ -1,5 +1,8 @@
 # Turmoil integration experiment
 
+For the architecture review, proposed P2P testing boundary, and outstanding
+assessment of simulation-specific adaptations, see [the DST runner README](../../../../dst/README.md#architecture-review-and-proposed-direction).
+
 Run the focused tests with `cargo test -p ckb-sync --lib relayer::tests::turmoil::`.
 The scenarios exercise the real Relay and Sync handlers over Turmoil TCP, including
 transaction announcements, requests and replies, held links, and a three-block

@@ -8,13 +8,14 @@ timeouts, retries, disconnections, reconnections and recovery under network
 faults. Chain and transaction services may be used to drive and check those
 paths; they do not imply full-node deterministic simulation.
 
-The first usable P2P baseline should exercise real protocol handlers and the
-Tentacle connection lifecycle, check both fault injection and recovery, support
-seed sweeps with actionable failure information, and document which clocks,
-randomness and scheduling remain uncontrolled. A seed alone does not guarantee
-replay. The existing RPC, mining, indexer and storage scenarios remain useful
-integration experiments, but comprehensive coverage of those subsystems is not
-a completion criterion for the P2P goal.
+The P2P work should exercise real protocol handlers, check fault injection and
+recovery, support seed sweeps with actionable failure information, and document
+which clocks, randomness and scheduling remain uncontrolled. A seed alone does
+not guarantee replay. Real Tentacle lifecycle tests remain valuable integration
+tests, but do not need to have identical internal schedules to validate the
+deterministic protocol model. The existing RPC, mining, indexer and storage
+scenarios remain useful integration experiments, but comprehensive coverage of
+those subsystems is not a completion criterion for the P2P goal.
 
 The P2P suite covers encrypted Tentacle sessions and protocol negotiation,
 Identify and Ping deadlines, Discovery address exchange, Sync and Relay,
@@ -22,6 +23,48 @@ block and transaction retries, peer failover, and connection recovery. Tests
 exercise both individual protocol handlers with a simulated context and real
 Tentacle services over Turmoil TCP. The former do not test Tentacle framing or
 backpressure. Seed and selected-trace checks cover the recorded outcomes only.
+
+## Architecture review and proposed direction
+
+The current branch explores both a controlled protocol boundary and real
+Tentacle/chain-service integration. Combining the latter with a demand for complete
+deterministic replay has required simulation-specific scheduling and behavior:
+seeded ordering, a controlled block queue, and adapters around blocking work. These
+can make particular tests reproducible while changing which production
+interleavings they exercise. A passing simulated trace alone does not establish
+that the production execution has the same schedule.
+
+Some limits come from the simulation boundary. Turmoil controls its simulated
+network and runtime time; it does not automatically control OS threads, RocksDB,
+system randomness, or every background task. Its TCP partition model also does
+not reproduce normal TCP retransmission. Other difficulties come from our choice
+to combine real Tentacle, chain service and transaction pool in the same virtual
+world. In particular, Tentacle's encrypted handshake uses randomness outside the
+seed, and real chain workers can make same-seed observations differ.
+
+The proposed next direction is to keep the deterministic P2P main path focused on
+real Sync/Relay handlers with controlled messages, connections, timers, and an
+explicit chain-state boundary. Define which behaviors are real and which are
+modeled before adding more adapters. Keep real Tentacle and real chain-service
+scenarios as separate integration tests for behaviors that the model cannot cover;
+they need not reproduce every internal event byte for byte. Fiber's
+[local-reference DST design](https://github.com/nervosnetwork/fiber/blob/88beda96586bbdb5a31c741b37d91eefaa8b8905/tests/fiber-dst/README.md)
+is a useful comparison: it runs real business actors with a simulated peer adapter
+and mock chain. Its boundary and guarantees should not be assumed to apply to CKB
+without verification.
+
+Before extending the branch, review its test-specific changes and classify them as
+needed for the deterministic main path, needed for real integration testing, or
+experimental; decide what to retain based on the behavior and coverage of each.
+The controlled block queue is an experimental model with explicitly different
+scheduling and orphan handling, not automatically accepted infrastructure merely
+because its tests pass. At the time of this review, an uncommitted experiment in
+`sync/src/relayer/tests/turmoil.rs` also tries to let the transaction pool make
+progress while waiting for chain work by repeatedly yielding. Its first
+cross-process test passed, but it depends on scheduler behavior and had not
+completed review, Clippy, or stability validation. It should not be treated as a
+reliable DST primitive without that work. These are proposed boundaries and review
+criteria; they do not claim that the branch has already been restructured.
 
 ## Running scenarios
 
