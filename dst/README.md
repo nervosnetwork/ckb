@@ -20,6 +20,10 @@ Use `restart` to run two successive simulation processes against the same
 follower RocksDB. The second verifies the saved tip and synchronizes one more
 block. This is a normal shutdown and reopen, not a crash or disk fault; its
 initial height must be below 100.
+Use `crash` to kill the first process after the follower reaches the checked
+workload checkpoint, then reopen the same database in a second process and
+continue syncing. This tests process termination at that checkpoint only; it
+does not simulate power loss, disk write failures or tx-pool persistence.
 Add `relay` as the fourth argument to submit a transaction after synchronization
 and require it to appear in the follower's transaction pool. For example,
 `cargo run -p ckb-dst -- 7 12 hold relay`. This workload needs a height with a

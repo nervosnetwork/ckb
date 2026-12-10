@@ -536,6 +536,13 @@ async fn node(config: NodeConfig) -> Result<()> {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
                     if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                        if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
+                            std::fs::write(marker, b"ready")?;
+                            // A bounded real-time pause keeps the child alive for the supervisor
+                            // to kill at this checkpoint, even if the supervisor disappears.
+                            std::thread::sleep(Duration::from_secs(10));
+                            anyhow::bail!("crash checkpoint was not terminated");
+                        }
                         finished.send(true)?;
                         break;
                     }
@@ -557,6 +564,7 @@ fn run_restart_stage(
     workload: &str,
     db: &std::path::Path,
     previous_height: Option<u64>,
+    crash_marker: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
@@ -574,9 +582,23 @@ fn run_restart_stage(
     } else {
         command.env_remove("CKB_DST_EXPECT_HEIGHT");
     }
+    if let Some(marker) = crash_marker {
+        command.env("CKB_DST_INTERNAL_CRASH_MARKER", marker);
+    } else {
+        command.env_remove("CKB_DST_INTERNAL_CRASH_MARKER");
+    }
     let mut child = command.spawn()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
+        if crash_marker.is_some_and(std::path::Path::exists) {
+            ensure!(
+                child.try_wait()?.is_none(),
+                "crash stage exited before termination"
+            );
+            child.kill()?;
+            child.wait()?;
+            return Ok(());
+        }
         if child.try_wait()?.is_some() {
             break;
         }
@@ -591,6 +613,11 @@ fn run_restart_stage(
         std::thread::sleep(Duration::from_millis(10));
     }
     let output = child.wait_with_output()?;
+    ensure!(
+        crash_marker.is_none(),
+        "crash stage exited before reaching its checkpoint: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     ensure!(
         output.status.success(),
         "restart stage failed: {}",
@@ -628,10 +655,11 @@ fn main() -> Result<()> {
             "fork",
             "reconnect",
             "dial-failure",
-            "restart"
+            "restart",
+            "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, fork, reconnect, dial-failure or restart"
+        "fault must be none, hold, hold-connected, hold-block, fork, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -642,22 +670,32 @@ fn main() -> Result<()> {
         "fork workload requires height >= 4"
     );
     ensure!(
-        fault != "restart" || height < 100,
-        "restart workload requires height < 100"
+        !matches!(fault.as_str(), "restart" | "crash") || height < 100,
+        "restart and crash workloads require height < 100"
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|reconnect|dial-failure|restart] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
-    if fault == "restart" {
-        let db = tempfile::tempdir()?;
-        run_restart_stage(seed, height, &workload, db.path(), None)?;
+    if matches!(fault.as_str(), "restart" | "crash") {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("follower");
+        let marker = dir.path().join("crash-checkpoint");
+        run_restart_stage(
+            seed,
+            height,
+            &workload,
+            &db,
+            None,
+            (fault == "crash").then_some(marker.as_path()),
+        )?;
         run_restart_stage(
             seed.wrapping_add(1),
             height + 1,
             &workload,
-            db.path(),
+            &db,
             Some(height),
+            None,
         )?;
         println!(
             "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
