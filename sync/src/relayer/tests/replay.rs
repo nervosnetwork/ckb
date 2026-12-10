@@ -259,6 +259,20 @@ fn pinned_sync_relay_case_replays() {
 }
 
 #[test]
+fn pinned_multi_peer_disconnect_case_replays() {
+    let case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned multi-peer replay case");
+    assert_eq!(case.scenario, "disconnect-before-announcement");
+    assert!(
+        case.actions
+            .iter()
+            .any(|action| matches!(action, ReplayAction::Disconnected { peer: 0, .. }))
+    );
+    replay_case(case).expect("pinned multi-peer Sync/Relay case replay");
+}
+
+#[test]
 fn recorded_sync_relay_session_replays_in_new_process() {
     const RECORD: &str = "CKB_DST_RECORD_CASE";
     const REPLAY: &str = "CKB_DST_REPLAY_CASE";

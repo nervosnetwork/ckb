@@ -31,8 +31,8 @@ Set `CKB_DST_REPLAY_SCENARIO=disconnect-before-announcement` on the recording co
 The case contains the test fixture's complete protocol message bytes. The format
 is versioned for this fixture and is not a stable interchange format across CKB
 versions.
-`fixtures/sync-relay-hold-seed7.json` is a pinned test-generated case replayed by
-the suite; it contains no live-node data.
+`fixtures/sync-relay-hold-seed7.json` and `fixtures/sync-relay-disconnect-seed7.json`
+are pinned test-generated cases replayed by the suite; they contain no live-node data.
 
 The Relay retry and GetHeaders dedup scenarios enable a node clock backed
 by the current Tokio runtime. Advancing Turmoil time drives the unknown-transaction
