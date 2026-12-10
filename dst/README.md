@@ -42,6 +42,9 @@ connection through the Turmoil transport adapter. Blocking chain workers, storag
 handshake randomness and some scheduling remain outside Turmoil, so a seed does
 not yet guarantee full deterministic replay. For the broader integration tests
 and their limits, see `sync/src/relayer/tests/turmoil.md`.
+Successful runs print the expected tip and transaction hashes; the process test
+compares these outcome fingerprints across two runs of the same multi-peer seed.
+This does not compare event order or establish full trace replay.
 
 The source starts the real block-filter builder before receiving new blocks;
 the runner waits for the tip filter and checks a scripted genesis-filter query

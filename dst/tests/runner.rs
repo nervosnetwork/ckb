@@ -11,14 +11,19 @@ fn standalone_runner_exercises_node_scenarios() {
     run_case("12", "hold-connected", "relay");
     run_case("12", "hold-block", "relay");
     run_case("12", "fork", "relay");
-    run_case("12", "multi-peer", "relay");
+    let first = run_case("12", "multi-peer", "relay");
+    let second = run_case("12", "multi-peer", "relay");
+    assert_eq!(
+        first, second,
+        "same seed produced different outcome fingerprints"
+    );
     run_case("12", "reconnect", "relay");
     run_case("12", "dial-failure", "relay");
     run_case("12", "restart", "relay");
     run_case("12", "crash", "relay");
 }
 
-fn run_case(height: &str, fault: &str, workload: &str) {
+fn run_case(height: &str, fault: &str, workload: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ckb-dst"))
         .args(["7", height, fault, workload])
         .stdout(Stdio::piped())
@@ -49,4 +54,5 @@ fn run_case(height: &str, fault: &str, workload: &str) {
     assert!(String::from_utf8_lossy(&output.stdout).contains(&format!(
         "seed=7 height={height}: follower synchronized (fault={fault}, workload={workload})"
     )));
+    String::from_utf8(output.stdout).unwrap()
 }

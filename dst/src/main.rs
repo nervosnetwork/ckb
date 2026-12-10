@@ -717,6 +717,7 @@ fn main() -> Result<()> {
     let (consensus, blocks, follower_blocks) = fixture(height, fault == "fork")?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
+    let target_fingerprint = format!("{target:#x}");
     let database = std::env::var_os("CKB_DST_INTERNAL_DB").map(std::path::PathBuf::from);
     let previous_height = std::env::var("CKB_DST_EXPECT_HEIGHT")
         .ok()
@@ -760,6 +761,10 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let transaction_fingerprint = transaction
+        .as_ref()
+        .map(|tx| format!("{:#x}", tx.hash()))
+        .unwrap_or_else(|| "none".into());
     let leader_scope = Arc::new(Mutex::new(None));
     let follower_scope = Arc::new(Mutex::new(None));
     let backup_scope = Arc::new(Mutex::new(None));
@@ -1082,7 +1087,7 @@ fn main() -> Result<()> {
         );
     }
     println!(
-        "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
+        "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload}) tip={target_fingerprint} tx={transaction_fingerprint}"
     );
     Ok(())
 }
