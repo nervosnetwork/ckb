@@ -57,6 +57,12 @@ runs the protocol and network background services; listener and initial dial are
 provided by the harness. The real protocol checker is separately exercised against
 an incomplete peer with virtual time. Discovery selection and cryptographic randomness, chain threads and storage are not
 controlled by the simulation seed, so this is not whole-node deterministic replay.
+Turmoil 0.7.2 drops TCP segments during `partition` without retransmission;
+after repair, subsequent segments can remain blocked behind the missing sequence.
+`turmoil_partition_does_not_retransmit_tcp_data` demonstrates this directly.
+Therefore a stalled existing stream after partition is not by itself evidence of
+a CKB bug, and `hold`/`release` should be used to model a temporary delay on a
+reliable stream. Test reconnection explicitly when modeling a broken connection.
 The event-driven scenario dispatches incoming frames, outbound messages and all
 Relay-registered timers in one event loop; one variant also drives all Sync
 timers and exchanges GetHeaders/SendHeaders before the Relay transaction exchange.

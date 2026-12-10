@@ -210,6 +210,44 @@ fn tentacle_turmoil_tcp_recovers_after_link_hold() {
     }
 }
 
+// Turmoil drops a partitioned TCP segment without retransmitting it. Keep this
+// transport limitation explicit so tests do not treat it as a CKB failure.
+#[test]
+fn turmoil_partition_does_not_retransmit_tcp_data() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (ready, mut connected) = tokio::sync::watch::channel(false);
+    let (done, mut finished) = tokio::sync::watch::channel(false);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(10))
+        .build();
+    sim.client("listener", async move {
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7896").await?;
+        let (mut socket, _) = listener.accept().await?;
+        ready.send(true)?;
+        let mut buf = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut buf))
+                .await
+                .is_err()
+        );
+        done.send(true)?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut socket = turmoil::net::TcpStream::connect(("listener", 7896)).await?;
+        connected.changed().await?;
+        turmoil::partition("listener", "dialer");
+        socket.write_all(b"a").await?;
+        turmoil::repair("listener", "dialer");
+        socket.write_all(b"b").await?;
+        finished.changed().await?;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
 #[test]
 fn tentacle_reconnects_with_a_new_session() {
     for seed in [7, 19] {
