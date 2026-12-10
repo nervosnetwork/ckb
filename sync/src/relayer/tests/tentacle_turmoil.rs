@@ -398,6 +398,11 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         .await
         .map_err(std::io::Error::other)?;
     }
+    let starting_fork_tip = if leader {
+        None
+    } else {
+        blocks.last().map(BlockView::hash)
+    };
     for block in blocks {
         let controller = controller.clone();
         tokio::task::spawn_blocking(move || {
@@ -409,6 +414,10 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         .await
         .unwrap()
         .unwrap();
+    }
+    if let Some(fork_tip) = starting_fork_tip {
+        assert_ne!(fork_tip, target_tip);
+        assert_eq!(shared.active_chain().tip_header().hash(), fork_tip);
     }
     if leader {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -599,6 +608,13 @@ fn real_outbound_service_reconnects_and_resumes_sync() {
     }
 }
 
+#[test]
+fn real_tentacle_sync_reorganizes_a_shorter_fork() {
+    for seed in simulation_seeds() {
+        run_scenario(seed, LinkFault::Fork, false);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkFault {
     None,
@@ -607,6 +623,7 @@ enum LinkFault {
     PingTimeout,
     Reconnect,
     AutoReconnect,
+    Fork,
 }
 
 fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
@@ -634,6 +651,30 @@ fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
         })
         .collect();
     let transaction = new_transaction(&fixture_relayer, 0, &always_success);
+    let mut follower_blocks = Vec::new();
+    if fault == LinkFault::Fork {
+        let mut parent = consensus.genesis_hash();
+        for _ in 0..3 {
+            let parent_header = fixture_relayer
+                .shared()
+                .store()
+                .get_block_header(&parent)
+                .unwrap();
+            let block =
+                crate::tests::util::inherit_block(fixture_relayer.shared().shared(), &parent)
+                    .timestamp(parent_header.timestamp() + 3)
+                    .build();
+            parent = block.hash();
+            fixture_chain
+                .chain_controller()
+                .blocking_process_block_with_switch(
+                    Arc::new(block.clone()),
+                    ckb_verification_traits::Switch::DISABLE_ALL,
+                )
+                .unwrap();
+            follower_blocks.push(block);
+        }
+    }
     let database_dir = persist.then(|| tempfile::tempdir().unwrap());
     let db_path = database_dir.as_ref().map(|dir| dir.path().join("db"));
     let old_tip = blocks.last().unwrap().hash();
@@ -644,7 +685,7 @@ fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
         seed,
         fault,
         db_path.clone(),
-        None,
+        (None, follower_blocks),
     );
     if let Some(path) = db_path {
         crate::tests::util::generate_blocks(
@@ -669,7 +710,7 @@ fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
             19,
             LinkFault::None,
             Some(path),
-            Some(old_tip),
+            (Some(old_tip), Vec::new()),
         );
     }
 }
@@ -681,8 +722,9 @@ fn run_pair(
     seed: u64,
     fault: LinkFault,
     database_dir: Option<std::path::PathBuf>,
-    initial_tip: Option<packed::Byte32>,
+    follower_initial: (Option<packed::Byte32>, Vec<BlockView>),
 ) {
+    let (initial_tip, follower_blocks) = follower_initial;
     let target_tip = blocks.last().unwrap().hash();
     let use_worker = database_dir.is_some();
     let leader_scope = Arc::new(Mutex::new(None));
@@ -746,7 +788,7 @@ fn run_pair(
     };
     let follower = NodeConfig {
         consensus,
-        blocks: Vec::new(),
+        blocks: follower_blocks,
         target_tip,
         transaction,
         leader: false,
@@ -777,7 +819,7 @@ fn run_pair(
         .build();
     if !matches!(
         fault,
-        LinkFault::None | LinkFault::Reconnect | LinkFault::AutoReconnect
+        LinkFault::None | LinkFault::Reconnect | LinkFault::AutoReconnect | LinkFault::Fork
     ) {
         let connected = Arc::clone(&connected);
         let follower_state = Arc::clone(&weak_follower);
