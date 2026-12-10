@@ -51,15 +51,25 @@ async fn query_simulated_rpc(
     verified: Arc<AtomicBool>,
     target: packed::Byte32,
     expected_peer: String,
+    hold: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
 ) -> Result<()> {
     while !ready.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let stream = turmoil::net::TcpStream::connect("follower:8114").await?;
+    if let Some((connected, held, _)) = &hold {
+        connected.store(true, Ordering::Release);
+        while !held.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     let (read, mut write) = tokio::io::split(stream);
     write
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_peers\",\"params\":[]}\n")
         .await?;
+    if let Some((_, _, sent)) = &hold {
+        sent.store(true, Ordering::Release);
+    }
     write.shutdown().await?;
     let mut response = String::new();
     let mut read = BufReader::new(read);
@@ -748,6 +758,7 @@ fn main() -> Result<()> {
             "hold",
             "hold-connected",
             "hold-block",
+            "hold-rpc",
             "fork",
             "multi-peer",
             "reconnect",
@@ -756,7 +767,7 @@ fn main() -> Result<()> {
             "crash"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, fork, multi-peer, reconnect, dial-failure, restart or crash"
+        "fault must be none, hold, hold-connected, hold-block, hold-rpc, fork, multi-peer, reconnect, dial-failure, restart or crash"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -772,7 +783,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|hold-rpc|fork|multi-peer|reconnect|dial-failure|restart|crash] [sync|relay]"
     );
     if matches!(fault.as_str(), "restart" | "crash") {
         let dir = tempfile::tempdir()?;
@@ -1146,10 +1157,44 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
+    let rpc_hold = if fault == "hold-rpc" {
+        let connected = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicBool::new(false));
+        let (fault_connected, fault_held, fault_sent) =
+            (Arc::clone(&connected), Arc::clone(&held), Arc::clone(&sent));
+        let verified = Arc::clone(&rpc_verified);
+        sim.client("rpc-fault", async move {
+            while !fault_connected.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            turmoil::hold("rpc-client", "follower");
+            fault_held.store(true, Ordering::Release);
+            while !fault_sent.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !verified.load(Ordering::Acquire),
+                "RPC completed while link was held"
+            );
+            turmoil::release("rpc-client", "follower");
+            Ok(())
+        });
+        Some((connected, held, sent))
+    } else {
+        None
+    };
     sim.client("rpc-client", async move {
-        query_simulated_rpc(rpc_ready, rpc_verified, rpc_target, rpc_expected_peer)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+        query_simulated_rpc(
+            rpc_ready,
+            rpc_verified,
+            rpc_target,
+            rpc_expected_peer,
+            rpc_hold,
+        )
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
     });
     sim.client("leader", async move {

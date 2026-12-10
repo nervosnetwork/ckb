@@ -10,6 +10,9 @@ the relay workload is submitted only after the link is released.
 Use `hold-block` to hold an in-flight block response past the download timeout;
 the runner requires the block request timestamp to advance before releasing the
 link and completing synchronization.
+Use `hold-rpc` to hold the established RPC connection after the request is
+written, require that it remains incomplete for two virtual seconds, then
+release the link and verify the responses.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove
