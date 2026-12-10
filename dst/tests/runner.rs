@@ -1,12 +1,20 @@
 use std::{
+    io::{Read, Seek},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 #[test]
-fn standalone_runner_exercises_node_scenarios() {
+fn standalone_runner_exercises_p2p_scenarios() {
     for seed in simulation_seeds() {
-        run_scenarios(seed);
+        run_p2p_scenarios(seed);
+    }
+}
+
+#[test]
+fn standalone_runner_exercises_extended_scenarios() {
+    for seed in simulation_seeds() {
+        run_extended_scenarios(seed);
     }
 }
 
@@ -25,13 +33,28 @@ fn simulation_seeds() -> Vec<u64> {
     }
 }
 
-fn run_scenarios(seed: u64) {
+fn run_p2p_scenarios(seed: u64) {
     let run_case = |height, fault, workload| run_case(seed, height, fault, workload);
     run_case("3", "none", "sync");
     run_case("3", "hold", "sync");
     run_case("12", "hold", "relay");
     run_case("12", "hold-connected", "relay");
     run_case("12", "hold-block", "relay");
+    run_case("12", "fork", "relay");
+    let first = run_case("12", "multi-peer", "relay");
+    let second = run_case("12", "multi-peer", "relay");
+    assert_eq!(
+        first, second,
+        "multi-peer produced different outcome fingerprints; rerun with `cargo run -p ckb-dst -- {seed} 12 multi-peer relay`"
+    );
+    run_case("12", "multi-peer-hold", "relay");
+    run_case("12", "reconnect", "relay");
+    run_case("12", "message-reconnect", "relay");
+    run_case("12", "dial-failure", "relay");
+}
+
+fn run_extended_scenarios(seed: u64) {
+    let run_case = |height, fault, workload| run_case(seed, height, fault, workload);
     run_case("12", "hold-rpc", "relay");
     run_case("12", "mine", "relay");
     run_case("12", "mine-hold", "relay");
@@ -54,16 +77,6 @@ fn run_scenarios(seed: u64) {
         mined_first, mined_second,
         "mine-reconnect produced different results; rerun with `cargo run -p ckb-dst -- {seed} 12 mine-reconnect relay`"
     );
-    run_case("12", "fork", "relay");
-    let first = run_case("12", "multi-peer", "relay");
-    let second = run_case("12", "multi-peer", "relay");
-    assert_eq!(
-        first, second,
-        "multi-peer produced different outcome fingerprints; rerun with `cargo run -p ckb-dst -- {seed} 12 multi-peer relay`"
-    );
-    run_case("12", "reconnect", "relay");
-    run_case("12", "message-reconnect", "relay");
-    run_case("12", "dial-failure", "relay");
     run_case("12", "restart", "relay");
     run_case("12", "crash", "relay");
 }
@@ -71,10 +84,14 @@ fn run_scenarios(seed: u64) {
 fn run_case(seed: u64, height: &str, fault: &str, workload: &str) -> String {
     let seed = seed.to_string();
     let command = format!("cargo run -p ckb-dst -- {seed} {height} {fault} {workload}");
+    // The child may log enough to fill a pipe before it exits. Files let the
+    // watchdog continue polling without blocking the child on unread output.
+    let mut stdout = tempfile::tempfile().unwrap();
+    let mut stderr = tempfile::tempfile().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ckb-dst"))
         .args([seed.as_str(), height, fault, workload])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::from(stdout.try_clone().unwrap()))
+        .stderr(Stdio::from(stderr.try_clone().unwrap()))
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(50);
@@ -84,26 +101,32 @@ fn run_case(seed: u64, height: &str, fault: &str, workload: &str) -> String {
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let output = child.wait_with_output().unwrap();
-            panic!(
-                "runner timed out; rerun with `{command}`: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            child.wait().unwrap();
+            let stderr = read_output(&mut stderr);
+            panic!("runner timed out; rerun with `{command}`: {stderr}");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let output = child.wait_with_output().unwrap();
+    let status = child.wait().unwrap();
+    let stdout = read_output(&mut stdout);
+    let stderr = read_output(&mut stderr);
     assert!(
-        output.status.success(),
-        "runner failed; rerun with `{command}`: {}",
-        String::from_utf8_lossy(&output.stderr)
+        status.success(),
+        "runner failed; rerun with `{command}`: {stderr}"
     );
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains(&format!(
+        stdout.contains(&format!(
             "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
         )),
         "runner output missing success marker; rerun with `{command}`: {}",
-        String::from_utf8_lossy(&output.stdout)
+        stdout
     );
-    String::from_utf8(output.stdout).unwrap()
+    stdout
+}
+
+fn read_output(file: &mut std::fs::File) -> String {
+    file.rewind().unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
 }

@@ -20,6 +20,13 @@ GRCOV_EXCL_STOP  = ^\s*\)(;)?$$
 GRCOV_EXCL_LINE = \s*(((log|ckg_logger)::)?(trace|debug|info|warn|error)|(debug_)?assert(_eq|_ne|_error_eq))!\(.*\)(;)?$$
 
 ##@ Testing
+.PHONY: test-dst-p2p
+test-dst-p2p: ## Run P2P deterministic simulation tests
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil:: -- --test-threads=1
+	cargo test -p ckb-sync --lib relayer::tests::turmoil:: -- --test-threads=1
+	cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil:: -- --test-threads=1
+	cargo test -p ckb-dst --test runner standalone_runner_exercises_p2p_scenarios
+
 .PHONY: doc-test
 doc-test: ## Run doc tests
 	cargo test --all --doc

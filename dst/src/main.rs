@@ -1861,6 +1861,7 @@ fn main() -> Result<()> {
             "fork-epoch-indexer",
             "fork-rich-indexer",
             "multi-peer",
+            "multi-peer-hold",
             "reconnect",
             "message-reconnect",
             "dial-failure",
@@ -2082,7 +2083,12 @@ fn main() -> Result<()> {
     let dial_failed = Arc::new(AtomicBool::new(false));
     let fault_done = Arc::new(AtomicBool::new(!matches!(
         fault.as_str(),
-        "hold-connected" | "hold-block" | "multi-peer" | "reconnect" | "message-reconnect"
+        "hold-connected"
+            | "hold-block"
+            | "multi-peer"
+            | "multi-peer-hold"
+            | "reconnect"
+            | "message-reconnect"
     )));
     let leader_network = Arc::new(Mutex::new(None));
     let follower_network = Arc::new(Mutex::new(None));
@@ -2151,7 +2157,7 @@ fn main() -> Result<()> {
     let backup_identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([3; 32])
         .map_err(|e| anyhow::anyhow!("backup identity: {e}"))?
         .peer_id();
-    let rpc_expected_peer = if fault == "multi-peer" {
+    let rpc_expected_peer = if matches!(fault.as_str(), "multi-peer" | "multi-peer-hold") {
         &backup_identity
     } else {
         &identity
@@ -2233,7 +2239,7 @@ fn main() -> Result<()> {
         reject_first: fault == "mine-reject",
         reject_future: fault == "mine-future",
     };
-    let backup = if fault == "multi-peer" {
+    let backup = if matches!(fault.as_str(), "multi-peer" | "multi-peer-hold") {
         let mut backup = leader.clone();
         backup.node_key = 3;
         backup.scope = Arc::clone(&backup_scope);
@@ -2541,7 +2547,8 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
-    if fault == "multi-peer" {
+    if matches!(fault.as_str(), "multi-peer" | "multi-peer-hold") {
+        let hold_primary = fault == "multi-peer-hold";
         let follower_network = Arc::clone(&follower_network);
         let leader_network = Arc::clone(&leader_network);
         let block_primary = Arc::clone(&block_primary);
@@ -2586,7 +2593,14 @@ fn main() -> Result<()> {
             let peer = state
                 .with_peer_registry(|registry| registry.peers().keys().next().copied())
                 .expect("primary connection");
+            if hold_primary {
+                turmoil::hold("leader", "follower");
+            }
             control.disconnect(peer).await?;
+            if hold_primary {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                turmoil::release("leader", "follower");
+            }
             loop {
                 let failed_over =
                     follower_network

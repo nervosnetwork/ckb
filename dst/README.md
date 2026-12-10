@@ -16,7 +16,21 @@ replay. The existing RPC, mining, indexer and storage scenarios remain useful
 integration experiments, but comprehensive coverage of those subsystems is not
 a completion criterion for the P2P goal.
 
+The P2P suite covers encrypted Tentacle sessions and protocol negotiation,
+Identify and Ping deadlines, Discovery address exchange, Sync and Relay,
+block and transaction retries, peer failover, and connection recovery. Tests
+exercise both individual protocol handlers with a simulated context and real
+Tentacle services over Turmoil TCP. The former do not test Tentacle framing or
+backpressure. Seed and selected-trace checks cover the recorded outcomes only.
+
 ## Running scenarios
+
+Run `make test-dst-p2p` for the network protocol tests, Sync/Relay tests and
+standalone P2P scenarios. Set `CKB_DST_SEEDS=1,2,3` to select seeds for the
+configurable Sync/Relay and standalone scenarios; some protocol tests use fixed
+seeds. The extended standalone scenarios remain in a separate test;
+`cargo test -p ckb-dst` runs both. The protocol-level tests and their limits are
+described in `sync/src/relayer/tests/turmoil.md`.
 
 Run `cargo run -p ckb-dst -- 7 3` to synchronize a three-block fixture between
 two nodes over Turmoil TCP. The arguments are the seed and the fixture height
@@ -102,6 +116,8 @@ reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove
 the primary connection and suppress its redial, then complete the workload
 with the backup peer. With `relay`, the transaction is submitted after failover.
+`multi-peer-hold` also holds the primary link while the connection is removed,
+then releases it before requiring failover and transaction relay to complete.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes. Both reconnect scenarios
 require a different session ID with Identify and Sync connected before the
