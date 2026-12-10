@@ -1,4 +1,4 @@
-//! Record and replay a single controlled Sync/Relay protocol session.
+//! Record and replay controlled Sync/Relay protocol sessions.
 //!
 //! This tests handler inputs and outputs, not Tentacle framing or real sockets.
 
@@ -12,14 +12,32 @@ struct ReplayCase {
     epoch_ms: u64,
     fixture: String,
     scenario: String,
+    #[serde(default = "default_sync_timers")]
+    sync_timers: bool,
     actions: Vec<ReplayAction>,
 }
 
+fn default_sync_timers() -> bool {
+    true
+}
+
 fn replay_case(case: ReplayCase) -> Result<(), String> {
+    let valid_fixture = matches!(
+        (
+            case.fixture.as_str(),
+            case.scenario.as_str(),
+            case.sync_timers
+        ),
+        ("single-peer-sync-relay-v1", "initial-link-hold", true)
+            | (
+                "multi-peer-sync-relay-v1",
+                "disconnect-before-announcement",
+                false
+            )
+    );
     if case.version != 1
         || case.epoch_ms != REPLAY_EPOCH_MS
-        || case.fixture != "single-peer-sync-relay-v1"
-        || case.scenario != "initial-link-hold"
+        || !valid_fixture
         || case.actions.is_empty()
     {
         return Err("unsupported or empty replay case".into());
@@ -30,6 +48,9 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
         .any(|pair| pair[0].at_ns() > pair[1].at_ns())
     {
         return Err("replay times are not monotonic".into());
+    }
+    if !matches!(case.actions.first(), Some(ReplayAction::Connected { .. })) {
+        return Err("invalid replay action order: missing initial connection".into());
     }
 
     let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
@@ -76,15 +97,16 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
             let relay_protocol: Arc<dyn CKBProtocolContext + Sync> =
                 Arc::clone(&relay_context) as _;
             relayer.init(Arc::clone(&relay_protocol)).await;
-            sync.init(Arc::clone(&sync_protocol)).await;
+            if case.sync_timers {
+                sync.init(Arc::clone(&sync_protocol)).await;
+            }
             let mut timers = SimulationTimers::default();
             timers.update(&relay_context);
             timers.update(&sync_context);
-            let peer = PeerIndex::from(0);
             let expected_hash = ckb_types::core::TransactionBuilder::default()
                 .build()
                 .hash();
-            let mut connected = false;
+            let mut connected = std::collections::HashSet::new();
             let mut accepted = false;
             let start = tokio::time::Instant::now()
                 .checked_sub(turmoil::elapsed())
@@ -107,21 +129,23 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         peer: recorded_peer,
                         version,
                         ..
-                    } if !connected && !accepted && recorded_peer == peer.value() => {
+                    } if !accepted && !connected.contains(&PeerIndex::from(recorded_peer)) => {
+                        let peer = PeerIndex::from(recorded_peer);
                         sync_context.add_peer(simulated_peer(peer));
                         sync.connected(Arc::clone(&sync_protocol), peer, &version)
                             .await;
                         relayer
                             .connected(Arc::clone(&relay_protocol), peer, &version)
                             .await;
-                        connected = true;
+                        connected.insert(peer);
                     }
                     ReplayAction::Incoming {
                         protocol,
                         peer: recorded_peer,
                         bytes,
                         ..
-                    } if connected && !accepted && recorded_peer == peer.value() => {
+                    } if !accepted && connected.contains(&PeerIndex::from(recorded_peer)) => {
+                        let peer = PeerIndex::from(recorded_peer);
                         let id = ProtocolId::new(protocol);
                         if id == SupportProtocols::Sync.protocol_id() {
                             sync.received(Arc::clone(&sync_protocol), peer, bytes.into())
@@ -136,7 +160,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     }
                     ReplayAction::Timer {
                         protocol, token, ..
-                    } if connected && !accepted => {
+                    } if !accepted => {
                         let id = ProtocolId::new(protocol);
                         let due = timers.pop_due();
                         if due != Some((id, token)) {
@@ -161,7 +185,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         peer: destination,
                         bytes,
                         ..
-                    } if connected && !accepted => {
+                    } if !accepted => {
                         let (actual_protocol, actual_peer, actual_bytes) =
                             tokio::time::timeout(Duration::from_secs(1), outgoing.recv())
                                 .await
@@ -180,7 +204,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         sync_context.take_sent_messages();
                         relay_context.take_sent_messages();
                     }
-                    ReplayAction::Accepted { tx_hash, .. } if connected && !accepted => {
+                    ReplayAction::Accepted { tx_hash, .. } if !connected.is_empty() && !accepted => {
                         if tx_hash != expected_hash.as_slice()
                             || !relayer.shared().state().already_known_tx(&expected_hash)
                             || relayer
@@ -199,17 +223,19 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     ReplayAction::Disconnected {
                         peer: recorded_peer,
                         ..
-                    } if connected && accepted && recorded_peer == peer.value() => {
+                    } if connected.contains(&PeerIndex::from(recorded_peer)) => {
+                        let peer = PeerIndex::from(recorded_peer);
                         relayer
                             .disconnected(Arc::clone(&relay_protocol), peer)
                             .await;
                         sync.disconnected(Arc::clone(&sync_protocol), peer).await;
-                        connected = false;
+                        sync_context.remove_peer(peer);
+                        connected.remove(&peer);
                     }
                     _ => return Err(std::io::Error::other(format!("action {index}: invalid replay action order"))),
                 }
             }
-            if connected || !accepted || outgoing.try_recv().is_ok() {
+            if !connected.is_empty() || !accepted || outgoing.try_recv().is_ok() {
                 return Err(std::io::Error::other(
                     "replay ended with incomplete or unexpected state",
                 ));
@@ -242,7 +268,19 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             .parse()
             .unwrap();
         let actions = Arc::new(Mutex::new(Vec::new()));
-        run_relay_with_recording(seed, true, true, Some(Arc::clone(&actions)));
+        let scenario =
+            std::env::var("CKB_DST_REPLAY_SCENARIO").unwrap_or_else(|_| "initial-link-hold".into());
+        let (fixture, sync_timers) = match scenario.as_str() {
+            "initial-link-hold" => {
+                run_relay_with_recording(seed, true, true, false, Some(Arc::clone(&actions)));
+                ("single-peer-sync-relay-v1", true)
+            }
+            "disconnect-before-announcement" => {
+                run_relay_with_recording(seed, false, false, true, Some(Arc::clone(&actions)));
+                ("multi-peer-sync-relay-v1", false)
+            }
+            _ => panic!("unknown replay scenario: {scenario}"),
+        };
         let actions = Arc::try_unwrap(actions).unwrap().into_inner().unwrap();
         std::fs::write(
             path,
@@ -250,8 +288,9 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 version: 1,
                 seed,
                 epoch_ms: REPLAY_EPOCH_MS,
-                fixture: "single-peer-sync-relay-v1".into(),
-                scenario: "initial-link-hold".into(),
+                fixture: fixture.into(),
+                scenario,
+                sync_timers,
                 actions,
             })
             .unwrap(),
@@ -266,7 +305,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
-    let child = |mode: &str, seed: u64| {
+    let child = |mode: &str, seed: u64, scenario: &str| {
         use std::io::{Read, Seek};
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
@@ -274,6 +313,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             .args(["--exact", "relayer::tests::turmoil::replay::recorded_sync_relay_session_replays_in_new_process", "--nocapture"])
             .env(mode, &path)
             .env("CKB_DST_REPLAY_SEED", seed.to_string())
+            .env("CKB_DST_REPLAY_SCENARIO", scenario)
             .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
@@ -303,58 +343,112 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             stderr: err,
         }
     };
-    for seed in [7, 19] {
-        for mode in [RECORD, REPLAY] {
-            let output = child(mode, seed);
+    for scenario in ["initial-link-hold", "disconnect-before-announcement"] {
+        for seed in [7, 19] {
+            for mode in [RECORD, REPLAY] {
+                let output = child(mode, seed, scenario);
+                assert!(
+                    output.status.success(),
+                    "{mode}, seed {seed}:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let original: ReplayCase =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if scenario == "disconnect-before-announcement" {
+                let connected: Vec<_> = original
+                    .actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        ReplayAction::Connected { peer, .. } => Some(*peer),
+                        _ => None,
+                    })
+                    .collect();
+                let disconnected = original
+                    .actions
+                    .iter()
+                    .position(|action| matches!(action, ReplayAction::Disconnected { peer: 0, .. }))
+                    .unwrap();
+                let incoming = original
+                    .actions
+                    .iter()
+                    .position(|action| matches!(action, ReplayAction::Incoming { .. }))
+                    .unwrap();
+                assert_eq!(connected, [0, 1]);
+                assert!(disconnected < incoming);
+                assert!(
+                    original
+                        .actions
+                        .iter()
+                        .any(|action| matches!(action, ReplayAction::Outgoing { peer: 1, .. }))
+                );
+            }
+            if scenario == "disconnect-before-announcement" {
+                let mut case = original.clone();
+                let peer = case
+                    .actions
+                    .iter_mut()
+                    .find_map(|action| match action {
+                        ReplayAction::Incoming { peer, .. } => Some(peer),
+                        _ => None,
+                    })
+                    .expect("recorded incoming message");
+                *peer = 0;
+                std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+                let output = child(REPLAY, seed, scenario);
+                assert!(
+                    !output.status.success(),
+                    "input from disconnected peer must fail replay"
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("invalid replay action order")
+                );
+            }
+            let mut case = original.clone();
+            let bytes = case
+                .actions
+                .iter_mut()
+                .find_map(|action| match action {
+                    ReplayAction::Outgoing { bytes, .. } if !bytes.is_empty() => Some(bytes),
+                    _ => None,
+                })
+                .expect("recorded outgoing message");
+            bytes[0] ^= 1;
+            std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+            let output = child(REPLAY, seed, scenario);
+            assert!(!output.status.success(), "altered output must fail replay");
             assert!(
-                output.status.success(),
-                "{mode}, seed {seed}:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
+                    .contains("outgoing message differs from recording")
+            );
+            let mut case = original.clone();
+            let token = case
+                .actions
+                .iter_mut()
+                .find_map(|action| match action {
+                    ReplayAction::Timer { token, .. } => Some(token),
+                    _ => None,
+                })
+                .expect("recorded timer");
+            *token ^= 1;
+            std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+            let output = child(REPLAY, seed, scenario);
+            assert!(!output.status.success(), "altered timer must fail replay");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("differs from next due"));
+
+            let mut case = original;
+            case.actions
+                .retain(|action| !matches!(action, ReplayAction::Connected { .. }));
+            std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
+            let output = child(REPLAY, seed, scenario);
+            assert!(
+                !output.status.success(),
+                "missing connection must fail replay"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("invalid replay action order")
             );
         }
-        let original: ReplayCase = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let mut case = original.clone();
-        let bytes = case
-            .actions
-            .iter_mut()
-            .find_map(|action| match action {
-                ReplayAction::Outgoing { bytes, .. } if !bytes.is_empty() => Some(bytes),
-                _ => None,
-            })
-            .expect("recorded outgoing message");
-        bytes[0] ^= 1;
-        std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-        let output = child(REPLAY, seed);
-        assert!(!output.status.success(), "altered output must fail replay");
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("outgoing message differs from recording")
-        );
-        let mut case = original.clone();
-        let token = case
-            .actions
-            .iter_mut()
-            .find_map(|action| match action {
-                ReplayAction::Timer { token, .. } => Some(token),
-                _ => None,
-            })
-            .expect("recorded timer");
-        *token ^= 1;
-        std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-        let output = child(REPLAY, seed);
-        assert!(!output.status.success(), "altered timer must fail replay");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("differs from next due"));
-
-        let mut case = original;
-        case.actions
-            .retain(|action| !matches!(action, ReplayAction::Connected { .. }));
-        std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-        let output = child(REPLAY, seed);
-        assert!(
-            !output.status.success(),
-            "missing connection must fail replay"
-        );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid replay action order"));
     }
 }

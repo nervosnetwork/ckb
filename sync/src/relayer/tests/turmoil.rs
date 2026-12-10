@@ -1249,15 +1249,17 @@ fn sync_and_relay_node_replays_across_processes() {
 }
 
 fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, String)> {
-    run_relay_with_recording(seed, hold_network, drive_sync, None)
+    run_relay_with_recording(seed, hold_network, drive_sync, false, None)
 }
 
 fn run_relay_with_recording(
     seed: u64,
     hold_network: bool,
     drive_sync: bool,
+    disconnect_first: bool,
     script: Option<Arc<Mutex<Vec<ReplayAction>>>>,
 ) -> Vec<(Duration, String)> {
+    assert!(!disconnect_first || !drive_sync);
     let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
     let consensus = fixture_relayer.shared().consensus().clone();
     let network = super::helper::dummy_network(fixture_relayer.shared().shared());
@@ -1363,12 +1365,24 @@ fn run_relay_with_recording(
                 }
             }
         });
-        let peer = PeerIndex::from(0);
+        let mut peer = PeerIndex::from(0);
         assert!(!relayer.shared().active_chain().is_initial_block_download());
         sync_context.add_peer(simulated_peer(peer));
         record_replay_action(&receiver_script, || ReplayAction::Connected { at_ns: replay_now_ns(), peer: peer.value(), version: "3".into() });
         sync.connected(Arc::clone(&sync_context) as _, peer, "3").await;
         relayer.connected(Arc::clone(&protocol), peer, "3").await;
+        if disconnect_first {
+            let second = PeerIndex::from(1);
+            sync_context.add_peer(simulated_peer(second));
+            record_replay_action(&receiver_script, || ReplayAction::Connected { at_ns: replay_now_ns(), peer: second.value(), version: "3".into() });
+            sync.connected(Arc::clone(&sync_context) as _, second, "3").await;
+            relayer.connected(Arc::clone(&protocol), second, "3").await;
+            record_replay_action(&receiver_script, || ReplayAction::Disconnected { at_ns: replay_now_ns(), peer: peer.value() });
+            relayer.disconnected(Arc::clone(&protocol), peer).await;
+            sync.disconnected(Arc::clone(&sync_context) as _, peer).await;
+            sync_context.remove_peer(peer);
+            peer = second;
+        }
         let mut announced = false;
         let mut ticks_before_announcement = 0;
         loop {

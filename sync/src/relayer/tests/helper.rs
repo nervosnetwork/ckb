@@ -454,6 +454,10 @@ impl MockProtocolContext {
     pub(crate) fn add_peer(&self, peer: Peer) {
         self.peers.lock().unwrap().insert(peer.session_id, peer);
     }
+
+    pub(crate) fn remove_peer(&self, peer: PeerIndex) {
+        self.peers.lock().unwrap().remove(&peer);
+    }
 }
 
 #[async_trait]
