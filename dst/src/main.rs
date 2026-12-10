@@ -17,20 +17,59 @@ use ckb_network::{
     socketaddr_to_multiaddr,
 };
 use ckb_reward_calculator::RewardCalculator;
-use ckb_shared::SharedBuilder;
+use ckb_shared::{Shared, SharedBuilder};
 use ckb_store::ChainStore;
 use ckb_sync::{Relayer, SyncShared, Synchronizer};
 use ckb_test_chain_utils::{always_success_cellbase, always_success_consensus};
 use ckb_types::{
     core::{
-        BlockBuilder, BlockView, Capacity, TransactionBuilder, TransactionView,
+        BlockBuilder, BlockView, Capacity, HeaderView, TransactionBuilder, TransactionView,
         cell::resolve_transaction,
     },
     packed,
     prelude::*,
 };
 
-fn fixture(height: u64) -> Result<(ckb_chain_spec::consensus::Consensus, Vec<BlockView>)> {
+fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockView> {
+    let snapshot = shared.snapshot();
+    let next = parent.number() + 1;
+    let epoch = snapshot
+        .consensus()
+        .next_epoch_ext(parent, &snapshot.borrow_as_data_loader())
+        .context("next epoch")?
+        .epoch();
+    let (_, reward) = RewardCalculator::new(snapshot.consensus(), snapshot.as_ref())
+        .block_reward_to_finalize(parent)?;
+    let cellbase = always_success_cellbase(next, reward.total, snapshot.consensus());
+    let resolved = resolve_transaction(
+        cellbase.clone(),
+        &mut HashSet::new(),
+        snapshot.as_ref(),
+        snapshot.as_ref(),
+    )?;
+    let dao = DaoCalculator::new(shared.consensus(), &snapshot.borrow_as_data_loader())
+        .dao_field([&resolved].into_iter(), parent)?;
+    let root = snapshot.chain_root_mmr(parent.number()).get_root()?;
+    Ok(BlockBuilder::default()
+        .parent_hash(parent.hash())
+        .number(next)
+        .timestamp(parent.timestamp() + step)
+        .epoch(epoch.number_with_fraction(next))
+        .compact_target(epoch.compact_target())
+        .dao(dao)
+        .transaction(cellbase)
+        .extension(Some(root.calc_mmr_hash().as_bytes().into()))
+        .build())
+}
+
+fn fixture(
+    height: u64,
+    fork: bool,
+) -> Result<(
+    ckb_chain_spec::consensus::Consensus,
+    Vec<BlockView>,
+    Vec<BlockView>,
+)> {
     let consensus = always_success_consensus();
     let (shared, mut pack) = SharedBuilder::with_temp_db()
         .consensus(consensus.clone())
@@ -39,36 +78,7 @@ fn fixture(height: u64) -> Result<(ckb_chain_spec::consensus::Consensus, Vec<Blo
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
     let mut blocks = Vec::new();
     for _ in 0..height {
-        let snapshot = shared.snapshot();
-        let parent = snapshot.tip_header();
-        let next = parent.number() + 1;
-        let epoch = snapshot
-            .consensus()
-            .next_epoch_ext(parent, &snapshot.borrow_as_data_loader())
-            .context("next epoch")?
-            .epoch();
-        let (_, reward) = RewardCalculator::new(snapshot.consensus(), snapshot.as_ref())
-            .block_reward_to_finalize(parent)?;
-        let cellbase = always_success_cellbase(next, reward.total, snapshot.consensus());
-        let resolved = resolve_transaction(
-            cellbase.clone(),
-            &mut HashSet::new(),
-            snapshot.as_ref(),
-            snapshot.as_ref(),
-        )?;
-        let dao = DaoCalculator::new(shared.consensus(), &snapshot.borrow_as_data_loader())
-            .dao_field([&resolved].into_iter(), parent)?;
-        let root = snapshot.chain_root_mmr(parent.number()).get_root()?;
-        let block = BlockBuilder::default()
-            .parent_hash(parent.hash())
-            .number(next)
-            .timestamp(parent.timestamp() + 1)
-            .epoch(epoch.number_with_fraction(next))
-            .compact_target(epoch.compact_target())
-            .dao(dao)
-            .transaction(cellbase)
-            .extension(Some(root.calc_mmr_hash().as_bytes().into()))
-            .build();
+        let block = make_block(&shared, shared.snapshot().tip_header(), 1)?;
         chain
             .chain_controller()
             .blocking_process_block_with_switch(
@@ -77,9 +87,16 @@ fn fixture(height: u64) -> Result<(ckb_chain_spec::consensus::Consensus, Vec<Blo
             )?;
         blocks.push(block);
     }
+    let follower_blocks = if fork {
+        let mut follower = blocks[..2].to_vec();
+        follower.push(make_block(&shared, &blocks[1].header(), 3)?);
+        follower
+    } else {
+        Vec::new()
+    };
     drop(pack);
     drop(chain);
-    Ok((consensus, blocks))
+    Ok((consensus, blocks, follower_blocks))
 }
 
 type NetworkHandle = Arc<Mutex<Option<(Arc<NetworkState>, ckb_network::ServiceAsyncControl)>>>;
@@ -411,6 +428,11 @@ async fn node(config: NodeConfig) -> Result<()> {
         })
         .await?;
     }
+    let starting_tip = if leader {
+        None
+    } else {
+        blocks.last().map(BlockView::hash)
+    };
     for block in blocks {
         let controller = controller.clone();
         tokio::task::spawn_blocking(move || {
@@ -420,6 +442,12 @@ async fn node(config: NodeConfig) -> Result<()> {
             )
         })
         .await??;
+    }
+    if let Some(fork_tip) = starting_tip {
+        ensure!(
+            fork_tip != target && shared.active_chain().tip_header().hash() == fork_tip,
+            "follower did not start on the intended fork"
+        );
     }
     if leader {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -529,21 +557,26 @@ fn main() -> Result<()> {
             "hold",
             "hold-connected",
             "hold-block",
+            "fork",
             "reconnect",
             "dial-failure"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, reconnect or dial-failure"
+        "fault must be none, hold, hold-connected, hold-block, fork, reconnect or dial-failure"
     );
     ensure!(
         height > 0 && height <= 100,
         "height must be between 1 and 100"
     );
     ensure!(
-        args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|reconnect|dial-failure] [sync|relay]"
+        fault != "fork" || height >= 4,
+        "fork workload requires height >= 4"
     );
-    let (consensus, blocks) = fixture(height)?;
+    ensure!(
+        args.next().is_none(),
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|reconnect|dial-failure] [sync|relay]"
+    );
+    let (consensus, blocks, follower_blocks) = fixture(height, fault == "fork")?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
     let transaction = if workload == "relay" {
@@ -633,7 +666,7 @@ fn main() -> Result<()> {
     };
     let follower = NodeConfig {
         consensus,
-        blocks: vec![],
+        blocks: follower_blocks,
         target,
         leader: false,
         transaction,

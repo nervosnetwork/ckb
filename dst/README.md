@@ -10,6 +10,8 @@ the relay workload is submitted only after the link is released.
 Use `hold-block` to hold an in-flight block response past the download timeout;
 the runner requires the block request timestamp to advance before releasing the
 link and completing synchronization.
+Use `fork` to start the follower on a shorter divergent chain and require it to
+reorganize to the source chain. This mode requires height at least 4.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes.
 Use `dial-failure` to fail the first outbound attempt and require a later retry
