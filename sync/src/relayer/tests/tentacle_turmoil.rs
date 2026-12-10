@@ -598,10 +598,12 @@ fn run_pair(
         run_node(socket, follower).await?;
         Ok(())
     });
-    let result = ckb_systemtime::with_simulation_clock(
-        || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
-        || sim.run(),
-    );
+    let result = ckb_network::with_simulation_seed(seed, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+    });
     if result.is_err() {
         for (name, weak) in [("leader", &weak_leader), ("follower", &weak_follower)] {
             if let Some(shared) = weak

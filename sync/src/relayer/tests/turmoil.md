@@ -68,6 +68,9 @@ an incomplete peer with virtual time. The Sync/Relay fixture uses fixed test-onl
 node identity keys. Discovery selection, handshake randomness, chain threads and
 storage are not controlled by the simulation seed, so this is not whole-node
 deterministic replay.
+The peer-store address shuffle uses the scoped simulation seed on the simulated
+thread. Other random choices, hash iteration order and real OS threads remain
+uncontrolled; `StdRng` also does not promise replay across dependency versions.
 Turmoil 0.7.2 drops TCP segments during `partition` without retransmission;
 after repair, subsequent segments can remain blocked behind the missing sequence.
 `turmoil_partition_does_not_retransmit_tcp_data` demonstrates this directly.

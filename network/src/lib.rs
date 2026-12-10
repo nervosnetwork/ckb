@@ -65,6 +65,62 @@ fn monotonic_now() -> ckb_systemtime::Instant {
     ckb_systemtime::Instant::now()
 }
 
+#[cfg(feature = "simulation")]
+thread_local! {
+    static SIMULATION_RNG: std::cell::RefCell<Option<rand::rngs::StdRng>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Scope seeded, non-cryptographic randomness to the current simulation thread.
+#[cfg(feature = "simulation")]
+pub fn with_simulation_seed<T>(seed: u64, run: impl FnOnce() -> T) -> T {
+    use rand::SeedableRng;
+    struct Restore(Option<rand::rngs::StdRng>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SIMULATION_RNG.with_borrow_mut(|rng| *rng = self.0.take());
+        }
+    }
+    let previous =
+        SIMULATION_RNG.with_borrow_mut(|rng| rng.replace(rand::rngs::StdRng::seed_from_u64(seed)));
+    let _restore = Restore(previous);
+    run()
+}
+
+fn random_index(range: std::ops::Range<usize>) -> usize {
+    use rand::Rng;
+    #[cfg(feature = "simulation")]
+    if let Some(value) =
+        SIMULATION_RNG.with_borrow_mut(|rng| rng.as_mut().map(|rng| rng.gen_range(range.clone())))
+    {
+        return value;
+    }
+    rand::thread_rng().gen_range(range)
+}
+
+#[cfg(all(test, feature = "simulation"))]
+mod simulation_rng_tests {
+    use super::{random_index, with_simulation_seed};
+
+    #[test]
+    fn seeded_choices_repeat_and_nested_scope_restores_after_panic() {
+        let choices = |seed| {
+            with_simulation_seed(seed, || {
+                (0..16).map(|_| random_index(0..1000)).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(choices(7), choices(7));
+        assert_ne!(choices(7), choices(19));
+        let expected = with_simulation_seed(7, || (random_index(0..1000), random_index(0..1000)));
+        let actual = with_simulation_seed(7, || {
+            let first = random_index(0..1000);
+            let _ =
+                std::panic::catch_unwind(|| with_simulation_seed(19, || panic!("restore seed")));
+            (first, random_index(0..1000))
+        });
+        assert_eq!(actual, expected);
+    }
+}
+
 /// Protocol version used by network protocol open
 pub type ProtocolVersion = String;
 
