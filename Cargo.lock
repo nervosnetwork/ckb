@@ -1738,6 +1738,7 @@ dependencies = [
  "ckb-dao-utils",
  "ckb-error",
  "ckb-hash",
+ "ckb-jsonrpc-types",
  "ckb-light-client-protocol-server",
  "ckb-logger",
  "ckb-logger-service",

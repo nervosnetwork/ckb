@@ -59,6 +59,10 @@ work runs on a real blocking thread, outside deterministic scheduling. The
 scenario then adds blocks after registering the watcher and waits for the builder
 to store the tip filter. On the simulation host, the watcher runs synchronous
 filter building inline; production keeps its normal `block_in_place` behavior.
+Both nodes also start the real transaction-pool block assembler; the source's
+template is checked against its current chain tip after adding blocks. The
+blocking template request runs on a real thread, while synchronous assembler
+computations on the simulated host run inline.
 Another case disconnects before the follower reaches the tip, reconnects the same
 running services, and waits for the follower to synchronize and receive a
 transaction submitted after both replacement sessions open. The harness initiates

@@ -238,7 +238,23 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             .consensus(consensus)
             .async_handle(handle)
     };
-    let (shared, mut pack) = builder.build().unwrap();
+    let assembler = ckb_app_config::BlockAssemblerConfig {
+        code_hash: Default::default(),
+        args: Default::default(),
+        hash_type: ckb_jsonrpc_types::ScriptHashType::Data,
+        message: Default::default(),
+        use_binary_version_as_message_prefix: false,
+        binary_version: "DST".into(),
+        update_interval_millis: 100,
+        notify: vec![],
+        notify_scripts: vec![],
+        notify_timeout_millis: 800,
+        notify_auth_token: None,
+    };
+    let (shared, mut pack) = builder
+        .block_assembler_config(Some(assembler))
+        .build()
+        .unwrap();
     if let Some(tip) = initial_tip {
         assert_eq!(shared.snapshot().tip_header().hash(), tip);
     }
@@ -397,6 +413,27 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
     if leader {
         tokio::time::timeout(Duration::from_secs(30), async {
             while shared.store().get_block_filter(&target_tip).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        let expected_parent: ckb_types::H256 = target_tip.unpack();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let controller = shared.shared().tx_pool_controller().clone();
+                let template = tokio::task::spawn_blocking(move || {
+                    controller.get_block_template(None, None, None)
+                })
+                .await
+                .unwrap();
+                if template
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|template| template.parent_hash == expected_parent)
+                {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
