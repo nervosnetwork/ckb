@@ -1,4 +1,4 @@
-use super::helper::{MockProtocolContext, TimerUpdate, build_chain};
+use super::helper::{MockProtocolContext, TimerUpdate, build_chain, build_chain_at};
 use crate::relayer::ASK_FOR_TXS_TOKEN;
 use ckb_network::{
     CKBProtocolContext, CKBProtocolHandler, PeerIndex, ProtocolId, SupportProtocols,
@@ -484,24 +484,24 @@ fn relay_resumes_after_simulated_network_delay() {
     assert!(
         trace
             .iter()
-            .any(|(_, event)| *event == "announcement delayed")
+            .any(|(_, event)| event == "announcement delayed")
     );
-    assert!(trace.iter().any(|(_, event)| *event == "request received"));
+    assert!(trace.iter().any(|(_, event)| event == "request received"));
 }
 
 #[test]
 fn sync_and_relay_timers_share_one_simulated_node() {
     let trace = run_relay(7, false, true);
-    assert!(trace.iter().any(|(_, event)| *event == "sync request sent"));
+    assert!(trace.iter().any(|(_, event)| event == "sync request sent"));
     assert!(
         trace
             .iter()
-            .any(|(_, event)| *event == "sync response received")
+            .any(|(_, event)| event == "sync response received")
     );
     assert!(
         trace
             .iter()
-            .any(|(_, event)| *event == "transaction accepted")
+            .any(|(_, event)| event == "transaction accepted")
     );
 }
 
@@ -1184,8 +1184,9 @@ fn sync_and_relay_node_replays_across_processes() {
     }
 }
 
-fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, &'static str)> {
-    let (_fixture_chain, fixture_relayer, _) = build_chain(0);
+fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, String)> {
+    const EPOCH_MS: u64 = 1_700_000_000_000;
+    let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, EPOCH_MS);
     let consensus = fixture_relayer.shared().consensus().clone();
     let network = super::helper::dummy_network(fixture_relayer.shared().shared());
     let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
@@ -1234,7 +1235,10 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
     // runtime so shutdown does not block tasks that still hold its controller.
     let chain_scope = Arc::new(Mutex::new(None));
     let receiver_chain_scope = Arc::clone(&chain_scope);
-    let mut sim = turmoil::Builder::new().rng_seed(seed).build();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(EPOCH_MS))
+        .build();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let receiver_trace = Arc::clone(&trace);
     let sender_trace = Arc::clone(&trace);
@@ -1298,18 +1302,19 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
                 biased;
                 frame = incoming.recv() => {
                     let (id, bytes) = frame.expect("reader stopped")?;
+                    receiver_trace.lock().unwrap().push((turmoil::elapsed(), format!("incoming protocol={id:?} len={} hash={:?}", bytes.len(), ckb_hash::blake2b_256(&bytes))));
                     if id == SupportProtocols::Sync.protocol_id() {
                         sync.received(Arc::clone(&sync_context) as _, peer, bytes.into()).await;
-                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "sync response received"));
+                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "sync response received".into()));
                         continue;
                     }
                     assert_eq!(id, SupportProtocols::RelayV3.protocol_id());
                     if !announced {
                         if hold_network {
                             assert!(ticks_before_announcement > 0);
-                            receiver_trace.lock().unwrap().push((turmoil::elapsed(), "announcement delayed"));
+                            receiver_trace.lock().unwrap().push((turmoil::elapsed(), "announcement delayed".into()));
                         }
-                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "announcement received"));
+                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "announcement received".into()));
                         announced = true;
                     }
                     relayer.received(Arc::clone(&protocol), peer, bytes.into()).await;
@@ -1321,6 +1326,7 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
                 }
                 _ = tokio::time::sleep_until(timers.next_deadline().expect("Relay timers")) => {
                     let (id, token) = timers.pop_due().expect("due Relay timer");
+                    receiver_trace.lock().unwrap().push((turmoil::elapsed(), format!("timer protocol={id:?} token={token}")));
                     if id == SupportProtocols::Sync.protocol_id() {
                         sync.notify(Arc::clone(&sync_context) as _, token).await;
                         timers.schedule((id, token));
@@ -1339,14 +1345,15 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
                 message = outgoing.recv() => {
                     let (id, destination, bytes) = message.expect("outbound closed");
                     assert_eq!(destination, peer);
+                    receiver_trace.lock().unwrap().push((turmoil::elapsed(), format!("outgoing protocol={id:?} peer={destination:?} len={} hash={:?}", bytes.len(), ckb_hash::blake2b_256(&bytes))));
                     if id == SupportProtocols::Sync.protocol_id() {
                         sync_context.take_sent_messages();
-                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "sync request sent"));
+                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "sync request sent".into()));
                     } else {
                         assert_eq!(id, SupportProtocols::RelayV3.protocol_id());
                         let sent = context.take_sent_messages();
                         assert_eq!(sent.len(), 1);
-                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "request sent"));
+                        receiver_trace.lock().unwrap().push((turmoil::elapsed(), "request sent".into()));
                     }
                     write_frame(&mut writer, id, &bytes).await?;
                 }
@@ -1359,7 +1366,7 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
         receiver_trace
             .lock()
             .unwrap()
-            .push((turmoil::elapsed(), "transaction accepted"));
+            .push((turmoil::elapsed(), "transaction accepted".into()));
         Ok(())
     });
     sim.client("sender", async move {
@@ -1398,7 +1405,7 @@ fn run_relay(seed: u64, hold_network: bool, drive_sync: bool) -> Vec<(Duration, 
         sender_trace
             .lock()
             .unwrap()
-            .push((turmoil::elapsed(), "request received"));
+            .push((turmoil::elapsed(), "request received".into()));
         write_frame(
             &mut socket,
             SupportProtocols::RelayV3.protocol_id(),

@@ -4,7 +4,9 @@ Run the focused tests with `cargo test -p ckb-sync --lib relayer::tests::turmoil
 The scenarios exercise the real Relay and Sync handlers over Turmoil TCP, including
 transaction announcements, requests and replies, held links, and a three-block
 exchange between independent Sync states. Two tests compare selected event traces
-from fresh processes with the same seed.
+from fresh processes with the same seed, including timer firings and hashes of
+inbound and outbound protocol messages. Their genesis timestamp and simulated
+epoch are fixed so the block locator is comparable across processes.
 
 The Relay retry and GetHeaders dedup scenarios enable a node clock backed
 by the current Tokio runtime. Advancing Turmoil time drives the unknown-transaction
