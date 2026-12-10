@@ -979,6 +979,7 @@ dependencies = [
  "ckb-chain-spec",
  "ckb-constant",
  "ckb-dao",
+ "ckb-jsonrpc-types",
  "ckb-light-client-protocol-server",
  "ckb-network",
  "ckb-reward-calculator",

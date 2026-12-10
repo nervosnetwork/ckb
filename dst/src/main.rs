@@ -260,9 +260,23 @@ async fn node(config: NodeConfig) -> Result<()> {
         scope,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+    let assembler = ckb_app_config::BlockAssemblerConfig {
+        code_hash: Default::default(),
+        args: Default::default(),
+        hash_type: ckb_jsonrpc_types::ScriptHashType::Data,
+        message: Default::default(),
+        use_binary_version_as_message_prefix: false,
+        binary_version: "DST".into(),
+        update_interval_millis: 100,
+        notify: vec![],
+        notify_scripts: vec![],
+        notify_timeout_millis: 800,
+        notify_auth_token: None,
+    };
     let (shared, mut pack) = SharedBuilder::with_temp_db()
         .consensus(consensus)
         .async_handle(handle)
+        .block_assembler_config(Some(assembler))
         .build()
         .map_err(|e| anyhow::anyhow!("shared initialization: {e:?}"))?;
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
@@ -410,6 +424,26 @@ async fn node(config: NodeConfig) -> Result<()> {
     if leader {
         tokio::time::timeout(Duration::from_secs(30), async {
             while shared.store().get_block_filter(&target).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let expected_parent: ckb_types::H256 = target.unpack();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let controller = shared.shared().tx_pool_controller().clone();
+                let template = tokio::task::spawn_blocking(move || {
+                    controller.get_block_template(None, None, None)
+                })
+                .await
+                .unwrap();
+                if template
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|template| template.parent_hash == expected_parent)
+                {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
