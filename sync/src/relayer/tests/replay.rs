@@ -286,6 +286,25 @@ fn pinned_multi_peer_disconnect_case_replays() {
 }
 
 #[test]
+fn pinned_send_failure_retry_case_replays() {
+    let case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-failed-send-seed7.json"))
+            .expect("valid pinned send failure replay case");
+    assert_eq!(case.scenario, "failed-send-retry");
+    assert!(
+        case.actions
+            .iter()
+            .any(|action| matches!(action, ReplayAction::FailedSend { peer: 0, .. }))
+    );
+    assert!(
+        case.actions
+            .iter()
+            .any(|action| matches!(action, ReplayAction::Outgoing { peer: 1, .. }))
+    );
+    replay_case(case).expect("pinned send failure retry case replay");
+}
+
+#[test]
 fn recorded_sync_relay_session_replays_in_new_process() {
     const RECORD: &str = "CKB_DST_RECORD_CASE";
     const REPLAY: &str = "CKB_DST_REPLAY_CASE";
