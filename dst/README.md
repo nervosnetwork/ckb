@@ -1,5 +1,23 @@
 # CKB simulation runner
 
+## Goal and scope
+
+The goal of this experiment is deterministic simulation testing of CKB's P2P
+behavior: peer connections and protocol lifecycle, Sync and Relay messages,
+timeouts, retries, disconnections, reconnections and recovery under network
+faults. Chain and transaction services may be used to drive and check those
+paths; they do not imply full-node deterministic simulation.
+
+The first usable P2P baseline should exercise real protocol handlers and the
+Tentacle connection lifecycle, check both fault injection and recovery, support
+seed sweeps with actionable failure information, and document which clocks,
+randomness and scheduling remain uncontrolled. A seed alone does not guarantee
+replay. The existing RPC, mining, indexer and storage scenarios remain useful
+integration experiments, but comprehensive coverage of those subsystems is not
+a completion criterion for the P2P goal.
+
+## Running scenarios
+
 Run `cargo run -p ckb-dst -- 7 3` to synchronize a three-block fixture between
 two nodes over Turmoil TCP. The arguments are the seed and the fixture height
 (1–100). `cargo test -p ckb-dst` checks the executable in a separate process.
