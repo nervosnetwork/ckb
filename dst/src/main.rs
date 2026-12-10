@@ -277,6 +277,39 @@ fn fixture(
     Ok((consensus, blocks, follower_blocks))
 }
 
+fn recovery_fixture(
+    path: &std::path::Path,
+) -> Result<(
+    ckb_chain_spec::consensus::Consensus,
+    Vec<BlockView>,
+    Vec<BlockView>,
+)> {
+    let saved: Vec<ckb_jsonrpc_types::Block> = serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(!saved.is_empty(), "empty recovered chain");
+    let consensus = always_success_consensus();
+    let (shared, mut pack) = SharedBuilder::with_temp_db()
+        .consensus(consensus.clone())
+        .build()
+        .map_err(|error| anyhow::anyhow!("recovery fixture initialization: {error:?}"))?;
+    let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+    let mut blocks = Vec::with_capacity(saved.len() + 1);
+    for item in saved {
+        let packed: packed::Block = item.into();
+        let block = packed.into_view();
+        chain
+            .chain_controller()
+            .blocking_process_block_with_switch(
+                Arc::new(block.clone()),
+                ckb_verification_traits::Switch::DISABLE_ALL,
+            )?;
+        blocks.push(block);
+    }
+    blocks.push(make_block(&shared, shared.snapshot().tip_header(), 1)?);
+    drop(pack);
+    drop(chain);
+    Ok((consensus, blocks, Vec::new()))
+}
+
 type NetworkHandle = Arc<Mutex<Option<(Arc<NetworkState>, ckb_network::ServiceAsyncControl)>>>;
 type SyncHandle = Arc<Mutex<Option<Weak<SyncShared>>>>;
 
@@ -903,15 +936,28 @@ async fn node(config: NodeConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_restart_stage(
+struct RestartStage<'a> {
     seed: u64,
     height: u64,
-    workload: &str,
-    db: &std::path::Path,
+    workload: &'a str,
+    db: &'a std::path::Path,
     previous_height: Option<u64>,
-    crash_marker: Option<&std::path::Path>,
-    scenario: &str,
-) -> Result<()> {
+    crash_marker: Option<&'a std::path::Path>,
+    scenario: &'a str,
+    recovery_blocks: Option<&'a std::path::Path>,
+}
+
+fn run_restart_stage(stage: RestartStage<'_>) -> Result<()> {
+    let RestartStage {
+        seed,
+        height,
+        workload,
+        db,
+        previous_height,
+        crash_marker,
+        scenario,
+        recovery_blocks,
+    } = stage;
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
         .args([
@@ -932,6 +978,11 @@ fn run_restart_stage(
         command.env("CKB_DST_INTERNAL_CRASH_MARKER", marker);
     } else {
         command.env_remove("CKB_DST_INTERNAL_CRASH_MARKER");
+    }
+    if let Some(path) = recovery_blocks {
+        command.env("CKB_DST_RECOVERY_BLOCKS", path);
+    } else {
+        command.env_remove("CKB_DST_RECOVERY_BLOCKS");
     }
     let mut child = command.spawn()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -1012,15 +1063,35 @@ fn verify_mined_recovery(marker: &std::path::Path) -> Result<()> {
         transaction.hash() == tx_hash && block_hash == expected_tip.pack(),
         "recovered transaction has an unexpected block"
     );
+    let mut blocks = Vec::new();
+    for number in 1..=shared.snapshot().tip_header().number() {
+        let hash = shared
+            .store()
+            .get_block_hash(number)
+            .context("recovered block hash missing")?;
+        let block = shared
+            .store()
+            .get_block(&hash)
+            .context("recovered block missing")?;
+        blocks.push(ckb_jsonrpc_types::Block::from(block.data()));
+    }
+    let export =
+        std::env::var_os("CKB_DST_RECOVERY_EXPORT").context("missing recovery export path")?;
+    std::fs::write(export, serde_json::to_vec(&blocks)?)?;
     drop(pack);
     drop(shared);
     Ok(())
 }
 
-fn run_mined_recovery(db: &std::path::Path, marker: &std::path::Path) -> Result<()> {
+fn run_mined_recovery(
+    db: &std::path::Path,
+    marker: &std::path::Path,
+    export: &std::path::Path,
+) -> Result<()> {
     let mut child = std::process::Command::new(std::env::current_exe()?)
         .env("CKB_DST_INTERNAL_DB", db)
         .env("CKB_DST_VERIFY_MINED", marker)
+        .env("CKB_DST_RECOVERY_EXPORT", export)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -1117,41 +1188,61 @@ fn main() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("follower");
         let marker = dir.path().join("crash-checkpoint");
-        run_restart_stage(
+        run_restart_stage(RestartStage {
             seed,
             height,
-            &workload,
-            &db,
-            None,
-            (fault != "restart").then_some(marker.as_path()),
-            if fault == "mine-crash" {
+            workload: &workload,
+            db: &db,
+            previous_height: None,
+            crash_marker: (fault != "restart").then_some(marker.as_path()),
+            scenario: if fault == "mine-crash" {
                 "mine"
             } else {
                 "none"
             },
-        )?;
+            recovery_blocks: None,
+        })?;
         if fault == "mine-crash" {
-            run_mined_recovery(&db, &marker)?;
+            let export = dir.path().join("recovered-blocks.json");
+            run_mined_recovery(&db, &marker, &export)?;
+            let recovered: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(&export)?)?;
+            run_restart_stage(RestartStage {
+                seed: seed.wrapping_add(1),
+                height,
+                workload: "sync",
+                db: &db,
+                previous_height: Some(recovered.len() as u64),
+                crash_marker: None,
+                scenario: "none",
+                recovery_blocks: Some(&export),
+            })?;
             println!(
                 "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
             );
             return Ok(());
         }
-        run_restart_stage(
-            seed.wrapping_add(1),
-            height + 1,
-            &workload,
-            &db,
-            Some(height),
-            None,
-            "none",
-        )?;
+        run_restart_stage(RestartStage {
+            seed: seed.wrapping_add(1),
+            height: height + 1,
+            workload: &workload,
+            db: &db,
+            previous_height: Some(height),
+            crash_marker: None,
+            scenario: "none",
+            recovery_blocks: None,
+        })?;
         println!(
             "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
         );
         return Ok(());
     }
-    let (consensus, blocks, follower_blocks) = fixture(height, fault == "fork")?;
+    let (consensus, blocks, follower_blocks) =
+        if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
+            recovery_fixture(std::path::Path::new(&path))?
+        } else {
+            fixture(height, fault == "fork")?
+        };
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
     let target_fingerprint = format!("{target:#x}");

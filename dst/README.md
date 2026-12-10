@@ -34,8 +34,10 @@ submission is written, release it after two virtual seconds, and complete the
 relay and mining workload.
 Use `mine-crash` to kill the simulation process after the follower commits the
 transaction, then open the same database in a new process and check the saved
-tip and committed transaction. The recovery check does not restart networking
-or simulate power loss or disk failures.
+tip and committed transaction. A further simulation reopens that database,
+reconstructs a source from the recovered chain and syncs one additional block.
+The recovered blocks are exported as a fixture and inserted into the source
+with verification disabled. This does not simulate power loss or disk failures.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove
