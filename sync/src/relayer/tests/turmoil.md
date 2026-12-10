@@ -53,9 +53,10 @@ timeout before releasing the link. These timing scenarios use the inline block
 fetch adapter described below. A restart case instead uses the real block-download
 thread, checks that it exits when its queue closes, reopens a real RocksDB and
 continues synchronization; its thread scheduling and clock are not simulated.
-The filter client requests the genesis filter and checks its hash and bytes. The
-fixture inserts synthetic filter bytes directly into the database; it does not
-exercise filter construction.
+The filter client requests the genesis filter and checks its hash and bytes
+against data produced by the real block-filter builder. The builder's initial
+work runs on a real blocking thread, outside deterministic scheduling; this does
+not test building filters after new blocks arrive during the simulation.
 Another case disconnects before the follower reaches the tip, reconnects the same
 running services, and waits for the follower to synchronize and receive a
 transaction submitted after both replacement sessions open. The harness initiates

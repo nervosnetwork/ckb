@@ -35,6 +35,7 @@ struct LightClientProbe {
 struct FilterProbe {
     genesis: packed::Byte32,
     replies: Arc<AtomicUsize>,
+    expected: Arc<Mutex<Option<packed::Bytes>>>,
 }
 
 #[ckb_network::async_trait]
@@ -75,7 +76,10 @@ impl ckb_network::CKBProtocolHandler for FilterProbe {
             filters.block_hashes().get(0).unwrap().to_entity(),
             self.genesis
         );
-        assert_eq!(filters.filters().get(0).unwrap().raw_data(), b"dst-filter");
+        assert_eq!(
+            filters.filters().get(0).unwrap().to_entity(),
+            self.expected.lock().unwrap().clone().expect("built filter")
+        );
         self.replies.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -191,6 +195,7 @@ struct NodeConfig {
     time_messages: Arc<AtomicUsize>,
     light_replies: Arc<AtomicUsize>,
     filter_replies: Arc<AtomicUsize>,
+    genesis_filter: Arc<Mutex<Option<packed::Bytes>>>,
 }
 
 async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Result<()> {
@@ -219,6 +224,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         time_messages,
         light_replies,
         filter_replies,
+        genesis_filter,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let builder = if let Some(path) = database_dir {
@@ -257,17 +263,6 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
     }
     let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
     let genesis = shared.consensus().genesis_hash();
-    if leader {
-        let transaction = shared.store().begin_transaction();
-        transaction
-            .insert_block_filter(
-                &genesis,
-                &ckb_network::bytes::Bytes::from_static(b"dst-filter").pack(),
-                &packed::Byte32::zero(),
-            )
-            .unwrap();
-        transaction.commit().unwrap();
-    }
     let dir = tempfile::tempdir()?;
     let network_path = network_dir.unwrap_or_else(|| dir.path().to_path_buf());
     let key_path = network_path.join("secret_key");
@@ -312,6 +307,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         Box::new(FilterProbe {
             genesis,
             replies: Arc::clone(&filter_replies),
+            expected: Arc::clone(&genesis_filter),
         })
     };
     let protocols = vec![
@@ -377,6 +373,23 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         .await
         .unwrap()
         .unwrap();
+    }
+    if leader {
+        ckb_block_filter::filter::BlockFilter::new(shared.shared().clone()).start();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(filter) = shared
+                    .store()
+                    .get_block_filter(&shared.consensus().genesis_hash())
+                {
+                    *genesis_filter.lock().unwrap() = Some(filter);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
     }
     if let Some(socket) = socket {
         let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
@@ -636,6 +649,7 @@ fn run_pair(
     let time_messages = Arc::new(AtomicUsize::new(0));
     let light_replies = Arc::new(AtomicUsize::new(0));
     let filter_replies = Arc::new(AtomicUsize::new(0));
+    let genesis_filter = Arc::new(Mutex::new(None));
     let leader_network_dir =
         (fault == LinkFault::AutoReconnect).then(|| tempfile::tempdir().unwrap());
     let auto_dial = leader_network_dir.as_ref().map(|dir| {
@@ -679,6 +693,7 @@ fn run_pair(
         time_messages: Arc::clone(&time_messages),
         light_replies: Arc::clone(&light_replies),
         filter_replies: Arc::clone(&filter_replies),
+        genesis_filter: Arc::clone(&genesis_filter),
     };
     let follower = NodeConfig {
         consensus,
@@ -705,6 +720,7 @@ fn run_pair(
         time_messages,
         light_replies,
         filter_replies,
+        genesis_filter,
     };
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)

@@ -1728,6 +1728,7 @@ version = "1.3.3"
 dependencies = [
  "ckb-app-config",
  "ckb-async-runtime",
+ "ckb-block-filter",
  "ckb-chain",
  "ckb-chain-spec",
  "ckb-channel",
