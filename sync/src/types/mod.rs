@@ -649,6 +649,12 @@ impl InflightBlocks {
         self.inflight_states.get(block)
     }
 
+    /// Return the last request timestamp for a simulated in-flight block.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn simulation_request_time(&self, block: &BlockNumberAndHash) -> Option<u64> {
+        self.inflight_states.get(block).map(|state| state.timestamp)
+    }
+
     pub fn mark_slow_block(&mut self, tip: BlockNumber) {
         let now = self.now_millis();
         for key in self.inflight_states.keys() {

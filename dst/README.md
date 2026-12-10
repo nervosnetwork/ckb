@@ -7,6 +7,9 @@ Add `hold` as a third argument to hold the link for two virtual seconds before
 releasing it, then require synchronization to complete. The default is `none`.
 Use `hold-connected` to hold an established connection for two virtual seconds;
 the relay workload is submitted only after the link is released.
+Use `hold-block` to hold an in-flight block response past the download timeout;
+the runner requires the block request timestamp to advance before releasing the
+link and completing synchronization.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes.
 Use `dial-failure` to fail the first outbound attempt and require a later retry

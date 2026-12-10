@@ -976,6 +976,7 @@ dependencies = [
  "ckb-async-runtime",
  "ckb-chain",
  "ckb-chain-spec",
+ "ckb-constant",
  "ckb-dao",
  "ckb-network",
  "ckb-reward-calculator",

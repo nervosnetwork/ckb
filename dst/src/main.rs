@@ -2,7 +2,7 @@
 use std::{
     collections::HashSet,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -83,6 +83,7 @@ fn fixture(height: u64) -> Result<(ckb_chain_spec::consensus::Consensus, Vec<Blo
 }
 
 type NetworkHandle = Arc<Mutex<Option<(Arc<NetworkState>, ckb_network::ServiceAsyncControl)>>>;
+type SyncHandle = Arc<Mutex<Option<Weak<SyncShared>>>>;
 
 struct NodeConfig {
     consensus: ckb_chain_spec::consensus::Consensus,
@@ -99,6 +100,7 @@ struct NodeConfig {
     fault_done: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     leader_network: NetworkHandle,
+    follower_sync: SyncHandle,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
@@ -120,6 +122,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         fault_done,
         connections,
         leader_network,
+        follower_sync,
         finished,
         mut stopped,
         scope,
@@ -138,6 +141,9 @@ async fn node(config: NodeConfig) -> Result<()> {
         Default::default(),
         pack.take_relay_tx_receiver(),
     ));
+    if !leader {
+        *follower_sync.lock().unwrap() = Some(Arc::downgrade(&shared));
+    }
     shared.use_simulation_clock(1_000);
     let mut sync = Synchronizer::new(controller.clone(), Arc::clone(&shared));
     sync.inline_blocking_for_simulation();
@@ -290,11 +296,12 @@ fn main() -> Result<()> {
             "none",
             "hold",
             "hold-connected",
+            "hold-block",
             "reconnect",
             "dial-failure"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, reconnect or dial-failure"
+        "fault must be none, hold, hold-connected, hold-block, reconnect or dial-failure"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -302,7 +309,7 @@ fn main() -> Result<()> {
     );
     ensure!(
         args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|reconnect|dial-failure] [sync|relay]"
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|reconnect|dial-failure] [sync|relay]"
     );
     let (consensus, blocks) = fixture(height)?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
@@ -343,10 +350,14 @@ fn main() -> Result<()> {
     let observer = stopped.clone();
     let fault_observer = stopped.clone();
     let connected_fault_observer = stopped.clone();
+    let block_fault_observer = stopped.clone();
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
-    let fault_done = Arc::new(AtomicBool::new(fault != "hold-connected"));
+    let fault_done = Arc::new(AtomicBool::new(
+        fault != "hold-connected" && fault != "hold-block",
+    ));
     let leader_network = Arc::new(Mutex::new(None));
+    let follower_sync = Arc::new(Mutex::new(None));
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
@@ -375,6 +386,7 @@ fn main() -> Result<()> {
         fault_done: Arc::clone(&fault_done),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
+        follower_sync: Arc::clone(&follower_sync),
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
@@ -394,6 +406,7 @@ fn main() -> Result<()> {
         fault_done: Arc::clone(&fault_done),
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
+        follower_sync: Arc::clone(&follower_sync),
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),
@@ -441,6 +454,58 @@ fn main() -> Result<()> {
             assert!(
                 !*connected_fault_observer.borrow(),
                 "workload completed while link was held"
+            );
+            turmoil::release("leader", "follower");
+            fault_done.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+    }
+    if fault == "hold-block" {
+        let follower_sync = Arc::clone(&follower_sync);
+        let fault_done = Arc::clone(&fault_done);
+        sim.client("fault", async move {
+            let (block, original) = loop {
+                let current = follower_sync
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .and_then(|shared| {
+                        let inflight = shared.state().read_inflight_blocks();
+                        let block = inflight
+                            .blocks_iter()
+                            .flat_map(|(_, blocks)| blocks.iter())
+                            .min_by_key(|block| block.number())
+                            .cloned()?;
+                        Some((block.clone(), inflight.simulation_request_time(&block)?))
+                    });
+                if let Some(current) = current {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            turmoil::hold("leader", "follower");
+            tokio::time::sleep(Duration::from_millis(
+                ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT + 2_000,
+            ))
+            .await;
+            assert!(
+                !*block_fault_observer.borrow(),
+                "workload completed while block response was held"
+            );
+            let shared = follower_sync
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("follower alive");
+            assert!(
+                shared
+                    .state()
+                    .read_inflight_blocks()
+                    .simulation_request_time(&block)
+                    .is_some_and(|time| time > original),
+                "block request was not retried"
             );
             turmoil::release("leader", "follower");
             fault_done.store(true, Ordering::Relaxed);
