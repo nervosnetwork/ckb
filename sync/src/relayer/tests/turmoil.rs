@@ -1023,12 +1023,17 @@ fn idle_two_nodes_replay_across_processes() {
             .parse()
             .unwrap();
         let relay_tx = std::env::var("CKB_DST_IDLE_RELAY").as_deref() == Ok("1");
-        std::fs::write(path, run_idle_two_nodes(seed, relay_tx).join("\n")).unwrap();
+        let hold_link = std::env::var("CKB_DST_IDLE_HOLD").as_deref() == Ok("1");
+        std::fs::write(
+            path,
+            run_idle_two_nodes(seed, relay_tx, hold_link).join("\n"),
+        )
+        .unwrap();
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("idle.trace");
-    let run = |seed: u64, relay_tx: bool| {
+    let run = |seed: u64, relay_tx: bool, hold_link: bool| {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1040,6 +1045,7 @@ fn idle_two_nodes_replay_across_processes() {
             .env(TRACE, &path)
             .env("CKB_DST_REPLAY_SEED", seed.to_string())
             .env("CKB_DST_IDLE_RELAY", if relay_tx { "1" } else { "0" })
+            .env("CKB_DST_IDLE_HOLD", if hold_link { "1" } else { "0" })
             .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
@@ -1065,9 +1071,9 @@ fn idle_two_nodes_replay_across_processes() {
         }
         std::fs::read_to_string(&path).unwrap()
     };
-    for relay_tx in [false, true] {
+    for (relay_tx, hold_link) in [(false, false), (true, false), (true, true)] {
         for seed in [7, 19] {
-            let first = run(seed, relay_tx);
+            let first = run(seed, relay_tx, hold_link);
             for expected in [
                 "leader connected",
                 "follower connected",
@@ -1099,7 +1105,21 @@ fn idle_two_nodes_replay_across_processes() {
                     assert!(first.contains(expected), "seed {seed}: missing {expected}");
                 }
             }
-            let second = run(seed, relay_tx);
+            if hold_link {
+                let hold = first.find("fault hold").expect("link held");
+                let release = first.find("fault release").expect("link released");
+                let sent = first
+                    .find("leader outgoing protocol=101 kind=RelayTransactionHashes")
+                    .expect("announcement sent");
+                let received = first
+                    .find("follower incoming protocol=101 kind=RelayTransactionHashes")
+                    .expect("announcement delivered");
+                assert!(
+                    hold < sent && sent < release && release < received,
+                    "announcement must be sent while held and received after release"
+                );
+            }
+            let second = run(seed, relay_tx, hold_link);
             if first != second {
                 let first_lines: Vec<_> = first.lines().collect();
                 let second_lines: Vec<_> = second.lines().collect();
@@ -1109,7 +1129,7 @@ fn idle_two_nodes_replay_across_processes() {
                     .position(|(a, b)| a != b)
                     .unwrap_or(first_lines.len().min(second_lines.len()));
                 panic!(
-                    "seed {seed}, relay={relay_tx}: traces differ at event {index}: {:?} vs {:?}",
+                    "seed {seed}, relay={relay_tx}, hold={hold_link}: traces differ at event {index}: {:?} vs {:?}",
                     first_lines.get(index),
                     second_lines.get(index)
                 );
@@ -1120,7 +1140,7 @@ fn idle_two_nodes_replay_across_processes() {
 
 // Both nodes begin with the same immutable chain fixture. The startup barrier
 // keeps real database initialization outside the timed protocol exchange.
-fn run_idle_two_nodes(seed: u64, relay_tx: bool) -> Vec<String> {
+fn run_idle_two_nodes(seed: u64, relay_tx: bool, hold_link: bool) -> Vec<String> {
     use ckb_store::ChainStore;
     let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, REPLAY_EPOCH_MS);
     let height = if relay_tx {
@@ -1197,6 +1217,7 @@ fn run_idle_two_nodes(seed: u64, relay_tx: bool) -> Vec<String> {
         Arc::clone(&follower_disconnected),
     );
     let control_barrier = Arc::clone(&barrier);
+    let control_trace = Arc::clone(&trace);
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
@@ -1216,6 +1237,19 @@ fn run_idle_two_nodes(seed: u64, relay_tx: bool) -> Vec<String> {
     });
     sim.client("control", async move {
         control_barrier.wait().await;
+        if hold_link {
+            turmoil::hold("leader", "follower");
+            control_trace
+                .lock()
+                .unwrap()
+                .push(format!("{} fault hold", replay_now_ns()));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            control_trace
+                .lock()
+                .unwrap()
+                .push(format!("{} fault release", replay_now_ns()));
+            turmoil::release("leader", "follower");
+        }
         tokio::time::sleep(Duration::from_secs(4)).await;
         stop.send(true).unwrap();
         Ok(())

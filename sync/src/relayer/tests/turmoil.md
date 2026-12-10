@@ -182,8 +182,12 @@ compare the selected message, timer, connection and observed-tip trace including
 virtual times. A second variant starts with a longer fixed chain, submits a real
 transaction to the leader's pool, and checks the hash announcement, transaction
 request, reply, and verification in the follower's pool. This exercises real Relay
-handlers and transaction pools while the chain remains unchanged. It does not
-reproduce a live chain worker's scheduling or Tentacle behavior.
+handlers and transaction pools while the chain remains unchanged. A held-link
+variant checks that the leader emits its transaction announcement while the link
+is held, the follower receives it only after release, and relay succeeds; it also
+compares the recorded traces across processes. `hold` models delay, not packet
+loss. These cases do not reproduce a live chain worker's scheduling or Tentacle
+behavior.
 
 Starting from independent chain states, the follower downloads and verifies three blocks. A
 second case discards one outbound SendBlock at the adapter and verifies a later
