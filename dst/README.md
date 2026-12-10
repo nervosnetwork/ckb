@@ -47,6 +47,10 @@ Indexer catches up and removes that fork-only output. It requires height 12–99
 and constructs the source one block higher than the requested fixture height.
 The fork-only output is part of the unverified fixture, not a claim that this
 modified fork block passes full consensus verification.
+`mine-rich-indexer` and `fork-rich-indexer` exercise the same transaction and
+rollback checks with the real SQLite-backed Rich Indexer. SQLite and the
+blocking initialization and sync workers remain outside virtual scheduling;
+the PostgreSQL backend is not covered.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove

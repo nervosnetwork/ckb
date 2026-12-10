@@ -597,6 +597,7 @@ struct NodeConfig {
     rpc_target: Arc<Mutex<packed::Byte32>>,
     wallet: tokio::sync::mpsc::Sender<WalletRequest>,
     indexer_dir: Option<Arc<tempfile::TempDir>>,
+    rich_indexer: bool,
     fork_transaction: Option<TransactionView>,
 }
 
@@ -644,6 +645,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         rpc_target,
         wallet,
         indexer_dir,
+        rich_indexer,
         fork_transaction,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -711,7 +713,11 @@ async fn node(config: NodeConfig) -> Result<()> {
             RpcModule::Net,
             RpcModule::Miner,
             RpcModule::Pool,
-            RpcModule::Indexer,
+            if rich_indexer {
+                RpcModule::RichIndexer
+            } else {
+                RpcModule::Indexer
+            },
         ],
         reject_ill_transactions: true,
         enable_deprecated_rpc: false,
@@ -807,34 +813,46 @@ async fn node(config: NodeConfig) -> Result<()> {
         TransportType::Tcp,
     );
     let (network, control, service_task) = service.start_simulation();
-    let mut rpc_builder = ckb_rpc::ServiceBuilder::new(&rpc_config)
-        .enable_chain(shared.shared().clone())
-        .enable_pool(shared.shared().clone(), vec![], vec![])
-        .enable_miner(
-            shared.shared().clone(),
-            network.clone(),
-            controller.clone(),
-            true,
-        )
-        .enable_net(
-            network.clone(),
-            Arc::clone(&shared),
-            Arc::new(controller.clone()),
-        );
-    if let Some(dir) = &indexer_dir {
-        let indexer_config = ckb_app_config::IndexerConfig {
-            store: dir.path().join("index"),
-            secondary_path: dir.path().join("secondary"),
-            poll_interval: 1,
-            ..Default::default()
-        };
-        rpc_builder = rpc_builder.enable_indexer(
-            shared.shared().clone(),
-            db_config.as_ref().expect("indexer database"),
-            &indexer_config,
-        );
-    }
-    let rpc = Arc::new(rpc_builder.build());
+    let rpc_shared = Arc::clone(&shared);
+    let rpc_network = network.clone();
+    let rpc_controller = controller.clone();
+    let rpc_dir = indexer_dir.clone();
+    let build_rpc = move || {
+        let mut rpc_builder = ckb_rpc::ServiceBuilder::new(&rpc_config)
+            .enable_chain(rpc_shared.shared().clone())
+            .enable_pool(rpc_shared.shared().clone(), vec![], vec![])
+            .enable_miner(
+                rpc_shared.shared().clone(),
+                rpc_network.clone(),
+                rpc_controller.clone(),
+                true,
+            )
+            .enable_net(
+                rpc_network,
+                Arc::clone(&rpc_shared),
+                Arc::new(rpc_controller),
+            );
+        if let Some(dir) = &rpc_dir {
+            let mut indexer_config = ckb_app_config::IndexerConfig {
+                store: dir.path().join("index"),
+                secondary_path: dir.path().join("secondary"),
+                poll_interval: 1,
+                ..Default::default()
+            };
+            indexer_config.rich_indexer.store = dir.path().join("rich.sqlite");
+            rpc_builder = rpc_builder.enable_indexer(
+                rpc_shared.shared().clone(),
+                db_config.as_ref().expect("indexer database"),
+                &indexer_config,
+            );
+        }
+        rpc_builder.build()
+    };
+    let rpc = Arc::new(if rich_indexer {
+        tokio::task::spawn_blocking(build_rpc).await?
+    } else {
+        build_rpc()
+    });
     let rpc_server = if leader {
         let listener = turmoil::net::TcpListener::bind("0.0.0.0:8115").await?;
         let handler = Arc::new(simulation_rpc_handler(&rpc));
@@ -1313,8 +1331,10 @@ fn main() -> Result<()> {
             "mine-wallet-hold",
             "mine-crash",
             "mine-indexer",
+            "mine-rich-indexer",
             "fork",
             "fork-indexer",
+            "fork-rich-indexer",
             "multi-peer",
             "reconnect",
             "dial-failure",
@@ -1329,11 +1349,15 @@ fn main() -> Result<()> {
         "height must be between 1 and 100"
     );
     ensure!(
-        !matches!(fault.as_str(), "fork" | "fork-indexer") || height >= 4,
+        !matches!(
+            fault.as_str(),
+            "fork" | "fork-indexer" | "fork-rich-indexer"
+        ) || height >= 4,
         "fork workload requires height >= 4"
     );
     ensure!(
-        fault != "fork-indexer" || (12..100).contains(&height),
+        !matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer")
+            || (12..100).contains(&height),
         "fork-indexer requires height between 12 and 99"
     );
     ensure!(
@@ -1345,6 +1369,7 @@ fn main() -> Result<()> {
                 | "mine-wallet-hold"
                 | "mine-crash"
                 | "mine-indexer"
+                | "mine-rich-indexer"
         ) || workload == "relay",
         "mining requires the relay workload"
     );
@@ -1414,12 +1439,19 @@ fn main() -> Result<()> {
             recovery_fixture(std::path::Path::new(&path))?
         } else {
             fixture(
-                height + u64::from(fault == "fork-indexer"),
-                matches!(fault.as_str(), "fork" | "fork-indexer"),
-                fault == "fork-indexer",
+                height
+                    + u64::from(matches!(
+                        fault.as_str(),
+                        "fork-indexer" | "fork-rich-indexer"
+                    )),
+                matches!(
+                    fault.as_str(),
+                    "fork" | "fork-indexer" | "fork-rich-indexer"
+                ),
+                matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer"),
             )?
         };
-    let fork_transaction = if fault == "fork-indexer" {
+    let fork_transaction = if matches!(fault.as_str(), "fork-indexer" | "fork-rich-indexer") {
         let block = follower_blocks.last_mut().context("missing fork block")?;
         let cellbase = block
             .transactions()
@@ -1518,13 +1550,17 @@ fn main() -> Result<()> {
     let light_replies = Arc::new(AtomicUsize::new(0));
     let filter_replies = Arc::new(AtomicUsize::new(0));
     let genesis_filter = Arc::new(Mutex::new(None));
-    let indexer_dir = if matches!(fault.as_str(), "mine-indexer" | "fork-indexer") {
+    let rich_indexer = matches!(fault.as_str(), "mine-rich-indexer" | "fork-rich-indexer");
+    let indexer_dir = if matches!(
+        fault.as_str(),
+        "mine-indexer" | "fork-indexer" | "mine-rich-indexer" | "fork-rich-indexer"
+    ) {
         Some(Arc::new(tempfile::tempdir()?))
     } else {
         None
     };
     let has_indexer = indexer_dir.is_some();
-    let indexed_transaction = if fault == "mine-indexer" {
+    let indexed_transaction = if matches!(fault.as_str(), "mine-indexer" | "mine-rich-indexer") {
         transaction.clone()
     } else {
         None
@@ -1604,7 +1640,12 @@ fn main() -> Result<()> {
         proposal_verified: Arc::clone(&proposal_verified),
         mine: matches!(
             fault.as_str(),
-            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold" | "mine-indexer"
+            "mine"
+                | "mine-hold"
+                | "mine-reconnect"
+                | "mine-wallet-hold"
+                | "mine-indexer"
+                | "mine-rich-indexer"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1616,6 +1657,7 @@ fn main() -> Result<()> {
         rpc_target: Arc::clone(&rpc_target),
         wallet: wallet.clone(),
         indexer_dir: None,
+        rich_indexer: false,
         fork_transaction: None,
     };
     let backup = if fault == "multi-peer" {
@@ -1664,7 +1706,12 @@ fn main() -> Result<()> {
         proposal_verified: Arc::clone(&proposal_verified),
         mine: matches!(
             fault.as_str(),
-            "mine" | "mine-hold" | "mine-reconnect" | "mine-wallet-hold" | "mine-indexer"
+            "mine"
+                | "mine-hold"
+                | "mine-reconnect"
+                | "mine-wallet-hold"
+                | "mine-indexer"
+                | "mine-rich-indexer"
         ),
         relayed: Arc::clone(&relayed),
         mined_tip: Arc::clone(&mined_tip),
@@ -1676,6 +1723,7 @@ fn main() -> Result<()> {
         rpc_target: Arc::clone(&rpc_target),
         wallet: wallet.clone(),
         indexer_dir: indexer_dir.clone(),
+        rich_indexer,
         fork_transaction: fork_transaction.clone(),
     };
     drop(wallet);
