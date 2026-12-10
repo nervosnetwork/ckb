@@ -325,6 +325,7 @@ struct NodeConfig {
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
     rpc_ready: Arc<AtomicBool>,
     rpc_verified: Arc<AtomicBool>,
+    proposal_verified: Arc<AtomicBool>,
 }
 
 async fn node(config: NodeConfig) -> Result<()> {
@@ -359,6 +360,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         scope,
         rpc_ready,
         rpc_verified,
+        proposal_verified,
     } = config;
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let assembler = ckb_app_config::BlockAssemblerConfig {
@@ -624,6 +626,16 @@ async fn node(config: NodeConfig) -> Result<()> {
                 submitted = true;
             }
             _ = poll.tick() => {
+                if leader && submitted && !proposal_verified.load(Ordering::Acquire) {
+                    let controller = shared.shared().tx_pool_controller().clone();
+                    let template = tokio::task::spawn_blocking(move || controller.get_block_template(None, None, None)).await?;
+                    if let Some(template) = template.ok().and_then(Result::ok) {
+                        let proposal: ckb_jsonrpc_types::ProposalShortId = transaction.as_ref().expect("submitted transaction").proposal_short_id().into();
+                        if template.proposals.contains(&proposal) {
+                            proposal_verified.store(true, Ordering::Release);
+                        }
+                    }
+                }
                 let peer = state.with_peer_registry(|registry| registry.peers().iter().find_map(|(id, peer)| {
                     (peer.identify_info.is_some() && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id()) && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())).then_some(*id)
                 }));
@@ -640,7 +652,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     let accepted = if let Some(tx) = &transaction {
                         !shared.shared().tx_pool_controller().fetch_txs_with_cycles(HashSet::from([tx.hash()])).await.map_err(|e| anyhow::anyhow!("fetch transaction: {e}"))?.is_empty()
                     } else { true };
-                    if accepted && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if accepted && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         tokio::time::timeout(Duration::from_secs(10), serve_simulated_rpc(Arc::clone(&rpc), Arc::clone(&rpc_ready), Arc::clone(&rpc_verified))).await??;
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
                             std::fs::write(marker, b"ready")?;
@@ -885,6 +897,7 @@ fn main() -> Result<()> {
     let genesis_filter = Arc::new(Mutex::new(None));
     let rpc_ready = Arc::new(AtomicBool::new(false));
     let rpc_verified = Arc::new(AtomicBool::new(false));
+    let proposal_verified = Arc::new(AtomicBool::new(transaction.is_none()));
     let rpc_target = target.clone();
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
@@ -944,6 +957,7 @@ fn main() -> Result<()> {
         scope: Arc::clone(&leader_scope),
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
+        proposal_verified: Arc::clone(&proposal_verified),
     };
     let backup = if fault == "multi-peer" {
         let mut backup = leader.clone();
@@ -988,6 +1002,7 @@ fn main() -> Result<()> {
         scope: Arc::clone(&follower_scope),
         rpc_ready: Arc::clone(&rpc_ready),
         rpc_verified: Arc::clone(&rpc_verified),
+        proposal_verified: Arc::clone(&proposal_verified),
     };
     if fault == "hold" {
         sim.client("fault", async move {
