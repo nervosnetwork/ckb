@@ -246,6 +246,8 @@ struct NodeConfig {
     light_replies: Arc<AtomicUsize>,
     filter_replies: Arc<AtomicUsize>,
     genesis_filter: Arc<Mutex<Option<packed::Bytes>>>,
+    database: Option<std::path::PathBuf>,
+    expected_tip: Option<packed::Byte32>,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ChainServiceScope>>>,
@@ -272,6 +274,8 @@ async fn node(config: NodeConfig) -> Result<()> {
         light_replies,
         filter_replies,
         genesis_filter,
+        database,
+        expected_tip,
         finished,
         mut stopped,
         scope,
@@ -290,12 +294,28 @@ async fn node(config: NodeConfig) -> Result<()> {
         notify_timeout_millis: 800,
         notify_auth_token: None,
     };
-    let (shared, mut pack) = SharedBuilder::with_temp_db()
-        .consensus(consensus)
-        .async_handle(handle)
+    let builder = if let Some(path) = database {
+        let db = ckb_app_config::DBConfig {
+            path: path.clone(),
+            ..Default::default()
+        };
+        SharedBuilder::new("ckb", &path, &db, None, handle, consensus)
+            .map_err(|e| anyhow::anyhow!("database initialization: {e:?}"))?
+    } else {
+        SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+    };
+    let (shared, mut pack) = builder
         .block_assembler_config(Some(assembler))
         .build()
         .map_err(|e| anyhow::anyhow!("shared initialization: {e:?}"))?;
+    if let Some(expected) = expected_tip {
+        ensure!(
+            shared.snapshot().tip_header().hash() == expected,
+            "restarted follower did not recover its previous tip"
+        );
+    }
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
     let controller = chain.chain_controller().clone();
     *scope.lock().unwrap() = Some(chain);
@@ -531,6 +551,54 @@ async fn node(config: NodeConfig) -> Result<()> {
     Ok(())
 }
 
+fn run_restart_stage(
+    seed: u64,
+    height: u64,
+    workload: &str,
+    db: &std::path::Path,
+    previous_height: Option<u64>,
+) -> Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .args([
+            seed.to_string(),
+            height.to_string(),
+            "none".into(),
+            workload.into(),
+        ])
+        .env("CKB_DST_INTERNAL_DB", db)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(height) = previous_height {
+        command.env("CKB_DST_EXPECT_HEIGHT", height.to_string());
+    } else {
+        command.env_remove("CKB_DST_EXPECT_HEIGHT");
+    }
+    let mut child = command.spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output()?;
+            anyhow::bail!(
+                "restart stage timed out: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "restart stage failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let seed: u64 = args
@@ -559,10 +627,11 @@ fn main() -> Result<()> {
             "hold-block",
             "fork",
             "reconnect",
-            "dial-failure"
+            "dial-failure",
+            "restart"
         ]
         .contains(&fault.as_str()),
-        "fault must be none, hold, hold-connected, hold-block, fork, reconnect or dial-failure"
+        "fault must be none, hold, hold-connected, hold-block, fork, reconnect, dial-failure or restart"
     );
     ensure!(
         height > 0 && height <= 100,
@@ -573,12 +642,45 @@ fn main() -> Result<()> {
         "fork workload requires height >= 4"
     );
     ensure!(
-        args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|reconnect|dial-failure] [sync|relay]"
+        fault != "restart" || height < 100,
+        "restart workload requires height < 100"
     );
+    ensure!(
+        args.next().is_none(),
+        "usage: ckb-dst [seed] [height] [none|hold|hold-connected|hold-block|fork|reconnect|dial-failure|restart] [sync|relay]"
+    );
+    if fault == "restart" {
+        let db = tempfile::tempdir()?;
+        run_restart_stage(seed, height, &workload, db.path(), None)?;
+        run_restart_stage(
+            seed.wrapping_add(1),
+            height + 1,
+            &workload,
+            db.path(),
+            Some(height),
+        )?;
+        println!(
+            "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
+        );
+        return Ok(());
+    }
     let (consensus, blocks, follower_blocks) = fixture(height, fault == "fork")?;
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
     let target = blocks.last().unwrap().hash();
+    let database = std::env::var_os("CKB_DST_INTERNAL_DB").map(std::path::PathBuf::from);
+    let previous_height = std::env::var("CKB_DST_EXPECT_HEIGHT")
+        .ok()
+        .map(|height| height.parse::<usize>())
+        .transpose()
+        .context("invalid previous height")?;
+    let expected_tip = previous_height
+        .map(|height| {
+            blocks
+                .get(height.checked_sub(1).unwrap_or(usize::MAX))
+                .map(BlockView::hash)
+                .context("previous height outside fixture")
+        })
+        .transpose()?;
     let transaction = if workload == "relay" {
         let cellbase = blocks
             .last()
@@ -660,6 +762,8 @@ fn main() -> Result<()> {
         light_replies: Arc::clone(&light_replies),
         filter_replies: Arc::clone(&filter_replies),
         genesis_filter: Arc::clone(&genesis_filter),
+        database: None,
+        expected_tip: None,
         finished: finished.clone(),
         stopped: stopped.clone(),
         scope: Arc::clone(&leader_scope),
@@ -684,6 +788,8 @@ fn main() -> Result<()> {
         light_replies,
         filter_replies,
         genesis_filter,
+        database,
+        expected_tip,
         finished,
         stopped,
         scope: Arc::clone(&follower_scope),
