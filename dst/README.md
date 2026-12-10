@@ -151,6 +151,9 @@ connection through the Turmoil transport adapter. Blocking chain workers, storag
 handshake randomness and some scheduling remain outside Turmoil, so a seed does
 not yet guarantee full deterministic replay. For the broader integration tests
 and their limits, see `sync/src/relayer/tests/turmoil.md`.
+Real Tentacle secio handshakes use system randomness for nonces and ephemeral
+keys. Same-seed tests compare selected protocol events; a separate test confirms
+that the dialer's full outbound wire bytes differ across processes.
 In a seeded simulation Discovery uses a simulation-only stable Bloom filter
 whose hashing and bucket decay use seeded randomness. It follows the algorithm
 in `bloom-filters` 0.1.2, but is a separate implementation because that crate

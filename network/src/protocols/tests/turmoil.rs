@@ -10,12 +10,83 @@ use p2p::{
     service::{RawSessionInfo, TargetProtocol},
 };
 use std::{
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
+
+struct RecordingStream {
+    stream: turmoil::net::TcpStream,
+    written: Arc<Mutex<Vec<u8>>>,
+}
+
+impl tokio::io::AsyncRead for RecordingStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for RecordingStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.stream).poll_write(cx, bytes) {
+            Poll::Ready(Ok(count)) => {
+                self.written
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&bytes[..count]);
+                Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut self.stream).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(count)) => {
+                let mut remaining = count;
+                let mut written = self.written.lock().unwrap();
+                for buf in bufs {
+                    let len = remaining.min(buf.len());
+                    written.extend_from_slice(&buf[..len]);
+                    remaining -= len;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 struct Probe {
     events: tokio::sync::mpsc::UnboundedSender<&'static str>,
@@ -85,6 +156,7 @@ async fn run_node(
     disconnected_count: Arc<AtomicUsize>,
     barrier: Arc<tokio::sync::Barrier>,
     trace: Arc<Mutex<Vec<(&'static str, &'static str)>>>,
+    written: Arc<Mutex<Vec<u8>>>,
 ) -> std::io::Result<()> {
     let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let observed_state = Arc::clone(&state);
@@ -140,7 +212,14 @@ async fn run_node(
     };
     let remote_address = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
     control
-        .raw_session(socket, remote_address, info)
+        .raw_session(
+            RecordingStream {
+                stream: socket,
+                written,
+            },
+            remote_address,
+            info,
+        )
         .await
         .map_err(std::io::Error::other)?;
     let mut connected = false;
@@ -489,7 +568,7 @@ fn tentacle_reconnect_trace_replays_across_processes() {
     }
 }
 
-fn run_simulation(seed: u64, hold_link: bool) -> Vec<(&'static str, &'static str)> {
+fn run_simulation(seed: u64, hold_link: bool) -> (Vec<(&'static str, &'static str)>, [u8; 32]) {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
     ckb_app_config::write_secret_to_file(&[1; 32], first_dir.path().join("secret_key")).unwrap();
@@ -527,6 +606,9 @@ fn run_simulation(seed: u64, hold_link: bool) -> Vec<(&'static str, &'static str
     let trace = Arc::new(Mutex::new(Vec::new()));
     let listener_trace = Arc::clone(&trace);
     let dialer_trace = Arc::clone(&trace);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let listener_written = Arc::new(Mutex::new(Vec::new()));
+    let dialer_written = Arc::clone(&written);
     if hold_link {
         let observed = Arc::clone(&connected);
         sim.client("fault", async move {
@@ -545,6 +627,7 @@ fn run_simulation(seed: u64, hold_link: bool) -> Vec<(&'static str, &'static str
             first_disconnected,
             barrier,
             listener_trace,
+            listener_written,
         )
         .await?;
         Ok(())
@@ -557,6 +640,7 @@ fn run_simulation(seed: u64, hold_link: bool) -> Vec<(&'static str, &'static str
             second_disconnected,
             other_barrier,
             dialer_trace,
+            dialer_written,
         )
         .await?;
         Ok(())
@@ -573,7 +657,11 @@ fn run_simulation(seed: u64, hold_link: bool) -> Vec<(&'static str, &'static str
     sim.run().unwrap();
     assert_eq!(connected.load(Ordering::Relaxed), 2);
     assert_eq!(disconnected.load(Ordering::Relaxed), 2);
-    trace.lock().unwrap().clone()
+    let events = trace.lock().unwrap().clone();
+    let written = written.lock().unwrap();
+    assert!(!written.is_empty(), "dialer wrote no network data");
+    let digest = ckb_hash::blake2b_256(&*written);
+    (events, digest)
 }
 
 #[cfg(feature = "simulation")]
@@ -582,7 +670,7 @@ fn tentacle_event_trace_replays_across_processes() {
     const CHILD: &str = "CKB_DST_TENTACLE_TRACE";
     if let Ok(case) = std::env::var(CHILD) {
         let (seed, hold) = case.split_once(':').expect("seed and hold flag");
-        let trace = run_simulation(seed.parse().unwrap(), hold == "hold");
+        let (trace, _) = run_simulation(seed.parse().unwrap(), hold == "hold");
         for host in ["listener", "dialer"] {
             for event in ["connected", "received", "disconnected"] {
                 assert!(trace.contains(&(host, event)), "missing {host} {event}");
@@ -621,6 +709,44 @@ fn tentacle_event_trace_replays_across_processes() {
             assert_eq!(run(seed, hold), run(seed, hold), "seed {seed}, hold={hold}");
         }
     }
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn tentacle_wire_bytes_are_not_seeded() {
+    const CHILD: &str = "CKB_DST_TENTACLE_WIRE";
+    if std::env::var_os(CHILD).is_some() {
+        let (_, digest) = run_simulation(7, false);
+        eprintln!("WIRE_DIGEST={digest:?}");
+        return;
+    }
+    let run = || {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "protocols::tests::turmoil::tentacle_wire_bytes_are_not_seeded",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        stderr
+            .lines()
+            .find(|line| line.starts_with("WIRE_DIGEST="))
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(
+        run(),
+        run(),
+        "same seed unexpectedly produced identical wire bytes"
+    );
 }
 
 #[cfg(feature = "simulation")]

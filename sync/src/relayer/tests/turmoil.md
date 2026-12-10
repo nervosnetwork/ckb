@@ -50,6 +50,11 @@ a selected test-observer trace, not a complete transport or node event log.
 `tentacle_reconnect_trace_replays_across_processes` compares the observed event
 order and session IDs for two successive connections and checks that the new
 connection uses a different session on each endpoint.
+`tentacle_wire_bytes_are_not_seeded` hashes bytes written by the dialer and
+checks that two same-seed runs differ, without logging the bytes. Tentacle's
+secio handshake uses an unseeded nonce and system-generated ephemeral keys;
+the test compares the entire outbound stream, not a particular handshake field.
+The selected event traces above therefore do not establish byte-for-byte replay.
 `cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil::`
 connects real Identify, Ping, Discovery, Time, Sync, Relay, Filter and LightClient server handlers and transaction pools through the same
 Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified
