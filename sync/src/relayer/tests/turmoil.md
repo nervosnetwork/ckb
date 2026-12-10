@@ -164,8 +164,16 @@ removal leaves already scheduled callbacks in flight, as in Tentacle. Its other
 endpoint remains a scripted peer.
 
 A separate two-node scenario drives the actual Sync and Relay handlers, their
-registered timers and transaction pools on both simulated runtimes. Starting from
-independent chain states, the follower downloads and verifies three blocks. A
+registered timers and transaction pools on both simulated runtimes. Set
+`CKB_DST_SEEDS=7 CKB_DST_TWO_NODE_TRACE=/tmp/two-node.trace` when running
+`cargo test -p ckb-sync --lib two_simulated_nodes_sync_real_blocks` to record
+selected handler input, output, timer, connection and tip-observation events.
+This diagnostic uses a fixed genesis and virtual epoch. It records message hashes,
+not payloads or every callback or chain-thread event; it is not a replay file.
+The real chain worker remains uncontrolled, and repeated same-seed traces have
+shown tip observation and subsequent timer events at different virtual times.
+
+Starting from independent chain states, the follower downloads and verifies three blocks. A
 second case discards one outbound SendBlock at the adapter and verifies a later
 GetBlocks request contains that block's hash before the follower reaches the tip.
 This is application-message loss, not TCP packet loss. Chain verification still
