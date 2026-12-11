@@ -55,13 +55,17 @@ fn standalone_runner_protocol_trace_records_events() {
 fn protocol_trace_rejects_multi_process_scenarios() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("p2p-trace.txt");
-    let output = Command::new(env!("CARGO_BIN_EXE_ckb-dst"))
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+    process
         .args(["7", "3", "restart", "sync"])
-        .env("CKB_DST_PROTOCOL_TRACE", &path)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("protocol tracing does not support"));
+        .env("CKB_DST_PROTOCOL_TRACE", &path);
+    let command = format!(
+        "CKB_DST_PROTOCOL_TRACE={:?} cargo run -p ckb-dst -- 7 3 restart sync",
+        path
+    );
+    let (status, _, stderr) = run_runner(process, &command);
+    assert!(!status.success());
+    assert!(stderr.contains("protocol tracing does not support"));
     assert!(!path.exists());
 }
 
@@ -141,37 +145,14 @@ fn run_case_with_trace(
 ) -> String {
     let seed = seed.to_string();
     let command = format!("cargo run -p ckb-dst -- {seed} {height} {fault} {workload}");
-    // The child may log enough to fill a pipe before it exits. Files let the
-    // watchdog continue polling without blocking the child on unread output.
-    let mut stdout = tempfile::tempfile().unwrap();
-    let mut stderr = tempfile::tempfile().unwrap();
     let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
-    process
-        .args([seed.as_str(), height, fault, workload])
-        .stdout(Stdio::from(stdout.try_clone().unwrap()))
-        .stderr(Stdio::from(stderr.try_clone().unwrap()));
+    process.args([seed.as_str(), height, fault, workload]);
     if let Some(path) = trace {
         process.env("CKB_DST_PROTOCOL_TRACE", path);
     } else {
         process.env_remove("CKB_DST_PROTOCOL_TRACE");
     }
-    let mut child = process.spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(50);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait().unwrap();
-            let stderr = read_output(&mut stderr);
-            panic!("runner timed out; rerun with `{command}`: {stderr}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let status = child.wait().unwrap();
-    let stdout = read_output(&mut stdout);
-    let stderr = read_output(&mut stderr);
+    let (status, stdout, stderr) = run_runner(process, &command);
     assert!(
         status.success(),
         "runner failed; rerun with `{command}`: {stderr}"
@@ -184,6 +165,31 @@ fn run_case_with_trace(
         stdout
     );
     stdout
+}
+
+fn run_runner(mut process: Command, command: &str) -> (std::process::ExitStatus, String, String) {
+    // Files prevent the child from blocking on unread output while it is polled.
+    let mut stdout = tempfile::tempfile().unwrap();
+    let mut stderr = tempfile::tempfile().unwrap();
+    process.stdout(Stdio::from(stdout.try_clone().unwrap()));
+    process.stderr(Stdio::from(stderr.try_clone().unwrap()));
+    let mut child = process.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(50);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            let stdout = read_output(&mut stdout);
+            let stderr = read_output(&mut stderr);
+            panic!("runner timed out; rerun with `{command}`: {stdout}\n{stderr}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = child.wait().unwrap();
+    (status, read_output(&mut stdout), read_output(&mut stderr))
 }
 
 fn read_output(file: &mut std::fs::File) -> String {
