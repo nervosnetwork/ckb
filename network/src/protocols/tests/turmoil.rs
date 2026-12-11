@@ -1321,10 +1321,12 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
     let first = state(first_dir.path());
     let second = state(second_dir.path());
     let (done, mut completed) = tokio::sync::watch::channel(false);
+    let (start_listener, mut listener_start) = tokio::sync::watch::channel(false);
+    let (listener_ready, mut listening) = tokio::sync::watch::channel(false);
     let mut sim = turmoil::Builder::new()
         .rng_seed(7)
         .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
-        .simulation_duration(Duration::from_secs(15))
+        .simulation_duration(Duration::from_secs(80))
         .build();
     let mut address = p2p::utils::socketaddr_to_multiaddr(std::net::SocketAddr::new(
         sim.lookup("listener"),
@@ -1342,7 +1344,9 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
             crate::network::TransportType::Tcp,
         );
         let (_network, control, task) = service.start_simulation();
+        listener_start.changed().await?;
         let listener = turmoil::net::TcpListener::bind("0.0.0.0:7896").await?;
+        listener_ready.send(true)?;
         crate::simulation::accept(&listener, &control).await?;
         completed.changed().await?;
         control.shutdown().await.map_err(std::io::Error::other)?;
@@ -1420,12 +1424,40 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
             .expect("outbound service must schedule a feeler");
         assert_eq!(dial_addr, address);
         assert!(second.with_peer_registry(|registry| registry.is_feeler(&address)));
-        assert!(second.with_peer_store_mut(|store| {
-            store
-                .addr_manager()
-                .get(&address)
-                .is_some_and(|info| info.last_tried_at_ms > 0)
-        }));
+        let attempted_at = second
+            .with_peer_store_mut(|store| {
+                store
+                    .addr_manager()
+                    .get(&address)
+                    .map(|info| info.last_tried_at_ms)
+            })
+            .expect("address must remain in the peer store");
+        assert!(attempted_at > 0);
+        assert!(
+            crate::simulation::dial(&second, &control, dial_addr, target)
+                .await
+                .is_err()
+        );
+        assert!(!second.with_peer_registry(|registry| registry.is_feeler(&address)));
+        start_listener.send(true)?;
+        listening.changed().await?;
+        let remaining_ms = attempted_at
+            .saturating_add(60_000)
+            .checked_sub(ckb_systemtime::unix_time_as_millis())
+            .and_then(|remaining| remaining.checked_sub(1))
+            .expect("listener must start before the retry deadline");
+        assert!(remaining_ms > 0, "retry window must still be open");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(remaining_ms), dials.recv())
+                .await
+                .is_err(),
+            "feeler retried before its cooldown expired"
+        );
+        let (dial_addr, target) = tokio::time::timeout(Duration::from_secs(5), dials.recv())
+            .await?
+            .expect("outbound service must retry the feeler");
+        assert_eq!(dial_addr, address);
+        assert!(second.with_peer_registry(|registry| registry.is_feeler(&address)));
         crate::simulation::dial(&second, &control, dial_addr, target).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
