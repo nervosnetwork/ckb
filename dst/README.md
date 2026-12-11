@@ -190,6 +190,12 @@ failover; this scenario does not prove that the backup supplied the remaining
 blocks after primary disconnection. `multi-peer-hold` also holds the primary link
 while the connection is removed, then releases it before requiring failover and
 transaction relay to complete.
+`multi-peer-longer-chain` starts the primary at the requested height and the backup
+one block ahead. It holds the backup connection until the primary disconnects,
+checks that the follower has not reached the backup tip, then releases the link
+and requires the follower to synchronize that tip. This covers block sync from
+the backup after failover; the backup already has the extra block before the
+scenario starts. It uses the `sync` workload and requires height below 100.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes. Both reconnect scenarios
 require a different session ID with Identify and Sync connected before the

@@ -2012,6 +2012,7 @@ fn main() -> Result<()> {
             "fork-rich-indexer",
             "multi-peer",
             "multi-peer-hold",
+            "multi-peer-longer-chain",
             "reconnect",
             "message-reconnect",
             "dial-failure",
@@ -2024,6 +2025,10 @@ fn main() -> Result<()> {
     ensure!(
         height > 0 && height <= 100,
         "height must be between 1 and 100"
+    );
+    ensure!(
+        fault != "multi-peer-longer-chain" || (height < 100 && workload == "sync"),
+        "multi-peer-longer-chain requires sync workload and height below 100"
     );
     ensure!(
         !matches!(
@@ -2128,7 +2133,7 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let (consensus, blocks, follower_blocks) =
+    let (consensus, mut blocks, follower_blocks) =
         if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
             recovery_fixture(std::path::Path::new(&path))?
         } else {
@@ -2136,7 +2141,10 @@ fn main() -> Result<()> {
                 height
                     + u64::from(matches!(
                         fault.as_str(),
-                        "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
+                        "fork-indexer"
+                            | "fork-rich-indexer"
+                            | "fork-epoch-indexer"
+                            | "multi-peer-longer-chain"
                     )),
                 matches!(
                     fault.as_str(),
@@ -2173,7 +2181,15 @@ fn main() -> Result<()> {
         None
     };
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
-    let target = blocks.last().unwrap().hash();
+    let deferred_block = if fault == "multi-peer-longer-chain" {
+        Some(blocks.pop().context("missing deferred block")?)
+    } else {
+        None
+    };
+    let leader_target = blocks.last().unwrap().hash();
+    let target = deferred_block
+        .as_ref()
+        .map_or_else(|| leader_target.clone(), BlockView::hash);
     let initial_height = blocks.last().unwrap().number();
     let target_fingerprint = format!("{target:#x}");
     let database = std::env::var_os("CKB_DST_INTERNAL_DB").map(std::path::PathBuf::from);
@@ -2242,6 +2258,7 @@ fn main() -> Result<()> {
             | "hold-block"
             | "multi-peer"
             | "multi-peer-hold"
+            | "multi-peer-longer-chain"
             | "reconnect"
             | "message-reconnect"
     )));
@@ -2289,7 +2306,10 @@ fn main() -> Result<()> {
         fault.as_str(),
         "mine-hold" | "mine-reconnect"
     )));
-    let known_tips = Arc::new(Mutex::new(HashSet::from([target.clone()])));
+    let known_tips = Arc::new(Mutex::new(HashSet::from([
+        target.clone(),
+        leader_target.clone(),
+    ])));
     let websocket_mode = fault == "mine-websocket";
     let subscription_mode = fault == "mine-subscription" || websocket_mode;
     let subscription_available = Arc::new(AtomicBool::new(false));
@@ -2316,7 +2336,10 @@ fn main() -> Result<()> {
     let backup_identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([3; 32])
         .map_err(|e| anyhow::anyhow!("backup identity: {e}"))?
         .peer_id();
-    let rpc_expected_peer = if matches!(fault.as_str(), "multi-peer" | "multi-peer-hold") {
+    let rpc_expected_peer = if matches!(
+        fault.as_str(),
+        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain"
+    ) {
         &backup_identity
     } else {
         &identity
@@ -2330,7 +2353,7 @@ fn main() -> Result<()> {
     let leader = NodeConfig {
         consensus: consensus.clone(),
         blocks,
-        target: target.clone(),
+        target: leader_target,
         leader: true,
         transaction: transaction.clone(),
         ready: ready.clone(),
@@ -2399,10 +2422,17 @@ fn main() -> Result<()> {
         reject_future: fault == "mine-future",
         protocol_trace: protocol_trace.clone(),
     };
-    let backup = if matches!(fault.as_str(), "multi-peer" | "multi-peer-hold") {
+    let backup = if matches!(
+        fault.as_str(),
+        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain"
+    ) {
         let mut backup = leader.clone();
         backup.node_key = 3;
         backup.scope = Arc::clone(&backup_scope);
+        if let Some(block) = &deferred_block {
+            backup.blocks.push(block.clone());
+            backup.target = target.clone();
+        }
         Some(backup)
     } else {
         None
@@ -2410,7 +2440,7 @@ fn main() -> Result<()> {
     let follower = NodeConfig {
         consensus,
         blocks: follower_blocks,
-        target,
+        target: target.clone(),
         leader: false,
         transaction,
         ready,
@@ -2727,14 +2757,20 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
-    if matches!(fault.as_str(), "multi-peer" | "multi-peer-hold") {
+    if matches!(
+        fault.as_str(),
+        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain"
+    ) {
         let hold_primary = fault == "multi-peer-hold";
+        let release_backup = fault == "multi-peer-longer-chain";
         let follower_network = Arc::clone(&follower_network);
         let leader_network = Arc::clone(&leader_network);
         let block_primary = Arc::clone(&block_primary);
         let fault_done = Arc::clone(&fault_done);
         let primary = identity;
         let backup = backup_identity;
+        let follower_sync = Arc::clone(&follower_sync);
+        let expected_tip = target;
         sim.client("fault", async move {
             loop {
                 let ready = follower_network
@@ -2743,20 +2779,23 @@ fn main() -> Result<()> {
                     .as_ref()
                     .is_some_and(|(state, _)| {
                         state.with_peer_registry(|registry| {
-                            [&primary, &backup].into_iter().all(|id| {
-                                registry
-                                    .get_key_by_peer_id(id)
-                                    .and_then(|key| registry.peers().get(&key))
-                                    .is_some_and(|peer| {
-                                        peer.identify_info.is_some()
-                                            && peer
-                                                .protocols
-                                                .contains_key(&SupportProtocols::Sync.protocol_id())
-                                            && peer.protocols.contains_key(
-                                                &SupportProtocols::RelayV3.protocol_id(),
-                                            )
-                                    })
-                            })
+                            [&primary, &backup]
+                                .into_iter()
+                                .take(if release_backup { 1 } else { 2 })
+                                .all(|id| {
+                                    registry
+                                        .get_key_by_peer_id(id)
+                                        .and_then(|key| registry.peers().get(&key))
+                                        .is_some_and(|peer| {
+                                            peer.identify_info.is_some()
+                                                && peer.protocols.contains_key(
+                                                    &SupportProtocols::Sync.protocol_id(),
+                                                )
+                                                && peer.protocols.contains_key(
+                                                    &SupportProtocols::RelayV3.protocol_id(),
+                                                )
+                                        })
+                                })
                         })
                     });
                 if ready {
@@ -2780,6 +2819,40 @@ fn main() -> Result<()> {
             if hold_primary {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 turmoil::release("leader", "follower");
+            }
+            if release_backup {
+                loop {
+                    let disconnected =
+                        follower_network
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|(state, _)| {
+                                state.with_peer_registry(|registry| {
+                                    registry.get_key_by_peer_id(&primary).is_none()
+                                })
+                            });
+                    if disconnected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let shared = follower_sync
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("follower alive");
+                assert_ne!(
+                    shared.active_chain().tip_header().hash(),
+                    expected_tip,
+                    "follower reached the backup tip before the link was released"
+                );
+                assert!(
+                    shared.store().get_block(&expected_tip).is_none(),
+                    "follower stored the backup block before the link was released"
+                );
+                turmoil::release("backup", "follower");
             }
             loop {
                 let failed_over =
@@ -2941,6 +3014,9 @@ fn main() -> Result<()> {
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
     });
+    if fault == "multi-peer-longer-chain" {
+        sim.hold("backup", "follower");
+    }
     let result = ckb_network::with_simulation_seed(seed, || {
         ckb_systemtime::with_simulation_clock(
             || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),

@@ -99,6 +99,7 @@ fn run_p2p_scenarios(seed: u64) {
         "multi-peer produced different outcome fingerprints; rerun with `cargo run -p ckb-dst -- {seed} 12 multi-peer relay`"
     );
     run_case("12", "multi-peer-hold", "relay");
+    run_case("3", "multi-peer-longer-chain", "sync");
     run_case("12", "reconnect", "relay");
     run_case("12", "message-reconnect", "relay");
     run_case("12", "dial-failure", "relay");
