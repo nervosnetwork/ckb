@@ -1051,6 +1051,27 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     }
     Ok::<(), std::io::Error>(())
     }.await;
+    if result.is_ok() && drop_relay_request && reconnect_transport.is_none() {
+        let hash = transaction.as_ref().expect("transaction to request").hash();
+        let fetched = shared
+            .shared()
+            .tx_pool_controller()
+            .fetch_txs_with_cycles(std::collections::HashSet::from([hash.clone()]))
+            .await
+            .expect("query follower transaction pool");
+        assert!(
+            fetched.is_empty(),
+            "transaction unexpectedly reached the follower pool"
+        );
+        assert!(!shared.state().already_known_tx(&hash));
+        assert!(
+            shared
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .is_none()
+        );
+    }
     if let Some(connection) = connection.take() {
         connection.close().await;
     }
@@ -1492,6 +1513,23 @@ fn seeded_two_nodes_replay_across_processes() {
                 ] {
                     assert!(first.contains(expected), "seed {seed}: missing {expected}");
                 }
+            }
+            if drop_request && !reconnect {
+                let dropped = first
+                    .find("follower fault drop-get-relay-transactions")
+                    .expect("transaction request was dropped");
+                let expired = first
+                    .find("follower transaction-request-expired")
+                    .expect("single-peer request expired");
+                assert!(dropped < expired, "request must expire after it is dropped");
+                assert!(
+                    !first.contains("follower transaction-verified"),
+                    "transaction unexpectedly arrived after the only request was dropped"
+                );
+                assert!(
+                    !first.contains("leader incoming protocol=101 kind=GetRelayTransactions"),
+                    "dropped request unexpectedly reached the leader"
+                );
             }
             if reconnect {
                 let verified = first

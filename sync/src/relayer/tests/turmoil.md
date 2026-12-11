@@ -203,9 +203,12 @@ variant checks that the leader emits its transaction announcement while the link
 is held, the follower receives it only after release, and relay succeeds; it also
 compares the recorded traces across processes. `hold` models delay, not packet
 loss. Another variant discards one complete `GetRelayTransactions` message at the
-adapter and records the subsequent events through the retry window. The test
-requires the drop to occur and compares traces; it does not require the transaction
-to remain unavailable. This is application-message loss, not TCP packet loss.
+adapter and records the subsequent events through the retry window. With one
+announcing peer and no reannouncement, the test checks that the leader never
+receives the request, the queued request expires, and the transaction remains
+unavailable through the end of this scenario. This captures the current scenario,
+not a requirement to discard future announcements. It is application-message
+loss, not TCP packet loss.
 A further variant sends disconnect callbacks to both nodes, then reconnects their
 existing protocol state with a new session ID. It checks that the verified
 transaction remains in the follower's pool and both sides exchange GetHeaders
