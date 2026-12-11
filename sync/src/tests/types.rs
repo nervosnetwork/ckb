@@ -1,6 +1,7 @@
 use ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE;
 use ckb_network::PeerIndex;
 use ckb_shared::types::HeaderIndexView;
+use ckb_systemtime::{Instant, ManualMonoClock, MonoClock};
 use ckb_types::{
     U256,
     core::{BlockNumber, EpochNumberWithFraction, HeaderBuilder},
@@ -9,15 +10,16 @@ use ckb_types::{
 use rand::{Rng, thread_rng};
 use std::{
     collections::{BTreeMap, HashMap},
+    sync::Arc,
     sync::atomic::{
         AtomicUsize,
         Ordering::{Acquire, SeqCst},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::{
-    tests::util::build_chain,
+    tests::util::{build_chain, build_chain_with_mono_clock},
     types::{FILTER_TTL, TtlFilter, UnknownTxHashPriority},
 };
 
@@ -132,6 +134,93 @@ fn pop_ask_for_txs_retries_with_another_peer() {
     let queue = state.unknown_tx_hashes();
     let priority = queue.get_priority(&hash).expect("retry awaits a reply");
     assert_eq!(priority.requesting_peer(), Some(second_peer));
+}
+
+#[test]
+fn old_unknown_tx_survives_its_first_request() {
+    let clock = ManualMonoClock::new();
+    let (shared, _chain) = build_chain_with_mono_clock(0, Arc::new(clock.clone()));
+    let state = shared.state();
+    let peer = PeerIndex::from(0);
+    let hash = Byte32::zero();
+    let queued_at = clock.now();
+    let elapsed = RETRY_ASK_TX_TIMEOUT_INCREASE + Duration::from_secs(1);
+    clock.advance(elapsed);
+    state
+        .unknown_tx_hashes()
+        .push(hash.clone(), UnknownTxHashPriority::new(peer, queued_at));
+
+    assert_eq!(
+        state.pop_ask_for_txs().get(&peer),
+        Some(&vec![hash.clone()])
+    );
+    let queue = state.unknown_tx_hashes();
+    let priority = queue
+        .get_priority(&hash)
+        .expect("waiting for the first reply");
+    assert_eq!(priority.requesting_peer(), Some(peer));
+    assert_eq!(
+        priority.next_request_at(),
+        queued_at + elapsed + RETRY_ASK_TX_TIMEOUT_INCREASE
+    );
+}
+
+#[test]
+fn unknown_tx_enqueue_and_retry_use_injected_clock() {
+    let clock = ManualMonoClock::new();
+    let (shared, _chain) = build_chain_with_mono_clock(0, Arc::new(clock.clone()));
+    let state = shared.state();
+    let first = PeerIndex::from(0);
+    let second = PeerIndex::from(1);
+    let hash = Byte32::zero();
+    state.peers().sync_connected(first, false, false, false);
+    state.peers().sync_connected(second, false, false, false);
+    let initial = clock.now();
+    assert!(state.add_ask_for_txs(first, vec![hash.clone()]).is_ok());
+    assert!(state.add_ask_for_txs(second, vec![hash.clone()]).is_ok());
+    assert_eq!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&hash)
+            .unwrap()
+            .next_request_at(),
+        initial
+    );
+    assert!(state.pop_ask_for_txs().is_empty());
+    clock.advance(Duration::from_nanos(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&first),
+        Some(&vec![hash.clone()])
+    );
+    clock.advance(RETRY_ASK_TX_TIMEOUT_INCREASE);
+    assert!(state.pop_ask_for_txs().is_empty());
+    clock.advance(Duration::from_nanos(1));
+    assert_eq!(
+        state.pop_ask_for_txs().get(&second),
+        Some(&vec![hash.clone()])
+    );
+    assert_eq!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&hash)
+            .unwrap()
+            .next_request_at(),
+        clock.now() + RETRY_ASK_TX_TIMEOUT_INCREASE
+    );
+}
+
+#[test]
+fn getheaders_pending_request_respects_the_retry_boundary() {
+    let clock = ManualMonoClock::new();
+    let (shared, _chain) = build_chain_with_mono_clock(0, Arc::new(clock.clone()));
+    let chain = shared.active_chain();
+    let key = (PeerIndex::from(0), Byte32::zero());
+    assert!(chain.try_record_getheaders_request(key.clone()));
+    clock.advance(Duration::from_secs(15) - Duration::from_nanos(1));
+    assert!(!chain.try_record_getheaders_request(key.clone()));
+    clock.advance(Duration::from_nanos(1));
+    assert!(chain.try_record_getheaders_request(key.clone()));
+    assert!(!chain.try_record_getheaders_request(key));
 }
 
 #[test]

@@ -4,6 +4,7 @@ use ckb_dao::DaoCalculator;
 use ckb_reward_calculator::RewardCalculator;
 use ckb_shared::{Shared, SharedBuilder, Snapshot};
 use ckb_store::ChainStore;
+use ckb_systemtime::{SharedMonoClock, SystemMonoClock};
 use ckb_test_chain_utils::{always_success_cellbase, always_success_consensus};
 use ckb_types::prelude::*;
 use ckb_types::{
@@ -15,13 +16,25 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub fn build_chain(tip: BlockNumber) -> (SyncShared, ChainServiceScope) {
+    build_chain_with_mono_clock(tip, Arc::new(SystemMonoClock))
+}
+
+pub fn build_chain_with_mono_clock(
+    tip: BlockNumber,
+    mono_clock: SharedMonoClock,
+) -> (SyncShared, ChainServiceScope) {
     let (shared, mut pack) = SharedBuilder::with_temp_db()
         .consensus(always_success_consensus())
         .build()
         .unwrap();
     let chain_scope = ChainServiceScope::new(pack.take_chain_services_builder());
     generate_blocks(&shared, chain_scope.chain_controller(), tip);
-    let sync_shared = SyncShared::new(shared, Default::default(), pack.take_relay_tx_receiver());
+    let sync_shared = SyncShared::new_with_mono_clock(
+        shared,
+        Default::default(),
+        pack.take_relay_tx_receiver(),
+        mono_clock,
+    );
     (sync_shared, chain_scope)
 }
 
