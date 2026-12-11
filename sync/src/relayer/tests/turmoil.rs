@@ -634,6 +634,160 @@ fn relay_ignores_late_response_from_previous_request_peer() {
 }
 
 #[test]
+fn relay_retries_only_the_missing_transaction_from_a_partial_batch() {
+    let (chain, mut relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let mut sync = crate::synchronizer::Synchronizer::new(
+        chain.chain_controller().clone(),
+        Arc::clone(relayer.shared()),
+    );
+    let sync_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+    let (outbound, mut receiver) = tokio::sync::mpsc::channel(8);
+    let context = Arc::new(MockProtocolContext::with_outbound(
+        SupportProtocols::RelayV3,
+        outbound,
+    ));
+    let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+    let first = PeerIndex::from(0);
+    let second = PeerIndex::from(1);
+    let received = ckb_types::core::TransactionBuilder::default().build();
+    let missing = ckb_types::core::TransactionBuilder::default()
+        .version(1u32)
+        .build();
+    let received_hash = received.hash();
+    let missing_hash = missing.hash();
+    let announcement = packed::RelayMessage::new_builder()
+        .set(
+            packed::RelayTransactionHashes::new_builder()
+                .tx_hashes(vec![received_hash.clone(), missing_hash.clone()])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let response = |transaction: &ckb_types::core::TransactionView| {
+        packed::RelayMessage::new_builder()
+            .set(
+                packed::RelayTransactions::new_builder()
+                    .transactions(vec![
+                        packed::RelayTransaction::new_builder()
+                            .transaction(transaction.data())
+                            .cycles(0u64)
+                            .build(),
+                    ])
+                    .build(),
+            )
+            .build()
+            .as_bytes()
+    };
+    let partial = response(&received);
+    let retry_response = response(&missing);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(35))
+        .build();
+    sim.client("relay", async move {
+        relayer.shared().state().use_simulation_clock();
+        for peer in [first, second] {
+            sync_context.add_peer(simulated_peer(peer));
+            sync.connected(Arc::clone(&sync_context) as _, peer, "3")
+                .await;
+            relayer.connected(Arc::clone(&protocol), peer, "3").await;
+            relayer
+                .received(Arc::clone(&protocol), peer, announcement.clone())
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let (_, peer, bytes) = receiver.try_recv().expect("initial batch request");
+        assert_eq!(peer, first);
+        let message = packed::RelayMessageReader::from_slice(&bytes).unwrap();
+        let packed::RelayMessageUnionReader::GetRelayTransactions(request) = message.to_enum()
+        else {
+            panic!("expected transaction request");
+        };
+        let requested: std::collections::HashSet<_> = request
+            .tx_hashes()
+            .iter()
+            .map(|hash| hash.to_entity())
+            .collect();
+        assert_eq!(request.tx_hashes().len(), 2);
+        assert_eq!(
+            requested,
+            std::collections::HashSet::from([received_hash.clone(), missing_hash.clone()])
+        );
+        assert!(receiver.try_recv().is_err());
+
+        relayer
+            .received(Arc::clone(&protocol), first, partial)
+            .await;
+        assert!(relayer.shared().state().already_known_tx(&received_hash));
+        assert!(!relayer.shared().state().already_known_tx(&missing_hash));
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&received_hash)
+                .is_none()
+        );
+        assert_eq!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&missing_hash)
+                .unwrap()
+                .requesting_peer(),
+            Some(first)
+        );
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "missing transaction retried before timeout"
+        );
+
+        tokio::time::sleep(
+            ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE + Duration::from_millis(100),
+        )
+        .await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let (_, peer, bytes) = receiver.try_recv().expect("missing transaction retry");
+        assert_eq!(peer, second);
+        let message = packed::RelayMessageReader::from_slice(&bytes).unwrap();
+        let packed::RelayMessageUnionReader::GetRelayTransactions(request) = message.to_enum()
+        else {
+            panic!("expected retry transaction request");
+        };
+        assert_eq!(request.tx_hashes().len(), 1);
+        assert_eq!(
+            request.tx_hashes().get(0).unwrap().to_entity(),
+            missing_hash
+        );
+        assert!(receiver.try_recv().is_err());
+        relayer
+            .received(Arc::clone(&protocol), second, retry_response)
+            .await;
+        assert!(relayer.shared().state().already_known_tx(&missing_hash));
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&missing_hash)
+                .is_none()
+        );
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}
+
+#[test]
 fn inflight_block_timeout_follows_simulated_time() {
     let mut sim = turmoil::Builder::new()
         .rng_seed(7)

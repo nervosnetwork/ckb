@@ -65,6 +65,11 @@ request whose response is accepted by the Relay state machine. The test does not
 exercise sockets, verify the synthetic transaction in the pool, establish an
 incident, or imply that reannouncement is automatic.
 
+`relay_retries_only_the_missing_transaction_from_a_partial_batch` has two
+modeled peers announce two synthetic transactions. The first peer returns one;
+after the timeout the second receives a request only for the missing hash. The
+test checks Relay's known and queued state, not tx-pool verification or sockets.
+
 The Relay retry and GetHeaders dedup scenarios enable a node clock backed
 by the current Tokio runtime. Advancing Turmoil time drives the unknown-transaction
 request queue and GetHeaders dedup deadlines. The hook must be installed before
