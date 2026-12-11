@@ -203,6 +203,7 @@ mod simulation_tests {
         });
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn discovery_filter_replays_across_processes() {
         const CHILD: &str = "CKB_DISCOVERY_FILTER_SEED";
@@ -222,15 +223,12 @@ mod simulation_tests {
             return;
         }
         let run = |seed: u64| {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "protocols::discovery::addr::simulation_tests::discovery_filter_replays_across_processes",
-                    "--nocapture",
-                ])
-                .env(CHILD, seed.to_string())
-                .output()
-                .unwrap();
+            let output = crate::simulation_test_process::run_trace_child(
+                "protocols::discovery::addr::simulation_tests::discovery_filter_replays_across_processes",
+                CHILD,
+                &seed.to_string(),
+                std::time::Duration::from_secs(30),
+            ).unwrap();
             assert!(
                 output.status.success(),
                 "{}",
