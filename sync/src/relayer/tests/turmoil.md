@@ -121,7 +121,7 @@ Identify and a test wrapper around the real Feeler handler. The real outbound
 peer service selects the unverified address and schedules the successful probe;
 the test supplies the simulated transport. It also fails the first scheduled
 probe for that address, starts the listener, checks that no retry occurs before
-the 60-second deadline, and observes a successful retry. Another scenario reconnects the same two network services and checks
+or at the 60-second deadline, and observes a successful retry. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
 `tentacle_event_trace_replays_across_processes` compares the events observed by
 the test clients for both endpoints (connection, received message, timer and

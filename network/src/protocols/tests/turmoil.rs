@@ -1453,6 +1453,10 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
                 .is_err(),
             "feeler retried before its cooldown expired"
         );
+        // The attempt is still recent at exactly 60 seconds; the outbound
+        // service's next one-second tick is the first opportunity to retry.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(dials.try_recv().is_err(), "feeler retried at the deadline");
         let (dial_addr, target) = tokio::time::timeout(Duration::from_secs(5), dials.recv())
             .await?
             .expect("outbound service must retry the feeler");
