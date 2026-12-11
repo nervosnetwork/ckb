@@ -9,7 +9,9 @@ transaction announcements, requests and replies, held links, and a three-block
 exchange between independent Sync states. Two tests compare selected event traces
 from fresh processes with the same seed, including timer firings and hashes of
 inbound and outbound protocol messages. Their genesis timestamp and simulated
-epoch are fixed so the block locator is comparable across processes.
+epoch are fixed so the block locator is comparable across processes. The
+cross-process trace comparisons use a 30-second real-time watchdog per child;
+a timeout terminates and reaps the child and reports its captured output.
 
 `recorded_sync_relay_session_replays_in_new_process` also records one controlled
 single-peer session, a two-peer disconnect scenario, and a send-failure retry
