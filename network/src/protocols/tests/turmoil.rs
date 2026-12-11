@@ -1190,6 +1190,101 @@ fn run_discovery_exchange(hold_link: bool, seed: u64) {
     });
 }
 
+#[cfg(feature = "simulation")]
+#[test]
+fn hole_punching_protocol_negotiates_over_turmoil() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let state = |path: &std::path::Path| {
+        Arc::new(
+            NetworkState::from_config(NetworkConfig {
+                path: path.to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 5,
+                support_protocols: vec![ckb_app_config::SupportProtocol::HolePunching],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let first = state(first_dir.path());
+    let second = state(second_dir.path());
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let other_barrier = Arc::clone(&barrier);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(15))
+        .build();
+    sim.client("listener", async move {
+        run_hole_punching_node(first, true, barrier).await?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        run_hole_punching_node(second, false, other_barrier).await?;
+        Ok(())
+    });
+    crate::with_simulation_seed(7, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+    })
+    .unwrap();
+}
+
+#[cfg(feature = "simulation")]
+async fn run_hole_punching_node(
+    state: Arc<NetworkState>,
+    listener: bool,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> std::io::Result<()> {
+    let service = crate::NetworkService::new(
+        Arc::clone(&state),
+        vec![],
+        vec![],
+        ("dst".into(), "dst-test".into(), crate::Flags::COMPATIBILITY),
+        crate::network::TransportType::Tcp,
+    );
+    let (_network, control, task) = service.start_simulation();
+    let socket = if listener {
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7895").await?;
+        listener.accept().await?.0
+    } else {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        turmoil::net::TcpStream::connect(("listener", 7895)).await?
+    };
+    let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+    let info = if listener {
+        RawSessionInfo::inbound(p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?))
+    } else {
+        RawSessionInfo::outbound(TargetProtocol::Single(
+            SupportProtocols::Identify.protocol_id(),
+        ))
+    };
+    control
+        .raw_session(socket, remote, info)
+        .await
+        .map_err(std::io::Error::other)?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state.with_peer_registry(|registry| {
+            registry.peers().values().any(|peer| {
+                peer.identify_info.is_some()
+                    && peer
+                        .protocols
+                        .contains_key(&SupportProtocols::HolePunching.protocol_id())
+            })
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    barrier.wait().await;
+    control.shutdown().await.map_err(std::io::Error::other)?;
+    task.await.map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 #[cfg(feature = "turmoil-transport")]
 #[test]
 fn outbound_service_dials_through_simulation_transport() {

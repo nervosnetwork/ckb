@@ -102,7 +102,10 @@ healthy Identify handler after its silent session is removed; it checks that the
 new session ID differs and Identify data is registered. The silent and healthy
 handlers run in separate service instances with the same test identity.
 Discovery address exchange is also checked after an initial two-second link hold: it must remain incomplete while held and finish after release. This is
-a delayed reliable link, not packet loss or a Discovery send-error test. Another scenario reconnects the same two network services and checks
+a delayed reliable link, not packet loss or a Discovery send-error test. A
+separate two-peer test negotiates the real HolePunching protocol and checks its
+registration on both peers; it does not exercise NAT traversal or real socket
+hole punching. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
 `tentacle_event_trace_replays_across_processes` compares the events observed by
 the test clients for both endpoints (connection, received message, timer and

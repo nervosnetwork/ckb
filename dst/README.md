@@ -232,7 +232,8 @@ in `bloom-filters` 0.1.2, but is a separate implementation because that crate
 does not accept an RNG; ordinary nodes continue to use the production filter.
 The two implementations must be kept in sync when the dependency changes.
 The runner configures direct simulated connections and does not enable the
-HolePunching protocol. NAT traversal uses real sockets and randomness and is
+HolePunching protocol. A separate network test checks protocol negotiation and
+registration over Turmoil; NAT traversal uses real sockets and randomness and is
 not covered. DNS seeding currently returns immediately in CKB because its
 verification key is empty; the runner does not simulate DNS resolution.
 Successful runs print the expected tip and transaction hashes; the process test
