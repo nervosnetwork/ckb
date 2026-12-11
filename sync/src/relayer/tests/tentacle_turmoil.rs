@@ -190,6 +190,9 @@ struct NodeConfig {
     weak: Arc<Mutex<Option<std::sync::Weak<SyncShared>>>>,
     use_worker: bool,
     expect_ping_timeout: bool,
+    ping_timeout_reconnect: bool,
+    registered: Arc<AtomicUsize>,
+    disconnected: Arc<AtomicUsize>,
     reconnect: bool,
     incoming: Option<tokio::sync::mpsc::UnboundedReceiver<TcpStream>>,
     network_dir: Option<std::path::PathBuf>,
@@ -219,6 +222,9 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         weak,
         use_worker,
         expect_ping_timeout,
+        ping_timeout_reconnect,
+        registered,
+        disconnected,
         reconnect,
         mut incoming,
         network_dir,
@@ -291,7 +297,11 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             max_outbound_peers: 5,
             support_protocols: vec![SupportProtocol::Ping, SupportProtocol::Discovery],
             ping_interval_secs: 1,
-            ping_timeout_secs: if expect_ping_timeout { 3 } else { 60 },
+            ping_timeout_secs: if expect_ping_timeout || ping_timeout_reconnect {
+                3
+            } else {
+                60
+            },
             connect_outbound_interval_secs: if auto_dial.is_some() { 1 } else { 0 },
             whitelist_peers: auto_dial.iter().cloned().collect(),
             ..Default::default()
@@ -461,6 +471,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
     let mut synchronized = false;
     let mut submitted = false;
     let mut observed_connection = false;
+    let mut previous_session = None;
     let mut disconnect_requested = false;
     let mut reconnect_started = false;
     loop {
@@ -486,7 +497,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                 submitted = true;
             }
             _ = poll.tick() => {
-                if reconnect && leader && !disconnect_requested && connected.load(Ordering::Relaxed) >= 2 {
+                if reconnect && !ping_timeout_reconnect && leader && !disconnect_requested && connected.load(Ordering::Relaxed) >= 2 {
                     assert!(!*chain_ready.borrow(), "follower already synchronized before disconnect");
                     let peer = state.with_peer_registry(|registry| registry.peers().keys().next().copied());
                     if let Some(peer) = peer {
@@ -496,6 +507,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                 }
                 if reconnect && observed_connection && state.with_peer_registry(|registry| registry.peers().is_empty()) {
                     observed_connection = false;
+                    disconnected.fetch_or(if leader { 1 } else { 2 }, Ordering::Relaxed);
                     if !leader && !reconnect_started && auto_dial.is_none() {
                         let socket = TcpStream::connect(("leader", 7891)).await?;
                         let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
@@ -509,15 +521,23 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                     finished.send(true).unwrap();
                     break;
                 }
-                if !observed_connection && state.with_peer_registry(|registry| registry.peers().values().any(|peer| {
-                    peer.identify_info.is_some()
-                        && peer.protocols.contains_key(&SupportProtocols::Ping.protocol_id())
-                        && peer.protocols.contains_key(&SupportProtocols::Discovery.protocol_id())
-                        && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id())
-                        && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())
-                })) {
-                    connected.fetch_add(1, Ordering::Relaxed);
-                    observed_connection = true;
+                if !observed_connection {
+                    let session = state.with_peer_registry(|registry| registry.peers().values().find(|peer| {
+                        peer.identify_info.is_some()
+                            && peer.protocols.contains_key(&SupportProtocols::Ping.protocol_id())
+                            && peer.protocols.contains_key(&SupportProtocols::Discovery.protocol_id())
+                            && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id())
+                            && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())
+                    }).map(|peer| peer.session_id));
+                    if let Some(session) = session {
+                        if ping_timeout_reconnect && let Some(previous) = previous_session {
+                            assert_ne!(session, previous, "reconnect must use a new session");
+                        }
+                        previous_session = Some(session);
+                        registered.fetch_or(if leader { 1 } else { 2 }, Ordering::Relaxed);
+                        connected.fetch_add(1, Ordering::Relaxed);
+                        observed_connection = true;
+                    }
                 }
                 if !leader && shared.active_chain().tip_header().hash() == target_tip {
                     if !synchronized {
@@ -582,6 +602,13 @@ fn real_tentacle_disconnects_after_ping_timeout() {
 }
 
 #[test]
+fn real_tentacle_recovers_after_link_hold_disconnect() {
+    for seed in simulation_seeds() {
+        run_scenario(seed, LinkFault::PingTimeoutReconnect, false);
+    }
+}
+
+#[test]
 fn real_tentacle_sync_and_relay_after_reconnect() {
     for seed in simulation_seeds() {
         run_scenario(seed, LinkFault::Reconnect, false);
@@ -608,6 +635,7 @@ enum LinkFault {
     HoldAfterConnect,
     HoldBlocks,
     PingTimeout,
+    PingTimeoutReconnect,
     Reconnect,
     AutoReconnect,
     Fork,
@@ -721,6 +749,9 @@ fn run_pair(
     let observer = stopped.clone();
     let mut fault_observer = stopped.clone();
     let connected = Arc::new(AtomicUsize::new(0));
+    // Bits 1 and 2 track the leader and follower independently.
+    let disconnected = Arc::new(AtomicUsize::new(0));
+    let registered = Arc::new(AtomicUsize::new(0));
     let weak_leader = Arc::new(Mutex::new(None));
     let weak_follower = Arc::new(Mutex::new(None));
     let dial_attempts = Arc::new(AtomicUsize::new(0));
@@ -734,8 +765,11 @@ fn run_pair(
         .simulation_duration(Duration::from_secs(80))
         .build();
     let leader_ip = sim.lookup("leader");
-    let leader_network_dir =
-        (fault == LinkFault::AutoReconnect).then(|| tempfile::tempdir().unwrap());
+    let leader_network_dir = matches!(
+        fault,
+        LinkFault::AutoReconnect | LinkFault::PingTimeoutReconnect
+    )
+    .then(|| tempfile::tempdir().unwrap());
     let auto_dial = leader_network_dir.as_ref().map(|dir| {
         let config = NetworkConfig {
             path: dir.path().to_path_buf(),
@@ -766,7 +800,13 @@ fn run_pair(
         weak: Arc::clone(&weak_leader),
         use_worker,
         expect_ping_timeout: fault == LinkFault::PingTimeout,
-        reconnect: matches!(fault, LinkFault::Reconnect | LinkFault::AutoReconnect),
+        ping_timeout_reconnect: fault == LinkFault::PingTimeoutReconnect,
+        registered: Arc::clone(&registered),
+        disconnected: Arc::clone(&disconnected),
+        reconnect: matches!(
+            fault,
+            LinkFault::Reconnect | LinkFault::AutoReconnect | LinkFault::PingTimeoutReconnect
+        ),
         incoming: None,
         network_dir: leader_network_dir
             .as_ref()
@@ -795,7 +835,13 @@ fn run_pair(
         weak: Arc::clone(&weak_follower),
         use_worker,
         expect_ping_timeout: fault == LinkFault::PingTimeout,
-        reconnect: matches!(fault, LinkFault::Reconnect | LinkFault::AutoReconnect),
+        ping_timeout_reconnect: fault == LinkFault::PingTimeoutReconnect,
+        registered: Arc::clone(&registered),
+        disconnected: Arc::clone(&disconnected),
+        reconnect: matches!(
+            fault,
+            LinkFault::Reconnect | LinkFault::AutoReconnect | LinkFault::PingTimeoutReconnect
+        ),
         incoming: None,
         network_dir: None,
         auto_dial,
@@ -811,8 +857,13 @@ fn run_pair(
     ) {
         let connected = Arc::clone(&connected);
         let follower_state = Arc::clone(&weak_follower);
+        let disconnected = Arc::clone(&disconnected);
+        let registered = Arc::clone(&registered);
         sim.client("fault", async move {
-            while connected.load(Ordering::Relaxed) < 2 {
+            while connected.load(Ordering::Relaxed) < 2
+                || (fault == LinkFault::PingTimeoutReconnect
+                    && registered.load(Ordering::Relaxed) != 3)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let inflight = if fault == LinkFault::HoldBlocks {
@@ -854,6 +905,18 @@ fn run_pair(
             );
             if fault == LinkFault::PingTimeout {
                 tokio::time::timeout(Duration::from_secs(12), fault_observer.changed()).await??;
+                assert!(
+                    held_at.elapsed() >= Duration::from_secs(3),
+                    "peer disconnected before the ping timeout"
+                );
+            }
+            if fault == LinkFault::PingTimeoutReconnect {
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    while disconnected.load(Ordering::Relaxed) != 3 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
                 assert!(
                     held_at.elapsed() >= Duration::from_secs(3),
                     "peer disconnected before the ping timeout"
@@ -956,13 +1019,19 @@ fn run_pair(
     );
     assert_eq!(
         connected.load(Ordering::Relaxed),
-        if matches!(fault, LinkFault::Reconnect | LinkFault::AutoReconnect) {
+        if matches!(
+            fault,
+            LinkFault::Reconnect | LinkFault::AutoReconnect | LinkFault::PingTimeoutReconnect
+        ) {
             4
         } else {
             2
         }
     );
-    if fault == LinkFault::AutoReconnect {
+    if matches!(
+        fault,
+        LinkFault::AutoReconnect | LinkFault::PingTimeoutReconnect
+    ) {
         assert!(
             dial_attempts.load(Ordering::Relaxed) >= 3,
             "expected a failed dial, successful dial and reconnect"

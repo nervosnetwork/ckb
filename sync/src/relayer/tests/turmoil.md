@@ -103,7 +103,11 @@ connects real Identify, Ping, Discovery, Time, Sync, Relay, Filter and LightClie
 Tentacle/Turmoil TCP path; two nodes synchronize blocks and relay a verified
 transaction, exchange a valid time message and answer a scripted light-client
 `GetLastState` request with the source tip, including with a temporarily held link. A separate held-link case
-checks disconnection after the virtual Ping timeout. A long hold after a block
+checks disconnection after the virtual Ping timeout. Another case keeps a link
+held until both peers disconnect, then releases it and checks that the real
+outbound service reconnects with new session IDs and completes Sync and
+transaction Relay. It uses a short Ping timeout but observes peer disconnection rather than its reason, so it
+does not independently prove Ping caused the disconnect. A long hold after a block
 request checks that the actual request is retried after the virtual download
 timeout before releasing the link. These timing scenarios use the inline block
 fetch adapter described below. A restart case instead uses the real block-download
