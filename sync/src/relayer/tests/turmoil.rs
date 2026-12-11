@@ -1709,6 +1709,7 @@ fn seeded_two_nodes_replay_across_processes() {
         (true, false, false, true, false),
         (true, false, false, false, true),
         (true, false, true, false, true),
+        (true, true, true, false, true),
     ] {
         for seed in [7, 19] {
             let first = run(seed, relay_tx, hold_link, drop_request, batch, reconnect);
@@ -1855,6 +1856,15 @@ fn seeded_two_nodes_replay_across_processes() {
                     hold < sent && sent < release && release < received,
                     "announcement must be sent while held and received after release"
                 );
+                if drop_request {
+                    let dropped = first
+                        .find("follower fault drop-get-relay-transactions")
+                        .expect("transaction request was dropped");
+                    assert!(
+                        received < dropped,
+                        "request must follow the delayed announcement"
+                    );
+                }
             }
             let second = run(seed, relay_tx, hold_link, drop_request, batch, reconnect);
             if first != second {

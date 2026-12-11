@@ -277,6 +277,10 @@ first transaction request, reconnects, and explicitly injects a second announcem
 from the leader. It checks eventual transaction verification and compares traces;
 the reannouncement is supplied by the test, not a claim that production sends one
 automatically.
+The same drop-and-reconnect case also runs after an initial link hold, checking
+that the delayed announcement is delivered before the dropped request and that
+the selected trace repeats across fresh processes. The hold is a reliable delay;
+the dropped request is an application-message fault.
 These cases do not reproduce a live chain worker's scheduling or Tentacle behavior.
 
 `controlled_block_sync_replays_across_processes` covers dynamic block download
