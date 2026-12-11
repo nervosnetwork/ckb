@@ -102,6 +102,7 @@ fn run_p2p_scenarios(seed: u64) {
     run_case("3", "multi-peer-longer-chain", "sync");
     run_case("3", "multi-peer-discovery", "sync");
     run_case("12", "multi-peer-discovery", "relay");
+    run_case("12", "multi-peer-discovery-retry", "relay");
     run_case("12", "reconnect", "relay");
     run_case("12", "message-reconnect", "relay");
     run_case("12", "dial-failure", "relay");

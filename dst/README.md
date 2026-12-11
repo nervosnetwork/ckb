@@ -206,6 +206,10 @@ the virtual IPs. The peer-store fixture models prior knowledge; real sockets and
 whole-node deterministic replay are outside this scenario.
 With the `relay` workload, the synchronized follower also receives and verifies
 a transaction after the failover.
+`multi-peer-discovery-retry` initially leaves the backup offline. It waits for
+the discovered Feeler dial to fail and clear its pending state, disconnects the
+primary, then starts the backup and requires the retry, multi-block sync, and
+optional transaction relay to complete.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes. Both reconnect scenarios
 require a different session ID with Identify and Sync connected before the

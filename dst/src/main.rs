@@ -1144,6 +1144,7 @@ struct NodeConfig {
     dial_addrs: Vec<ckb_network::multiaddr::Multiaddr>,
     discovered_peer: Option<ckb_network::PeerId>,
     discovered_feeler: Arc<AtomicBool>,
+    discovered_failure: Arc<AtomicBool>,
     seed_discovery_addr: Option<ckb_network::multiaddr::Multiaddr>,
     local_discovery: bool,
     node_key: u8,
@@ -1208,6 +1209,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         dial_addrs,
         discovered_peer,
         discovered_feeler,
+        discovered_failure,
         seed_discovery_addr,
         local_discovery,
         node_key,
@@ -1646,9 +1648,9 @@ async fn node(config: NodeConfig) -> Result<()> {
                 result?;
             }
             Some((addr, target)) = async { dial_requests.as_mut().unwrap().recv().await }, if dial_requests.is_some() => {
-                if discovered_peer.as_ref().is_some_and(|peer| ckb_network::extract_peer_id(&addr).as_ref() == Some(peer))
-                    && state.with_peer_registry(|registry| registry.is_feeler(&addr))
-                {
+                let discovered_probe = discovered_peer.as_ref().is_some_and(|peer| ckb_network::extract_peer_id(&addr).as_ref() == Some(peer))
+                    && state.with_peer_registry(|registry| registry.is_feeler(&addr));
+                if discovered_probe {
                     discovered_feeler.store(true, Ordering::Release);
                 }
                 if block_primary.load(Ordering::Relaxed) && ckb_network::extract_peer_id(&addr).as_ref() == Some(&primary_peer) {
@@ -1659,7 +1661,11 @@ async fn node(config: NodeConfig) -> Result<()> {
                     state.simulation_dial_failed(&addr);
                     continue;
                 }
-                let _ = ckb_network::simulation::dial(&state, &control, addr, target).await;
+                let result = ckb_network::simulation::dial(&state, &control, addr.clone(), target).await;
+                if discovered_probe && result.is_err() {
+                    ensure!(!state.with_peer_registry(|registry| registry.is_feeler(&addr)), "failed discovered probe left Feeler state behind");
+                    discovered_failure.store(true, Ordering::Release);
+                }
             }
             _ = chain_ready.changed(), if leader && !submitted && subscription_ready.load(Ordering::Acquire) && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
                 if protocol_trace.is_some() { record_trace(&protocol_trace, format!("node={node_key} follower-ready-observed")); }
@@ -2046,6 +2052,7 @@ fn main() -> Result<()> {
             "multi-peer-hold",
             "multi-peer-longer-chain",
             "multi-peer-discovery",
+            "multi-peer-discovery-retry",
             "reconnect",
             "message-reconnect",
             "dial-failure",
@@ -2062,7 +2069,7 @@ fn main() -> Result<()> {
     ensure!(
         !matches!(
             fault.as_str(),
-            "multi-peer-longer-chain" | "multi-peer-discovery"
+            "multi-peer-longer-chain" | "multi-peer-discovery" | "multi-peer-discovery-retry"
         ) || height < 100,
         "multi-peer longer-chain scenarios require height below 100"
     );
@@ -2174,7 +2181,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let deferred_count = match fault.as_str() {
-        "multi-peer-discovery" => (100 - height).min(3),
+        "multi-peer-discovery" | "multi-peer-discovery-retry" => (100 - height).min(3),
         "multi-peer-longer-chain" => 1,
         _ => 0,
     };
@@ -2306,6 +2313,7 @@ fn main() -> Result<()> {
             | "multi-peer-hold"
             | "multi-peer-longer-chain"
             | "multi-peer-discovery"
+            | "multi-peer-discovery-retry"
             | "reconnect"
             | "message-reconnect"
     )));
@@ -2370,7 +2378,13 @@ fn main() -> Result<()> {
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
-        .simulation_duration(Duration::from_secs(80))
+        .simulation_duration(Duration::from_secs(
+            if fault == "multi-peer-discovery-retry" {
+                160
+            } else {
+                80
+            },
+        ))
         .build();
     let leader_ip = sim.lookup("leader");
     let identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([1; 32])
@@ -2385,7 +2399,11 @@ fn main() -> Result<()> {
         .peer_id();
     let rpc_expected_peer = if matches!(
         fault.as_str(),
-        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain" | "multi-peer-discovery"
+        "multi-peer"
+            | "multi-peer-hold"
+            | "multi-peer-longer-chain"
+            | "multi-peer-discovery"
+            | "multi-peer-discovery-retry"
     ) {
         &backup_identity
     } else {
@@ -2398,7 +2416,13 @@ fn main() -> Result<()> {
         std::borrow::Cow::Owned(backup_identity.as_bytes().to_vec()),
     ));
     let discovered_feeler = Arc::new(AtomicBool::new(false));
-    let discovery_failover = fault == "multi-peer-discovery";
+    let discovered_failure = Arc::new(AtomicBool::new(false));
+    let discovery_retry = fault == "multi-peer-discovery-retry";
+    let discovery_failover = matches!(
+        fault.as_str(),
+        "multi-peer-discovery" | "multi-peer-discovery-retry"
+    );
+    let (start_backup, mut backup_starting) = tokio::sync::watch::channel(false);
     let leader = NodeConfig {
         consensus: consensus.clone(),
         blocks,
@@ -2410,6 +2434,7 @@ fn main() -> Result<()> {
         dial_addrs: vec![],
         discovered_peer: None,
         discovered_feeler: Arc::clone(&discovered_feeler),
+        discovered_failure: Arc::clone(&discovered_failure),
         seed_discovery_addr: discovery_failover.then(|| backup_addr.clone()),
         local_discovery: discovery_failover,
         node_key: 1,
@@ -2477,7 +2502,11 @@ fn main() -> Result<()> {
     };
     let backup = if matches!(
         fault.as_str(),
-        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain" | "multi-peer-discovery"
+        "multi-peer"
+            | "multi-peer-hold"
+            | "multi-peer-longer-chain"
+            | "multi-peer-discovery"
+            | "multi-peer-discovery-retry"
     ) {
         let mut backup = leader.clone();
         backup.node_key = 3;
@@ -2506,6 +2535,7 @@ fn main() -> Result<()> {
         },
         discovered_peer: discovery_failover.then(|| backup_identity.clone()),
         discovered_feeler: Arc::clone(&discovered_feeler),
+        discovered_failure: Arc::clone(&discovered_failure),
         seed_discovery_addr: None,
         local_discovery: discovery_failover,
         node_key: 2,
@@ -2817,18 +2847,23 @@ fn main() -> Result<()> {
     }
     if matches!(
         fault.as_str(),
-        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain" | "multi-peer-discovery"
+        "multi-peer"
+            | "multi-peer-hold"
+            | "multi-peer-longer-chain"
+            | "multi-peer-discovery"
+            | "multi-peer-discovery-retry"
     ) {
         let hold_primary = fault == "multi-peer-hold";
         let release_backup = matches!(
             fault.as_str(),
-            "multi-peer-longer-chain" | "multi-peer-discovery"
+            "multi-peer-longer-chain" | "multi-peer-discovery" | "multi-peer-discovery-retry"
         );
         let follower_network = Arc::clone(&follower_network);
         let leader_network = Arc::clone(&leader_network);
         let block_primary = Arc::clone(&block_primary);
         let fault_done = Arc::clone(&fault_done);
         let discovered_feeler = Arc::clone(&discovered_feeler);
+        let discovered_failure = Arc::clone(&discovered_failure);
         let primary = identity;
         let backup = backup_identity;
         let follower_sync = Arc::clone(&follower_sync);
@@ -2871,7 +2906,11 @@ fn main() -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             if discovery_failover {
-                while !discovered_feeler.load(Ordering::Acquire) {
+                while !(if discovery_retry {
+                    discovered_failure.load(Ordering::Acquire)
+                } else {
+                    discovered_feeler.load(Ordering::Acquire)
+                }) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
@@ -2926,7 +2965,11 @@ fn main() -> Result<()> {
                         .all(|hash| shared.store().get_block(hash).is_none()),
                     "follower stored a backup-only block before the link was released"
                 );
-                turmoil::release("backup", "follower");
+                if discovery_retry {
+                    start_backup.send(true)?;
+                } else {
+                    turmoil::release("backup", "follower");
+                }
             }
             loop {
                 let failed_over =
@@ -3076,6 +3119,9 @@ fn main() -> Result<()> {
     });
     if let Some(backup) = backup {
         sim.client("backup", async move {
+            if discovery_retry {
+                backup_starting.changed().await?;
+            }
             node(backup)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
