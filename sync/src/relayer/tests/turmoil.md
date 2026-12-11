@@ -116,8 +116,10 @@ a delayed reliable link, not packet loss or a Discovery send-error test. A
 three-node scenario separately has a source advertise a target, then verifies
 that a seeker receives the address over Discovery, the real outbound service
 selects it for a Feeler, and the resulting Identify connection refreshes the
-seeker's address record and clears the pending Feeler state. It does not
-independently observe the Feeler protocol callback. The source's prior knowledge
+seeker's address record and clears the pending Feeler state. The outbound service
+then dials the verified address as a normal connection; the test checks Identify
+and Discovery on that connection. It does not independently observe the Feeler
+protocol callback. The source's prior knowledge
 of the target is seeded by the fixture; transport uses Turmoil TCP, not real
 network sockets, and local-address discovery is enabled for virtual IPs. The
 scenario runs with seeds 7 and 19, both with an immediately available target

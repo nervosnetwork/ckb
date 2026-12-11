@@ -1231,11 +1231,12 @@ fn run_discovery_address_probe(seed: u64, fail_first: bool) {
     let source = state(source_dir.path(), 0);
     let seeker = state(seeker_dir.path(), 1);
     let target = state(target_dir.path(), 0);
+    let target_peer = target.local_peer_id().clone();
     let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
-        .simulation_duration(Duration::from_secs(80))
+        .simulation_duration(Duration::from_secs(110))
         .build();
     let mut target_addr =
         p2p::utils::socketaddr_to_multiaddr(std::net::SocketAddr::new(sim.lookup("target"), 7895));
@@ -1280,6 +1281,7 @@ fn run_discovery_address_probe(seed: u64, fail_first: bool) {
         let (_, control, task) = service.start_simulation();
         let listener = turmoil::net::TcpListener::bind("0.0.0.0:7895").await?;
         target_ready.send(true)?;
+        crate::simulation::accept(&listener, &control).await?;
         crate::simulation::accept(&listener, &control).await?;
         target_done.changed().await?;
         control.shutdown().await.map_err(std::io::Error::other)?;
@@ -1358,6 +1360,33 @@ fn run_discovery_address_probe(seed: u64, fail_first: bool) {
                     && !seeker.with_peer_registry(|registry| registry.is_feeler(&target_addr))
                     && seeker.can_dial(&target_addr)
                 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let (addr, protocol) = tokio::time::timeout(Duration::from_secs(20), dials.recv())
+            .await?
+            .expect("outbound service must dial the verified address");
+        assert_eq!(addr, target_addr);
+        assert!(!seeker.with_peer_registry(|registry| registry.is_feeler(&target_addr)));
+        crate::simulation::dial(&seeker, &control, addr, protocol).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = seeker.with_peer_registry(|registry| {
+                    registry
+                        .get_key_by_peer_id(&target_peer)
+                        .and_then(|id| registry.peers().get(&id))
+                        .is_some_and(|peer| {
+                            peer.is_outbound()
+                                && peer.identify_info.is_some()
+                                && peer
+                                    .protocols
+                                    .contains_key(&SupportProtocols::Discovery.protocol_id())
+                        })
+                });
+                if ready {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
