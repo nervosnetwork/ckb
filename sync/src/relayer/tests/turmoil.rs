@@ -544,6 +544,19 @@ fn relay_ignores_late_response_from_previous_request_peer() {
             panic!("expected transaction request");
         };
         assert_eq!(request.tx_hashes().get(0).unwrap().to_entity(), hash);
+        // An announcement from the same peer while its request is pending
+        // does not add another request or change the next peer.
+        relayer
+            .received(Arc::clone(&protocol), first, announcement.clone())
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "duplicate announcement requested too early"
+        );
         tokio::time::sleep(
             ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE + Duration::from_millis(100),
         )

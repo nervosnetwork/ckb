@@ -51,8 +51,9 @@ The pinned test-generated cases in `fixtures/` are replayed by the suite; they c
 
 `relay_ignores_late_response_from_previous_request_peer` exercises the real
 Relay handler with a simulated context and virtual time. Two modeled peers
-announce a synthetic transaction; after the request advances to the second peer,
-the first peer's late response is ignored. When the second peer does not reply,
+announce a synthetic transaction; an additional announcement from the first peer
+during its pending request does not trigger an early request. After the request
+advances to the second peer, the first peer's late response is ignored. When the second peer does not reply,
 the queued entry expires, and a later injected announcement schedules a new
 request whose response is accepted by the Relay state machine. The test does not
 exercise sockets, verify the synthetic transaction in the pool, establish an
