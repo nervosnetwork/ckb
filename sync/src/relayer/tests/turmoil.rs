@@ -669,6 +669,100 @@ fn inflight_block_timeout_follows_simulated_time() {
 }
 
 #[test]
+fn sync_headers_moves_to_another_peer_after_disconnect() {
+    let (_chain, relayer, _) = build_chain_at(0, 1);
+    let consensus = relayer.shared().consensus().clone();
+    let (outbound, mut receiver) = tokio::sync::mpsc::channel(4);
+    let context = Arc::new(MockProtocolContext::with_outbound(
+        SupportProtocols::Sync,
+        outbound,
+    ));
+    let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+    let peers = [PeerIndex::from(0), PeerIndex::from(1)];
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(5))
+        .build();
+    sim.client("sync", async move {
+        let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+            .build()
+            .unwrap();
+        let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
+        let shared = Arc::new(crate::SyncShared::new(
+            shared,
+            Default::default(),
+            pack.take_relay_tx_receiver(),
+        ));
+        let mut sync =
+            crate::synchronizer::Synchronizer::new(chain.chain_controller().clone(), shared);
+        sync.shared().state().use_simulation_clock();
+        assert!(sync.shared().active_chain().is_initial_block_download());
+        for peer in peers {
+            let mut info = simulated_peer(peer);
+            info.is_whitelist = true;
+            context.add_peer(info);
+            sync.connected(Arc::clone(&protocol), peer, "3").await;
+        }
+        sync.notify(
+            Arc::clone(&protocol),
+            crate::synchronizer::SEND_GET_HEADERS_TOKEN,
+        )
+        .await;
+        let (_, first, bytes) = receiver.recv().await.expect("first GetHeaders");
+        let message = packed::SyncMessageReader::from_slice(&bytes).unwrap();
+        assert!(matches!(
+            message.to_enum(),
+            packed::SyncMessageUnionReader::GetHeaders(_)
+        ));
+        assert!(receiver.try_recv().is_err(), "IBD starts only one peer");
+        assert_eq!(
+            sync.shared()
+                .state()
+                .n_sync_started()
+                .load(Ordering::Acquire),
+            1
+        );
+
+        sync.disconnected(Arc::clone(&protocol), first).await;
+        context.remove_peer(first);
+        assert_eq!(
+            sync.shared()
+                .state()
+                .n_sync_started()
+                .load(Ordering::Acquire),
+            0
+        );
+        sync.notify(
+            Arc::clone(&protocol),
+            crate::synchronizer::SEND_GET_HEADERS_TOKEN,
+        )
+        .await;
+        let (_, second, bytes) = receiver.recv().await.expect("backup GetHeaders");
+        assert_ne!(first, second);
+        assert!(peers.contains(&second));
+        let message = packed::SyncMessageReader::from_slice(&bytes).unwrap();
+        assert!(matches!(
+            message.to_enum(),
+            packed::SyncMessageUnionReader::GetHeaders(_)
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            sync.shared()
+                .state()
+                .n_sync_started()
+                .load(Ordering::Acquire),
+            1
+        );
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}
+
+#[test]
 fn getheaders_dedup_follows_simulated_time() {
     use ckb_shared::SharedBuilder;
     let (_chain, relayer, _) = build_chain(0);

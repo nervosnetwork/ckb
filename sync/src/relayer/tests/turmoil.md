@@ -71,6 +71,12 @@ request queue and GetHeaders dedup deadlines. The hook must be installed before
 either state is populated, and all accesses to that simulated node must remain on
 the same simulated runtime. Production and ordinary tests use the system clock.
 
+`sync_headers_moves_to_another_peer_after_disconnect` exercises Sync callbacks
+with two modeled IBD-eligible peers. Once one peer starts headers synchronization,
+its disconnect releases the started-sync slot and a subsequent notification sends
+GetHeaders to the other peer. It checks peer selection and state accounting, not
+Tentacle disconnection, header responses, or block download.
+
 The block in-flight tracker has a separate simulated millisecond clock.
 The three-block scenario drops one response and verifies that the request remains
 in flight at the exact timeout and is retried after the boundary. This clock also
