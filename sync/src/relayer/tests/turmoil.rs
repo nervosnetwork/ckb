@@ -560,7 +560,7 @@ fn relay_ignores_late_response_from_previous_request_peer() {
         };
         assert_eq!(request.tx_hashes().get(0).unwrap().to_entity(), hash);
         relayer
-            .received(Arc::clone(&protocol), first, response)
+            .received(Arc::clone(&protocol), first, response.clone())
             .await;
         assert!(!relayer.shared().state().already_known_tx(&hash));
         assert_eq!(
@@ -602,6 +602,18 @@ fn relay_ignores_late_response_from_previous_request_peer() {
         assert_eq!(
             receiver.try_recv().expect("request after reannouncement").1,
             first
+        );
+        relayer
+            .received(Arc::clone(&protocol), first, response)
+            .await;
+        assert!(relayer.shared().state().already_known_tx(&hash));
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .is_none()
         );
         Ok(())
     });

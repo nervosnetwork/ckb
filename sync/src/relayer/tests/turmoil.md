@@ -54,8 +54,9 @@ Relay handler with a simulated context and virtual time. Two modeled peers
 announce a synthetic transaction; after the request advances to the second peer,
 the first peer's late response is ignored. When the second peer does not reply,
 the queued entry expires, and a later injected announcement schedules a new
-request. The test does not exercise sockets, verify the synthetic transaction
-in the pool, establish an incident, or imply that reannouncement is automatic.
+request whose response is accepted by the Relay state machine. The test does not
+exercise sockets, verify the synthetic transaction in the pool, establish an
+incident, or imply that reannouncement is automatic.
 
 The Relay retry and GetHeaders dedup scenarios enable a node clock backed
 by the current Tokio runtime. Advancing Turmoil time drives the unknown-transaction
