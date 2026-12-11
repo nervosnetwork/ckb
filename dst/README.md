@@ -67,6 +67,18 @@ review. It should not be treated as a reliable DST primitive without that work.
 These are proposed boundaries and review criteria; they do not claim that the
 branch has already been restructured.
 
+## Current P2P test boundaries
+
+| Layer | What runs | What it establishes |
+| --- | --- | --- |
+| Controlled protocol | Real Sync and Relay handlers with a simulated protocol context, messages, peers and timers; selected sessions can be recorded and replayed. | Protocol behavior for the recorded inputs and the explicitly controlled event loop. The scripted peer and chain boundary are models. |
+| Network integration | Real Tentacle services and protocol handlers over Turmoil TCP, plus the standalone runner with chain and transaction services. | Handshake, protocol lifecycle and end-to-end behavior for selected faults. Real threads, storage and handshake randomness prevent complete deterministic replay. |
+| Experimental scheduling | Controlled block submission and the combined chain/transaction-pool waiting experiment. | Restricted interleavings only; these adapters serialize or alter scheduling and are not a substitute for the production asynchronous path. |
+
+This classification describes the current branch, not a completed separation into
+independent test packages. `make test-dst-p2p` runs tests from these layers; a
+passing run does not guarantee byte-for-byte replay or cover every peer schedule.
+
 ## Running scenarios
 
 Run `make test-dst-p2p` for the simulation clock and header-storage adapter

@@ -1395,24 +1395,39 @@ fn seeded_two_nodes_replay_across_processes() {
             .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
             .spawn()
             .unwrap();
+        let scenario = format!(
+            "seed={seed}, relay={relay_tx}, hold={hold_link}, drop={drop_request}, batch={batch}, reconnect={reconnect}"
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while child.try_wait().unwrap().is_none() {
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
                 child.wait().unwrap();
-                panic!("idle two-node child timed out for seed {seed}");
+                use std::io::{Read, Seek};
+                let mut output = Vec::new();
+                stdout.rewind().unwrap();
+                stdout.read_to_end(&mut output).unwrap();
+                stderr.rewind().unwrap();
+                stderr.read_to_end(&mut output).unwrap();
+                panic!(
+                    "idle two-node child timed out ({scenario}): {}",
+                    String::from_utf8_lossy(&output)
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         let status = child.wait().unwrap();
         if !status.success() {
             use std::io::{Read, Seek};
-            let mut output = String::new();
+            let mut output = Vec::new();
             stdout.rewind().unwrap();
-            stdout.read_to_string(&mut output).unwrap();
+            stdout.read_to_end(&mut output).unwrap();
             stderr.rewind().unwrap();
-            stderr.read_to_string(&mut output).unwrap();
-            panic!("idle two-node child failed for seed {seed}: {output}");
+            stderr.read_to_end(&mut output).unwrap();
+            panic!(
+                "idle two-node child failed ({scenario}), status {status}: {}",
+                String::from_utf8_lossy(&output)
+            );
         }
         std::fs::read_to_string(&path).unwrap()
     };
