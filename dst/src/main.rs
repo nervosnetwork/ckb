@@ -1767,6 +1767,12 @@ async fn node(config: NodeConfig) -> Result<()> {
                     } else { indexer_dir.is_none() };
                     if tx_complete && mining_complete && indexer_complete && subscription_verified.load(Ordering::Acquire) && http_verified.load(Ordering::Acquire) && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
                         ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower completed without an identified peer");
+                        if let Some(backup) = &discovered_peer {
+                            ensure!(state.with_peer_registry(|peers| {
+                                peers.get_key_by_peer_id(&primary_peer).is_none()
+                                    && peers.get_key_by_peer_id(backup).is_some()
+                            }), "backup was not connected after primary disconnection");
+                        }
                         if mine {
                             let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
                             let hash = transaction.as_ref().expect("mining transaction").hash();
@@ -2057,8 +2063,12 @@ fn main() -> Result<()> {
         !matches!(
             fault.as_str(),
             "multi-peer-longer-chain" | "multi-peer-discovery"
-        ) || (height < 100 && workload == "sync"),
-        "multi-peer longer-chain scenarios require sync workload and height below 100"
+        ) || height < 100,
+        "multi-peer longer-chain scenarios require height below 100"
+    );
+    ensure!(
+        fault != "multi-peer-longer-chain" || workload == "sync",
+        "multi-peer-longer-chain requires the sync workload"
     );
     ensure!(
         !matches!(

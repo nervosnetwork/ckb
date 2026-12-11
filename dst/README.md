@@ -203,6 +203,8 @@ disconnects the primary, then releases the held backup link and requires the
 follower to synchronize the backup tip. Local-address discovery is enabled for
 the virtual IPs. The peer-store fixture models prior knowledge; real sockets and
 whole-node deterministic replay are outside this scenario.
+With the `relay` workload, the synchronized follower also receives and verifies
+a transaction after the failover.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes. Both reconnect scenarios
 require a different session ID with Identify and Sync connected before the
