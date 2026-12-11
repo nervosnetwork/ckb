@@ -748,6 +748,7 @@ fn run_pair(
     let (finished, stopped) = tokio::sync::watch::channel(false);
     let observer = stopped.clone();
     let mut fault_observer = stopped.clone();
+    let fault_chain_ready = ready.clone();
     let connected = Arc::new(AtomicUsize::new(0));
     // Bits 1 and 2 track the leader and follower independently.
     let disconnected = Arc::new(AtomicUsize::new(0));
@@ -818,6 +819,7 @@ fn run_pair(
         filter_replies: Arc::clone(&filter_replies),
         genesis_filter: Arc::clone(&genesis_filter),
     };
+    let fault_target_tip = target_tip.clone();
     let follower = NodeConfig {
         consensus,
         blocks: follower_blocks,
@@ -891,6 +893,12 @@ fn run_pair(
             } else {
                 None
             };
+            if fault == LinkFault::PingTimeoutReconnect {
+                assert!(
+                    !*fault_chain_ready.borrow(),
+                    "follower synchronized before the link was held"
+                );
+            }
             turmoil::hold("leader", "follower");
             let held_at = tokio::time::Instant::now();
             let delay = if inflight.is_some() {
@@ -920,6 +928,21 @@ fn run_pair(
                 assert!(
                     held_at.elapsed() >= Duration::from_secs(3),
                     "peer disconnected before the ping timeout"
+                );
+                assert!(
+                    !*fault_chain_ready.borrow(),
+                    "follower synchronized before reconnection"
+                );
+                let shared = follower_state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|weak| weak.upgrade())
+                    .expect("follower state");
+                assert_ne!(
+                    shared.active_chain().tip_header().hash(),
+                    fault_target_tip,
+                    "follower reached the source tip before reconnection"
                 );
             }
             if let Some((block, original)) = inflight {
