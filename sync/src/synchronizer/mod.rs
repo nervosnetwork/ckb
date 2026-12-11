@@ -231,11 +231,10 @@ impl BlockFetchCMD {
     fn run(&mut self, stop_signal: Receiver<()>) {
         loop {
             select! {
-                recv(self.recv) -> msg => {
-                    if let Ok(cmd) = msg {
-                        self.process_fetch_cmd(cmd)
-                    }
-                }
+                recv(self.recv) -> msg => match msg {
+                    Ok(cmd) => self.process_fetch_cmd(cmd),
+                    Err(_) => return,
+                },
                 recv(stop_signal) -> _ => {
                     info!("BlockDownload received exit signal, exit now");
                     return;
@@ -1026,5 +1025,60 @@ impl CKBProtocolHandler for Synchronizer {
         } else if token == NO_PEER_CHECK_TOKEN {
             debug!("No peers connected");
         }
+    }
+}
+
+#[cfg(test)]
+mod block_fetch_cmd_tests {
+    use super::*;
+    use crate::tests::util::build_chain;
+
+    #[test]
+    fn block_download_worker_releases_sync_state_when_channel_closes() {
+        let (shared, _chain) = build_chain(0);
+        let shared = Arc::new(shared);
+        let weak = Arc::downgrade(&shared);
+        let service =
+            ckb_network::ServiceBuilder::<ckb_network::secio::NoopKeyProvider>::default().build(());
+        let (sender, recv) = channel::bounded(2);
+        let (stop_sender, stop_signal) = channel::bounded(1);
+        let (started_sender, started) = channel::bounded(1);
+        let (done_sender, done) = channel::bounded(1);
+        let mut worker = BlockFetchCMD {
+            sync_shared: shared,
+            p2p_control: service.control().clone().into(),
+            recv,
+            can_start: CanStart::Ready,
+            number: 0,
+            start_timestamp: unix_time_as_millis(),
+        };
+        sender
+            .send(FetchCMD {
+                peers: vec![],
+                ibd_state: IBDState::Out,
+            })
+            .unwrap();
+        let handle = std::thread::spawn(move || {
+            let _ = started_sender.send(());
+            worker.run(stop_signal);
+            drop(worker);
+            let _ = done_sender.send(());
+        });
+        if started.recv_timeout(Duration::from_secs(30)).is_err() {
+            let _ = stop_sender.try_send(());
+            panic!("worker did not start in time");
+        }
+        drop(sender);
+        let result = done.recv_timeout(Duration::from_secs(30));
+        if result.is_err() {
+            let _ = stop_sender.try_send(());
+            // Do not block indefinitely on a worker stuck for another reason.
+            if done.recv_timeout(Duration::from_secs(5)).is_ok() {
+                handle.join().unwrap();
+            }
+            panic!("worker did not exit after its queue closed");
+        }
+        handle.join().unwrap();
+        assert!(weak.upgrade().is_none(), "worker retained sync state");
     }
 }
