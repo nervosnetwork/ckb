@@ -765,6 +765,7 @@ fn identify_timeout_follows_turmoil_time() {
     use p2p::service::ProtocolHandle;
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
+    let healthy_dir = tempfile::tempdir().unwrap();
     let state = |path: &std::path::Path| {
         Arc::new(
             NetworkState::from_config(NetworkConfig {
@@ -778,7 +779,11 @@ fn identify_timeout_follows_turmoil_time() {
     };
     let first = state(first_dir.path());
     let second = state(second_dir.path());
+    let healthy = state(healthy_dir.path());
+    let healthy_id = healthy.local_peer_id().clone();
+    let (retry, mut retry_ready) = tokio::sync::watch::channel(false);
     let (finished, mut stopped) = tokio::sync::watch::channel(false);
+    let mut stopped_healthy = finished.subscribe();
     let mut sim = turmoil::Builder::new()
         .rng_seed(7)
         .simulation_duration(Duration::from_secs(15))
@@ -834,6 +839,24 @@ fn identify_timeout_follows_turmoil_time() {
             }
         })
         .await?;
+        retry.send(true).unwrap();
+        let (socket, _) = listener.accept().await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        let local = p2p::utils::socketaddr_to_multiaddr(socket.local_addr()?);
+        control
+            .raw_session(socket, remote, RawSessionInfo::inbound(local))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !first.with_peer_registry(|registry| {
+                registry
+                    .get_key_by_peer_id(&healthy_id)
+                    .and_then(|key| registry.peers().get(&key))
+                    .is_some_and(|peer| peer.identify_info.is_some())
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         finished.send(true).unwrap();
         control.shutdown().await?;
         task.await?;
@@ -866,6 +889,34 @@ fn identify_timeout_follows_turmoil_time() {
         stopped.changed().await?;
         control.shutdown().await?;
         task.await?;
+        Ok(())
+    });
+    sim.client("healthy", async move {
+        let flags = Flags::SYNC | Flags::DISCOVERY | Flags::RELAY;
+        let service = crate::NetworkService::new(
+            healthy,
+            vec![],
+            vec![],
+            ("dst".into(), "test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_network, control, task) = service.start_simulation();
+        retry_ready.changed().await?;
+        let socket = turmoil::net::TcpStream::connect(("listener", 7892)).await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        control
+            .raw_session(
+                socket,
+                remote,
+                RawSessionInfo::outbound(TargetProtocol::Single(
+                    SupportProtocols::Identify.protocol_id(),
+                )),
+            )
+            .await?;
+        // Stay online until the listener has observed the Identify response.
+        stopped_healthy.changed().await?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
         Ok(())
     });
     crate::with_simulation_seed(7, || {
