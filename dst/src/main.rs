@@ -2173,20 +2173,25 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let deferred_count = match fault.as_str() {
+        "multi-peer-discovery" => (100 - height).min(3),
+        "multi-peer-longer-chain" => 1,
+        _ => 0,
+    };
+    let fixture_extra = if deferred_count > 0 {
+        deferred_count
+    } else {
+        u64::from(matches!(
+            fault.as_str(),
+            "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
+        ))
+    };
     let (consensus, mut blocks, follower_blocks) =
         if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
             recovery_fixture(std::path::Path::new(&path))?
         } else {
             fixture(
-                height
-                    + u64::from(matches!(
-                        fault.as_str(),
-                        "fork-indexer"
-                            | "fork-rich-indexer"
-                            | "fork-epoch-indexer"
-                            | "multi-peer-longer-chain"
-                            | "multi-peer-discovery"
-                    )),
+                height + fixture_extra,
                 matches!(
                     fault.as_str(),
                     "fork" | "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
@@ -2222,17 +2227,14 @@ fn main() -> Result<()> {
         None
     };
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
-    let deferred_block = if matches!(
-        fault.as_str(),
-        "multi-peer-longer-chain" | "multi-peer-discovery"
-    ) {
-        Some(blocks.pop().context("missing deferred block")?)
-    } else {
-        None
-    };
+    let split = blocks
+        .len()
+        .checked_sub(deferred_count as usize)
+        .context("missing deferred blocks")?;
+    let deferred_blocks = blocks.split_off(split);
     let leader_target = blocks.last().unwrap().hash();
-    let target = deferred_block
-        .as_ref()
+    let target = deferred_blocks
+        .last()
         .map_or_else(|| leader_target.clone(), BlockView::hash);
     let initial_height = blocks.last().unwrap().number();
     let target_fingerprint = format!("{target:#x}");
@@ -2481,8 +2483,8 @@ fn main() -> Result<()> {
         backup.node_key = 3;
         backup.scope = Arc::clone(&backup_scope);
         backup.seed_discovery_addr = None;
-        if let Some(block) = &deferred_block {
-            backup.blocks.push(block.clone());
+        if !deferred_blocks.is_empty() {
+            backup.blocks.extend(deferred_blocks.iter().cloned());
             backup.target = target.clone();
         }
         Some(backup)
@@ -2831,6 +2833,7 @@ fn main() -> Result<()> {
         let backup = backup_identity;
         let follower_sync = Arc::clone(&follower_sync);
         let expected_tip = target;
+        let deferred_hashes: Vec<_> = deferred_blocks.iter().map(BlockView::hash).collect();
         sim.client("fault", async move {
             loop {
                 let ready = follower_network
@@ -2918,8 +2921,10 @@ fn main() -> Result<()> {
                     "follower reached the backup tip before the link was released"
                 );
                 assert!(
-                    shared.store().get_block(&expected_tip).is_none(),
-                    "follower stored the backup block before the link was released"
+                    deferred_hashes
+                        .iter()
+                        .all(|hash| shared.store().get_block(hash).is_none()),
+                    "follower stored a backup-only block before the link was released"
                 );
                 turmoil::release("backup", "follower");
             }
