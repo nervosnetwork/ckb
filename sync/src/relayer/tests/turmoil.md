@@ -109,7 +109,9 @@ callbacks. The Identify timeout case reconnects the same peer identity using a
 healthy Identify handler after its silent session is removed; it checks that the
 new session ID differs and Identify data is registered. The silent and healthy
 handlers run in separate service instances with the same test identity.
-Discovery address exchange is also checked after an initial two-second link hold: it must remain incomplete while held and finish after release. This is
+Discovery address exchange checks that a peer-ID-bearing address arrives with
+its advertised flags as an unverified address and is eligible for Feeler
+selection. It is also checked after an initial two-second link hold: it must remain incomplete while held and finish after release. This is
 a delayed reliable link, not packet loss or a Discovery send-error test. A
 separate two-peer test negotiates the real HolePunching protocol and checks its
 registration on both peers; it does not exercise NAT traversal or real socket

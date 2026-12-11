@@ -1084,18 +1084,26 @@ fn run_discovery_exchange(hold_link: bool, seed: u64) {
     };
     let first = state(first_dir.path());
     let second = state(second_dir.path());
-    let advertised: p2p::multiaddr::Multiaddr = "/ip4/8.8.8.8/tcp/8114".parse().unwrap();
+    let mut advertised: p2p::multiaddr::Multiaddr = "/ip4/8.8.8.8/tcp/8114".parse().unwrap();
+    let advertised_peer = p2p::secio::SecioKeyPair::secp256k1_raw_key([5; 32])
+        .unwrap()
+        .peer_id();
+    advertised.push(p2p::multiaddr::Protocol::P2P(std::borrow::Cow::Owned(
+        advertised_peer.as_bytes().to_vec(),
+    )));
     let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
-    first.with_peer_store_mut(|store| store.add_outbound_addr(advertised.clone(), flags));
+    let source_advertised = advertised.clone();
     let (done, mut completed) = tokio::sync::watch::channel(false);
     let fault_observer = done.subscribe();
     let held_state = Arc::clone(&second);
     let held_advertised = advertised.clone();
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         .simulation_duration(Duration::from_secs(20))
         .build();
     sim.client("listener", async move {
+        first.with_peer_store_mut(|store| store.add_outbound_addr(source_advertised, flags));
         let service = crate::NetworkService::new(
             first,
             vec![],
@@ -1148,6 +1156,13 @@ fn run_discovery_exchange(hold_link: bool, seed: u64) {
         })
         .await
         .map_err(std::io::Error::other)?;
+        second.with_peer_store_mut(|store| {
+            let info = store.addr_manager().get(&advertised).unwrap();
+            assert_eq!(info.flags, flags.bits());
+            assert_eq!(info.last_connected_at_ms, 0);
+            let eligible = store.fetch_addrs_to_feeler(100, |_| true);
+            assert!(eligible.iter().any(|info| info.addr == advertised));
+        });
         done.send(true).map_err(std::io::Error::other)?;
         control.shutdown().await.map_err(std::io::Error::other)?;
         task.await.map_err(std::io::Error::other)?;
