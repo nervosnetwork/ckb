@@ -1286,6 +1286,168 @@ async fn run_hole_punching_node(
 }
 
 #[cfg(feature = "turmoil-transport")]
+struct ObservedFeeler {
+    inner: crate::protocols::feeler::Feeler,
+    connected: Arc<AtomicUsize>,
+    disconnected: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "turmoil-transport")]
+#[async_trait]
+impl p2p::traits::ServiceProtocol for ObservedFeeler {
+    async fn init(&mut self, context: &mut p2p::context::ProtocolContext) {
+        self.inner.init(context).await;
+    }
+
+    async fn connected(&mut self, context: p2p::context::ProtocolContextMutRef<'_>, version: &str) {
+        self.inner.connected(context, version).await;
+        self.connected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn disconnected(&mut self, context: p2p::context::ProtocolContextMutRef<'_>) {
+        self.inner.disconnected(context).await;
+        self.disconnected.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "turmoil-transport")]
+#[test]
+fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let state = |path: &std::path::Path| {
+        Arc::new(
+            NetworkState::from_config(NetworkConfig {
+                path: path.to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 5,
+                support_protocols: vec![ckb_app_config::SupportProtocol::Feeler],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let first = state(first_dir.path());
+    let second = state(second_dir.path());
+    let (done, mut completed) = tokio::sync::watch::channel(false);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(15))
+        .build();
+    let mut address = p2p::utils::socketaddr_to_multiaddr(std::net::SocketAddr::new(
+        sim.lookup("listener"),
+        7896,
+    ));
+    address.push(p2p::multiaddr::Protocol::P2P(std::borrow::Cow::Owned(
+        first.local_peer_id().as_bytes().to_vec(),
+    )));
+    sim.client("listener", async move {
+        let service = crate::NetworkService::new(
+            first,
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), crate::Flags::COMPATIBILITY),
+            crate::network::TransportType::Tcp,
+        );
+        let (_network, control, task) = service.start_simulation();
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7896").await?;
+        crate::simulation::accept(&listener, &control).await?;
+        completed.changed().await?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    sim.client("dialer", async move {
+        use crate::protocols::identify::{IdentifyCallback, IdentifyProtocol};
+        use p2p::service::ProtocolHandle;
+        let connected = Arc::new(AtomicUsize::new(0));
+        let disconnected = Arc::new(AtomicUsize::new(0));
+        let callback = IdentifyCallback::new(
+            Arc::clone(&second),
+            "dst".into(),
+            "dst-test".into(),
+            crate::Flags::COMPATIBILITY,
+        );
+        let identify = SupportProtocols::Identify.build_meta_with_service_handle(move || {
+            ProtocolHandle::Callback(Box::new(IdentifyProtocol::new(callback)))
+        });
+        let feeler_state = Arc::clone(&second);
+        let observed_connected = Arc::clone(&connected);
+        let observed_disconnected = Arc::clone(&disconnected);
+        let feeler = SupportProtocols::Feeler.build_meta_with_service_handle(move || {
+            ProtocolHandle::Callback(Box::new(ObservedFeeler {
+                inner: crate::protocols::feeler::Feeler::new(feeler_state),
+                connected: observed_connected,
+                disconnected: observed_disconnected,
+            }))
+        });
+        let mut service = ServiceBuilder::default()
+            .insert_protocol(identify)
+            .insert_protocol(feeler)
+            .handshake_type(second.local_private_key().clone().into())
+            .forever(true)
+            .build(EventHandler {
+                network_state: Arc::clone(&second),
+            });
+        let control = service.control().clone();
+        let task = tokio::spawn(async move { service.run().await });
+        let mut dials = crate::simulation::dial_requests(&second);
+        let p2p_control: crate::ServiceControl = control.clone().into();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut unavailable = address.clone();
+        let peer_id = unavailable.pop().expect("peer ID");
+        unavailable.pop();
+        unavailable.push(p2p::multiaddr::Protocol::Tcp(7898));
+        unavailable.push(peer_id);
+        second.dial_feeler(&p2p_control, unavailable.clone());
+        let (dial_addr, target) = dials.recv().await.unwrap();
+        assert!(
+            crate::simulation::dial(&second, &control, dial_addr, target)
+                .await
+                .is_err()
+        );
+        assert!(!second.with_peer_registry(|registry| registry.is_feeler(&unavailable)));
+        assert!(
+            second.can_dial(&unavailable),
+            "failed probe left a pending dial"
+        );
+        second.dial_feeler(&p2p_control, address.clone());
+        assert!(second.with_peer_registry(|registry| registry.is_feeler(&address)));
+        let (dial_addr, target) = dials.recv().await.unwrap();
+        crate::simulation::dial(&second, &control, dial_addr, target).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = second
+                    .with_peer_store_mut(|store| store.addr_manager().get(&address).is_some());
+                let cleaned = !second.with_peer_registry(|registry| registry.is_feeler(&address));
+                if stored
+                    && cleaned
+                    && second.can_dial(&address)
+                    && connected.load(Ordering::Relaxed) == 1
+                    && disconnected.load(Ordering::Relaxed) == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        done.send(true)?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    crate::with_simulation_seed(7, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+    })
+    .unwrap();
+}
+
+#[cfg(feature = "turmoil-transport")]
 #[test]
 fn outbound_service_dials_through_simulation_transport() {
     let first_dir = tempfile::tempdir().unwrap();

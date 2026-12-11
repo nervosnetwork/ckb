@@ -105,7 +105,12 @@ Discovery address exchange is also checked after an initial two-second link hold
 a delayed reliable link, not packet loss or a Discovery send-error test. A
 separate two-peer test negotiates the real HolePunching protocol and checks its
 registration on both peers; it does not exercise NAT traversal or real socket
-hole punching. Another scenario reconnects the same two network services and checks
+hole punching. A Feeler scenario first checks cleanup after a simulated dial
+failure, then observes the real Feeler connected/disconnected callbacks and checks
+that the successful peer address is stored and dial state is cleared. The
+listener uses `NetworkService`; the test drives the dialer directly using a
+Tentacle service with real Identify and a test wrapper around the real Feeler
+handler. It does not exercise the outbound peer service's scheduling. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
 `tentacle_event_trace_replays_across_processes` compares the events observed by
 the test clients for both endpoints (connection, received message, timer and
