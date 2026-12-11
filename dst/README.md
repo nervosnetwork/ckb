@@ -196,6 +196,13 @@ checks that the follower has not reached the backup tip, then releases the link
 and requires the follower to synchronize that tip. This covers block sync from
 the backup after failover; the backup already has the extra block before the
 scenario starts. It uses the `sync` workload and requires height below 100.
+`multi-peer-discovery` uses the same longer-chain setup, but configures the
+follower with only the primary address. The primary's initial peer store contains
+the backup address. The test waits for Discovery and an outbound Feeler selection,
+disconnects the primary, then releases the held backup link and requires the
+follower to synchronize the backup tip. Local-address discovery is enabled for
+the virtual IPs. The peer-store fixture models prior knowledge; real sockets and
+whole-node deterministic replay are outside this scenario.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes. Both reconnect scenarios
 require a different session ID with Identify and Sync connected before the

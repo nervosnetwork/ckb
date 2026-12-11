@@ -1142,6 +1142,10 @@ struct NodeConfig {
     ready: tokio::sync::watch::Sender<bool>,
     chain_ready: tokio::sync::watch::Receiver<bool>,
     dial_addrs: Vec<ckb_network::multiaddr::Multiaddr>,
+    discovered_peer: Option<ckb_network::PeerId>,
+    discovered_feeler: Arc<AtomicBool>,
+    seed_discovery_addr: Option<ckb_network::multiaddr::Multiaddr>,
+    local_discovery: bool,
     node_key: u8,
     primary_peer: ckb_network::PeerId,
     block_primary: Arc<AtomicBool>,
@@ -1202,6 +1206,10 @@ async fn node(config: NodeConfig) -> Result<()> {
         ready,
         mut chain_ready,
         dial_addrs,
+        discovered_peer,
+        discovered_feeler,
+        seed_discovery_addr,
+        local_discovery,
         node_key,
         primary_peer,
         block_primary,
@@ -1334,23 +1342,36 @@ async fn node(config: NodeConfig) -> Result<()> {
     let relay = Relayer::new(controller.clone(), Arc::clone(&shared));
     let dir = tempfile::tempdir()?;
     ckb_app_config::write_secret_to_file(&[node_key; 32], dir.path().join("secret_key"))?;
+    let mut support_protocols = vec![
+        SupportProtocol::Ping,
+        SupportProtocol::Discovery,
+        SupportProtocol::DisconnectMessage,
+    ];
+    if local_discovery {
+        support_protocols.push(SupportProtocol::Feeler);
+    }
+    let network_config = NetworkConfig {
+        path: dir.path().to_path_buf(),
+        max_peers: 19,
+        max_outbound_peers: 5,
+        support_protocols,
+        discovery_local_address: local_discovery,
+        connect_outbound_interval_secs: if dial_addrs.is_empty() { 0 } else { 1 },
+        whitelist_peers: dial_addrs.clone(),
+        ping_interval_secs: 1,
+        ping_timeout_secs: 60,
+        ..Default::default()
+    };
+    if let Some(address) = seed_discovery_addr {
+        let mut store = ckb_network::peer_store::PeerStore::default();
+        store.add_outbound_addr(address, Flags::SYNC | Flags::DISCOVERY | Flags::RELAY);
+        store
+            .dump_to_dir(network_config.peer_store_path())
+            .map_err(|error| anyhow::anyhow!("seed peer store: {error:?}"))?;
+    }
     let state = Arc::new(
-        NetworkState::from_config(NetworkConfig {
-            path: dir.path().to_path_buf(),
-            max_peers: 19,
-            max_outbound_peers: 5,
-            support_protocols: vec![
-                SupportProtocol::Ping,
-                SupportProtocol::Discovery,
-                SupportProtocol::DisconnectMessage,
-            ],
-            connect_outbound_interval_secs: if dial_addrs.is_empty() { 0 } else { 1 },
-            whitelist_peers: dial_addrs.clone(),
-            ping_interval_secs: 1,
-            ping_timeout_secs: 60,
-            ..Default::default()
-        })
-        .map_err(|e| anyhow::anyhow!("network initialization: {e:?}"))?,
+        NetworkState::from_config(network_config)
+            .map_err(|e| anyhow::anyhow!("network initialization: {e:?}"))?,
     );
     let mut dial_requests =
         (!dial_addrs.is_empty()).then(|| ckb_network::simulation::dial_requests(&state));
@@ -1625,6 +1646,11 @@ async fn node(config: NodeConfig) -> Result<()> {
                 result?;
             }
             Some((addr, target)) = async { dial_requests.as_mut().unwrap().recv().await }, if dial_requests.is_some() => {
+                if discovered_peer.as_ref().is_some_and(|peer| ckb_network::extract_peer_id(&addr).as_ref() == Some(peer))
+                    && state.with_peer_registry(|registry| registry.is_feeler(&addr))
+                {
+                    discovered_feeler.store(true, Ordering::Release);
+                }
                 if block_primary.load(Ordering::Relaxed) && ckb_network::extract_peer_id(&addr).as_ref() == Some(&primary_peer) {
                     state.simulation_dial_failed(&addr);
                     continue;
@@ -2013,6 +2039,7 @@ fn main() -> Result<()> {
             "multi-peer",
             "multi-peer-hold",
             "multi-peer-longer-chain",
+            "multi-peer-discovery",
             "reconnect",
             "message-reconnect",
             "dial-failure",
@@ -2027,8 +2054,11 @@ fn main() -> Result<()> {
         "height must be between 1 and 100"
     );
     ensure!(
-        fault != "multi-peer-longer-chain" || (height < 100 && workload == "sync"),
-        "multi-peer-longer-chain requires sync workload and height below 100"
+        !matches!(
+            fault.as_str(),
+            "multi-peer-longer-chain" | "multi-peer-discovery"
+        ) || (height < 100 && workload == "sync"),
+        "multi-peer longer-chain scenarios require sync workload and height below 100"
     );
     ensure!(
         !matches!(
@@ -2145,6 +2175,7 @@ fn main() -> Result<()> {
                             | "fork-rich-indexer"
                             | "fork-epoch-indexer"
                             | "multi-peer-longer-chain"
+                            | "multi-peer-discovery"
                     )),
                 matches!(
                     fault.as_str(),
@@ -2181,7 +2212,10 @@ fn main() -> Result<()> {
         None
     };
     let epoch_ms = consensus.genesis_block().header().timestamp() + 60_000;
-    let deferred_block = if fault == "multi-peer-longer-chain" {
+    let deferred_block = if matches!(
+        fault.as_str(),
+        "multi-peer-longer-chain" | "multi-peer-discovery"
+    ) {
         Some(blocks.pop().context("missing deferred block")?)
     } else {
         None
@@ -2259,6 +2293,7 @@ fn main() -> Result<()> {
             | "multi-peer"
             | "multi-peer-hold"
             | "multi-peer-longer-chain"
+            | "multi-peer-discovery"
             | "reconnect"
             | "message-reconnect"
     )));
@@ -2338,7 +2373,7 @@ fn main() -> Result<()> {
         .peer_id();
     let rpc_expected_peer = if matches!(
         fault.as_str(),
-        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain"
+        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain" | "multi-peer-discovery"
     ) {
         &backup_identity
     } else {
@@ -2350,6 +2385,8 @@ fn main() -> Result<()> {
     backup_addr.push(ckb_network::multiaddr::Protocol::P2P(
         std::borrow::Cow::Owned(backup_identity.as_bytes().to_vec()),
     ));
+    let discovered_feeler = Arc::new(AtomicBool::new(false));
+    let discovery_failover = fault == "multi-peer-discovery";
     let leader = NodeConfig {
         consensus: consensus.clone(),
         blocks,
@@ -2359,6 +2396,10 @@ fn main() -> Result<()> {
         ready: ready.clone(),
         chain_ready: chain_ready.clone(),
         dial_addrs: vec![],
+        discovered_peer: None,
+        discovered_feeler: Arc::clone(&discovered_feeler),
+        seed_discovery_addr: discovery_failover.then(|| backup_addr.clone()),
+        local_discovery: discovery_failover,
         node_key: 1,
         primary_peer: identity.clone(),
         block_primary: Arc::clone(&block_primary),
@@ -2424,11 +2465,12 @@ fn main() -> Result<()> {
     };
     let backup = if matches!(
         fault.as_str(),
-        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain"
+        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain" | "multi-peer-discovery"
     ) {
         let mut backup = leader.clone();
         backup.node_key = 3;
         backup.scope = Arc::clone(&backup_scope);
+        backup.seed_discovery_addr = None;
         if let Some(block) = &deferred_block {
             backup.blocks.push(block.clone());
             backup.target = target.clone();
@@ -2445,11 +2487,15 @@ fn main() -> Result<()> {
         transaction,
         ready,
         chain_ready,
-        dial_addrs: if backup.is_some() {
+        dial_addrs: if backup.is_some() && !discovery_failover {
             vec![leader_addr, backup_addr]
         } else {
             vec![leader_addr]
         },
+        discovered_peer: discovery_failover.then(|| backup_identity.clone()),
+        discovered_feeler: Arc::clone(&discovered_feeler),
+        seed_discovery_addr: None,
+        local_discovery: discovery_failover,
         node_key: 2,
         primary_peer: identity.clone(),
         block_primary: Arc::clone(&block_primary),
@@ -2759,14 +2805,18 @@ fn main() -> Result<()> {
     }
     if matches!(
         fault.as_str(),
-        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain"
+        "multi-peer" | "multi-peer-hold" | "multi-peer-longer-chain" | "multi-peer-discovery"
     ) {
         let hold_primary = fault == "multi-peer-hold";
-        let release_backup = fault == "multi-peer-longer-chain";
+        let release_backup = matches!(
+            fault.as_str(),
+            "multi-peer-longer-chain" | "multi-peer-discovery"
+        );
         let follower_network = Arc::clone(&follower_network);
         let leader_network = Arc::clone(&leader_network);
         let block_primary = Arc::clone(&block_primary);
         let fault_done = Arc::clone(&fault_done);
+        let discovered_feeler = Arc::clone(&discovered_feeler);
         let primary = identity;
         let backup = backup_identity;
         let follower_sync = Arc::clone(&follower_sync);
@@ -2794,6 +2844,10 @@ fn main() -> Result<()> {
                                                 && peer.protocols.contains_key(
                                                     &SupportProtocols::RelayV3.protocol_id(),
                                                 )
+                                                && (!discovery_failover
+                                                    || peer.protocols.contains_key(
+                                                        &SupportProtocols::Discovery.protocol_id(),
+                                                    ))
                                         })
                                 })
                         })
@@ -2802,6 +2856,11 @@ fn main() -> Result<()> {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if discovery_failover {
+                while !discovered_feeler.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             }
             block_primary.store(true, Ordering::Relaxed);
             let (state, control) = leader_network
@@ -3014,7 +3073,10 @@ fn main() -> Result<()> {
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
     });
-    if fault == "multi-peer-longer-chain" {
+    if matches!(
+        fault.as_str(),
+        "multi-peer-longer-chain" | "multi-peer-discovery"
+    ) {
         sim.hold("backup", "follower");
     }
     let result = ckb_network::with_simulation_seed(seed, || {
