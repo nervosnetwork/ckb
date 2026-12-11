@@ -183,10 +183,13 @@ verified fork and checks Indexer rollback after synchronizing the longer chain.
 Use `fork` to start the follower on a shorter divergent chain and require it to
 reorganize to the source chain. This mode requires height at least 4.
 Use `multi-peer` to connect the follower to two equivalent source nodes, remove
-the primary connection and suppress its redial, then complete the workload
-with the backup peer. With `relay`, the transaction is submitted after failover.
-`multi-peer-hold` also holds the primary link while the connection is removed,
-then releases it before requiring failover and transaction relay to complete.
+the primary connection and suppress its redial, then require the backup peer to
+remain connected while the workload completes. With `relay`, the transaction is
+submitted after failover. Block synchronization may complete before or during
+failover; this scenario does not prove that the backup supplied the remaining
+blocks after primary disconnection. `multi-peer-hold` also holds the primary link
+while the connection is removed, then releases it before requiring failover and
+transaction relay to complete.
 Use `reconnect` to disconnect an established session and require the outbound
 service to reconnect before the workload completes. Both reconnect scenarios
 require a different session ID with Identify and Sync connected before the
