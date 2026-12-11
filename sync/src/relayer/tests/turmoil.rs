@@ -1136,8 +1136,12 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         session_connected = true;
                         if reannounce_after_reconnect {
                             let hash = transaction.as_ref().expect("transaction to reannounce").hash();
+                            let mut hashes = vec![hash];
+                            if let Some(extra) = &extra_transaction {
+                                hashes.push(extra.hash());
+                            }
                             let announcement = packed::RelayMessage::new_builder()
-                                .set(packed::RelayTransactionHashes::new_builder().tx_hashes(vec![hash]).build())
+                                .set(packed::RelayTransactionHashes::new_builder().tx_hashes(hashes).build())
                                 .build();
                             record(&|| "fault reannounce-transaction".into());
                             relay_context.send_message_to(peer, announcement.as_bytes()).unwrap();
@@ -1710,6 +1714,7 @@ fn seeded_two_nodes_replay_across_processes() {
         (true, false, false, true, true),
         (true, false, false, false, true),
         (true, false, true, false, true),
+        (true, false, true, true, true),
         (true, true, true, false, true),
     ] {
         for seed in [7, 19] {
