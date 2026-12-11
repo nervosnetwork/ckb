@@ -1200,12 +1200,14 @@ fn run_discovery_exchange(hold_link: bool, seed: u64) {
 #[test]
 fn discovery_address_is_probed_by_outbound_service() {
     for seed in [7, 19] {
-        run_discovery_address_probe(seed);
+        for fail_first in [false, true] {
+            run_discovery_address_probe(seed, fail_first);
+        }
     }
 }
 
 #[cfg(feature = "turmoil-transport")]
-fn run_discovery_address_probe(seed: u64) {
+fn run_discovery_address_probe(seed: u64, fail_first: bool) {
     let source_dir = tempfile::tempdir().unwrap();
     let seeker_dir = tempfile::tempdir().unwrap();
     let target_dir = tempfile::tempdir().unwrap();
@@ -1233,7 +1235,7 @@ fn run_discovery_address_probe(seed: u64) {
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
-        .simulation_duration(Duration::from_secs(20))
+        .simulation_duration(Duration::from_secs(80))
         .build();
     let mut target_addr =
         p2p::utils::socketaddr_to_multiaddr(std::net::SocketAddr::new(sim.lookup("target"), 7895));
@@ -1245,6 +1247,7 @@ fn run_discovery_address_probe(seed: u64) {
     let mut target_done = finished.subscribe();
     let (source_ready, mut source_listening) = tokio::sync::watch::channel(false);
     let (target_ready, mut target_listening) = tokio::sync::watch::channel(false);
+    let (target_start, mut target_starting) = tokio::sync::watch::channel(false);
     sim.client("source", async move {
         source.with_peer_store_mut(|store| store.add_outbound_addr(source_target, flags));
         let service = crate::NetworkService::new(
@@ -1264,6 +1267,9 @@ fn run_discovery_address_probe(seed: u64) {
         Ok(())
     });
     sim.client("target", async move {
+        if fail_first {
+            target_starting.changed().await?;
+        }
         let service = crate::NetworkService::new(
             target,
             vec![],
@@ -1291,7 +1297,9 @@ fn run_discovery_address_probe(seed: u64) {
         let (_, control, task) = service.start_simulation();
         let mut dials = crate::simulation::dial_requests(&seeker);
         source_listening.changed().await?;
-        target_listening.changed().await?;
+        if !fail_first {
+            target_listening.changed().await?;
+        }
         let socket = turmoil::net::TcpStream::connect(("source", 7894)).await?;
         let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
         control
@@ -1304,7 +1312,7 @@ fn run_discovery_address_probe(seed: u64) {
             )
             .await
             .map_err(std::io::Error::other)?;
-        let (addr, protocol) = tokio::time::timeout(Duration::from_secs(10), dials.recv())
+        let (mut addr, mut protocol) = tokio::time::timeout(Duration::from_secs(10), dials.recv())
             .await?
             .expect("outbound service must select a discovered address");
         assert_eq!(addr, target_addr);
@@ -1315,6 +1323,28 @@ fn run_discovery_address_probe(seed: u64) {
                 .get(&target_addr)
                 .is_some_and(|info| info.last_connected_at_ms == 0 && info.flags == flags.bits())
         }));
+        if fail_first {
+            assert!(
+                crate::simulation::dial(&seeker, &control, addr, protocol)
+                    .await
+                    .is_err()
+            );
+            assert!(!seeker.with_peer_registry(|registry| registry.is_feeler(&target_addr)));
+            assert!(seeker.can_dial(&target_addr));
+            assert!(seeker.with_peer_store_mut(|store| {
+                store
+                    .addr_manager()
+                    .get(&target_addr)
+                    .is_some_and(|info| info.last_connected_at_ms == 0)
+            }));
+            target_start.send(true)?;
+            target_listening.changed().await?;
+            (addr, protocol) = tokio::time::timeout(Duration::from_secs(65), dials.recv())
+                .await?
+                .expect("outbound service must retry the discovered address");
+            assert_eq!(addr, target_addr);
+            assert!(seeker.with_peer_registry(|registry| registry.is_feeler(&target_addr)));
+        }
         crate::simulation::dial(&seeker, &control, addr, protocol).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1345,7 +1375,7 @@ fn run_discovery_address_probe(seed: u64) {
             || sim.run(),
         )
     })
-    .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+    .unwrap_or_else(|error| panic!("seed {seed}, fail_first={fail_first}: {error:?}"));
 }
 
 #[cfg(feature = "simulation")]
