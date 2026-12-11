@@ -113,6 +113,13 @@ Discovery address exchange checks that a peer-ID-bearing address arrives with
 its advertised flags as an unverified address and is eligible for Feeler
 selection. It is also checked after an initial two-second link hold: it must remain incomplete while held and finish after release. This is
 a delayed reliable link, not packet loss or a Discovery send-error test. A
+three-node scenario separately has a source advertise a target, then verifies
+that a seeker receives the address over Discovery, the real outbound service
+selects it for a Feeler, and the resulting Identify connection refreshes the
+seeker's address record and clears the pending Feeler state. It does not
+independently observe the Feeler protocol callback. The source's prior knowledge
+of the target is seeded by the fixture; transport uses Turmoil TCP, not real
+network sockets, and local-address discovery is enabled for virtual IPs. A
 separate two-peer test negotiates the real HolePunching protocol and checks its
 registration on both peers; it does not exercise NAT traversal or real socket
 hole punching. A Feeler scenario first checks cleanup after a simulated dial

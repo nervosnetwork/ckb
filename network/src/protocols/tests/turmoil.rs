@@ -1196,6 +1196,151 @@ fn run_discovery_exchange(hold_link: bool, seed: u64) {
     });
 }
 
+#[cfg(feature = "turmoil-transport")]
+#[test]
+fn discovery_address_is_probed_by_outbound_service() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let seeker_dir = tempfile::tempdir().unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let state = |path: &std::path::Path, outbound_interval| {
+        Arc::new(
+            NetworkState::from_config(NetworkConfig {
+                path: path.to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 5,
+                discovery_local_address: true,
+                connect_outbound_interval_secs: outbound_interval,
+                support_protocols: vec![
+                    ckb_app_config::SupportProtocol::Discovery,
+                    ckb_app_config::SupportProtocol::Feeler,
+                ],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let source = state(source_dir.path(), 0);
+    let seeker = state(seeker_dir.path(), 1);
+    let target = state(target_dir.path(), 0);
+    let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .simulation_duration(Duration::from_secs(20))
+        .build();
+    let mut target_addr =
+        p2p::utils::socketaddr_to_multiaddr(std::net::SocketAddr::new(sim.lookup("target"), 7895));
+    target_addr.push(p2p::multiaddr::Protocol::P2P(std::borrow::Cow::Owned(
+        target.local_peer_id().as_bytes().to_vec(),
+    )));
+    let source_target = target_addr.clone();
+    let (finished, mut source_done) = tokio::sync::watch::channel(false);
+    let mut target_done = finished.subscribe();
+    let (source_ready, mut source_listening) = tokio::sync::watch::channel(false);
+    let (target_ready, mut target_listening) = tokio::sync::watch::channel(false);
+    sim.client("source", async move {
+        source.with_peer_store_mut(|store| store.add_outbound_addr(source_target, flags));
+        let service = crate::NetworkService::new(
+            source,
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_, control, task) = service.start_simulation();
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7894").await?;
+        source_ready.send(true)?;
+        crate::simulation::accept(&listener, &control).await?;
+        source_done.changed().await?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    sim.client("target", async move {
+        let service = crate::NetworkService::new(
+            target,
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_, control, task) = service.start_simulation();
+        let listener = turmoil::net::TcpListener::bind("0.0.0.0:7895").await?;
+        target_ready.send(true)?;
+        crate::simulation::accept(&listener, &control).await?;
+        target_done.changed().await?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    sim.client("seeker", async move {
+        let service = crate::NetworkService::new(
+            Arc::clone(&seeker),
+            vec![],
+            vec![],
+            ("dst".into(), "dst-test".into(), flags),
+            crate::network::TransportType::Tcp,
+        );
+        let (_, control, task) = service.start_simulation();
+        let mut dials = crate::simulation::dial_requests(&seeker);
+        source_listening.changed().await?;
+        target_listening.changed().await?;
+        let socket = turmoil::net::TcpStream::connect(("source", 7894)).await?;
+        let remote = p2p::utils::socketaddr_to_multiaddr(socket.peer_addr()?);
+        control
+            .raw_session(
+                socket,
+                remote,
+                RawSessionInfo::outbound(TargetProtocol::Single(
+                    SupportProtocols::Identify.protocol_id(),
+                )),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+        let (addr, protocol) = tokio::time::timeout(Duration::from_secs(10), dials.recv())
+            .await?
+            .expect("outbound service must select a discovered address");
+        assert_eq!(addr, target_addr);
+        assert!(seeker.with_peer_registry(|registry| registry.is_feeler(&target_addr)));
+        assert!(seeker.with_peer_store_mut(|store| {
+            store
+                .addr_manager()
+                .get(&target_addr)
+                .is_some_and(|info| info.last_connected_at_ms == 0 && info.flags == flags.bits())
+        }));
+        crate::simulation::dial(&seeker, &control, addr, protocol).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let connected = seeker.with_peer_store_mut(|store| {
+                    store
+                        .addr_manager()
+                        .get(&target_addr)
+                        .is_some_and(|info| info.last_connected_at_ms > 0)
+                });
+                if connected
+                    && !seeker.with_peer_registry(|registry| registry.is_feeler(&target_addr))
+                    && seeker.can_dial(&target_addr)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        finished.send(true)?;
+        control.shutdown().await.map_err(std::io::Error::other)?;
+        task.await.map_err(std::io::Error::other)?;
+        Ok(())
+    });
+    crate::with_simulation_seed(7, || {
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
+            || sim.run(),
+        )
+    })
+    .unwrap();
+}
+
 #[cfg(feature = "simulation")]
 #[test]
 fn hole_punching_protocol_negotiates_over_turmoil() {
