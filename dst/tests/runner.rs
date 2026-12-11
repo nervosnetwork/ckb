@@ -1,3 +1,5 @@
+//! Integration tests for the standalone simulation runner.
+
 use std::{
     io::{Read, Seek},
     process::{Command, Stdio},

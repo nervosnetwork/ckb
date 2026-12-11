@@ -20,12 +20,21 @@ const REPLAY_EPOCH_MS: u64 = 1_700_000_000_000;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum ReplayAction {
+    LoopReady {
+        at_ns: u64,
+    },
     Connected {
         at_ns: u64,
         peer: usize,
         version: String,
     },
     Incoming {
+        at_ns: u64,
+        protocol: usize,
+        peer: usize,
+        bytes: Vec<u8>,
+    },
+    NestedIncoming {
         at_ns: u64,
         protocol: usize,
         peer: usize,
@@ -64,8 +73,10 @@ enum ReplayAction {
 impl ReplayAction {
     fn at_ns(&self) -> u64 {
         match self {
-            Self::Connected { at_ns, .. }
+            Self::LoopReady { at_ns }
+            | Self::Connected { at_ns, .. }
             | Self::Incoming { at_ns, .. }
+            | Self::NestedIncoming { at_ns, .. }
             | Self::Timer { at_ns, .. }
             | Self::Outgoing { at_ns, .. }
             | Self::FailNextSend { at_ns, .. }
@@ -797,8 +808,8 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         SupportProtocols::RelayV3,
         outbound,
     ));
-    let sync_protocol: Arc<dyn CKBProtocolContext + Sync> = sync_context.clone();
-    let relay_protocol: Arc<dyn CKBProtocolContext + Sync> = relay_context.clone();
+    let sync_protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&sync_context) as _;
+    let relay_protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&relay_context) as _;
     let mut peer = PeerIndex::from(0);
     let mut session_connected = true;
     let mut sync_peer = simulated_peer(peer);
@@ -2247,7 +2258,7 @@ fn run_relay_with_recording(
     let trace = Arc::new(Mutex::new(Vec::new()));
     let receiver_trace = Arc::clone(&trace);
     let sender_trace = Arc::clone(&trace);
-    let receiver_script = script.clone();
+    let receiver_script = script;
 
     sim.client("receiver", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -2324,6 +2335,7 @@ fn run_relay_with_recording(
         let mut announced = false;
         let mut ticks_before_announcement = 0;
         loop {
+            record_replay_action(&receiver_script, || ReplayAction::LoopReady { at_ns: replay_now_ns() });
             tokio::select! {
                 biased;
                 frame = incoming.recv() => {
@@ -2348,7 +2360,7 @@ fn run_relay_with_recording(
                         && relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_none() {
                         relayer.received(Arc::clone(&protocol), peer, bytes.clone().into()).await;
                         let second = PeerIndex::from(1);
-                        record_replay_action(&receiver_script, || ReplayAction::Incoming { at_ns: replay_now_ns(), protocol: id.value(), peer: second.value(), bytes: bytes.to_vec() });
+                        record_replay_action(&receiver_script, || ReplayAction::NestedIncoming { at_ns: replay_now_ns(), protocol: id.value(), peer: second.value(), bytes: bytes.to_vec() });
                         relayer.received(Arc::clone(&protocol), second, bytes.into()).await;
                         record_replay_action(&receiver_script, || ReplayAction::FailNextSend { at_ns: replay_now_ns() });
                         context.fail_next_send();

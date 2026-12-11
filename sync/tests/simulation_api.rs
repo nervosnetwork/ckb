@@ -1,3 +1,5 @@
+//! Compile-time checks for the public simulation API.
+
 #![cfg(all(feature = "simulation", not(target_family = "wasm")))]
 
 use ckb_sync::{SyncShared, Synchronizer};

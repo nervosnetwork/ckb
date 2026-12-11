@@ -36,7 +36,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
             )
             | ("multi-peer-sync-relay-v1", "failed-send-retry", false)
     );
-    if case.version != 1
+    if !matches!(case.version, 1 | 2)
         || case.epoch_ms != REPLAY_EPOCH_MS
         || !valid_fixture
         || case.actions.is_empty()
@@ -109,6 +109,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                 .build()
                 .hash();
             let mut connected = std::collections::HashSet::new();
+            let mut loop_ready = false;
             let mut accepted = false;
             let start = tokio::time::Instant::now()
                 .checked_sub(turmoil::elapsed())
@@ -119,6 +120,39 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                 let deadline = start.checked_add(at).ok_or_else(|| {
                     std::io::Error::other(format!("action {index} time is out of range"))
                 })?;
+                let dispatch = matches!(
+                    &action,
+                    ReplayAction::Incoming { .. }
+                        | ReplayAction::Timer { .. }
+                        | ReplayAction::Outgoing { .. }
+                );
+                if case.version == 2 && dispatch && !loop_ready {
+                    return Err(std::io::Error::other(format!(
+                        "action {index}: missing event-loop readiness marker"
+                    )));
+                }
+                if matches!(&action, ReplayAction::NestedIncoming { .. })
+                    && (case.version != 2 || loop_ready)
+                {
+                    return Err(std::io::Error::other(format!(
+                        "action {index}: invalid nested input"
+                    )));
+                }
+                // Only a recorded idle interval proves the event loop could
+                // have dispatched a timer. A callback or write may await across
+                // a deadline before the next LoopReady marker.
+                if loop_ready
+                    && deadline > tokio::time::Instant::now()
+                    && let Some(next) = timers.next_deadline()
+                    && next < deadline
+                {
+                    return Err(std::io::Error::other(format!(
+                        "action {index}: unrecorded timer due before {at:?}"
+                    )));
+                }
+                if loop_ready && dispatch {
+                    loop_ready = false;
+                }
                 tokio::time::sleep_until(deadline).await;
                 if start.elapsed() != at {
                     return Err(std::io::Error::other(format!(
@@ -127,6 +161,9 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     )));
                 }
                 match action {
+                    ReplayAction::LoopReady { .. } if case.version == 2 && !accepted && !loop_ready => {
+                        loop_ready = true;
+                    }
                     ReplayAction::Connected {
                         peer: recorded_peer,
                         version,
@@ -142,6 +179,11 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         connected.insert(peer);
                     }
                     ReplayAction::Incoming {
+                        protocol,
+                        peer: recorded_peer,
+                        bytes,
+                        ..
+                    } | ReplayAction::NestedIncoming {
                         protocol,
                         peer: recorded_peer,
                         bytes,
@@ -272,6 +314,208 @@ fn pinned_sync_relay_case_replays() {
     replay_case(case).expect("pinned Sync/Relay case replay");
 }
 
+// These synthetic cases use the pinned fixture as a starting point and
+// explicitly model that each callback completed at the previous timestamp.
+fn with_ready_markers(mut case: ReplayCase) -> ReplayCase {
+    case.version = 2;
+    let mut actions = Vec::new();
+    let mut previous = 0;
+    for action in case.actions {
+        if matches!(
+            action,
+            ReplayAction::Incoming { .. }
+                | ReplayAction::Timer { .. }
+                | ReplayAction::Outgoing { .. }
+        ) {
+            actions.push(ReplayAction::LoopReady { at_ns: previous });
+        }
+        previous = action.at_ns();
+        actions.push(action);
+    }
+    case.actions = actions;
+    case
+}
+
+#[test]
+fn replay_rejects_a_missing_due_timer() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    case = with_ready_markers(case);
+    // Delay the response and its completion beyond the next scheduled timer,
+    // without adding the timer callbacks that should happen in between.
+    for action in &mut case.actions {
+        match action {
+            ReplayAction::Incoming { at_ns, .. }
+            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::Disconnected { at_ns, .. }
+                if *at_ns >= 177_000_000 =>
+            {
+                *at_ns += 100_000_000
+            }
+            _ => {}
+        }
+    }
+    let error = replay_case(case).expect_err("missing timer must fail replay");
+    assert!(
+        error.contains("unrecorded timer"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_rejects_a_missing_ready_marker() {
+    let case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    let mut case = with_ready_markers(case);
+    let marker = case
+        .actions
+        .iter()
+        .position(|action| matches!(action, ReplayAction::LoopReady { .. }))
+        .unwrap();
+    case.actions.remove(marker);
+    let error = replay_case(case).expect_err("a dispatch needs its readiness marker");
+    assert!(
+        error.contains("missing event-loop readiness marker"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_allows_input_at_the_timer_deadline() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    case = with_ready_markers(case);
+    // The recorded event loop prioritizes an incoming frame over a timer when
+    // both become ready at the same virtual instant.
+    for action in &mut case.actions {
+        match action {
+            ReplayAction::Incoming { at_ns, .. }
+            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::Disconnected { at_ns, .. }
+                if *at_ns == 177_000_000 =>
+            {
+                *at_ns = 200_000_000
+            }
+            _ => {}
+        }
+    }
+    replay_case(case).expect("input at the timer deadline can be replayed");
+}
+
+#[test]
+fn replay_allows_a_callback_to_cross_a_timer_deadline() {
+    let case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    let mut case = with_ready_markers(case);
+    let response = case
+        .actions
+        .iter()
+        .position(|action| {
+            matches!(
+                action,
+                ReplayAction::Incoming {
+                    at_ns: 177_000_000,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    // The preceding write completes at 250 ms; both 200 ms timers are then
+    // dispatched before the response arrives at 277 ms.
+    if let ReplayAction::LoopReady { at_ns } = &mut case.actions[response - 1] {
+        *at_ns = 250_000_000;
+    } else {
+        panic!("expected loop-ready marker");
+    }
+    for action in &mut case.actions[response..] {
+        match action {
+            ReplayAction::Incoming { at_ns, .. }
+            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::Disconnected { at_ns, .. } => *at_ns += 100_000_000,
+            _ => panic!("unexpected pinned action"),
+        }
+    }
+    for (offset, token) in [0, 1].into_iter().enumerate() {
+        case.actions.insert(
+            response + offset * 2,
+            ReplayAction::Timer {
+                at_ns: 250_000_000,
+                protocol: SupportProtocols::RelayV3.protocol_id().value(),
+                token,
+            },
+        );
+        case.actions.insert(
+            response + offset * 2 + 1,
+            ReplayAction::LoopReady { at_ns: 250_000_000 },
+        );
+    }
+    replay_case(case).expect("a busy event loop may cross a timer deadline");
+}
+
+#[test]
+fn replay_allows_a_timer_due_before_the_first_connection() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    // The recorder initializes timers before accepting a connection, but it
+    // starts dispatching them only after the connection callbacks complete.
+    for action in &mut case.actions {
+        match action {
+            ReplayAction::Connected { at_ns, peer, .. } => {
+                *at_ns = if *peer == 0 { 150_000_000 } else { 160_000_000 };
+            }
+            ReplayAction::Disconnected { at_ns, .. } if *at_ns == 29_000_000 => {
+                *at_ns = 160_000_000;
+            }
+            ReplayAction::Incoming { at_ns, .. } if *at_ns == 32_000_000 => {
+                *at_ns = 160_000_000;
+            }
+            ReplayAction::Timer { at_ns, .. } | ReplayAction::Outgoing { at_ns, .. }
+                if *at_ns == 100_000_000 =>
+            {
+                *at_ns = 260_000_000
+            }
+            ReplayAction::Incoming { at_ns, .. }
+            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::Disconnected { at_ns, .. }
+                if *at_ns == 177_000_000 =>
+            {
+                *at_ns = 337_000_000;
+            }
+            _ => panic!("unexpected pinned action"),
+        }
+    }
+    let first_timer = case.actions[4].clone();
+    let second_timer = case.actions[5].clone();
+    for (offset, mut timer) in [first_timer, second_timer].into_iter().enumerate() {
+        if let ReplayAction::Timer { at_ns, .. } = &mut timer {
+            *at_ns = 160_000_000;
+        } else {
+            panic!("expected pinned timer");
+        }
+        case.actions.insert(4 + offset, timer);
+    }
+    let response = case
+        .actions
+        .iter()
+        .position(|action| action.at_ns() == 337_000_000)
+        .unwrap();
+    case.actions.insert(
+        response,
+        ReplayAction::Timer {
+            at_ns: 300_000_000,
+            protocol: SupportProtocols::RelayV3.protocol_id().value(),
+            token: crate::relayer::TX_HASHES_TOKEN,
+        },
+    );
+    replay_case(with_ready_markers(case))
+        .expect("an overdue timer can run after the first connection");
+}
+
 #[test]
 fn pinned_multi_peer_disconnect_case_replays() {
     let case: ReplayCase =
@@ -357,7 +601,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
         std::fs::write(
             path,
             serde_json::to_vec(&ReplayCase {
-                version: 1,
+                version: 2,
                 seed,
                 epoch_ms: REPLAY_EPOCH_MS,
                 fixture: fixture.into(),

@@ -2467,7 +2467,7 @@ fn main() -> Result<()> {
         known_tips: Arc::clone(&known_tips),
         rpc_target: Arc::clone(&rpc_target),
         wallet: wallet.clone(),
-        indexer_dir: indexer_dir.clone(),
+        indexer_dir,
         rich_indexer,
         fork_transaction: fork_transaction.clone(),
         subscription_mode: false,
@@ -2733,8 +2733,8 @@ fn main() -> Result<()> {
         let leader_network = Arc::clone(&leader_network);
         let block_primary = Arc::clone(&block_primary);
         let fault_done = Arc::clone(&fault_done);
-        let primary = identity.clone();
-        let backup = backup_identity.clone();
+        let primary = identity;
+        let backup = backup_identity;
         sim.client("fault", async move {
             loop {
                 let ready = follower_network
