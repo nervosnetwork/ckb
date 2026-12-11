@@ -110,6 +110,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                 .hash();
             let mut connected = std::collections::HashSet::new();
             let mut loop_ready = false;
+            let mut nested_input = None;
             let mut accepted = false;
             let start = tokio::time::Instant::now()
                 .checked_sub(turmoil::elapsed())
@@ -131,12 +132,22 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         "action {index}: missing event-loop readiness marker"
                     )));
                 }
-                if matches!(&action, ReplayAction::NestedIncoming { .. })
-                    && (case.version != 2 || loop_ready)
+                let previous_input = nested_input.take();
+                if let ReplayAction::NestedIncoming { protocol, peer, bytes, .. } = &action
+                    && (case.version != 2
+                        || loop_ready
+                        || case.scenario != "failed-send-retry"
+                        || !matches!(previous_input, Some((previous_protocol, previous_peer, previous_bytes))
+                            if previous_protocol == *protocol && previous_peer != *peer && previous_bytes == *bytes))
                 {
                     return Err(std::io::Error::other(format!(
                         "action {index}: invalid nested input"
                     )));
+                }
+                if case.version == 2 && case.scenario == "failed-send-retry"
+                    && let ReplayAction::Incoming { protocol, peer, bytes, .. } = &action
+                {
+                    nested_input = Some((*protocol, *peer, bytes.clone()));
                 }
                 // Only a recorded idle interval proves the event loop could
                 // have dispatched a timer. A callback or write may await across
@@ -378,6 +389,87 @@ fn replay_rejects_a_missing_ready_marker() {
     let error = replay_case(case).expect_err("a dispatch needs its readiness marker");
     assert!(
         error.contains("missing event-loop readiness marker"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_rejects_an_input_disguised_as_nested() {
+    let case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    let mut case = with_ready_markers(case);
+    let index = case
+        .actions
+        .iter()
+        .rposition(|action| matches!(action, ReplayAction::Incoming { .. }))
+        .unwrap();
+    // Move the response past a due timer and remove its readiness marker.
+    // Treating it as a nested callback would otherwise hide the idle interval.
+    for action in &mut case.actions[index..] {
+        match action {
+            ReplayAction::Incoming { at_ns, .. }
+            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::Disconnected { at_ns, .. } => *at_ns += 100_000_000,
+            _ => panic!("unexpected pinned action"),
+        }
+    }
+    case.actions.remove(index - 1);
+    if let ReplayAction::Incoming {
+        at_ns,
+        protocol,
+        peer,
+        bytes,
+    } = case.actions[index - 1].clone()
+    {
+        case.actions[index - 1] = ReplayAction::NestedIncoming {
+            at_ns,
+            protocol,
+            peer,
+            bytes,
+        };
+    } else {
+        panic!("expected incoming message");
+    }
+    let error = replay_case(case).expect_err("a normal dispatch cannot masquerade as nested input");
+    assert!(
+        error.contains("invalid nested input"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_rejects_a_mismatched_nested_announcement() {
+    let case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-failed-send-seed7.json"))
+            .expect("valid pinned replay case");
+    let mut case = with_ready_markers(case);
+    let index = case
+        .actions
+        .iter()
+        .position(|action| matches!(action, ReplayAction::Incoming { peer: 1, .. }))
+        .unwrap();
+    case.actions.remove(index - 1);
+    if let ReplayAction::Incoming {
+        at_ns,
+        protocol,
+        peer,
+        mut bytes,
+    } = case.actions[index - 1].clone()
+    {
+        bytes[0] ^= 1;
+        case.actions[index - 1] = ReplayAction::NestedIncoming {
+            at_ns,
+            protocol,
+            peer,
+            bytes,
+        };
+    } else {
+        panic!("expected nested announcement");
+    }
+    let error = replay_case(case).expect_err("nested announcement must match the original");
+    assert!(
+        error.contains("invalid nested input"),
         "unexpected error: {error}"
     );
 }

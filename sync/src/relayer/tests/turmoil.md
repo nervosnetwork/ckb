@@ -25,7 +25,8 @@ a missing connection, or a timer omitted during a recorded event-loop idle inter
 Version 2 records when the loop becomes ready to wait: callbacks and writes may
 cross a timer deadline while the loop is busy, so their duration is not treated as
 an idle interval. Version 1 remains readable but cannot validate timer omissions
-this way. Version 2 also requires a readiness marker before each event-loop dispatch. An input
+this way. Version 2 also requires a readiness marker before each event-loop dispatch and
+validates nested duplicate announcements against the preceding input. An input
 at the exact timer deadline can precede the callback, matching the biased event loop.
 Timers are initialized before the first connection but dispatched only after its
 callbacks complete; after transaction acceptance the recorder stops driving timers. For each of the controlled scenarios and seeds 7 and 19,
@@ -221,9 +222,10 @@ These cases do not reproduce a live chain worker's scheduling or Tentacle behavi
 with a test-only chain boundary. Real Sync handlers enqueue received blocks; the
 adapter waits until a block's parent is stored, then synchronously submits it to
 the real chain service and invokes the original verification callback. It runs
-without a transaction pool or Relay timers. The loss scenario drops the first
-SendBlock, checks that later children wait, and verifies that retrying the parent
-allows all three blocks to be processed in order. For seeds 7 and 19, independent
+with and without a transaction-pool workload; the Sync-only variant does not
+run Relay timers. The loss scenario drops the first SendBlock, checks that later
+children wait, and verifies that retrying the parent allows all three blocks to
+be processed in order. For seeds 7 and 19, independent
 processes compare the selected timed protocol and chain trace. Synchronous
 submission blocks the simulated world and serializes verification; the queue does
 not implement the production orphan pool's limits, eviction or timing. This is a
