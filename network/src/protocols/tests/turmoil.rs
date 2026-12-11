@@ -1199,6 +1199,13 @@ fn run_discovery_exchange(hold_link: bool, seed: u64) {
 #[cfg(feature = "turmoil-transport")]
 #[test]
 fn discovery_address_is_probed_by_outbound_service() {
+    for seed in [7, 19] {
+        run_discovery_address_probe(seed);
+    }
+}
+
+#[cfg(feature = "turmoil-transport")]
+fn run_discovery_address_probe(seed: u64) {
     let source_dir = tempfile::tempdir().unwrap();
     let seeker_dir = tempfile::tempdir().unwrap();
     let target_dir = tempfile::tempdir().unwrap();
@@ -1224,7 +1231,7 @@ fn discovery_address_is_probed_by_outbound_service() {
     let target = state(target_dir.path(), 0);
     let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
     let mut sim = turmoil::Builder::new()
-        .rng_seed(7)
+        .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         .simulation_duration(Duration::from_secs(20))
         .build();
@@ -1332,13 +1339,13 @@ fn discovery_address_is_probed_by_outbound_service() {
         task.await.map_err(std::io::Error::other)?;
         Ok(())
     });
-    crate::with_simulation_seed(7, || {
+    crate::with_simulation_seed(seed, || {
         ckb_systemtime::with_simulation_clock(
             || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
             || sim.run(),
         )
     })
-    .unwrap();
+    .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
 }
 
 #[cfg(feature = "simulation")]

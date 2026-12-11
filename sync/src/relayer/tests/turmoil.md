@@ -119,7 +119,8 @@ selects it for a Feeler, and the resulting Identify connection refreshes the
 seeker's address record and clears the pending Feeler state. It does not
 independently observe the Feeler protocol callback. The source's prior knowledge
 of the target is seeded by the fixture; transport uses Turmoil TCP, not real
-network sockets, and local-address discovery is enabled for virtual IPs. A
+network sockets, and local-address discovery is enabled for virtual IPs. The
+scenario runs with seeds 7 and 19. A
 separate two-peer test negotiates the real HolePunching protocol and checks its
 registration on both peers; it does not exercise NAT traversal or real socket
 hole punching. A Feeler scenario first checks cleanup after a simulated dial
