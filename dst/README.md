@@ -69,8 +69,9 @@ branch has already been restructured.
 
 ## Running scenarios
 
-Run `make test-dst-p2p` for the network protocol tests, Sync/Relay tests and
-standalone P2P scenarios. Set `CKB_DST_SEEDS=1,2,3` to select seeds for the
+Run `make test-dst-p2p` for the simulation clock and header-storage adapter
+checks, network protocol and peer-selection tests, Sync/Relay tests, the public
+simulation API check, and standalone P2P scenarios. Set `CKB_DST_SEEDS=1,2,3` to select seeds for the
 configurable Sync/Relay and standalone scenarios; some protocol tests use fixed
 seeds. The extended standalone scenarios remain in a separate test;
 `cargo test -p ckb-dst` runs both. The protocol-level tests and their limits are

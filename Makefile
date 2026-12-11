@@ -22,14 +22,19 @@ GRCOV_EXCL_LINE = \s*(((log|ckg_logger)::)?(trace|debug|info|warn|error)|(debug_
 ##@ Testing
 .PHONY: test-dst-p2p
 test-dst-p2p: ## Run P2P deterministic simulation tests
+	cargo test -p ckb-systemtime --features simulation --lib simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-shared --features simulation --lib spills_headers_in_single_thread_simulation -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::addr::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::tests::simulation_session_order -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::identify::tests::simulation_timeout_order -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::ping::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib peer_registry::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib services::outbound_peer::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib simulated_seed_repeats_address_selection -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil:: -- --test-threads=1
 	cargo test -p ckb-sync --lib relayer::tests::turmoil:: -- --test-threads=1
 	cargo test -p ckb-sync --lib relayer::tests::tentacle_turmoil:: -- --test-threads=1
+	cargo test -p ckb-sync --features simulation --test simulation_api
 	cargo test -p ckb-dst --test runner standalone_runner_exercises_p2p_scenarios
 	cargo test -p ckb-dst --test runner protocol_trace
 
