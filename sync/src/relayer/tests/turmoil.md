@@ -16,7 +16,11 @@ single-peer session, a two-peer disconnect scenario, and a send-failure retry
 scenario as JSON and replays each in a fresh process. In the disconnect scenario,
 the first peer disconnects before the second announces the transaction. The
 scripted peer and a single test socket do not model two real Tentacle connections
-or stale queued announcements. Each case stores
+or stale queued announcements. At this branch's current base, the queued
+transaction selection does not include the disconnected-peer change from
+[#5422](https://github.com/nervosnetwork/ckb/pull/5422); this scenario does not
+verify that change and an observed old-peer request must not be reported as a new
+Turmoil finding. Each case stores
 its fixture version, scenario, seed, epoch, connection and disconnection, timed inputs,
 timer firings, exact expected output bytes and transaction acceptance. Replay drives the real Sync
 and Relay handlers with the simulated protocol context, checks timer order,
