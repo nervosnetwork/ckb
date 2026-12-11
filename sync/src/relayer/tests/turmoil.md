@@ -116,9 +116,10 @@ registration on both peers; it does not exercise NAT traversal or real socket
 hole punching. A Feeler scenario first checks cleanup after a simulated dial
 failure, then observes the real Feeler connected/disconnected callbacks and checks
 that the successful peer address is stored and dial state is cleared. The
-listener uses `NetworkService`; the test drives the dialer directly using a
-Tentacle service with real Identify and a test wrapper around the real Feeler
-handler. It does not exercise the outbound peer service's scheduling. Another scenario reconnects the same two network services and checks
+listener uses `NetworkService`; the dialer uses a Tentacle service with real
+Identify and a test wrapper around the real Feeler handler. The real outbound
+peer service selects the unverified address and schedules the successful probe;
+the test supplies the simulated transport. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
 `tentacle_event_trace_replays_across_processes` compares the events observed by
 the test clients for both endpoints (connection, received message, timer and

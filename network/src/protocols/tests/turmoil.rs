@@ -1323,6 +1323,7 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
     let (done, mut completed) = tokio::sync::watch::channel(false);
     let mut sim = turmoil::Builder::new()
         .rng_seed(7)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         .simulation_duration(Duration::from_secs(15))
         .build();
     let mut address = p2p::utils::socketaddr_to_multiaddr(std::net::SocketAddr::new(
@@ -1402,9 +1403,29 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
             second.can_dial(&unavailable),
             "failed probe left a pending dial"
         );
-        second.dial_feeler(&p2p_control, address.clone());
+        second
+            .with_peer_store_mut(|store| {
+                store.add_addr(address.clone(), crate::Flags::COMPATIBILITY)
+            })
+            .unwrap();
+        let outbound = crate::services::outbound_peer::OutboundPeerService::new(
+            Arc::clone(&second),
+            control.clone().into(),
+            Duration::from_secs(1),
+            crate::network::TransportType::Tcp,
+        );
+        let outbound_task = tokio::spawn(outbound);
+        let (dial_addr, target) = tokio::time::timeout(Duration::from_secs(5), dials.recv())
+            .await?
+            .expect("outbound service must schedule a feeler");
+        assert_eq!(dial_addr, address);
         assert!(second.with_peer_registry(|registry| registry.is_feeler(&address)));
-        let (dial_addr, target) = dials.recv().await.unwrap();
+        assert!(second.with_peer_store_mut(|store| {
+            store
+                .addr_manager()
+                .get(&address)
+                .is_some_and(|info| info.last_tried_at_ms > 0)
+        }));
         crate::simulation::dial(&second, &control, dial_addr, target).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1424,6 +1445,8 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
         })
         .await
         .map_err(std::io::Error::other)?;
+        outbound_task.abort();
+        let _ = outbound_task.await;
         done.send(true)?;
         control.shutdown().await.map_err(std::io::Error::other)?;
         task.await.map_err(std::io::Error::other)?;
