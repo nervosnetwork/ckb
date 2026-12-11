@@ -256,7 +256,9 @@ variant checks that both hashes are announced, requested, returned and verified 
 the same batches. Only in simulation, the receiver's deduplicated hashes and the
 sender's fetched reply transactions are ordered by hash; production's unspecified
 order remains unchanged. Fixed sorting covers one permissible ordering and does
-not test every possible production order. A held-link
+not test every possible production order. A batch-and-reconnect variant checks
+that both verified transactions remain in the follower's pool after reconnecting.
+A held-link
 variant checks that the leader emits its transaction announcement while the link
 is held, the follower receives it only after release, and relay succeeds; it also
 compares the recorded traces across processes. `hold` models delay, not packet
