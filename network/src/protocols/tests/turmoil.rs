@@ -1465,10 +1465,13 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
         crate::simulation::dial(&second, &control, dial_addr, target).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let stored = second
-                    .with_peer_store_mut(|store| store.addr_manager().get(&address).is_some());
+                let refreshed = second.with_peer_store_mut(|store| {
+                    store.addr_manager().get(&address).is_some_and(|info| {
+                        info.last_connected_at_ms > attempted_at && info.attempts_count == 0
+                    })
+                });
                 let cleaned = !second.with_peer_registry(|registry| registry.is_feeler(&address));
-                if stored
+                if refreshed
                     && cleaned
                     && second.can_dial(&address)
                     && connected.load(Ordering::Relaxed) == 1

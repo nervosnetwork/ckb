@@ -115,7 +115,8 @@ separate two-peer test negotiates the real HolePunching protocol and checks its
 registration on both peers; it does not exercise NAT traversal or real socket
 hole punching. A Feeler scenario first checks cleanup after a simulated dial
 failure, then observes the real Feeler connected/disconnected callbacks and checks
-that the successful peer address is stored and dial state is cleared. The
+that the successful probe refreshes the address's connection time, resets its
+attempt count, and clears dial state. The
 listener uses `NetworkService`; the dialer uses a Tentacle service with real
 Identify and a test wrapper around the real Feeler handler. The real outbound
 peer service selects the unverified address and schedules the successful probe;
