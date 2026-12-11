@@ -479,6 +479,136 @@ fn relay_retries_failed_send_at_virtual_timeout() {
 }
 
 #[test]
+fn relay_ignores_late_response_from_previous_request_peer() {
+    let (chain, mut relayer, _) = build_chain(0);
+    let mut sync = crate::synchronizer::Synchronizer::new(
+        chain.chain_controller().clone(),
+        Arc::clone(relayer.shared()),
+    );
+    let sync_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+    let (outbound, mut receiver) = tokio::sync::mpsc::channel(8);
+    let context = Arc::new(MockProtocolContext::with_outbound(
+        SupportProtocols::RelayV3,
+        outbound,
+    ));
+    let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+    let first = PeerIndex::from(0);
+    let second = PeerIndex::from(1);
+    let tx = ckb_types::core::TransactionBuilder::default().build();
+    let hash = tx.hash();
+    let announcement = packed::RelayMessage::new_builder()
+        .set(
+            packed::RelayTransactionHashes::new_builder()
+                .tx_hashes(vec![hash.clone()])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let response = packed::RelayMessage::new_builder()
+        .set(
+            packed::RelayTransactions::new_builder()
+                .transactions(vec![
+                    packed::RelayTransaction::new_builder()
+                        .transaction(tx.data())
+                        .cycles(0u64)
+                        .build(),
+                ])
+                .build(),
+        )
+        .build()
+        .as_bytes();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(65))
+        .build();
+    sim.client("relay", async move {
+        relayer.shared().state().use_simulation_clock();
+        for peer in [first, second] {
+            sync_context.add_peer(simulated_peer(peer));
+            sync.connected(Arc::clone(&sync_context) as _, peer, "3")
+                .await;
+            relayer.connected(Arc::clone(&protocol), peer, "3").await;
+            relayer
+                .received(Arc::clone(&protocol), peer, announcement.clone())
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let (_, peer, bytes) = receiver.try_recv().expect("first request");
+        assert_eq!(peer, first);
+        let message = packed::RelayMessageReader::from_slice(&bytes).unwrap();
+        let packed::RelayMessageUnionReader::GetRelayTransactions(request) = message.to_enum()
+        else {
+            panic!("expected transaction request");
+        };
+        assert_eq!(request.tx_hashes().get(0).unwrap().to_entity(), hash);
+        tokio::time::sleep(
+            ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE + Duration::from_millis(100),
+        )
+        .await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let (_, peer, bytes) = receiver.try_recv().expect("retry request");
+        assert_eq!(peer, second);
+        let message = packed::RelayMessageReader::from_slice(&bytes).unwrap();
+        let packed::RelayMessageUnionReader::GetRelayTransactions(request) = message.to_enum()
+        else {
+            panic!("expected retry transaction request");
+        };
+        assert_eq!(request.tx_hashes().get(0).unwrap().to_entity(), hash);
+        relayer
+            .received(Arc::clone(&protocol), first, response)
+            .await;
+        assert!(!relayer.shared().state().already_known_tx(&hash));
+        assert_eq!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .unwrap()
+                .requesting_peer(),
+            Some(second)
+        );
+        // No response from the second peer: the request eventually leaves the queue.
+        tokio::time::sleep(
+            ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE + Duration::from_millis(100),
+        )
+        .await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .is_none()
+        );
+        assert!(!relayer.shared().state().already_known_tx(&hash));
+        // A later announcement can enqueue the hash again.
+        relayer
+            .received(Arc::clone(&protocol), first, announcement)
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert_eq!(
+            receiver.try_recv().expect("request after reannouncement").1,
+            first
+        );
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}
+
+#[test]
 fn inflight_block_timeout_follows_simulated_time() {
     let mut sim = turmoil::Builder::new()
         .rng_seed(7)

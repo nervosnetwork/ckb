@@ -49,6 +49,14 @@ is versioned for this fixture and is not a stable interchange format across CKB
 versions.
 The pinned test-generated cases in `fixtures/` are replayed by the suite; they contain no live-node data.
 
+`relay_ignores_late_response_from_previous_request_peer` exercises the real
+Relay handler with a simulated context and virtual time. Two modeled peers
+announce a synthetic transaction; after the request advances to the second peer,
+the first peer's late response is ignored. When the second peer does not reply,
+the queued entry expires, and a later injected announcement schedules a new
+request. The test does not exercise sockets, verify the synthetic transaction
+in the pool, establish an incident, or imply that reannouncement is automatic.
+
 The Relay retry and GetHeaders dedup scenarios enable a node clock backed
 by the current Tokio runtime. Advancing Turmoil time drives the unknown-transaction
 request queue and GetHeaders dedup deadlines. The hook must be installed before
