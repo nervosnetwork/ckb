@@ -542,15 +542,13 @@ fn tentacle_reconnect_trace_replays_across_processes() {
         return;
     }
     let run = |seed: u64| {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "protocols::tests::turmoil::tentacle_reconnect_trace_replays_across_processes",
-                "--nocapture",
-            ])
-            .env(CHILD, seed.to_string())
-            .output()
-            .unwrap();
+        let output = crate::simulation_test_process::run_trace_child(
+            "protocols::tests::turmoil::tentacle_reconnect_trace_replays_across_processes",
+            CHILD,
+            &seed.to_string(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -680,18 +678,13 @@ fn tentacle_event_trace_replays_across_processes() {
         return;
     }
     let run = |seed: u64, hold: bool| {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "protocols::tests::turmoil::tentacle_event_trace_replays_across_processes",
-                "--nocapture",
-            ])
-            .env(
-                CHILD,
-                format!("{seed}:{}", if hold { "hold" } else { "none" }),
-            )
-            .output()
-            .unwrap();
+        let output = crate::simulation_test_process::run_trace_child(
+            "protocols::tests::turmoil::tentacle_event_trace_replays_across_processes",
+            CHILD,
+            &format!("{seed}:{}", if hold { "hold" } else { "none" }),
+            Duration::from_secs(30),
+        )
+        .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -721,15 +714,13 @@ fn tentacle_wire_bytes_are_not_seeded() {
         return;
     }
     let run = || {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "protocols::tests::turmoil::tentacle_wire_bytes_are_not_seeded",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+        let output = crate::simulation_test_process::run_trace_child(
+            "protocols::tests::turmoil::tentacle_wire_bytes_are_not_seeded",
+            CHILD,
+            "1",
+            Duration::from_secs(30),
+        )
+        .unwrap();
         assert!(
             output.status.success(),
             "{}",

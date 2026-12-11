@@ -25,6 +25,7 @@ test-dst-p2p: ## Run P2P deterministic simulation tests
 	cargo test -p ckb-systemtime --features simulation --lib simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-shared --features simulation --lib spills_headers_in_single_thread_simulation -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib simulation_rng_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib simulation_test_process:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::addr::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::tests::simulation_session_order -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::identify::tests::simulation_timeout_order -- --test-threads=1

@@ -116,8 +116,9 @@ handler. It does not exercise the outbound peer service's scheduling. Another sc
 that both endpoints receive a new session and exchange messages again.
 `tentacle_event_trace_replays_across_processes` compares the events observed by
 the test clients for both endpoints (connection, received message, timer and
-disconnection) across fresh processes with fixed identities and seeds, both with
-and without an initial link hold. This is
+disconnection) across fresh processes with fixed identities and seeds. Network
+trace and eviction child processes also use a 30-second real-time watchdog. The
+event trace test runs with and without an initial link hold. This is
 a selected test-observer trace, not a complete transport or node event log.
 `tentacle_reconnect_trace_replays_across_processes` compares the observed event
 order and session IDs for two successive connections and checks that the new

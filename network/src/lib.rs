@@ -24,6 +24,9 @@ mod services;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "simulation", not(target_family = "wasm")))]
+mod simulation_test_process;
+
 pub use crate::{
     behaviour::Behaviour,
     errors::Error,

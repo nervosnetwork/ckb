@@ -33,7 +33,7 @@ pub struct PeerRegistry {
     disable_block_relay_only_connection: bool,
 }
 
-#[cfg(all(test, feature = "simulation"))]
+#[cfg(all(test, feature = "simulation", not(target_family = "wasm")))]
 mod simulation_tests {
     use super::*;
 
@@ -65,15 +65,13 @@ mod simulation_tests {
             assert_eq!(run(), Some(expected), "same seed must select the same peer");
         }
         for _ in 0..3 {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "peer_registry::simulation_tests::seeded_eviction_is_independent_of_hash_map_order",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
+            let output = crate::simulation_test_process::run_trace_child(
+                "peer_registry::simulation_tests::seeded_eviction_is_independent_of_hash_map_order",
+                CHILD,
+                "1",
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap();
             assert!(
                 output.status.success(),
                 "{}",
