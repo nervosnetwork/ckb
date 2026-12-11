@@ -996,6 +996,19 @@ async fn check_incomplete_peer(
 #[cfg(feature = "simulation")]
 #[test]
 fn discovery_exchanges_addresses_over_turmoil() {
+    run_discovery_exchange(false, 7);
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn discovery_exchanges_addresses_after_initial_link_hold() {
+    for seed in [7, 19] {
+        run_discovery_exchange(true, seed);
+    }
+}
+
+#[cfg(feature = "simulation")]
+fn run_discovery_exchange(hold_link: bool, seed: u64) {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
     let state = |path: &std::path::Path| {
@@ -1016,8 +1029,11 @@ fn discovery_exchanges_addresses_over_turmoil() {
     let flags = crate::Flags::SYNC | crate::Flags::DISCOVERY | crate::Flags::RELAY;
     first.with_peer_store_mut(|store| store.add_outbound_addr(advertised.clone(), flags));
     let (done, mut completed) = tokio::sync::watch::channel(false);
+    let fault_observer = done.subscribe();
+    let held_state = Arc::clone(&second);
+    let held_advertised = advertised.clone();
     let mut sim = turmoil::Builder::new()
-        .rng_seed(7)
+        .rng_seed(seed)
         .simulation_duration(Duration::from_secs(20))
         .build();
     sim.client("listener", async move {
@@ -1078,7 +1094,26 @@ fn discovery_exchanges_addresses_over_turmoil() {
         task.await.map_err(std::io::Error::other)?;
         Ok(())
     });
-    crate::with_simulation_seed(7, || {
+    if hold_link {
+        sim.client("fault", async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !*fault_observer.borrow(),
+                "discovery completed while the link was held"
+            );
+            assert!(
+                !held_state.with_peer_store_mut(|store| store
+                    .addr_manager()
+                    .get(&held_advertised)
+                    .is_some()),
+                "advertised address arrived while the link was held"
+            );
+            turmoil::release("listener", "dialer");
+            Ok(())
+        });
+        sim.hold("listener", "dialer");
+    }
+    crate::with_simulation_seed(seed, || {
         ckb_systemtime::with_simulation_clock(
             || turmoil::since_epoch().map(|time| u64::try_from(time.as_millis()).unwrap()),
             || sim.run(),
