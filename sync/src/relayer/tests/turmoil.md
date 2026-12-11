@@ -92,11 +92,11 @@ the actual Tentacle connection lifecycle is not exercised.
 `cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil::` uses
 Tentacle `raw_session` with Turmoil TCP to exercise the real encrypted handshake,
 Identify, Discovery address exchange, peer registry, CKB framing, notifications, Identify timeout and disconnect
-callbacks. The Identify timeout case also connects a distinct healthy peer after
-the silent peer has been removed, and checks that its Identify data is registered.
-It does not test reconnecting the same peer identity. Discovery address exchange
-is also checked after an initial two-second
-link hold: it must remain incomplete while held and finish after release. This is
+callbacks. The Identify timeout case reconnects the same peer identity using a
+healthy Identify handler after its silent session is removed; it checks that the
+new session ID differs and Identify data is registered. The silent and healthy
+handlers run in separate service instances with the same test identity.
+Discovery address exchange is also checked after an initial two-second link hold: it must remain incomplete while held and finish after release. This is
 a delayed reliable link, not packet loss or a Discovery send-error test. Another scenario reconnects the same two network services and checks
 that both endpoints receive a new session and exchange messages again.
 `tentacle_event_trace_replays_across_processes` compares the events observed by

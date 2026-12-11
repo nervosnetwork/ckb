@@ -766,6 +766,8 @@ fn identify_timeout_follows_turmoil_time() {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
     let healthy_dir = tempfile::tempdir().unwrap();
+    ckb_app_config::write_secret_to_file(&[2; 32], second_dir.path().join("secret_key")).unwrap();
+    ckb_app_config::write_secret_to_file(&[2; 32], healthy_dir.path().join("secret_key")).unwrap();
     let state = |path: &std::path::Path| {
         Arc::new(
             NetworkState::from_config(NetworkConfig {
@@ -781,6 +783,7 @@ fn identify_timeout_follows_turmoil_time() {
     let second = state(second_dir.path());
     let healthy = state(healthy_dir.path());
     let healthy_id = healthy.local_peer_id().clone();
+    assert_eq!(second.local_peer_id(), &healthy_id);
     let (retry, mut retry_ready) = tokio::sync::watch::channel(false);
     let (finished, mut stopped) = tokio::sync::watch::channel(false);
     let mut stopped_healthy = finished.subscribe();
@@ -828,6 +831,11 @@ fn identify_timeout_follows_turmoil_time() {
             }
         })
         .await?;
+        let old_session = first.with_peer_registry(|registry| {
+            registry
+                .get_key_by_peer_id(&healthy_id)
+                .expect("silent peer registered")
+        });
         tokio::time::sleep(Duration::from_secs(7)).await;
         assert!(
             first.with_peer_registry(|registry| !registry.peers().is_empty()),
@@ -857,6 +865,15 @@ fn identify_timeout_follows_turmoil_time() {
             }
         })
         .await?;
+        let new_session = first.with_peer_registry(|registry| {
+            registry
+                .get_key_by_peer_id(&healthy_id)
+                .expect("healthy peer registered")
+        });
+        assert_ne!(
+            old_session, new_session,
+            "reconnection must use a new session"
+        );
         finished.send(true).unwrap();
         control.shutdown().await?;
         task.await?;
