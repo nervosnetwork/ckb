@@ -214,6 +214,7 @@ impl Launcher {
             self.async_handle.clone(),
             self.args.consensus.clone(),
         )?;
+        self.args.config.create_runtime_dirs()?;
 
         let (shared, pack) = shared_builder
             .tx_pool_config(self.args.config.tx_pool.clone())
