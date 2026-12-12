@@ -541,12 +541,16 @@ impl ChainReorgArgs {
 pub(crate) enum ChainControl {
     Reconcile(SyncRequest<ChainReorgArgs, ()>),
     UpdateIBDState(SyncRequest<bool, ()>),
-    /// Replace the tx-pool snapshot, clear **all** accepted entries, and retire
-    /// every pre-pool location as one generation.
-    ClearPool(AdmittedAdministration<SyncRequest<Arc<Snapshot>, ()>>),
-    /// Retire every pre-pool location as one generation without touching the
-    /// accepted pool.
-    ClearPipeline(AdmittedAdministration<SyncRequest<(), ()>>),
+    Clear(AdmittedAdministration<SyncRequest<ClearScope, ()>>),
+}
+
+/// Ordinary administration acts on the tip installed when the command runs.
+/// Only explicit snapshot replacement may change that tip.
+#[derive(Clone)]
+pub(crate) enum ClearScope {
+    All,
+    Unaccepted,
+    ResetTo(Arc<Snapshot>),
 }
 
 /// Synchronous request using the `ckb_channel` oneshot responder.

@@ -344,7 +344,7 @@ fn producer_premises_do_not_pin_retired_transaction_payloads() {
 fn generation_clear_invalidates_old_premises_even_when_the_snapshot_is_identical() {
     let store = store();
     let (view, snapshot) = store.snapshot();
-    chain::commit_clear(&store, Some(Arc::clone(&snapshot)), ClearScope::All).unwrap();
+    chain::commit_clear(&store, ClearScope::ResetTo(Arc::clone(&snapshot))).unwrap();
     assert_eq!(store.snapshot().1.tip_hash(), snapshot.tip_hash());
     assert!(matches!(
         store.check_premises(view, &Premises::default()),
@@ -468,7 +468,7 @@ fn uncompleted_current_job_faults_but_stale_job_cancellation_is_clean() {
         .pop(WorkStage::Resolve, WorkSelection::Any)
         .unwrap()
         .unwrap();
-    chain::commit_clear(&store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&store, ClearScope::All).unwrap();
     drop(job);
     assert!(!store.is_faulted());
     insert(&store, entry(&store, tx(14), Source::Local));
@@ -653,7 +653,7 @@ fn worker_notifications_require_queued_work_or_returned_capacity() {
     assert!(capacity.as_mut().poll(&mut context).is_ready());
 
     let mut maintenance = std::pin::pin!(store.changed.notified());
-    chain::commit_clear(&store, Some(store.snapshot().1), ClearScope::All).unwrap();
+    chain::commit_clear(&store, ClearScope::ResetTo(store.snapshot().1)).unwrap();
     assert!(work.as_mut().poll(&mut context).is_ready());
     assert!(maintenance.as_mut().poll(&mut context).is_ready());
 }
@@ -668,7 +668,7 @@ fn work_broadcasts_are_observed_before_the_waiter_is_first_polled() {
     let changes: [fn(&Store); 4] = [
         |store| insert(store, entry(store, tx(902), Source::Local)),
         |store| {
-            chain::commit_clear(store, Some(store.snapshot().1), ClearScope::All).unwrap();
+            chain::commit_clear(store, ClearScope::ResetTo(store.snapshot().1)).unwrap();
         },
         Store::stop,
         Store::fault,

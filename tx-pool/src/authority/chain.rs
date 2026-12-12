@@ -17,6 +17,7 @@ use super::{
     state::{AuthorityState, FastHashMap, FastHashSet, OwnerEdit},
     store::Store,
 };
+pub(super) use crate::service::message::ClearScope;
 use crate::{
     error::Reject,
     service::{BoundedTransaction, ChainReorgArgs, TxVerificationResult},
@@ -42,12 +43,6 @@ mod tests;
 const PARALLEL_DETACHED_THRESHOLD: usize = 64;
 const PARALLEL_OWNER_SCAN_THRESHOLD: usize = 512;
 const MAX_PARALLEL_REORG_THREADS: usize = 4;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ClearScope {
-    All,
-    Unaccepted,
-}
 
 fn current_source(entry: &Entry, previous: &Snapshot, snapshot: &Snapshot) -> Option<Source> {
     let id = entry.transaction.proposal_short_id_reader();
@@ -258,23 +253,18 @@ impl ChainFacts {
     }
 }
 
-/// Clear all owners (`ClearScope::All`) or only unaccepted owners (`ClearScope::Unaccepted`).
-pub(super) fn commit_clear(
-    store: &Store,
-    snapshot: Option<Arc<Snapshot>>,
-    scope: ClearScope,
-) -> Result<Option<Arc<Batch>>, Error> {
+/// Commit a clear against the ordered chain view, invalidating older work.
+pub(super) fn commit_clear(store: &Store, scope: ClearScope) -> Result<Option<Arc<Batch>>, Error> {
     let _priority = store.enter_reorg_priority();
     let (_, batch) = store.commit_reorg(|tx| {
         if tx.state.view == u64::MAX {
             return Err(Error::Fault("view counter"));
         }
-        let next_snapshot = snapshot
-            .clone()
-            .unwrap_or_else(|| Arc::clone(&tx.state.snapshot));
         match scope {
-            ClearScope::All => tx.replace_generation(next_snapshot),
+            ClearScope::All => tx.replace_generation(Arc::clone(&tx.state.snapshot)),
+            ClearScope::ResetTo(snapshot) => tx.replace_generation(snapshot),
             ClearScope::Unaccepted => {
+                let next_snapshot = Arc::clone(&tx.state.snapshot);
                 let edits: Vec<OwnerEdit> = tx
                     .state
                     .owners
@@ -282,14 +272,20 @@ pub(super) fn commit_clear(
                     .filter(|(_, entry)| entry.accepted().is_none())
                     .map(|(hash, entry)| OwnerEdit::remove(*hash, Arc::clone(entry)))
                     .collect();
-                let proposals = proposal_status_changes(tx.state, &next_snapshot);
                 tx.commit_edits(edits, Vec::new(), vec![Effect::reset()], Class::Critical)?;
-                tx.apply_lifecycle(next_snapshot, proposals.as_deref(), &[]);
+                tx.apply_lifecycle(next_snapshot, Some(&[]), &[]);
                 Ok(())
             }
         }
     })?;
     Ok(batch)
+}
+
+struct RecoveryCandidate {
+    transaction: Arc<TransactionView>,
+    source: Source,
+    detached: bool,
+    arrival: u64,
 }
 
 /// Bounded fallback when detailed reconciliation exceeds pipeline or notice limits.
@@ -302,7 +298,7 @@ pub(super) fn commit_recover_bounded(
         tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.chain.recover").entered();
     let snapshot = command.snapshot();
     let Some(fork) = command.fork() else {
-        return commit_clear(store, Some(Arc::clone(snapshot)), ClearScope::All);
+        return commit_clear(store, ClearScope::ResetTo(Arc::clone(snapshot)));
     };
     let attached_views: Vec<Arc<BlockView>> = fork
         .attached_blocks
@@ -320,86 +316,118 @@ pub(super) fn commit_recover_bounded(
         extract_detached_txs(&fork.detached_blocks, &attached),
     )?;
 
-    let _priority = store.enter_reorg_priority();
-    let (_, batch) = store.commit_reorg(|tx| {
-        if tx.state.view == u64::MAX {
-            return Err(Error::Fault("view counter"));
+    // A detached body supersedes an existing owner of the same hash. Only
+    // detached transactions which survived compaction participate in recovery.
+    let mut replaced = attached;
+    replaced.extend(compacted_detached.iter().map(|tx| hash_key(tx.hash_ref())));
+    let mut priority = Some(store.enter_reorg_priority());
+    loop {
+        let state = store.open_state_read()?;
+        if state.view == u64::MAX {
+            drop(state);
+            return fault_on_err(store, Err(Error::Fault("view counter")));
         }
-        let mut candidates: BTreeMap<[u8; 32], (Arc<TransactionView>, u8, u64, Source)> =
-            BTreeMap::new();
-        for (hash, entry) in &tx.state.owners {
-            if attached.contains(hash) {
+        let version = (state.view, state.mutation_epoch);
+        let mut candidates =
+            Vec::with_capacity(state.owners.len().saturating_add(compacted_detached.len()));
+        for (hash, entry) in &state.owners {
+            if replaced.contains(hash) {
                 continue;
             }
-            let Some(source) = (if entry.accepted().is_some() {
-                Some(Source::Recovery)
+            let source = if entry.accepted().is_some() {
+                Source::Recovery
+            } else if let Some(source) = current_source(entry, &state.snapshot, snapshot) {
+                source
             } else {
-                current_source(entry, &tx.state.snapshot, snapshot)
-            }) else {
                 continue;
             };
-            candidates.insert(
-                *hash,
-                (Arc::clone(&entry.transaction), 0, entry.arrival, source),
-            );
+            candidates.push(RecoveryCandidate {
+                transaction: Arc::clone(&entry.transaction),
+                source,
+                detached: false,
+                arrival: entry.arrival,
+            });
         }
-        for (idx, transaction) in compacted_detached.iter().enumerate() {
-            candidates.insert(
-                hash_key(transaction.hash_ref()),
-                (Arc::clone(transaction), 1, idx as u64, Source::Recovery),
-            );
-        }
-        let mut ordered: Vec<(Arc<TransactionView>, u8, u64, Source)> =
-            candidates.into_values().collect();
-        ordered.sort_by_key(|(tx, tier, arrival, source)| {
-            (source.priority(), *tier, *arrival, hash_key(tx.hash_ref()))
+        drop(state);
+        candidates.extend(compacted_detached.iter().enumerate().map(|(index, tx)| {
+            RecoveryCandidate {
+                transaction: Arc::clone(tx),
+                source: Source::Recovery,
+                detached: true,
+                arrival: index as u64,
+            }
+        }));
+        candidates.sort_unstable_by_key(|item| {
+            (
+                item.source.priority(),
+                item.detached,
+                item.arrival,
+                hash_key(item.transaction.hash_ref()),
+            )
         });
-        crate::dependency_sort::sort_by_dependencies(&mut ordered, |(tx, _, _, _)| tx.as_ref())
-            .map_err(|_| Error::Full("recovery dependency ordering".into()))?;
-        let mut entries: Vec<Arc<Entry>> = ordered
-            .into_iter()
-            .map(|(transaction, _, arrival, source)| {
-                let arrival = if matches!(source, Source::Recovery) {
+        crate::dependency_sort::sort_by_dependencies(&mut candidates, |item| {
+            item.transaction.as_ref()
+        })
+        .map_err(|_| Error::Full("recovery dependency ordering".into()))?;
+
+        let result = store.commit_reorg_releasing(&mut priority, |tx| {
+            // A writer already past the priority gate can invalidate the plan.
+            // Allocate arrivals and evaluate expiring peer bans at commit time.
+            if (tx.state.view, tx.state.mutation_epoch) != version {
+                return Err(Error::Stale);
+            }
+            let mut entries = Vec::with_capacity(candidates.len());
+            for item in candidates {
+                let arrival = if matches!(item.source, Source::Recovery) {
                     store.next_arrival()?
                 } else {
-                    arrival
+                    item.arrival
                 };
-                Entry::try_new(transaction, arrival, source, Phase::Resolve)
-            })
-            .collect::<Result<_, _>>()?;
-        let mut seen_proposals = FastHashSet::default();
-        entries.retain(|entry| {
-            !entry
-                .preaccepted_peer()
-                .is_some_and(|peer| tx.state.is_peer_banned(peer, tx.now))
-                && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
-        });
-        tx.limits.retain_fitting(&mut entries)?;
+                entries.push(Entry::try_new(
+                    item.transaction,
+                    arrival,
+                    item.source,
+                    Phase::Resolve,
+                )?);
+            }
+            let mut seen_proposals = FastHashSet::default();
+            entries.retain(|entry| {
+                !entry
+                    .preaccepted_peer()
+                    .is_some_and(|peer| tx.state.is_peer_banned(peer, tx.now))
+                    && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
+            });
+            tx.limits.retain_fitting(&mut entries)?;
 
-        let mut retained: FastHashMap<[u8; 32], Arc<Entry>> =
-            FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
-        for entry in entries {
-            retained.insert(entry.hash_bytes(), entry);
+            let mut retained: FastHashMap<[u8; 32], Arc<Entry>> =
+                FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+            for entry in entries {
+                retained.insert(entry.hash_bytes(), entry);
+            }
+            let mut edits =
+                Vec::with_capacity(tx.state.owners.len().saturating_add(retained.len()));
+            for (hash, entry) in &tx.state.owners {
+                edits.push(OwnerEdit::new(
+                    *hash,
+                    Some(Arc::clone(entry)),
+                    retained.remove(hash),
+                ));
+            }
+            edits.extend(retained.into_iter().map(|(h, e)| OwnerEdit::insert(h, e)));
+            let mut effects = vec![Effect::reset()];
+            if !attached_views.is_empty() {
+                effects.push(Effect::blocks(attached_views.clone()));
+            }
+            tx.commit_edits(edits, Vec::new(), effects, Class::Critical)?;
+            // Recovery moves every retained owner back to Resolve.
+            tx.apply_lifecycle(Arc::clone(snapshot), Some(&[]), &attached_views);
+            Ok(())
+        });
+        match result {
+            Err(Error::Stale) => continue,
+            result => return result.map(|(_, batch)| batch),
         }
-        let mut edits = Vec::with_capacity(tx.state.owners.len().saturating_add(retained.len()));
-        for (hash, entry) in &tx.state.owners {
-            edits.push(OwnerEdit::new(
-                *hash,
-                Some(Arc::clone(entry)),
-                retained.remove(hash),
-            ));
-        }
-        edits.extend(retained.into_iter().map(|(h, e)| OwnerEdit::insert(h, e)));
-        let mut effects = vec![Effect::reset()];
-        if !attached_views.is_empty() {
-            effects.push(Effect::blocks(attached_views.clone()));
-        }
-        let proposals = proposal_status_changes(tx.state, snapshot);
-        tx.commit_edits(edits, Vec::new(), effects, Class::Critical)?;
-        tx.apply_lifecycle(Arc::clone(snapshot), proposals.as_deref(), &attached_views);
-        Ok(())
-    })?;
-    Ok(batch)
+    }
 }
 
 fn script_rules(snapshot: &Snapshot) -> ScriptVerificationRules {
@@ -838,7 +866,7 @@ pub(super) fn commit_reconcile(
         tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.chain.reconcile").entered();
     let snapshot = command.snapshot();
     let Some(fork) = command.fork() else {
-        return commit_clear(store, Some(Arc::clone(snapshot)), ClearScope::All);
+        return commit_clear(store, ClearScope::ResetTo(Arc::clone(snapshot)));
     };
     if fork
         .attached_blocks

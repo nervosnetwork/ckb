@@ -42,6 +42,11 @@ controller adapter checks immediate refusals before entering the blocking wait;
 neither API runs verification inline on the HTTP future or adds another
 verification carrier.
 
+Local preparation transfers the compute permit only when verification must
+continue asynchronously. Completed verification releases it on the worker.
+Both paths use `local_verification_decision` to bind a rejection to the original
+owner before choosing a preview or a commit.
+
 Local preparation retains its initial own-hash identity directly and checks it
 against successful resolution before verification. This check adds no premise to
 the verification reads. Preparation rejections consume the resolution reads and
@@ -148,11 +153,18 @@ The sole [block consumer](../../../chain/src/verify.rs) owns two scoped pauses:
 `VerificationPause` suspends background pool queue workers across a queued chain
 backlog (restoring on idle, shutdown or unwind), while keeping local RPC
 submissions active during single-threaded DB writes and pool reconciliation;
-`BlockScriptVerificationPause` additionally suspends local RPC VM execution
-only when a block contains uncached scripts requiring parallel block script
-verification, and skips the local pause entirely on warm blocks whose scripts
-are already present in the sharded `TxVerificationCache`. Explicit external
+`BlockScriptVerificationPause` suspends local verification only for parallel
+script work. The [contextual verifier](../../../verification/contextual/src/contextual_block_verifier.rs)
+collects proofs once, releases the cache guard, then acquires the pause only
+if a script is missing and at least two non-cellbase transactions are present.
+The guard drops before cache insertion and also releases the pause on error.
+Explicit external
 `suspend_chunk_process` / `continue_chunk_process` pauses both lanes.
+
+A clear invalidates in-flight observations by advancing the view. The ordinary
+RPC sends `ClearScope::All` without capturing a snapshot. The writer keeps its
+current tip even when an earlier command replaced it at the same height.
+`ResetTo` explicitly installs a supplied snapshot for chain recovery.
 
 Reconciliation, IBD updates and generation clears share the ordered chain-control
 driver. None consumes an ordinary transaction handler: those handlers may all be
@@ -496,19 +508,12 @@ For callback-free in-memory local fast-path batches,
 [`Batch::activate_nonblocking`](../../src/authority/notice.rs) flat-combines and
 drains up to 32 ready non-blocking batches per round (at most 2 rounds) inline
 under the same exclusive publisher lease without waking `TxPoolPublisher`.
-For blocking batches, local submissions (when direct slots are not saturated via
-`Pool::settle_publish`), local removals, chain reconciliations and clears
-cooperatively borrow the same exclusive publisher via `Pool::publish_assisted`
-(`outbox.try_publish()`) while awaiting batch settlement, completing at most one
-ready prefix of 32 batches per poll. Neither path waits for that lease: a busy
-publisher continues in its current owner, and `publisher_contended` ensures a
-deferred wakeup reaches `TxPoolPublisher` when the lease drops. This removes an
-extra scheduling round trip whenever the committing caller can publish
-immediately, while preserving FIFO order and endpoint failure state. Replay and
-direct-submission futures keep the independent publication wait so their caller
-can supervise other work within the same poll. Cancelling the background owner
-waits for a borrowed callback to return before retiring its endpoints or
-reporting task completion.
+A submission, removal, reconciliation or clear waits on its own batch. The
+publisher marks that batch complete before it starts the next callback. A slow
+callback can delay later batches, but the earlier request can return as soon
+as its batch settles. If inline activation encounters contention, the lease
+holder observes `publisher_contended` and wakes the background publisher.
+Shutdown waits for publication to finish before retiring the endpoints.
 
 `NoticeBudget::charged_by` owns cumulative quota membership: remote charges
 remote, ordinary and total; trusted charges ordinary and total; critical charges

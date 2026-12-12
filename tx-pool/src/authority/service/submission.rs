@@ -30,8 +30,14 @@ type LocalResolution = Result<Arc<Resolved>, (Reject, Premises)>;
 
 enum LocalPrepared {
     Verified(Result<Verified, Error>, Arc<Resolved>),
-    NeedsAsyncVerify(Arc<Resolved>),
+    // Only unfinished verification keeps its CPU permit across the handoff.
+    NeedsAsyncVerify(Arc<Resolved>, ComputePermit),
     ResolveRejected(Reject, Premises),
+}
+
+enum LocalDecision {
+    Admit(Verified),
+    Reject(Reject, Premises),
 }
 
 const LOCAL_FAST_STALE_RETRIES: usize = 4;
@@ -131,6 +137,7 @@ fn prepare_and_verify_local_with(
     cache: &RwLock<TxVerificationCache>,
     transaction: &Arc<TransactionView>,
     arrival: u64,
+    cpu: ComputePermit,
 ) -> Result<(LocalContext, LocalPrepared), Error> {
     let (ctx, resolved) = prepare_local_with(store, config, transaction, arrival)?;
     let outcome = match resolved {
@@ -144,27 +151,118 @@ fn prepare_and_verify_local_with(
             cache,
         ) {
             Some(verified) => LocalPrepared::Verified(verified, resolved),
-            None => LocalPrepared::NeedsAsyncVerify(resolved),
+            None => LocalPrepared::NeedsAsyncVerify(resolved, cpu),
         },
     };
     Ok((ctx, outcome))
 }
 
 impl Pool {
-    fn settle_publish_fast(
+    /// A script rejection, like a resolution rejection, can only be published
+    /// if the observed inputs and the candidate's own slot are still current.
+    fn local_verification_decision(
         &self,
-        batch: Option<Arc<Batch>>,
-        result: Result<(), Reject>,
-    ) -> LocalFastOutcome {
-        // `commit_inline` activates via `Batch::activate_nonblocking`, which
-        // drains non-blocking in-memory batches inline (flat-combining across
-        // concurrent local commits without waking `TxPoolPublisher`) while
-        // keeping callbacks, `recent_reject` DB writes, bans, and block
-        // updates isolated on `TxPoolPublisher`.
-        match batch {
+        ctx: &LocalContext,
+        resolved: Arc<Resolved>,
+        result: Result<Verified, Error>,
+    ) -> Result<LocalDecision, Error> {
+        self.open()?;
+        match result {
+            Ok(verified) => Ok(LocalDecision::Admit(verified)),
+            Err(Error::Rejected(reject)) => {
+                let mut premises = resolved.premises.clone();
+                premises
+                    .observe_owner(ctx.candidate.transaction.hash_ref(), ctx.before.as_ref())?;
+                Ok(LocalDecision::Reject(reject, premises))
+            }
+            Err(error) => Err(capacity_rejection(error)),
+        }
+    }
+
+    fn admit_local(
+        &self,
+        ctx: &LocalContext,
+        verified: &Verified,
+        options: AdmissionOptions,
+    ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
+        self.open()?;
+        membership::commit_admission(
+            &self.store,
+            &ctx.candidate,
+            ctx.before.clone(),
+            verified,
+            &self.config,
+            options,
+        )
+    }
+
+    fn commit_local_rejection(
+        &self,
+        view: u64,
+        hash: &Byte32,
+        reject: &Reject,
+        premises: &Premises,
+    ) -> Result<Option<Arc<Batch>>, Error> {
+        ingress::commit_rejection(
+            &self.store,
+            view,
+            premises,
+            None,
+            hash,
+            Source::Local,
+            reject.clone(),
+        )
+    }
+
+    /// A missing outcome transfers the still-uncommitted request to the async
+    /// path. Once a batch exists, only its publication can remain outstanding.
+    fn attempt_local_inline(
+        &self,
+        transaction: &Arc<TransactionView>,
+        arrival: u64,
+        cpu: ComputePermit,
+    ) -> Result<Option<LocalFastOutcome>, Error> {
+        let (ctx, prepared) = prepare_and_verify_local_with(
+            &self.store,
+            &self.config,
+            &self.cache,
+            transaction,
+            arrival,
+            cpu,
+        )
+        .map_err(capacity_rejection)?;
+        let decision = match prepared {
+            LocalPrepared::NeedsAsyncVerify(..) => return Ok(None),
+            LocalPrepared::ResolveRejected(reject, premises) => {
+                LocalDecision::Reject(reject, premises)
+            }
+            LocalPrepared::Verified(result, resolved) => {
+                self.local_verification_decision(&ctx, resolved, result)?
+            }
+        };
+        let (batch, rejection) = match decision {
+            LocalDecision::Admit(verified) => {
+                match self.admit_local(&ctx, &verified, AdmissionOptions::commit_inline()) {
+                    Ok(committed) => committed,
+                    Err(Error::Full(FullReason::NoticeOutbox)) => return Ok(None),
+                    Err(error) => return Err(capacity_rejection(error)),
+                }
+            }
+            LocalDecision::Reject(reject, premises) => {
+                let batch = self.commit_local_rejection(
+                    ctx.view,
+                    transaction.hash_ref(),
+                    &reject,
+                    &premises,
+                )?;
+                (batch, Some(reject))
+            }
+        };
+        let result = rejection.map_or(Ok(()), Err);
+        Ok(Some(match batch {
             Some(batch) if !batch.is_published() => LocalFastOutcome::WaitPublish { result, batch },
             _ => LocalFastOutcome::Done(Ok(result)),
-        }
+        }))
     }
 
     /// Execute a direct local submission end-to-end on a dedicated compute OS
@@ -186,134 +284,16 @@ impl Pool {
                 Err(FastCapacityError::Suspended) => return LocalFastOutcome::FallbackAsync(tx),
                 Err(FastCapacityError::Other(error)) => return LocalFastOutcome::Done(Err(error)),
             };
-            let transaction = tx.as_transaction();
-            let prepared = prepare_and_verify_local_with(
-                &self.store,
-                &self.config,
-                &self.cache,
-                transaction,
-                arrival,
-            );
-            let (ctx, outcome) = match prepared {
-                Ok(pair) => pair,
-                Err(Error::Stale) => {
-                    drop((cpu, memory));
-                    continue;
-                }
-                Err(Error::Rejected(reject)) => {
-                    drop((cpu, memory));
-                    return LocalFastOutcome::Done(Ok(Err(reject)));
-                }
-                Err(error) => {
-                    drop((cpu, memory));
-                    return match capacity_rejection(error) {
-                        Error::Rejected(reject) => LocalFastOutcome::Done(Ok(Err(reject))),
-                        error => LocalFastOutcome::Done(Err(error)),
-                    };
-                }
-            };
-            drop(cpu);
-            let (resolved, verified) = match outcome {
-                LocalPrepared::NeedsAsyncVerify(_) => {
-                    drop((ctx, memory));
-                    return LocalFastOutcome::FallbackAsync(tx);
-                }
-                LocalPrepared::ResolveRejected(reject, premises) => {
-                    let hash = transaction.hash();
-                    let committed = ingress::commit_rejection(
-                        &self.store,
-                        ctx.view,
-                        &premises,
-                        None,
-                        &hash,
-                        Source::Local,
-                        reject.clone(),
-                    );
-                    drop((ctx, memory));
-                    return match committed {
-                        Ok(batch) => self.settle_publish_fast(batch, Err(reject)),
-                        Err(Error::Stale) => continue,
-                        Err(Error::Full(FullReason::NoticeOutbox)) => {
-                            LocalFastOutcome::FallbackAsync(tx)
-                        }
-                        Err(error) => LocalFastOutcome::Done(Err(error)),
-                    };
-                }
-                LocalPrepared::Verified(verified, resolved) => (resolved, verified),
-            };
-            if let Err(error) = self.open() {
-                drop((ctx, resolved, verified, memory));
-                return LocalFastOutcome::Done(Err(error));
-            }
-            let verified = match verified {
-                Ok(verified) => verified,
-                Err(Error::Stale) => {
-                    drop((ctx, resolved, memory));
-                    continue;
-                }
-                Err(Error::Rejected(reject)) => {
-                    let hash = transaction.hash_ref();
-                    let mut premises = resolved.premises.clone();
-                    if let Err(error) = premises.observe_owner(hash, ctx.before.as_ref()) {
-                        drop((ctx, resolved, memory));
-                        if matches!(error, Error::Stale) {
-                            continue;
-                        }
-                        return LocalFastOutcome::Done(Err(error));
-                    }
-                    let committed = ingress::commit_rejection(
-                        &self.store,
-                        resolved.view,
-                        &premises,
-                        None,
-                        hash,
-                        Source::Local,
-                        reject.clone(),
-                    );
-                    drop((ctx, resolved, memory));
-                    return match committed {
-                        Ok(batch) => self.settle_publish_fast(batch, Err(reject)),
-                        Err(Error::Stale) => continue,
-                        Err(Error::Full(FullReason::NoticeOutbox)) => {
-                            LocalFastOutcome::FallbackAsync(tx)
-                        }
-                        Err(error) => LocalFastOutcome::Done(Err(error)),
-                    };
-                }
-                Err(error) => {
-                    drop((ctx, resolved, memory));
-                    return match capacity_rejection(error) {
-                        Error::Rejected(reject) => LocalFastOutcome::Done(Ok(Err(reject))),
-                        error => LocalFastOutcome::Done(Err(error)),
-                    };
-                }
-            };
-            let committed = (|| {
-                self.open()?;
-                membership::commit_admission(
-                    &self.store,
-                    &ctx.candidate,
-                    ctx.before.clone(),
-                    &verified,
-                    &self.config,
-                    AdmissionOptions::commit_inline(),
-                )
-            })();
-            drop((ctx, resolved, verified, memory));
-            return match committed {
-                Ok((batch, rejection)) => {
-                    let result = match rejection {
-                        Some(reject) => Err(reject),
-                        None => Ok(()),
-                    };
-                    self.settle_publish_fast(batch, result)
+            let outcome = self.attempt_local_inline(tx.as_transaction(), arrival, cpu);
+            drop(memory);
+            return match outcome {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) | Err(Error::Full(FullReason::NoticeOutbox)) => {
+                    LocalFastOutcome::FallbackAsync(tx)
                 }
                 Err(Error::Stale) => continue,
-                Err(Error::Full(FullReason::NoticeOutbox)) => LocalFastOutcome::FallbackAsync(tx),
-                Err(error) => match capacity_rejection(error) {
-                    Error::Rejected(reject) => LocalFastOutcome::Done(Ok(Err(reject))),
-                    error => LocalFastOutcome::Done(Err(error)),
-                },
+                Err(Error::Rejected(reject)) => LocalFastOutcome::Done(Ok(Err(reject))),
+                Err(error) => LocalFastOutcome::Done(Err(error)),
             };
         }
         LocalFastOutcome::FallbackAsync(tx)
@@ -436,25 +416,14 @@ impl Pool {
         reject: Reject,
         premises: Premises,
         action: AdmissionMode,
-        assist_publish: bool,
     ) -> Result<Reject, Error> {
         match action {
             AdmissionMode::Preview => self.store.validate_preview_premises(view, &premises)?,
             AdmissionMode::Commit => {
                 let batch = self
-                    .commit_attempt(|| {
-                        ingress::commit_rejection(
-                            &self.store,
-                            view,
-                            &premises,
-                            None,
-                            hash,
-                            Source::Local,
-                            reject.clone(),
-                        )
-                    })
+                    .commit_attempt(|| self.commit_local_rejection(view, hash, &reject, &premises))
                     .await?;
-                self.settle_publish(batch, assist_publish).await?;
+                self.published(batch).await?;
             }
         }
         Ok(reject)
@@ -465,18 +434,7 @@ impl Pool {
         &self,
         transaction: BoundedTransaction,
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
-        self.process_local(transaction, AdmissionMode::Commit, false)
-            .await
-    }
-
-    /// An owned request task may help publish once its commit has appended an
-    /// outbox batch, without contending on `outbox` while queued for capacity.
-    pub(crate) async fn submit_local_request(
-        &self,
-        transaction: BoundedTransaction,
-    ) -> Result<Result<EntryCompleted, Reject>, Error> {
-        self.process_local(transaction, AdmissionMode::Commit, true)
-            .await
+        self.process_local(transaction, AdmissionMode::Commit).await
     }
 
     /// Verify admission without changing membership or waiting for capacity.
@@ -484,7 +442,7 @@ impl Pool {
         &self,
         transaction: BoundedTransaction,
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
-        self.process_local(transaction, AdmissionMode::Preview, false)
+        self.process_local(transaction, AdmissionMode::Preview)
             .await
     }
 
@@ -492,7 +450,6 @@ impl Pool {
         &self,
         transaction: BoundedTransaction,
         action: AdmissionMode,
-        assist_publish: bool,
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
         let transaction = transaction.into_transaction();
         let arrival = self.store.next_arrival()?;
@@ -510,10 +467,7 @@ impl Pool {
             AdmissionMode::Preview => None,
         };
         loop {
-            match self
-                .attempt_local(&transaction, arrival, action, assist_publish)
-                .await
-            {
+            match self.attempt_local(&transaction, arrival, action).await {
                 Err(Error::Stale) => continue,
                 Err(Error::Rejected(reject)) => return Ok(Err(reject)),
                 result => return result.map(Ok),
@@ -526,7 +480,6 @@ impl Pool {
         transaction: &Arc<TransactionView>,
         arrival: u64,
         action: AdmissionMode,
-        assist_publish: bool,
     ) -> Result<EntryCompleted, Error> {
         self.open()?;
         let capacity = match action {
@@ -534,55 +487,27 @@ impl Pool {
             AdmissionMode::Preview => self.try_direct_capacity(),
         };
         let (cpu, memory) = capacity.map_err(capacity_rejection)?;
-        let (ctx, outcome, cpu) = {
+        let (ctx, outcome) = {
             let store = Arc::clone(&self.store);
             let config = Arc::clone(&self.config);
             let cache = Arc::clone(&self.cache);
             let tx = Arc::clone(transaction);
             self.compute
                 .run_permitted(move || {
-                    match prepare_and_verify_local_with(&store, &config, &cache, &tx, arrival) {
-                        Ok((ctx, outcome @ LocalPrepared::NeedsAsyncVerify(_))) => {
-                            Ok((ctx, outcome, Some(cpu)))
-                        }
-                        Ok((ctx, outcome)) => {
-                            // Release CPU capacity on the compute worker before waking
-                            // the async task so the next job starts without a hop.
-                            drop(cpu);
-                            Ok((ctx, outcome, None))
-                        }
-                        Err(error) => {
-                            drop(cpu);
-                            Err(error)
-                        }
-                    }
+                    prepare_and_verify_local_with(&store, &config, &cache, &tx, arrival, cpu)
                 })
                 .await
                 .map_err(capacity_rejection)?
                 .map_err(capacity_rejection)?
         };
-        let (resolved, verified) = match outcome {
+        let decision = match outcome {
             LocalPrepared::ResolveRejected(reject, premises) => {
-                drop(cpu);
-                drop(memory);
-                let reject = self
-                    .reject_local(
-                        ctx.view,
-                        &transaction.hash(),
-                        reject,
-                        premises,
-                        action,
-                        assist_publish,
-                    )
-                    .await?;
-                return Err(Error::Rejected(reject));
+                LocalDecision::Reject(reject, premises)
             }
-            LocalPrepared::Verified(verified, resolved) => {
-                drop(cpu);
-                (resolved, verified)
+            LocalPrepared::Verified(result, resolved) => {
+                self.local_verification_decision(&ctx, resolved, result)?
             }
-            LocalPrepared::NeedsAsyncVerify(resolved) => {
-                let cpu = cpu.ok_or(Error::Fault("missing compute permit for async verify"))?;
+            LocalPrepared::NeedsAsyncVerify(resolved, cpu) => {
                 let verified = jobs::verify_with_snapshot(
                     #[cfg(any(test, feature = "internal"))]
                     &self.store,
@@ -597,65 +522,38 @@ impl Pool {
                 )
                 .await;
                 drop(cpu);
-                (resolved, verified)
+                self.local_verification_decision(&ctx, resolved, verified)?
             }
         };
-        self.open()?;
-        let verified = match verified {
-            Ok(verified) => verified,
-            Err(Error::Rejected(reject)) => {
-                let hash = transaction.hash_ref();
-                let view = resolved.view;
-                let mut premises = resolved.premises.clone();
-                premises.observe_owner(hash, ctx.before.as_ref())?;
-                drop((ctx, resolved, memory));
+        let verified = match decision {
+            LocalDecision::Admit(verified) => verified,
+            LocalDecision::Reject(reject, premises) => {
+                let view = ctx.view;
+                drop((ctx, memory));
                 let reject = self
-                    .reject_local(view, hash, reject, premises, action, assist_publish)
+                    .reject_local(view, transaction.hash_ref(), reject, premises, action)
                     .await?;
                 return Err(Error::Rejected(reject));
             }
-            Err(error) => return Err(capacity_rejection(error)),
         };
         let completed = EntryCompleted {
             cycles: verified.cycles(),
             fee: verified.resolved().fee,
         };
-        let rejection = match action {
+        let (batch, rejection) = match action {
             AdmissionMode::Preview => {
-                self.open()?;
-                let rejection = membership::commit_admission(
-                    &self.store,
-                    &ctx.candidate,
-                    ctx.before.clone(),
-                    &verified,
-                    &self.config,
-                    AdmissionOptions::preview(),
-                )
-                .map_err(capacity_rejection)?
-                .1;
-                drop((ctx, resolved, verified, memory));
-                rejection
+                self.admit_local(&ctx, &verified, AdmissionOptions::preview())
             }
             AdmissionMode::Commit => {
-                let (batch, rejection) = self
-                    .commit_attempt(|| {
-                        self.open()?;
-                        membership::commit_admission(
-                            &self.store,
-                            &ctx.candidate,
-                            ctx.before.clone(),
-                            &verified,
-                            &self.config,
-                            AdmissionOptions::commit(),
-                        )
-                    })
-                    .await
-                    .map_err(capacity_rejection)?;
-                drop((ctx, resolved, verified, memory));
-                self.settle_publish(batch, assist_publish).await?;
-                rejection
+                self.commit_attempt(|| {
+                    self.admit_local(&ctx, &verified, AdmissionOptions::commit())
+                })
+                .await
             }
-        };
+        }
+        .map_err(capacity_rejection)?;
+        drop((ctx, verified, memory));
+        self.published(batch).await?;
         match rejection {
             Some(reject) => Err(Error::Rejected(reject)),
             None => Ok(completed),
@@ -715,7 +613,6 @@ impl Pool {
                         reject,
                         premises,
                         AdmissionMode::Commit,
-                        false,
                     )
                     .await?;
                 return Err(Error::Rejected(reject));
@@ -756,7 +653,7 @@ impl Pool {
             .await
         {
             Ok(batch) => {
-                self.publish_assisted(batch).await?;
+                self.published(batch).await?;
                 Ok(Ok(true))
             }
             Err(Error::Stale) => Ok(Err(LocalRemovalCompetingProgress)),

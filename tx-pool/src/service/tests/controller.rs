@@ -518,8 +518,7 @@ async fn generation_clear_cannot_overtake_a_prior_chain_transition() {
     };
 
     let clear_controller = controller.clone();
-    let clear_snapshot = Arc::clone(&snapshot);
-    let clear = tokio::task::spawn_blocking(move || clear_controller.clear_pool(clear_snapshot));
+    let clear = tokio::task::spawn_blocking(move || clear_controller.clear_current_pool());
 
     reorg_responder
         .send(())
@@ -528,10 +527,17 @@ async fn generation_clear_cannot_overtake_a_prior_chain_transition() {
         .await
         .expect("the reorg publisher task does not panic")
         .expect("the reorg publisher observes Apply completion");
-    let Some(ChainControl::ClearPool(command)) = chain_control_receiver.recv().await else {
+    let Some(ChainControl::Clear(command)) = chain_control_receiver.recv().await else {
         panic!("clear_pool must follow the already-enqueued chain transition");
     };
-    let (admission, Request { responder, .. }) = command.into_parts();
+    let (
+        admission,
+        Request {
+            arguments,
+            responder,
+        },
+    ) = command.into_parts();
+    assert!(matches!(arguments, ClearScope::All));
     drop(admission);
     responder
         .send(())
@@ -549,10 +555,17 @@ async fn public_administration_is_linear_across_controller_clones() {
     let first_controller = controller.clone();
     let first =
         tokio::task::spawn_blocking(move || first_controller.clear_pool(genesis_snapshot()));
-    let Some(ChainControl::ClearPool(first_command)) = chain_control_receiver.recv().await else {
+    let Some(ChainControl::Clear(first_command)) = chain_control_receiver.recv().await else {
         panic!("the first public administration must enter the ordered lane");
     };
-    let (first_admission, Request { responder, .. }) = first_command.into_parts();
+    let (
+        first_admission,
+        Request {
+            arguments,
+            responder,
+        },
+    ) = first_command.into_parts();
+    assert!(matches!(arguments, ClearScope::ResetTo(_)));
 
     let concurrent_controller = controller.clone();
     let concurrent = tokio::time::timeout(
@@ -585,11 +598,17 @@ async fn public_administration_is_linear_across_controller_clones() {
     let sequential_controller = controller.clone();
     let sequential =
         tokio::task::spawn_blocking(move || sequential_controller.clear_verify_queue());
-    let Some(ChainControl::ClearPipeline(sequential_command)) = chain_control_receiver.recv().await
-    else {
+    let Some(ChainControl::Clear(sequential_command)) = chain_control_receiver.recv().await else {
         panic!("a sequential public administration must reuse the released admission");
     };
-    let (sequential_admission, Request { responder, .. }) = sequential_command.into_parts();
+    let (
+        sequential_admission,
+        Request {
+            arguments,
+            responder,
+        },
+    ) = sequential_command.into_parts();
+    assert!(matches!(arguments, ClearScope::Unaccepted));
     drop(sequential_admission);
     responder
         .send(())

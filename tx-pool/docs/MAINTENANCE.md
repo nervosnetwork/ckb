@@ -156,7 +156,9 @@ transaction hash after a timeout; it does not establish rejection or cancellatio
 | `update_tx_pool_for_reorg` | Reliable reconciliation and required publication completed |
 | `update_ibd_state` | Fee-estimator IBD state updated on the ordered chain route, independent of suspended transaction handlers |
 | `get_block_template` | Validated mining template returned within one 30-second request deadline, including queueing; timeout does not cancel the shared builder |
-| `clear_pool` / `clear_verify_queue` | Reliable administrative request completed |
+| `clear_current_pool` | Clears all owners at the tip installed when the command runs. Both `clear_tx_pool` and the post-truncate clear use this route. |
+| `clear_pool(snapshot)` | Clears all owners and explicitly installs the caller's snapshot. Use only when the caller owns the chain transition. |
+| `clear_verify_queue` | Retires unaccepted owners and replacement history while keeping accepted transactions and the current tip. |
 | `stop` | Cancellation signalled; tasks can still be joining |
 | `suspend_chunk_process` / `continue_chunk_process` | Pool computation pause/resume requested; suspension is cooperative and does not establish VM quiescence |
 | `service_started` | Startup replay has completed when true; false acknowledges neither closed request queues nor completed shutdown joins |

@@ -210,8 +210,7 @@ pub(super) struct Limits {
     pub(super) remote: Amount,
     pub(super) peer: Amount,
     pub(super) history: Amount,
-    pub(super) active_jobs: usize,
-    remote_active_jobs: usize,
+    pub(super) concurrency: ConcurrencyPlan,
     peer_active_jobs: usize,
     pub(super) per_job: MaterializationLimits,
     pub(super) workers: usize,
@@ -318,8 +317,7 @@ impl Limits {
             remote,
             peer,
             history,
-            active_jobs: active_items,
-            remote_active_jobs: remote_items,
+            concurrency,
             peer_active_jobs: peer_items,
             per_job: MaterializationLimits {
                 bytes: job_bytes,
@@ -832,13 +830,13 @@ impl Active {
         let total = self
             .total
             .checked_add(1)
-            .filter(|total| *total <= limits.active_jobs)
+            .filter(|total| *total <= limits.concurrency.active_jobs)
             .ok_or(Error::Full(FullReason::Active))?;
         if let Some(peer) = peer {
             let remote = self
                 .remote
                 .checked_add(1)
-                .filter(|remote| *remote <= limits.remote_active_jobs)
+                .filter(|remote| *remote <= limits.concurrency.remote_active_jobs)
                 .ok_or(Error::Full(FullReason::Other("remote active work")))?;
             let count = self
                 .peers

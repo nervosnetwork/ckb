@@ -19,7 +19,7 @@ flowchart TB
 | `Premises` | Retains the original off-lock observations (chain view, owner `Weak<Entry>` identities, input spenders) checked inside `commit_with` before mutating live state |
 | `AuthorityState` | Single authoritative in-memory store holding owners, `FastHashMap` digest indexes, dependency/child/spender/waiter/peer/eviction indexes, inline account usage, `RankedPriorities` and the paired chain snapshot |
 | `Store::commit_with` & `ReorgGate` | Enforces the single-writer boundary with priority preemption for reorgs: validates fault/premises, runs zero-alloc single-edit or chunked preflight + infallible index application, releases the write lock, then activates outbox batches, wakes waiters and drops displaced payloads |
-| `Outbox` & `TxPoolPublisher` | Preserves ordered publication obligations (callbacks, relay, batched `RecentReject` RocksDB writes, peer bans, fee estimator) after commit on a dedicated `TxPoolPublisher` OS thread, with cooperative assist (`Pool::publish_assisted`) on blocking paths and flat-combining inline drain (`Batch::activate_nonblocking`) on callback-free local fast paths |
+| `Outbox` & `TxPoolPublisher` | Publishes committed batches in order. The publisher runs callbacks, database writes, bans and block updates. Only callback-free in-memory effects may run inline under the same lease. |
 | Direct `TxPoolController` & `RequestGate` | Executes reads and mutations directly against `Weak<Pool>` under bounded ordinary, external-read and isolated callback-read semaphores plus a shutdown drain barrier—spawning admitted remote batches onto the service runtime and keeping one ordered `ChainControl` lane for chain/admin transitions |
 | Sharded `TxVerificationCache` | Partitions verified `ScriptVerificationProof` entries into 64 hash shards so concurrent pool workers, template refreshes and parallel block verification never contend on a global cache write lock |
 
@@ -87,7 +87,7 @@ Consensus and VM truth remain in the canonical verification crates.
 ## Read the details
 
 - [Commit and concurrency](architecture/COMMIT.md): premise validation, preflight,
-  atomic single-writer mutation, strict two-level lock order, unified eviction
+  atomic single-writer mutation, lock order, unified eviction
   and chunked pending ranks.
 - [Execution and lifecycle](architecture/EXECUTION.md): owner phases, scheduling
   and scoped block priority, resource lifetimes, publication, reorg, templates

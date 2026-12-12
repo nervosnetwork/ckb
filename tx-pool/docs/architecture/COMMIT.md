@@ -54,7 +54,7 @@ entering `Store::commit_with`. Single-owner commits pass through stack-allocated
 proposal batches commit fresh prefixes in chunks of up to 32 transactions
 (`INGRESS_BATCH_CHUNK`) under a single write lock.
 
-## Priority-preempting two-phase parallel reorg
+## Reorganization planning and commit
 
 `Store` pairs `RwLock<AuthorityState>` with a lock-free fast-path `ReorgGate`
 (`pending: AtomicUsize` + `Mutex<()>` + `Condvar`). Normal writes
@@ -76,14 +76,16 @@ reads (`point`, `observe_resolution`, `read_template`, `capture_summary`,
    proposal callbacks (`collect_surviving_component`, reducing callback
    aggregation from $O(|\text{pool}|)$ to $O(|\text{component}|)$).
 3. **Atomic write cutover**: acquires `state.write()` via
-   `Store::commit_reorg`, confirms `state.view == base_view` and either an
-   unchanged `mutation_epoch` or a bounded disjoint-leaf delta in
-   `recent_leaf_inserts`, then applies the pre-built plan directly. Steady-state
-   forward blocks without structural churn cut over in microseconds; if a
-   concurrent structural commit raced during optimistic Phase 2, reconciliation
-   immediately acquires `Store::enter_reorg_priority()` to pause ordinary
-   writers and retries cleanly, guaranteeing reorgs never starve under heavy
-   traffic.
+   `Store::commit_reorg_releasing`, confirms the base view and either an
+   unchanged mutation epoch or a bounded set of disjoint leaf insertions, then
+   applies the plan. A conflicting commit triggers a retry under reorg priority.
+
+If reconciliation runs out of capacity, `commit_recover_bounded` takes reorg
+priority and captures candidates under a read guard. Detached bodies supersede
+matching owners. The priority sort and dependency sort run after releasing that
+guard. The writer checks the view and mutation epoch again before allocating
+arrival numbers, checking expiring peer bans and retaining the entries that
+fit. A writer that had already passed the gate can force a fresh capture.
 
 ### Example: replacing an input spender
 
@@ -97,28 +99,37 @@ and compact `accepted_resolution` off-lock. Inside `Store::commit_with`:
 4. `state.preflight_edits` checks revision arithmetic, proposal short-ID uniqueness, peer bans, accepted-spender uniqueness, exact inline `AccountUsage` quotas and wake-pass bounds.
 5. `outbox.commit` reserves the complete ordered notice batch.
 6. `state.apply_edits` mutates all owners, indexes, queues, `eviction_bounds` and `pending_ranks` infallibly.
-7. The write guard drops; `Store::publish_commit` activates the outbox batch (or flat-combines callback-free in-memory local fast-path batches inline via `Batch::activate_nonblocking`), notifies waiters/template driver and drops displaced `Arc<Entry>` payloads outside the lock.
+7. The write guard drops; `Store::commit_inner` activates the outbox batch (or flat-combines callback-free in-memory local fast-path batches inline via `Batch::activate_nonblocking`), notifies waiters/template driver and drops displaced `Arc<Entry>` payloads outside the lock.
 
 If any step in 1–5 returns `Stale`, `Rejected` or `Full`, nothing is mutated
 and no partial victim removal becomes visible.
 
 ## Preflight, atomic mutation and lock hierarchy
 
+The writer acquires `Store.state` before queue or outbox bookkeeping. The
+following arrows show nested acquisitions, including the two paths that run
+independently of the writer.
+
 ```mermaid
-flowchart TB
-    L1["Level 1: Store.state (RwLock&lt;AuthorityState&gt;)<br/>Short in-memory reads and single-writer commits"] --> L2["Level 2: Leaf bookkeeping mutexes<br/>Queues · Outbox.state · ActiveBudget · TimeBudgetCooldown"]
+flowchart LR
+    S["Store.state"] --> Q["Queue lane"]
+    S --> O["Outbox.state"]
+    S --> C["Budget cooldown"]
+    Q --> A["Active budget"]
+    Q --> P["Paced peers"]
+    L["Publisher lease"] --> O
+    L --> R["Callback read"] --> S
 ```
 
-Lock ordering has **strictly two levels**:
-1. `Store.state: RwLock<AuthorityState>`
-2. Leaf bookkeeping mutexes (`queues`, `outbox.state`, `budget.active`, `budget_cooldown`)
-
-Leaf mutexes never acquire `Store.state`. Queue selection releases its lane
-before owner lookup; maintenance releases its wake snapshot before off-lock DB
-reads; displaced payloads and replaced collections are returned inside
-`CommitOutcome::retired` and dropped strictly after the write guard closes. No
-lock ever spans `.await`, RocksDB I/O, VM execution, callbacks or payload
-destruction.
+- `Queues::pop` reserves active memory before removing the selected entry.
+  It releases the lane before looking up the owner. Clearing both lanes takes
+  resolve before verify.
+- The publisher releases `Outbox.state` before invoking a callback. A nested
+  read can take `Store.state` under the publisher lease, so a writer must
+  release `Store.state` before attempting inline publication. Callback mutation
+  is rejected.
+- No state or bookkeeping guard spans an await, database access, VM execution
+  or callback. Displaced owners in `CommitOutcome::retired` drop after unlock.
 
 ```mermaid
 flowchart TB
@@ -180,19 +191,18 @@ evicting incumbents.
 
 [Eviction](../../src/authority/eviction.rs) maintains one global ascending
 `BTreeSet<EvictionRank>` lower-bound index (`AuthorityState::eviction_bounds`).
-An entry's `EvictionRank::lower_bound` uses `Status::Pending`, its own fee rate
-and `descendants = 1`; proposal advancement and descendant growth can only raise
-its true rank. When capacity pressure occurs:
+Each key holds the current proposal status, own fee rate, descendant count
+of one, arrival and hash. Attach and detach use the current snapshot.
+`apply_lifecycle` moves changed keys together with the gap and proposed counts,
+using proposal deltas when available and comparing both views otherwise.
 
-- `select_victims` scans `eviction_bounds` in ascending order and stops as soon
-  as `bound >= winner`.
-- Leaf candidates (`!state.children.contains_key(&hash)`) score in O(1) with
-  zero heap allocation.
-- Non-leaf candidates walk their bounded descendant closure; protected proper
-  ancestors of the candidate score their virtual descendant closure including
-  the candidate and surviving late descendants.
-- Both leaf admissions and late-parent admissions use this single unified path,
-  avoiding any full-pool virtual graph clone.
+`select_victims` scans in ascending order. A protected ancestor includes the
+candidate and surviving late descendants. A non-leaf can rank higher than its
+key, so the scan checks its bounded surviving family. A selectable leaf has
+its exact rank and wins immediately. Once the next key reaches the best rank,
+no remaining family can improve it. The index avoids rescanning lower-fee
+proposed owners for every pending victim. It does not bound the number of
+same-status families inspected.
 
 ### Chunked pending priority ranks
 

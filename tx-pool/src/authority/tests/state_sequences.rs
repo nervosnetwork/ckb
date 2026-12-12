@@ -351,7 +351,7 @@ impl<'a> Sequence<'a> {
                 } else {
                     ClearScope::All
                 };
-                chain::commit_clear(&self.store, None, scope).unwrap();
+                chain::commit_clear(&self.store, scope).unwrap();
                 for owner in &mut self.expected {
                     if owner.is_some_and(|owner| !pipeline || !owner.shape.accepted()) {
                         *owner = None;

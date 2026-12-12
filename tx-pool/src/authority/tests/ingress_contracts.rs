@@ -392,7 +392,7 @@ fn active_peer_ban_survives_both_full_and_pipeline_clear() {
     for scope in [ClearScope::All, ClearScope::Unaccepted] {
         let store = store();
         ban_peer(&store, 92);
-        chain::commit_clear(&store, None, scope).unwrap();
+        chain::commit_clear(&store, scope).unwrap();
         assert!(store.peer_banned(92.into()));
         let transaction = funded_tx(OutPoint::new(tx(8192).hash(), 0), 20_000_000_000);
         let batch = ingress::commit_ingress(

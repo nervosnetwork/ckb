@@ -187,7 +187,7 @@ fn active_pipeline_reserves_execution_population_within_the_derived_budget() {
                 Store::with_runtime_workers(Arc::clone(&snapshot), &configuration, runtime_workers)
                     .unwrap();
             let limits = &store.budget.limits;
-            assert_eq!(limits.active_jobs, expected_active);
+            assert_eq!(limits.concurrency.active_jobs, expected_active);
             assert_eq!(limits.per_job.bytes, total_bytes / 4 / (workers + 1));
             assert_eq!(
                 limits.pipeline.bytes + limits.per_job.bytes * expected_active,
@@ -234,7 +234,10 @@ fn active_pipeline_reserves_execution_population_within_the_derived_budget() {
             Store::with_runtime_workers(Arc::clone(&snapshot), &configuration, Some(workers + 6))
                 .unwrap();
         let expected_high = if workers == 0 { 2 } else { workers + 3 };
-        assert_eq!(high_store.budget.limits.active_jobs, expected_high);
+        assert_eq!(
+            high_store.budget.limits.concurrency.active_jobs,
+            expected_high
+        );
         assert_eq!(
             high_store.budget.limits.per_job.bytes,
             total_bytes / 4 / (workers + 1)
@@ -275,7 +278,7 @@ fn serialized_capacity_keeps_its_units_and_small_pools_keep_execution_room() {
             Some(8),
         )
         .expect("high-concurrency runtime reserves second local headroom slot");
-        assert_eq!(high_limits.active_jobs, 5);
+        assert_eq!(high_limits.concurrency.active_jobs, 5);
         assert_eq!(high_limits.per_job.bytes, 32_000_000 * scale);
         assert_eq!(
             high_limits.pipeline.bytes + high_limits.per_job.bytes * 5,

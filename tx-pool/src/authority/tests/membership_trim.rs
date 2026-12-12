@@ -381,6 +381,14 @@ fn replacement_victims_share_the_capacity_mutation_limit() {
 
 #[test]
 fn eviction_bounds_follow_owner_edits_in_authority_state() {
+    let pending = |owner: &Entry| {
+        EvictionRank::lower_bound(
+            owner.accepted().unwrap(),
+            Status::Pending,
+            owner.arrival,
+            owner.hash_bytes(),
+        )
+    };
     let pool = store();
     let low = ranked_member(&pool, 12_100, 10, &[]);
     let high = ranked_member(&pool, 12_101, 100, &[]);
@@ -390,10 +398,7 @@ fn eviction_bounds_follow_owner_edits_in_authority_state() {
             .iter()
             .copied()
             .collect::<Vec<_>>(),
-        vec![
-            EvictionRank::lower_bound(&low).unwrap(),
-            EvictionRank::lower_bound(&high).unwrap(),
-        ]
+        vec![pending(&low), pending(&high),]
     );
     let mut repriced = low.accepted().unwrap().clone();
     repriced.fee = Capacity::shannons(200);
@@ -404,10 +409,7 @@ fn eviction_bounds_follow_owner_edits_in_authority_state() {
             .iter()
             .copied()
             .collect::<Vec<_>>(),
-        vec![
-            EvictionRank::lower_bound(&high).unwrap(),
-            EvictionRank::lower_bound(&repriced).unwrap(),
-        ]
+        vec![pending(&high), pending(&repriced),]
     );
     delete(&pool, high).unwrap();
     assert_eq!(
@@ -416,7 +418,7 @@ fn eviction_bounds_follow_owner_edits_in_authority_state() {
             .iter()
             .copied()
             .collect::<Vec<_>>(),
-        vec![EvictionRank::lower_bound(&repriced).unwrap()]
+        vec![pending(&repriced)]
     );
 }
 

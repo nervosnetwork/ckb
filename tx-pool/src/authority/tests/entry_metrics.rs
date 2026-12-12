@@ -96,9 +96,9 @@ fn entry_metrics_export_admission_removal_and_clear_without_pipeline_owners() {
     for (index, status) in statuses.into_iter().enumerate() {
         accept(&store, output_tx(31_020 + index as u32), 1, 1, status);
     }
-    chain::commit_clear(&store, None, ClearScope::Unaccepted).unwrap();
+    chain::commit_clear(&store, ClearScope::Unaccepted).unwrap();
     assert_entries(&store, [1, 1, 1]);
-    chain::commit_clear(&store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&store, ClearScope::All).unwrap();
     assert_entries(&store, [0, 0, 0]);
 }
 

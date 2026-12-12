@@ -36,8 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `TxVerificationCache` on a dedicated bounded `ComputePool` (`TxPoolCpu-*`);
     final state changes validate off-lock `Premises` and commit atomically under
     one short-hold `RwLock<AuthorityState>` (`Store::commit_with` / priority
-    three-phase parallel `Store::commit_reorg` with `ReorgGate`) obeying a strict
-    two-level lock hierarchy.
+    chain commits with `ReorgGate`). See [lock ordering](docs/architecture/COMMIT.md#preflight-atomic-mutation-and-lock-hierarchy).
   - Committed effects publish strictly after lock release on a dedicated
     `TxPoolPublisher` OS thread (with batched `RecentReject` RocksDB writes),
     while callback-free in-memory local fast-path batches flat-combine inline
@@ -55,9 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scope block priority into `VerificationPause` (pausing background queue
   workers across a chain backlog while keeping local RPCs live during DB writes
   and reconciliation) and `BlockScriptVerificationPause` (pausing local RPC VM
-  execution only on blocks with uncached scripts, skipping local pause and Rayon
-  dispatch on warm blocks). Ordered chain controls remain independent of waiting
-  transaction handlers.
+  execution only during parallel verification of a block with missing proofs).
+  The verifier reuses its proof lookup to decide when to pause.
+- Track proposal status in the eviction index and order bounded recovery
+  candidates outside the pool write lock.
 - Transaction notifications now omit events immediately when a bounded service
   or subscriber channel is full, instead of retaining a send task for up to the
   configured timeout. `notify_tx_timeout` remains accepted and is ignored.
@@ -87,6 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the installed chain tip when clearing the pool through RPC, including
+  after a same-height reorganization. Explicit snapshot replacement remains
+  available to the chain controller.
+- Let callers return once their own effects have been published, even when a
+  later batch blocks in a callback.
 - Bind shared script proofs to the resolved cell origins visible through header
   dependencies, seal `PreparedScriptVerification` inside `ckb-verification`, and
   record zero `cpu_budget_ratio` on cached proof hits.

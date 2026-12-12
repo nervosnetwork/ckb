@@ -1,11 +1,8 @@
 //! Unified capacity eviction over `AuthorityState`'s global lower-bound index.
 //!
-//! `EvictionRank::lower_bound` is maintained incrementally in `AuthorityState` for
-//! every accepted transaction. Because an entry's actual eviction rank (using
-//! its true proposal status and complete descendant closure) is always `>=` its
-//! singleton lower bound, scanning ascending lower bounds and stopping as soon
-//! as `bound >= winner` finds the exact minimum eviction rank in sub-linear time
-//! for both leaf admissions and late-parent admissions.
+//! The index stores the current proposal status and singleton rank. Descendants
+//! can only raise a rank. Once a bound reaches the best exact rank, no later
+//! owner can win. A leaf's bound is already exact.
 
 use super::{
     budget::Amount,
@@ -44,16 +41,19 @@ pub(super) fn own_fee_rate(value: &Accepted) -> FeeRate {
 }
 
 impl EvictionRank {
-    /// Mathematically guaranteed lower bound for an accepted entry's true rank.
-    /// Proposal transitions and descendant growth can only raise this value.
-    pub(super) fn lower_bound(owner: &Entry) -> Option<Self> {
-        Some(Self {
-            status: Status::Pending,
-            fee: own_fee_rate(owner.accepted()?),
+    pub(super) fn lower_bound(
+        value: &Accepted,
+        status: Status,
+        arrival: u64,
+        hash: [u8; 32],
+    ) -> Self {
+        Self {
+            status,
+            fee: own_fee_rate(value),
             descendants: 1,
-            arrival: owner.arrival,
-            hash: owner.hash_bytes(),
-        })
+            arrival,
+            hash,
+        }
     }
 
     pub(super) fn for_entry(
@@ -78,16 +78,18 @@ impl EvictionRank {
         arrival: u64,
         hash: &Byte32,
     ) -> Self {
+        Self::lower_bound(value, status, arrival, hash.unpack()).with_descendants(descendants)
+    }
+
+    fn with_descendants(self, descendants: Aggregate) -> Self {
         let descendants_rate = FeeRate::calculate(
             descendants.fee(),
             get_transaction_weight(descendants.bytes, descendants.cycles),
         );
         Self {
-            status,
-            fee: own_fee_rate(value).max(descendants_rate),
+            fee: self.fee.max(descendants_rate),
             descendants: descendants.count,
-            arrival,
-            hash: hash.unpack(),
+            ..self
         }
     }
 }
@@ -230,18 +232,8 @@ pub(super) fn select_victims(
             {
                 continue;
             }
-            let Some(root) = state.owners.get(&bound.hash) else {
-                return Err(Error::Fault("eviction bound missing owner"));
-            };
-            let root_accepted = root.accepted().ok_or(Error::Stale)?;
-            // `status` is the leading field of `EvictionRank`: an owner with a
-            // strictly higher proposal status than the current winner cannot
-            // improve it, so skip descendant traversal and allocation altogether.
-            if root_accepted.status(snapshot) > winner.status {
-                continue;
-            }
             if let Some(&total) = protected_totals.get(&bound.hash) {
-                let rank = EvictionRank::for_entry(root, total, snapshot)?;
+                let rank = bound.with_descendants(total);
                 if rank < winner {
                     winner = rank;
                     selected = None;
@@ -257,13 +249,8 @@ pub(super) fn select_victims(
                     skipped.insert(bound.hash);
                     continue;
                 }
-                let total = Aggregate::one(root_accepted);
-                let rank = EvictionRank::for_entry(root, total, snapshot)?;
-                if rank < winner {
-                    winner = rank;
-                    selected = Some(SelectedVictim::Leaf(bound.hash));
-                }
-                continue;
+                selected = Some(SelectedVictim::Leaf(bound.hash));
+                break;
             }
 
             let live_agg = state.descendant_aggregate(&bound.hash)?;
@@ -278,7 +265,7 @@ pub(super) fn select_victims(
                     skipped.insert(bound.hash);
                     continue;
                 }
-                let rank = EvictionRank::for_entry(root, live_agg, snapshot)?;
+                let rank = bound.with_descendants(live_agg);
                 if rank >= winner {
                     continue;
                 }
@@ -307,7 +294,7 @@ pub(super) fn select_victims(
             } else {
                 family.iter().try_fold(Aggregate::default(), add_owner)?
             };
-            let rank = EvictionRank::for_entry(root, total, snapshot)?;
+            let rank = bound.with_descendants(total);
             if rank < winner {
                 winner = rank;
                 selected = Some(SelectedVictim::Family(family));

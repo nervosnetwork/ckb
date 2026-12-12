@@ -722,11 +722,11 @@ async fn local_submissions_sharing_read_only_cell_dep_verify_concurrently() {
 
     let pool_a = Arc::clone(&pool);
     let tx_a = BoundedTransaction::try_new(a).unwrap();
-    let task_a = tokio::spawn(async move { pool_a.submit_local_request(tx_a).await });
+    let task_a = tokio::spawn(async move { pool_a.submit_local(tx_a).await });
 
     let pool_b = Arc::clone(&pool);
     let tx_b = BoundedTransaction::try_new(b).unwrap();
-    let task_b = tokio::spawn(async move { pool_b.submit_local_request(tx_b).await });
+    let task_b = tokio::spawn(async move { pool_b.submit_local(tx_b).await });
 
     let mut overlapping = BTreeSet::new();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -956,7 +956,7 @@ fn remaining_counter_exhaustion_rejects_before_any_owner_or_notice_change() {
         let before = store.capture_all();
         let charge = store.accepted_usage();
         let result = if counter == "view counter" {
-            chain::commit_clear(&store, Some(Arc::clone(&before.snapshot)), ClearScope::All)
+            chain::commit_clear(&store, ClearScope::ResetTo(Arc::clone(&before.snapshot)))
         } else {
             store
                 .commit_with(|tx| {
@@ -1212,7 +1212,7 @@ fn phase_and_source_updates_keep_current_proposal_and_exact_expiry() {
         };
         lookup(&final_owner);
         assert!(store.expired(later, 0, 10).is_empty());
-        chain::commit_clear(&store, None, ClearScope::All).unwrap();
+        chain::commit_clear(&store, ClearScope::All).unwrap();
         assert!(store.compact_lookup(&[proposal]).1.is_empty());
         assert!(store.expired(later, 0, 10).is_empty());
         assert!(!store.is_faulted());
@@ -1592,7 +1592,7 @@ fn dirty_retirement_preserves_spender_and_clear_releases_all_queued_keys() {
         })
         .unwrap();
     assert_eq!(store.state_read().dirty_wakes.len(), 1);
-    chain::commit_clear(&store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&store, ClearScope::All).unwrap();
     assert!(store.state_read().dirty_wakes.is_empty());
     assert!(store.state_read().waiters.is_empty());
     let waiter = entry(&store, tx(30_304), remote(1, 1)).with_phase(Phase::Waiting([point].into()));
@@ -1654,7 +1654,7 @@ fn pending_ranks_cannot_cross_a_clear_that_reuses_accepted_revision() {
         (state.view, state.accepted_revision, state.rank_generation)
     };
     pool.ranked_detail(&hash, 25).unwrap();
-    chain::commit_clear(&pool, None, ClearScope::All).unwrap();
+    chain::commit_clear(&pool, ClearScope::All).unwrap();
     assert_eq!(pool.state_read().accepted_revision, 0);
     accept(&pool, transaction, 10_000, 1, Status::Pending);
     assert_eq!(pool.state_read().accepted_revision, accepted_revision);

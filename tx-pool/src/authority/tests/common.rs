@@ -100,13 +100,17 @@ pub(in crate::authority) fn store_with_pipeline_limit(
     config: &TxPoolConfig,
     pipeline: usize,
 ) -> Arc<Store> {
-    let limits = super::super::budget::Limits::with_residency(
+    let runtime_workers = tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|runtime| runtime.metrics().num_workers());
+    let limits = super::super::budget::Limits::with_residency_for_runtime(
         config,
         snapshot.consensus(),
         crate::constants::ResidencyLimits {
             accepted: 32_000_000,
             pipeline,
         },
+        runtime_workers,
     )
     .expect("fixture residency limits are usable");
     Store::with_limits(snapshot, config, limits).expect("fixture store initializes")

@@ -63,7 +63,7 @@ fn clear_pipeline_preserves_accepted_membership_but_invalidates_old_view() {
     let waiting = entry(&store, tx(5004), Source::Recovery);
     insert(&store, Arc::clone(&waiting));
     let old = store.snapshot().0;
-    commit_clear(&store, None, ClearScope::Unaccepted).unwrap();
+    commit_clear(&store, ClearScope::Unaccepted).unwrap();
     assert_eq!(accepted_hashes(&store), [accepted].into());
     assert!(store.point(&waiting.hash()).1.is_none());
     assert!(store.snapshot().0 > old);
@@ -120,7 +120,7 @@ fn retained_replacement_history_survives_age_and_unrelated_chain_until_wake_or_c
             assert!(matches!(recovered.phase, Phase::Resolve));
             assert!(recovered.accepted().is_none());
         }
-        commit_clear(&store, None, ClearScope::Unaccepted).unwrap();
+        commit_clear(&store, ClearScope::Unaccepted).unwrap();
         assert!(store.point(&old).1.is_none());
         assert!(store.point(&parent).1.unwrap().accepted().is_some());
         assert!(!store.is_faulted());
@@ -401,9 +401,9 @@ fn bounded_recovery_committed_lookup_survives_partial_clear_only() {
     let id = committed_tx.proposal_short_id();
     let committed = vec![(id.clone(), committed_tx.hash_ref().unpack())];
     assert_eq!(store.compact_lookup(std::slice::from_ref(&id)).2, committed);
-    commit_clear(&store, None, ClearScope::Unaccepted).unwrap();
+    commit_clear(&store, ClearScope::Unaccepted).unwrap();
     assert_eq!(store.compact_lookup(std::slice::from_ref(&id)).2, committed);
-    commit_clear(&store, None, ClearScope::All).unwrap();
+    commit_clear(&store, ClearScope::All).unwrap();
     assert!(store.compact_lookup(std::slice::from_ref(&id)).2.is_empty());
 }
 
@@ -696,6 +696,64 @@ fn reorg_publishes_proposals_only_for_owners_that_stay_accepted() {
     let recovered = store.point(&detached_tx.hash()).1.unwrap();
     assert!(matches!(recovered.phase, Phase::Resolve));
     assert_eq!(store.capture_summary().proposed, 1);
+}
+
+#[test]
+fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
+    let store = store();
+    let hash = accept(&store, output_tx(5110), 1, 1, Status::Pending);
+    let old = store.point(&hash).1.unwrap();
+    let mut value = old.accepted().unwrap().clone();
+    value.forced_status = None;
+    let owner = replace(&store, old, Phase::Accepted(value));
+    let id = owner.proposal();
+    let pending = accept(&store, output_tx(5111), 10_000, 1, Status::Pending);
+    let block = BlockBuilder::default().transaction(tx(0)).build();
+    for (before, after, incremental) in [
+        (Status::Pending, Status::Gap, true),
+        (Status::Gap, Status::Proposed, true),
+        (Status::Proposed, Status::Pending, false),
+        (Status::Pending, Status::Proposed, false),
+        (Status::Proposed, Status::Pending, true),
+    ] {
+        let ids = |status| {
+            if after == status {
+                HashSet::from([id.clone()])
+            } else {
+                HashSet::new()
+            }
+        };
+        let next = snapshot(
+            &store.snapshot().1,
+            &block,
+            ids(Status::Gap),
+            ids(Status::Proposed),
+        );
+        let changes = [(id.clone(), before, after)];
+        store
+            .commit_reorg(|tx| {
+                tx.apply_lifecycle(next, incremental.then_some(&changes[..]), &[]);
+                Ok(())
+            })
+            .unwrap();
+        let state = store.state_read();
+        let bounds = &state.eviction_bounds;
+        assert_eq!(bounds.len(), 2);
+        let first = if after == Status::Pending {
+            &hash
+        } else {
+            &pending
+        };
+        assert_eq!(bounds.first().unwrap().hash, hash_key(first));
+        assert_eq!(
+            bounds
+                .iter()
+                .find(|key| key.hash == owner.hash_bytes())
+                .unwrap()
+                .status,
+            after
+        );
+    }
 }
 
 #[test]
@@ -1718,6 +1776,41 @@ fn chain_wakes_cover_owner_removals_and_canonical_only_transactions() {
         assert!(store.wake_page(&mut cursor).is_none());
         assert!(!store.is_faulted());
     }
+}
+
+#[test]
+fn bounded_recovery_does_not_resurrect_an_owner_removed_after_planning() {
+    let store = store();
+    let hash = accept(&store, output_tx(8798), 10, 1, Status::Pending);
+    let survivor = accept(&store, output_tx(8799), 10, 1, Status::Pending);
+    let command = command(&store, vec![]);
+    let removed = store.point(&hash).1.unwrap();
+    let writer = Arc::clone(&store);
+    *store.before_commit.lock() = Some(Arc::new(move || {
+        writer.before_commit.lock().take();
+        assert!(writer.reorg_pending());
+        writer
+            .commit_reorg(|tx| {
+                tx.commit_edits(
+                    vec![OwnerEdit::remove(
+                        removed.hash_bytes(),
+                        Arc::clone(&removed),
+                    )],
+                    vec![],
+                    vec![],
+                    Class::Critical,
+                )
+            })
+            .unwrap();
+    }));
+    commit_recover_bounded(&store, &command).unwrap();
+    assert!(store.point(&hash).1.is_none());
+    assert!(matches!(
+        store.point(&survivor).1.unwrap().phase,
+        Phase::Resolve
+    ));
+    assert_eq!(store.snapshot().1.tip_hash(), command.snapshot().tip_hash());
+    assert!(!store.reorg_pending());
 }
 
 #[test]

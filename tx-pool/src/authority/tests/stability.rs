@@ -18,6 +18,7 @@ use ckb_types::{
     core::{BlockBuilder, BlockView, EpochNumberWithFraction, FeeRate, TransactionBuilder},
     packed::{CellInput, CellOutput},
     prelude::*,
+    utilities::merkle_mountain_range::ChainRootMMR,
 };
 use futures_util::FutureExt;
 use std::{
@@ -124,6 +125,10 @@ impl ChainFixture {
         self.database.insert_block(&block, self.base.epoch_ext());
         let write = self.database.store().begin_transaction();
         attach_block_cell(&write, &block).unwrap();
+        // Both forks extend genesis, whose digest occupies the first MMR node.
+        let mut mmr = ChainRootMMR::new(1, &write);
+        mmr.push(block.digest()).unwrap();
+        mmr.commit().unwrap();
         write.commit().unwrap();
         let snapshot = Arc::new(Snapshot::new(
             block.header(),
@@ -216,10 +221,9 @@ async fn persistence_replay_keeps_readers_before_spenders() {
         transactions.extend([reader, spender]);
 
         for restarting in [false, true] {
-            let store = Store::new(Arc::clone(&chain.base), &configuration).unwrap();
-            let (pool, sink, _) = Pool::with_store(
+            let (pool, sink, _) = Pool::new(
                 configuration.clone(),
-                store,
+                Arc::clone(&chain.base),
                 &handle,
                 Arc::new(RwLock::new(init_cache())),
                 None,
@@ -926,6 +930,98 @@ async fn mixed_load(rounds: usize, observe_memory: bool) {
         }),
         &mut trace,
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn clearing_current_pool_keeps_the_installed_tip_across_reorgs() {
+    let directory = tempfile::tempdir().unwrap();
+    let chain = ChainFixture::new();
+    let handle = Handle::new(tokio::runtime::Handle::current(), None);
+    let (builder, controller, _rx) = TxPoolServiceBuilder::new(
+        TxPoolConfig {
+            persisted_data: directory.path().join("pool"),
+            recent_reject: Default::default(),
+            ..config()
+        },
+        Arc::clone(&chain.base),
+        Some(template_config(60_000)),
+        Arc::new(RwLock::new(init_cache())),
+        &handle,
+        FeeEstimator::new_dummy(),
+    )
+    .unwrap();
+    let pool = builder.pool_for_test();
+    let task = builder.start_with_handle(DummyTxPoolNetwork);
+    until(&pool, "service ready", || controller.service_started()).await;
+
+    let mut previous = None;
+    let mut committed = Vec::new();
+    for (slot, round) in [(0, 30), (1, 40)] {
+        // Each new tip spends an input which was live at the previous tip.
+        let spent = chain.root(slot, round);
+        let conflicting = chain.root(slot, round + 1);
+        assert_ne!(spent.hash(), conflicting.hash());
+        assert_eq!(spent.inputs().as_slice(), conflicting.inputs().as_slice());
+        controller
+            .test_accept_tx(conflicting.clone())
+            .unwrap()
+            .unwrap();
+
+        let detached: Vec<_> = previous.take().into_iter().collect();
+        for block in &detached {
+            chain.detach(block);
+        }
+        committed.push(spent);
+        let (block, snapshot) = chain.attach(committed.clone(), round);
+        if let Some(old) = detached.first() {
+            assert_eq!(old.number(), block.number());
+            assert_ne!(old.hash(), block.hash());
+        }
+        within(reconcile(
+            &controller,
+            detached,
+            vec![block.clone()],
+            snapshot,
+        ))
+        .await
+        .unwrap();
+        within(submit_local(&controller, chain.root(2, round + 2)))
+            .await
+            .unwrap();
+        assert_eq!(controller.get_tx_pool_info().unwrap().pending_size, 1);
+        assert!(
+            controller
+                .test_accept_tx(conflicting.clone())
+                .unwrap()
+                .is_err()
+        );
+
+        let client = controller.clone();
+        within(tokio::task::spawn_blocking(move || {
+            client.clear_current_pool()
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        let info = controller.get_tx_pool_info().unwrap();
+        assert_eq!(info.tip_hash, block.hash());
+        assert_eq!(info.pending_size, 0);
+        assert!(
+            controller
+                .submit_local_tx_async(conflicting)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let template = controller
+            .get_block_template(None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(template.parent_hash, block.hash().into());
+        previous = Some(block);
+    }
+    controller.stop();
+    within(task).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

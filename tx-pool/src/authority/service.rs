@@ -286,36 +286,20 @@ impl Pool {
     ) -> Result<(Arc<Self>, RelaySink, RelayDrain), Error> {
         let runtime_workers = Self::runtime_workers(handle)?;
         let store = Store::with_runtime_workers(snapshot, &config, Some(runtime_workers))?;
-        Self::with_store(config, store, handle, cache, assembler, recent, estimator)
+        Self::with_store(config, store, cache, assembler, recent, estimator)
     }
 
     fn with_store(
         config: TxPoolConfig,
         store: Arc<Store>,
-        handle: &Handle,
         cache: Arc<RwLock<TxVerificationCache>>,
         assembler: Option<BlockAssembler>,
         recent: Option<Arc<RecentReject>>,
         estimator: FeeEstimator,
     ) -> Result<(Arc<Self>, RelaySink, RelayDrain), Error> {
-        let runtime_workers = Self::runtime_workers(handle)?;
-        let plan = super::budget::ConcurrencyPlan::derive(
-            store.budget.limits.workers,
-            Some(runtime_workers),
-        )?;
-        let permits = plan.bg_compute;
-        let local_headroom = plan
-            .local_headroom
-            .min(store.budget.limits.active_jobs.saturating_sub(permits));
-        let total_compute = permits.saturating_add(local_headroom);
-        // Bound concurrent local submissions entering `direct_capacity()` to at
-        // most `min(total_compute + 1, active_jobs)` in strict FIFO order so
-        // callers never bounce off `budget.active_jobs` and re-enter the back
-        // of the compute queue.
-        let direct_slots = total_compute
-            .saturating_add(1)
-            .min(store.budget.limits.active_jobs)
-            .max(1);
+        let plan = store.budget.limits.concurrency;
+        // Keep one FIFO waiter behind compute when active memory permits it.
+        let direct_slots = plan.total_compute.saturating_add(1).min(plan.active_jobs);
         let (verification, commands, local_commands) =
             VerificationControl::channel(ChunkCommand::Resume);
         let (relay, receiver) = production_authority_relay_mailbox(
@@ -332,7 +316,7 @@ impl Pool {
                 config.max_ancestors_count,
             )
         });
-        let compute = compute::ComputePool::new(total_compute);
+        let compute = compute::ComputePool::new(plan.total_compute);
         store.budget.attach_capacity_signal(compute.signal());
         Ok((
             Arc::new(Self {
@@ -343,9 +327,9 @@ impl Pool {
                 commands,
                 local_commands,
                 direct: Arc::new(Semaphore::new(direct_slots)),
-                cpu: Arc::new(Semaphore::new(permits)),
-                local_headroom_cpu: (local_headroom > 0)
-                    .then(|| Arc::new(Semaphore::new(local_headroom))),
+                cpu: Arc::new(Semaphore::new(plan.bg_compute)),
+                local_headroom_cpu: (plan.local_headroom > 0)
+                    .then(|| Arc::new(Semaphore::new(plan.local_headroom))),
                 compute,
                 reads: Semaphore::new(2),
                 input_snapshots: query::InputSnapshotCache::default(),
@@ -438,12 +422,13 @@ impl Pool {
         let mut expected_gap = 0usize;
         let mut expected_proposed = 0usize;
         for entry in &accepted_entries {
-            let bound = EvictionRank::lower_bound(entry).expect("accepted owner has bound");
+            let value = entry.accepted().unwrap();
+            let status = value.status(&state.snapshot);
+            let bound = EvictionRank::lower_bound(value, status, entry.arrival, entry.hash_bytes());
             assert!(
                 state.eviction_bounds.contains(&bound),
                 "eviction_bounds missing accepted owner"
             );
-            let status = entry.accepted().unwrap().status(&state.snapshot);
             expected_gap += usize::from(status == Status::Gap);
             expected_proposed += usize::from(status == Status::Proposed);
         }
@@ -687,45 +672,9 @@ impl Pool {
 
     async fn published(&self, batch: Option<Arc<Batch>>) -> Result<(), Error> {
         if let Some(batch) = batch {
-            batch.wait(&self.store.outbox).await?;
+            self.wait_batch(batch).await?;
         }
         Ok(())
-    }
-
-    async fn settle_publish(&self, batch: Option<Arc<Batch>>, assist: bool) -> Result<(), Error> {
-        // Assist publication directly when local direct slots are not saturated
-        // (eliminating a wakeup hop for serial and low-concurrency RPCs). Under
-        // saturation, delegate to the single dedicated publisher task so RPC
-        // worker threads do not churn `block_in_place` / OS threads.
-        if assist && self.direct.available_permits() > 0 {
-            self.publish_assisted(batch).await
-        } else {
-            self.published(batch).await
-        }
-    }
-
-    /// Wait for `batch` to publish while cooperatively lending this task's
-    /// thread to `outbox.try_publish()` whenever the exclusive publisher lease
-    /// is idle, cutting an extra async wakeup hop on local RPC and reorg paths.
-    async fn publish_assisted(&self, batch: Option<Arc<Batch>>) -> Result<(), Error> {
-        let Some(batch) = batch else {
-            return Ok(());
-        };
-        let wait = batch.wait(&self.store.outbox);
-        tokio::pin!(wait);
-        std::future::poll_fn(|context| {
-            use std::task::Poll;
-            let result = wait.as_mut().poll(context);
-            if result.is_pending() {
-                match self.store.outbox.try_publish() {
-                    Ok(true) => return wait.as_mut().poll(context),
-                    Ok(false) => {}
-                    Err(error) => return Poll::Ready(Err(error)),
-                }
-            }
-            result
-        })
-        .await
     }
 
     async fn reconcile(&self, command: &ChainReorgArgs) -> Result<(), Error> {
@@ -759,18 +708,14 @@ impl Pool {
                 }
             }
         }
-        self.publish_assisted(batch).await
+        self.published(batch).await
     }
 
-    async fn clear(
-        &self,
-        snapshot: Option<Arc<Snapshot>>,
-        scope: chain::ClearScope,
-    ) -> Result<(), Error> {
+    async fn clear(&self, scope: chain::ClearScope) -> Result<(), Error> {
         let batch = self
-            .commit_attempt(|| chain::commit_clear(&self.store, snapshot.clone(), scope))
+            .commit_attempt(|| chain::commit_clear(&self.store, scope.clone()))
             .await?;
-        self.publish_assisted(batch).await
+        self.published(batch).await
     }
 
     async fn chain_loop(
@@ -800,7 +745,7 @@ impl Pool {
                     block_offload(|| self.estimator.update_ibd_state(arguments));
                     (Ok(()), responder, None)
                 }
-                ChainControl::ClearPool(command) => {
+                ChainControl::Clear(command) => {
                     let (
                         admission,
                         Request {
@@ -808,19 +753,7 @@ impl Pool {
                             responder,
                         },
                     ) = command.into_parts();
-                    (
-                        self.clear(Some(arguments), chain::ClearScope::All).await,
-                        responder,
-                        Some(admission),
-                    )
-                }
-                ChainControl::ClearPipeline(command) => {
-                    let (admission, Request { responder, .. }) = command.into_parts();
-                    (
-                        self.clear(None, chain::ClearScope::Unaccepted).await,
-                        responder,
-                        Some(admission),
-                    )
+                    (self.clear(arguments).await, responder, Some(admission))
                 }
             };
             match result {

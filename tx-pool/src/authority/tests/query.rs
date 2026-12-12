@@ -69,7 +69,7 @@ fn input_snapshot_reconstructs_membership_without_notifications_or_owner_retenti
         "published snapshots remain immutable"
     );
 
-    super::super::chain::commit_clear(&store, None, ClearScope::All).unwrap();
+    super::super::chain::commit_clear(&store, ClearScope::All).unwrap();
     assert!(cache.capture(&store).unwrap().inputs.is_empty());
 }
 
@@ -940,7 +940,7 @@ fn summary_tracks_phase_and_snapshot_changes_without_retaining_removed_maximum()
 
     assert!(matches!(delete(&store, b), Err(Error::Stale)));
     assert_eq!(summary(&store, &config()).unwrap().proposed_size, 1);
-    super::super::chain::commit_clear(&store, None, ClearScope::All).unwrap();
+    super::super::chain::commit_clear(&store, ClearScope::All).unwrap();
     let info = summary(&store, &config()).unwrap();
     assert_eq!(
         (

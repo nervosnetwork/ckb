@@ -12,7 +12,6 @@ use ckb_types::{H256, core, packed, prelude::*};
 use ckb_verification::{Since, SinceMetric};
 use jsonrpc_core::Result;
 use jsonrpc_utils::rpc;
-use std::sync::Arc;
 
 /// RPC Module Pool for transaction memory pool.
 #[rpc(openrpc)]
@@ -674,10 +673,9 @@ impl PoolRpc for PoolRpcImpl {
     }
 
     fn clear_tx_pool(&self) -> Result<()> {
-        let snapshot = Arc::clone(&self.shared.snapshot());
         let tx_pool = self.shared.tx_pool_controller();
         tx_pool
-            .clear_pool(snapshot)
+            .clear_current_pool()
             .map_err(|err| RPCError::custom(RPCError::Invalid, err.to_string()))?;
 
         Ok(())

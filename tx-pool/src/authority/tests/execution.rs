@@ -36,7 +36,6 @@ fn fixture_with_config(config: TxPoolConfig) -> (Arc<Pool>, RelaySink, RelayDrai
     let (pool, sink, drain) = Pool::with_store(
         config,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -103,7 +102,7 @@ async fn maintenance_exports_accepted_statuses_and_observes_clear() {
     }
     let maintenance = tokio::spawn(Arc::clone(&pool).maintain());
     wait_entries([1, 1, 1]).await;
-    chain::commit_clear(&pool.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&pool.store, ClearScope::All).unwrap();
     wait_entries([0, 0, 0]).await;
     pool.stop();
     within(maintenance).await.unwrap().unwrap();
@@ -208,7 +207,6 @@ async fn zero_workers_leave_remote_work_queued_while_direct_submission_completes
     let (pool, sink, _drain) = Pool::with_store(
         configuration,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -399,12 +397,10 @@ async fn queued_work_still_observes_peer_capacity_refunds() {
 async fn active_pipeline_resolver_progresses_while_eight_remote_jobs_hold_their_memory() {
     let mut configuration = config();
     configuration.max_tx_verify_workers = 8;
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
     let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 64_000_000);
     let (pool, sink, _drain) = Pool::with_store(
         configuration,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -1139,7 +1135,6 @@ async fn internal_insertion_preserves_supplied_metadata_and_duplicates_without_e
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn internal_insertion_cannot_replace_or_evict_an_existing_owner() {
     for replacement in [false, true] {
-        let handle = Handle::new(tokio::runtime::Handle::current(), None);
         let configuration = TxPoolConfig {
             min_rbf_rate: ckb_types::core::FeeRate::from_u64(1),
             max_tx_pool_size: 1000,
@@ -1149,7 +1144,6 @@ async fn internal_insertion_cannot_replace_or_evict_an_existing_owner() {
         let (pool, _, _) = Pool::with_store(
             configuration,
             store,
-            &handle,
             Arc::new(RwLock::new(init_cache())),
             None,
             None,
@@ -1717,7 +1711,6 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
     let (pool, sink, _) = Pool::with_store(
         configuration,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -2310,7 +2303,7 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
             .map(|sem| sem.available_permits()),
         Some(1)
     );
-    assert_eq!(pool_13.store.budget.limits.active_jobs, 15);
+    assert_eq!(pool_13.store.budget.limits.concurrency.active_jobs, 15);
 
     // 2. With 18 runtime workers and W=12 (N >= bg + 5), the runtime grants
     //    both trusted local headroom permits and reserves the W+3 active slot.
@@ -2334,7 +2327,7 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
             .map(|sem| sem.available_permits()),
         Some(2)
     );
-    assert_eq!(pool.store.budget.limits.active_jobs, 15);
+    assert_eq!(pool.store.budget.limits.concurrency.active_jobs, 15);
 
     // Background callers stay strictly bounded to `pool.cpu` (13 permits) and
     // cannot consume the 2 trusted local headroom permits.
@@ -2350,7 +2343,7 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
     drop(extra_bg);
 
     // Local fast path can claim both reserved trusted headroom slots inside
-    // `budget.limits.active_jobs == W + 3` (15), and contends once occupied.
+    // `budget.limits.concurrency.active_jobs == W + 3` (15), and contends once occupied.
     let (local1_cpu, local1_mem) = pool
         .try_fast_direct_capacity()
         .ok()
@@ -2410,7 +2403,7 @@ async fn zero_worker_low_concurrency_preserves_proposal_queue_capacity_under_64k
         ckb_fee_estimator::FeeEstimator::new_dummy(),
     )
     .unwrap();
-    assert_eq!(default_pool.store.budget.limits.active_jobs, 2);
+    assert_eq!(default_pool.store.budget.limits.concurrency.active_jobs, 2);
     assert_eq!(default_pool.store.budget.limits.pipeline.bytes, 192_000_000);
     assert!(default_pool.local_headroom_cpu.is_none());
 
@@ -2426,13 +2419,12 @@ async fn zero_worker_low_concurrency_preserves_proposal_queue_capacity_under_64k
         Some(2),
     )
     .unwrap();
-    assert_eq!(limits.active_jobs, 2);
+    assert_eq!(limits.concurrency.active_jobs, 2);
     assert_eq!(limits.pipeline.bytes, 32 * 1024);
     let store = Store::with_limits(Arc::clone(&snap), &cfg, limits).unwrap();
     let (pool, sink, _drain) = Pool::with_store(
         cfg,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -2507,7 +2499,7 @@ async fn selected_resolution_requeues_once_when_only_the_view_changes() {
             .unwrap()
             .is_none()
     );
-    chain::commit_clear(&pool.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&pool.store, ClearScope::All).unwrap();
     drop((selected, successor));
     assert!(!pool.is_faulted());
     assert!(!pool.store.budget.faulted());
@@ -2619,7 +2611,6 @@ async fn legal_ingress_pressure_releases_remote_filter_without_ban_or_generation
     let (pool, sink, drain) = Pool::with_store(
         configuration,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -2658,7 +2649,6 @@ async fn legal_ingress_pressure_releases_remote_filter_without_ban_or_generation
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_succeeds() {
     let records = capture_rejections();
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
     let configuration = TxPoolConfig {
         min_rbf_rate: ckb_types::core::FeeRate::from_u64(1000),
         ..config()
@@ -2667,7 +2657,6 @@ async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_suc
     let (pool, sink, drain) = Pool::with_store(
         configuration,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -2824,7 +2813,7 @@ async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_suc
     assert_eq!(rejected, expected_rejects);
     assert!(!pool.store.peer_banned(peer));
     drop(victim_owner);
-    within(pool.clear(None, ClearScope::All)).await.unwrap();
+    within(pool.clear(ClearScope::All)).await.unwrap();
     shutdown(&pool, tasks, publisher).await;
     pool.store.assert_empty_for_test();
     assert!(pool.store.budget.active_is_empty_for_test());
@@ -2840,7 +2829,6 @@ async fn committed_chain_reconciliation_publishes_detached_uncle_candidates() {
     let (pool, sink, _drain) = Pool::with_store(
         config(),
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         Some(assembler),
         None,
@@ -3118,12 +3106,10 @@ async fn saved_replacement_history_reenters_through_verified_recovery() {
         min_rbf_rate: ckb_types::core::FeeRate::from_u64(1000),
         ..config()
     };
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
     let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 64_000_000);
     let (pool, sink, _) = Pool::with_store(
         configuration.clone(),
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -3226,12 +3212,10 @@ async fn explicit_save_reports_a_disk_write_failure() {
         ..config()
     };
     std::fs::create_dir(configuration.persisted_data.with_extension("v2")).unwrap();
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
     let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 64_000_000);
     let (pool, _, _) = Pool::with_store(
         configuration,
         store,
-        &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
@@ -3245,7 +3229,6 @@ async fn explicit_save_reports_a_disk_write_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_history_pressure_preserves_local_and_owned_job_admission() {
     for (local, stop) in [(false, false), (true, false), (false, true), (true, true)] {
-        let handle = Handle::new(tokio::runtime::Handle::current(), None);
         let configuration = TxPoolConfig {
             max_tx_verify_workers: 1,
             min_rbf_rate: ckb_types::core::FeeRate::from_u64(1_000),
@@ -3259,7 +3242,6 @@ async fn optional_history_pressure_preserves_local_and_owned_job_admission() {
         let (pool, sink, _drain) = Pool::with_store(
             configuration,
             store,
-            &handle,
             Arc::new(RwLock::new(init_cache())),
             None,
             None,
@@ -4346,7 +4328,7 @@ async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_time
     .await
     .unwrap();
 
-    chain::commit_clear(&pool.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&pool.store, ClearScope::All).unwrap();
     assert!(pool.store.point(&tx_stale_hash).1.is_none());
     assert!(!pool.store.is_budget_cooled_down(
         hash_key(&tx_stale_hash),
@@ -4393,7 +4375,7 @@ async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_time
     // Clear again and verify Direction 2: a real ExcessiveVerifyTime timeout in
     // the SAME view MUST record cooldown and shed immediate remote replay.
     *pool.store.verify_observer.lock() = None;
-    chain::commit_clear(&pool.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&pool.store, ClearScope::All).unwrap();
     let tx_live = seed_infinite_loop_tx(&pool, 9_601);
     let tx_live_hash = tx_live.hash();
 
@@ -4541,4 +4523,49 @@ async fn single_worker_verification_preparation_pause_keeps_control_tasks_live()
     within(generation).await.unwrap();
     assert!(pool.persistence_eligible());
     assert!(!pool.is_faulted());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_waits_for_its_own_publication_without_running_a_successor_callback() {
+    use crate::authority::model::Source;
+    let (pool, sink, _drain, _handle) = fixture();
+    let outbox = Arc::clone(&pool.store.outbox);
+    let (entered, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = Mutex::new(gate);
+    let mut callbacks = Callbacks::new();
+    callbacks.register_pending(Box::new(move |_| {
+        entered.send(()).unwrap();
+        gate.lock().recv_timeout(Duration::from_secs(10)).unwrap();
+    }));
+
+    // Register the publisher but park it until both batches are in the FIFO.
+    let mut publisher =
+        Box::pin(Arc::clone(&outbox).run(endpoints(sink, callbacks), CancellationToken::new()));
+    assert!(futures_util::poll!(publisher.as_mut()).is_pending());
+    let mut clear = Box::pin(pool.clear(ClearScope::All));
+    assert!(futures_util::poll!(clear.as_mut()).is_pending());
+    let candidate = entry(&pool.store, output_tx(1_234), Source::Local);
+    let (next, reject) = commit_admission(
+        &pool.store,
+        &candidate,
+        10000,
+        1,
+        Status::Pending,
+        &config(),
+    )
+    .unwrap();
+    assert!(reject.is_none());
+    let next = next.unwrap();
+    let task = tokio::spawn(publisher);
+    within(observed.recv()).await.unwrap();
+    assert!(!next.is_published());
+    assert!(matches!(
+        futures_util::poll!(clear.as_mut()),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    release.send(()).unwrap();
+    within(pool.wait_batch(next)).await.unwrap();
+    outbox.close();
+    within(task).await.unwrap().unwrap();
 }

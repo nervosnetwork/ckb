@@ -8,7 +8,7 @@ use crate::authority::service::{
 use crate::block_assembler::BoundedCandidateUncle;
 use crate::error::{handle_recv_error, handle_send_cmd_error};
 use crate::service::gate::RequestPermit;
-use crate::service::message::SyncRequest;
+use crate::service::message::{ClearScope, SyncRequest};
 use crate::service::{
     AdministrationGate, AdmissionLane, AdmittedAdministration, BlockTemplateResult,
     BoundedProposalIds, BoundedTransaction, BoundedTransactionError, BoundedTransactionHashes,
@@ -537,7 +537,7 @@ impl TxPoolController {
                             let res = direct
                                 .run_async(&fallback_pool, async {
                                     fallback_pool
-                                        .submit_local_request(tx)
+                                        .submit_local(tx)
                                         .await
                                         .map(|result| result.map(|_| ()))
                                 })
@@ -589,9 +589,7 @@ impl TxPoolController {
             let pool = direct.upgrade()?;
             direct
                 .run_async(&pool, async {
-                    pool.submit_local_request(tx)
-                        .await
-                        .map(|result| result.map(|_| ()))
+                    pool.submit_local(tx).await.map(|result| result.map(|_| ()))
                 })
                 .await
         });
@@ -802,10 +800,16 @@ impl TxPoolController {
             .await
     }
 
-    /// Clears the tx-pool, removing all txs, update snapshot.
+    /// Clear all transactions and install an explicit replacement snapshot.
     pub fn clear_pool(&self, new_snapshot: Arc<Snapshot>) -> Result<(), AnyError> {
         reject_callback_mutation!("clear_pool");
-        send_admitted_chain_control!(self, ClearPool, new_snapshot)
+        send_admitted_chain_control!(self, Clear, ClearScope::ResetTo(new_snapshot))
+    }
+
+    /// Clear all transactions at the tip current in the ordered control lane.
+    pub fn clear_current_pool(&self) -> Result<(), AnyError> {
+        reject_callback_mutation!("clear_current_pool");
+        send_admitted_chain_control!(self, Clear, ClearScope::All)
     }
 
     /// Clears every preaccepted transaction and retained replacement history without
@@ -813,7 +817,7 @@ impl TxPoolController {
     /// controller API compatibility.
     pub fn clear_verify_queue(&self) -> Result<(), AnyError> {
         reject_callback_mutation!("clear_verify_queue");
-        send_admitted_chain_control!(self, ClearPipeline, ())
+        send_admitted_chain_control!(self, Clear, ClearScope::Unaccepted)
     }
 
     /// Returns information about all transactions in the pool.

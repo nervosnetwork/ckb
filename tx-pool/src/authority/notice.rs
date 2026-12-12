@@ -602,8 +602,8 @@ impl State {
 }
 pub(super) struct Outbox {
     state: Mutex<State>,
-    // The background task owns this endpoint lifetime. A direct submitter may
-    // borrow the same exclusive publisher after its commit guards have opened.
+    // Only the publisher runs blocking endpoints. Inline activation shares
+    // this lease solely to drain a callback-free, in-memory prefix.
     publisher: Mutex<Option<Endpoints>>,
     // Set when a caller sees `publisher` busy so the current holder wakes the
     // background owner upon release even if the queue looked empty earlier.
@@ -1035,10 +1035,10 @@ impl Outbox {
         self.notify_publisher();
     }
 
-    /// Borrow the sole publisher without waiting for another endpoint pass.
+    /// Publish a ready prefix unless inline activation already holds the lease.
     /// The FIFO prefix and endpoint failure state remain under one exclusive
     /// lease, including across synchronous callbacks and their nested reads.
-    pub(super) fn try_publish(&self) -> Result<bool, Error> {
+    fn try_publish(&self) -> Result<bool, Error> {
         let mut publisher = match self.publisher.try_lock() {
             Some(guard) => guard,
             None => {

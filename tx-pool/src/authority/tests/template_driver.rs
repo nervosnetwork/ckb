@@ -563,7 +563,7 @@ async fn identical_tip_clear_still_requires_a_new_template_source_and_joins() {
     accept(&driver.store, tx(7106), 1, 1, Status::Pending);
     driver.rebuild(&mut Cache::default()).unwrap();
     let old = selected(&driver);
-    chain::commit_clear(&driver.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&driver.store, ClearScope::All).unwrap();
     let source = &old.source;
     assert!(matches!(
         driver.store.read_template(source, || ()),
@@ -590,7 +590,7 @@ async fn failed_new_source_build_does_not_return_the_previous_tip_template() {
     driver.rebuild(&mut Cache::default()).unwrap();
     let old = selected(&driver);
     let unavailable = crate::test_support::genesis_snapshot();
-    chain::commit_clear(&driver.store, Some(unavailable), ClearScope::All).unwrap();
+    chain::commit_clear(&driver.store, ClearScope::ResetTo(unavailable)).unwrap();
     let task = tokio::spawn(Arc::clone(&driver).run());
     assert!(matches!(
         within(driver.read(deadline())).await,
@@ -650,7 +650,7 @@ async fn lifecycle_change_interrupts_coalescing_without_a_reader_request() {
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert!(Arc::ptr_eq(&selected(&driver), &original));
     tokio::time::advance(Duration::from_millis(40)).await;
-    chain::commit_clear(&driver.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&driver.store, ClearScope::All).unwrap();
     let view = driver.store.snapshot().0;
     assert_ne!(view, original.source.view);
     // No driver.read or requested notification occurs in this test. One poll
@@ -904,7 +904,7 @@ async fn template_refresh_wait_has_one_deadline_and_keeps_valid_cache_available(
     let driver = fixture();
     driver.rebuild(&mut Cache::default()).unwrap();
     let old = selected(&driver);
-    chain::commit_clear(&driver.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&driver.store, ClearScope::All).unwrap();
     let retained = Arc::strong_count(&old);
     let read = driver.read(deadline());
     tokio::pin!(read);
@@ -966,7 +966,7 @@ fn identical_tip_new_view_rebuilds_mandatory_parts_and_enforces_its_byte_limit()
     driver.rebuild(&mut Cache::default()).unwrap();
     let old = selected(&driver);
     let point = old.template.cellbase.data().as_slice().as_ptr();
-    chain::commit_clear(&driver.store, None, ClearScope::All).unwrap();
+    chain::commit_clear(&driver.store, ClearScope::All).unwrap();
     let prepared = driver.prepare(&mut Cache::default()).unwrap().current;
     assert_ne!(prepared.source.view, old.source.view);
     assert_eq!(prepared.template.parent_hash, old.template.parent_hash);
@@ -980,7 +980,7 @@ fn identical_tip_new_view_rebuilds_mandatory_parts_and_enforces_its_byte_limit()
                 .build(),
         ),
     );
-    chain::commit_clear(&driver.store, Some(too_small), ClearScope::All).unwrap();
+    chain::commit_clear(&driver.store, ClearScope::ResetTo(too_small)).unwrap();
     let error = driver
         .prepare(&mut Cache::default())
         .err()

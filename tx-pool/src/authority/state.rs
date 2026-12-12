@@ -273,6 +273,15 @@ pub(super) struct AuthorityState {
     pub(super) committed: CommittedHashes,
 }
 
+fn move_eviction_bound(bounds: &mut BTreeSet<EvictionRank>, old: EvictionRank, status: Status) {
+    let removed = bounds.remove(&old);
+    debug_assert!(
+        removed,
+        "missing previous proposal status in eviction index"
+    );
+    bounds.insert(EvictionRank { status, ..old });
+}
+
 impl AuthorityState {
     pub(super) fn new(snapshot: Arc<Snapshot>) -> Self {
         Self {
@@ -763,9 +772,12 @@ impl AuthorityState {
                 if !preserved.timestamp {
                     self.accepted_times.remove(&(accepted.timestamp, hash));
                 }
-                if let Some(bound) = EvictionRank::lower_bound(old) {
-                    self.eviction_bounds.remove(&bound);
-                }
+                self.eviction_bounds.remove(&EvictionRank::lower_bound(
+                    accepted,
+                    status,
+                    old.arrival,
+                    hash,
+                ));
                 for cell in &accepted.transaction.resolved_inputs {
                     clear_if_owner(
                         &mut self.spenders,
@@ -836,9 +848,12 @@ impl AuthorityState {
                 if !preserved.timestamp {
                     self.accepted_times.insert((accepted.timestamp, hash));
                 }
-                if let Some(bound) = EvictionRank::lower_bound(&new) {
-                    self.eviction_bounds.insert(bound);
-                }
+                self.eviction_bounds.insert(EvictionRank::lower_bound(
+                    accepted,
+                    status,
+                    new.arrival,
+                    hash,
+                ));
                 for cell in &accepted.transaction.resolved_inputs {
                     self.spenders
                         .insert(OutPointKey::from_out_point(&cell.out_point), hash);
@@ -918,6 +933,8 @@ impl AuthorityState {
                     continue;
                 }
                 let hash = owner.hash_bytes();
+                let old = EvictionRank::lower_bound(value, before, owner.arrival, hash);
+                move_eviction_bound(&mut self.eviction_bounds, old, after);
                 self.gap_count = self.gap_count - usize::from(before == Status::Gap)
                     + usize::from(after == Status::Gap);
                 self.proposed_count = self.proposed_count - usize::from(before == Status::Proposed)
@@ -936,8 +953,16 @@ impl AuthorityState {
         } else {
             self.gap_count = 0;
             self.proposed_count = 0;
-            for accepted in self.owners.values().filter_map(|entry| entry.accepted()) {
+            for (hash, owner) in &self.owners {
+                let Some(accepted) = owner.accepted() else {
+                    continue;
+                };
+                let before = accepted.status(&self.snapshot);
                 let status = accepted.status(&next_snapshot);
+                if before != status {
+                    let old = EvictionRank::lower_bound(accepted, before, owner.arrival, *hash);
+                    move_eviction_bound(&mut self.eviction_bounds, old, status);
+                }
                 self.gap_count += usize::from(status == Status::Gap);
                 self.proposed_count += usize::from(status == Status::Proposed);
             }
