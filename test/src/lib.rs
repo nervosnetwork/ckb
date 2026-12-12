@@ -1453,7 +1453,11 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(DeclaredWrongCycles),
         Box::new(DeclaredWrongCyclesChunk),
         Box::new(DeclaredWrongCyclesAndRelayAgain),
+        Box::new(LocalTestSubmissionQueuesVerification),
         Box::new(OrphanTxAccepted),
+        Box::new(RpcMissingDependencyAndNetworkWaiting),
+        Box::new(DepReadersPrecedeSpenderAcrossBlocks),
+        Box::new(TemplatesDuringAdmission),
         Box::new(TxPoolOrphanNormal),
         Box::new(TxPoolOrphanReverse),
         Box::new(TxPoolOrphanUnordered),
@@ -1461,6 +1465,8 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(TxPoolOrphanDoubleSpend),
         Box::new(OrphanTxRejected),
         Box::new(GetRawTxPool),
+        Box::new(IndexerPoolRecovery),
+        Box::new(RichIndexerPoolRecovery),
         Box::new(PoolReconcile),
         Box::new(PoolResurrect),
         Box::new(PoolResolveConflictAfterReorg),
@@ -1481,19 +1487,20 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(Disconnect),
         Box::new(MalformedMessage),
         Box::new(DepentTxInSameBlock),
-        // TODO enable these after proposed/pending pool tip verify logic changing
-        // Box::new(CellbaseMaturity),
+        Box::new(CellbaseMaturity),
         Box::new(ValidSince),
         Box::new(SendLowFeeRateTx),
         Box::new(SendLargeCyclesTxInBlock::new()),
         Box::new(SendLargeCyclesTxToRelay::new()),
         Box::new(NotifyLargeCyclesTx::new()),
+        Box::new(NetworkVerificationTimeBudget),
         Box::new(LoadProgramFailedTx::new()),
         Box::new(RelayWithWrongTx::new()),
         Box::new(TxsRelayOrder),
         Box::new(SendTxChain),
         Box::new(SendTxChainRevOrder),
         Box::new(TxPoolEntryStatus),
+        Box::new(TxPoolCellData),
         Box::new(DifferentTxsWithSameInputWithOutRBF),
         Box::new(RbfEnable),
         Box::new(RbfBasic),
@@ -1510,6 +1517,7 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(RbfConcurrency),
         Box::new(RbfCellDepsCheck),
         Box::new(RbfCyclingAttack),
+        Box::new(RbfOrphanRecovery),
         Box::new(CompactBlockEmpty),
         Box::new(CompactBlockEmptyParentUnknown),
         Box::new(CompactBlockPrefilled),
@@ -1571,6 +1579,9 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(ProposeTransactionButParentNot),
         Box::new(ProposalExpireRuleForCommittingAndExpiredAtOneTime),
         Box::new(ReorgHandleProposals),
+        Box::new(ReorgRecoversDependentTxs),
+        Box::new(ReorgRecoversDependentChain),
+        Box::new(ReorgRecoversDependentPendingTree),
         Box::new(TransactionHashCollisionDifferentWitnessHashes),
         Box::new(DuplicatedTransaction),
         Box::new(ConflictInPending),
@@ -1578,6 +1589,8 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(ConflictInProposed),
         Box::new(RemoveConflictFromPending),
         Box::new(SubmitConflict),
+        Box::new(SameCellAsInputAndCellDep),
+        Box::new(ChainCellAsInputAndDepGroup),
         Box::new(DAOVerify),
         Box::new(AvoidDuplicatedProposalsWithUncles),
         Box::new(BlockSyncRelayerCollaboration),
@@ -1596,7 +1609,6 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(CellBeingSpentThenCellDepInSameBlockTestSubmitBlock),
         Box::new(CellBeingCellDepThenSpentInSameBlockTestSubmitBlock),
         Box::new(CellBeingCellDepAndSpentInSameBlockTestGetBlockTemplate),
-        Box::new(CellBeingCellDepAndSpentInSameBlockTestGetBlockTemplateMultiple),
         Box::new(HeaderSyncCycle),
         Box::new(InboundSync),
         Box::new(OutboundSync),
@@ -1660,7 +1672,7 @@ fn spec_schedule_weight(name: &str) -> u32 {
         | "LongForks"
         | "RpcSubmitBlock"
         | "RpcGetBlockTemplate"
-        | "CellBeingCellDepAndSpentInSameBlockTestGetBlockTemplateMultiple"
+        | "CellBeingCellDepAndSpentInSameBlockTestGetBlockTemplate"
         | "SendConflictTxToRelayRBF"
         | "WhitelistOnSessionLimit"
         | "SendConflictTxToRelay"

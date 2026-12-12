@@ -148,6 +148,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "archery"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -455,6 +461,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmaps"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1d084b0137aaa901caf9f1e8b21daa6aa24d41cd806e111335541eff9683bd6"
+
+[[package]]
 name = "blake2b-ref"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -521,6 +533,12 @@ name = "bumpalo"
 version = "3.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
@@ -681,7 +699,10 @@ dependencies = [
  "ckb-bin",
  "ckb-build-info",
  "console-subscriber",
+ "humantime",
  "tikv-jemallocator",
+ "tokio",
+ "tracing-subscriber",
  "version-compare",
  "winreg",
 ]
@@ -1086,6 +1107,7 @@ dependencies = [
  "ckb-rocksdb",
  "ckb-stop-handler",
  "ckb-store",
+ "ckb-tx-pool",
  "ckb-types",
  "numext-fixed-uint",
  "rhai",
@@ -1134,7 +1156,6 @@ dependencies = [
  "ckb-block-filter",
  "ckb-build-info",
  "ckb-chain",
- "ckb-channel",
  "ckb-constant",
  "ckb-jsonrpc-types",
  "ckb-light-client-protocol-server",
@@ -1184,7 +1205,6 @@ dependencies = [
  "ckb-tx-pool",
  "ckb-types",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -1390,6 +1410,7 @@ dependencies = [
  "ckb-app-config",
  "ckb-async-runtime",
  "ckb-logger",
+ "ckb-metrics",
  "ckb-stop-handler",
  "ckb-types",
  "tokio",
@@ -1459,6 +1480,7 @@ dependencies = [
  "ckb-chain-spec",
  "ckb-logger",
  "ckb-types",
+ "imbl",
 ]
 
 [[package]]
@@ -1643,7 +1665,6 @@ dependencies = [
  "ckb-app-config",
  "ckb-async-runtime",
  "ckb-chain-spec",
- "ckb-channel",
  "ckb-constant",
  "ckb-db",
  "ckb-db-schema",
@@ -1853,7 +1874,10 @@ dependencies = [
  "ckb-async-runtime",
  "ckb-chain-spec",
  "ckb-channel",
+ "ckb-constant",
+ "ckb-crypto",
  "ckb-dao",
+ "ckb-dao-utils",
  "ckb-db",
  "ckb-error",
  "ckb-fee-estimator",
@@ -1862,29 +1886,36 @@ dependencies = [
  "ckb-logger",
  "ckb-metrics",
  "ckb-network",
+ "ckb-proposal-table",
  "ckb-reward-calculator",
  "ckb-script",
  "ckb-snapshot",
  "ckb-stop-handler",
  "ckb-store",
+ "ckb-system-scripts",
  "ckb-systemtime",
+ "ckb-test-chain-utils",
  "ckb-types",
  "ckb-util",
  "ckb-verification",
+ "ckb-vm",
+ "console-subscriber",
  "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "lru",
- "multi_index_map",
+ "nix 0.31.2",
  "rand 0.8.6",
- "rustc-hash",
- "sentry",
  "serde_json",
- "slab",
  "tempfile",
  "tokio",
  "tokio-util",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "winapi",
 ]
 
 [[package]]
@@ -1928,6 +1959,7 @@ dependencies = [
  "ckb-dao",
  "ckb-dao-utils",
  "ckb-error",
+ "ckb-hash",
  "ckb-pow",
  "ckb-resource",
  "ckb-script",
@@ -1936,6 +1968,7 @@ dependencies = [
  "ckb-traits",
  "ckb-types",
  "ckb-verification-traits",
+ "ckb-vm",
  "derive_more 1.0.0",
  "lru",
  "tokio",
@@ -2149,15 +2182,6 @@ name = "convert_case"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
-
-[[package]]
-name = "convert_case"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1af709f1f33454bf52eadfc8c78b3b9ef9cb26fb54d16dc9cd9a7299f899fd1b"
-dependencies = [
- "unicode-segmentation",
-]
 
 [[package]]
 name = "core-foundation"
@@ -2547,7 +2571,7 @@ version = "0.99.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6edb4b64a43d977b8e99788fe3a04d483834fba1215a7e02caa415b626497f7f"
 dependencies = [
- "convert_case 0.4.0",
+ "convert_case",
  "proc-macro2",
  "quote",
  "rustc_version",
@@ -3757,6 +3781,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "imbl"
+version = "7.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43ea8d4c37ee560727e824d62804183624d371e632019b0e9e3532bce64a33e5"
+dependencies = [
+ "archery",
+ "bitmaps",
+ "equivalent",
+ "imbl-sized-chunks",
+ "rand_core 0.9.5",
+ "rand_xoshiro",
+ "version_check",
+ "wide",
+]
+
+[[package]]
+name = "imbl-sized-chunks"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f4241005618a62f8d57b2febd02510fb96e0137304728543dfc5fd6f052c22d"
+dependencies = [
+ "bitmaps",
+]
+
+[[package]]
 name = "include_dir"
 version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4190,29 +4239,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "manyhow"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1704b073316272a6785b70599f91f73b49022c2e290b065591ee6b9109ed8c7"
-dependencies = [
- "manyhow-macros",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "manyhow-macros"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31601db71f1f5fb6f831a18aa3052d13a62528ee4f2cba7e8c9a5e258d953725"
-dependencies = [
- "proc-macro-utils",
- "proc-macro2",
- "quote",
-]
-
-[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4350,29 +4376,6 @@ dependencies = [
  "bytes",
  "cfg-if",
  "faster-hex 0.6.1",
-]
-
-[[package]]
-name = "multi_index_map"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0aab44545c6fef9e1ecd6ac8b8186632d4ad7f1b1b3dc117f099ce69487c3043"
-dependencies = [
- "multi_index_map_derive",
- "slab",
-]
-
-[[package]]
-name = "multi_index_map_derive"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09b5619648234eca4bf867fbd55bf376e942d64374759163edb82aeac73a7237"
-dependencies = [
- "convert_case 0.12.0",
- "manyhow",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -5260,17 +5263,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro-utils"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeaf08a13de400bc215877b5bdc088f241b12eb42f0a548d3390dc1c56bb7071"
-dependencies = [
- "proc-macro2",
- "quote",
- "smallvec",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5547,6 +5539,15 @@ name = "rand_xorshift"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "513962919efc330f829edb2535844d1b912b0fbe2ca165d613e4e8788bb05a5a"
+dependencies = [
+ "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand_xoshiro"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
 dependencies = [
  "rand_core 0.9.5",
 ]
@@ -5893,6 +5894,15 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "safe_arch"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "same-file"
@@ -6739,17 +6749,6 @@ name = "syn"
 version = "2.0.117"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e665b8803e7b1d2a727f4023456bbbbe74da67099c585258af0ad9c5013b9b99"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "syn"
-version = "3.0.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7814,6 +7813,16 @@ checksum = "5d4a4db5077702ca3015d3d02d74974948aba2ad9e12ab7df718ee64ccd7e97d"
 dependencies = [
  "libredox",
  "wasite",
+]
+
+[[package]]
+name = "wide"
+version = "0.7.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
+dependencies = [
+ "bytemuck",
+ "safe_arch",
 ]
 
 [[package]]

@@ -1,3 +1,4 @@
+use crate::net::ReceiveOutcome;
 use crate::node::waiting_for_sync;
 use crate::util::log_monitor::monitor_log_until_expected_show;
 use crate::util::mining::out_ibd_mode;
@@ -171,9 +172,13 @@ impl Spec for BlockSyncDuplicatedAndReconnect {
         // Wait well past NOT_IBD_BLOCK_FETCH_INTERVAL (200ms) and send a sentinel GetBlocks
         // request to ensure no duplicate GetBlocks was scheduled for `block`.
         sync_header(&net, node, &block);
-        assert!(
-            net.receive_timeout(node, tweaked_duration(1)).is_err(),
-            "node should discard duplicated sync headers",
+        let outcome = net.wait_for_message_within(node, tweaked_duration(1), |data| {
+            is_get_blocks_message_for(data, &block.hash())
+        });
+        assert_eq!(
+            outcome,
+            ReceiveOutcome::Timeout,
+            "connection must remain live without another request for the same block"
         );
         let tip_hash = node.get_tip_block().hash();
         sync_get_blocks(&net, node, std::slice::from_ref(&tip_hash));
@@ -604,15 +609,19 @@ fn sync_get_blocks(net: &Net, node: &Node, hashes: &[Byte32]) {
 
 fn should_receive_get_blocks_message(net: &Net, node: &Node, last_block_hash: Byte32) {
     let ret = net.should_receive(node, |data: &Bytes| {
-        SyncMessage::from_slice(data)
-            .map(|message| match message.to_enum() {
-                packed::SyncMessageUnion::GetBlocks(get_blocks) => {
-                    let block_hashes = get_blocks.block_hashes();
-                    block_hashes.get(block_hashes.len() - 1).unwrap() == last_block_hash
-                }
-                _ => false,
-            })
-            .unwrap_or(false)
+        is_get_blocks_message_for(data, &last_block_hash)
     });
     assert!(ret, "Test node should receive GetBlocks message from node");
+}
+
+fn is_get_blocks_message_for(data: &Bytes, block_hash: &Byte32) -> bool {
+    SyncMessage::from_slice(data)
+        .map(|message| match message.to_enum() {
+            packed::SyncMessageUnion::GetBlocks(get_blocks) => get_blocks
+                .block_hashes()
+                .into_iter()
+                .any(|requested| requested == *block_hash),
+            _ => false,
+        })
+        .unwrap_or(false)
 }
