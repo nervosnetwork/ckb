@@ -1,10 +1,10 @@
 use crate::Node;
-use crate::utils::{TempPathBuf, find_available_port, message_name};
+use crate::utils::{TempPathBuf, find_available_port, message_name, tweaked_duration};
 use ckb_app_config::NetworkConfig;
 use ckb_async_runtime::{Runtime, new_global_runtime};
 use ckb_chain_spec::consensus::Consensus;
 use ckb_channel::{self as channel, Receiver, RecvTimeoutError, Sender, unbounded};
-use ckb_logger::info;
+use ckb_logger::debug;
 use ckb_network::{
     CKBProtocol, CKBProtocolContext, CKBProtocolHandler, Flags, NetworkController, NetworkService,
     NetworkState, PeerIndex, ProtocolId, SupportProtocols, async_trait, bytes::Bytes,
@@ -16,29 +16,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type NetMessage = (PeerIndex, ProtocolId, Bytes);
-
-fn receive_matching_until<Message, Predicate>(
-    receiver: &Receiver<Message>,
-    timeout: Duration,
-    mut predicate: Predicate,
-) -> Result<Option<Message>, RecvTimeoutError>
-where
-    Predicate: FnMut(&Message) -> bool,
-{
-    let started = Instant::now();
-    loop {
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            return Ok(None);
-        }
-        match receiver.recv_timeout(timeout.saturating_sub(elapsed)) {
-            Ok(message) if predicate(&message) => return Ok(Some(message)),
-            Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => return Ok(None),
-            Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
-        }
-    }
-}
 
 pub struct Net {
     p2p_port: u16,
@@ -88,7 +65,7 @@ impl Net {
                 )
             })
             .collect();
-        let (async_handle, _handle_recv, async_runtime) = new_global_runtime(None);
+        let (async_handle, _handle_recv, async_runtime) = new_global_runtime(Some(2));
         let controller = NetworkService::new(
             Arc::clone(&network_state),
             ckb_protocols,
@@ -149,7 +126,12 @@ impl Net {
                 return;
             }
         }
-        panic!("timeout to connect to {}", node.p2p_address());
+        panic!(
+            "timeout to connect to {} (connected {}/{} protocols)",
+            node.p2p_address(),
+            n_protocols_connected,
+            self.protocols.len()
+        );
     }
 
     pub fn connect_uncheck(&self, node: &Node) {
@@ -181,7 +163,7 @@ impl Net {
             .get(&node_id)
             .unwrap_or_else(|| panic!("not connected peer {}", node.p2p_address()));
         let net_message = receiver.recv_timeout(timeout)?;
-        info!(
+        debug!(
             "Net received from peer-{}, message_name: {}",
             peer_index,
             message_name(&net_message.2)
@@ -189,37 +171,104 @@ impl Net {
         Ok(net_message)
     }
 
-    pub fn receive_matching_timeout<Predicate>(
-        &self,
-        node: &Node,
-        timeout: Duration,
-        mut predicate: Predicate,
-    ) -> Result<Option<NetMessage>, RecvTimeoutError>
-    where
-        Predicate: FnMut(&Bytes) -> bool,
-    {
-        let node_id = node.node_id();
-        let (peer_index, receiver) = self
-            .receivers
-            .get(&node_id)
-            .unwrap_or_else(|| panic!("not connected peer {}", node.p2p_address()));
-        receive_matching_until(receiver, timeout, |net_message| {
-            info!(
-                "Net received from peer-{}, message_name: {}",
-                peer_index,
-                message_name(&net_message.2)
-            );
-            predicate(&net_message.2)
-        })
-    }
-
     pub fn should_receive<Predicate>(&self, node: &Node, predicate: Predicate) -> bool
     where
         Predicate: FnMut(&Bytes) -> bool,
     {
-        self.receive_matching_timeout(node, Duration::from_secs(30), predicate)
-            .map(|message| message.is_some())
-            .unwrap_or(false)
+        self.should_receive_within(node, tweaked_duration(30), predicate)
+    }
+
+    pub fn should_receive_within<Predicate>(
+        &self,
+        node: &Node,
+        timeout: Duration,
+        predicate: Predicate,
+    ) -> bool
+    where
+        Predicate: FnMut(&Bytes) -> bool,
+    {
+        self.wait_for_message_within(node, timeout, predicate) == ReceiveOutcome::Matched
+    }
+
+    pub fn wait_for_message_within<Predicate>(
+        &self,
+        node: &Node,
+        timeout: Duration,
+        predicate: Predicate,
+    ) -> ReceiveOutcome
+    where
+        Predicate: FnMut(&Bytes) -> bool,
+    {
+        let node_id = node.node_id();
+        let (_, receiver) = self
+            .receivers
+            .get(&node_id)
+            .unwrap_or_else(|| panic!("not connected peer {}", node.p2p_address()));
+        wait_for_message_on_receiver(receiver, &node.p2p_address(), timeout, predicate)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveOutcome {
+    Matched,
+    Timeout,
+    Disconnected,
+}
+
+fn wait_for_message_on_receiver<Predicate>(
+    receiver: &Receiver<NetMessage>,
+    peer_desc: &str,
+    timeout: Duration,
+    mut predicate: Predicate,
+) -> ReceiveOutcome
+where
+    Predicate: FnMut(&Bytes) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            debug!(
+                "Net::wait_for_message_within timed out after {:?} waiting for peer {}; received {} non-matching message(s): {:?}",
+                timeout,
+                peer_desc,
+                seen.len(),
+                seen
+            );
+            return ReceiveOutcome::Timeout;
+        };
+        match receiver.recv_timeout(remaining) {
+            Ok((peer_index, _, data)) => {
+                debug!(
+                    "Net received from peer-{}, message_name: {}",
+                    peer_index,
+                    message_name(&data)
+                );
+                if predicate(&data) {
+                    return ReceiveOutcome::Matched;
+                }
+                seen.push(message_name(&data));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                debug!(
+                    "Net::wait_for_message_within timed out after {:?} waiting for peer {}; received {} non-matching message(s): {:?}",
+                    timeout,
+                    peer_desc,
+                    seen.len(),
+                    seen
+                );
+                return ReceiveOutcome::Timeout;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                debug!(
+                    "Net::wait_for_message_within disconnected while waiting for peer {}; received {} non-matching message(s): {:?}",
+                    peer_desc,
+                    seen.len(),
+                    seen
+                );
+                return ReceiveOutcome::Disconnected;
+            }
+        }
     }
 }
 
@@ -292,30 +341,35 @@ impl CKBProtocolHandler for DummyProtocolHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::receive_matching_until;
-    use ckb_channel::unbounded;
-    use std::time::Duration;
+    use super::*;
+    use crate::utils::build_relay_tx_hashes;
+    use ckb_types::packed::Byte32;
 
     #[test]
-    fn matching_receive_ignores_allowed_prefix_and_returns_the_match() {
-        let (sender, receiver) = unbounded();
-        sender.send(1).unwrap();
-        sender.send(2).unwrap();
+    fn wait_for_message_distinguishes_timeout_disconnect_and_match() {
+        // 1. Disconnected sender must return Disconnected immediately, not Timeout.
+        let (tx, rx) = unbounded::<NetMessage>();
+        drop(tx);
+        let started = Instant::now();
+        let outcome = wait_for_message_on_receiver(&rx, "peer", Duration::from_secs(5), |_| true);
+        assert_eq!(outcome, ReceiveOutcome::Disconnected);
+        assert!(started.elapsed() < Duration::from_secs(1));
 
-        let received =
-            receive_matching_until(&receiver, Duration::from_secs(1), |value| *value == 2).unwrap();
+        // 2. Open channel with no matching messages returns Timeout after window elapses.
+        let (_tx, rx) = unbounded::<NetMessage>();
+        let started = Instant::now();
+        let outcome =
+            wait_for_message_on_receiver(&rx, "peer", Duration::from_millis(60), |_| true);
+        assert_eq!(outcome, ReceiveOutcome::Timeout);
+        assert!(started.elapsed() >= Duration::from_millis(50));
 
-        assert_eq!(received, Some(2));
-    }
-
-    #[test]
-    fn matching_receive_distinguishes_deadline_from_disconnect() {
-        let (sender, receiver) = unbounded::<u8>();
-        let received =
-            receive_matching_until(&receiver, Duration::from_millis(1), |_| true).unwrap();
-        assert_eq!(received, None);
-
-        drop(sender);
-        assert!(receive_matching_until(&receiver, Duration::from_secs(1), |_| true).is_err());
+        // 3. Matching message returns Matched.
+        let (tx, rx) = unbounded::<NetMessage>();
+        let payload = build_relay_tx_hashes(&[Byte32::default()]);
+        tx.send((PeerIndex::new(1), ProtocolId::new(1), payload.clone()))
+            .unwrap();
+        let outcome =
+            wait_for_message_on_receiver(&rx, "peer", Duration::from_secs(1), |d| d == &payload);
+        assert_eq!(outcome, ReceiveOutcome::Matched);
     }
 }

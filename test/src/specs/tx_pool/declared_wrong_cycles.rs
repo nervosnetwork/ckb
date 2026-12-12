@@ -1,3 +1,4 @@
+use crate::node::wait_relay_protocols_connected;
 use crate::util::{mining::out_ibd_mode, transaction::relay_tx};
 use crate::utils::{sleep, wait_until};
 use crate::{Net, Node, Spec};
@@ -110,11 +111,14 @@ impl Spec for DeclaredWrongCyclesAndRelayAgain {
         // connect node0 and node2, make sure node0's relay tx hash processing is working
         node0.rpc_client().clear_banned_addresses();
         node0.connect(node2);
-        // The relayer consumes the filter reset asynchronously. A visible ban
-        // does not acknowledge that consumer; retain its existing settling time.
-        sleep(5);
+        wait_relay_protocols_connected(&[node0, node2]);
+        // TX_HASHES_TOKEN runs every 300ms once a full-relay peer is connected;
+        // waiting 1s ensures the rejected tx hash is removed from node0's known tx filter.
+        sleep(1);
+
         // connect node0 with node1, tx will be relayed from node1 to node0
         node0.connect(node1);
+        wait_relay_protocols_connected(&[node0, node1]);
 
         // relay tx to node1 with correct cycles
         net.connect(node1);

@@ -28,7 +28,6 @@ ckb-logger.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 cacache = { version = "13.0.0", default-features = false, features = [
   "tokio-runtime",
-  "mmap",
 ] }
 
 [dev-dependencies]
