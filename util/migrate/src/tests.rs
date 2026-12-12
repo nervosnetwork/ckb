@@ -509,6 +509,66 @@ fn test_sst_rebuild_rejects_tip_mismatch_and_cleans_staging() {
     );
 }
 
+fn prepare_interrupted_cutover(db_path: &std::path::Path) -> std::path::PathBuf {
+    drop(create_minimal_legacy_db(db_path));
+    let err = SstRebuild::new(db_path.to_path_buf())
+        .unwrap()
+        .run_with_post_swap(|| {
+            Err(ckb_error::InternalErrorKind::Config
+                .other("simulated interruption after swap")
+                .into())
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("simulated interruption after swap")
+    );
+
+    let marker =
+        std::fs::read_to_string(crate::sst_rebuild::promoting_marker_path(db_path)).unwrap();
+    let (staging, backup) = marker.trim_end().split_once('\n').unwrap();
+    assert_eq!(staging, "db.migrating");
+    db_path.with_file_name(backup)
+}
+
+#[test]
+fn test_sst_rebuild_rechecks_tip_before_resuming_cutover() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("db");
+    let backup_path = prepare_interrupted_cutover(&db_path);
+    let migrating_path = dir.path().join("db.migrating");
+    std::fs::rename(&db_path, &migrating_path).unwrap();
+    std::fs::rename(&backup_path, &db_path).unwrap();
+
+    // Different canonical blocks at the same height must not be considered in sync.
+    drop(legacy_db_with_genesis_nonce(&db_path, 1));
+
+    let err = SstRebuild::new(db_path.clone())
+        .unwrap()
+        .run_with_post_swap(|| panic!("stale database must not be promoted"))
+        .unwrap_err();
+    assert!(err.to_string().contains("tip hash"), "{err}");
+    assert!(Migrate::has_pending_sst_rebuild(&db_path));
+    assert_eq!(
+        RocksDB::detect_schema(&db_path).unwrap(),
+        Some(Schema::Legacy)
+    );
+    assert_eq!(
+        RocksDB::detect_schema(&migrating_path).unwrap(),
+        Some(Schema::V1)
+    );
+    assert!(!backup_path.exists());
+
+    drop(create_minimal_legacy_db(&db_path));
+    SstRebuild::new(db_path.clone()).unwrap().run().unwrap();
+    assert!(!Migrate::has_pending_sst_rebuild(&db_path));
+    assert_eq!(RocksDB::detect_schema(&db_path).unwrap(), Some(Schema::V1));
+    assert_eq!(
+        RocksDB::detect_schema(&backup_path).unwrap(),
+        Some(Schema::Legacy)
+    );
+}
+
 #[test]
 fn test_sst_rebuild_recovers_interrupted_cutover_states() {
     // Case A: crash between `rename(old -> backup)` and `rename(migrating -> old)`,
@@ -519,33 +579,10 @@ fn test_sst_rebuild_recovers_interrupted_cutover_states() {
             .tempdir()
             .unwrap();
         let db_path = tmp_dir.as_ref().join("db");
-        drop(create_minimal_legacy_db(&db_path));
-        SstRebuild::new(db_path.clone()).unwrap().run().unwrap();
-
-        let backup_path = std::fs::read_dir(tmp_dir.as_ref())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("db.pre-sst-rebuild-")
-            })
-            .unwrap();
+        let backup_path = prepare_interrupted_cutover(&db_path);
         let migrating_path = tmp_dir.as_ref().join("db.migrating");
         std::fs::rename(&db_path, &migrating_path).unwrap();
         std::fs::create_dir(&db_path).unwrap();
-
-        let marker_path = tmp_dir.as_ref().join("db.sst-rebuild-promoting");
-        std::fs::write(
-            &marker_path,
-            format!(
-                "db.migrating\n{}\n",
-                backup_path.file_name().unwrap().to_string_lossy()
-            ),
-        )
-        .unwrap();
 
         assert!(Migrate::has_pending_sst_rebuild(&db_path));
         let mut post_swap_called = false;
@@ -574,32 +611,9 @@ fn test_sst_rebuild_recovers_interrupted_cutover_states() {
             .tempdir()
             .unwrap();
         let db_path = tmp_dir.as_ref().join("db");
-        drop(create_minimal_legacy_db(&db_path));
-        SstRebuild::new(db_path.clone()).unwrap().run().unwrap();
-
-        let backup_path = std::fs::read_dir(tmp_dir.as_ref())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("db.pre-sst-rebuild-")
-            })
-            .unwrap();
+        let backup_path = prepare_interrupted_cutover(&db_path);
         let migrating_path = tmp_dir.as_ref().join("db.migrating");
         std::fs::rename(&backup_path, &migrating_path).unwrap();
-
-        let marker_path = tmp_dir.as_ref().join("db.sst-rebuild-promoting");
-        std::fs::write(
-            &marker_path,
-            format!(
-                "db.migrating\n{}\n",
-                backup_path.file_name().unwrap().to_string_lossy()
-            ),
-        )
-        .unwrap();
 
         let mut post_swap_called = false;
         SstRebuild::new(db_path.clone())
@@ -628,31 +642,8 @@ fn test_sst_rebuild_recovers_interrupted_cutover_states() {
             .tempdir()
             .unwrap();
         let db_path = tmp_dir.as_ref().join("db");
-        drop(create_minimal_legacy_db(&db_path));
-        SstRebuild::new(db_path.clone()).unwrap().run().unwrap();
-
-        let backup_path = std::fs::read_dir(tmp_dir.as_ref())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("db.pre-sst-rebuild-")
-            })
-            .unwrap();
+        let backup_path = prepare_interrupted_cutover(&db_path);
         std::fs::remove_dir_all(&backup_path).unwrap();
-
-        let marker_path = tmp_dir.as_ref().join("db.sst-rebuild-promoting");
-        std::fs::write(
-            &marker_path,
-            format!(
-                "db.migrating\n{}\n",
-                backup_path.file_name().unwrap().to_string_lossy()
-            ),
-        )
-        .unwrap();
 
         let mut post_swap_called = false;
         let err = SstRebuild::new(db_path.clone())
@@ -679,30 +670,7 @@ fn test_sst_rebuild_recovers_interrupted_cutover_states() {
             .tempdir()
             .unwrap();
         let db_path = tmp_dir.as_ref().join("db");
-        drop(create_minimal_legacy_db(&db_path));
-        SstRebuild::new(db_path.clone()).unwrap().run().unwrap();
-
-        let backup_path = std::fs::read_dir(tmp_dir.as_ref())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("db.pre-sst-rebuild-")
-            })
-            .unwrap();
-
-        let marker_path = tmp_dir.as_ref().join("db.sst-rebuild-promoting");
-        std::fs::write(
-            &marker_path,
-            format!(
-                "db.migrating\n{}\n",
-                backup_path.file_name().unwrap().to_string_lossy()
-            ),
-        )
-        .unwrap();
+        prepare_interrupted_cutover(&db_path);
 
         let err = SstRebuild::new(db_path.clone())
             .unwrap()
@@ -1329,8 +1297,13 @@ fn test_sst_rebuild_shared_lock_coordinates_with_startup_and_cutover() {
 }
 
 fn create_minimal_legacy_db(db_path: &std::path::Path) -> RocksDB {
+    legacy_db_with_genesis_nonce(db_path, 0)
+}
+
+fn legacy_db_with_genesis_nonce(db_path: &std::path::Path, nonce: u128) -> RocksDB {
     let db = RocksDB::open_in(db_path, Schema::Legacy);
     let genesis = BlockBuilder::default()
+        .nonce(nonce)
         .transaction(
             TransactionBuilder::default()
                 .witness(Bytes::default())

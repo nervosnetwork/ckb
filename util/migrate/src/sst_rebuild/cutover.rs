@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
-use super::{internal_error, io_err, open_old_db};
+use super::{internal_error, io_err, open_old_db, validate_tip};
 
 pub(super) fn clean_db_path(path: &Path) -> PathBuf {
     let mut cleaned = PathBuf::new();
@@ -251,7 +251,7 @@ pub(super) fn promote_directories(
     sync_dir(parent)
 }
 
-fn verify_v1_ready(path: &Path, target_options_file: Option<&Path>) -> Result<(), Error> {
+fn open_verified_v1(path: &Path, target_options_file: Option<&Path>) -> Result<RocksDB, Error> {
     let db =
         RocksDB::open_existing_for_validation_with_options(path, Schema::V1, target_options_file)?;
     if db.get_pinned_default(MIGRATION_VERSION_KEY)?.as_deref()
@@ -262,7 +262,7 @@ fn verify_v1_ready(path: &Path, target_options_file: Option<&Path>) -> Result<()
             path.display()
         )));
     }
-    Ok(())
+    Ok(db)
 }
 
 pub(super) fn recover_interrupted_promotion<F>(
@@ -286,7 +286,7 @@ where
 
     match (old_schema, migrating_schema, backup_schema) {
         (Some(Schema::V1), Some(Schema::Legacy), None) => {
-            verify_v1_ready(old_path, target_options_file)?;
+            open_verified_v1(old_path, target_options_file)?;
             info!(
                 "SST rebuild recovery: moving swapped-out legacy DB {} to {}",
                 migrating_path.display(),
@@ -297,14 +297,14 @@ where
             sync_dir(parent)?;
         }
         (Some(Schema::V1), None, Some(Schema::Legacy)) => {
-            verify_v1_ready(old_path, target_options_file)?;
+            open_verified_v1(old_path, target_options_file)?;
             info!(
                 "SST rebuild recovery: V1 DB is already active at {}; finishing post-swap steps",
                 old_path.display()
             );
         }
         (None, Some(Schema::V1), Some(Schema::Legacy)) => {
-            verify_v1_ready(&migrating_path, target_options_file)?;
+            open_verified_v1(&migrating_path, target_options_file)?;
             if old_path.exists() {
                 fs::remove_dir(old_path)
                     .map_err(|e| io_err("replace empty dir during recovery", old_path, e))?;
@@ -319,8 +319,12 @@ where
             sync_dir(parent)?;
         }
         (Some(Schema::Legacy), Some(Schema::V1), None) => {
-            verify_v1_ready(&migrating_path, target_options_file)?;
-            drop(open_old_db(old_path, source_options_file)?);
+            // A legacy node may have advanced the active DB since the marker was written.
+            {
+                let target = open_verified_v1(&migrating_path, target_options_file)?;
+                let source = open_old_db(old_path, source_options_file)?;
+                validate_tip(&source.get_snapshot(), &target)?;
+            }
             info!("SST rebuild recovery: completing interrupted cutover");
             promote_directories(old_path, &migrating_path, &backup_path)?;
         }

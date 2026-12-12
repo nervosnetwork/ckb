@@ -1320,6 +1320,18 @@ fn copy_default_keys(source: &RocksDBSnapshot, target: &RocksDB) -> Result<(), E
     Ok(())
 }
 
+fn validate_tip(source: &RocksDBSnapshot, target: &RocksDB) -> Result<(), Error> {
+    let old_tip = get_required(source, legacy::COLUMN_META, META_TIP_HEADER_KEY)?;
+    if target
+        .get_pinned(COLUMN_META, META_TIP_HEADER_KEY)?
+        .as_deref()
+        != Some(old_tip.as_slice())
+    {
+        return Err(internal_error("migrated DB tip hash does not match old DB"));
+    }
+    Ok(())
+}
+
 fn validate_target(
     source: &RocksDBSnapshot,
     target: &RocksDB,
@@ -1346,14 +1358,7 @@ fn validate_target(
         ));
     }
 
-    let old_tip = get_required(source, legacy::COLUMN_META, META_TIP_HEADER_KEY)?;
-    if target
-        .get_pinned(COLUMN_META, META_TIP_HEADER_KEY)?
-        .as_deref()
-        != Some(old_tip.as_slice())
-    {
-        return Err(internal_error("migrated DB tip hash does not match old DB"));
-    }
+    validate_tip(source, target)?;
 
     for &(number, ref hash) in &plan.sample_canonical {
         let bk = block_key_bytes(number, hash);
