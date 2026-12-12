@@ -377,3 +377,47 @@ fn test_config_defers_tmp_dir_and_ancient_under_db_path() {
     assert!(!nested_tmp.exists());
     assert!(!nested_ancient.exists());
 }
+
+fn config_with_logs_in_db(
+    command: &str,
+    log_to_file: bool,
+) -> (tempfile::TempDir, Box<CKBAppConfig>) {
+    let dir = mkdir();
+    let template = Resource::bundled_ckb_config().get().unwrap();
+    let mut config: toml::Value = toml::from_slice(&template).unwrap();
+    config["db"] = toml::from_str("path = 'data'").unwrap();
+    config["logger"] = toml::from_str(&format!(
+        "log_to_file = {log_to_file}\nlog_to_stdout = false\nextra.side.filter = 'info'"
+    ))
+    .unwrap();
+    std::fs::write(dir.path().join("ckb.toml"), config.to_string()).unwrap();
+    let config = AppConfig::load_for_subcommand(dir.path(), command)
+        .unwrap()
+        .into_ckb()
+        .unwrap();
+    (dir, config)
+}
+
+#[test]
+fn test_migrate_does_not_open_logs_inside_db_before_recovery() {
+    let (_dir, config) = config_with_logs_in_db("migrate", true);
+    assert!(!config.db.path.exists());
+    assert!(!config.logger.log_to_file);
+    assert!(config.logger.extra.is_empty());
+    assert!(config.logger.log_to_stdout);
+}
+
+#[test]
+fn test_run_defers_nested_service_dirs_until_db_open() {
+    let (_dir, config) = config_with_logs_in_db(cli::CMD_RUN, false);
+    assert!(!config.db.path.exists());
+    assert!(!config.logger.log_to_file);
+    assert!(config.logger.extra.contains_key("side"));
+
+    std::fs::create_dir(&config.db.path).unwrap();
+    config.create_runtime_dirs().unwrap();
+    assert!(config.logger.log_dir.is_dir());
+    assert!(config.indexer.secondary_path.parent().unwrap().is_dir());
+    assert!(config.tx_pool.persisted_data.parent().unwrap().is_dir());
+    assert!(config.network.path.is_dir());
+}

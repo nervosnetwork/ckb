@@ -265,6 +265,9 @@ impl AppConfig {
 }
 
 impl CKBAppConfig {
+    const TX_POOL_DIR: &str = "tx_pool";
+    const INDEXER_DIR: &str = "indexer";
+
     /// Load a new instance from a file
     pub fn load_from_slice(slice: &[u8]) -> Result<Self, ExitCode> {
         let legacy_config: legacy::CKBAppConfig = toml::from_slice(slice)?;
@@ -299,25 +302,53 @@ impl CKBAppConfig {
         self.logger.log_dir = self.data_dir.join("logs");
         self.logger.file = Path::new(&(subcommand_name.to_string() + ".log")).to_path_buf();
 
-        let tx_pool_path = mkdir_if_outside_db(self.data_dir.join("tx_pool"), &self.db.path)?;
-        self.tx_pool.adjust(root_dir, tx_pool_path);
-
-        let indexer_path = mkdir_if_outside_db(self.data_dir.join("indexer"), &self.db.path)?;
-        self.indexer.adjust(root_dir, indexer_path);
+        let tx_pool_dir = self.data_dir.join(Self::TX_POOL_DIR);
+        let indexer_dir = self.data_dir.join(Self::INDEXER_DIR);
+        self.tx_pool.adjust(root_dir, &tx_pool_dir);
+        self.indexer.adjust(root_dir, &indexer_dir);
 
         if subcommand_name == cli::CMD_RESET_DATA {
             return Ok(self);
         }
 
         self.data_dir = mkdir_if_outside_db(self.data_dir, &self.db.path)?;
+        self.chain.spec.absolutize(root_dir);
+        if subcommand_name == cli::CMD_RUN {
+            // The launcher prepares service directories once RocksDB owns its lock.
+            return Ok(self);
+        }
+
+        mkdir_if_outside_db(tx_pool_dir, &self.db.path)?;
+        mkdir_if_outside_db(indexer_dir, &self.db.path)?;
         self.network.path = mkdir_if_outside_db(self.network.path, &self.db.path)?;
-        if self.logger.log_to_file && !is_within_dir(&self.logger.log_dir, &self.db.path) {
+        // Other commands initialize logging before locking the DB. Even an extra
+        // log file can recreate the active directory in the middle of cutover.
+        if self.has_log_files() && is_within_dir(&self.logger.log_dir, &self.db.path) {
+            self.logger.log_to_stdout = true;
+            self.logger.log_to_file = false;
+            self.logger.extra.clear();
+        } else if self.logger.log_to_file {
             mkdir(self.logger.log_dir.clone())?;
             touch(self.logger.log_dir.join(&self.logger.file))?;
         }
-        self.chain.spec.absolutize(root_dir);
 
         Ok(self)
+    }
+
+    fn has_log_files(&self) -> bool {
+        self.logger.log_to_file || !self.logger.extra.is_empty()
+    }
+
+    /// Create node service directories after opening the active database.
+    pub fn create_runtime_dirs(&self) -> Result<(), ExitCode> {
+        let data_dir = self.data_dir.clean();
+        fs::create_dir_all(data_dir.join(Self::TX_POOL_DIR))?;
+        fs::create_dir_all(data_dir.join(Self::INDEXER_DIR))?;
+        fs::create_dir_all(self.network.path.clean())?;
+        if self.has_log_files() {
+            fs::create_dir_all(self.logger.log_dir.clean())?;
+        }
+        Ok(())
     }
 }
 
