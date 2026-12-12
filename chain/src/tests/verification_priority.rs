@@ -126,12 +126,7 @@ fn verification_pause_restores_on_unwind() {
 }
 
 #[test]
-fn scoped_pauses_keep_local_rpcs_active_during_background_pause_and_detect_warm_blocks() {
-    use ckb_store::data_loader_wrapper::AsDataLoader;
-    use ckb_types::core::TransactionBuilder;
-    use ckb_verification::ContextualTransactionVerifier;
-    use ckb_verification::cache::init_cache;
-
+fn scoped_pauses_restore_local_rpcs_before_background_work_resumes() {
     let (shared, _package) = SharedBuilder::with_temp_db().build().unwrap();
     let controller = shared.tx_pool_controller();
     let bg = verification_commands(controller);
@@ -155,36 +150,4 @@ fn scoped_pauses_keep_local_rpcs_active_during_background_pause_and_detect_warm_
     }
     assert_eq!(*bg.borrow(), resumed);
     assert_eq!(*local.borrow(), resumed);
-
-    // Warm-block detection: empty cache misses; after inserting the verified proof
-    // for the non-cellbase transaction, the block requires no local script pause.
-    let consensus = shared.cloned_consensus();
-    let header = consensus.genesis_block().header();
-    let cellbase = Arc::new(ResolvedTransaction::dummy_resolve(
-        TransactionBuilder::default().build(),
-    ));
-    let tx = Arc::new(ResolvedTransaction::dummy_resolve(
-        TransactionBuilder::default().version(1u32).build(),
-    ));
-    let resolved = vec![cellbase, Arc::clone(&tx)];
-    let cache = init_cache();
-    assert!(block_has_uncached_scripts(
-        &cache, &resolved, &header, &consensus
-    ));
-
-    let tx_env = Arc::new(TxVerifyEnv::new_commit(&header));
-    let snapshot = shared.snapshot();
-    let verifier = ContextualTransactionVerifier::new(
-        tx,
-        Arc::clone(&consensus),
-        snapshot.as_data_loader(),
-        tx_env,
-    );
-    let outcome = verifier
-        .verify_scripts(consensus.max_block_cycles(), None)
-        .unwrap();
-    cache.insert_concurrent(outcome.proof());
-    assert!(!block_has_uncached_scripts(
-        &cache, &resolved, &header, &consensus
-    ));
 }

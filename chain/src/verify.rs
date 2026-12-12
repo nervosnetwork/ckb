@@ -19,10 +19,7 @@ use ckb_types::core::cell::{
 use ckb_types::core::{BlockExt, BlockNumber, BlockView, Cycle, HeaderView};
 use ckb_types::packed::Byte32;
 use ckb_types::utilities::merkle_mountain_range::ChainRootMMR;
-use ckb_verification::{
-    InvalidParentError, TxVerifyEnv,
-    cache::{Completed, ScriptVerificationRules, TxVerificationCache, TxVerificationCacheKey},
-};
+use ckb_verification::{InvalidParentError, cache::Completed};
 use ckb_verification_contextual::{ContextualBlockVerifier, VerifyContext};
 use ckb_verification_traits::Switch;
 use dashmap::DashSet;
@@ -66,25 +63,6 @@ impl Drop for VerificationPause<'_> {
     fn drop(&mut self) {
         let _ = self.0.resume_background_verification();
     }
-}
-
-/// Returns true if any non-cellbase transaction in `resolved` lacks a sealed
-/// verification proof in `cache` for `header`. Short-circuits on the first miss
-/// (~tens of nanoseconds on cold blocks) and skips pausing local RPCs on warm
-/// blocks whose scripts are already cached.
-fn block_has_uncached_scripts(
-    cache: &TxVerificationCache,
-    resolved: &[Arc<ResolvedTransaction>],
-    header: &HeaderView,
-    consensus: &ckb_chain_spec::consensus::Consensus,
-) -> bool {
-    let tx_env = TxVerifyEnv::new_commit(header);
-    let rules = ScriptVerificationRules::from_env(consensus, &tx_env);
-    resolved.iter().skip(1).any(|rtx| {
-        cache
-            .lookup(&TxVerificationCacheKey::from_resolved(rtx, rules))
-            .is_none()
-    })
 }
 
 /// Scoped pause for parallel block script execution so cold blocks receive full
@@ -739,22 +717,6 @@ impl ConsumeUnverifiedBlockProcessor {
                     match resolved {
                         Ok(resolved) => {
                             let verified = {
-                                let needs_script_pause = !switch.disable_script()
-                                    && resolved.len() > 1
-                                    && match txs_verify_cache.try_read() {
-                                        Ok(cache) => block_has_uncached_scripts(
-                                            &cache,
-                                            &resolved,
-                                            &b.header(),
-                                            self.shared.consensus(),
-                                        ),
-                                        Err(_) => true,
-                                    };
-                                let _script_pause = needs_script_pause.then(|| {
-                                    BlockScriptVerificationPause::new(
-                                        self.shared.tx_pool_controller(),
-                                    )
-                                });
                                 let contextual_block_verifier = ContextualBlockVerifier::new(
                                     verify_context.clone(),
                                     async_handle,
@@ -763,7 +725,12 @@ impl ConsumeUnverifiedBlockProcessor {
                                     &mmr,
                                 );
                                 let log_now = std::time::Instant::now();
-                                let verify_result = contextual_block_verifier.verify(&resolved, b);
+                                let verify_result = contextual_block_verifier
+                                    .verify_with_parallel_script_guard(&resolved, b, || {
+                                        BlockScriptVerificationPause::new(
+                                            self.shared.tx_pool_controller(),
+                                        )
+                                    });
                                 debug!(
                                     "contextual_block_verifier {} cost: {:?}",
                                     b.hash(),

@@ -441,10 +441,11 @@ impl<'a, 'b, CS: ChainStore + VersionbitsIndexer + 'static> BlockTxsVerifier<'a,
         });
     }
 
-    pub fn verify(
+    fn verify<G>(
         &self,
         resolved: &'a [Arc<ResolvedTransaction>],
         skip_script_verify: bool,
+        parallel_guard: impl FnOnce() -> G,
     ) -> Result<(Cycle, Vec<Completed>), Error> {
         let tx_env = Arc::new(TxVerifyEnv::new_commit(&self.header));
         let rfc0044_active = self
@@ -453,8 +454,15 @@ impl<'a, 'b, CS: ChainStore + VersionbitsIndexer + 'static> BlockTxsVerifier<'a,
             .rfc0044_active(self.parent.epoch().number());
         let non_cellbase = resolved.get(1..).unwrap_or_default();
         let mut prepared = Vec::with_capacity(non_cellbase.len());
-        let mut all_cached = skip_script_verify;
-        if skip_script_verify {
+        // Gather each proof once. Release the cache guard before acquiring
+        // parallel execution priority or running any verifier.
+        let mut needs_scripts = false;
+        {
+            let cache = (!skip_script_verify && !non_cellbase.is_empty()).then(|| {
+                self.txs_verify_cache
+                    .try_read()
+                    .unwrap_or_else(|_| self.handle.block_on(self.txs_verify_cache.read()))
+            });
             for (offset, tx) in non_cellbase.iter().enumerate() {
                 let verifier = ContextualTransactionVerifier::new(
                     Arc::clone(tx),
@@ -462,62 +470,35 @@ impl<'a, 'b, CS: ChainStore + VersionbitsIndexer + 'static> BlockTxsVerifier<'a,
                     self.context.store.as_data_loader(),
                     Arc::clone(&tx_env),
                 );
-                prepared.push((offset + 1, tx, verifier, None));
-            }
-        } else if !non_cellbase.is_empty() {
-            // Look up all block transaction proofs under one shared cache read
-            // guard. Warm blocks (every tx already verified in tx-pool) then
-            // finish sequentially on the chain thread without waking Rayon's
-            // global worker pool and contending with concurrent RPC verification.
-            let cache = self
-                .txs_verify_cache
-                .try_read()
-                .unwrap_or_else(|_| self.handle.block_on(self.txs_verify_cache.read()));
-            all_cached = true;
-            for (offset, tx) in non_cellbase.iter().enumerate() {
-                let verifier = ContextualTransactionVerifier::new(
-                    Arc::clone(tx),
-                    Arc::clone(&self.context.consensus),
-                    self.context.store.as_data_loader(),
-                    Arc::clone(&tx_env),
-                );
-                let proof = cache.lookup(verifier.cache_key());
-                if proof.is_none() {
-                    all_cached = false;
-                }
+                let proof = cache
+                    .as_ref()
+                    .and_then(|cache| cache.lookup(verifier.cache_key()));
+                needs_scripts |= !skip_script_verify && proof.is_none();
                 prepared.push((offset + 1, tx, verifier, proof));
             }
-            drop(cache);
         }
 
-        let verified_transactions = if all_cached || prepared.len() <= 1 {
-            prepared
-                .into_iter()
-                .map(|(index, tx, verifier, proof)| {
-                    self.verify_prepared(
-                        index,
-                        tx,
-                        verifier,
-                        proof,
-                        skip_script_verify,
-                        rfc0044_active,
-                    )
-                })
-                .collect::<Result<Vec<(Completed, Option<ScriptVerificationProof>)>, Error>>()?
-        } else {
+        let verify = |(index, tx, verifier, proof)| {
+            self.verify_prepared(
+                index,
+                tx,
+                verifier,
+                proof,
+                skip_script_verify,
+                rfc0044_active,
+            )
+        };
+        let verified_transactions = if needs_scripts && prepared.len() > 1 {
+            let _guard = parallel_guard();
             prepared
                 .into_par_iter()
-                .map(|(index, tx, verifier, proof)| {
-                    self.verify_prepared(
-                        index,
-                        tx,
-                        verifier,
-                        proof,
-                        skip_script_verify,
-                        rfc0044_active,
-                    )
-                })
-                .collect::<Result<Vec<(Completed, Option<ScriptVerificationProof>)>, Error>>()?
+                .map(verify)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            prepared
+                .into_iter()
+                .map(verify)
+                .collect::<Result<Vec<_>, _>>()?
         };
 
         let sum: Cycle = verified_transactions
@@ -703,6 +684,18 @@ impl<'a, CS: ChainStore + VersionbitsIndexer + 'static, MS: MMRStore<HeaderDiges
         resolved: &'a [Arc<ResolvedTransaction>],
         block: &'a BlockView,
     ) -> Result<(Cycle, Vec<Completed>), Error> {
+        self.verify_with_parallel_script_guard(resolved, block, || ())
+    }
+
+    /// Verify the block, holding a caller-supplied guard only while running
+    /// parallel transaction verification. Serial checks and cache hits require
+    /// no guard. The guard is released on both success and error.
+    pub fn verify_with_parallel_script_guard<G>(
+        &'a self,
+        resolved: &'a [Arc<ResolvedTransaction>],
+        block: &'a BlockView,
+        parallel_guard: impl FnOnce() -> G,
+    ) -> Result<(Cycle, Vec<Completed>), Error> {
         let parent_hash = block.data().header().raw().parent_hash();
         let header = block.header();
         let parent = self
@@ -751,15 +744,14 @@ impl<'a, CS: ChainStore + VersionbitsIndexer + 'static, MS: MMRStore<HeaderDiges
                 .verify(block)?;
         }
 
-        let ret = BlockTxsVerifier::new(
+        BlockTxsVerifier::new(
             self.context.clone(),
             header,
             self.handle,
             &self.txs_verify_cache,
             &parent,
         )
-        .verify(resolved, self.switch.disable_script())?;
-        Ok(ret)
+        .verify(resolved, self.switch.disable_script(), parallel_guard)
     }
 }
 
@@ -900,14 +892,42 @@ mod cache_tests {
                 ScriptVerificationOutcome::Reused(verified[1].0),
             ]
         );
+        let pauses = std::cell::RefCell::new(0);
+        let pause = || {
+            if *pauses.borrow() == 0 {
+                assert!(
+                    cache.try_write().is_ok(),
+                    "proof lookup must finish before the pause"
+                );
+            }
+            let mut guard = pauses.borrow_mut();
+            *guard += 1;
+            guard
+        };
         let expected = vec![verified[1].1, verified[2].1, verified[1].1];
         assert_eq!(
-            verifier.verify(&resolved, false).unwrap(),
+            verifier.verify(&resolved, false, pause).unwrap(),
             (
                 expected.iter().map(|entry| entry.cycles).sum::<Cycle>(),
                 expected,
             )
         );
+
+        assert_eq!(*pauses.borrow(), 1);
+
+        let warm = [
+            Arc::clone(&resolved[0]),
+            Arc::clone(&resolved[1]),
+            Arc::clone(&resolved[3]),
+        ];
+        verifier.verify(&warm, false, pause).unwrap();
+        verifier.verify(&resolved, true, pause).unwrap();
+        let single = [
+            Arc::clone(&resolved[0]),
+            transaction(3, capacity_bytes!(900)),
+        ];
+        verifier.verify(&single, false, pause).unwrap();
+        assert_eq!(*pauses.borrow(), 1);
 
         let invalid = [
             Arc::clone(&resolved[0]),
@@ -916,7 +936,7 @@ mod cache_tests {
             Arc::clone(&resolved[3]),
         ];
         ckb_error::assert_error_eq!(
-            verifier.verify(&invalid, false).unwrap_err(),
+            verifier.verify(&invalid, false, pause).unwrap_err(),
             BlockTransactionsError {
                 index: 2,
                 error: TransactionError::OutputsSumOverflow {
@@ -926,6 +946,11 @@ mod cache_tests {
                 .into(),
             }
         );
-        assert_eq!(verifier.verify(&resolved[..1], false).unwrap(), (0, vec![]));
+        assert_eq!(*pauses.borrow(), 2, "parallel failure releases the guard");
+        assert_eq!(
+            verifier.verify(&resolved[..1], false, pause).unwrap(),
+            (0, vec![])
+        );
+        assert_eq!(*pauses.borrow(), 2);
     }
 }
