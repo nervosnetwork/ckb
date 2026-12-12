@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.4](https://github.com/nervosnetwork/ckb/compare/ckb-sync-v1.3.3...ckb-sync-v1.3.4) - 2026-12-12
+
+### Changed
+
+- *(sync)* avoid intermediate relay response vectors (#5432) (by @nkysg)
+- *(sync)* simplify transaction request queue handling (#5421) (by @nkysg)
+
+### Fixed
+
+- *(sync)* refresh first transaction request time and atomically throttle GetHeaders (#5428) (by @nkysg)
+- *(sync)* stop block downloader when queue closes (#5429) (by @nkysg)
+- *(sync)* make relayer mock context thread-safe (#5424) (by @nkysg)
+
+### Contributors
+
+- @nkysg
+
 ## [1.3.3](https://github.com/nervosnetwork/ckb/compare/ckb-sync-v1.3.2...ckb-sync-v1.3.3) - 2026-09-28
 
 ### Changed
