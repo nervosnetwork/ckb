@@ -191,18 +191,19 @@ evicting incumbents.
 
 [Eviction](../../src/authority/eviction.rs) maintains one global ascending
 `BTreeSet<EvictionRank>` lower-bound index (`AuthorityState::eviction_bounds`).
-Each key holds the current proposal status, own fee rate, descendant count
-of one, arrival and hash. Attach and detach use the current snapshot.
-`apply_lifecycle` moves changed keys together with the gap and proposed counts,
-using proposal deltas when available and comparing both views otherwise.
+Each key uses pending status, the owner's fee rate, one descendant (itself),
+arrival and hash. Neither proposal changes nor descendant changes require
+moving the key. The true status and surviving family can only raise this rank.
 
-`select_victims` scans in ascending order. A protected ancestor includes the
-candidate and surviving late descendants. A non-leaf can rank higher than its
-key, so the scan checks its bounded surviving family. A selectable leaf has
-its exact rank and wins immediately. Once the next key reaches the best rank,
-no remaining family can improve it. The index avoids rescanning lower-fee
-proposed owners for every pending victim. It does not bound the number of
-same-status families inspected.
+`select_victims` scans until the next lower bound reaches the best exact rank.
+A pending leaf attains its bound immediately. Protected ancestors include the
+candidate and surviving late descendants in their score.
+
+Within one admission, each new round starts at the first key that could still
+win. Removed owners, permanently over-budget families and owners in a higher
+proposal band than the candidate can be skipped across rounds. Other families
+must be reconsidered because removing a shared descendant can change their
+score. The cursor never survives the admission or its snapshot.
 
 ### Chunked pending priority ranks
 

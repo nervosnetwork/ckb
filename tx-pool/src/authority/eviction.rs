@@ -1,8 +1,8 @@
 //! Unified capacity eviction over `AuthorityState`'s global lower-bound index.
 //!
-//! The index stores the current proposal status and singleton rank. Descendants
-//! can only raise a rank. Once a bound reaches the best exact rank, no later
-//! owner can win. A leaf's bound is already exact.
+//! Index the cheapest possible rank (pending, no descendants). Changes to the
+//! proposal window need no index edits. At eviction, the current snapshot and
+//! each surviving family determine the exact rank.
 
 use super::{
     budget::Amount,
@@ -18,6 +18,7 @@ use ckb_types::{
     prelude::Unpack,
 };
 use std::collections::{HashMap, HashSet};
+use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 
 /// Smaller ranks are evicted first: pending before gap before proposed, then
@@ -41,12 +42,16 @@ pub(super) fn own_fee_rate(value: &Accepted) -> FeeRate {
 }
 
 impl EvictionRank {
-    pub(super) fn lower_bound(
-        value: &Accepted,
-        status: Status,
-        arrival: u64,
-        hash: [u8; 32],
-    ) -> Self {
+    pub(super) fn lower_bound(owner: &Entry) -> Option<Self> {
+        Some(Self::singleton(
+            owner.accepted()?,
+            Status::Pending,
+            owner.arrival,
+            owner.hash_bytes(),
+        ))
+    }
+
+    fn singleton(value: &Accepted, status: Status, arrival: u64, hash: [u8; 32]) -> Self {
         Self {
             status,
             fee: own_fee_rate(value),
@@ -78,7 +83,22 @@ impl EvictionRank {
         arrival: u64,
         hash: &Byte32,
     ) -> Self {
-        Self::lower_bound(value, status, arrival, hash.unpack()).with_descendants(descendants)
+        Self::singleton(value, status, arrival, hash.unpack()).with_descendants(descendants)
+    }
+
+    fn in_view(self, state: &AuthorityState) -> Result<Self, Error> {
+        if state.gap_count == 0 && state.proposed_count == 0 {
+            return Ok(self);
+        }
+        let owner = state
+            .owners
+            .get(&self.hash)
+            .ok_or(Error::Fault("eviction bound missing owner"))?;
+        let status = owner
+            .accepted()
+            .ok_or(Error::Stale)?
+            .status(&state.snapshot);
+        Ok(Self { status, ..self })
     }
 
     fn with_descendants(self, descendants: Aggregate) -> Self {
@@ -217,19 +237,32 @@ pub(super) fn select_victims(
         Family(Vec<[u8; 32]>),
     }
 
+    let mut first_possible = None;
     while excess != Amount::default() {
         let mut winner = candidate_rank;
         let mut selected: Option<SelectedVictim> = None;
         let remaining_budget = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(removed.len());
 
-        for bound in &state.eviction_bounds {
-            if bound >= &winner {
+        let start = first_possible.take().map_or(Unbounded, Included);
+        for key in state.eviction_bounds.range((start, Unbounded)) {
+            if *key >= winner {
                 break;
             }
-            if bound.hash == candidate_hash
-                || removed.contains(&bound.hash)
-                || skipped.contains(&bound.hash)
+            if key.hash == candidate_hash
+                || removed.contains(&key.hash)
+                || skipped.contains(&key.hash)
             {
+                continue;
+            }
+            let bound = key.in_view(state)?;
+            if bound.status > candidate_rank.status {
+                continue;
+            }
+            // The snapshot and the candidate's status are fixed for this admission.
+            // Only the prefix above stays ineligible. A surviving family or a
+            // provisional winner can change after each removal.
+            first_possible.get_or_insert(key);
+            if bound >= winner {
                 continue;
             }
             if let Some(&total) = protected_totals.get(&bound.hash) {
@@ -250,7 +283,13 @@ pub(super) fn select_victims(
                     continue;
                 }
                 selected = Some(SelectedVictim::Leaf(bound.hash));
-                break;
+                // A pending leaf attains its indexed lower bound. Gap and
+                // proposed leaves can still lose to a later pending owner.
+                if bound.status == Status::Pending {
+                    break;
+                }
+                winner = bound;
+                continue;
             }
 
             let live_agg = state.descendant_aggregate(&bound.hash)?;

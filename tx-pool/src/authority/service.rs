@@ -422,13 +422,12 @@ impl Pool {
         let mut expected_gap = 0usize;
         let mut expected_proposed = 0usize;
         for entry in &accepted_entries {
-            let value = entry.accepted().unwrap();
-            let status = value.status(&state.snapshot);
-            let bound = EvictionRank::lower_bound(value, status, entry.arrival, entry.hash_bytes());
+            let bound = EvictionRank::lower_bound(entry).expect("accepted owner has bound");
             assert!(
                 state.eviction_bounds.contains(&bound),
                 "eviction_bounds missing accepted owner"
             );
+            let status = entry.accepted().unwrap().status(&state.snapshot);
             expected_gap += usize::from(status == Status::Gap);
             expected_proposed += usize::from(status == Status::Proposed);
         }

@@ -56,8 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and reconciliation) and `BlockScriptVerificationPause` (pausing local RPC VM
   execution only during parallel verification of a block with missing proofs).
   The verifier reuses its proof lookup to decide when to pause.
-- Track proposal status in the eviction index and order bounded recovery
-  candidates outside the pool write lock.
+- Skip ineligible prefixes across capacity eviction rounds and order bounded
+  recovery candidates outside the pool write lock.
 - Transaction notifications now omit events immediately when a bounded service
   or subscriber channel is full, instead of retaining a send task for up to the
   configured timeout. `notify_tx_timeout` remains accepted and is ignored.

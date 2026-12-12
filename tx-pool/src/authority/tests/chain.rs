@@ -700,6 +700,12 @@ fn reorg_publishes_proposals_only_for_owners_that_stay_accepted() {
 
 #[test]
 fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
+    use crate::authority::{budget::Amount, eviction};
+    use std::collections::HashMap;
+
+    let scratch = store();
+    let candidate = accept(&scratch, output_tx(5112), 100_000, 1, Status::Proposed);
+    let candidate = scratch.point(&candidate).1.unwrap();
     let store = store();
     let hash = accept(&store, output_tx(5110), 1, 1, Status::Pending);
     let old = store.point(&hash).1.unwrap();
@@ -707,6 +713,7 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
     value.forced_status = None;
     let owner = replace(&store, old, Phase::Accepted(value));
     let id = owner.proposal();
+    let gap = accept(&store, output_tx(5113), 100, 1, Status::Gap);
     let pending = accept(&store, output_tx(5111), 10_000, 1, Status::Pending);
     let block = BlockBuilder::default().transaction(tx(0)).build();
     for (before, after, incremental) in [
@@ -736,23 +743,32 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
                 Ok(())
             })
             .unwrap();
-        let state = store.state_read();
-        let bounds = &state.eviction_bounds;
-        assert_eq!(bounds.len(), 2);
-        let first = if after == Status::Pending {
-            &hash
-        } else {
-            &pending
+        // The cheapest owner must be reconsidered after the pending
+        // owner wins, even in a round where it starts out proposed.
+        let order = match after {
+            Status::Pending => [&hash, &pending, &gap],
+            Status::Gap => [&pending, &hash, &gap],
+            Status::Proposed => [&pending, &gap, &hash],
         };
-        assert_eq!(bounds.first().unwrap().hash, hash_key(first));
-        assert_eq!(
-            bounds
-                .iter()
-                .find(|key| key.hash == owner.hash_bytes())
-                .unwrap()
-                .status,
-            after
-        );
+        let mut expected = HashSet::new();
+        for victim in order {
+            expected.insert(hash_key(victim));
+            let mut removed = HashSet::new();
+            eviction::select_victims(
+                &store.state_read(),
+                &candidate,
+                &HashSet::from([candidate.hash_bytes()]),
+                &HashMap::new(),
+                &HashSet::new(),
+                &mut removed,
+                Amount {
+                    items: expected.len(),
+                    ..Amount::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(removed, expected);
+        }
     }
 }
 

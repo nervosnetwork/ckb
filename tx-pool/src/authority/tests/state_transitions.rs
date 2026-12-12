@@ -278,7 +278,6 @@ fn add(total: &mut Amount, amount: Amount) {
 }
 
 fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
-    let snapshot = store.snapshot().1;
     let mut usage = OwnerUsage::default();
     let mut owners: BTreeMap<[u8; 32], Arc<Entry>> = BTreeMap::new();
     let mut proposals: BTreeMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]> = BTreeMap::new();
@@ -308,7 +307,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
                 | (Phase::Replaced(RecoveryTriggers::BlockedDependencies(_)), Shape::HistoryAll)
                 | (Phase::Replaced(RecoveryTriggers::RetryInputs(_)), Shape::HistoryAny) => true,
                 (Phase::Accepted(accepted), shape) => {
-                    let status = accepted.status(&snapshot);
+                    let status = accepted.status(&store.snapshot().1);
                     matches!(
                         (shape, status),
                         (Shape::Pending, Status::Pending)
@@ -330,13 +329,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         if expected.shape.accepted() {
             add(&mut usage.accepted, amount);
             accepted_times.insert((expected.timestamp, hash));
-            let accepted = expected.owner.accepted().unwrap();
-            eviction_bounds.insert(EvictionRank::lower_bound(
-                accepted,
-                accepted.status(&snapshot),
-                expected.owner.arrival,
-                hash,
-            ));
+            eviction_bounds.insert(EvictionRank::lower_bound(&expected.owner).unwrap());
         } else {
             add(&mut usage.pipeline, amount);
             if expected.shape.history() {
