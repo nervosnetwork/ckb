@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.4](https://github.com/nervosnetwork/ckb/compare/ckb-chain-spec-v1.1.3...ckb-chain-spec-v1.1.4) - 2026-12-12
+
+### Fixed
+
+- *(deps)* resolve RustSec advisories and sync audit config (#5416) (by @eval-exec)
+
+### Contributors
+
+- @eval-exec
+
 ## [1.1.3](https://github.com/nervosnetwork/ckb/compare/ckb-chain-spec-v1.1.2...ckb-chain-spec-v1.1.3) - 2026-09-28
 
 ### Fixed

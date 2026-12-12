@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-bin-v1.2.0...ckb-bin-v1.2.1) - 2026-12-12
+
+### Fixed
+
+- *(cli)* parse assume-valid targets without unchecked slicing (#5413) (by @chenyukang)
+
+### Contributors
+
+- @chenyukang
+
 ## [1.2.0](https://github.com/nervosnetwork/ckb/compare/ckb-bin-v1.1.1...ckb-bin-v1.2.0) - 2026-07-28
 
 ### Added
