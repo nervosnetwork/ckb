@@ -12,7 +12,7 @@ rust-version = "1.95.0"
 [dependencies]
 thiserror.workspace = true
 serde = { workspace = true, features = ["derive"] }
-faster-hex.workspace = true
+faster-hex = { workspace = true, features = ["serde"] }
 schemars.workspace = true
 
 
