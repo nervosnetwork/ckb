@@ -6,7 +6,7 @@
 
 use super::{
     budget::{Amount, Limits, compute_accepted_base_amount},
-    eviction::{self, EvictionRank},
+    eviction::{self, EvictionKey},
     ingress,
     jobs::Verified,
     model::{Accepted, Entry, Error, OutPointKey, Phase, RecoveryTriggers, Source, hash_key},
@@ -568,7 +568,7 @@ impl AdmissionOptions {
 }
 
 struct PreparedAdmission {
-    first_pending: Option<EvictionRank>,
+    first_pending: Option<EvictionKey>,
     admitted: Arc<Entry>,
     candidate_ancestors: HashSet<[u8; 32]>,
     replaced: HashSet<[u8; 32]>,
@@ -943,15 +943,7 @@ fn plan_multi_edit_admission(
             let reason = if replaced.contains(hash) {
                 Reject::RBFRejected(format!("replaced by tx {}", admitted.hash()))
             } else {
-                let rank = EvictionRank::for_entry(
-                    &old,
-                    Aggregate::one(accepted(&old)?),
-                    &state.snapshot,
-                )?;
-                Reject::Full(format!(
-                    "the fee_rate for this transaction is: {}",
-                    rank.fee
-                ))
+                eviction::capacity_rejection(accepted(&old)?)
             };
             effects.push(Effect::removed(&old, reason, Some(old_snapshot))?);
         }

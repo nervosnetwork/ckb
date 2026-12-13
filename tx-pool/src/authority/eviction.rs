@@ -1,8 +1,7 @@
 //! Unified capacity eviction over `AuthorityState`'s global lower-bound index.
 //!
-//! Index the cheapest possible rank (pending, no descendants). Changes to the
-//! proposal window need no index edits. At eviction, the current snapshot and
-//! each surviving family determine the exact rank.
+//! The index stores only the owner's fee rate and tie-breakers. The proposal
+//! window and surviving descendants determine its rank at eviction time.
 
 use super::{
     budget::Amount,
@@ -11,7 +10,6 @@ use super::{
     state::{AuthorityState, FastHashMap},
 };
 use crate::{constants::MAX_POOL_MUTATION_CANDIDATES, error::Reject};
-use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{FeeRate, tx_pool::get_transaction_weight},
     packed::Byte32,
@@ -20,6 +18,46 @@ use ckb_types::{
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
+
+/// The stable part of the order. At any fixed status a leaf has this rank
+/// relative to other leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct EvictionKey {
+    fee: FeeRate,
+    arrival: u64,
+    pub(super) hash: [u8; 32],
+}
+
+impl EvictionKey {
+    pub(super) fn new(value: &Accepted, arrival: u64, hash: [u8; 32]) -> Self {
+        Self {
+            fee: own_fee_rate(value),
+            arrival,
+            hash,
+        }
+    }
+
+    fn at_status(self, status: Status) -> EvictionRank {
+        EvictionRank {
+            status,
+            fee: self.fee,
+            descendants: 1,
+            arrival: self.arrival,
+            hash: self.hash,
+        }
+    }
+
+    fn in_view(self, state: &AuthorityState) -> Result<EvictionRank, Error> {
+        let owner = state
+            .owner(&self.hash)
+            .ok_or(Error::Fault("eviction bound missing owner"))?;
+        let status = owner
+            .accepted()
+            .ok_or(Error::Stale)?
+            .status(&state.snapshot);
+        Ok(self.at_status(status))
+    }
+}
 
 /// Smaller ranks are evicted first: pending before gap before proposed, then
 /// lower fee rate, fewer descendants, earlier arrival and smaller hash.
@@ -34,48 +72,7 @@ pub(super) struct EvictionRank {
     pub(super) hash: [u8; 32],
 }
 
-pub(super) fn own_fee_rate(value: &Accepted) -> FeeRate {
-    FeeRate::calculate(
-        value.fee,
-        get_transaction_weight(value.size, value.scripts.cycles()),
-    )
-}
-
 impl EvictionRank {
-    pub(super) fn lower_bound(owner: &Entry) -> Option<Self> {
-        Some(Self::singleton(
-            owner.accepted()?,
-            Status::Pending,
-            owner.arrival,
-            owner.hash_bytes(),
-        ))
-    }
-
-    fn singleton(value: &Accepted, status: Status, arrival: u64, hash: [u8; 32]) -> Self {
-        Self {
-            status,
-            fee: own_fee_rate(value),
-            descendants: 1,
-            arrival,
-            hash,
-        }
-    }
-
-    pub(super) fn for_entry(
-        entry: &Entry,
-        descendants: Aggregate,
-        snapshot: &Snapshot,
-    ) -> Result<Self, Error> {
-        let value = entry.accepted().ok_or(Error::Stale)?;
-        Ok(Self::for_accepted(
-            value,
-            value.status(snapshot),
-            descendants,
-            entry.arrival,
-            entry.transaction.hash_ref(),
-        ))
-    }
-
     pub(super) fn for_accepted(
         value: &Accepted,
         status: Status,
@@ -83,19 +80,9 @@ impl EvictionRank {
         arrival: u64,
         hash: &Byte32,
     ) -> Self {
-        Self::singleton(value, status, arrival, hash.unpack()).with_descendants(descendants)
-    }
-
-    fn in_view(self, state: &AuthorityState) -> Result<Self, Error> {
-        let owner = state
-            .owners
-            .get(&self.hash)
-            .ok_or(Error::Fault("eviction bound missing owner"))?;
-        let status = owner
-            .accepted()
-            .ok_or(Error::Stale)?
-            .status(&state.snapshot);
-        Ok(Self { status, ..self })
+        EvictionKey::new(value, arrival, hash.unpack())
+            .at_status(status)
+            .with_descendants(descendants)
     }
 
     fn with_descendants(self, descendants: Aggregate) -> Self {
@@ -111,8 +98,7 @@ impl EvictionRank {
     }
 }
 
-/// The index is ordered as if every owner were pending. Raise that lower
-/// bound as each cheaper proposal status disappears from the virtual pool.
+/// The minimum advances as cheaper statuses leave the virtual pool.
 /// Proposed is already the last status, so its population is immaterial.
 struct RemainingStatuses {
     pending: usize,
@@ -155,11 +141,18 @@ impl RemainingStatuses {
     }
 }
 
-fn protected_eviction(candidate_rate: FeeRate) -> Error {
-    Reject::Full(format!(
-        "the fee_rate for this transaction is: {candidate_rate}"
-    ))
-    .into()
+pub(super) fn own_fee_rate(value: &Accepted) -> FeeRate {
+    FeeRate::calculate(
+        value.fee,
+        get_transaction_weight(value.size, value.scripts.cycles()),
+    )
+}
+
+/// Capacity refusals report the owner's own rate, even when its family
+/// determined the eviction order.
+pub(super) fn capacity_rejection(value: &Accepted) -> Reject {
+    let rate = own_fee_rate(value);
+    Reject::Full(format!("the fee_rate for this transaction is: {rate}"))
 }
 
 /// Select complete victim closures directly from `AuthorityState` until every
@@ -180,24 +173,22 @@ pub(super) fn select_victims(
     late_descendants: &HashSet<[u8; 32]>,
     removed: &mut HashSet<[u8; 32]>,
     mut excess: Amount,
-) -> Result<Option<EvictionRank>, Error> {
+) -> Result<Option<EvictionKey>, Error> {
     if excess == Amount::default() {
         return Ok(None);
     }
     let snapshot = state.snapshot.as_ref();
     let candidate_hash = candidate.hash_bytes();
     let candidate_accepted = candidate.accepted().ok_or(Error::Stale)?;
-    let candidate_bound = EvictionRank::singleton(
-        candidate_accepted,
-        candidate_accepted.status(snapshot),
-        candidate.arrival,
-        candidate_hash,
-    );
+    let candidate_status = candidate_accepted.status(snapshot);
+    let reject = || Error::from(capacity_rejection(candidate_accepted));
     let mut remaining = RemainingStatuses::new(state)?;
     // Replacements can only raise the minimum. Reject before building families.
-    if candidate_bound.status < remaining.minimum() {
-        return Err(protected_eviction(candidate_bound.fee));
+    if candidate_status < remaining.minimum() {
+        return Err(reject());
     }
+    let candidate_bound = EvictionKey::new(candidate_accepted, candidate.arrival, candidate_hash)
+        .at_status(candidate_status);
     let candidate_own = Aggregate::one(candidate_accepted);
 
     // Roots whose closure cannot fit in MAX_POOL_MUTATION_CANDIDATES stay
@@ -288,7 +279,7 @@ pub(super) fn select_victims(
         Family(Vec<[u8; 32]>),
     }
 
-    let seek_pending = !all_pending && candidate_rank.status == Status::Pending;
+    let seek_pending = !all_pending && candidate_status == Status::Pending;
     let mut first_pending = None;
     let mut first_possible = if seek_pending {
         state.pending_eviction_start.as_ref()
@@ -297,8 +288,8 @@ pub(super) fn select_victims(
     };
     while excess != Amount::default() {
         let min_status = remaining.minimum();
-        if candidate_rank.status < min_status {
-            return Err(protected_eviction(candidate_bound.fee));
+        if candidate_status < min_status {
+            return Err(reject());
         }
         let mut winner = candidate_rank;
         let mut selected: Option<SelectedVictim> = None;
@@ -306,10 +297,7 @@ pub(super) fn select_victims(
 
         let start = first_possible.take().map_or(Unbounded, Included);
         for key in state.eviction_bounds.range((start, Unbounded)) {
-            let lower = EvictionRank {
-                status: min_status,
-                ..*key
-            };
+            let lower = key.at_status(min_status);
             if lower >= winner {
                 break;
             }
@@ -328,7 +316,7 @@ pub(super) fn select_victims(
             } else {
                 key.in_view(state)?
             };
-            if bound.status > candidate_rank.status {
+            if bound.status > candidate_status {
                 continue;
             }
             if learn_start {
@@ -417,7 +405,7 @@ pub(super) fn select_victims(
         }
 
         let Some(victim) = selected else {
-            return Err(protected_eviction(candidate_bound.fee));
+            return Err(reject());
         };
         let mut late_changed = false;
         let mut mark_removed = |hash: [u8; 32]| -> Result<(), Error> {

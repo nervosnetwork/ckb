@@ -724,11 +724,7 @@ fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
         // Equal fees and sizes order these keys by arrival.
         let gap = accept(&pool, output_tx(5121), 100, 1, Status::Gap);
         let initial_pending = accept(&pool, output_tx(5122), 100, 1, Status::Pending);
-        let start = || {
-            pool.state_read()
-                .pending_eviction_start
-                .map(|rank| rank.hash)
-        };
+        let start = || pool.state_read().pending_eviction_start.map(|key| key.hash);
         let candidate = entry(&pool, output_tx(5123), Source::Local);
         assert!(
             preview_admission(&pool, &candidate, 200, 1, Status::Pending, &config)

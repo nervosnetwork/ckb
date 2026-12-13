@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::authority::{
-    eviction::{self, EvictionRank, own_fee_rate},
+    eviction::{self, EvictionKey, EvictionRank, own_fee_rate},
     model::{Phase, Status, hash_key},
     tests::common::{self, accept, delete, replace, spend, store},
 };
@@ -100,7 +100,14 @@ fn reference_trim(
                 acc.add(Aggregate::one(remaining[member].accepted().unwrap()))
                     .unwrap()
             });
-            let rank = EvictionRank::for_entry(entry, total, snapshot)?;
+            let value = accepted(entry)?;
+            let rank = EvictionRank::for_accepted(
+                value,
+                value.status(snapshot),
+                total,
+                entry.arrival,
+                hash,
+            );
             if best_rank.is_none_or(|best| rank < best) {
                 best_rank = Some(rank);
                 best_family = if protected { None } else { Some(family) };
@@ -265,7 +272,7 @@ fn eviction_accounts_for_replacements_and_exhausted_proposal_statuses() {
                 ..Amount::default()
             },
         )?;
-        Ok::<_, Error>((to_byte32_set(&removed), start.map(|rank| rank.hash)))
+        Ok::<_, Error>((to_byte32_set(&removed), start.map(|key| key.hash)))
     };
 
     // This admission excludes the cheapest pending owner, but the shared
@@ -436,40 +443,23 @@ fn eviction_bounds_follow_owner_edits_in_authority_state() {
     let pool = store();
     let low = ranked_member(&pool, 12_100, 10, &[]);
     let high = ranked_member(&pool, 12_101, 100, &[]);
-    assert_eq!(
+    let keys = || {
         pool.state_read()
             .eviction_bounds
             .iter()
             .copied()
-            .collect::<Vec<_>>(),
-        vec![
-            EvictionRank::lower_bound(&low).unwrap(),
-            EvictionRank::lower_bound(&high).unwrap(),
-        ]
-    );
+            .collect::<Vec<_>>()
+    };
+    let key = |entry: &Entry| {
+        EvictionKey::new(entry.accepted().unwrap(), entry.arrival, entry.hash_bytes())
+    };
+    assert_eq!(keys(), [key(&low), key(&high)]);
     let mut repriced = low.accepted().unwrap().clone();
     repriced.fee = Capacity::shannons(200);
-    let repriced = replace(&pool, Arc::clone(&low), Phase::Accepted(repriced));
-    assert_eq!(
-        pool.state_read()
-            .eviction_bounds
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![
-            EvictionRank::lower_bound(&high).unwrap(),
-            EvictionRank::lower_bound(&repriced).unwrap(),
-        ]
-    );
+    let repriced = replace(&pool, low, Phase::Accepted(repriced));
+    assert_eq!(keys(), [key(&high), key(&repriced)]);
     delete(&pool, high).unwrap();
-    assert_eq!(
-        pool.state_read()
-            .eviction_bounds
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![EvictionRank::lower_bound(&repriced).unwrap()]
-    );
+    assert_eq!(keys(), [key(&repriced)]);
 }
 
 fn rank_fixture() -> (Arc<Store>, [Byte32; 5], Arc<Entry>) {

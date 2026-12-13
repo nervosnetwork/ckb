@@ -4,7 +4,7 @@ use super::*;
 use crate::authority::{
     budget::{Amount, OwnerUsage, owner_amount},
     chain::ClearScope,
-    eviction::EvictionRank,
+    eviction::EvictionKey,
     model::{
         Accepted, Phase, Premises, RecoveryTriggers, RemoteOrigin, Source, Status, VerifiedScripts,
         hash_key,
@@ -290,7 +290,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
     let mut children: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut waiters: BTreeMap<OutPoint, BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut peers: BTreeMap<PeerIndex, BTreeSet<[u8; 32]>> = BTreeMap::new();
-    let mut eviction_bounds: BTreeSet<EvictionRank> = BTreeSet::new();
+    let mut eviction_bounds: BTreeSet<EvictionKey> = BTreeSet::new();
     let mut queued = [Vec::new(), Vec::new()];
     let mut gap = 0;
     let mut proposed = 0;
@@ -329,7 +329,11 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         if expected.shape.accepted() {
             add(&mut usage.accepted, amount);
             accepted_times.insert((expected.timestamp, hash));
-            eviction_bounds.insert(EvictionRank::lower_bound(&expected.owner).unwrap());
+            eviction_bounds.insert(EvictionKey::new(
+                expected.owner.accepted().unwrap(),
+                expected.owner.arrival,
+                hash,
+            ));
         } else {
             add(&mut usage.pipeline, amount);
             if expected.shape.history() {

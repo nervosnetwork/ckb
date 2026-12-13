@@ -7,7 +7,7 @@
 
 use super::{
     budget::{Account, AccountUsage, Amount, Limits},
-    eviction::EvictionRank,
+    eviction::EvictionKey,
     membership::Aggregate,
     model::{
         Entry, Error, OutPointKey, Phase, Premises, Status, hash_key, matches_weak, proposal_key,
@@ -218,7 +218,7 @@ pub(super) enum EditBatch {
     Many {
         edits: Vec<OwnerEdit>,
         /// Earliest pending key observed before the batch's removals.
-        first_pending: Option<EvictionRank>,
+        first_pending: Option<EvictionKey>,
     },
 }
 
@@ -270,10 +270,10 @@ pub(super) struct AuthorityState {
     pub(super) proposed_count: usize,
     pub(super) accepted_revision: u64,
     pub(super) accepted_removal_revision: u64,
-    pub(super) eviction_bounds: BTreeSet<EvictionRank>,
+    pub(super) eviction_bounds: BTreeSet<EvictionKey>,
     /// All lower keys are outside Pending in this view. Removing entries
     /// preserves that fact, even when the boundary itself is evicted.
-    pub(super) pending_eviction_start: Option<EvictionRank>,
+    pub(super) pending_eviction_start: Option<EvictionKey>,
     pub(super) pending_ranks: RankedPriorities,
     pub(super) rank_generation: u64,
     pub(super) committed: CommittedHashes,
@@ -780,9 +780,8 @@ impl AuthorityState {
                 if !preserved.timestamp {
                     self.accepted_times.remove(&(accepted.timestamp, hash));
                 }
-                if let Some(bound) = EvictionRank::lower_bound(old) {
-                    self.eviction_bounds.remove(&bound);
-                }
+                let key = EvictionKey::new(accepted, old.arrival, hash);
+                self.eviction_bounds.remove(&key);
                 for cell in &accepted.transaction.resolved_inputs {
                     clear_if_owner(
                         &mut self.spenders,
@@ -853,14 +852,13 @@ impl AuthorityState {
                 if !preserved.timestamp {
                     self.accepted_times.insert((accepted.timestamp, hash));
                 }
-                if let Some(bound) = EvictionRank::lower_bound(&new) {
-                    if status == Status::Pending
-                        && let Some(start) = &mut self.pending_eviction_start
-                    {
-                        *start = (*start).min(bound);
-                    }
-                    self.eviction_bounds.insert(bound);
+                let key = EvictionKey::new(accepted, new.arrival, hash);
+                if status == Status::Pending
+                    && let Some(start) = &mut self.pending_eviction_start
+                {
+                    *start = (*start).min(key);
                 }
+                self.eviction_bounds.insert(key);
                 for cell in &accepted.transaction.resolved_inputs {
                     self.spenders
                         .insert(OutPointKey::from_out_point(&cell.out_point), hash);

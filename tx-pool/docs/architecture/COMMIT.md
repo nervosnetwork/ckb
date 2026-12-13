@@ -190,10 +190,10 @@ evicting incumbents.
 ### Unified capacity eviction
 
 [Eviction](../../src/authority/eviction.rs) maintains one global ascending
-`BTreeSet<EvictionRank>` lower-bound index (`AuthorityState::eviction_bounds`).
-Each key uses pending status, the owner's fee rate, one descendant (itself),
-arrival and hash. Neither proposal changes nor descendant changes require
-moving the key. The true status and surviving family can only raise this rank.
+`BTreeSet<EvictionKey>` index (`AuthorityState::eviction_bounds`). A key
+stores only the owner's fee rate, arrival and hash. At a fixed status and
+descendant count, this is exactly the order of the corresponding ranks.
+Proposal changes and changes to descendants never move a key.
 
 `select_victims` scans until the next lower bound reaches the best exact rank.
 Protected ancestors include the candidate and surviving late descendants
@@ -212,9 +212,9 @@ family member once. A candidate below that status cannot evict anyone.
 A leaf at that status attains the bound, even after the last pending
 or gap owner has been removed. These counts never change the live view.
 
-Later rounds can also skip removed owners and families
-that cannot fit the mutation budget. These exclusions stay local to the
-admission. A surviving family can change rank when it loses a shared descendant.
+Later rounds can skip removed owners and families that cannot fit the
+mutation budget. These exclusions stay local to the admission. A surviving
+family can change rank when it loses a shared descendant.
 
 ### Chunked pending priority ranks
 

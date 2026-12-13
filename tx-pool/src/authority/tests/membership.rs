@@ -610,18 +610,22 @@ fn replacement_and_capacity_eviction_keep_distinct_rejection_reasons() {
         .effects()
         .iter()
         .filter_map(|effect| match effect.callback() {
-            Some(CallbackEvent::Reject(entry, reason)) => Some((entry.transaction.hash(), reason)),
+            Some(CallbackEvent::Reject(entry, reason)) => Some((entry, reason)),
             _ => None,
         })
         .collect();
     assert_eq!(rejections.len(), 2);
-    for (hash, reason) in rejections {
+    for (entry, reason) in rejections {
+        let hash = entry.transaction.hash();
         if hash == victim {
             assert!(matches!(reason, Reject::RBFRejected(message)
                 if message == &format!("replaced by tx {}", candidate.hash())));
         } else {
             assert_eq!(hash, unrelated);
-            assert!(matches!(reason, Reject::Full(_)));
+            let rate =
+                FeeRate::calculate(entry.fee, get_transaction_weight(entry.size, entry.cycles));
+            assert!(matches!(reason, Reject::Full(message)
+                if message == &format!("the fee_rate for this transaction is: {rate}")));
         }
     }
     assert_eq!(hashes(&store), BTreeSet::from([candidate.hash()]));

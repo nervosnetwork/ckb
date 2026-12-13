@@ -396,7 +396,7 @@ impl Pool {
 
     #[cfg(test)]
     pub(crate) fn assert_state_invariants_for_test(&self) {
-        use super::eviction::EvictionRank;
+        use super::eviction::EvictionKey;
         use super::model::Status;
         let state = self.store.state_read();
         assert_eq!(
@@ -422,12 +422,13 @@ impl Pool {
         let mut expected_gap = 0usize;
         let mut expected_proposed = 0usize;
         for entry in &accepted_entries {
-            let bound = EvictionRank::lower_bound(entry).expect("accepted owner has bound");
+            let accepted = entry.accepted().unwrap();
+            let bound = EvictionKey::new(accepted, entry.arrival, entry.hash_bytes());
             assert!(
                 state.eviction_bounds.contains(&bound),
                 "eviction_bounds missing accepted owner"
             );
-            let status = entry.accepted().unwrap().status(&state.snapshot);
+            let status = accepted.status(&state.snapshot);
             expected_gap += usize::from(status == Status::Gap);
             expected_proposed += usize::from(status == Status::Proposed);
         }
