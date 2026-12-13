@@ -772,22 +772,22 @@ are not total shutdown bounds.
 that service generation, including if the block consumer later requests Resume.
 `service_started() == false` precedes complete joins.
 
-[RequestGate](../../src/service/gate.rs) enforces bounded concurrency (512
-ordinary permits and 16 reserved-read permits), startup readiness waiting, and
+[RequestGate](../../src/service/gate.rs) bounds ordinary requests (512),
+external reads (16) and callback reads (16). It handles startup readiness and
 graceful shutdown draining directly on caller tasks without intermediate
 `Message` channels or dedicated `RequestWorker` OS threads. Before startup
-replay finishes, nested publisher callbacks proceed immediately on the reserved
-read lane while external requests wait on `gate.wait_ready(false)`. Every direct
+replay finishes, nested publisher reads use the callback lane while external
+requests wait on `gate.wait_ready(false)`. Every direct
 request runs inside unwind containment (`catch_unwind`), so a handler panic
 records `HandlerUnwind`, faults the generation, closes `RequestGate` and cancels
 the service signal. Dropping an unstarted builder closes `RequestGate` through
 `PrestartGate`. During normal shutdown, the builder closes `RequestGate`,
 cancels the service signal, stops `Pool`, awaits both `gate.wait_drained()` and
 all `background` task joins, then closes and joins the publisher before saving
-persistence. A callback must return before its owning request permit and
-publisher can finish draining. If runtime shutdown cancels the publisher first,
-its completion guard cancels the same service signal before waiting for a
-borrowed callback.
+persistence. The publisher runs callbacks and waits for them to return.
+A submitter can borrow the publisher lease only to drain a callback-free
+in-memory prefix. If the dedicated thread cannot start, the fallback task
+signals cancellation before reclaiming the lease on an abnormal exit.
 
 Chain updates remain reliable during normal startup, before public readiness.
 The unstarted builder owns the capacity-one receiver: chain callers wait for

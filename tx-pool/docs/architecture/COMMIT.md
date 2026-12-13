@@ -196,17 +196,23 @@ arrival and hash. Neither proposal changes nor descendant changes require
 moving the key. The true status and surviving family can only raise this rank.
 
 `select_victims` scans until the next lower bound reaches the best exact rank.
-A pending leaf attains its bound immediately. Protected ancestors include the
-candidate and surviving late descendants in their score.
+Protected ancestors include the candidate and surviving late descendants
+in their score.
 
 A pending candidate cannot evict a gap or proposed owner. In a mixed view,
 the first pending key encountered proves that no earlier key is pending.
 The scan records this key before applying candidate-specific exclusions.
 Only a committed batch installs the inclusive lower bound. Deleting owners
 preserves it, inserting an earlier pending key lowers it, and replacing the
-chain view discards it. Gap and proposed candidates scan from the beginning.
+chain view discards it. Gap and proposed candidates start at the beginning.
 
-Within one admission, later rounds can also skip removed owners and families
+Within an admission the lowest remaining proposal status bounds every
+surviving rank. The scan accounts for replacements and each newly removed
+family member once. A candidate below that status cannot evict anyone.
+A leaf at that status attains the bound, even after the last pending
+or gap owner has been removed. These counts never change the live view.
+
+Later rounds can also skip removed owners and families
 that cannot fit the mutation budget. These exclusions stay local to the
 admission. A surviving family can change rank when it loses a shared descendant.
 

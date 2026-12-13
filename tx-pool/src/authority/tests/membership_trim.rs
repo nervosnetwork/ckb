@@ -240,6 +240,58 @@ fn select_victims_evicts_shared_family_and_skips_proposed_root() {
 }
 
 #[test]
+fn eviction_accounts_for_replacements_and_exhausted_proposal_statuses() {
+    use Status::{Gap, Pending, Proposed};
+
+    let pool = store();
+    let proposed = accept(&pool, common::output_tx(10650), 1, 1, Proposed);
+    let gap = accept(&pool, common::output_tx(10651), 10, 1, Gap);
+    let pending = accept(&pool, common::output_tx(10652), 100, 1, Pending);
+    let later = accept(&pool, common::output_tx(10653), 200, 1, Pending);
+    let select = |status, count, replaced: &[&Byte32]| {
+        let scratch = store();
+        let hash = accept(&scratch, common::output_tx(10654), 1000, 1, status);
+        let candidate = scratch.point(&hash).1.unwrap();
+        let mut removed = replaced.iter().map(|h| hash_key(h)).collect();
+        let start = eviction::select_victims(
+            &pool.state_read(),
+            &candidate,
+            &HashSet::from([candidate.hash_bytes()]),
+            &HashMap::new(),
+            &HashSet::new(),
+            &mut removed,
+            Amount {
+                items: count,
+                ..Amount::default()
+            },
+        )?;
+        Ok::<_, Error>((to_byte32_set(&removed), start.map(|rank| rank.hash)))
+    };
+
+    // This admission excludes the cheapest pending owner, but the shared
+    // lower bound must still include it.
+    let (victims, start) = select(Pending, 1, &[&pending]).unwrap();
+    assert_eq!(victims, [pending.clone(), later.clone()].into());
+    assert_eq!(start, Some(hash_key(&pending)));
+    let (victims, _) = select(Proposed, 3, &[]).unwrap();
+    assert_eq!(
+        victims,
+        [pending.clone(), later.clone(), gap.clone()].into()
+    );
+    assert!(matches!(
+        select(Gap, 2, &[&pending, &later]),
+        Err(Error::Rejected(Reject::Full(_)))
+    ));
+    assert!(matches!(
+        select(Pending, 1, &[&pending, &later]),
+        Err(Error::Rejected(Reject::Full(_)))
+    ));
+    let (victims, _) = select(Proposed, 1, &[&pending, &later, &gap]).unwrap();
+    assert_eq!(victims, [pending, later, gap, proposed].into());
+    assert_eq!(pool.capture_accepted().owners.len(), 4);
+}
+
+#[test]
 fn select_victims_matches_reference_oracle_for_leaf_with_shared_ancestor() {
     let pool = store();
     let root = accept(&pool, common::output_tx(10640), 0, 1, Status::Pending);

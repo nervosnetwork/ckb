@@ -111,6 +111,50 @@ impl EvictionRank {
     }
 }
 
+/// The index is ordered as if every owner were pending. Raise that lower
+/// bound as each cheaper proposal status disappears from the virtual pool.
+/// Proposed is already the last status, so its population is immaterial.
+struct RemainingStatuses {
+    pending: usize,
+    gap: usize,
+}
+
+impl RemainingStatuses {
+    fn new(state: &AuthorityState) -> Result<Self, Error> {
+        let gap = state.gap_count;
+        let pending = state
+            .usage
+            .accepted
+            .items
+            .checked_sub(gap)
+            .and_then(|n| n.checked_sub(state.proposed_count))
+            .ok_or(Error::Fault("inconsistent proposal counts"))?;
+        Ok(Self { pending, gap })
+    }
+
+    fn minimum(&self) -> Status {
+        if self.pending > 0 {
+            Status::Pending
+        } else if self.gap > 0 {
+            Status::Gap
+        } else {
+            Status::Proposed
+        }
+    }
+
+    fn remove(&mut self, status: Status) -> Result<(), Error> {
+        let count = match status {
+            Status::Pending => &mut self.pending,
+            Status::Gap => &mut self.gap,
+            Status::Proposed => return Ok(()),
+        };
+        *count = count
+            .checked_sub(1)
+            .ok_or(Error::Fault("inconsistent proposal counts"))?;
+        Ok(())
+    }
+}
+
 fn protected_eviction(candidate_rate: FeeRate) -> Error {
     Reject::Full(format!(
         "the fee_rate for this transaction is: {candidate_rate}"
@@ -143,8 +187,18 @@ pub(super) fn select_victims(
     let snapshot = state.snapshot.as_ref();
     let candidate_hash = candidate.hash_bytes();
     let candidate_accepted = candidate.accepted().ok_or(Error::Stale)?;
+    let candidate_bound = EvictionRank::singleton(
+        candidate_accepted,
+        candidate_accepted.status(snapshot),
+        candidate.arrival,
+        candidate_hash,
+    );
+    let mut remaining = RemainingStatuses::new(state)?;
+    // Replacements can only raise the minimum. Reject before building families.
+    if candidate_bound.status < remaining.minimum() {
+        return Err(protected_eviction(candidate_bound.fee));
+    }
     let candidate_own = Aggregate::one(candidate_accepted);
-    let candidate_own_rate = own_fee_rate(candidate_accepted);
 
     // Roots whose closure cannot fit in MAX_POOL_MUTATION_CANDIDATES stay
     // unaffordable across later rounds: evicting a descendant moves it into
@@ -169,7 +223,7 @@ pub(super) fn select_victims(
             .iter()
             .filter(|hash| !removed.contains(*hash))
             .try_fold(candidate_own, add_owner)?;
-        EvictionRank::for_entry(candidate, total, snapshot)
+        Ok(candidate_bound.with_descendants(total))
     };
 
     let mut candidate_rank = compute_candidate_rank(removed)?;
@@ -178,55 +232,52 @@ pub(super) fn select_victims(
     // O(1) per eviction round without walking unbounded descendant subtrees.
     let mut protected_totals: FastHashMap<[u8; 32], Aggregate> =
         FastHashMap::with_capacity_and_hasher(candidate_ancestors.len(), Default::default());
-    if !candidate_ancestors.is_empty() {
-        for &anc in candidate_ancestors {
-            if anc == candidate_hash {
-                continue;
-            }
+    for &anc in candidate_ancestors {
+        if anc != candidate_hash {
             let total = state.descendant_aggregate(&anc)?.add(candidate_own)?;
             protected_totals.insert(anc, total);
         }
-        if !protected_totals.is_empty() {
-            if !removed.contains(&candidate_hash)
-                && let Some(prev_accepted) =
-                    state.owners.get(&candidate_hash).and_then(|e| e.accepted())
-            {
-                let prev_own = Aggregate::one(prev_accepted);
-                for anc in state.strict_ancestors(&candidate_hash) {
+    }
+
+    // RBF victims and any prior owner of this hash are absent from both
+    // the proposal counts and the protected ancestors' virtual families.
+    let all_pending = state.gap_count == 0 && state.proposed_count == 0;
+    if !all_pending || !protected_totals.is_empty() {
+        let previous = (!removed.contains(&candidate_hash)).then_some(&candidate_hash);
+        for hash in previous.into_iter().chain(removed.iter()) {
+            let Some(old) = state.owner(hash).and_then(|entry| entry.accepted()) else {
+                continue;
+            };
+            if !all_pending {
+                remaining.remove(old.status(snapshot))?;
+            }
+            if !protected_totals.is_empty() {
+                let own = Aggregate::one(old);
+                for anc in state.strict_ancestors(hash) {
                     if let Some(total) = protected_totals.get_mut(&anc) {
-                        *total = total.checked_sub(prev_own)?;
+                        *total = total.checked_sub(own)?;
                     }
                 }
             }
-            for victim in removed.iter() {
-                let Some(victim_accepted) = state.owners.get(victim).and_then(|e| e.accepted())
-                else {
-                    continue;
-                };
-                let victim_own = Aggregate::one(victim_accepted);
-                for anc in state.strict_ancestors(victim) {
-                    if let Some(total) = protected_totals.get_mut(&anc) {
-                        *total = total.checked_sub(victim_own)?;
-                    }
-                }
+        }
+    }
+    if !protected_totals.is_empty() {
+        for desc in late_descendants {
+            if removed.contains(desc) || *desc == candidate_hash {
+                continue;
             }
-            for desc in late_descendants {
-                if removed.contains(desc) || *desc == candidate_hash {
-                    continue;
-                }
-                let desc_own = Aggregate::one(
-                    state
-                        .owners
-                        .get(desc)
-                        .ok_or(Error::Stale)?
-                        .accepted()
-                        .ok_or(Error::Stale)?,
-                );
-                let old_anc = state.strict_ancestors(desc);
-                for (&anc, total) in &mut protected_totals {
-                    if anc != *desc && !old_anc.contains(&anc) {
-                        *total = total.add(desc_own)?;
-                    }
+            let desc_own = Aggregate::one(
+                state
+                    .owners
+                    .get(desc)
+                    .ok_or(Error::Stale)?
+                    .accepted()
+                    .ok_or(Error::Stale)?,
+            );
+            let old_anc = state.strict_ancestors(desc);
+            for (&anc, total) in &mut protected_totals {
+                if anc != *desc && !old_anc.contains(&anc) {
+                    *total = total.add(desc_own)?;
                 }
             }
         }
@@ -237,7 +288,6 @@ pub(super) fn select_victims(
         Family(Vec<[u8; 32]>),
     }
 
-    let all_pending = state.gap_count == 0 && state.proposed_count == 0;
     let seek_pending = !all_pending && candidate_rank.status == Status::Pending;
     let mut first_pending = None;
     let mut first_possible = if seek_pending {
@@ -246,33 +296,46 @@ pub(super) fn select_victims(
         None
     };
     while excess != Amount::default() {
+        let min_status = remaining.minimum();
+        if candidate_rank.status < min_status {
+            return Err(protected_eviction(candidate_bound.fee));
+        }
         let mut winner = candidate_rank;
         let mut selected: Option<SelectedVictim> = None;
         let remaining_budget = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(removed.len());
 
         let start = first_possible.take().map_or(Unbounded, Included);
         for key in state.eviction_bounds.range((start, Unbounded)) {
-            if *key >= winner {
+            let lower = EvictionRank {
+                status: min_status,
+                ..*key
+            };
+            if lower >= winner {
                 break;
             }
-            let bound = if all_pending {
-                *key
+            // An excluded owner can still define the next admission's start.
+            let learn_start = seek_pending && first_pending.is_none();
+            let excluded = || {
+                key.hash == candidate_hash
+                    || removed.contains(&key.hash)
+                    || skipped.contains(&key.hash)
+            };
+            if !learn_start && excluded() {
+                continue;
+            }
+            let bound = if all_pending || min_status == Status::Proposed {
+                lower
             } else {
                 key.in_view(state)?
             };
             if bound.status > candidate_rank.status {
                 continue;
             }
-            // Only proposal status is shared across admissions. Learn the
-            // boundary before excluding this candidate's virtual removals.
-            if seek_pending {
-                first_pending.get_or_insert(key);
-            }
-            if key.hash == candidate_hash
-                || removed.contains(&key.hash)
-                || skipped.contains(&key.hash)
-            {
-                continue;
+            if learn_start {
+                first_pending = Some(key);
+                if excluded() {
+                    continue;
+                }
             }
             // A surviving family's score can change after each removal.
             first_possible.get_or_insert(key);
@@ -297,9 +360,8 @@ pub(super) fn select_victims(
                     continue;
                 }
                 selected = Some(SelectedVictim::Leaf(bound.hash));
-                // A pending leaf attains its indexed lower bound. Gap and
-                // proposed leaves can still lose to a later pending owner.
-                if bound.status == Status::Pending {
+                // A leaf in the lowest remaining status attains its bound.
+                if bound.status == min_status {
                     break;
                 }
                 winner = bound;
@@ -355,7 +417,7 @@ pub(super) fn select_victims(
         }
 
         let Some(victim) = selected else {
-            return Err(protected_eviction(candidate_own_rate));
+            return Err(protected_eviction(candidate_bound.fee));
         };
         let mut late_changed = false;
         let mut mark_removed = |hash: [u8; 32]| -> Result<(), Error> {
@@ -368,6 +430,9 @@ pub(super) fn select_victims(
                 .ok_or(Error::Stale)?;
             excess = excess.positive_difference(entry.charge());
             if removed.insert(hash) {
+                if !all_pending && excess != Amount::default() {
+                    remaining.remove(entry.accepted().ok_or(Error::Stale)?.status(snapshot))?;
+                }
                 let is_late = late_descendants.contains(&hash);
                 if is_late {
                     late_changed = true;

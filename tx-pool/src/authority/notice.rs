@@ -1355,15 +1355,13 @@ impl Outbox {
         }
         impl Drop for Completion {
             fn drop(&mut self) {
-                // Runtime shutdown may drop the publisher before any request
-                // supervisor. Close their intake before joining a callback
-                // which can itself be waiting for a reserved read.
+                // The fallback task can be dropped before the service observes
+                // shutdown. Signal cancellation before waiting for the lease.
                 if !self.done {
                     self.signal.cancel();
                 }
-                // Cancellation cannot release the owner while a submitter is
-                // inside a callback. Once the lease returns, retire endpoints
-                // before the background task reports completion.
+                // A submitter may still be draining a callback-free prefix.
+                // Retire the endpoints only after it returns the lease.
                 let endpoints = if let Some(mut publisher) = self.outbox.publisher.try_lock() {
                     publisher.take()
                 } else {

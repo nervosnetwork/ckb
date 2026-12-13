@@ -723,26 +723,38 @@ fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
         replace(&pool, old, Phase::Accepted(value));
         // Equal fees and sizes order these keys by arrival.
         let gap = accept(&pool, output_tx(5121), 100, 1, Status::Gap);
-        accept(&pool, output_tx(5122), 100, 1, Status::Pending);
-        let high = accept(&pool, output_tx(5123), 200, 1, Status::Pending);
-        let live = || {
-            pool.capture_accepted()
-                .owners
-                .iter()
-                .map(|owner| owner.hash())
-                .collect::<HashSet<_>>()
+        let initial_pending = accept(&pool, output_tx(5122), 100, 1, Status::Pending);
+        let start = || {
+            pool.state_read()
+                .pending_eviction_start
+                .map(|rank| rank.hash)
         };
+        let candidate = entry(&pool, output_tx(5123), Source::Local);
+        assert!(
+            preview_admission(&pool, &candidate, 200, 1, Status::Pending, &config)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(start(), None);
+        let high = accept(&pool, output_tx(5123), 200, 1, Status::Pending);
+        assert_eq!(start(), Some(hash_key(&initial_pending)));
         assert_eq!(
-            live(),
-            HashSet::from([low.clone(), gap.clone(), high.clone()])
+            accepted_hashes(&pool),
+            [low.clone(), gap.clone(), high.clone()].into()
         );
 
         // An earlier key can enter without eviction after a vacancy opens.
         delete(&pool, pool.point(&high).1.unwrap()).unwrap();
-        accept(&pool, output_tx(5124), 5, 1, Status::Pending);
+        assert_eq!(start(), Some(hash_key(&initial_pending)));
+        let cheap = accept(&pool, output_tx(5124), 5, 1, Status::Pending);
+        assert_eq!(start(), Some(hash_key(&cheap)));
         let next = accept(&pool, output_tx(5125), 150, 1, Status::Pending);
-        assert_eq!(live(), HashSet::from([low.clone(), gap.clone(), next]));
+        assert_eq!(
+            accepted_hashes(&pool),
+            [low.clone(), gap.clone(), next.clone()].into()
+        );
         let last = accept(&pool, output_tx(5126), 250, 1, Status::Pending);
+        assert_eq!(start(), Some(hash_key(&next)));
 
         // Keep a gap owner so the new view still has mixed proposal states.
         let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
@@ -752,8 +764,10 @@ fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
             Ok(())
         })
         .unwrap();
+        assert_eq!(start(), None);
         let fresh = accept(&pool, output_tx(5127), 120, 1, Status::Pending);
-        assert_eq!(live(), HashSet::from([gap, last, fresh]));
+        assert_eq!(start(), Some(hash_key(&low)));
+        assert_eq!(accepted_hashes(&pool), [gap, last, fresh].into());
     }
 }
 

@@ -57,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   execution only during parallel verification of a block with missing proofs).
   The verifier reuses its proof lookup to decide when to pause.
 - Reuse the first eligible pending range across full-pool admissions in the
-  same chain view. Order bounded recovery candidates outside the pool write lock.
+  same chain view. Use the lowest remaining proposal status to stop eviction
+  scans early. Order bounded recovery candidates outside the pool write lock.
 - Transaction notifications now omit events immediately when a bounded service
   or subscriber channel is full, instead of retaining a send task for up to the
   configured timeout. `notify_tx_timeout` remains accepted and is ignored.
