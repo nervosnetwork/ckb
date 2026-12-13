@@ -12,7 +12,7 @@ use super::{
     model::{Accepted, Entry, Error, OutPointKey, Phase, RecoveryTriggers, Source, hash_key},
     notice::{Batch, Class, Effect},
     residency,
-    state::{AuthorityState, FastHashMap, FastHashSet, OwnerEdit},
+    state::{AuthorityState, EditBatch, FastHashMap, FastHashSet, OwnerEdit},
     store::Store,
 };
 use crate::{
@@ -568,6 +568,7 @@ impl AdmissionOptions {
 }
 
 struct PreparedAdmission {
+    first_pending: Option<EvictionRank>,
     admitted: Arc<Entry>,
     candidate_ancestors: HashSet<[u8; 32]>,
     replaced: HashSet<[u8; 32]>,
@@ -723,8 +724,9 @@ fn evaluate_admission(
 
     let excess =
         updated_usage(state.usage.accepted, released, added)?.positive_difference(limits.accepted);
+    let mut first_pending = None;
     if excess != Amount::default() {
-        eviction::select_victims(
+        first_pending = eviction::select_victims(
             state,
             &admitted,
             &candidate_ancestors,
@@ -745,6 +747,7 @@ fn evaluate_admission(
     let _ = (before, options);
 
     Ok(PreparedAdmission {
+        first_pending,
         admitted,
         candidate_ancestors,
         replaced,
@@ -883,8 +886,7 @@ fn collect_replacement_history(
 
 enum PlannedAdmission {
     Rejected(Reject),
-    Single(OwnerEdit, Vec<Effect>),
-    Multi(Vec<OwnerEdit>, Vec<Effect>),
+    Accepted(EditBatch, Vec<Effect>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -897,8 +899,9 @@ fn plan_multi_edit_admission(
     prepared: PreparedAdmission,
     config: &TxPoolConfig,
     options: AdmissionOptions,
-) -> Result<(Vec<OwnerEdit>, Vec<Effect>), Error> {
+) -> Result<PlannedAdmission, Error> {
     let PreparedAdmission {
+        first_pending,
         admitted,
         replaced,
         removed,
@@ -967,7 +970,13 @@ fn plan_multi_edit_admission(
     }
     effects.extend(candidate_effect);
     edits.push(candidate_edit);
-    Ok((edits, effects))
+    Ok(PlannedAdmission::Accepted(
+        EditBatch::Many {
+            edits,
+            first_pending,
+        },
+        effects,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1042,13 +1051,13 @@ fn plan_admission_transition(
     };
 
     if prepared.removed.is_empty() && prepared.late.is_empty() {
-        return Ok(PlannedAdmission::Single(
-            candidate_edit,
+        return Ok(PlannedAdmission::Accepted(
+            EditBatch::One(candidate_edit),
             candidate_effect.into_iter().collect(),
         ));
     }
 
-    let (edits, effects) = plan_multi_edit_admission(
+    plan_multi_edit_admission(
         state,
         limits,
         candidate_edit,
@@ -1057,8 +1066,7 @@ fn plan_admission_transition(
         prepared,
         config,
         options,
-    )?;
-    Ok(PlannedAdmission::Multi(edits, effects))
+    )
 }
 
 /// Admit a verified candidate (or preview admission with `options.dry_run`).
@@ -1096,30 +1104,29 @@ pub(super) fn commit_admission(
     let candidate_hash_b32 = candidate.hash();
     let compact_hash = compact_packed(&candidate_hash_b32);
 
+    let plan = |state: &AuthorityState, limits: &Limits, before| {
+        plan_admission_transition(
+            state,
+            limits,
+            candidate,
+            before,
+            verified,
+            accepted_rtx,
+            base_charge,
+            context_sensitive,
+            compact_hash,
+            config,
+            options,
+        )
+    };
     if options.dry_run {
         let reject = store.preview_with(|state, limits, now| {
             #[cfg(test)]
             store.run_preview_observer(&candidate_hash_b32);
-            match plan_admission_transition(
-                state,
-                limits,
-                candidate,
-                before,
-                verified,
-                accepted_rtx,
-                base_charge,
-                context_sensitive,
-                compact_hash,
-                config,
-                options,
-            )? {
+            match plan(state, limits, before)? {
                 PlannedAdmission::Rejected(reject) => Ok(Some(reject)),
-                PlannedAdmission::Single(edit, _) => {
-                    state.preflight_edits(std::slice::from_ref(&edit), limits, now, &[])?;
-                    Ok(None)
-                }
-                PlannedAdmission::Multi(edits, _) => {
-                    state.preflight_edits(&edits, limits, now, &[])?;
+                PlannedAdmission::Accepted(edits, _) => {
+                    state.preflight_edits(edits.as_slice(), limits, now, &[])?;
                     Ok(None)
                 }
             }
@@ -1132,19 +1139,7 @@ pub(super) fn commit_admission(
             .as_ref()
             .filter(|entry| Arc::ptr_eq(entry, candidate))
             .cloned();
-        match plan_admission_transition(
-            tx.state,
-            tx.limits,
-            candidate,
-            before,
-            verified,
-            accepted_rtx,
-            base_charge,
-            context_sensitive,
-            compact_hash,
-            config,
-            options,
-        )? {
+        match plan(tx.state, tx.limits, before)? {
             PlannedAdmission::Rejected(reject) => {
                 if options.emit_effects() {
                     ingress::commit_rejection_locked(
@@ -1157,12 +1152,8 @@ pub(super) fn commit_admission(
                 }
                 Ok(Some(reject))
             }
-            PlannedAdmission::Single(edit, effects) => {
-                tx.commit_single_with_ancestors(edit, effects, ingress::class(candidate.source))?;
-                Ok(None)
-            }
-            PlannedAdmission::Multi(edits, effects) => {
-                tx.commit_edits(edits, Vec::new(), effects, ingress::class(candidate.source))?;
+            PlannedAdmission::Accepted(edits, effects) => {
+                tx.commit_batch(edits, Vec::new(), effects, ingress::class(candidate.source))?;
                 Ok(None)
             }
         }

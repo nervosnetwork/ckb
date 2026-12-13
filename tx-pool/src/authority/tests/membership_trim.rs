@@ -322,7 +322,7 @@ fn select_victims_matches_reference_oracle_for_leaf_with_shared_ancestor() {
                     excess,
                 );
                 match (actual, expected) {
-                    (Ok(()), Ok(expected_victims)) => {
+                    (Ok(_), Ok(expected_victims)) => {
                         let actual_set = to_byte32_set(&actual_removed);
                         assert_eq!(actual_set, expected_victims, "fee={fee} count={count}");
                         assert!(actual_set.is_disjoint(&ancestors));

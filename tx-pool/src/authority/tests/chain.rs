@@ -699,6 +699,65 @@ fn reorg_publishes_proposals_only_for_owners_that_stay_accepted() {
 }
 
 #[test]
+fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
+    for incremental in [true, false] {
+        let config = config();
+        let low_tx = output_tx(5120);
+        let id = low_tx.proposal_short_id();
+        let block = BlockBuilder::default().transaction(tx(0)).build();
+        let initial = snapshot(
+            &chain_snapshot(),
+            &block,
+            HashSet::new(),
+            HashSet::from([id.clone()]),
+        );
+        let mut limits =
+            crate::authority::budget::Limits::new(&config, initial.consensus()).unwrap();
+        limits.accepted.items = 3;
+        let pool = Store::with_limits(initial, &config, limits).unwrap();
+
+        let low = accept(&pool, low_tx, 100, 1, Status::Proposed);
+        let old = pool.point(&low).1.unwrap();
+        let mut value = old.accepted().unwrap().clone();
+        value.forced_status = None;
+        replace(&pool, old, Phase::Accepted(value));
+        // Equal fees and sizes order these keys by arrival.
+        let gap = accept(&pool, output_tx(5121), 100, 1, Status::Gap);
+        accept(&pool, output_tx(5122), 100, 1, Status::Pending);
+        let high = accept(&pool, output_tx(5123), 200, 1, Status::Pending);
+        let live = || {
+            pool.capture_accepted()
+                .owners
+                .iter()
+                .map(|owner| owner.hash())
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(
+            live(),
+            HashSet::from([low.clone(), gap.clone(), high.clone()])
+        );
+
+        // An earlier key can enter without eviction after a vacancy opens.
+        delete(&pool, pool.point(&high).1.unwrap()).unwrap();
+        accept(&pool, output_tx(5124), 5, 1, Status::Pending);
+        let next = accept(&pool, output_tx(5125), 150, 1, Status::Pending);
+        assert_eq!(live(), HashSet::from([low.clone(), gap.clone(), next]));
+        let last = accept(&pool, output_tx(5126), 250, 1, Status::Pending);
+
+        // Keep a gap owner so the new view still has mixed proposal states.
+        let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
+        let changes = [(id, Status::Proposed, Status::Pending)];
+        pool.commit_reorg(|tx| {
+            tx.apply_lifecycle(after, incremental.then_some(&changes[..]), &[]);
+            Ok(())
+        })
+        .unwrap();
+        let fresh = accept(&pool, output_tx(5127), 120, 1, Status::Pending);
+        assert_eq!(live(), HashSet::from([gap, last, fresh]));
+    }
+}
+
+#[test]
 fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
     use crate::authority::{budget::Amount, eviction};
     use std::collections::HashMap;

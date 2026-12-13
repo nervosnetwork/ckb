@@ -199,11 +199,16 @@ moving the key. The true status and surviving family can only raise this rank.
 A pending leaf attains its bound immediately. Protected ancestors include the
 candidate and surviving late descendants in their score.
 
-Within one admission, each new round starts at the first key that could still
-win. Removed owners, permanently over-budget families and owners in a higher
-proposal band than the candidate can be skipped across rounds. Other families
-must be reconsidered because removing a shared descendant can change their
-score. The cursor never survives the admission or its snapshot.
+A pending candidate cannot evict a gap or proposed owner. In a mixed view,
+the first pending key encountered proves that no earlier key is pending.
+The scan records this key before applying candidate-specific exclusions.
+Only a committed batch installs the inclusive lower bound. Deleting owners
+preserves it, inserting an earlier pending key lowers it, and replacing the
+chain view discards it. Gap and proposed candidates scan from the beginning.
+
+Within one admission, later rounds can also skip removed owners and families
+that cannot fit the mutation budget. These exclusions stay local to the
+admission. A surviving family can change rank when it loses a shared descendant.
 
 ### Chunked pending priority ranks
 

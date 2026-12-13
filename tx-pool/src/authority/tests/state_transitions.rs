@@ -482,6 +482,15 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         state.eviction_bounds, eviction_bounds,
         "state oracle: eviction bounds"
     );
+    if let Some(start) = state.pending_eviction_start {
+        for key in eviction_bounds.range(..start) {
+            let owner = &owners[&key.hash];
+            assert_ne!(
+                owner.accepted().unwrap().status(&state.snapshot),
+                Status::Pending
+            );
+        }
+    }
     let empty_excluded = HashSet::new();
     let mut expected_descendants = BTreeMap::new();
     for (&hash, owner) in &owners {

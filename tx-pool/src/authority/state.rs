@@ -214,16 +214,19 @@ impl OwnerEdit {
 /// Stack-first batch of owner edits so common single-owner commits allocate
 /// zero `Vec<OwnerEdit>` heap memory.
 pub(super) enum EditBatch {
-    One(Option<OwnerEdit>),
-    Many(Vec<OwnerEdit>),
+    One(OwnerEdit),
+    Many {
+        edits: Vec<OwnerEdit>,
+        /// Earliest pending key observed before the batch's removals.
+        first_pending: Option<EvictionRank>,
+    },
 }
 
 impl EditBatch {
     pub(super) fn as_slice(&self) -> &[OwnerEdit] {
         match self {
-            Self::One(Some(edit)) => std::slice::from_ref(edit),
-            Self::One(None) => &[],
-            Self::Many(edits) => edits.as_slice(),
+            Self::One(edit) => std::slice::from_ref(edit),
+            Self::Many { edits, .. } => edits,
         }
     }
 
@@ -268,6 +271,9 @@ pub(super) struct AuthorityState {
     pub(super) accepted_revision: u64,
     pub(super) accepted_removal_revision: u64,
     pub(super) eviction_bounds: BTreeSet<EvictionRank>,
+    /// All lower keys are outside Pending in this view. Removing entries
+    /// preserves that fact, even when the boundary itself is evicted.
+    pub(super) pending_eviction_start: Option<EvictionRank>,
     pub(super) pending_ranks: RankedPriorities,
     pub(super) rank_generation: u64,
     pub(super) committed: CommittedHashes,
@@ -302,6 +308,7 @@ impl AuthorityState {
             accepted_revision: 0,
             accepted_removal_revision: 0,
             eviction_bounds: BTreeSet::new(),
+            pending_eviction_start: None,
             pending_ranks: RankedPriorities::invalid(),
             rank_generation: 0,
             committed: CommittedHashes::new(COMMITTED_HASH_CACHE_CAPACITY),
@@ -555,8 +562,18 @@ impl AuthorityState {
         let mut extra_affected: Vec<[u8; 32]> = Vec::new();
 
         let (one, many) = match edits {
-            EditBatch::One(edit) => (edit, Vec::new().into_iter()),
-            EditBatch::Many(edits) => (None, edits.into_iter()),
+            EditBatch::One(edit) => (Some(edit), Vec::new().into_iter()),
+            EditBatch::Many {
+                edits,
+                first_pending,
+            } => {
+                // Remember the pre-edit boundary first. Attaching a cheaper
+                // pending owner below will move it back in the same commit.
+                if let Some(start) = first_pending {
+                    self.pending_eviction_start = Some(start);
+                }
+                (None, edits.into_iter())
+            }
         };
         for OwnerEdit {
             hash,
@@ -837,6 +854,11 @@ impl AuthorityState {
                     self.accepted_times.insert((accepted.timestamp, hash));
                 }
                 if let Some(bound) = EvictionRank::lower_bound(&new) {
+                    if status == Status::Pending
+                        && let Some(start) = &mut self.pending_eviction_start
+                    {
+                        *start = (*start).min(bound);
+                    }
                     self.eviction_bounds.insert(bound);
                 }
                 for cell in &accepted.transaction.resolved_inputs {
@@ -904,6 +926,7 @@ impl AuthorityState {
         attached_blocks: &[Arc<BlockView>],
         outcome: &mut CommitOutcome,
     ) {
+        self.pending_eviction_start = None;
         if let Some(changes) = proposals {
             for (id, before, after) in changes {
                 let Some(owner) = self.proposal_owner(&id.unpack()) else {

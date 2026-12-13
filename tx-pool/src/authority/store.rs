@@ -209,7 +209,7 @@ impl Commit<'_> {
         Ok(())
     }
 
-    fn commit_batch(
+    pub(super) fn commit_batch(
         &mut self,
         edits: EditBatch,
         wake_keys: Vec<OutPointKey>,
@@ -233,7 +233,15 @@ impl Commit<'_> {
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        self.commit_batch(EditBatch::Many(edits), wake_keys, effects, class)
+        self.commit_batch(
+            EditBatch::Many {
+                edits,
+                first_pending: None,
+            },
+            wake_keys,
+            effects,
+            class,
+        )
     }
 
     pub(super) fn commit_single(
@@ -244,16 +252,12 @@ impl Commit<'_> {
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        self.commit_single_with_ancestors(OwnerEdit::new(hash, before, after), effects, class)
-    }
-
-    pub(super) fn commit_single_with_ancestors(
-        &mut self,
-        edit: OwnerEdit,
-        effects: Vec<Effect>,
-        class: Class,
-    ) -> Result<(), Error> {
-        self.commit_batch(EditBatch::One(Some(edit)), Vec::new(), effects, class)
+        self.commit_batch(
+            EditBatch::One(OwnerEdit::new(hash, before, after)),
+            Vec::new(),
+            effects,
+            class,
+        )
     }
 
     pub(super) fn commit_effects(

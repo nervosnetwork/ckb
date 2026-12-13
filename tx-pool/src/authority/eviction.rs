@@ -87,9 +87,6 @@ impl EvictionRank {
     }
 
     fn in_view(self, state: &AuthorityState) -> Result<Self, Error> {
-        if state.gap_count == 0 && state.proposed_count == 0 {
-            return Ok(self);
-        }
         let owner = state
             .owners
             .get(&self.hash)
@@ -128,6 +125,9 @@ fn protected_eviction(candidate_rate: FeeRate) -> Error {
 /// capacity-evicted victims. Protected ancestors (including `candidate`) are
 /// never bypassed to evict a higher-ranked transaction; if a protected ancestor
 /// has the lowest rank, admission is rejected with `Reject::Full`.
+///
+/// In a mixed view, a pending candidate also discovers a lower bound for
+/// future pending scans. Only the committed batch installs that bound.
 pub(super) fn select_victims(
     state: &AuthorityState,
     candidate: &Entry,
@@ -136,9 +136,9 @@ pub(super) fn select_victims(
     late_descendants: &HashSet<[u8; 32]>,
     removed: &mut HashSet<[u8; 32]>,
     mut excess: Amount,
-) -> Result<(), Error> {
+) -> Result<Option<EvictionRank>, Error> {
     if excess == Amount::default() {
-        return Ok(());
+        return Ok(None);
     }
     let snapshot = state.snapshot.as_ref();
     let candidate_hash = candidate.hash_bytes();
@@ -237,7 +237,14 @@ pub(super) fn select_victims(
         Family(Vec<[u8; 32]>),
     }
 
-    let mut first_possible = None;
+    let all_pending = state.gap_count == 0 && state.proposed_count == 0;
+    let seek_pending = !all_pending && candidate_rank.status == Status::Pending;
+    let mut first_pending = None;
+    let mut first_possible = if seek_pending {
+        state.pending_eviction_start.as_ref()
+    } else {
+        None
+    };
     while excess != Amount::default() {
         let mut winner = candidate_rank;
         let mut selected: Option<SelectedVictim> = None;
@@ -248,19 +255,26 @@ pub(super) fn select_victims(
             if *key >= winner {
                 break;
             }
+            let bound = if all_pending {
+                *key
+            } else {
+                key.in_view(state)?
+            };
+            if bound.status > candidate_rank.status {
+                continue;
+            }
+            // Only proposal status is shared across admissions. Learn the
+            // boundary before excluding this candidate's virtual removals.
+            if seek_pending {
+                first_pending.get_or_insert(key);
+            }
             if key.hash == candidate_hash
                 || removed.contains(&key.hash)
                 || skipped.contains(&key.hash)
             {
                 continue;
             }
-            let bound = key.in_view(state)?;
-            if bound.status > candidate_rank.status {
-                continue;
-            }
-            // The snapshot and the candidate's status are fixed for this admission.
-            // Only the prefix above stays ineligible. A surviving family or a
-            // provisional winner can change after each removal.
+            // A surviving family's score can change after each removal.
             first_possible.get_or_insert(key);
             if bound >= winner {
                 continue;
@@ -397,5 +411,5 @@ pub(super) fn select_victims(
         }
     }
 
-    Ok(())
+    Ok(first_pending.copied())
 }
