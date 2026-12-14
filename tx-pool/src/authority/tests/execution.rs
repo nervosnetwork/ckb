@@ -1039,9 +1039,15 @@ fn runtime_shutdown_joins_an_entered_public_request_callback() {
         callback_entered.recv_timeout(timeout).unwrap();
         ready.send(controller).unwrap();
         drop(runtime);
-        assert!(pool.upgrade().is_none());
+        assert!(matches!(
+            endpoint_released.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
         finished.send(()).unwrap();
+
+        // The external submitter can still own the pool while receiving its reply.
         let _response = submission.join().unwrap();
+        assert!(pool.upgrade().is_none());
     });
     let controller = controller.recv_timeout(timeout).unwrap();
     let deadline = Instant::now() + timeout;
@@ -1057,10 +1063,6 @@ fn runtime_shutdown_joins_an_entered_public_request_callback() {
     ));
     release.send(()).unwrap();
     completion.recv_timeout(timeout).unwrap();
-    assert!(matches!(
-        endpoint_released.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Disconnected)
-    ));
     owner.join().unwrap();
 }
 
