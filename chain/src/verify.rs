@@ -13,9 +13,7 @@ use ckb_store::{ChainStore, StoreTransaction, attach_block_cell, detach_block_ce
 use ckb_systemtime::unix_time_as_millis;
 use ckb_tx_pool::TxPoolController;
 use ckb_types::H256;
-use ckb_types::core::cell::{
-    BlockCellProvider, HeaderChecker, OverlayCellProvider, ResolvedTransaction, resolve_transaction,
-};
+use ckb_types::core::cell::{ResolvedTransaction, resolve_block_transactions};
 use ckb_types::core::{BlockExt, BlockNumber, BlockView, Cycle, HeaderView};
 use ckb_types::packed::Byte32;
 use ckb_types::utilities::merkle_mountain_range::ChainRootMMR;
@@ -25,7 +23,6 @@ use ckb_verification_traits::Switch;
 use dashmap::DashSet;
 use std::any::Any;
 use std::cmp;
-use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -708,7 +705,7 @@ impl ConsumeUnverifiedBlockProcessor {
             if !switch.disable_all() {
                 if found_error.is_none() {
                     let log_now = std::time::Instant::now();
-                    let resolved = self.resolve_block_transactions(&txn, b, &verify_context);
+                    let resolved = resolve_block_transactions(b, txn.as_ref(), &verify_context);
                     debug!(
                         "resolve_block_transactions {} cost: {:?}",
                         b.hash(),
@@ -797,25 +794,6 @@ impl ConsumeUnverifiedBlockProcessor {
             mmr.commit().map_err(|e| InternalErrorKind::MMR.other(e))?;
             Ok(())
         }
-    }
-
-    fn resolve_block_transactions<HC: HeaderChecker>(
-        &self,
-        txn: &StoreTransaction,
-        block: &BlockView,
-        verify_context: &HC,
-    ) -> Result<Vec<Arc<ResolvedTransaction>>, Error> {
-        let mut seen_inputs = HashSet::new();
-        let block_cp = BlockCellProvider::new(block)?;
-        let cell_provider = OverlayCellProvider::new(&block_cp, txn);
-        block
-            .transactions_iter()
-            .map(|tx| {
-                resolve_transaction(tx, &mut seen_inputs, &cell_provider, verify_context)
-                    .map(Arc::new)
-            })
-            .collect::<Result<_, _>>()
-            .map_err(Into::into)
     }
 
     fn insert_ok_ext(

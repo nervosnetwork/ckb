@@ -149,6 +149,12 @@ An empty background queue does not contend for compute capacity. Its worker
 still observes budget notifications, including accounting faults. Queued work
 which cannot acquire peer or active memory retains the existing capacity wait.
 
+The [block resolver](../../../util/types/src/core/cell.rs) checks transaction
+order against the whole block, then resolves cells against its outputs and a
+stable parent view. It checks prior spends before reusing a cell and keeps
+metadata-only reads separate from dependency groups that require data. Reads
+are shared only within that block. This reuse is independent of script proofs.
+
 The sole [block consumer](../../../chain/src/verify.rs) owns two scoped pauses:
 `VerificationPause` suspends background pool queue workers across a queued chain
 backlog (restoring on idle, shutdown or unwind), while keeping local RPC

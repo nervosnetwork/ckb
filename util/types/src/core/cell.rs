@@ -14,7 +14,7 @@ use ckb_occupied_capacity::Result as CapacityResult;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Resolved cell dependency.
 #[derive(Debug)]
@@ -679,12 +679,56 @@ fn resolve_dep_group<F: FnMut(&OutPoint, bool) -> Result<CellMeta, OutPointError
     Ok((dep_group_cell, resolved_deps))
 }
 
-/// Resolve all cell meta from db base on the transaction.
+/// Resolve a block in order against one stable view of the parent state.
+///
+/// The block overlay checks dependency order before any cell is read. A cell
+/// may be shared by many transactions, but an earlier spend always wins over
+/// a cached lookup. No lookup survives the block or crosses a fork.
+pub fn resolve_block_transactions<CP: CellProvider, HC: HeaderChecker>(
+    block: &BlockView,
+    parent: &CP,
+    header_checker: &HC,
+) -> Result<Vec<Arc<ResolvedTransaction>>, Error> {
+    let outputs = BlockCellProvider::new(block)?;
+    let provider = OverlayCellProvider::new(&outputs, parent);
+    let mut seen_inputs = HashSet::new();
+    let mut cells = HashMap::new();
+    let transactions = block.transactions_iter();
+    let mut resolved = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        // Bound reuse between transactions by the per-transaction dependency limit.
+        // Never clear mid-transaction, where repeated reads must agree.
+        if cells.len() > MAX_DEP_EXPANSION_LIMIT {
+            cells.clear();
+        }
+        let tx = resolve_with_cache(tx, &mut seen_inputs, &provider, header_checker, &mut cells)?;
+        resolved.push(Arc::new(tx));
+    }
+    Ok(resolved)
+}
+
+/// Resolve a single transaction, recording its inputs only on success.
 pub fn resolve_transaction<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
     transaction: TransactionView,
     seen_inputs: &mut HashSet<OutPoint, S>,
     cell_provider: &CP,
     header_checker: &HC,
+) -> Result<ResolvedTransaction, OutPointError> {
+    resolve_with_cache(
+        transaction,
+        seen_inputs,
+        cell_provider,
+        header_checker,
+        &mut HashMap::new(),
+    )
+}
+
+fn resolve_with_cache<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
+    transaction: TransactionView,
+    seen_inputs: &mut HashSet<OutPoint, S>,
+    cell_provider: &CP,
+    header_checker: &HC,
+    resolved_cells: &mut HashMap<(OutPoint, bool), CellMeta>,
 ) -> Result<ResolvedTransaction, OutPointError> {
     let (mut resolved_inputs, mut resolved_cell_deps, mut resolved_dep_groups) = (
         Vec::with_capacity(transaction.inputs().len()),
@@ -693,7 +737,6 @@ pub fn resolve_transaction<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
     );
     let mut current_inputs = HashSet::new();
 
-    let mut resolved_cells: HashMap<(OutPoint, bool), CellMeta> = HashMap::new();
     let mut resolve_cell =
         |out_point: &OutPoint, eager_load: bool| -> Result<CellMeta, OutPointError> {
             if seen_inputs.contains(out_point) {

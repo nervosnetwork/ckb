@@ -8,7 +8,7 @@ use crate::{
         TransactionInfo, TransactionView, capacity_bytes,
         cell::{
             BlockCellProvider, CellMeta, CellProvider, CellStatus, HeaderChecker,
-            resolve_transaction,
+            resolve_block_transactions, resolve_transaction,
         },
         error::OutPointError,
     },
@@ -364,6 +364,127 @@ fn block_cell_provider_only_indexes_transactions_with_both_cached_hashes() {
     assert_eq!(short.transactions_iter().len(), 1);
     let provider = BlockCellProvider::new(&short).unwrap();
     assert!(matches!(provider.cell(&point, false), CellStatus::Unknown));
+}
+
+#[test]
+fn block_resolution_shares_reads_but_rechecks_spends_and_headers() {
+    struct Parent {
+        cell: CellMeta,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl CellProvider for Parent {
+        fn cell(&self, point: &OutPoint, eager: bool) -> CellStatus {
+            assert_eq!(point, &self.cell.out_point);
+            assert!(!eager);
+            self.reads.set(self.reads.get() + 1);
+            CellStatus::Live(self.cell.clone())
+        }
+    }
+
+    let point = OutPoint::new(h256!("0x42").into(), 0);
+    let parent = Parent {
+        cell: generate_dummy_cell_meta_with_out_point(point.clone()),
+        reads: Default::default(),
+    };
+    let dep = CellDep::new_builder().out_point(point.clone()).build();
+    let read = TransactionBuilder::default().cell_dep(dep);
+    let spend = read.clone().input(CellInput::new(point.clone(), 0)).build();
+    let headers = BlockHeadersChecker::default();
+    let block = generate_block(vec![read.clone().build(), spend.clone()]);
+    let resolved = resolve_block_transactions(&block, &parent, &headers).unwrap();
+    assert_eq!(parent.reads.get(), 1);
+    let expected = std::slice::from_ref(&parent.cell);
+    assert_eq!(resolved[0].resolved_cell_deps, expected);
+    assert_eq!(resolved[1].resolved_inputs, expected);
+    assert_eq!(resolved[1].resolved_cell_deps, expected);
+
+    let missing = Byte32::zero();
+    let invalid = read.clone().header_dep(missing.clone()).build();
+    let block = generate_block(vec![read.clone().build(), invalid.clone()]);
+    assert_error_eq!(
+        resolve_block_transactions(&block, &parent, &headers).unwrap_err(),
+        OutPointError::InvalidHeader(missing),
+    );
+    let block = generate_block(vec![read.build(), spend, invalid]);
+    assert_error_eq!(
+        resolve_block_transactions(&block, &parent, &headers).unwrap_err(),
+        OutPointError::Dead(point),
+    );
+    assert_eq!(parent.reads.get(), 3);
+}
+
+#[test]
+fn block_resolution_remembers_spends_beyond_the_lookup_cache() {
+    let mut parent = CellMemoryDb::default();
+    let point = |index| OutPoint::new(h256!("0x42").into(), index);
+    let inputs = (0..4096).map(|index| {
+        let out_point = point(index);
+        let cell = generate_dummy_cell_meta_with_out_point(out_point.clone());
+        parent.cells.insert(out_point.clone(), Some(cell));
+        CellInput::new(out_point, 0)
+    });
+    let spend = TransactionBuilder::default().inputs(inputs).build();
+    let repeat = TransactionBuilder::default()
+        .input(CellInput::new(point(0), 0))
+        .build();
+    let block = generate_block(vec![spend, repeat]);
+    assert_error_eq!(
+        resolve_block_transactions(&block, &parent, &BlockHeadersChecker::default()).unwrap_err(),
+        OutPointError::Dead(point(0)),
+    );
+}
+
+#[test]
+fn block_resolution_distinguishes_code_and_group_reads_of_the_same_cell() {
+    let group = OutPoint::new(h256!("0x42").into(), 0);
+    let member = OutPoint::new(h256!("0x43").into(), 0);
+    let mut db = CellMemoryDb::default();
+    let data = packed::OutPointVec::from(vec![member.clone()]).as_bytes();
+    db.cells.insert(
+        group.clone(),
+        Some(generate_dummy_cell_meta_with_info(group.clone(), data)),
+    );
+    db.cells.insert(
+        member.clone(),
+        Some(generate_dummy_cell_meta_with_out_point(member.clone())),
+    );
+
+    struct Parent<'a>(&'a CellMemoryDb);
+    impl CellProvider for Parent<'_> {
+        fn cell(&self, point: &OutPoint, eager: bool) -> CellStatus {
+            let mut status = self.0.cell(point, eager);
+            if !eager && let CellStatus::Live(meta) = &mut status {
+                meta.mem_cell_data = None;
+                meta.mem_cell_data_hash = None;
+            }
+            status
+        }
+    }
+
+    let tx = |kind: DepType| {
+        TransactionBuilder::default()
+            .cell_dep(
+                CellDep::new_builder()
+                    .out_point(group.clone())
+                    .dep_type(kind)
+                    .build(),
+            )
+            .build()
+    };
+    let block = generate_block(vec![tx(DepType::Code), tx(DepType::DepGroup)]);
+    let headers = BlockHeadersChecker::default();
+    let resolved = resolve_block_transactions(&block, &Parent(&db), &headers).unwrap();
+    assert_eq!(resolved[0].resolved_cell_deps[0].out_point, group);
+    assert!(resolved[0].resolved_cell_deps[0].mem_cell_data.is_none());
+    assert_eq!(resolved[1].resolved_dep_groups[0].out_point, group);
+    assert_eq!(resolved[1].resolved_cell_deps[0].out_point, member);
+
+    db.cells.insert(member.clone(), None);
+    assert_error_eq!(
+        resolve_block_transactions(&block, &Parent(&db), &headers).unwrap_err(),
+        OutPointError::Dead(member),
+    );
 }
 
 #[test]
