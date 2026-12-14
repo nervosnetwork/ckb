@@ -399,6 +399,13 @@ fn block_resolution_shares_reads_but_rechecks_spends_and_headers() {
     assert_eq!(resolved[1].resolved_inputs, expected);
     assert_eq!(resolved[1].resolved_cell_deps, expected);
 
+    // An input can also be this transaction's first use of a dependency.
+    let block = generate_block(vec![spend.clone()]);
+    let resolved = resolve_block_transactions(&block, &parent, &headers).unwrap();
+    assert_eq!(resolved[0].resolved_inputs, expected);
+    assert_eq!(resolved[0].resolved_cell_deps, expected);
+    assert_eq!(parent.reads.get(), 2);
+
     let missing = Byte32::zero();
     let invalid = read.clone().header_dep(missing.clone()).build();
     let block = generate_block(vec![read.clone().build(), invalid.clone()]);
@@ -411,7 +418,51 @@ fn block_resolution_shares_reads_but_rechecks_spends_and_headers() {
         resolve_block_transactions(&block, &parent, &headers).unwrap_err(),
         OutPointError::Dead(point),
     );
-    assert_eq!(parent.reads.get(), 3);
+    assert_eq!(parent.reads.get(), 4);
+}
+
+#[test]
+fn block_resolution_keeps_shared_dependencies_across_many_inputs() {
+    struct Parent {
+        shared: OutPoint,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl CellProvider for Parent {
+        fn cell(&self, point: &OutPoint, _: bool) -> CellStatus {
+            if point == &self.shared {
+                self.reads.set(self.reads.get() + 1);
+            }
+            CellStatus::Live(generate_dummy_cell_meta_with_out_point(point.clone()))
+        }
+    }
+
+    let parent = Parent {
+        shared: OutPoint::new(h256!("0x42").into(), 0),
+        reads: Default::default(),
+    };
+    let dep = CellDep::new_builder()
+        .out_point(parent.shared.clone())
+        .build();
+    let txs = (0..1500).map(|i| {
+        let inputs = (0..3).map(|j| {
+            let point = OutPoint::new(h256!("0x43").into(), i * 3 + j);
+            CellInput::new(point, 0)
+        });
+        TransactionBuilder::default()
+            .inputs(inputs)
+            .cell_dep(dep.clone())
+            .build()
+    });
+    let block = BlockBuilder::default().transactions(txs).build();
+    let resolved =
+        resolve_block_transactions(&block, &parent, &BlockHeadersChecker::default()).unwrap();
+    assert_eq!(resolved.len(), 1500);
+    assert!(
+        resolved.iter().all(|tx| tx.resolved_inputs.len() == 3
+            && tx.resolved_cell_deps[0].out_point == parent.shared)
+    );
+    assert_eq!(parent.reads.get(), 1);
 }
 
 #[test]
@@ -428,7 +479,21 @@ fn block_resolution_remembers_spends_beyond_the_lookup_cache() {
     let repeat = TransactionBuilder::default()
         .input(CellInput::new(point(0), 0))
         .build();
-    let block = generate_block(vec![spend, repeat]);
+    // Fill the cache with actual dependencies, independently of the inputs.
+    let dependencies = (0..3).map(|i| {
+        let deps = (0..1024).map(|j| {
+            let point = OutPoint::new(h256!("0x43").into(), i * 1024 + j);
+            let cell = generate_dummy_cell_meta_with_out_point(point.clone());
+            parent.cells.insert(point.clone(), Some(cell));
+            CellDep::new_builder().out_point(point).build()
+        });
+        TransactionBuilder::default().cell_deps(deps).build()
+    });
+    let block = BlockBuilder::default()
+        .transaction(spend)
+        .transactions(dependencies)
+        .transaction(repeat)
+        .build();
     assert_error_eq!(
         resolve_block_transactions(&block, &parent, &BlockHeadersChecker::default()).unwrap_err(),
         OutPointError::Dead(point(0)),
@@ -479,6 +544,21 @@ fn block_resolution_distinguishes_code_and_group_reads_of_the_same_cell() {
     assert!(resolved[0].resolved_cell_deps[0].mem_cell_data.is_none());
     assert_eq!(resolved[1].resolved_dep_groups[0].out_point, group);
     assert_eq!(resolved[1].resolved_cell_deps[0].out_point, member);
+
+    let spend = tx(DepType::DepGroup)
+        .as_advanced_builder()
+        .input(CellInput::new(group.clone(), 0))
+        .build();
+    let spending_block = generate_block(vec![spend.clone()]);
+    let resolved = resolve_block_transactions(&spending_block, &Parent(&db), &headers).unwrap();
+    assert!(resolved[0].resolved_inputs[0].mem_cell_data.is_none());
+    assert!(resolved[0].resolved_dep_groups[0].mem_cell_data.is_some());
+    assert_eq!(resolved[0].resolved_cell_deps[0].out_point, member);
+    let reuse = generate_block(vec![spend, tx(DepType::DepGroup)]);
+    assert_error_eq!(
+        resolve_block_transactions(&reuse, &Parent(&db), &headers).unwrap_err(),
+        OutPointError::Dead(group),
+    );
 
     db.cells.insert(member.clone(), None);
     assert_error_eq!(

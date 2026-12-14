@@ -151,9 +151,11 @@ which cannot acquire peer or active memory retains the existing capacity wait.
 
 The [block resolver](../../../util/types/src/core/cell.rs) checks transaction
 order against the whole block, then resolves cells against its outputs and a
-stable parent view. It checks prior spends before reusing a cell and keeps
-metadata-only reads separate from dependency groups that require data. Reads
-are shared only within that block. This reuse is independent of script proofs.
+stable parent view. Only dependencies are cached across transactions. The
+resolver can consume a cached dependency as an input. A dependency that is
+also an input of the same transaction can reuse its metadata, but expanding a
+dependency group requires the cell data. Earlier spends always take precedence.
+This block-local cache is independent of script proofs.
 
 The sole [block consumer](../../../chain/src/verify.rs) owns two scoped pauses:
 `VerificationPause` suspends background pool queue workers across a queued chain

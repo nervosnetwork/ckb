@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Reuse cell lookups across transactions in the same block while preserving
-  spend and dependency ordering checks.
+- Reuse dependency lookups within a block without retaining spent inputs
+  or changing dependency and spend checks.
 
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-chain-v1.3.0...ckb-chain-v1.3.1) - 2026-09-28
 
