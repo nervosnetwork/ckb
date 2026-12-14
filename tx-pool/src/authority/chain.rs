@@ -1,13 +1,7 @@
-//! Reliable chain transitions and pool clears executed with priority preemption
-//! and two-phase optimistic parallel planning against `AuthorityState`.
-//!
-//! Block facts and detached-transaction compaction run off-lock (parallelized
-//! across threads for large forks). Reconciliation plans its complete edit set
-//! and localized proposal-callback aggregates under a shared read guard so
-//! concurrent RPC reads continue uninterrupted, then commits atomically under a
-//! microsecond write cutover. If concurrent transaction commits race with the
-//! optimistic read plan, reconciliation immediately escalates through
-//! `Store::enter_reorg_priority` so chain progress never starves.
+//! Chain reconciliation prepares block facts off-lock, plans against one read
+//! snapshot, then validates the plan under the writer lock. A forward attachment
+//! can tolerate independent leaf admissions. A stale plan retries with priority
+//! over ordinary writers and full-pool captures.
 
 use super::{
     jobs::environment,
@@ -327,7 +321,7 @@ pub(super) fn commit_recover_bounded(
             drop(state);
             return fault_on_err(store, Err(Error::Fault("view counter")));
         }
-        let version = (state.view, state.mutation_epoch);
+        let version = (state.view, state.mutation_epoch());
         let mut candidates =
             Vec::with_capacity(state.owners.len().saturating_add(compacted_detached.len()));
         for (hash, entry) in &state.owners {
@@ -373,7 +367,7 @@ pub(super) fn commit_recover_bounded(
         let result = store.commit_reorg_releasing(&mut priority, |tx| {
             // A writer already past the priority gate can invalidate the plan.
             // Allocate arrivals and evaluate expiring peer bans at commit time.
-            if (tx.state.view, tx.state.mutation_epoch) != version {
+            if (tx.state.view, tx.state.mutation_epoch()) != version {
                 return Err(Error::Stale);
             }
             let mut entries = Vec::with_capacity(candidates.len());
@@ -554,12 +548,50 @@ fn reconcile_existing_owner(
 struct ReconcilePlan {
     base_view: u64,
     base_epoch: u64,
-    base_structural_epoch: u64,
     can_tolerate_disjoint_leaves: bool,
     edits: Vec<OwnerEdit>,
     wake_keys: Vec<OutPointKey>,
     effects: Vec<Effect>,
     proposals: Option<Vec<(ProposalShortId, Status, Status)>>,
+}
+
+impl ReconcilePlan {
+    /// Check exactly the admissions that raced with planning. The block must
+    /// leave each new owner, its dependencies and its public status unchanged.
+    fn validate(
+        &self,
+        state: &AuthorityState,
+        facts: &ChainFacts,
+        snapshot: &Snapshot,
+    ) -> Result<(), Error> {
+        if state.view == u64::MAX {
+            return Err(Error::Fault("view counter"));
+        }
+        if state.view != self.base_view {
+            return Err(Error::Stale);
+        }
+        if state.mutation_epoch() == self.base_epoch {
+            return Ok(());
+        }
+        if !self.can_tolerate_disjoint_leaves
+            || !state.preaccepted_owners.is_empty()
+            || !state.waiters.is_empty()
+        {
+            return Err(Error::Stale);
+        }
+        for hash in state.leaf_inserts_since(self.base_epoch)? {
+            let entry = state.owner(hash).ok_or(Error::Stale)?;
+            let accepted = entry.accepted().ok_or(Error::Stale)?;
+            if !accepted.parents.is_empty()
+                || facts.attached.contains(hash)
+                || accepted.status(&state.snapshot) != accepted.status(snapshot)
+                || first_spent_accepted(entry, &facts.spent).is_some()
+            {
+                return Err(Error::Stale);
+            }
+        }
+        Ok(())
+    }
 }
 
 struct ReorgImpacts {
@@ -721,8 +753,7 @@ fn plan_reconcile(
         return Err(Error::Fault("view counter"));
     }
     let base_view = state.view;
-    let base_epoch = state.mutation_epoch;
-    let base_structural_epoch = state.structural_epoch;
+    let base_epoch = state.mutation_epoch();
     let proposals = proposal_status_changes(state, snapshot);
     let rules_changed = script_rules(&state.snapshot) != *next_rules;
     let can_tolerate_disjoint_leaves = detached_blocks.is_empty()
@@ -841,7 +872,6 @@ fn plan_reconcile(
     Ok(ReconcilePlan {
         base_view,
         base_epoch,
-        base_structural_epoch,
         can_tolerate_disjoint_leaves,
         edits,
         wake_keys: collect_block_wake_keys(
@@ -907,49 +937,7 @@ pub(super) fn commit_reconcile(
         };
         let plan = fault_on_err(store, plan_result)?;
         let result = store.commit_reorg_releasing(&mut priority_guard, |tx| {
-            if tx.state.view == u64::MAX {
-                return Err(Error::Fault("view counter"));
-            }
-            if tx.state.view != plan.base_view {
-                return Err(Error::Stale);
-            }
-            if tx.state.mutation_epoch != plan.base_epoch {
-                if !plan.can_tolerate_disjoint_leaves
-                    || tx.state.structural_epoch != plan.base_structural_epoch
-                    || !tx.state.preaccepted_owners.is_empty()
-                    || !tx.state.waiters.is_empty()
-                {
-                    return Err(Error::Stale);
-                }
-                let Ok(inserted_count) =
-                    usize::try_from(tx.state.mutation_epoch.wrapping_sub(plan.base_epoch))
-                else {
-                    return Err(Error::Stale);
-                };
-                let Some(start) = tx
-                    .state
-                    .recent_leaf_inserts
-                    .len()
-                    .checked_sub(inserted_count)
-                else {
-                    return Err(Error::Stale);
-                };
-                for hash in tx.state.recent_leaf_inserts.range(start..) {
-                    let Some(entry) = tx.state.owners.get(hash) else {
-                        return Err(Error::Stale);
-                    };
-                    let Some(accepted) = entry.accepted() else {
-                        return Err(Error::Stale);
-                    };
-                    if !accepted.parents.is_empty()
-                        || facts.attached.contains(hash)
-                        || accepted.status(&tx.state.snapshot) != accepted.status(snapshot)
-                        || first_spent_accepted(entry, &facts.spent).is_some()
-                    {
-                        return Err(Error::Stale);
-                    }
-                }
-            }
+            plan.validate(tx.state, &facts, snapshot)?;
             tx.commit_edits(plan.edits, plan.wake_keys, plan.effects, Class::Critical)?;
             tx.apply_lifecycle(
                 Arc::clone(snapshot),

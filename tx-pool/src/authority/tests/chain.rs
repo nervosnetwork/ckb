@@ -1998,6 +1998,8 @@ fn reorg_optimistic_plan_escalates_on_intervening_commit_and_emits_localized_com
             hook_optimistic.store(!hook_store.reorg_pending(), Ordering::SeqCst);
             let saved = hook_store.before_commit.lock().take();
             accept(&hook_store, hook_tx.clone(), 7, 1, Status::Pending);
+            // A later independent admission cannot hide the structural change.
+            accept(&hook_store, output_tx(8815), 7, 1, Status::Pending);
             *hook_store.before_commit.lock() = saved;
         } else {
             hook_priority.store(hook_store.reorg_pending(), Ordering::SeqCst);
@@ -2056,65 +2058,78 @@ fn reorg_optimistic_plan_escalates_on_intervening_commit_and_emits_localized_com
 }
 
 #[test]
-fn reorg_optimistic_plan_commits_first_pass_across_disjoint_leaf_admissions() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+fn reorg_reuses_a_plan_only_when_every_intervening_leaf_is_still_recorded() {
+    use crate::authority::state::MAX_RECENT_LEAF_INSERTS;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let store = store();
-    // Fill past 64 pure leaf inserts so the ring buffer wraps before planning,
-    // proving ring-buffer wraparound does not bump structural_epoch.
-    for seed in 0..80u32 {
-        accept(&store, output_tx(9000 + seed), 5, 1, Status::Pending);
-    }
-    let attached_tx = output_tx(8820);
-    let attached_hash = accept(&store, attached_tx.clone(), 10, 1, Status::Proposed);
-    let solo_tx = output_tx(8821);
-    let solo = accept(&store, solo_tx.clone(), 15, 1, Status::Pending);
-    for hash in [&attached_hash, &solo] {
-        let old = store.point(hash).1.unwrap();
-        let mut accepted = old.accepted().unwrap().clone();
-        accepted.forced_status = None;
-        replace(&store, old, Phase::Accepted(accepted));
-    }
-
-    let disjoint_leaf = output_tx(8822);
-    let disjoint_hash = disjoint_leaf.hash();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let saw_reorg_pending = Arc::new(AtomicBool::new(false));
-    let hook_store = Arc::clone(&store);
-    let hook_attempts = Arc::clone(&attempts);
-    let hook_pending = Arc::clone(&saw_reorg_pending);
-    let hook_tx = disjoint_leaf;
-    *store.before_commit.lock() = Some(Arc::new(move || {
-        let attempt = hook_attempts.fetch_add(1, Ordering::SeqCst);
-        if hook_store.reorg_pending() {
-            hook_pending.store(true, Ordering::SeqCst);
+    for (inserts, expected_attempts) in [
+        (1, 1),
+        (MAX_RECENT_LEAF_INSERTS, 1),
+        (MAX_RECENT_LEAF_INSERTS + 1, 2),
+    ] {
+        let store = store();
+        let attached_tx = output_tx(8820);
+        let attached_hash = accept(&store, attached_tx.clone(), 10, 1, Status::Proposed);
+        let solo_tx = output_tx(8821);
+        let solo = accept(&store, solo_tx.clone(), 15, 1, Status::Pending);
+        for hash in [&attached_hash, &solo] {
+            let old = store.point(hash).1.unwrap();
+            let mut accepted = old.accepted().unwrap().clone();
+            accepted.forced_status = None;
+            replace(&store, old, Phase::Accepted(accepted));
         }
-        if attempt == 0 {
-            let saved = hook_store.before_commit.lock().take();
-            accept(&hook_store, hook_tx.clone(), 7, 1, Status::Pending);
-            *hook_store.before_commit.lock() = saved;
+
+        // Fill the log after the last owner replacement. Even one intervening
+        // insertion now overwrites an older entry that the plan does not need.
+        for seed in 0..MAX_RECENT_LEAF_INSERTS {
+            accept(&store, output_tx(9000 + seed as u32), 5, 1, Status::Pending);
         }
-    }));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hook_store = Arc::clone(&store);
+        let hook_attempts = Arc::clone(&attempts);
+        *store.before_commit.lock() = Some(Arc::new(move || {
+            let attempt = hook_attempts.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(hook_store.reorg_pending(), attempt > 0);
+            if attempt == 0 {
+                let saved = hook_store.before_commit.lock().take();
+                for seed in 0..inserts {
+                    accept(
+                        &hook_store,
+                        output_tx(10000 + seed as u32),
+                        7,
+                        1,
+                        Status::Pending,
+                    );
+                }
+                *hook_store.before_commit.lock() = saved;
+            }
+        }));
+        let block = BlockBuilder::default()
+            .transaction(tx(0))
+            .transaction(attached_tx)
+            .build();
+        let next = snapshot(
+            &store.snapshot().1,
+            &block,
+            HashSet::new(),
+            [solo_tx.proposal_short_id()].into(),
+        );
+        let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
+        commit_reconcile(&store, &command, &config()).unwrap();
+        *store.before_commit.lock() = None;
 
-    let block = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(attached_tx)
-        .build();
-    let next = snapshot(
-        &store.snapshot().1,
-        &block,
-        HashSet::new(),
-        [solo_tx.proposal_short_id()].into(),
-    );
-    let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
-    commit_reconcile(&store, &command, &config()).unwrap();
-    *store.before_commit.lock() = None;
-
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert!(!saw_reorg_pending.load(Ordering::SeqCst));
-    assert!(!store.reorg_pending());
-    assert!(store.point(&attached_hash).1.is_none());
-    assert!(store.point(&disjoint_hash).1.is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+        assert!(!store.reorg_pending());
+        assert!(store.point(&attached_hash).1.is_none());
+        for seed in 0..inserts {
+            assert!(
+                store
+                    .point(&output_tx(10000 + seed as u32).hash())
+                    .1
+                    .is_some()
+            );
+        }
+    }
 }
 
 #[test]

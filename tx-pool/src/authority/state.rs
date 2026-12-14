@@ -235,17 +235,13 @@ impl EditBatch {
     }
 }
 
+pub(super) const MAX_RECENT_LEAF_INSERTS: usize = 256;
+
 pub(super) struct AuthorityState {
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) view: u64,
-    /// Monotonic counter bumped on every owner, lifecycle or generation mutation
-    /// so optimistic two-phase reconciliation detects intervening writes in O(1).
-    pub(super) mutation_epoch: u64,
-    /// Monotonic counter bumped on any mutation other than a pure accepted-leaf
-    /// insertion so forward-tip reconciliation can safely validate disjoint leaf
-    /// admissions without freezing writers behind `ReorgGate`.
-    pub(super) structural_epoch: u64,
-    pub(super) recent_leaf_inserts: VecDeque<[u8; 32]>,
+    mutation_epoch: u64,
+    recent_leaf_inserts: VecDeque<[u8; 32]>,
     pub(super) owners: FastHashMap<[u8; 32], Arc<Entry>>,
     pub(super) proposals: FastHashMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>,
     pub(super) spenders: FastHashMap<OutPointKey, [u8; 32]>,
@@ -285,7 +281,6 @@ impl AuthorityState {
             snapshot,
             view: 0,
             mutation_epoch: 0,
-            structural_epoch: 0,
             recent_leaf_inserts: VecDeque::new(),
             owners: FastHashMap::default(),
             proposals: FastHashMap::default(),
@@ -313,6 +308,39 @@ impl AuthorityState {
             rank_generation: 0,
             committed: CommittedHashes::new(COMMITTED_HASH_CACHE_CAPACITY),
         }
+    }
+
+    pub(super) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    // The log is the consecutive suffix of mutations that inserted one independent
+    // leaf. Any other mutation breaks that suffix, even if later inserts refill it.
+    fn record_mutation(&mut self, leaf: Option<[u8; 32]>) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        if let Some(hash) = leaf {
+            if self.recent_leaf_inserts.len() == MAX_RECENT_LEAF_INSERTS {
+                self.recent_leaf_inserts.pop_front();
+            }
+            self.recent_leaf_inserts.push_back(hash);
+        } else {
+            self.recent_leaf_inserts.clear();
+        }
+    }
+
+    /// A gap means a non-leaf edit or an overwritten insertion. Either needs a new plan.
+    pub(super) fn leaf_inserts_since(
+        &self,
+        epoch: u64,
+    ) -> Result<impl Iterator<Item = &[u8; 32]>, Error> {
+        let count =
+            usize::try_from(self.mutation_epoch.wrapping_sub(epoch)).map_err(|_| Error::Stale)?;
+        let start = self
+            .recent_leaf_inserts
+            .len()
+            .checked_sub(count)
+            .ok_or(Error::Stale)?;
+        Ok(self.recent_leaf_inserts.range(start..))
     }
 
     pub(super) fn owner(&self, hash: &[u8; 32]) -> Option<&Arc<Entry>> {
@@ -482,8 +510,8 @@ impl AuthorityState {
         Ok(())
     }
 
-    /// Apply a preflighted batch of owner edits infallibly in three order-independent passes:
-    /// 1. Detach all `before` rows and install `after` owners + accepted graph indexes.
+    /// Apply preflighted edits in three passes so wakeups see the final graph.
+    /// 1. For each edit detach its old owner, install its replacement and update indexes.
     /// 2. Register new `Waiting`/`Replaced` rows against the final `spenders` table.
     /// 3. Fire dependency wakes when waiters exist.
     #[expect(
@@ -722,17 +750,7 @@ impl AuthorityState {
         {
             outcome.maintenance_ready = true;
         }
-        const MAX_RECENT_LEAF_INSERTS: usize = 256;
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        if let Some(hash) = pure_leaf_insert {
-            if self.recent_leaf_inserts.len() == MAX_RECENT_LEAF_INSERTS {
-                self.recent_leaf_inserts.pop_front();
-            }
-            self.recent_leaf_inserts.push_back(hash);
-        } else {
-            self.structural_epoch = self.structural_epoch.wrapping_add(1);
-            self.recent_leaf_inserts.clear();
-        }
+        self.record_mutation(pure_leaf_insert);
         Ok(())
     }
 
@@ -906,9 +924,7 @@ impl AuthorityState {
             .entry(peer)
             .and_modify(|current| *current = (*current).max(deadline))
             .or_insert(deadline);
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        self.structural_epoch = self.structural_epoch.wrapping_add(1);
-        self.recent_leaf_inserts.clear();
+        self.record_mutation(None);
     }
 
     /// Advance proposal-band counts and pending ranks, install the new snapshot,
@@ -966,9 +982,7 @@ impl AuthorityState {
         }
         outcome.retired.snapshot = Some(std::mem::replace(&mut self.snapshot, next_snapshot));
         self.view += 1;
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        self.structural_epoch = self.structural_epoch.wrapping_add(1);
-        self.recent_leaf_inserts.clear();
+        self.record_mutation(None);
         for block in attached_blocks {
             for tx_hash in block.tx_hashes().iter().skip(1) {
                 let hash: [u8; 32] = tx_hash.unpack();
@@ -995,7 +1009,6 @@ impl AuthorityState {
         let mut fresh = Self::new(next_snapshot);
         fresh.view = self.view + 1;
         fresh.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        fresh.structural_epoch = self.structural_epoch.wrapping_add(1);
         fresh.rank_generation = self.rank_generation.saturating_add(1);
         fresh.pending_ranks = RankedPriorities::invalid();
         fresh.bans = std::mem::take(&mut self.bans);

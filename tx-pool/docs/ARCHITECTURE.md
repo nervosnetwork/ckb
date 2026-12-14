@@ -1,24 +1,30 @@
 # Transaction-pool architecture
 
-The pool is built around **off-lock parallel computation → single-writer atomic commit → ordered off-lock publication**.
-Expensive resolution, canonical VM verification, payload compaction, template packing, JSON conversion, callbacks and payload drops run concurrently outside any pool write lock. All authoritative pool state lives in one short-hold `RwLock<AuthorityState>`, so admission, RBF replacement, capacity eviction and chain reconciliation read live facts directly, preflight every invariant and commit atomically without distributed-lock retries or multi-shard transaction machinery (completing in microseconds on warm single-entry paths, while batch evictions and fork reconciliations scale with the affected subgraph).
+Verification runs in parallel. One writer commits a change to the pool.
+Notifications follow commit order after the writer releases the lock.
+
+For example, a replacement may finish verification after another transaction
+has joined the family it would remove. The writer checks the original spender
+and chain view, then evaluates the family that exists **at commit time**.
+A changed premise requires a retry. A changed family can change the eviction
+decision without repeating script verification.
 
 ## The architectural core
 
 ```mermaid
 flowchart TB
-    R["Off-lock parallel work<br/>Fused Local/Worker Resolve &amp; VM · 64-Shard Proof Cache · Chunked Ingress"] --> C["Store::commit_with / commit_reorg<br/>Single-writer RwLock&lt;AuthorityState&gt; + ReorgGate"]
-    C --> P["Validate premises + Evaluate policy<br/>RBF · Ancestry · Unified Eviction · Optional History · Preflight"]
-    P --> A["Atomic in-memory commit<br/>Owners · FastHashMap Indexes · Budgets · Queues · RankedPriorities · Outbox"]
-    A --> U["After lock release<br/>Activate Outbox · Inline/Cooperative Publish · Notify · Drop retired payloads"]
-    Q["Direct Controller<br/>Weak&lt;Pool&gt; + RequestGate (Zero Message/Worker Hops)"] -.-> C
+    R["Parallel work outside the lock<br/>Resolve cells and verify scripts"] --> C["Acquire the writer lock<br/>ReorgGate gives stale chain plans priority"]
+    C --> P["Validate observations and evaluate live policy<br/>Replacement, ancestry, eviction and capacity"]
+    P --> A["Reserve notifications in commit order<br/>Update owners, indexes, budgets and queues"]
+    A --> U["After unlock<br/>Activate the batch, wake waiters and drop retired payloads"]
+    Q["Direct requests<br/>TxPoolController and RequestGate"] -.-> C
 ```
 
 | Concept | Responsibility |
 |---|---|
 | `Premises` | Retains the original off-lock observations (chain view, owner `Weak<Entry>` identities, input spenders) checked inside `commit_with` before mutating live state |
 | `AuthorityState` | Single authoritative in-memory store holding owners, `FastHashMap` digest indexes, dependency/child/spender/waiter/peer/eviction indexes, inline account usage, `RankedPriorities` and the paired chain snapshot |
-| `Store::commit_with` & `ReorgGate` | Enforces the single-writer boundary with priority preemption for reorgs: validates fault/premises, runs zero-alloc single-edit or chunked preflight + infallible index application, releases the write lock, then activates outbox batches, wakes waiters and drops displaced payloads |
+| `Store::commit_with` and `ReorgGate` | Serialize preflight, notice reservation and mutation. A stale chain plan gets priority on retry. After unlock the store activates the batch, wakes waiters and releases displaced owners. |
 | `Outbox` & `TxPoolPublisher` | Publishes committed batches in order. The publisher runs callbacks, database writes, bans and block updates. Only callback-free in-memory effects may run inline under the same lease. |
 | Direct `TxPoolController` & `RequestGate` | Executes reads and mutations directly against `Weak<Pool>` under bounded ordinary, external-read and isolated callback-read semaphores plus a shutdown drain barrier—spawning admitted remote batches onto the service runtime and keeping one ordered `ChainControl` lane for chain/admin transitions |
 | Sharded `TxVerificationCache` | Partitions verified `ScriptVerificationProof` entries into 64 hash shards so concurrent pool workers, template refreshes and parallel block verification never contend on a global cache write lock |
@@ -58,9 +64,11 @@ Gap is the proposal-to-commit delay of the two-phase protocol. Missing dependenc
 never assign Gap: Waiting owners count as orphans and have no accepted pool status.
 [Entry and Source](../src/authority/model.rs) define these facts.
 
-Policy modules (`ingress`, `membership`, `chain`, `waiting`) run their atomic
-decisions through **`Store::commit_with`**; `AuthorityState::apply_edits` alone
-mutates live owners and their derived projections. `Pool` owns jobs, computation
+Policy modules (`ingress`, `membership`, `chain`, `waiting`) make atomic
+decisions under the store's writer lock. `AuthorityState::apply_edits` updates
+owners and their indexes together. A full clear replaces the entire generation.
+
+`Pool` owns jobs, computation
 admission, scoped verification pauses and request coordination. Block verification
 pauses background workers across a chain backlog and pauses local RPCs only when
 a block contains uncached scripts needing parallel VM execution, while

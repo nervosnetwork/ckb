@@ -160,8 +160,6 @@ impl AuthorityState {
         if row.is_empty() {
             self.waiters.remove(key);
         }
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        self.structural_epoch = self.structural_epoch.wrapping_add(1);
-        self.recent_leaf_inserts.clear();
+        self.record_mutation(None);
     }
 }
