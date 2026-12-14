@@ -108,10 +108,7 @@ async fn accept_canonical_child(
         None,
         &verified,
         &config(),
-        membership::AdmissionOptions {
-            retain_history: false,
-            ..membership::AdmissionOptions::commit()
-        },
+        membership::Admission::Commit,
     )
     .unwrap();
     assert!(rejection.is_none());

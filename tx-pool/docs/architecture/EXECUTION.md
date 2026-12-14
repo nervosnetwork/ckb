@@ -46,6 +46,13 @@ continue asynchronously. Completed verification releases it on the worker.
 Both paths use `local_verification_decision` to bind a rejection to the original
 owner before choosing a preview or a commit.
 
+[LocalRequest](../../src/authority/service/submission.rs) decides whether
+the caller may wait for capacity. [Admission](../../src/authority/membership.rs)
+governs the membership decision after verification. `Preview` runs preflight
+under a read guard. `Commit` and `CommitInline` both allow replacement history
+and reserve effects. The latter may publish a nonblocking batch inline after
+unlock. Internal `Plug` inserts without displacement, history or publication.
+
 Local preparation retains its initial own-hash identity directly and checks it
 against successful resolution before verification. This check adds no premise to
 the verification reads. Preparation rejections consume the resolution reads and

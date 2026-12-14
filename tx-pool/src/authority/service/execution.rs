@@ -1,6 +1,6 @@
 //! Worker execution and complete job settlement for the single Pool.
 
-use super::{membership::AdmissionOptions, *};
+use super::{membership::Admission, *};
 use crate::verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL};
 
 /// Remote transactions burning at least this much VM CPU trigger work-conserving
@@ -231,7 +231,7 @@ impl Pool {
                     Some(Arc::clone(&job.entry)),
                     verified,
                     &self.config,
-                    AdmissionOptions::commit(),
+                    Admission::Commit,
                 )
             })
             .await;

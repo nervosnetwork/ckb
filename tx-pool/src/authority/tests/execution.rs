@@ -1807,7 +1807,7 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
                 None,
                 &verified,
                 &pool.config,
-                membership::AdmissionOptions::commit(),
+                membership::Admission::Commit,
             ),
             Err(Error::Stale)
         ));

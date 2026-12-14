@@ -1,5 +1,5 @@
 use super::super::{
-    membership::{self, AdmissionOptions},
+    membership::{self, Admission},
     model::{Premises, Source, Status, hash_key},
     store::Store,
 };
@@ -663,6 +663,32 @@ fn parent_limit_rejection_keeps_existing_ancestors_unchanged() {
 }
 
 #[test]
+fn preview_and_plug_leave_a_full_pool_intact_while_submission_can_evict() {
+    let configuration = TxPoolConfig {
+        max_tx_pool_size: tx(10700).data().serialized_size_in_block(),
+        ..config()
+    };
+    let store = Store::new(chain_snapshot(), &configuration).unwrap();
+    let old = accept(&store, tx(10700), 10, 1, Status::Pending);
+    let candidate = entry(&store, tx(10701), Source::Local);
+    let verified = verification_fixture(&store, &candidate, 1000, 1, Status::Pending);
+    let admit = |mode| {
+        membership::commit_admission(&store, &candidate, None, &verified, &configuration, mode)
+            .unwrap()
+    };
+
+    assert!(matches!(admit(Admission::Preview), (None, None)));
+    assert_eq!(hashes(&store), [old.clone()].into());
+    assert!(matches!(
+        admit(Admission::Plug),
+        (None, Some(Reject::Full(_)))
+    ));
+    assert_eq!(hashes(&store), [old].into());
+    assert!(matches!(admit(Admission::Commit), (Some(_), None)));
+    assert_eq!(hashes(&store), [candidate.hash()].into());
+}
+
+#[test]
 fn admission_counts_the_candidate_itself_against_a_zero_ancestor_limit() {
     let store = store();
     let candidate = entry(&store, output_tx(10710), Source::Local);
@@ -742,22 +768,16 @@ fn independently_verified_admissions_sharing_only_a_read_dependency_both_commit(
     let second = entry(&store, spend(23, &[point(9)], &[shared]), Source::Local);
     let v_first = verification_fixture(&store, &first, 1, 1, Status::Pending);
     let v_second = verification_fixture(&store, &second, 1, 1, Status::Pending);
-    let (_, ar) = membership::commit_admission(
-        &store,
-        &first,
-        None,
-        &v_first,
-        &config(),
-        AdmissionOptions::commit(),
-    )
-    .unwrap();
+    let (_, ar) =
+        membership::commit_admission(&store, &first, None, &v_first, &config(), Admission::Commit)
+            .unwrap();
     let (_, br) = membership::commit_admission(
         &store,
         &second,
         None,
         &v_second,
         &config(),
-        AdmissionOptions::commit(),
+        Admission::Commit,
     )
     .unwrap();
     assert!(ar.is_none() && br.is_none());

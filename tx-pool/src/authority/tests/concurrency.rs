@@ -1123,7 +1123,7 @@ fn conflicting_input_commits_admit_exactly_one_winner() {
         None,
         &verified_a,
         &cfg,
-        membership::AdmissionOptions::commit(),
+        membership::Admission::Commit,
     )
     .unwrap();
     assert!(reject_a.is_none());
@@ -1133,7 +1133,7 @@ fn conflicting_input_commits_admit_exactly_one_winner() {
         None,
         &verified_b,
         &cfg,
-        membership::AdmissionOptions::commit(),
+        membership::Admission::Commit,
     );
     assert!(matches!(second, Err(Error::Stale)));
     assert!(store.point(&a.hash()).1.unwrap().accepted().is_some());
@@ -1428,13 +1428,7 @@ fn transient_wake_views_release_payload_before_dirty_keys_and_publication() {
         None,
         &verified,
         &config(),
-        membership::AdmissionOptions {
-            retain_history: false,
-            dry_run: false,
-            inline_publish: false,
-            silence_effects: true,
-            forbid_displacement: false,
-        },
+        membership::Admission::Plug,
     )
     .unwrap();
     assert!(rejected.is_none());

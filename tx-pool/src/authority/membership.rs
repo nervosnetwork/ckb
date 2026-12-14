@@ -515,55 +515,22 @@ fn build_history_entry(
     )?))
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct AdmissionOptions {
-    pub(super) retain_history: bool,
-    pub(super) dry_run: bool,
-    pub(super) inline_publish: bool,
+/// Only submissions retain replacement history and publish effects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    Commit,
+    /// Also try publishing callback-free effects on the submitting thread.
+    CommitInline,
+    /// Validate the same membership decision without changing the pool.
+    Preview,
+    /// Seed internal fixtures without displacing owners or publishing effects.
     #[cfg(any(test, feature = "internal"))]
-    pub(super) silence_effects: bool,
-    #[cfg(any(test, feature = "internal"))]
-    pub(super) forbid_displacement: bool,
+    Plug,
 }
 
-impl AdmissionOptions {
-    pub(super) fn commit() -> Self {
-        Self {
-            retain_history: true,
-            dry_run: false,
-            inline_publish: false,
-            #[cfg(any(test, feature = "internal"))]
-            silence_effects: false,
-            #[cfg(any(test, feature = "internal"))]
-            forbid_displacement: false,
-        }
-    }
-
-    pub(super) fn commit_inline() -> Self {
-        Self {
-            inline_publish: true,
-            ..Self::commit()
-        }
-    }
-
-    pub(super) fn preview() -> Self {
-        Self {
-            retain_history: false,
-            dry_run: true,
-            inline_publish: false,
-            #[cfg(any(test, feature = "internal"))]
-            silence_effects: false,
-            #[cfg(any(test, feature = "internal"))]
-            forbid_displacement: false,
-        }
-    }
-
-    fn emit_effects(self) -> bool {
-        #[cfg(any(test, feature = "internal"))]
-        if self.silence_effects {
-            return false;
-        }
-        !self.dry_run
+impl Admission {
+    fn is_submission(self) -> bool {
+        matches!(self, Self::Commit | Self::CommitInline)
     }
 }
 
@@ -585,13 +552,11 @@ fn evaluate_admission(
     state: &AuthorityState,
     limits: &super::budget::Limits,
     candidate: &Arc<Entry>,
-    before: Option<&Arc<Entry>>,
     verified: &Verified,
     accepted_rtx: Arc<ckb_types::core::cell::ResolvedTransaction>,
     base_charge: Amount,
     context_sensitive: bool,
     config: &TxPoolConfig,
-    options: AdmissionOptions,
 ) -> Result<PreparedAdmission, Error> {
     let candidate_hash = candidate.hash_bytes();
     let candidate_hash_b32 = candidate.hash();
@@ -738,14 +703,6 @@ fn evaluate_admission(
         validate_backing(verified, &removed)?;
     }
 
-    #[cfg(any(test, feature = "internal"))]
-    if options.forbid_displacement && (!removed.is_empty() || before.is_some()) {
-        return Err(Error::Rejected(Reject::Full(
-            "internal insertion would displace an owner".into(),
-        )));
-    }
-    let _ = (before, options);
-
     Ok(PreparedAdmission {
         first_pending,
         admitted,
@@ -819,9 +776,9 @@ fn accepted_effect(
     ancestors: Aggregate,
     descendants: Aggregate,
     snapshot: &Snapshot,
-    options: AdmissionOptions,
+    admission: Admission,
 ) -> Result<Option<Effect>, Error> {
-    if !options.emit_effects() {
+    if !admission.is_submission() {
         return Ok(None);
     }
     let status = accepted(admitted)?.status(snapshot);
@@ -848,12 +805,11 @@ fn collect_replacement_history(
     released_pipeline: Amount,
     order: &[[u8; 32]],
     removed: &HashSet<[u8; 32]>,
-    options: AdmissionOptions,
+    admission: Admission,
 ) -> Result<FastHashMap<[u8; 32], Arc<Entry>>, Error> {
     let mut history_entries = FastHashMap::default();
-    if !options.retain_history
+    if !admission.is_submission()
         || order.is_empty()
-        || options.dry_run
         || state.usage.history.items.saturating_add(order.len()) > limits.history.items
     {
         return Ok(history_entries);
@@ -898,7 +854,7 @@ fn plan_multi_edit_admission(
     before_pipeline_charge: Amount,
     prepared: PreparedAdmission,
     config: &TxPoolConfig,
-    options: AdmissionOptions,
+    admission: Admission,
 ) -> Result<PlannedAdmission, Error> {
     let PreparedAdmission {
         first_pending,
@@ -910,7 +866,7 @@ fn plan_multi_edit_admission(
         ..
     } = prepared;
     let order = removal_order(state, &removed)?;
-    let removed_totals = (options.emit_effects() && order.len() > 1)
+    let removed_totals = (admission.is_submission() && order.len() > 1)
         .then(|| state.live_totals(&order, config.max_ancestors_count))
         .transpose()?;
     let mut history_entries = collect_replacement_history(
@@ -920,10 +876,10 @@ fn plan_multi_edit_admission(
         before_pipeline_charge,
         &order,
         &removed,
-        options,
+        admission,
     )?;
 
-    let mut effects = if options.emit_effects() {
+    let mut effects = if admission.is_submission() {
         Vec::with_capacity(order.len().saturating_add(1))
     } else {
         Vec::new()
@@ -932,7 +888,7 @@ fn plan_multi_edit_admission(
 
     for hash in &order {
         let old = state.owner(hash).cloned().ok_or(Error::Stale)?;
-        if options.emit_effects() {
+        if admission.is_submission() {
             let old_snapshot = removal_snapshot(
                 state,
                 hash,
@@ -983,7 +939,7 @@ fn plan_admission_transition(
     context_sensitive: bool,
     compact_hash: Byte32,
     config: &TxPoolConfig,
-    options: AdmissionOptions,
+    admission: Admission,
 ) -> Result<PlannedAdmission, Error> {
     let resolved = verified.resolved();
     let candidate_hash = candidate.hash_bytes();
@@ -1000,18 +956,23 @@ fn plan_admission_transition(
         state,
         limits,
         candidate,
-        before.as_ref(),
         verified,
         accepted_rtx,
         base_charge,
         context_sensitive,
         config,
-        options,
     ) {
         Ok(prepared) => prepared,
         Err(Error::Rejected(reject)) => return Ok(PlannedAdmission::Rejected(reject)),
         Err(error) => return Err(error),
     };
+
+    #[cfg(any(test, feature = "internal"))]
+    if admission == Admission::Plug && (before.is_some() || !prepared.removed.is_empty()) {
+        return Ok(PlannedAdmission::Rejected(Reject::Full(
+            "internal insertion would displace an owner".into(),
+        )));
+    }
 
     let own = Aggregate::one(accepted(&prepared.admitted)?);
     let ancestors_agg = sum_owners(state, own, prepared.candidate_ancestors.iter())?;
@@ -1029,7 +990,7 @@ fn plan_admission_transition(
         ancestors_agg,
         descendants_agg,
         &state.snapshot,
-        options,
+        admission,
     )?;
     let before_pipeline_charge = before
         .as_ref()
@@ -1057,11 +1018,11 @@ fn plan_admission_transition(
         before_pipeline_charge,
         prepared,
         config,
-        options,
+        admission,
     )
 }
 
-/// Admit a verified candidate (or preview admission with `options.dry_run`).
+/// Admit a verified candidate or preview the decision.
 ///
 /// Compacts resolved dependencies and precomputes the accepted base charge and
 /// compact relay hash off-lock. Dry-run previews (`test_accept_tx`) validate
@@ -1074,7 +1035,7 @@ pub(super) fn commit_admission(
     before: Option<Arc<Entry>>,
     verified: &Verified,
     config: &TxPoolConfig,
-    options: AdmissionOptions,
+    admission: Admission,
 ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
     #[cfg(test)]
     store
@@ -1108,10 +1069,10 @@ pub(super) fn commit_admission(
             context_sensitive,
             compact_hash,
             config,
-            options,
+            admission,
         )
     };
-    if options.dry_run {
+    if admission == Admission::Preview {
         let reject = store.preview_with(|state, limits, now| {
             #[cfg(test)]
             store.run_preview_observer(&candidate_hash_b32);
@@ -1133,7 +1094,7 @@ pub(super) fn commit_admission(
             .cloned();
         match plan(tx.state, tx.limits, before)? {
             PlannedAdmission::Rejected(reject) => {
-                if options.emit_effects() {
+                if admission.is_submission() {
                     ingress::commit_rejection_locked(
                         tx,
                         retire,
@@ -1150,7 +1111,7 @@ pub(super) fn commit_admission(
             }
         }
     };
-    let (reject, batch) = if options.inline_publish {
+    let (reject, batch) = if admission == Admission::CommitInline {
         store.commit_with_inline_publish(commit_op)?
     } else {
         store.commit_with(commit_op)?

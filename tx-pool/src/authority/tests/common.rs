@@ -5,7 +5,7 @@
 //! cells and the production verifier.
 use super::super::{
     jobs::{self, Verified},
-    membership::{self, AdmissionOptions},
+    membership::{self, Admission},
     model::{Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status},
     notice::{Batch, Class},
     state::OwnerEdit,
@@ -342,7 +342,7 @@ pub(in crate::authority) fn commit_admission(
         before,
         &verified,
         config,
-        AdmissionOptions::commit(),
+        Admission::Commit,
     )
 }
 
@@ -363,7 +363,7 @@ pub(in crate::authority) fn preview_admission(
         before,
         &verified,
         config,
-        AdmissionOptions::preview(),
+        Admission::Preview,
     )?;
     Ok(reject)
 }

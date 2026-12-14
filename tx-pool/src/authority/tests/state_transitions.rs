@@ -806,7 +806,7 @@ fn admission_replacement_recovery_reorg_and_clear_preserve_the_whole_population(
             Some(Arc::clone(&stale_child)),
             &stale_verified,
             &configuration,
-            membership::AdmissionOptions::commit(),
+            membership::Admission::Commit,
         ),
         Err(Error::Stale)
     ));

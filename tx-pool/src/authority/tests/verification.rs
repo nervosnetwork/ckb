@@ -584,7 +584,7 @@ async fn dependency_spent_after_verification_cannot_commit_the_old_live_observat
         None,
         &proof,
         &config,
-        crate::authority::membership::AdmissionOptions::commit(),
+        crate::authority::membership::Admission::Commit,
     );
     match outcome {
         Err(Error::Stale) => {}
@@ -847,7 +847,7 @@ async fn canonical_conflicting_input_obeys_final_replacement_policy() {
         None,
         &proof,
         &configuration,
-        super::super::membership::AdmissionOptions::commit(),
+        super::super::membership::Admission::Commit,
     )
     .unwrap();
     assert!(matches!(reject, Some(Reject::Resolve(OutPointError::Dead(point))) if point == input));
@@ -861,7 +861,7 @@ async fn canonical_conflicting_input_obeys_final_replacement_policy() {
         None,
         &proof,
         &configuration,
-        super::super::membership::AdmissionOptions::commit(),
+        super::super::membership::Admission::Commit,
     )
     .unwrap();
     assert!(reject.is_none());

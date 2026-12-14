@@ -1,11 +1,11 @@
 //! Direct and queued submission, removal and internal fixture admission.
 
 use super::super::model::{Premises, Resolved};
-use super::{membership::AdmissionOptions, *};
+use super::{membership::Admission, *};
 
-/// Commit membership and effects, or validate the same decision without mutation.
+/// Submissions may wait for capacity. A preview must return immediately if full.
 #[derive(Clone, Copy)]
-enum AdmissionMode {
+enum LocalRequest {
     Commit,
     Preview,
 }
@@ -183,7 +183,7 @@ impl Pool {
         &self,
         ctx: &LocalContext,
         verified: &Verified,
-        options: AdmissionOptions,
+        admission: Admission,
     ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
         self.open()?;
         membership::commit_admission(
@@ -192,7 +192,7 @@ impl Pool {
             ctx.before.clone(),
             verified,
             &self.config,
-            options,
+            admission,
         )
     }
 
@@ -242,7 +242,7 @@ impl Pool {
         };
         let (batch, rejection) = match decision {
             LocalDecision::Admit(verified) => {
-                match self.admit_local(&ctx, &verified, AdmissionOptions::commit_inline()) {
+                match self.admit_local(&ctx, &verified, Admission::CommitInline) {
                     Ok(committed) => committed,
                     Err(Error::Full(FullReason::NoticeOutbox)) => return Ok(None),
                     Err(error) => return Err(capacity_rejection(error)),
@@ -415,11 +415,11 @@ impl Pool {
         hash: &Byte32,
         reject: Reject,
         premises: Premises,
-        action: AdmissionMode,
+        action: LocalRequest,
     ) -> Result<Reject, Error> {
         match action {
-            AdmissionMode::Preview => self.store.validate_preview_premises(view, &premises)?,
-            AdmissionMode::Commit => {
+            LocalRequest::Preview => self.store.validate_preview_premises(view, &premises)?,
+            LocalRequest::Commit => {
                 let batch = self
                     .commit_attempt(|| self.commit_local_rejection(view, hash, &reject, &premises))
                     .await?;
@@ -434,7 +434,7 @@ impl Pool {
         &self,
         transaction: BoundedTransaction,
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
-        self.process_local(transaction, AdmissionMode::Commit).await
+        self.process_local(transaction, LocalRequest::Commit).await
     }
 
     /// Verify admission without changing membership or waiting for capacity.
@@ -442,14 +442,13 @@ impl Pool {
         &self,
         transaction: BoundedTransaction,
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
-        self.process_local(transaction, AdmissionMode::Preview)
-            .await
+        self.process_local(transaction, LocalRequest::Preview).await
     }
 
     async fn process_local(
         &self,
         transaction: BoundedTransaction,
-        action: AdmissionMode,
+        action: LocalRequest,
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
         let transaction = transaction.into_transaction();
         let arrival = self.store.next_arrival()?;
@@ -457,14 +456,14 @@ impl Pool {
         // next FIFO waiter wakes strictly after this submission's `ActivePermit`
         // has been released.
         let _direct = match action {
-            AdmissionMode::Commit => {
+            LocalRequest::Commit => {
                 match self.acquire_direct_slot().await.map_err(capacity_rejection) {
                     Ok(slot) => Some(slot),
                     Err(Error::Rejected(reject)) => return Ok(Err(reject)),
                     Err(error) => return Err(error),
                 }
             }
-            AdmissionMode::Preview => None,
+            LocalRequest::Preview => None,
         };
         loop {
             match self.attempt_local(&transaction, arrival, action).await {
@@ -479,12 +478,12 @@ impl Pool {
         &self,
         transaction: &Arc<TransactionView>,
         arrival: u64,
-        action: AdmissionMode,
+        action: LocalRequest,
     ) -> Result<EntryCompleted, Error> {
         self.open()?;
         let capacity = match action {
-            AdmissionMode::Commit => self.direct_capacity().await,
-            AdmissionMode::Preview => self.try_direct_capacity(),
+            LocalRequest::Commit => self.direct_capacity().await,
+            LocalRequest::Preview => self.try_direct_capacity(),
         };
         let (cpu, memory) = capacity.map_err(capacity_rejection)?;
         let (ctx, outcome) = {
@@ -541,14 +540,10 @@ impl Pool {
             fee: verified.resolved().fee,
         };
         let (batch, rejection) = match action {
-            AdmissionMode::Preview => {
-                self.admit_local(&ctx, &verified, AdmissionOptions::preview())
-            }
-            AdmissionMode::Commit => {
-                self.commit_attempt(|| {
-                    self.admit_local(&ctx, &verified, AdmissionOptions::commit())
-                })
-                .await
+            LocalRequest::Preview => self.admit_local(&ctx, &verified, Admission::Preview),
+            LocalRequest::Commit => {
+                self.commit_attempt(|| self.admit_local(&ctx, &verified, Admission::Commit))
+                    .await
             }
         }
         .map_err(capacity_rejection)?;
@@ -612,7 +607,7 @@ impl Pool {
                         &transaction.hash(),
                         reject,
                         premises,
-                        AdmissionMode::Commit,
+                        LocalRequest::Commit,
                     )
                     .await?;
                 return Err(Error::Rejected(reject));
@@ -724,13 +719,6 @@ impl Pool {
                     Source::Local,
                     Phase::Resolve,
                 )?;
-                let options = membership::AdmissionOptions {
-                    retain_history: false,
-                    dry_run: false,
-                    inline_publish: false,
-                    silence_effects: true,
-                    forbid_displacement: true,
-                };
                 match self
                     .commit_attempt(|| {
                         let (batch, reject) = membership::commit_admission(
@@ -739,7 +727,7 @@ impl Pool {
                             None,
                             &verified,
                             &self.config,
-                            options,
+                            Admission::Plug,
                         )?;
                         reject.map_or(Ok(batch), |r| Err(Error::Rejected(r)))
                     })
