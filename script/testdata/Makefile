@@ -47,6 +47,8 @@ ALL_BINS := jalr_zero \
             exec_caller_from_cell_data \
             exec_caller_from_witness \
             exec_caller_big_offset_length \
+            exec_caller_exit_zero_after_failed_exec \
+            exec_callee_partial_load_failure \
             exec_configurable_callee \
             exec_configurable_caller \
             infinite_exec \
@@ -134,6 +136,9 @@ exec_callee_pause: exec_callee_pause.c
 exec_caller_from_cell_data: exec_caller_from_cell_data.c
 exec_caller_from_witness: exec_caller_from_witness.c
 exec_caller_big_offset_length: exec_caller_big_offset_length.c
+exec_caller_exit_zero_after_failed_exec: exec_caller_exit_zero_after_failed_exec.S
+exec_callee_partial_load_failure: exec_callee_partial_load_failure.py
+	python3 $< $@
 exec_configurable_callee: exec_configurable_callee.c
 exec_configurable_caller: exec_configurable_caller.c
 load_code_to_stack_then_reuse: load_code_to_stack_then_reuse.c
