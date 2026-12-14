@@ -6,7 +6,7 @@
 use super::{
     jobs::environment,
     membership::{self, Aggregate, NeighborhoodTotals},
-    model::{Entry, Error, OutPointKey, Phase, Source, Status, hash_key, proposal_key},
+    model::{Accepted, Entry, Error, OutPointKey, Phase, Source, Status, hash_key, proposal_key},
     notice::{Batch, Class, Effect},
     state::{AuthorityState, FastHashMap, FastHashSet, OwnerEdit},
     store::Store,
@@ -752,8 +752,6 @@ fn plan_reconcile(
     if state.view == u64::MAX {
         return Err(Error::Fault("view counter"));
     }
-    let base_view = state.view;
-    let base_epoch = state.mutation_epoch();
     let proposals = proposal_status_changes(state, snapshot);
     let rules_changed = script_rules(&state.snapshot) != *next_rules;
     let can_tolerate_disjoint_leaves = detached_blocks.is_empty()
@@ -794,12 +792,10 @@ fn plan_reconcile(
         .filter(|h| state.owner(h).is_some_and(|e| e.accepted().is_some()))
         .collect();
     let conflict_totals = (!conflict_accepted.is_empty())
-        .then(|| state.removal_totals(&conflict_accepted, config.max_ancestors_count))
+        .then(|| state.live_totals(&conflict_accepted, config.max_ancestors_count))
         .transpose()?;
 
     let mut edits = Vec::with_capacity(touched.len().saturating_add(detached_entries.len()));
-    let mut edit_map: FastHashMap<[u8; 32], Option<Arc<Entry>>> =
-        FastHashMap::with_capacity_and_hasher(touched.len(), Default::default());
     let mut effects = Vec::new();
 
     for hash in touched {
@@ -847,19 +843,17 @@ fn plan_reconcile(
             .as_ref()
             .is_some_and(|after| Arc::ptr_eq(after, &entry))
         {
-            edit_map.insert(hash, next.clone());
             edits.push(OwnerEdit::new(hash, Some(entry), next));
         }
     }
 
     for (hash, entry) in detached_entries {
-        edit_map.insert(hash, Some(Arc::clone(&entry)));
         edits.push(OwnerEdit::insert(hash, entry));
     }
 
     append_proposal_callbacks(
         state,
-        &edit_map,
+        &edits,
         proposals.as_deref(),
         snapshot,
         config.max_ancestors_count,
@@ -870,8 +864,8 @@ fn plan_reconcile(
     }
 
     Ok(ReconcilePlan {
-        base_view,
-        base_epoch,
+        base_view: state.view,
+        base_epoch: state.mutation_epoch(),
         can_tolerate_disjoint_leaves,
         edits,
         wake_keys: collect_block_wake_keys(
@@ -958,77 +952,100 @@ pub(super) fn commit_reconcile(
     }
 }
 
-fn surviving_accepted(
-    state: &AuthorityState,
-    edit_map: &FastHashMap<[u8; 32], Option<Arc<Entry>>>,
-    hash: &[u8; 32],
-) -> Option<Arc<Entry>> {
-    match edit_map.get(hash) {
-        Some(after) => after.as_ref().filter(|e| e.accepted().is_some()).cloned(),
-        None => state
-            .owners
-            .get(hash)
-            .filter(|e| e.accepted().is_some())
-            .cloned(),
-    }
+/// Proposal callbacks describe the accepted graph after the planned edits.
+/// Reconciliation can remove accepted owners and parent edges, but cannot
+/// add an accepted edge. The live child index therefore covers every survivor.
+struct SurvivingGraph<'a> {
+    state: &'a AuthorityState,
+    edits: FastHashMap<[u8; 32], &'a OwnerEdit>,
 }
 
-/// Collect only the surviving accepted connected component(s) reachable from
-/// `roots`, turning proposal-callback aggregation from O(|pool|) into O(|component|).
-fn collect_surviving_component(
-    state: &AuthorityState,
-    edit_map: &FastHashMap<[u8; 32], Option<Arc<Entry>>>,
-    roots: impl Iterator<Item = ([u8; 32], Arc<Entry>)>,
-) -> Vec<Arc<Entry>> {
-    let mut seen = FastHashSet::default();
-    let mut component = Vec::new();
-    let mut stack = Vec::new();
-    for (hash, entry) in roots {
-        if seen.insert(hash) {
-            stack.push((hash, entry));
-        }
+impl<'a> SurvivingGraph<'a> {
+    fn new(state: &'a AuthorityState, edits: &'a [OwnerEdit]) -> Self {
+        let edits = edits
+            .iter()
+            .filter(|edit| edit.affects_accepted())
+            .map(|edit| (edit.hash, edit))
+            .collect();
+        Self { state, edits }
     }
-    while let Some((hash, entry)) = stack.pop() {
-        let parent_keys = entry
-            .accepted()
-            .into_iter()
-            .flat_map(|v| v.parents.iter().map(hash_key));
-        let child_keys = state
-            .children
-            .get(&hash)
-            .into_iter()
-            .flat_map(|c| c.iter().copied());
-        for neighbor in parent_keys.chain(child_keys) {
-            if !seen.contains(&neighbor)
-                && let Some(neighbor_entry) = surviving_accepted(state, edit_map, &neighbor)
-                && seen.insert(neighbor)
-            {
-                stack.push((neighbor, neighbor_entry));
+
+    fn owner(&self, hash: &[u8; 32]) -> Option<(&'a Arc<Entry>, &'a Accepted)> {
+        let owner = match self.edits.get(hash) {
+            Some(edit) => edit.after.as_ref(),
+            None => self.state.owner(hash),
+        }?;
+        Some((owner, owner.accepted()?))
+    }
+
+    fn connected(&self, hash: &[u8; 32], value: &Accepted) -> bool {
+        !value.parents.is_empty()
+            || self
+                .state
+                .children
+                .get(hash)
+                .is_some_and(|children| children.iter().any(|child| self.owner(child).is_some()))
+    }
+
+    fn totals(
+        &self,
+        roots: Vec<[u8; 32]>,
+        max_ancestors: usize,
+    ) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
+        if roots.is_empty() {
+            return Ok(FastHashMap::default());
+        }
+        if self.edits.is_empty() && self.state.certifies_ancestor_limit(max_ancestors) {
+            return self.state.live_totals(&roots, max_ancestors);
+        }
+
+        // Otherwise validate every surviving member of the affected components,
+        // including owners that did not change proposal status.
+        let mut seen: FastHashSet<_> = roots.iter().copied().collect();
+        let mut stack = roots;
+        let mut component = Vec::new();
+        while let Some(hash) = stack.pop() {
+            let Some((entry, value)) = self.owner(&hash) else {
+                continue;
+            };
+            let parents = value.parents.iter().map(hash_key);
+            let children = self
+                .state
+                .children
+                .get(&hash)
+                .into_iter()
+                .flat_map(|c| c.iter().copied());
+            for neighbor in parents.chain(children) {
+                if seen.insert(neighbor) {
+                    stack.push(neighbor);
+                }
             }
+            component.push(entry);
         }
-        component.push(entry);
+        membership::aggregates(component.into_iter(), max_ancestors)
     }
-    component
 }
 
 /// Append public Pending <-> Proposed callbacks in deterministic owner-hash order.
 fn append_proposal_callbacks(
     state: &AuthorityState,
-    edit_map: &FastHashMap<[u8; 32], Option<Arc<Entry>>>,
+    edits: &[OwnerEdit],
     proposals: Option<&[(ProposalShortId, Status, Status)]>,
     next_snapshot: &Snapshot,
     max_ancestors: usize,
     effects: &mut Vec<Effect>,
 ) -> Result<(), Error> {
-    let mut transitions: Vec<([u8; 32], Arc<Entry>, Status)> = Vec::new();
+    if let Some([]) = proposals {
+        return Ok(());
+    }
+    let graph = SurvivingGraph::new(state, edits);
+    let mut transitions = Vec::new();
     let mut record = |hash: [u8; 32], before: Status, after: Status| {
-        if let Some(entry) = surviving_accepted(state, edit_map, &hash)
-            && let Some(value) = entry.accepted()
-        {
+        if let Some((entry, value)) = graph.owner(&hash) {
             let eff_before = value.status_with(|| before);
             let eff_after = value.status_with(|| after);
             if (eff_before == Status::Proposed) != (eff_after == Status::Proposed) {
-                transitions.push((hash, entry, eff_after));
+                transitions.push((hash, entry, value, eff_after));
             }
         }
     };
@@ -1054,44 +1071,25 @@ fn append_proposal_callbacks(
     if transitions.is_empty() {
         return Ok(());
     }
-    transitions.sort_unstable_by_key(|(hash, _, _)| *hash);
+    transitions.sort_unstable_by_key(|(hash, ..)| *hash);
 
-    let connected_roots: Vec<([u8; 32], Arc<Entry>)> = transitions
+    let connected = transitions
         .iter()
-        .filter(|(hash, entry, _)| {
-            entry.accepted().is_some_and(|v| !v.parents.is_empty())
-                || state.children.get(hash).is_some_and(|children| {
-                    children
-                        .iter()
-                        .any(|child| surviving_accepted(state, edit_map, child).is_some())
-                })
-        })
-        .map(|(hash, entry, _)| (*hash, Arc::clone(entry)))
+        .filter(|(hash, _, value, _)| graph.connected(hash, value))
+        .map(|(hash, ..)| *hash)
         .collect();
+    let component_totals = graph.totals(connected, max_ancestors)?;
 
-    let component_totals = (!connected_roots.is_empty())
-        .then(|| {
-            let component =
-                collect_surviving_component(state, edit_map, connected_roots.into_iter());
-            membership::aggregates(component.iter(), max_ancestors)
-        })
-        .transpose()?;
-
-    for (hash, entry, after_status) in transitions {
-        let value = entry.accepted().ok_or(Error::Stale)?;
-        let totals = component_totals
-            .as_ref()
-            .and_then(|map| map.get(&hash))
-            .copied()
-            .unwrap_or_else(|| {
-                let own = Aggregate::one(value);
-                NeighborhoodTotals {
-                    ancestors: own,
-                    descendants: own,
-                }
-            });
+    for (hash, entry, value, after_status) in transitions {
+        let totals = component_totals.get(&hash).copied().unwrap_or_else(|| {
+            let own = Aggregate::one(value);
+            NeighborhoodTotals {
+                ancestors: own,
+                descendants: own,
+            }
+        });
         effects.push(Effect::projected(
-            membership::entry_snapshot(&entry, totals)?,
+            membership::entry_snapshot(entry, totals)?,
             after_status,
         ));
     }

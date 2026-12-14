@@ -2,6 +2,7 @@
 use super::super::{
     membership::{self, NeighborhoodTotals},
     model::{Accepted, Entry, Error, Phase, Source, Status, VerifiedScripts, hash_key},
+    state::FastHashMap,
 };
 use super::common::spend;
 use crate::error::Reject;
@@ -10,7 +11,7 @@ use ckb_types::{
     packed::{Byte32, OutPoint},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -55,7 +56,7 @@ fn fixture(parents: &[Vec<usize>]) -> Members {
         .collect()
 }
 
-fn reference(members: &Members, max_ancestors: usize) -> HashMap<[u8; 32], NeighborhoodTotals> {
+fn reference(members: &Members, max_ancestors: usize) -> FastHashMap<[u8; 32], NeighborhoodTotals> {
     use super::super::membership::Aggregate;
     let mut children: BTreeMap<Byte32, Vec<Byte32>> = BTreeMap::new();
     for (hash, entry) in members {

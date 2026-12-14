@@ -159,9 +159,16 @@ impl AuthorityState {
         Ok(owners)
     }
 
-    /// Compute exact ancestor & descendant aggregates for accepted entries
-    /// scheduled for removal, using the live state before mutation.
-    pub(in crate::authority) fn removal_totals(
+    /// Every strict ancestor is a key in `descendants`. A current rank
+    /// index also bounds ancestry for all accepted owners, including Proposed.
+    /// If neither proves the limit, the caller must check the affected graph.
+    pub(in crate::authority) fn certifies_ancestor_limit(&self, limit: usize) -> bool {
+        self.descendants.len() < limit || self.pending_ranks.is_current(self.rank_generation, limit)
+    }
+
+    /// Totals for selected owners in the current accepted graph. Reuse the
+    /// descendant index and share traversal storage across ancestor walks.
+    pub(in crate::authority) fn live_totals(
         &self,
         hashes: &[[u8; 32]],
         max_ancestors: usize,

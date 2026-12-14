@@ -20,8 +20,7 @@ stateDiagram-v2
 
 The diagram shows queued progress; rejection, clear and chain changes can retire
 owners across phases. Every owner-state arrow commits atomically through
-`Store::commit_with` (or priority `Store::commit_reorg`); selecting a queue item
-or running a Job adds no owner phase. When a `Verify` worker pops a `Resolve`
+the store's writer lock. Queue selection and computation add no owner phase. When a `Verify` worker pops a `Resolve`
 job while `queues.verify` is empty, `resolve_and_verify_fused` executes
 `Resolve -> Verify -> Accept` directly without an intermediate `Phase::Verify`
 write lock or queue round-trip (valid under both `fee_rate` and `arrival_time`
@@ -367,7 +366,7 @@ against live `state.usage` and `state.owners` under the single `AuthorityState`
 write lock inside `Store::commit_with` (or read-only under `Store::preview_with`),
 re-validating earlier off-lock owner and spender premises before applying edits.
 
-Active waiters observe `Budget::active_changed`: permit release or a quota fault
+Active waiters observe `ActiveBudget::active_changed`. Permit release or a quota fault
 wakes them. Returning retained owner quota wakes maintenance through
 `Store.changed`; it does not make another active job admissible.
 Dependency availability notifies maintenance only when it schedules an eligible
@@ -417,16 +416,14 @@ arrivals, repeated conflicts or stalled providers.
 Reorg uses a reliable bounded `ChainControl` lane. The block consumer waits for
 reconciliation and its required publication, so that lane, the publisher and
 reserved reads must remain live while pool computation is paused.
-`chain::commit_reconcile` runs in three phases: off-lock `ChainFacts` extraction
-and parallel detached-transaction compaction; optimistic read-phase planning
-under `state.read()` (parallelized across threads for detached-header/rule scans
-when the pool is large) so concurrent RPC reads never stall; and a short atomic
-cutover through `Store::commit_reorg` (microseconds on steady-state forward
-blocks without structural churn). If a concurrent transaction commit
-races with optimistic read-phase planning (`state.mutation_epoch` changed),
-reconciliation immediately acquires `Store::enter_reorg_priority()` (`ReorgGate`)
-to pause ordinary writers and heavy full-pool scans (while keeping fast point
-reads unblocked) and retries cleanly, guaranteeing chain progress never starves.
+
+[Reconciliation](COMMIT.md#reorganization-planning-and-commit) prepares
+block facts off-lock, plans under a shared read guard and commits through
+`Store::commit_reorg_releasing`. Independent admissions can leave a plan
+valid. Only a stale plan retries with priority. While it retries, ordinary
+writers and full-pool captures wait at `ReorgGate`. Point reads bypass that
+gate and still acquire the state lock.
+
 Paired snapshots supply proposal facts; `ProposalView` and
 `TwoPhaseCommitVerifier` remain the canonical reference. Detailed capacity
 refusal selects bounded parent-first recovery. Success logs the refusal and does
@@ -447,27 +444,28 @@ where that removal does not already supply them (and skips hint collection
 entirely when `state.waiters` is empty). Preaccepted, canonical-only and
 detached bodies still contribute their block points when waiters exist.
 
-Graph totals are built only for callbacks. Rejections compute `removal_totals`
-for the removed set. Proposal callbacks project surviving owners through the
-planned edits, computing aggregates only over the localized surviving connected
-components (`collect_surviving_component`) of transitioning connected owners
-while independent singletons compute totals in O(1), so committing a parent
-updates its child's callback totals without scanning unrelated pool owners.
+Rejection callbacks use `live_totals` before the edits. Proposal callbacks
+use `SurvivingGraph`, which borrows the planned edits so a child whose parent
+commits sees the correct ancestor count. Independent transactions need only
+their own totals. Connected owners can reuse the live descendant index if
+the accepted graph is unchanged and the ancestor limit is proven. Every
+strict ancestor has a child, so the number of non-leaves plus one is an
+upper bound. A current rank index supplies another bound. Otherwise the
+planner checks the affected surviving components, including unchanged
+owners, before emitting callbacks in full transaction hash order.
+
 Pending and Gap share the public pending callback, so moving between them emits
 no second notification or fee-estimator sample. Entering or leaving Proposed
 still publishes its corresponding callback. Ordinary attachment skips
 detached-backing checks, while VM activation is compared once between the
 previous and next snapshots regardless of proposal phase.
 
-When each canonical proposal view contains at most twice the observed accepted
-population, reconciliation computes the bounded proposal-phase delta once and
-reuses it for callbacks and `AuthorityState::apply_lifecycle`; larger windows
-use per-owner lookup. Both proposal paths preserve deterministic owner-hash
-callback order and the same phase rule. `commit_reorg` validates `base_view` and
-`base_epoch`, installs owner edits against the old view first, then advances Gap
-and Proposed counts using short-ID lookup in the final owner table before
-installing the new view. This also covers a retiring owner handing its proposal
-short id to a successor in the same commit.
+`ProposalView::status_changes` supplies a bounded delta when available.
+Reconciliation shares it between callbacks and `apply_lifecycle`. Larger
+transitions fall back to per-owner lookup. The writer installs edits against
+the old view first, then advances Gap and Proposed counts in the final owner
+table before installing the new view. This covers a proposal short ID passing
+to a successor in the same commit.
 
 Reorg invalidates cell backing by the producer hashes in detached blocks,
 excluding transactions reattached on the new chain. A cell first resolved from

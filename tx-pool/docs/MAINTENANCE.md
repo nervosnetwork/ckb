@@ -13,7 +13,7 @@ the linked implementation and architecture pages remain authoritative.
 |---|---|---|---|
 | A decision retains its original off-lock premises and evaluates policy on live state | [Resolution](../src/authority/jobs/resolution.rs) records view, owner and spender observations in [Premises](../src/authority/model.rs); `Store::commit_with` validates premises under `state.write()` before [membership](../src/authority/membership.rs) and [chain](../src/authority/chain.rs) read live relations | [Contracts](../src/authority/tests/contracts.rs): original owner, missing spender and late-reader cases; [chain](../src/authority/tests/chain.rs): indexed/direct conflict order and complete Waiting dependencies | Stale work can act on a successor or miss a new dependent |
 | Locks follow a strict two-level hierarchy | [Store](../src/authority/store.rs) holds `state: RwLock<AuthorityState>` above leaf bookkeeping mutexes (`queues`, `outbox.state`, `budget.active`, `budget_cooldown`); no lock spans `.await`, I/O, VM execution or payload drops | [Concurrency](../src/authority/tests/concurrency.rs): concurrent commits, read/write coherence and payload retirement | Deadlock, stale read or blocking under authority locks |
-| Owners, projections, inline budgets and notice obligations commit together | [AuthorityState::preflight_edits](../src/authority/state.rs) validates quotas, uniqueness and bounds before `outbox.commit` and infallible `apply_edits`; retired payloads drop after guard release | [Concurrency](../src/authority/tests/concurrency.rs): preflight refusal, single-pass history omission and payload retirement; [state transitions](../src/authority/tests/state_transitions.rs): full-index oracle | Partial membership, inconsistent indexes or a destructor under authority locks |
+| Owners, projections, inline budgets and notice obligations commit together | [AuthorityState::preflight_edits](../src/authority/state.rs) validates quotas, uniqueness and bounds before `outbox.commit` and `apply_edits`. Retired payloads drop after guard release | [Concurrency](../src/authority/tests/concurrency.rs): preflight refusal, single-pass history omission and payload retirement; [state transitions](../src/authority/tests/state_transitions.rs): full-index oracle | Partial membership, inconsistent indexes or a destructor under authority locks |
 | Admission counts each affected existing owner once against the shared bound | [Membership](../src/authority/membership.rs) budgets the union of replacement families, capacity-trim families and late-producer descendants | [Membership](../src/authority/tests/membership.rs): exact 100, refusing 101 and overlapping families | Unbounded mutation work or incorrect capacity refusal |
 | Cancellation releases the capability it owns without erasing committed effects | [Job and active permit](../src/authority/jobs.rs), [budget](../src/authority/budget.rs) and [outbox](../src/authority/notice.rs) own separate lifetimes; activation follows guard release | [Execution](../src/authority/tests/execution.rs) and [notice](../src/authority/tests/notice.rs): pause/stop refund, cancelled waiters and publisher failure | Leaked capacity, missing publication or a blocked caller |
 | Authority verification holds admitted compute capacity and preserves runtime progress | [ComputePermit](../src/authority/service.rs) owns the slot; [verification](../src/authority/jobs.rs) borrows it across computation | [Execution](../src/authority/tests/execution.rs): full one/two/four-worker capacity, pause, stop and refund; [runtime adapter](../src/tests/util.rs): synchronous work across pending polls | Bypassing concurrency or pause admission; starving controls; releasing active memory before settlement |
@@ -36,8 +36,15 @@ recorded during resolution and every live index read inside `commit_with`. Use
 the late-reader, stale-rejection and shared mutation-budget cases to challenge
 the changed rule.
 
-For a new `AuthorityState` projection, start with `AuthorityState::apply_edits`,
-`apply_clear` and `apply_lifecycle` in [state.rs](../src/authority/state.rs).
+For a change to proposal callbacks, start at `SurvivingGraph` in
+[chain.rs](../src/authority/chain.rs). A rejection describes the old graph.
+A promotion describes the graph left by this block. Check both rank-cache
+states, the ancestor limit and the case where a parent commits in the same
+block. For concurrent arrivals, [chain tests](../src/authority/tests/chain.rs)
+cover a full insertion log and one entry beyond its capacity.
+
+For a new `AuthorityState` projection, start with `apply_edits`,
+`replace_generation` and `apply_lifecycle` in [state.rs](../src/authority/state.rs).
 Extend the independent `assert_state` oracle in
 [state transitions](../src/authority/tests/state_transitions.rs), including
 clear and lifecycle changes. If it retains more memory, check `compute_owner_amount`

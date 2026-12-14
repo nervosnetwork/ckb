@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     final state changes validate off-lock `Premises` and commit atomically under
     one short-hold `RwLock<AuthorityState>` (`Store::commit_with` / priority
     chain commits with `ReorgGate`). See [lock ordering](docs/architecture/COMMIT.md#preflight-atomic-mutation-and-lock-hierarchy).
+  - Reuse live descendant totals for proposal callbacks when the accepted
+    graph is unchanged and the ancestor limit is proven. A forward block can
+    tolerate up to 256 concurrent independent leaf admissions before retrying.
   - Committed effects publish strictly after lock release on a dedicated
     `TxPoolPublisher` OS thread (with batched `RecentReject` RocksDB writes),
     while callback-free in-memory local fast-path batches flat-combine inline

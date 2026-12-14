@@ -65,20 +65,20 @@ reads (`point`, `observe_resolution`, `read_template`, `capture_summary`,
 
 `chain::commit_reconcile` runs in three phases:
 
-1. **Off-lock preparation**: extracts canonical `ChainFacts` and compacts
-   detached block transactions in parallel across threads (`std::thread::scope`)
-   for large forks.
-2. **Read-phase parallel planning**: under a shared `state.read()` guard (so
-   concurrent RPC reads continue uninterrupted), plans conflicts, detached-header
-   or rule-change recovery scans (which may scan the live owner table across
-   threads when detached blocks or script-rule changes occur), descendant
-   closures, `edits`, `effects`, wake hints, and localized connected-component
-   proposal callbacks (`collect_surviving_component`, reducing callback
-   aggregation from $O(|\text{pool}|)$ to $O(|\text{component}|)$).
-3. **Atomic write cutover**: acquires `state.write()` via
-   `Store::commit_reorg_releasing`, confirms the base view and either an
-   unchanged mutation epoch or a bounded set of disjoint leaf insertions, then
-   applies the plan. A conflicting commit triggers a retry under reorg priority.
+1. Build `ChainFacts` and compact detached transactions outside the lock.
+2. Under a shared read lock, compute owner edits, wake keys and effects.
+   [Proposal callbacks](EXECUTION.md) see the graph after those edits.
+3. Under the write lock, `ReconcilePlan::validate` checks the view and
+   intervening mutations. A stale plan retries under reorg priority.
+
+A forward block with unchanged script rules and no preaccepted owners or
+waiters may tolerate concurrent admissions. `AuthorityState::record_mutation`
+retains the last 256 consecutive independent leaf insertions. Every other
+mutation clears the log. The difference between the observed and current
+epochs tells `leaf_inserts_since` how many records the plan needs. A shorter
+log means a missing or incompatible change, so the writer retries. Otherwise
+it checks each new owner against the block's transactions, spends and proposal
+statuses. Even a full log can prove a plan valid if all intervening changes fit.
 
 If reconciliation runs out of capacity, `commit_recover_bounded` takes reorg
 priority and captures candidates under a read guard. Detached bodies supersede
@@ -98,7 +98,7 @@ and compact `accepted_resolution` off-lock. Inside `Store::commit_with`:
 3. Optional replacement history is decided in **one single pass** against live `state.usage.history` and `limits.history` (no second lock retry).
 4. `state.preflight_edits` checks revision arithmetic, proposal short-ID uniqueness, peer bans, accepted-spender uniqueness, exact inline `AccountUsage` quotas and wake-pass bounds.
 5. `outbox.commit` reserves the complete ordered notice batch.
-6. `state.apply_edits` mutates all owners, indexes, queues, `eviction_bounds` and `pending_ranks` infallibly.
+6. `state.apply_edits` updates ownership, indexes, queues and resource charges together.
 7. The write guard drops; `Store::commit_inner` activates the outbox batch (or flat-combines callback-free in-memory local fast-path batches inline via `Batch::activate_nonblocking`), notifies waiters/template driver and drops displaced `Arc<Entry>` payloads outside the lock.
 
 If any step in 1–5 returns `Stale`, `Rejected` or `Full`, nothing is mutated
@@ -138,29 +138,25 @@ flowchart TB
     V -->|No| X["Release lock; no state mutation"]
     V -->|Yes| O["Reserve complete Outbox batch"]
     O -->|Full| X
-    O -->|Reserved| M["AuthorityState::apply_edits<br/>Two-pass order-independent update"]
+    O -->|Reserved| M["AuthorityState::apply_edits<br/>Owners, waiter registration, wakes"]
     M --> U["Release state.write()<br/>Activate Outbox · Notify · Drop retired payloads"]
 ```
 
-Inside `AuthorityState::apply_edits`, mutations execute in an order-independent
-two-pass sequence:
-1. **Pass 1**: Skip no-op `Arc::ptr_eq` edits; detach all `before` entries from
-   owners, spenders, `cell_deps`, `children`, waiters, peers, deadlines, queues,
-   `eviction_bounds` and `pending_ranks`; attach all `after` owners and accepted
-   graph edges; bump `accepted_revision` and `accepted_removal_revision`; bump
-   `rank_generation` only when an accepted rewrite or a removal with surviving
-   accepted children can reprice descendants.
-2. **Pass 2**: Register new `Waiting` and `Replaced` rows against the final
-   `spenders` table so `RecoveryTriggers::defer_creation_event(spent)` is
-   independent of edit hash order, initializing newly created wait rows from
-   the monotonic `wake_epoch` high-water mark so retired/recreated rows cannot
-   alias stale wake passes.
-3. **Pass 3**: Advance dirty wake rows (skipped in O(1) when `waiters` is empty).
+`AuthorityState::apply_edits` has three passes.
 
-`preflight_edits` checks every fallible condition before `outbox.commit` and
-`apply_edits` run, with a zero-allocation fast path for single-edit commits.
-Allocation follows Rust's abort-on-OOM contract; any structural integrity fault
-sets the shared `faulted` flag, wakes all waiters and prevents persistence.
+1. For each changed owner, detach the old entry and attach its replacement.
+   Update resource charges, graph indexes, queues and accepted revisions.
+   Finish descendant updates against the resulting graph and invalidate ranks
+   if a surviving descendant may need repricing.
+2. Register new `Waiting` and `Replaced` rows against the final spender table.
+   This makes creation-event deferral independent of edit order. New rows
+   start at the `wake_epoch` high-water mark to avoid stale wake passes.
+3. Start a wake pass for each distinct affected key with eligible waiters.
+
+`preflight_edits` checks quotas, uniqueness and counter bounds before
+`outbox.commit`. Applying the edits still checks internal invariants. A
+structural fault closes the generation, wakes waiters and prevents persistence.
+Allocation follows Rust's abort-on-OOM contract.
 
 For lifecycle transitions (`apply_lifecycle`), owner edits install against the
 old view first, then `gap_count` and `proposed_count` advance against the new
@@ -218,16 +214,17 @@ family can change rank when it loses a shared descendant.
 
 ### Chunked pending priority ranks
 
-[RankedPriorities](../../src/authority/ranks.rs) lazily maintains pending and gap
-transaction priorities in fixed-size sorted chunks (`CHUNK_TARGET = 128`) keyed
-by `(AncestorsScoreSortKey, [u8; 32])`, paired with `rank_generation` and
-`max_ancestors_bound`:
+[RankedPriorities](../../src/authority/ranks.rs) orders pending and gap
+transactions by ancestor score, then earlier arrival and smaller hash.
+Sorted chunks target 128 entries. A hash index locates the priority to remove.
 
-- A fresh or reset generation starts with `pending_ranks` unbuilt
-  (`RankedPriorities::invalid()`), so admission and block-reorg writes incur
-  zero rank-index CPU or memory overhead unless `get_tx_detail` is queried.
-- Once a `get_tx_detail` query rebuilds and installs the index off-lock,
-  independent admissions and removals maintain it incrementally in
-  `O(log N + chunk)` inside `apply_edits` using the admission's already-validated
-  ancestor aggregate, and subsequent detail queries count higher-priority entries
-  in O(chunks) while walking live children directly.
+The first `get_tx_detail` after invalidation rebuilds ranks off-lock. The
+writer installs them only if the captured view, accepted revision and rank
+generation still match. Ordinary insertions and removals maintain the index
+incrementally. The query counts higher-priority entries across chunks and
+reads the descendant count from the live aggregate.
+
+A rebuild visits **all** accepted owners, including Proposed. The `longest`
+field bounds their ancestor counts while the index is current. Removing an
+owner can leave the bound conservatively high. A lower requested limit must
+still be checked before reusing the graph.

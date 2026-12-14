@@ -166,7 +166,7 @@ pub(super) fn visit_ancestors(
             continue;
         }
         let (positions, seen) = traversal.get_or_insert_with(|| {
-            let positions: HashMap<_, _> = entries
+            let positions: FastHashMap<_, _> = entries
                 .iter()
                 .enumerate()
                 .map(|(index, entry)| (entry.transaction.hash_ref(), index))
@@ -214,7 +214,7 @@ pub(super) fn visit_ancestors(
 pub(super) fn aggregates<'a>(
     members: impl Iterator<Item = &'a Arc<Entry>>,
     max_ancestors: usize,
-) -> Result<HashMap<[u8; 32], NeighborhoodTotals>, Error> {
+) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
     let entries: Vec<_> = members.map(Arc::as_ref).collect();
     let mut totals = vec![NeighborhoodTotals::default(); entries.len()];
     visit_ancestors(&entries, max_ancestors, |root, ancestors, sum| {
@@ -911,7 +911,7 @@ fn plan_multi_edit_admission(
     } = prepared;
     let order = removal_order(state, &removed)?;
     let removed_totals = (options.emit_effects() && order.len() > 1)
-        .then(|| state.removal_totals(&order, config.max_ancestors_count))
+        .then(|| state.live_totals(&order, config.max_ancestors_count))
         .transpose()?;
     let mut history_entries = collect_replacement_history(
         state,
@@ -1203,7 +1203,7 @@ pub(super) fn commit_removal(
             order.truncate(MAX_POOL_MUTATION_CANDIDATES);
         }
         let removed_totals = (reason.is_some() && order.len() > 1)
-            .then(|| tx.state.removal_totals(&order, config.max_ancestors_count))
+            .then(|| tx.state.live_totals(&order, config.max_ancestors_count))
             .transpose()?;
         let mut effects = Vec::new();
         let mut edits = Vec::with_capacity(order.len());

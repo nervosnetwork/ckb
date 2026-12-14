@@ -1665,6 +1665,67 @@ fn proposal_callback_includes_unchanged_descendants() {
 }
 
 #[test]
+fn proposal_callbacks_validate_unchanged_descendants_with_and_without_ranks() {
+    let store = store();
+    let root = output_tx(6540);
+    let hash = accept(&store, root.clone(), 11, 1, Status::Pending);
+    let owner = store.point(&hash).1.unwrap();
+    let mut accepted = owner.accepted().unwrap().clone();
+    accepted.forced_status = None;
+    replace(&store, owner, Phase::Accepted(accepted));
+
+    // Two components have more non-leaf owners than there are strict ancestors
+    // on any path. Only the first root changes proposal status.
+    let other = accept(&store, output_tx(6541), 17, 1, Status::Pending);
+    for (nonce, parent) in [(6542, hash.clone()), (6543, other)] {
+        accept(
+            &store,
+            spend(nonce, &[OutPoint::new(parent, 0)], &[]),
+            13,
+            1,
+            Status::Pending,
+        );
+    }
+    let (view, base) = store.snapshot();
+    let block = BlockBuilder::default().transaction(tx(0)).build();
+    let next = snapshot(
+        &base,
+        &block,
+        HashSet::new(),
+        [root.proposal_short_id()].into(),
+    );
+    let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
+    let mut limits = config();
+    limits.max_ancestors_count = 1;
+    for warm in [false, true] {
+        if warm {
+            store.ranked_detail(&hash, 2).unwrap();
+        }
+        // The root alone fits. Its unchanged child still has two ancestors.
+        assert!(matches!(
+            commit_reconcile(&store, &command, &limits),
+            Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
+        ));
+        assert_eq!(store.snapshot().0, view);
+    }
+    limits.max_ancestors_count = 2;
+    let batch = commit_reconcile(&store, &command, &limits)
+        .unwrap()
+        .unwrap();
+    let callbacks: Vec<_> = batch
+        .effects()
+        .iter()
+        .filter_map(Effect::callback)
+        .collect();
+    let [CallbackEvent::Proposed(entry)] = callbacks.as_slice() else {
+        panic!("expected only the promoted root");
+    };
+    assert_eq!(entry.transaction.hash(), hash);
+    assert_eq!(entry.descendants_count, 2);
+    assert_eq!(entry.descendants_fee.as_u64(), 24);
+}
+
+#[test]
 fn reorg_conflict_wins_where_recovery_and_conflict_descendants_intersect() {
     let store = store();
     let time_locked = output_tx(8700)

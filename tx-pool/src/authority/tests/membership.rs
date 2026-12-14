@@ -959,12 +959,12 @@ fn batched_removal_totals_match_individual_snapshots_with_shared_ancestors_and_d
     for selected in [hashes.as_slice(), subset.as_slice()] {
         let keys: Vec<[u8; 32]> = selected.iter().map(hash_key).collect();
         let totals = state
-            .removal_totals(&keys, config().max_ancestors_count)
+            .live_totals(&keys, config().max_ancestors_count)
             .unwrap();
         for key in keys.iter() {
             let old = state.owner(key).unwrap();
             let individual = state
-                .removal_totals(&[*key], config().max_ancestors_count)
+                .live_totals(&[*key], config().max_ancestors_count)
                 .unwrap()[key];
             assert_eq!(
                 membership::entry_snapshot(old, totals[key]).unwrap(),
