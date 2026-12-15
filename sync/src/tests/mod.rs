@@ -19,7 +19,7 @@ mod sync_shared;
 
 mod synchronizer;
 mod types;
-mod util;
+pub(crate) mod util;
 
 const DEFAULT_CHANNEL: usize = 128;
 

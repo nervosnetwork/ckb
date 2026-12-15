@@ -30,7 +30,6 @@ impl<'a> GetBlockTransactionsProcess<'a> {
         }
     }
 
-    #[allow(clippy::needless_collect)]
     pub async fn execute(self) -> Status {
         let shared = self.relayer.shared();
         {
@@ -91,7 +90,7 @@ impl<'a> GetBlockTransactionsProcess<'a> {
                     block
                         .transactions()
                         .get(Into::<u32>::into(i) as usize)
-                        .cloned()
+                        .map(|tx| tx.data())
                 })
                 .collect::<Vec<_>>();
 
@@ -100,22 +99,13 @@ impl<'a> GetBlockTransactionsProcess<'a> {
                 .uncle_indexes()
                 .iter()
                 .filter_map(|i| block.uncles().get(Into::<u32>::into(i) as usize))
+                .map(|uncle| uncle.data())
                 .collect::<Vec<_>>();
 
             let content = packed::BlockTransactions::new_builder()
                 .block_hash(block_hash)
-                .transactions(
-                    transactions
-                        .into_iter()
-                        .map(|tx| tx.data())
-                        .collect::<Vec<_>>(),
-                )
-                .uncles(
-                    uncles
-                        .into_iter()
-                        .map(|uncle| uncle.data())
-                        .collect::<Vec<_>>(),
-                )
+                .transactions(transactions)
+                .uncles(uncles)
                 .build();
             let message = packed::RelayMessage::new_builder().set(content).build();
 
