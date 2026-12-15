@@ -615,7 +615,9 @@ impl Relayer {
 
     /// Ask for relay transaction by hash from all peers
     pub async fn ask_for_txs(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        for (peer, mut tx_hashes) in self.shared().state().pop_ask_for_txs() {
+        for (peer, mut tx_hashes) in self.shared().state().pop_ask_for_txs_at(Instant::now, || {
+            Some(nc.connected_peers().into_iter().collect())
+        }) {
             if !tx_hashes.is_empty() {
                 debug_target!(
                     crate::LOG_TARGET_RELAY,
