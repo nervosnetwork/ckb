@@ -323,6 +323,52 @@ fn producer_reattached_on_the_new_chain_keeps_its_pool_resolved_reader_accepted(
 }
 
 #[test]
+fn reattached_producer_invalidates_readers_with_detached_block_metadata() {
+    let store = store();
+    let parent = output_tx(6536);
+    let original = command(&store, vec![parent.clone()]);
+    apply(&store, &original);
+    let detached = original.into_fork().unwrap().attached_blocks;
+    let previous = detached.front().unwrap();
+    let point = OutPoint::new(parent.hash(), 0);
+    let child = accept(&store, spend(6537, &[point], &[]), 1, 1, Status::Pending);
+    let owner = store.point(&child).1.unwrap();
+    let mut value = owner.accepted().unwrap().clone();
+    assert!(!value.context_sensitive);
+    Arc::make_mut(&mut value.transaction).resolved_inputs[0].transaction_info =
+        Some(ckb_types::core::TransactionInfo::new(
+            previous.number(),
+            previous.epoch(),
+            previous.hash(),
+            1,
+        ));
+    replace(&store, owner, Phase::Accepted(value));
+    let reader = accept(
+        &store,
+        spend(6538, &[], &[OutPoint::new(child.clone(), 0)]),
+        1,
+        1,
+        Status::Pending,
+    );
+    let next = BlockBuilder::default()
+        .timestamp(7)
+        .transaction(tx(0))
+        .transaction(parent.clone())
+        .build();
+    let base = snapshot(&store.snapshot().1, &next, HashSet::new(), HashSet::new());
+    apply(
+        &store,
+        &ChainReorgArgs::for_test(detached, [next].into(), base),
+    );
+    assert!(store.point(parent.hash_ref()).1.is_none());
+    for hash in [child, reader] {
+        let owner = store.point(&hash).1.unwrap();
+        assert!(matches!(owner.phase, Phase::Resolve));
+        assert_eq!(owner.source, Source::Recovery);
+    }
+}
+
+#[test]
 fn chain_commit_preserves_supplied_order_for_colliding_compact_ids() {
     let store = store();
     let first = Byte32::new([9; 32]);

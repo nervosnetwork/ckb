@@ -8,8 +8,6 @@ pub(crate) const PEER_BAN_FENCE_CAPACITY: usize = 1024;
 pub(crate) const MIN_ESTIMATE_TARGET: u64 = 3;
 pub(crate) const MAX_ESTIMATE_TARGET: u64 = 131;
 
-pub(crate) const GAP_PROPOSAL_INDEX: u64 = 0;
-
 /// Internal charged residency ceilings, separate from serialized pool capacity.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResidencyLimits {

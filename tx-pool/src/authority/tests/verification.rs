@@ -801,10 +801,22 @@ fn verification_environment_obeys_phase_owned_commit_bounds() {
             let production = environment(status, &snapshot).block_number(window);
             let expected = match status {
                 Status::Pending => tip + 1 + closest,
-                Status::Gap => tip + closest,
+                Status::Gap => tip + closest.min(2),
                 Status::Proposed => tip + 1,
             };
             assert_eq!(production, expected);
+            if status == Status::Gap && closest >= 2 {
+                // The oldest proposal still in Gap becomes eligible at the next tip.
+                let id = tx(440).proposal_short_id();
+                let mut table = ckb_proposal_table::ProposalTable::new(window).unwrap();
+                let height = tip + 2 - closest;
+                table.insert(height, [id.clone()]);
+                let view = table.finalize(&Default::default(), tip);
+                assert_eq!(view.status(&id), Status::Gap);
+                let next = table.finalize(&view, tip + 1);
+                assert_eq!(next.status(&id), Status::Proposed);
+                assert_eq!(production, height + closest);
+            }
         }
     }
 }

@@ -126,20 +126,18 @@ impl Verified {
 }
 
 pub(super) fn environment(status: Status, snapshot: &Snapshot) -> TxVerifyEnv {
-    match status {
-        Status::Pending => TxVerifyEnv::new_submit(snapshot.tip_header()),
-        Status::Gap => {
-            TxVerifyEnv::new_proposed(snapshot.tip_header(), crate::constants::GAP_PROPOSAL_INDEX)
-        }
-        Status::Proposed => TxVerifyEnv::new_proposed(
-            snapshot.tip_header(),
-            snapshot
-                .consensus()
-                .tx_proposal_window()
-                .closest()
-                .saturating_sub(1),
-        ),
-    }
+    let tip = snapshot.tip_header();
+    let closest = snapshot.consensus().tx_proposal_window().closest();
+    // The oldest proposal in Gap can enter Proposed at the next tip.
+    // A proposal cannot predate block one, even in a long custom window.
+    let age = match status {
+        Status::Pending => return TxVerifyEnv::new_submit(tip),
+        Status::Gap => closest
+            .saturating_sub(2)
+            .min(tip.number().saturating_sub(1)),
+        Status::Proposed => closest.saturating_sub(1),
+    };
+    TxVerifyEnv::new_proposed(tip, age)
 }
 
 /// Synchronous local verification executed inside the caller's existing

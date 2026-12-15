@@ -459,9 +459,14 @@ fn owner_needs_recovery(entry: &Entry, facts: &ChainFacts, rules_changed: bool) 
                 .chain(&value.transaction.resolved_cell_deps)
                 .chain(&value.transaction.resolved_dep_groups)
                 .any(|cell| {
-                    facts
-                        .detached_transactions
-                        .contains(&cell.out_point.tx_hash())
+                    // Reattaching a producer preserves its outpoint, but its
+                    // old block location no longer describes the live cell.
+                    cell.transaction_info
+                        .as_ref()
+                        .is_some_and(|info| facts.detached_headers.contains(&info.block_hash))
+                        || facts
+                            .detached_transactions
+                            .contains(&cell.out_point.tx_hash())
                 })
             || entry
                 .transaction
