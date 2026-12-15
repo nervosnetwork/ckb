@@ -562,6 +562,7 @@ async fn pause_during_compute_capacity_wait_refunds_permit_and_stop_wakes_waiter
         .unwrap();
     let mut compute = Box::pin(pool.compute_background());
     assert!(futures_util::poll!(compute.as_mut()).is_pending());
+    let epoch = pool.compute.capacity_epoch();
     pool.verification.suspend().unwrap();
     drop(occupied);
     assert!(futures_util::poll!(compute.as_mut()).is_pending());
@@ -571,6 +572,9 @@ async fn pause_during_compute_capacity_wait_refunds_permit_and_stop_wakes_waiter
         Err(Error::Full(FullReason::Other("verification is suspended")))
     ));
     assert_eq!(pool.cpu.available_permits(), capacity);
+
+    // Both the suspended compute and the failed preview returned a CPU slot.
+    assert_eq!(pool.compute.capacity_epoch(), epoch.wrapping_add(2));
 
     // Resume is already published before the suspended future is polled again.
     pool.verification.resume().unwrap();
@@ -2363,11 +2367,14 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
     // settle continues holding its active-memory permit until actually dropped,
     // so new callers cannot exceed `active_jobs` even though a CPU slot freed.
     drop(local1_cpu);
+    let epoch = pool.compute.capacity_epoch();
     assert!(matches!(
         pool.try_fast_direct_capacity(),
         Err(FastCapacityError::Contended)
     ));
+    assert_eq!(pool.compute.capacity_epoch(), epoch);
     drop(local1_mem);
+    assert_eq!(pool.compute.capacity_epoch(), epoch.wrapping_add(1));
     let local_reclaimed = pool
         .try_fast_direct_capacity()
         .ok()

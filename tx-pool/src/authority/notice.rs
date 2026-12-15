@@ -1285,42 +1285,34 @@ impl Outbox {
             });
         match spawned {
             Ok(thread_handle) => {
-                let abort_outbox = Arc::clone(&self);
-                handle.spawn(async move {
-                    struct AbortGuard {
-                        outbox: Arc<Outbox>,
-                        signal: CancellationToken,
-                        thread: Option<std::thread::JoinHandle<()>>,
-                        finished: bool,
-                    }
-                    impl Drop for AbortGuard {
-                        fn drop(&mut self) {
-                            if !self.finished {
-                                self.signal.cancel();
-                                self.outbox.publication_failed();
-                            }
-                            if let Some(thread) = self.thread.take() {
-                                let _ = thread.join();
-                            }
+                struct AbortGuard {
+                    outbox: Arc<Outbox>,
+                    signal: CancellationToken,
+                    finished: bool,
+                }
+                impl Drop for AbortGuard {
+                    fn drop(&mut self) {
+                        if !self.finished {
+                            self.signal.cancel();
+                            self.outbox.publication_failed();
                         }
                     }
-                    let mut guard = AbortGuard {
-                        outbox: abort_outbox,
-                        signal,
-                        thread: Some(thread_handle),
-                        finished: false,
-                    };
-                    let result = match done_rx.await {
-                        Ok(result) => result,
-                        Err(_) => Err(Error::Fault("notice publisher")),
-                    };
+                }
+                // Arm before spawning so cancellation before the first poll also
+                // wakes the publisher. A timed-out callback owns its endpoints
+                // until it returns. Never join that thread on a runtime worker.
+                let guard = AbortGuard {
+                    outbox: self,
+                    signal,
+                    finished: false,
+                };
+                handle.spawn(async move {
+                    let mut guard = guard;
+                    let result = done_rx
+                        .await
+                        .unwrap_or(Err(Error::Fault("notice publisher")));
                     guard.finished = true;
-                    if let Some(thread) = guard.thread.take() {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = thread.join();
-                        })
-                        .await;
-                    }
+                    let _ = tokio::task::spawn_blocking(move || thread_handle.join()).await;
                     result
                 })
             }

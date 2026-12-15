@@ -529,8 +529,9 @@ impl Pool {
                 permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,
                 _ = self.stopped.cancelled() => return Err(Error::Closed),
             };
+            let cpu = ComputePermit::new(cpu, self.compute.signal());
             match self.channel_ready(channel) {
-                Ok(()) => return Ok(ComputePermit::new(cpu, self.compute.signal())),
+                Ok(()) => return Ok(cpu),
                 Err(Error::Full(_)) => drop(cpu),
                 Err(error) => return Err(error),
             }
@@ -562,8 +563,9 @@ impl Pool {
             && self.channel_ready(&self.local_commands).is_ok()
             && let Ok(permit) = Arc::clone(headroom).try_acquire_owned()
         {
+            let permit = ComputePermit::new(permit, self.compute.signal());
             match self.channel_ready(&self.local_commands) {
-                Ok(()) => return Ok(ComputePermit::new(permit, self.compute.signal())),
+                Ok(()) => return Ok(permit),
                 Err(Error::Full(_)) => drop(permit),
                 Err(error) => return Err(error),
             }
@@ -576,9 +578,10 @@ impl Pool {
         let cpu = Arc::clone(&self.cpu)
             .try_acquire_owned()
             .map_err(|_| Error::Full("active computation".into()))?;
+        let cpu = ComputePermit::new(cpu, self.compute.signal());
         self.channel_ready(&self.local_commands)?;
         let memory = self.store.budget.active(Source::Local)?;
-        Ok((ComputePermit::new(cpu, self.compute.signal()), memory))
+        Ok((cpu, memory))
     }
 
     fn try_fast_direct_capacity(&self) -> Result<(ComputePermit, ActivePermit), FastCapacityError> {
@@ -588,22 +591,20 @@ impl Pool {
             Err(Error::Full(_)) => return Err(FastCapacityError::Suspended),
             Err(error) => return Err(FastCapacityError::Other(error)),
         }
-        let cpu = match Arc::clone(&self.cpu).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => match &self.local_headroom_cpu {
-                Some(headroom) => match Arc::clone(headroom).try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => return Err(FastCapacityError::Contended),
-                },
-                None => return Err(FastCapacityError::Contended),
-            },
-        };
-        let memory = match self.store.budget.active(Source::Local) {
-            Ok(memory) => memory,
-            Err(Error::Full(_)) => return Err(FastCapacityError::Contended),
-            Err(error) => return Err(FastCapacityError::Other(error)),
-        };
-        Ok((ComputePermit::new(cpu, self.compute.signal()), memory))
+        self.store
+            .budget
+            .try_local_with(|| {
+                let cpu = Arc::clone(&self.cpu).try_acquire_owned().ok().or_else(|| {
+                    Arc::clone(self.local_headroom_cpu.as_ref()?)
+                        .try_acquire_owned()
+                        .ok()
+                })?;
+                Some(ComputePermit::new(cpu, self.compute.signal()))
+            })
+            .map_err(|error| match error {
+                Error::Full(_) => FastCapacityError::Contended,
+                error => FastCapacityError::Other(error),
+            })
     }
 
     async fn acquire_direct_slot(&self) -> Result<OwnedSemaphorePermit, Error> {

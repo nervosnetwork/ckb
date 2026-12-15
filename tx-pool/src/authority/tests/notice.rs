@@ -952,6 +952,35 @@ async fn publisher_abort_keeps_a_running_callback_and_its_batch_owned_until_retu
     assert!(outbox.faulted.load(Ordering::SeqCst));
 }
 
+#[tokio::test]
+async fn cancelling_the_dedicated_publisher_does_not_join_a_running_callback() {
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let entered = std::sync::Mutex::new(Some(entered));
+    let mut callbacks = Callbacks::new();
+    callbacks.register_pending(Box::new(move |_| {
+        entered.lock().unwrap().take().unwrap().send(()).unwrap();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+    }));
+    let (outbox, endpoints, _rx) = fixture(callbacks);
+    let batch = append(&outbox, vec![callback_effect(804)]);
+    batch.activate(&outbox);
+    let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+    let signal = CancellationToken::new();
+    let publisher = Arc::clone(&outbox).spawn_dedicated(&handle, endpoints, signal.clone());
+    started.await.unwrap();
+    publisher.abort();
+    assert!(publisher.await.unwrap_err().is_cancelled());
+    assert!(signal.is_cancelled());
+    assert!(outbox.faulted.load(Ordering::SeqCst));
+    assert!(!batch.is_published());
+    release.send(()).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_callbacks_do_not_cross_the_blocking_boundary() {
     let (_, mut endpoints, _) = fixture(Callbacks::new());

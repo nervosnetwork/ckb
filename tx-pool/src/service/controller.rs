@@ -497,12 +497,20 @@ impl TxPoolController {
             && let Some(pool) = self.pool.upgrade()
         {
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<LocalFastReply>();
-            let worker_pool = Arc::clone(&pool);
             let handle = self.handle.clone();
             let mut pending = Some((tx, permit, reply_tx, direct, handle));
             let job: LocalTask = Box::new(move || {
                 let Some((tx, permit, reply_tx, direct, handle)) = pending.take() else {
                     return LocalStep::Finished;
+                };
+                // A queued retry must not keep its own compute pool alive.
+                let worker_pool = match direct.upgrade() {
+                    Ok(pool) => pool,
+                    Err(error) => {
+                        drop(permit);
+                        let _ = reply_tx.send(LocalFastReply::Done(Err(error)));
+                        return LocalStep::Finished;
+                    }
                 };
                 match std::panic::catch_unwind(AssertUnwindSafe(|| {
                     worker_pool.try_execute_local_fast(tx)
@@ -531,12 +539,11 @@ impl TxPoolController {
                         LocalStep::RetryOnCapacity
                     }
                     Ok(LocalFastOutcome::FallbackAsync(tx)) => {
-                        let fallback_pool = Arc::clone(&worker_pool);
                         handle.spawn(async move {
                             let _permit = permit;
                             let res = direct
-                                .run_async(&fallback_pool, async {
-                                    fallback_pool
+                                .run_async(&worker_pool, async {
+                                    worker_pool
                                         .submit_local(tx)
                                         .await
                                         .map(|result| result.map(|_| ()))

@@ -153,6 +153,11 @@ impl ComputePool {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::authority) fn capacity_epoch(&self) -> u64 {
+        self.shared.capacity_epoch.load(Ordering::SeqCst)
+    }
+
     pub(super) fn notify_capacity(&self) {
         self.signal().notify();
     }
@@ -422,32 +427,35 @@ fn worker_loop(shared: Arc<Shared>) {
                 std::panic::catch_unwind(AssertUnwindSafe(&mut task)),
                 Ok(LocalStep::RetryOnCapacity)
             );
-            q = shared.queue.lock();
-            if retry {
-                if q.closed {
-                    drop(q);
-                    drop(task);
-                    return;
-                }
-                q.local.push_front(task);
-                shared.local_queued.fetch_add(1, Ordering::SeqCst);
-                if !q.permitted.is_empty() {
-                    continue;
-                }
-                shared.waiting_capacity.fetch_add(1, Ordering::SeqCst);
-                while !q.closed
-                    && q.permitted.is_empty()
-                    && shared.capacity_epoch.load(Ordering::SeqCst) == epoch
-                {
-                    q.capacity_idle = q.capacity_idle.saturating_add(1);
-                    shared.capacity_ready.wait(&mut q);
-                    q.capacity_idle = q.capacity_idle.saturating_sub(1);
-                }
-                shared.waiting_capacity.fetch_sub(1, Ordering::SeqCst);
-                should_spin = false;
-            } else {
+            if !retry {
+                // Releasing the last owner of a task can close this queue.
+                drop(task);
                 should_spin = true;
+                q = shared.queue.lock();
+                continue;
             }
+            q = shared.queue.lock();
+            if q.closed {
+                drop(q);
+                drop(task);
+                return;
+            }
+            q.local.push_front(task);
+            shared.local_queued.fetch_add(1, Ordering::SeqCst);
+            if !q.permitted.is_empty() {
+                continue;
+            }
+            shared.waiting_capacity.fetch_add(1, Ordering::SeqCst);
+            while !q.closed
+                && q.permitted.is_empty()
+                && shared.capacity_epoch.load(Ordering::SeqCst) == epoch
+            {
+                q.capacity_idle = q.capacity_idle.saturating_add(1);
+                shared.capacity_ready.wait(&mut q);
+                q.capacity_idle = q.capacity_idle.saturating_sub(1);
+            }
+            shared.waiting_capacity.fetch_sub(1, Ordering::SeqCst);
+            should_spin = false;
             continue;
         }
         if q.closed {
@@ -496,6 +504,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.dropped.send(self.id);
         }
+    }
+
+    #[test]
+    fn completed_local_task_releases_its_captures_outside_the_queue() {
+        struct CheckQueue(Arc<Shared>, mpsc::Sender<bool>);
+        impl Drop for CheckQueue {
+            fn drop(&mut self) {
+                let _ = self.1.send(self.0.queue.try_lock().is_some());
+            }
+        }
+        let pool = ComputePool::new(1);
+        let (send, recv) = mpsc::channel();
+        let witness = CheckQueue(Arc::clone(&pool.shared), send);
+        assert!(
+            pool.push_local(Box::new(move || {
+                let _keep_alive = &witness;
+                LocalStep::Finished
+            }))
+            .is_ok()
+        );
+        assert!(recv.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 
     #[test]

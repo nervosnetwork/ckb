@@ -826,12 +826,15 @@ struct Active {
 }
 
 impl Active {
-    fn reserve(&mut self, peer: Option<PeerIndex>, limits: &Limits) -> Result<(), Error> {
-        let total = self
-            .total
+    fn next_total(&self, limits: &Limits) -> Result<usize, Error> {
+        self.total
             .checked_add(1)
             .filter(|total| *total <= limits.concurrency.active_jobs)
-            .ok_or(Error::Full(FullReason::Active))?;
+            .ok_or(Error::Full(FullReason::Active))
+    }
+
+    fn reserve(&mut self, peer: Option<PeerIndex>, limits: &Limits) -> Result<(), Error> {
+        let total = self.next_total(limits)?;
         if let Some(peer) = peer {
             let remote = self
                 .remote
@@ -918,6 +921,28 @@ impl ActiveBudget {
 
     pub(super) fn active_total(&self) -> usize {
         self.active.lock().total
+    }
+
+    /// Reserve both resources or neither. The CPU probe must be nonblocking.
+    /// Refunding a partial reservation would wake this same waiting worker.
+    pub(super) fn try_local_with<T>(
+        self: &Arc<Self>,
+        try_cpu: impl FnOnce() -> Option<T>,
+    ) -> Result<(T, ActivePermit), Error> {
+        if self.faulted() {
+            return Err(Error::Fault("quota counter"));
+        }
+        let mut active = self.active.lock();
+        let total = active.next_total(&self.limits)?;
+        let cpu = try_cpu().ok_or(Error::Full(FullReason::Active))?;
+        active.total = total;
+        Ok((
+            cpu,
+            ActivePermit {
+                budget: Arc::clone(self),
+                peer: None,
+            },
+        ))
     }
 
     pub(super) fn active(self: &Arc<Self>, source: Source) -> Result<ActivePermit, Error> {
