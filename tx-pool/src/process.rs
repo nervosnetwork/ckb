@@ -34,8 +34,10 @@ use ckb_verification::{
         VerifyCacheKey,
     },
 };
+use futures_util::FutureExt;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -649,16 +651,16 @@ impl TxPoolService {
                 );
                 let Some(orphan) = orphan else { continue };
                 let cycles = orphan.remote.declared_cycles;
-                if let Some((result, snapshot)) = self
-                    ._process_tx(
-                        orphan.tx.clone(),
-                        cycles,
-                        None,
-                        calibration::time_limit(cycles),
-                    )
-                    .await
+                match AssertUnwindSafe(self._process_tx(
+                    orphan.tx.clone(),
+                    cycles,
+                    None,
+                    calibration::time_limit(cycles),
+                ))
+                .catch_unwind()
+                .await
                 {
-                    match result {
+                    Ok(Some((result, snapshot))) => match result {
                         Ok(_) => {
                             self.send_result_to_relayer(TxVerificationResult::Ok {
                                 original_peer: Some(orphan.remote.peer),
@@ -674,6 +676,15 @@ impl TxPoolService {
                             self.handle_rejected_tx(&orphan.tx, Some(orphan.remote.peer), &reject)
                                 .await
                         }
+                    },
+                    Ok(None) => {}
+                    Err(payload) => {
+                        let tx_hash = orphan.tx.hash();
+                        error!(
+                            "orphan transaction verification panicked for {tx_hash}: {}",
+                            crate::verify_mgr::panic_payload_to_string(payload.as_ref())
+                        );
+                        self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
                     }
                 }
             }

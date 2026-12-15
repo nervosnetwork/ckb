@@ -323,7 +323,7 @@ impl VerifyMgr {
     }
 }
 
-fn panic_payload_to_string(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_payload_to_string(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_owned()
     } else if let Some(message) = payload.downcast_ref::<String>() {
