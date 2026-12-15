@@ -1,16 +1,26 @@
 use crate::relayer::{MAX_RELAY_TXS_BYTES_PER_BATCH, Relayer};
 use crate::{Status, StatusCode};
 use ckb_logger::warn_target;
+use ckb_network::PeerIndex;
 use ckb_types::{core, packed, prelude::*};
 
 pub struct BlockProposalProcess<'a> {
     message: packed::BlockProposalReader<'a>,
     relayer: &'a Relayer,
+    peer: PeerIndex,
 }
 
 impl<'a> BlockProposalProcess<'a> {
-    pub fn new(message: packed::BlockProposalReader<'a>, relayer: &'a Relayer) -> Self {
-        BlockProposalProcess { message, relayer }
+    pub fn new(
+        message: packed::BlockProposalReader<'a>,
+        relayer: &'a Relayer,
+        peer: PeerIndex,
+    ) -> Self {
+        BlockProposalProcess {
+            message,
+            relayer,
+            peer,
+        }
     }
 
     pub async fn execute(self) -> Status {
@@ -18,19 +28,14 @@ impl<'a> BlockProposalProcess<'a> {
         let sync_state = shared.state();
         {
             let block_proposals = self.message;
-            let max_block_proposals_limit = shared.consensus().max_block_proposals_limit();
-            let max_uncles_num = shared.consensus().max_uncles_num() as u64;
-            let Some(limit) = max_block_proposals_limit.checked_mul(max_uncles_num) else {
-                return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
-                    "consensus max_block_proposals_limit({max_block_proposals_limit}) * max_uncles_num({max_uncles_num}) overflows"
-                ));
+            let limit = match self.relayer.proposal_limit() {
+                Ok(limit) => limit,
+                Err(status) => return status,
             };
-            if (block_proposals.transactions().len() as u64) > limit {
+            if block_proposals.transactions().len() as u64 > limit {
                 return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
-                    "Transactions count({}) > consensus max_block_proposals_limit({}) * max_uncles_num({})",
+                    "Transactions count({}) > consensus proposal limit({limit})",
                     block_proposals.transactions().len(),
-                    max_block_proposals_limit,
-                    max_uncles_num,
                 ));
             }
 
@@ -56,33 +61,17 @@ impl<'a> BlockProposalProcess<'a> {
                 .saturating_sub(shared.consensus().tx_proposal_window().farthest()),
         );
 
-        let unknown_txs: Vec<core::TransactionView> = self
+        // A network response consumes only its own request, exactly once.
+        // Only a committed acceptance can mark the body known.
+        let asked_txs: Vec<core::TransactionView> = self
             .message
             .transactions()
             .iter()
-            .map(|x| x.to_entity().into_view())
-            .filter(|tx| !sync_state.already_known_tx(&tx.hash()))
-            .collect();
-
-        if unknown_txs.is_empty() {
-            return Status::ignored();
-        }
-
-        let proposals: Vec<packed::ProposalShortId> = unknown_txs
-            .iter()
-            .map(|tx| packed::ProposalShortId::from_tx_hash(&tx.hash()))
-            .collect();
-        // The in-flight row proves only that this network response was
-        // requested. Consume that request exactly once when its response
-        // arrives, but do not mark the raw transaction known before authority
-        // publishes Accepted. Controller failure therefore cannot suppress a
-        // later Remote supply, and replaying the same Proposal response cannot
-        // repeatedly enqueue validation work.
-        let removes = sync_state.remove_inflight_proposals(&proposals);
-        let asked_txs: Vec<_> = removes
-            .into_iter()
-            .zip(unknown_txs)
-            .filter_map(|(requested, tx)| requested.then_some(tx))
+            .map(|tx| tx.to_entity().into_view())
+            .filter(|tx| {
+                !sync_state.already_known_tx(&tx.hash())
+                    && sync_state.take_proposal_response(&tx.proposal_short_id(), self.peer)
+            })
             .collect();
 
         if asked_txs.is_empty() {

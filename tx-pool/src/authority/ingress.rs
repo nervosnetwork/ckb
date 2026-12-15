@@ -276,15 +276,15 @@ pub(super) fn commit_ingress(
             }
             (Some(old), _) if old.accepted().is_some() => return Ok(()),
             (Some(old), Source::Proposal { .. }) => {
-                if matches!(old.source, Source::Recovery | Source::Local) {
-                    return Ok(());
-                }
-                let same_witness = old.transaction.witness_hash() == transaction.witness_hash();
-                if same_witness && matches!(old.source, Source::Proposal { .. }) {
+                // The proposal identifies the raw transaction, not its witnesses.
+                // Promote only the exact remote body already being processed.
+                if !matches!(old.source, Source::Remote { .. })
+                    || old.transaction.witness_hash() != transaction.witness_hash()
+                {
                     return Ok(());
                 }
                 let phase = match &old.phase {
-                    Phase::Verify(resolved) if same_witness && resolved.view == tx.state.view => {
+                    Phase::Verify(resolved) if resolved.view == tx.state.view => {
                         Phase::Verify(Arc::clone(resolved))
                     }
                     _ => Phase::Resolve,

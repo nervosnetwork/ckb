@@ -494,7 +494,7 @@ async fn proposal_promotion_reuses_exact_resolution_and_rechecks_original_produc
 }
 
 #[test]
-fn proposal_promotion_resolves_again_for_changed_witness_or_resolution_view() {
+fn proposal_promotion_keeps_the_queued_witness_and_rechecks_stale_resolution() {
     use super::super::jobs;
     for change_witness in [false, true] {
         let store = Store::new(chain_snapshot(), &config()).unwrap();
@@ -530,6 +530,14 @@ fn proposal_promotion_resolves_again_for_changed_witness_or_resolution_view() {
         )
         .unwrap();
         let promoted = store.point(&verifying.hash()).1.unwrap();
+        if change_witness {
+            assert!(Arc::ptr_eq(&promoted, &verifying));
+            assert_ne!(
+                promoted.transaction.witness_hash(),
+                transaction.witness_hash()
+            );
+            continue;
+        }
         assert!(matches!(promoted.phase, Phase::Resolve));
         assert_eq!(
             promoted.transaction.witness_hash(),

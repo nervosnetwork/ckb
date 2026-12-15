@@ -23,7 +23,6 @@ use self::transactions_process::TransactionsProcess;
 use crate::types::{ActiveChain, SyncShared, post_sync_process};
 use crate::utils::{
     MetricDirection, async_quick_send_message_to, async_send_message_to, metric_ckb_message_bytes,
-    send_block_proposals,
 };
 use crate::{Status, StatusCode};
 use ckb_chain::VerifyResult;
@@ -173,7 +172,9 @@ impl Relayer {
                     .await
             }
             packed::RelayMessageUnionReader::BlockProposal(reader) => {
-                BlockProposalProcess::new(reader, self).execute().await
+                BlockProposalProcess::new(reader, self, peer)
+                    .execute()
+                    .await
             }
         }
     }
@@ -252,7 +253,11 @@ impl Relayer {
 
             let to_ask_proposals: Vec<ProposalShortId> = shared
                 .state()
-                .insert_inflight_proposals(fresh_proposals.clone(), block_hash_and_number.number)
+                .request_proposals(
+                    fresh_proposals.clone(),
+                    block_hash_and_number.number,
+                    Some(peer),
+                )
                 .into_iter()
                 .zip(fresh_proposals)
                 .filter_map(|(firstly_in, id)| if firstly_in { Some(id) } else { None })
@@ -267,7 +272,11 @@ impl Relayer {
                     .await
                     .is_ok()
                 {
-                    shared.state().remove_inflight_proposals(&to_ask_proposals);
+                    shared.state().cancel_proposal_request(
+                        &to_ask_proposals,
+                        block_hash_and_number.number,
+                        peer,
+                    );
                 }
             }
         });
@@ -561,59 +570,96 @@ impl Relayer {
         }
     }
 
+    // Requests and replies share the consensus limit for uncle proposals.
+    fn proposal_limit(&self) -> Result<u64, Status> {
+        let consensus = self.shared().consensus();
+        consensus
+            .max_block_proposals_limit()
+            .checked_mul(consensus.max_uncles_num() as u64)
+            .ok_or_else(|| {
+                StatusCode::ProtocolMessageIsMalformed
+                    .with_context("consensus proposal count limit overflows")
+            })
+    }
+
     async fn prune_tx_proposal_request(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        let get_block_proposals = self.shared().state().drain_get_block_proposals();
+        let pending = self.shared().state().drain_get_block_proposals();
         let tx_pool = self.shared.shared().tx_pool_controller();
-
-        let fetch_txs = tx_pool
-            .fetch_txs(
-                get_block_proposals
-                    .iter()
-                    .map(|kv_pair| kv_pair.key().clone())
-                    .collect(),
-            )
-            .await;
-        if let Err(err) = fetch_txs {
-            debug_target!(
-                crate::LOG_TARGET_RELAY,
-                "relayer prune_tx_proposal_request internal error: {:?}",
-                err,
-            );
+        let Ok(limit) = self.proposal_limit() else {
             return;
-        }
-
-        let txs = fetch_txs.unwrap();
-
-        let mut peer_txs = HashMap::new();
-        for (id, peer_indices) in get_block_proposals.into_iter() {
-            if let Some(tx) = txs.get(&id) {
-                for peer_index in peer_indices {
-                    let tx_set = peer_txs.entry(peer_index).or_insert_with(Vec::new);
-                    tx_set.push(tx.clone());
+        };
+        let mut requests = pending.into_iter();
+        loop {
+            let batch: HashMap<_, _> = requests
+                .by_ref()
+                .take(MAX_RELAY_TXS_NUM_PER_BATCH)
+                .collect();
+            if batch.is_empty() {
+                return;
+            }
+            let txs = match tx_pool.fetch_txs(batch.keys().cloned().collect()).await {
+                Ok(txs) => txs,
+                Err(err) => {
+                    debug_target!(
+                        crate::LOG_TARGET_RELAY,
+                        "delayed proposal lookup failed: {:?}",
+                        err
+                    );
+                    continue;
+                }
+            };
+            let mut by_peer = HashMap::new();
+            for (id, peers) in batch {
+                if let Some(tx) = txs.get(&id) {
+                    for peer in peers {
+                        by_peer
+                            .entry(peer)
+                            .or_insert_with(Vec::new)
+                            .push(tx.clone());
+                    }
+                }
+            }
+            for (peer, txs) in by_peer {
+                let status = Self::send_proposals(nc, peer, txs, limit).await;
+                if !status.is_ok() {
+                    error!("send delayed proposals to {peer}: {status:?}");
                 }
             }
         }
+    }
 
-        let mut relay_bytes = 0;
-        let mut relay_proposals = Vec::new();
-        for (peer_index, txs) in peer_txs {
-            for tx in txs {
-                let data = tx.data();
-                let tx_size = data.total_size();
-                if relay_bytes + tx_size > MAX_RELAY_TXS_BYTES_PER_BATCH {
-                    send_block_proposals(nc, peer_index, std::mem::take(&mut relay_proposals))
-                        .await;
-                    relay_bytes = tx_size;
-                } else {
-                    relay_bytes += tx_size;
-                }
-                relay_proposals.push(data);
-            }
-            if !relay_proposals.is_empty() {
-                send_block_proposals(nc, peer_index, std::mem::take(&mut relay_proposals)).await;
-                relay_bytes = 0;
-            }
+    /// Both immediate and deferred replies must fit the receiver's count
+    /// and byte limits. A transaction cannot be split across messages.
+    async fn send_proposals(
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        txs: impl IntoIterator<Item = core::TransactionView>,
+        limit: u64,
+    ) -> Status {
+        if limit == 0 {
+            return Status::ok();
         }
+        let mut bytes = 0;
+        let mut batch = Vec::new();
+        for tx in txs {
+            let data = tx.data();
+            let size = data.total_size();
+            if size > MAX_RELAY_TXS_BYTES_PER_BATCH {
+                continue;
+            }
+            if batch.len() as u64 == limit || bytes + size > MAX_RELAY_TXS_BYTES_PER_BATCH {
+                crate::attempt!(
+                    crate::utils::send_block_proposals(nc, peer, std::mem::take(&mut batch)).await
+                );
+                bytes = 0;
+            }
+            bytes += size;
+            batch.push(data);
+        }
+        if batch.is_empty() {
+            return Status::ok();
+        }
+        crate::utils::send_block_proposals(nc, peer, batch).await
     }
 
     /// Ask for relay transaction by hash from all peers

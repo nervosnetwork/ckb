@@ -1229,7 +1229,7 @@ impl SyncShared {
             unknown_tx_hashes: Mutex::new(KeyedPriorityQueue::new()),
             pending_relay_txs: Mutex::new(LruCache::new(FILTER_SIZE)),
             peers: Peers::default(),
-            pending_get_block_proposals: DashMap::new(),
+            pending_get_block_proposals: Mutex::default(),
             pending_compact_blocks: tokio::sync::Mutex::new(HashMap::default()),
             inflight_proposals: DashMap::new(),
             inflight_blocks: RwLock::new(InflightBlocks::default()),
@@ -1566,6 +1566,39 @@ impl PartialOrd for UnknownTxHashPriority {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProposalRequest {
+    height: BlockNumber,
+    peer: Option<PeerIndex>,
+}
+
+/// Count distinct (peer, id) pairs. Duplicate requests consume no extra
+/// capacity, and the timer takes ownership of an entire interval atomically.
+#[derive(Default)]
+struct PendingProposals {
+    by_peer: HashMap<PeerIndex, HashSet<packed::ProposalShortId>>,
+    count: usize,
+}
+
+impl PendingProposals {
+    fn insert(&mut self, peer: PeerIndex, ids: Vec<packed::ProposalShortId>) {
+        if ids.is_empty() || self.count >= MAX_UNKNOWN_TX_HASHES_SIZE {
+            return;
+        }
+        let requested = self.by_peer.entry(peer).or_default();
+        for id in ids {
+            if requested.len() >= MAX_UNKNOWN_TX_HASHES_SIZE_PER_PEER
+                || self.count >= MAX_UNKNOWN_TX_HASHES_SIZE
+            {
+                break;
+            }
+            if requested.insert(id) {
+                self.count += 1;
+            }
+        }
+    }
+}
+
 pub struct SyncState {
     /* Status irrelevant to peers */
     shared_best_header: RwLock<HeaderIndexView>,
@@ -1586,12 +1619,12 @@ pub struct SyncState {
     peers: Peers,
 
     /* Cached items which we had received but not completely process */
-    pending_get_block_proposals: DashMap<packed::ProposalShortId, HashSet<PeerIndex>>,
+    pending_get_block_proposals: Mutex<PendingProposals>,
     pending_get_headers: RwLock<LruCache<(PeerIndex, Byte32), Instant>>,
     pending_compact_blocks: tokio::sync::Mutex<PendingCompactBlockMap>,
 
     /* In-flight items for which we request to peers, but not got the responses yet */
-    inflight_proposals: DashMap<packed::ProposalShortId, BlockNumber>,
+    inflight_proposals: DashMap<packed::ProposalShortId, ProposalRequest>,
     inflight_blocks: RwLock<InflightBlocks>,
 
     /* cached for sending bulk */
@@ -1902,22 +1935,60 @@ impl SyncState {
         ids: Vec<packed::ProposalShortId>,
         block_number: BlockNumber,
     ) -> Vec<bool> {
+        self.request_proposals(ids, block_number, None)
+    }
+
+    pub(crate) fn request_proposals(
+        &self,
+        ids: Vec<packed::ProposalShortId>,
+        height: BlockNumber,
+        peer: Option<PeerIndex>,
+    ) -> Vec<bool> {
+        let request = ProposalRequest { height, peer };
         ids.into_iter()
             .map(|id| match self.inflight_proposals.entry(id) {
                 dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
-                    if *occupied.get() < block_number {
-                        occupied.insert(block_number);
+                    if occupied.get().height < height {
+                        occupied.insert(request);
                         true
                     } else {
                         false
                     }
                 }
                 dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                    vacant.insert(block_number);
+                    vacant.insert(request);
                     true
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn cancel_proposal_request(
+        &self,
+        ids: &[packed::ProposalShortId],
+        height: BlockNumber,
+        peer: PeerIndex,
+    ) {
+        let sent = ProposalRequest {
+            height,
+            peer: Some(peer),
+        };
+        for id in ids {
+            self.inflight_proposals
+                .remove_if(id, |_, request| *request == sent);
+        }
+    }
+
+    pub(crate) fn take_proposal_response(
+        &self,
+        id: &packed::ProposalShortId,
+        peer: PeerIndex,
+    ) -> bool {
+        self.inflight_proposals
+            .remove_if(id, |_, request| {
+                request.peer.is_none_or(|expected| expected == peer)
+            })
+            .is_some()
     }
 
     pub fn remove_inflight_proposals(&self, ids: &[packed::ProposalShortId]) -> Vec<bool> {
@@ -1928,7 +1999,7 @@ impl SyncState {
 
     pub fn clear_expired_inflight_proposals(&self, keep_min_block_number: BlockNumber) {
         self.inflight_proposals
-            .retain(|_, block_number| *block_number >= keep_min_block_number);
+            .retain(|_, request| request.height >= keep_min_block_number);
     }
 
     pub fn contains_inflight_proposal(&self, proposal_id: &packed::ProposalShortId) -> bool {
@@ -1938,18 +2009,18 @@ impl SyncState {
     pub fn drain_get_block_proposals(
         &self,
     ) -> DashMap<packed::ProposalShortId, HashSet<PeerIndex>> {
-        let ret = self.pending_get_block_proposals.clone();
-        self.pending_get_block_proposals.clear();
-        ret
+        let pending = std::mem::take(&mut *self.pending_get_block_proposals.lock());
+        let by_id = DashMap::<_, HashSet<_>>::new();
+        for (peer, ids) in pending.by_peer {
+            for id in ids {
+                by_id.entry(id).or_default().insert(peer);
+            }
+        }
+        by_id
     }
 
     pub fn insert_get_block_proposals(&self, pi: PeerIndex, ids: Vec<packed::ProposalShortId>) {
-        for id in ids.into_iter() {
-            self.pending_get_block_proposals
-                .entry(id)
-                .or_default()
-                .insert(pi);
-        }
+        self.pending_get_block_proposals.lock().insert(pi, ids);
     }
 
     // Disconnect this peer and remove inflight blocks by peer
