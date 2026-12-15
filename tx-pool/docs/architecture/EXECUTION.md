@@ -370,8 +370,15 @@ changes the transaction's source.
 Full owner captures (`capture_all` / `capture_accepted`) acquire one
 `AuthorityState` read lock (`Store::state_read()`), clone the paired chain
 `Snapshot`, lifecycle view/revision counters, the requested owner `Arc<Entry>`
-handles, and the O(1) `independent_leaves` topology flag, then release the read
-lock before returning. Capacity admission and replacement planning run directly
+handles and two independent facts about the accepted owners. Empty child and
+descendant indexes certify that there are no pool parents. Checking cell deps
+against the spender index can rule out read-before-spend edges even when
+causal parents exist. A nonempty dependency table with capacity above 64
+skips this scan because iteration can visit empty buckets. If either fact is
+unknown, packing derives the corresponding edges from the captured bodies
+after releasing the lock.
+
+Capacity admission and replacement planning run directly
 against live `state.usage` and `state.owners` under the single `AuthorityState`
 write lock inside `Store::commit_with` (or read-only under `Store::preview_with`),
 re-validating earlier off-lock owner and spender premises before applying edits.
@@ -494,9 +501,10 @@ another list of time-rule applicability conditions. In particular, expanded
 dep-group members participate in maturity checks, while group containers do not.
 
 Replacement history is optional. The history and pipeline quotas bound both
-retention and recovery. A new group may displace older records in original
-arrival order within the same admission. If the group cannot fit, admission
-leaves existing history intact. History has no remote deadline or accepted
+retention and recovery. Capacity evictions use only spare space. An admission
+that replaces conflicting transactions can retire older records in original
+arrival order within the same mutation budget. The group must fit as a whole
+or the existing records stay in place. History has no remote deadline or accepted
 timestamp. Blocked dependencies must all recover. Capacity-only victims can
 retry on any input change or a fresh submission through normal ingress.
 `RecoveryTriggers` also owns creation-event deferral. Trusted Waiting owners
