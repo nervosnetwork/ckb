@@ -63,9 +63,10 @@ For a template optional-content change, start with `fit_optional_content`:
 selected proposals consume bytes before compatible uncles, and only selected proposals
 participate in conflict filtering. `TemplateSource::from_content` owns invalidation
 premises for the final DAO-filtered transactions and selected proposals.
-Preserve the dependency-first proposal prefix from `Selection::for_block`: it
-includes Pending causal ancestors and retained readers before their consumers,
-crosses Gap/Proposed prerequisites, and shares packing's conditional-cycle choices.
+Preserve the dependency-first proposal prefix in `BlockSelection`: it
+includes Pending causal ancestors and crosses Gap/Proposed prerequisites.
+Keep reader-before-spender ordering local to the selected block. Check
+persistence order independently when changing expanded dependency handling.
 Do not count a tentative uncle as coverage before final fitting. The
 [proposal regressions](../src/authority/tests/packing_proposals.rs) cover slot and
 byte truncation, shared ancestors, phase combinations and progress through the
@@ -332,9 +333,15 @@ continues with an empty replay set; v1 is only considered when v2 is absent.
 Merging and dependency ordering also finish before workers start, so a returned
 preparation error can discard recovery without faulting the live pool. The file
 read bound does not bound all expanded allocations or prevent process-wide OOM.
-The writer syncs the temporary file before rename, but does not fsync its parent
-directory; do not infer universal crash durability. [Persistence tests](../src/tests/persisted.rs)
+The writer syncs the temporary file before rename. On Unix it also syncs the
+parent directory after migration cleanup. Filesystem durability guarantees
+still apply. [Persistence tests](../src/tests/persisted.rs)
 cover legacy loading, partition/order round-trip and bounded reads.
+
+[Proposal requests](../../sync/src/relayer/mod.rs) retain the requested peer.
+Only its reply can consume the request. Check both count and byte limits
+for immediate and delayed responses. Pending requests have per-peer and
+global bounds, and each pool lookup uses at most one relay page.
 
 [RemoteTxBatchOutcome](../src/service/message.rs) identifies the processed input
 prefix. The [relayer](../../sync/src/relayer/transactions_process.rs) settles those

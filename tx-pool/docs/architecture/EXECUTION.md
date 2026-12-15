@@ -202,7 +202,10 @@ canonical verification, including synchronous
 verifier construction and scheduler preparation, as well as each VM child.
 They pass the computation gate before starting and retain their work until
 verification returns. Network verification uses the controlled VM child
-with pause/stop/join. Proposal promotion preserves local and recovery sources.
+with pause/stop/join. Only a matching witness can promote an existing remote
+job to proposal priority. Promotion preserves its peer and deadline. A different
+witness cannot replace an in-flight body. Local and recovery jobs retain their
+source.
 
 Before accepting work, the pool calibrates the node's VM backend across two
 fixed, reviewable synthetic kernels: an arithmetic/stack loop and a conditional
@@ -416,9 +419,11 @@ Waiting records current missing cell keys. Invalid headers are rejected by canon
 resolution, not registered as waiters. Network sources may wait for an unknown
 producer, including proposal work and remote work without declared cycles. Local
 recovery requires a known preaccepted producer that can supply the exact output.
-Maintenance rotates pages of at most 32 waiters and gives due
-expiration opportunities. This bounds a step, not elapsed time under arbitrary
-arrivals, repeated conflicts or stalled providers.
+Maintenance rotates pages of at most 32 waiters, also bounded by the per-job
+edge allowance, with at least one owner per nonempty page. Probe results are
+shared within the page. Both the off-lock probe and the writer's final check
+use the same readiness rules. Superseded identities are skipped. If a change
+requires an unobserved chain cell, the decision must be retried.
 
 Reorg uses a reliable bounded `ChainControl` lane. The block consumer waits for
 reconciliation and its required publication, so that lane, the publisher and
@@ -474,11 +479,11 @@ the old view first, then advances Gap and Proposed counts in the final owner
 table before installing the new view. This covers a proposal short ID passing
 to a successor in the same commit.
 
-Reorg invalidates cell backing by the producer hashes in detached blocks,
-excluding transactions reattached on the new chain. A cell first resolved from
-the pool has no block-location metadata even after its producer commits. Its
-outpoint still identifies that producer, so its readers and their descendants
-leave accepted membership in the reorg commit, before recovery workers run.
+Reorg invalidates a cell when its recorded block leaves the chain, even if
+the producer is reattached at a new location. A cell resolved from the pool
+has no block metadata. Its producer hash is enough to detect a detached
+producer absent from the new chain. Affected readers and their descendants
+leave accepted membership before recovery workers run.
 
 [Canonical time verification](../../../verification/src/transaction_verifier.rs)
 owns which resolved cells and inputs require maturity or `since` checks. Its
@@ -488,14 +493,22 @@ moves those owners and their descendants to recovery. The pool does not maintain
 another list of time-rule applicability conditions. In particular, expanded
 dep-group members participate in maturity checks, while group containers do not.
 
-Optional replacement history may be omitted under pressure and can occupy quota
-until relevant availability or clear. It has no ordinary remote TTL or accepted
-timestamp. `RecoveryTriggers` owns the all/any readiness and creation-event
-deferral rules. Trusted Waiting owners still scan later unavailable keys for a
-lost producer even after finding a key that can wait. Recovery returns its body to verification; replay restores neither
-accepted proof nor old blocker predicates. GenerationReset clears sync's known
-and pending relay state; RelayDrain reconstructs current waiting-parent notices
-in bounded pages after the mailbox drains, not all accepted transaction results.
+Replacement history is optional. The history and pipeline quotas bound both
+retention and recovery. A new group may displace older records in original
+arrival order within the same admission. If the group cannot fit, admission
+leaves existing history intact. History has no remote deadline or accepted
+timestamp. Blocked dependencies must all recover. Capacity-only victims can
+retry on any input change or a fresh submission through normal ingress.
+`RecoveryTriggers` also owns creation-event deferral. Trusted Waiting owners
+still check for a lost producer after finding a key that can wait. Replay
+revalidates bodies without restoring proof or blocker predicates.
+
+Relay pressure can defer missing-parent hints to a bounded reconstruction
+pass. Ordered results take precedence. A peer ban releases the affected
+transaction hashes. A generation change or overflow of the ordered results
+still resets sync's known and pending relay state. After the mailbox drains,
+`RelayDrain` rebuilds current waiting-parent requests in bounded pages.
+Accepted results are not replayed.
 The [relay module](../../src/authority/relay.rs) owns both the mailbox and this
 reconstruction cursor. It holds Store weakly; the public receiver cannot prolong
 the service generation. Batched drains reserve a bounded prefix before removal
@@ -640,7 +653,8 @@ delivering success; if the caller times out while construction is still running,
 the executor keeps the permit until construction finishes (preserving shutdown
 drain and lane isolation) and silently discards the late template.
 
-The driver coalesces same-lifecycle membership changes for up to 100 ms. Explicit
+The driver coalesces same-lifecycle membership changes for the shorter of
+`update_interval_millis` and 100 ms. Zero disables the wait. Explicit
 reader and uncle requests bypass that wait. Lifecycle changes, stop and fault
 interrupt it through Store's state notification; maintenance-only wakes recheck
 the state without renewing the deadline. Subscriptions established before capture
@@ -651,9 +665,11 @@ existing completion boundary.
 `BlockAssembler::new` validates an empty template and consumes its initial work
 ID before startup succeeds. It retains no current output until the driver first
 publishes. Every prepared or published `CurrentTemplate` carries its required
-source; readers wait for publication. Configured miner endpoints start one delivery
-worker. A successful publication wakes that worker and HTTP recipients share one
-encoded body. Script commands receive the same JSON as an argument.
+source. Readers wait for publication and wake on stop or fault. Configured
+miner endpoints with a nonzero interval share one delivery worker. The first
+publication is delivered immediately. Subsequent deliveries observe the full
+configured interval and use the latest published template. HTTP recipients
+share one encoded body. Script commands receive the same JSON as an argument.
 
 Each uncle cleanup plan carries its source receipt. Under the candidate lock,
 `CandidateUncles::try_prune` validates that receipt before applying cleanup;
@@ -694,22 +710,21 @@ Candidate phases come from the current `ProposalView`, with Proposed taking
 precedence over Gap. A temporary sorted lookup is used only when it has no more
 entries than the declared query count, and is released after capture. Selection
 orders a heap by exact ancestor fee rate and weight, then arrival, hash and local
-index. Fee estimates consume only the needed score prefix. Block selection
-resolves read-before-spend precedence once, sharing its active population and
-cycle decisions between proposal generation and transaction packing.
+index. Fee estimates consume only the needed score prefix. Only causal parents constrain proposal eligibility,
+package membership and ancestor fees.
 
 Proposals start with the highest-scoring Pending candidate and emit its Pending
 prerequisites first. An iterative post-order walk crosses Gap and Proposed
 members without re-proposing them, since an earlier prerequisite may still be
 Pending. One visited mask covers all candidates; shared prerequisites are walked
 once. A closure larger than the available slots contributes its dependency-first
-prefix, so low-fee roots and retained readers can advance before their consumers.
+prefix, so even low-fee parents can advance before their consumers.
 Every output prefix has this property, including the later byte-budget truncation.
 Tentative uncles provide no proposal coverage: the assembler gives main proposals
 byte priority, then selects compatible uncles in order up to the remaining byte
 budget. It needs a proposal lookup set only when an uncle can be included.
 
-For `N` owners and `P` complete prerequisite edges, this additional proposal walk
+For `N` owners and `P` causal edges, this additional proposal walk
 visits at most `N` nodes and `P` edges, uses `O(N)` scratch and emits at most the
 proposal limit. Its heap still ranks at most `N` candidates. Each DFS frame holds
 one node and its remaining parents, so wide rows do not queue an edge-sized stack;
@@ -724,26 +739,23 @@ each child use once, but this does not bound all score-update work linearly.
 After the first successful package, remaining bytes below the smallest initially
 queued transaction's own size stop selection; using own size keeps residual
 children eligible. Near integer limits this shortcut is disabled to preserve overflow
-checks. The consecutive-failure bound also starts after the first selection, so
-unfitting spend packages cannot prevent fitting readers from making progress.
+checks. The consecutive-failure bound applies from the first attempt.
 
-[Packing precedence](../../src/authority/packing/ordering.rs) includes every
-accepted reader of a spent cell, including expanded dependency groups. Admission
-closes that reader set when the spender enters the pool. The temporary spender
-index borrows the canonical input outpoints retained by accepted owners. It still
-rejects duplicate inputs before proposal phase or block capacity can exclude an
-entry. Proposal ordering and package selection require these earlier readers,
-so block capacity can defer the spender while readers commit over several blocks.
-Causal ancestry and its fee aggregates remain separate from this block
-prerequisite graph.
+[Packing precedence](../../src/authority/packing/ordering.rs) records conditional
+reader-before-spender pairs, including expanded dependency groups. Duplicate
+inputs are rejected before proposal phase or capacity filtering. A transaction
+reading its own input introduces no self-edge.
 
-One topological pass propagates commit eligibility across every prerequisite
-and ranks only its complete Proposed closure. Ineligible ready entries bypass
-the priority heap; they cannot unlock an eligible entry, so the eligible order
-is the same as in a global preference-ordered pass. Package traversal stops
-at selected members or when a package exceeds remaining bytes/cycles; it can
-still inspect a wide reader fanout. Conditional cycles use complete causal
-package drops and a bounded fallback, reusing the causal graph for eviction totals.
+A spender can enter the block without a reader. When both are selected,
+the reader must execute first. If the selected order already satisfies every
+pair, it stands. Otherwise a topological pass combines causal edges and
+conditional pairs within the selected population, preferring selection order
+among ready transactions. In a cyclic component, the last selected member and
+its causal descendants leave the block. After 64 rounds, each remaining
+cyclic component keeps only its first member, subject to causal closure.
+Dropped transactions leave space unused in this template. On confirmation
+of a spend, reconciliation removes remaining readers and their descendants.
+Persistence orders all accepted bodies separately.
 
 The sole template loop can reuse one compiled graph when the ordered accepted-owner
 identities and ancestor limit match exactly. Weak identities prevent allocation

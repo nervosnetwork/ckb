@@ -38,13 +38,11 @@ off-lock observations first. Once they hold, policy decisions (`membership`,
 `AuthorityState` directly—there is no second multi-shard read-set cache or
 optimistic conflict-retry loop for in-memory relations.
 
-Blake2b-256 digest maps (`owners`, `proposals`, `children`, `preaccepted_owners`,
-`ReaderSet::Many`, `Premises::owners`, `RankedPriorities::by_hash`) and compact
-stack-owned `OutPointKey` (`[u8; 36]`, `Copy`) maps (`spenders`, `cell_deps`,
-`Premises::spenders`, `ChainFacts::spent`) use the zero-dependency
-`HashKeyBuildHasher` (mixing `OutPointKey` indices with bijective Fibonacci
-hashing), eliminating both SipHash and `compact_packed` heap allocations on hot
-indexes while preventing buffer retention by type. Resolution batches initial
+Indexes over locally computed transaction digests and their proposal IDs use
+`HashKeyBuildHasher`. An input or dependency may refer to any outpoint.
+`OutPointKey` owns all 36 bytes, and its maps and sets use the standard
+randomized hasher over the full key. Neither representation retains the
+transaction buffer. Resolution batches initial
 inputs, cell deps and static `SYSTEM_CELL` members under a single
 `Store::observe_resolution` read lock (skipping redundant RocksDB lookups on
 cached system cells and copying all pool cell payloads off-lock), and admission
@@ -71,8 +69,9 @@ reads (`point`, `observe_resolution`, `read_template`, `capture_summary`,
 3. Under the write lock, `ReconcilePlan::validate` checks the view and
    intervening mutations. A stale plan retries under reorg priority.
 
-A forward block with unchanged script rules and no preaccepted owners or
-waiters may tolerate concurrent admissions. `AuthorityState::record_mutation`
+A forward block with unchanged script rules and no preaccepted owners may
+tolerate concurrent admissions. A new leaf that wakes an existing waiter
+invalidates the plan. Unrelated recovery records do not. `AuthorityState::record_mutation`
 retains the last 256 consecutive independent leaf insertions. Every other
 mutation clears the log. The difference between the observed and current
 epochs tells `leaf_inserts_since` how many records the plan needs. A shorter
@@ -95,7 +94,7 @@ and compact `accepted_resolution` off-lock. Inside `Store::commit_with`:
 
 1. `state.validate_premises` confirms the chain view, observed owners and spenders still match.
 2. `evaluate_admission` inspects live `state.spenders`, `state.children` and `state.cell_deps` to compute the complete RBF victim closure `{A, C}`, validate backing, check producer ancestry and late-producer readers, and run unified capacity eviction if needed.
-3. Optional replacement history is decided in **one single pass** against live `state.usage.history` and `limits.history` (no second lock retry).
+3. `retain_replacement_history` fits the whole group against history and pipeline capacity, crediting the previous candidate reservation. It retires older records only if the new group fits within the remaining mutation budget.
 4. `state.preflight_edits` checks revision arithmetic, proposal short-ID uniqueness, peer bans, accepted-spender uniqueness, exact inline `AccountUsage` quotas and wake-pass bounds.
 5. `outbox.commit` reserves the complete ordered notice batch.
 6. `state.apply_edits` updates ownership, indexes, queues and resource charges together.
@@ -173,14 +172,16 @@ Admission requires every resolved cell that was observed spent during resolution
 to have its spender retired by this replacement, and every pool-backed cell to
 retain a live producer after replacement. Earlier `cell_dep` readers may coexist
 with a later spender in the accepted pool; [packing](../../src/authority/packing.rs)
-orders retained earlier readers before the spender across blocks without adding
-them to the causal ancestor budget.
+orders a reader before the spender only if both enter the block. A reader
+does not contribute to the spender's ancestor score or proposal requirements.
+Confirmation of the spend invalidates remaining readers and their descendants.
 
 RBF counts shared descendants once, validates complete backing, and commits
 candidate plus victims atomically. Replacement victims, late-producer
 descendants and capacity victims share one 100-entry admission limit
 (`MAX_POOL_MUTATION_CANDIDATES`), counting their union and excluding the new
-candidate. Self-eviction rejects the candidate with `Reject::Full` without
+candidate. Retiring old recovery records uses the remaining slots.
+Self-eviction rejects the candidate with `Reject::Full` without
 evicting incumbents.
 
 ### Unified capacity eviction

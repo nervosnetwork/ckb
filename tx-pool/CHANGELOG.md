@@ -67,8 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured timeout. `notify_tx_timeout` remains accepted and is ignored.
   `ckb_notify_transaction_dropped{boundary,reason}` counts omitted handoffs.
 - Maintain unified `EvictionBounds`, lazy chunked `RankedPriorities`, and
-  reusable compiled template packing graphs with earlier cell-dep reader
-  precedence across blocks and dependency-first proposal prefix selection.
+  reusable compiled template packing graphs. Only causal dependencies require
+  inclusion. A cell-dep reader precedes the spender when both are selected.
+  If the spender confirms first, remaining readers and their descendants
+  leave the pool.
+- Honor `update_interval_millis` for miner deliveries and cap same-tip
+  template batching at 100 ms. Zero disables batching and miner deliveries.
+- Rotate optional recovery records under quota pressure. Capacity-only
+  evictions can re-enter through ordinary transaction and proposal ingress.
 - Intentionally change the public Rust API: fallible builder construction returns
   the controller and sole verification-result receiver; callbacks receive
   immutable snapshots and the old mutable TxPool export is removed.
