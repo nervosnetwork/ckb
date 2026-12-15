@@ -103,7 +103,7 @@ impl Selection<'_> {
     }
 
     pub(super) fn read_before_spend(&self) -> Result<Vec<(usize, usize)>, PackingError> {
-        if self.independent_leaves {
+        if self.no_spent_deps {
             return Ok(Vec::new());
         }
         let input_count = self
@@ -128,7 +128,7 @@ impl Selection<'_> {
         }
         let mut edges = Vec::new();
         for (reader, candidate) in self.candidates.iter().enumerate() {
-            for dependency in candidate.accepted.transaction.related_dep_out_points() {
+            for dependency in candidate.accepted.dependencies() {
                 if let Some(spender) = spenders
                     .get(&OutPointKey::from_out_point(dependency))
                     .copied()

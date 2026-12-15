@@ -104,9 +104,15 @@ pub(super) struct Captured {
     pub(super) owners: Vec<Arc<Entry>>,
     pub(super) accepted_revision: u64,
     pub(super) accepted_removal_revision: u64,
-    /// True when `AuthorityState` already guarantees every accepted owner has
-    /// disjoint inputs, zero in-pool parents, and zero read-before-spend edges.
-    pub(super) independent_leaves: bool,
+    pub(super) dependencies: DependencyFacts,
+}
+
+/// Independent proofs from the same cut as the accepted owners. An
+/// uncertified relationship must be derived from the captured bodies.
+#[derive(Clone, Copy, Default)]
+pub(super) struct DependencyFacts {
+    pub(super) no_pool_parents: bool,
+    pub(super) no_spent_deps: bool,
 }
 
 /// Snapshot of one dirty dependency's wake page for off-lock DB checks.
@@ -935,20 +941,24 @@ impl Store {
                 }
             }
         }
-        let independent_leaves = state.children.is_empty()
-            && state.descendants.is_empty()
-            && state.cell_deps.len() <= 64
-            && state
-                .cell_deps
-                .keys()
-                .all(|key| !state.spenders.contains_key(key));
+        let dependencies = DependencyFacts {
+            no_pool_parents: state.children.is_empty() && state.descendants.is_empty(),
+            // Iterating a sparse HashMap visits empty buckets too. Defer
+            // large scans until after unlock, even if few keys remain.
+            no_spent_deps: state.cell_deps.is_empty()
+                || (state.cell_deps.capacity() <= 64
+                    && state
+                        .cell_deps
+                        .keys()
+                        .all(|key| !state.spenders.contains_key(key))),
+        };
         Captured {
             view: state.view,
             snapshot: Arc::clone(&state.snapshot),
             owners,
             accepted_revision: state.accepted_revision,
             accepted_removal_revision: state.accepted_removal_revision,
-            independent_leaves,
+            dependencies,
         }
     }
 

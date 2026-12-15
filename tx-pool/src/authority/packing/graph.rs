@@ -177,7 +177,7 @@ impl Graph {
             candidates
                 .iter()
                 .all(|candidate| candidate.accepted.parents.is_empty()),
-            "independent_leaves requires every candidate to have no in-pool parents"
+            "a parent-free capture cannot have a causal edge"
         );
         Ok(Self {
             parents: Links::empty(len),

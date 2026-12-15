@@ -9,7 +9,7 @@ mod traversal;
 use super::{
     model::{self, Accepted, Error, Status},
     state::FastHashMap,
-    store::Captured,
+    store::{Captured, DependencyFacts},
 };
 use crate::component::{
     entry::TxEntry,
@@ -167,7 +167,7 @@ impl Cache {
         snapshot: &Snapshot,
         max_ancestors: usize,
     ) -> Result<Selection<'a>, Error> {
-        self.selection_with(owners, snapshot, max_ancestors, false)
+        self.selection_with(owners, snapshot, max_ancestors, DependencyFacts::default())
     }
 
     pub(super) fn selection_captured<'a>(
@@ -179,7 +179,7 @@ impl Cache {
             &captured.owners,
             &captured.snapshot,
             max_ancestors,
-            captured.independent_leaves,
+            captured.dependencies,
         )
     }
 
@@ -188,7 +188,7 @@ impl Cache {
         owners: &'a [Arc<model::Entry>],
         snapshot: &Snapshot,
         max_ancestors: usize,
-        independent_leaves: bool,
+        dependencies: DependencyFacts,
     ) -> Result<Selection<'a>, Error> {
         self.proposals.update(snapshot.proposals());
         let candidates = Candidate::capture_with(owners, |id| self.proposals.status(id));
@@ -197,7 +197,7 @@ impl Cache {
             _ => {
                 // Release obsolete derivations before building their replacement.
                 self.graph = None;
-                let graph = Arc::new(if independent_leaves {
+                let graph = Arc::new(if dependencies.no_pool_parents {
                     Graph::new_independent(&candidates, max_ancestors)?
                 } else {
                     Graph::new(&candidates, max_ancestors)?
@@ -216,7 +216,7 @@ impl Cache {
         Ok(Selection {
             candidates,
             graph,
-            independent_leaves,
+            no_spent_deps: dependencies.no_spent_deps,
         })
     }
 }
@@ -226,7 +226,7 @@ impl Cache {
 pub(super) struct Selection<'a> {
     candidates: Vec<Candidate<'a>>,
     graph: Arc<Graph>,
-    independent_leaves: bool,
+    no_spent_deps: bool,
 }
 impl<'a> Selection<'a> {
     pub(super) fn new(
@@ -239,7 +239,7 @@ impl<'a> Selection<'a> {
         Ok(Self {
             candidates,
             graph,
-            independent_leaves: false,
+            no_spent_deps: false,
         })
     }
 

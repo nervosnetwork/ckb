@@ -467,7 +467,8 @@ fn independent_leaves_fast_path_matches_general_precedence_and_packing() {
     }
 
     let captured = store.capture_accepted();
-    assert!(captured.independent_leaves);
+    assert!(captured.dependencies.no_pool_parents);
+    assert!(captured.dependencies.no_spent_deps);
 
     let mut cache = Cache::default();
     let fast = cache
@@ -510,11 +511,16 @@ fn independent_leaves_fast_path_matches_general_precedence_and_packing() {
         .collect();
     assert_eq!(fast_packed, general_packed);
 
-    // Adding a transaction that spends the shared cell-dep creates a
-    // read-before-spend edge and disables the independent-leaves fast path.
+    // Spending a shared dep adds ordering edges without creating parents.
     let dep_spender = common::spend(8200, &[shared_dep], &[]);
     common::accept(&store, dep_spender, 500, 1_000, Status::Proposed);
-    assert!(!store.capture_accepted().independent_leaves);
+    let captured = store.capture_accepted();
+    assert!(captured.dependencies.no_pool_parents);
+    assert!(!captured.dependencies.no_spent_deps);
+    let selection = cache
+        .selection_captured(&captured, common::config().max_ancestors_count)
+        .unwrap();
+    assert_eq!(selection.read_before_spend().unwrap().len(), 24);
 }
 
 #[test]
@@ -537,4 +543,46 @@ fn a_cycle_outside_the_selection_cannot_remove_a_fitting_member() {
         assert_eq!(packed.len(), 1);
         assert_eq!(packed[0].transaction().hash(), expected);
     }
+}
+
+#[test]
+fn shared_deps_and_causal_children_need_no_extra_order_until_a_spender_arrives() {
+    use super::super::Cache;
+
+    let store = common::store();
+    let dep = OutPoint::new(Byte32::new([0xbb; 32]), 0);
+    let root = common::accept(&store, common::output_tx(8240), 100, 1, Status::Proposed);
+    let reader = common::spend(
+        8241,
+        &[OutPoint::new(root.clone(), 0)],
+        std::slice::from_ref(&dep),
+    );
+    let child = common::accept(&store, reader, 200, 1, Status::Proposed);
+    let mut cache = Cache::default();
+    let order = |cache: &mut Cache, unspent| {
+        let captured = store.capture_accepted();
+        assert!(!captured.dependencies.no_pool_parents);
+        assert_eq!(captured.dependencies.no_spent_deps, unspent);
+        let selection = cache.selection_captured(&captured, 8).unwrap();
+        let general = Selection::new(&captured.owners, &captured.snapshot, 8).unwrap();
+        assert_eq!(
+            selection.read_before_spend().unwrap(),
+            general.read_before_spend().unwrap()
+        );
+        selection
+            .replay_transactions()
+            .unwrap()
+            .into_iter()
+            .map(|tx| tx.hash())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&mut cache, true), vec![root.clone(), child.clone()]);
+    let spender = common::accept(
+        &store,
+        common::spend(8242, &[dep], &[]),
+        5_000,
+        1,
+        Status::Proposed,
+    );
+    assert_eq!(order(&mut cache, false), vec![root, child, spender]);
 }
