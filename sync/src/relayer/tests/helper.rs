@@ -30,9 +30,10 @@ use ckb_types::{
     },
     utilities::difficulty_to_compact,
 };
+use ckb_util::Mutex;
 use ckb_verification_traits::Switch;
 use std::collections::HashSet;
-use std::{cell::RefCell, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 pub(crate) fn new_index_transaction(index: usize) -> IndexTransaction {
     let transaction = TransactionBuilder::default()
@@ -299,14 +300,9 @@ pub(crate) fn gen_block(
 
 pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
-    sent_messages: RefCell<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
-    connected_peers: RefCell<Vec<PeerIndex>>,
+    sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    connected_peers: Mutex<Vec<PeerIndex>>,
 }
-
-// test mock context with single thread
-unsafe impl Send for MockProtocolContext {}
-
-unsafe impl Sync for MockProtocolContext {}
 
 impl MockProtocolContext {
     pub(crate) fn new(protocol: SupportProtocols) -> Self {
@@ -324,16 +320,16 @@ impl MockProtocolContext {
         data: P2pBytes,
     ) -> bool {
         self.sent_messages
-            .borrow()
+            .lock()
             .contains(&(protocol_id, peer_index, data))
     }
 
     pub(crate) fn sent_messages_len(&self) -> usize {
-        self.sent_messages.borrow().len()
+        self.sent_messages.lock().len()
     }
 
     pub(crate) fn set_connected_peers(&self, peers: Vec<PeerIndex>) {
-        *self.connected_peers.borrow_mut() = peers;
+        *self.connected_peers.lock() = peers;
     }
 }
 
@@ -380,9 +376,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages
-            .borrow_mut()
-            .push((proto_id, peer_index, data));
+        self.sent_messages.lock().push((proto_id, peer_index, data));
         Ok(())
     }
     async fn async_send_message_to(
@@ -421,12 +415,12 @@ impl CKBProtocolContext for MockProtocolContext {
             TargetSession::Multi(peers) => {
                 for peer in peers {
                     self.sent_messages
-                        .borrow_mut()
+                        .lock()
                         .push((proto_id, peer, data.clone()));
                 }
             }
             TargetSession::Single(peer) => {
-                self.sent_messages.borrow_mut().push((proto_id, peer, data));
+                self.sent_messages.lock().push((proto_id, peer, data));
             }
             TargetSession::Filter(_filter) => {}
         }
@@ -470,9 +464,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages
-            .borrow_mut()
-            .push((proto_id, peer_index, data));
+        self.sent_messages.lock().push((proto_id, peer_index, data));
         Ok(())
     }
     fn send_message_to(&self, peer_index: PeerIndex, data: P2pBytes) -> Result<(), Error> {
@@ -493,7 +485,7 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        self.connected_peers.borrow().clone()
+        self.connected_peers.lock().clone()
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
         vec![]

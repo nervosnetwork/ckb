@@ -28,7 +28,7 @@ use ckb_types::{
     prelude::*,
 };
 use ckb_vm::{SupportMachine, Syscalls};
-use faster_hex::hex_encode;
+use faster_hex::hex_string;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -91,17 +91,11 @@ pub(crate) fn random_keypair() -> (Privkey, Pubkey) {
 }
 
 pub(crate) fn to_hex_pubkey(pubkey: &Pubkey) -> Vec<u8> {
-    let pubkey = pubkey.serialize();
-    let mut hex_pubkey = vec![0; pubkey.len() * 2];
-    hex_encode(&pubkey, &mut hex_pubkey).expect("hex pubkey");
-    hex_pubkey
+    hex_string(&pubkey.serialize()).into_bytes()
 }
 
 pub(crate) fn to_hex_signature(signature: &Signature) -> Vec<u8> {
-    let signature_der = signature.serialize_der();
-    let mut hex_signature = vec![0; signature_der.len() * 2];
-    hex_encode(&signature_der, &mut hex_signature).expect("hex signature");
-    hex_signature
+    hex_string(&signature.serialize_der()).into_bytes()
 }
 
 pub(crate) fn sign_args(args: &[u8], privkey: &Privkey) -> Signature {

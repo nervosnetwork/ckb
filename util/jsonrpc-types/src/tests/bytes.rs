@@ -73,6 +73,25 @@ fn test_de_error() {
 }
 
 #[test]
+fn fixed_hex_types_serialize_as_prefixed_lowercase_hex() {
+    let byte32 = crate::Byte32::new([0xab; 32]);
+    let byte32_json = format!(r#""0x{}""#, "ab".repeat(32));
+    assert_eq!(serde_json::to_string(&byte32).unwrap(), byte32_json);
+    assert_eq!(
+        serde_json::from_str::<crate::Byte32>(&byte32_json).unwrap(),
+        byte32
+    );
+
+    let proposal = crate::ProposalShortId::new([0xcd; 10]);
+    let proposal_json = format!(r#""0x{}""#, "cd".repeat(10));
+    assert_eq!(serde_json::to_string(&proposal).unwrap(), proposal_json);
+    assert_eq!(
+        serde_json::from_str::<crate::ProposalShortId>(&proposal_json).unwrap(),
+        proposal
+    );
+}
+
+#[test]
 fn test_fixed_hex_invalid_character() {
     let byte32 = serde_json::json!(format!("0x{}g0", "00".repeat(31)));
     let proposal = serde_json::json!(format!("0x{}g0", "00".repeat(9)));
