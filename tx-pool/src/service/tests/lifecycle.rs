@@ -340,7 +340,6 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
     use crate::authority::service::Error;
     use crate::service::DEFAULT_CHANNEL_SIZE;
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let make_batch = |base: u32, count: u32| -> Vec<(ckb_types::core::TransactionView, u64)> {
         (0..count)
@@ -438,35 +437,35 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
         let first_chunk: BTreeSet<_> = batch[..32].iter().map(|(tx, _)| tx.hash()).collect();
         let second_chunk: BTreeSet<_> = batch[32..].iter().map(|(tx, _)| tx.hash()).collect();
 
-        let commits = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(ckb_util::parking_lot::Mutex::new(release_rx));
+        let (entered, first_commit) = tokio::sync::oneshot::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let pause = ckb_util::parking_lot::Mutex::new(Some((entered, release)));
         pool.set_before_commit_hook(Some(Arc::new(move || {
-            if commits.fetch_add(1, Ordering::SeqCst) == 0 {
-                entered_tx.send(()).unwrap();
-                release_rx
-                    .lock()
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("test releases chunk 1 commit");
-            }
+            let Some((entered, release)) = pause.lock().take() else {
+                return;
+            };
+            entered.send(()).unwrap();
+            release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release the first chunk");
         })));
 
         let response = controller
             .submit_remote_txs(batch, 3.into())
             .expect("batch is admitted");
 
-        // Wait until chunk 1 (32 txs) reaches commit, then stop the service so
-        // chunk 1 completes while chunk 2 observes `Error::Closed`.
-        within(tokio::task::spawn_blocking(move || {
-            entered_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("chunk 1 reaches before_commit");
-        }))
-        .await
-        .unwrap();
+        within(first_commit).await.unwrap();
         controller.stop();
-        release_tx.send(()).unwrap();
+        // stop() only requests cancellation. Hold the first chunk past its
+        // open check until the next chunk is guaranteed to see Closed.
+        within(async {
+            while !pool.is_stopped() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(pool.owner_hashes().is_empty());
+        resume.send(()).unwrap();
 
         let outcome = within(response).await.unwrap();
         within(generation).await.unwrap();
