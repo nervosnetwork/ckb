@@ -8,13 +8,12 @@ use ckb_types::{
     packed::{CellDepBuilder, OutPoint},
     prelude::*,
 };
-use std::collections::BTreeSet;
 
-/// All admitted readers precede the dep-cell spender even when they cannot fit
-/// in one block. Later readers cannot extend the spender's prerequisite set.
-pub struct DepReadersPrecedeSpenderAcrossBlocks;
+/// Only readers selected alongside a spender must precede it. Confirmation
+/// retires the remaining readers whose dependency has been spent.
+pub struct DepReadersOnlyPrecedeSpenderWithinBlock;
 
-impl Spec for DepReadersPrecedeSpenderAcrossBlocks {
+impl Spec for DepReadersOnlyPrecedeSpenderWithinBlock {
     fn modify_chain_spec(&self, spec: &mut ckb_chain_spec::ChainSpec) {
         spec.params.max_block_cycles = Some(2 * 537);
     }
@@ -53,8 +52,7 @@ impl Spec for DepReadersPrecedeSpenderAcrossBlocks {
             node.submit_transaction(reader);
         }
         node.submit_transaction(&spender);
-        // All readers and the spender remain admitted until they are committed
-        // in dependency order across successive blocks.
+        // Admission alone leaves every earlier reader live.
         assert_eq!(node.get_tip_tx_pool_info().pending.value(), 7);
         let late = always_success_transaction(node, &cells[7])
             .as_advanced_builder()
@@ -76,31 +74,21 @@ impl Spec for DepReadersPrecedeSpenderAcrossBlocks {
         );
         node.submit_block(&gap);
 
-        let mut remaining: BTreeSet<_> = readers.iter().map(|tx| tx.hash()).collect();
-        let mut committed_spender = false;
-        for count in [2, 2, 2, 1] {
-            let block =
-                node.new_block_with_blocking(|template| template.transactions.len() != count);
-            for tx in block.transactions().iter().skip(1) {
-                if tx.hash() == spender.hash() {
-                    assert!(
-                        remaining.is_empty(),
-                        "the spender overtook an earlier reader"
-                    );
-                    assert!(!committed_spender);
-                    committed_spender = true;
-                } else {
-                    assert!(
-                        remaining.remove(&tx.hash()),
-                        "unexpected or duplicate reader"
-                    );
-                }
-            }
-            node.submit_block(&block);
-        }
-        assert!(committed_spender && remaining.is_empty());
-        for tx in readers.iter().chain(std::iter::once(&spender)) {
-            assert!(is_transaction_committed(node, tx));
+        let block = node.new_block_with_blocking(|template| template.transactions.len() != 2);
+        let transactions = block.transactions();
+        let [_, reader, spend] = transactions.as_slice() else {
+            panic!("expected a cellbase, one reader and the spender");
+        };
+        assert!(readers.iter().any(|tx| tx.hash() == reader.hash()));
+        assert_eq!(spend.hash(), spender.hash());
+        node.submit_block(&block);
+        node.assert_tx_pool_size(0, 0);
+        assert!(is_transaction_committed(node, &spender));
+        for tx in &readers {
+            assert_eq!(
+                is_transaction_committed(node, tx),
+                tx.hash() == reader.hash()
+            );
         }
         assert_eq!(node.get_tip_tx_pool_info().orphan.value(), 0);
     }

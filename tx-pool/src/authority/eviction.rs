@@ -10,11 +10,9 @@ use super::{
     state::{AuthorityState, FastHashMap},
 };
 use crate::{constants::MAX_POOL_MUTATION_CANDIDATES, error::Reject};
-use ckb_types::{
-    core::{FeeRate, tx_pool::get_transaction_weight},
-    packed::Byte32,
-    prelude::Unpack,
-};
+use ckb_types::core::{FeeRate, tx_pool::get_transaction_weight};
+#[cfg(test)]
+use ckb_types::{packed::Byte32, prelude::Unpack};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
@@ -61,8 +59,7 @@ impl EvictionKey {
 
 /// Smaller ranks are evicted first: pending before gap before proposed, then
 /// lower fee rate, fewer descendants, earlier arrival and smaller hash.
-/// Capacity trimming selects the minimum; packing's cycle fallback retains the
-/// maximum among eligible package roots.
+/// Capacity trimming selects the minimum eligible family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct EvictionRank {
     pub(super) status: Status,
@@ -73,6 +70,7 @@ pub(super) struct EvictionRank {
 }
 
 impl EvictionRank {
+    #[cfg(test)]
     pub(super) fn for_accepted(
         value: &Accepted,
         status: Status,

@@ -44,7 +44,9 @@ fn precedence_subsets_match_transaction_relationships() {
     let selection =
         Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
     let count = selection.candidates.len();
-    let original = selection.precedence_graph().unwrap();
+    let original = selection
+        .execution_graph(selection.read_before_spend().unwrap())
+        .unwrap();
     // Every subset, including non-package-closed subsets, checks the stated
     // edge-source invariant independently of the SCC traversal implementation.
     for mask in 0..(1usize << count) {
@@ -111,13 +113,14 @@ fn reused_graph_drops_multiple_sccs_and_complete_causal_packages() {
 }
 
 #[test]
-fn proposals_use_the_same_conditional_cycle_choices_as_block_packing() {
+fn proposal_ids_do_not_commit_to_a_same_block_execution_order() {
     let (owners, snapshot, hashes) = mixed_owners(Status::Pending);
     let selection =
         Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
     let block = selection.for_block().unwrap();
     let expected = BTreeSet::from(
-        [0, 3, 5].map(|index| ckb_types::packed::ProposalShortId::from_tx_hash(&hashes[index])),
+        [0, 1, 2, 3, 4, 5]
+            .map(|index| ckb_types::packed::ProposalShortId::from_tx_hash(&hashes[index])),
     );
     assert_eq!(
         block
@@ -138,44 +141,18 @@ fn proposals_use_the_same_conditional_cycle_choices_as_block_packing() {
 }
 
 #[test]
-fn cycle_round_boundary_uses_causal_leaves_then_roots_and_keeps_first_ties() {
-    let (owners, snapshot, hashes) = mixed_owners(Status::Proposed);
-    let selection =
-        Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
-    let index = |hash: &Byte32| {
-        selection
-            .candidates
-            .iter()
-            .position(|candidate| candidate.hash() == hash)
-            .unwrap()
-    };
-    let a = index(&hashes[0]);
-    let b = index(&hashes[1]);
-    let mut causal = vec![a, b];
-    causal.sort_unstable();
-    let mut independent = vec![index(&hashes[2]), index(&hashes[3])];
-    independent.sort_unstable();
-    let components = vec![causal, independent.clone()];
-    // Synthetic equal ranks exercise first-in-component selection independently
-    // of the unique hash tie-breaker used by ordinary accepted candidates.
-    let mut ranks = selection.eviction_ranks().unwrap();
-    let equal_rank = ranks[0];
-    ranks.fill(equal_rank);
+fn cycle_round_boundary_drops_last_selected_then_keeps_first_selected() {
+    let positions = [3, 1, 4, 0, 2];
+    let components = vec![vec![0, 1], vec![2, 3, 4]];
     for round in [1, MAX_CONDITIONAL_CYCLE_ROUNDS] {
         assert_eq!(
-            selection
-                .cycle_drop_roots(&ranks, components.clone(), round)
-                .unwrap(),
-            vec![b, independent[0]],
-            "ordinary round {round} drops the causal leaf and first tied leaf"
+            cycle_drop_roots(&positions, components.clone(), round).unwrap(),
+            vec![0, 2]
         );
     }
     assert_eq!(
-        selection
-            .cycle_drop_roots(&ranks, components, MAX_CONDITIONAL_CYCLE_ROUNDS + 1)
-            .unwrap(),
-        vec![b, independent[1]],
-        "fallback retains causal root A and the first tied independent root"
+        cycle_drop_roots(&positions, components, MAX_CONDITIONAL_CYCLE_ROUNDS + 1).unwrap(),
+        vec![0, 2, 4]
     );
 }
 
@@ -503,11 +480,14 @@ fn independent_leaves_fast_path_matches_general_precedence_and_packing() {
     )
     .unwrap();
 
-    let fast_prec = fast.precedence().unwrap();
-    let general_prec = general.precedence().unwrap();
+    let fast_prec = fast.causal_order().unwrap();
+    let general_prec = general.causal_order().unwrap();
     assert_eq!(fast_prec.eligible, general_prec.eligible);
     assert_eq!(fast_prec.positions, general_prec.positions);
-    assert_eq!(fast_prec.active, general_prec.active);
+    assert_eq!(
+        fast.read_before_spend().unwrap(),
+        general.read_before_spend().unwrap()
+    );
 
     let fast_block = fast.for_block().unwrap();
     let general_block = general.for_block().unwrap();
@@ -535,4 +515,26 @@ fn independent_leaves_fast_path_matches_general_precedence_and_packing() {
     let dep_spender = common::spend(8200, &[shared_dep], &[]);
     common::accept(&store, dep_spender, 500, 1_000, Status::Proposed);
     assert!(!store.capture_accepted().independent_leaves);
+}
+
+#[test]
+fn a_cycle_outside_the_selection_cannot_remove_a_fitting_member() {
+    let store = common::store();
+    let x = OutPoint::new(Byte32::new([101; 32]), 0);
+    let y = OutPoint::new(Byte32::new([102; 32]), 0);
+    let expensive = common::spend(6790, std::slice::from_ref(&x), std::slice::from_ref(&y));
+    let small = common::spend(6791, &[y], &[x]);
+    let first = common::accept(&store, expensive, 100_000, 2, Status::Proposed);
+    let second = common::accept(&store, small, 10, 1, Status::Proposed);
+    let captured = store.capture_accepted();
+    let selection = Selection::new(&captured.owners, &captured.snapshot, 4).unwrap();
+    for (cycles, expected) in [(1, second), (2, first.clone()), (3, first)] {
+        let packed = selection
+            .for_block()
+            .unwrap()
+            .pack_transactions(super::super::TemplatePackingLimits::new(usize::MAX, cycles))
+            .unwrap();
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].transaction().hash(), expected);
+    }
 }

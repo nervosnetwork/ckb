@@ -328,7 +328,7 @@ fn uak_template_packer_requires_proposed_ancestors_and_orders_conditional_edges(
 }
 
 #[test]
-fn earlier_dependency_readers_gate_spending_across_proposal_and_block_limits() {
+fn readers_order_a_shared_block_without_reserving_space_or_delaying_a_spend() {
     for phase in [Status::Pending, Status::Gap, Status::Proposed] {
         let authority = common::store();
         let shared = OutPoint::new(Byte32::new([203; 32]), 0);
@@ -355,9 +355,8 @@ fn earlier_dependency_readers_gate_spending_across_proposal_and_block_limits() {
                 .pack_transactions(TemplatePackingLimits::new(usize::MAX, limit))
                 .unwrap();
             let expected = match (phase, limit) {
-                (Status::Proposed, 1) => vec![reader.clone()],
                 (Status::Proposed, 2) => vec![reader.clone(), spender.clone()],
-                _ => Vec::new(),
+                _ => vec![spender.clone()],
             };
             assert_eq!(
                 packed_hashes(&packed),
@@ -390,57 +389,47 @@ fn dependency_readers_larger_than_one_block_do_not_pin_the_spender() {
         1,
         Status::Proposed,
     );
-    let mut committed = BTreeSet::new();
-    for _ in 0..3 {
-        let (snapshot, owners) = capture(&authority);
-        let packed = selection(&owners, &snapshot)
+    let (snapshot, owners) = capture(&authority);
+    let receipt = selection(&owners, &snapshot);
+    for capacity in [1, 64, 131] {
+        let packed = receipt
             .for_block()
             .unwrap()
-            .pack_transactions(TemplatePackingLimits::new(usize::MAX, 64))
+            .pack_transactions(TemplatePackingLimits::new(usize::MAX, capacity))
             .unwrap();
-        assert!(!packed.is_empty(), "bounded reader work must make progress");
-        for hash in packed_hashes(&packed) {
-            if hash == spender {
-                assert!(readers.is_subset(&committed));
-            }
-            committed.insert(hash.clone());
-            let owner = authority.point(&hash).1.unwrap();
-            common::delete(&authority, owner).unwrap();
-        }
+        let hashes = packed_hashes(&packed);
+        assert_eq!(hashes.len(), capacity as usize);
+        assert_eq!(hashes.last(), Some(&spender));
+        let selected: BTreeSet<_> = hashes[..hashes.len() - 1].iter().cloned().collect();
+        assert_eq!(selected.len(), capacity as usize - 1);
+        assert!(selected.is_subset(&readers));
     }
-    assert_eq!(committed.len(), readers.len() + 1);
-    assert!(committed.contains(&spender));
 }
 
 #[test]
-fn unfitting_spend_packages_cannot_stop_selection_before_a_reader_makes_progress() {
+fn an_oversized_reader_never_consumes_the_spenders_bytes_or_cycles() {
     let authority = common::store();
-    let points: Vec<_> = (0..3)
-        .map(|index| OutPoint::new(Byte32::new([205; 32]), index))
-        .collect();
-    let reader = accept(
-        &authority,
-        common::spend(2_340, &[], &points),
-        1,
-        1,
-        Status::Proposed,
-    );
-    for (index, point) in points.into_iter().enumerate() {
-        accept(
-            &authority,
-            common::spend(2_341 + index as u32, &[point], &[]),
-            1_000_000,
-            1,
-            Status::Proposed,
-        );
-    }
+    let shared = OutPoint::new(Byte32::new([205; 32]), 0);
+    let reader = common::spend(2_340, &[], std::slice::from_ref(&shared))
+        .as_advanced_builder()
+        .witness(Bytes::from(vec![0; 512]).pack())
+        .build();
+    accept(&authority, reader, 1, 3, Status::Proposed);
+    let spend = common::spend(2_341, &[shared], &[]);
+    let size = spend.data().serialized_size_in_block();
+    let spender = accept(&authority, spend, 1_000_000, 1, Status::Proposed);
     let (snapshot, owners) = capture(&authority);
-    let packed = selection(&owners, &snapshot)
-        .for_block()
-        .unwrap()
-        .pack_transactions_with_failure_bound(TemplatePackingLimits::new(usize::MAX, 1), 0)
-        .unwrap();
-    assert_eq!(packed_hashes(&packed), vec![reader]);
+    for limits in [
+        TemplatePackingLimits::new(size, u64::MAX),
+        TemplatePackingLimits::new(usize::MAX, 1),
+    ] {
+        let packed = selection(&owners, &snapshot)
+            .for_block()
+            .unwrap()
+            .pack_transactions_with_failure_bound(limits, 0)
+            .unwrap();
+        assert_eq!(packed_hashes(&packed), vec![spender.clone()]);
+    }
 }
 
 #[test]
@@ -591,7 +580,7 @@ fn template_causal_eligibility_matches_every_three_vertex_dag_and_proposal_phase
                 .collect();
             let expected = expected_causal_membership(&statuses, &parents);
             let actual = selection
-                .precedence()
+                .causal_order()
                 .unwrap()
                 .eligible
                 .into_iter()

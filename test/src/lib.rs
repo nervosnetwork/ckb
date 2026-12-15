@@ -1456,7 +1456,7 @@ fn all_specs() -> Vec<Box<dyn Spec>> {
         Box::new(LocalTestSubmissionQueuesVerification),
         Box::new(OrphanTxAccepted),
         Box::new(RpcMissingDependencyAndNetworkWaiting),
-        Box::new(DepReadersPrecedeSpenderAcrossBlocks),
+        Box::new(DepReadersOnlyPrecedeSpenderWithinBlock),
         Box::new(TemplatesDuringAdmission),
         Box::new(TxPoolOrphanNormal),
         Box::new(TxPoolOrphanReverse),

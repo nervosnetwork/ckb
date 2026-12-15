@@ -61,7 +61,7 @@ fn proposal_walk_crosses_gap_and_proposed_ancestors() {
 }
 
 #[test]
-fn proposal_prefix_advances_retained_readers_before_their_spender() {
+fn proposal_priority_does_not_require_a_readers_short_id_to_spend() {
     let store = common::store();
     let point = OutPoint::new(Byte32::new([0xfe; 32]), 0);
     let reader = common::spend(8_000, &[], std::slice::from_ref(&point));
@@ -72,11 +72,11 @@ fn proposal_prefix_advances_retained_readers_before_their_spender() {
     let selection = Selection::new(&captured.owners, &captured.snapshot, 4).unwrap();
     assert_eq!(
         selection.for_block().unwrap().proposal_short_ids(1),
-        vec![reader.proposal_short_id()]
+        vec![spender.proposal_short_id()]
     );
     assert_eq!(
         selection.for_block().unwrap().proposal_short_ids(2),
-        vec![reader.proposal_short_id(), spender.proposal_short_id()]
+        vec![spender.proposal_short_id(), reader.proposal_short_id()]
     );
 }
 

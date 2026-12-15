@@ -1,11 +1,10 @@
 //! One packing run owns candidate queues, block limits and ordered selection.
 
-use super::ordering::Precedence;
+use super::ordering::CausalOrder;
 use super::{
     BlockSelection, Links, PackageAggregate, PackageOrderKey, PackingError, Selection,
     TemplatePackingLimits, Traversal, package_order_key,
 };
-use crate::component::entry::TxEntry;
 use std::{
     borrow::Cow,
     cmp::Reverse,
@@ -29,7 +28,7 @@ impl CandidatePackingState {
 /// Candidate membership, residual scores and descendant uses for one block.
 pub(super) struct PackingRun<'selection, 'owner> {
     selection: &'selection Selection<'owner>,
-    precedence: &'selection Precedence,
+    order: &'selection CausalOrder,
     limits: TemplatePackingLimits,
     aggregates: Cow<'selection, [PackageAggregate]>,
     states: Vec<CandidatePackingState>,
@@ -53,8 +52,8 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         limits: TemplatePackingLimits,
     ) -> Result<Option<Self>, PackingError> {
         let selection = block.selection;
-        let precedence = &block.precedence;
-        let eligible = &precedence.eligible;
+        let order = &block.order;
+        let eligible = &order.eligible;
         if eligible.is_empty() {
             return Ok(None);
         }
@@ -91,7 +90,7 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         }
         Ok(Some(Self {
             selection,
-            precedence,
+            order,
             limits,
             aggregates,
             states,
@@ -109,8 +108,8 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
     pub(super) fn pack(
         mut self,
         max_consecutive_failures: usize,
-    ) -> Result<Vec<TxEntry>, PackingError> {
-        let mut selected = Vec::with_capacity(self.precedence.eligible.len());
+    ) -> Result<Vec<usize>, PackingError> {
+        let mut selected = Vec::with_capacity(self.order.eligible.len());
         let mut selected_bytes = 0usize;
         let mut selected_cycles = 0u64;
         let mut consecutive_failures = 0usize;
@@ -138,9 +137,7 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 consecutive_failures = consecutive_failures
                     .checked_add(1)
                     .ok_or(PackingError::Arithmetic)?;
-                // Unfitting spend packages must not prevent their independently
-                // fitting readers from making the first progress in this block.
-                if consecutive_failures > max_consecutive_failures && !selected.is_empty() {
+                if consecutive_failures > max_consecutive_failures {
                     break;
                 }
                 continue;
@@ -170,17 +167,11 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
             }
             self.reprice_descendants()?;
         }
-        // Each package was deduplicated, excluded selected entries and checked
-        // against the remaining limits before these immutable owners were added.
-        Ok(selected
-            .into_iter()
-            .map(|index| self.selection.candidates[index].accepted.projection())
-            .collect())
+        Ok(selected)
     }
 
-    /// Expand only a block-sized prefix of the complete prerequisite closure.
-    /// Failed roots can still be required by another package. Unselected readers
-    /// are mandatory for spending but do not enter causal fee aggregates.
+    /// Expand only the remaining causal ancestors of this package.
+    /// A previously failed root may still fit after a shared parent was selected.
     fn collect_package(
         &mut self,
         index: usize,
@@ -204,9 +195,9 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 return Ok(None);
             }
             self.package.push(member);
-            pass.stack.extend(self.precedence.prerequisites(member));
+            pass.stack.extend(&self.selection.graph.parents[member]);
         }
-        self.precedence.order_package(&mut self.package);
+        self.order.order_package(&mut self.package);
         Ok(Some(aggregate))
     }
 

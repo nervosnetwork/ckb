@@ -1,5 +1,5 @@
-//! Selection borrows immutable accepted owners. Causal ancestry determines fee
-//! priority; complete read-before-spend prerequisites determine block eligibility.
+//! Causal parents determine proposal and package membership. Only the
+//! selected transactions constrain one another's execution order.
 
 mod graph;
 mod ordering;
@@ -7,8 +7,6 @@ mod run;
 mod traversal;
 
 use super::{
-    eviction::EvictionRank,
-    membership::Aggregate,
     model::{self, Accepted, Error, Status},
     state::FastHashMap,
     store::Captured,
@@ -25,7 +23,7 @@ use ckb_types::{
     prelude::{Reader, Unpack},
 };
 use graph::{Graph, Links};
-use ordering::Precedence;
+use ordering::CausalOrder;
 use run::PackingRun;
 use std::{
     cmp::Reverse,
@@ -245,46 +243,6 @@ impl<'a> Selection<'a> {
         })
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Candidates, descendant totals and traversal marks share the compiled graph's checked indices."
-    )]
-    fn eviction_ranks(&self) -> Result<Vec<EvictionRank>, PackingError> {
-        // Descendant aggregates are needed only to resolve a conditional cycle.
-        // Add each entry to its bounded ancestor closure; do not enumerate
-        // potentially unbounded descendant sets or rebuild the causal graph.
-        let mut totals = vec![Aggregate::default(); self.candidates.len()];
-        let mut traversal = Traversal::new(self.candidates.len());
-        for (index, candidate) in self.candidates.iter().enumerate() {
-            let own = Aggregate::one(candidate.accepted);
-            let mut pass = traversal.begin()?;
-            pass.stack.push(index);
-            while let Some(ancestor) = pass.stack.pop() {
-                if !pass.visit(ancestor) {
-                    continue;
-                }
-                totals[ancestor] = totals[ancestor]
-                    .add(own)
-                    .map_err(|_| PackingError::Arithmetic)?;
-                pass.stack.extend(&self.graph.parents[ancestor]);
-            }
-        }
-        Ok(self
-            .candidates
-            .iter()
-            .zip(totals)
-            .map(|(candidate, descendants)| {
-                EvictionRank::for_accepted(
-                    candidate.accepted,
-                    candidate.status,
-                    descendants,
-                    candidate.arrival,
-                    candidate.hash,
-                )
-            })
-            .collect())
-    }
-
     pub(super) fn candidates(&self) -> &[Candidate<'a>] {
         &self.candidates
     }
@@ -318,11 +276,13 @@ impl<'a> Selection<'a> {
         })
     }
 
-    /// Resolve block prerequisites once for both proposals and transactions.
+    /// Check the captured input index before filtering by phase or capacity.
+    /// Reader/spender pairs are conditional and cannot affect eligibility.
     pub(super) fn for_block(&self) -> Result<BlockSelection<'_, 'a>, PackingError> {
         Ok(BlockSelection {
             selection: self,
-            precedence: self.precedence()?,
+            read_before_spend: self.read_before_spend()?,
+            order: self.causal_order()?,
         })
     }
 
@@ -425,12 +385,12 @@ fn package_order_key<'a>(
     )
 }
 
-/// One captured population and its acyclic read-before-spend prerequisites.
-/// Proposal prefixes and transaction packages use the same cycle decisions.
-/// Transaction packing consumes the plan, releasing it before DAO calculation.
+/// Proposals and packages share the immutable causal graph. Ordering
+/// constraints are consumed only after the block's membership is known.
 pub(super) struct BlockSelection<'selection, 'owner> {
     selection: &'selection Selection<'owner>,
-    precedence: Precedence,
+    order: CausalOrder,
+    read_before_spend: Vec<(usize, usize)>,
 }
 
 impl BlockSelection<'_, '_> {
@@ -453,16 +413,16 @@ impl BlockSelection<'_, '_> {
         let mut visited = vec![false; self.selection.candidates.len()];
         let mut stack = Vec::new();
         while let Some((_, Reverse(index))) = priority.pop() {
-            if visited[index] || !self.precedence.active[index] {
+            if visited[index] {
                 continue;
             }
             visited[index] = true;
-            stack.push((index, self.precedence.prerequisites(index).iter()));
+            stack.push((index, self.selection.graph.parents[index].iter()));
             while let Some((index, parents)) = stack.last_mut() {
                 if let Some(&parent) = parents.next() {
                     if !visited[parent] {
                         visited[parent] = true;
-                        stack.push((parent, self.precedence.prerequisites(parent).iter()));
+                        stack.push((parent, self.selection.graph.parents[parent].iter()));
                     }
                 } else {
                     let candidate = &self.selection.candidates[*index];
@@ -497,7 +457,9 @@ impl BlockSelection<'_, '_> {
         let Some(run) = PackingRun::new(&self, limits)? else {
             return Ok(Vec::new());
         };
-        run.pack(max_consecutive_failures)
+        let selected = run.pack(max_consecutive_failures)?;
+        self.selection
+            .order_selected(selected, self.read_before_spend)
     }
 }
 

@@ -621,8 +621,49 @@ fn budget_exhaustion_preserves_projected_arithmetic_rejection() {
     }
 }
 
+// The live index is the single source of eviction totals. Exercise that
+// implementation against the independent full-graph and overflow oracles.
+fn live_eviction_ranks(
+    owners: &[Arc<Entry>],
+    snapshot: &Arc<Snapshot>,
+) -> Result<Vec<crate::authority::eviction::EvictionRank>, Error> {
+    use crate::authority::{
+        eviction::EvictionRank,
+        queue::Queues,
+        state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
+    };
+    let mut state = AuthorityState::new(Arc::clone(snapshot));
+    let edits = owners
+        .iter()
+        .map(|owner| OwnerEdit::insert(owner.hash_bytes(), Arc::clone(owner)))
+        .collect();
+    let config = crate::authority::tests::common::config();
+    state.apply_edits(
+        EditBatch::Many {
+            edits,
+            first_pending: None,
+        },
+        Vec::new(),
+        &Queues::new(config.verify_ordering, config.max_tx_verify_cycles),
+        &mut CommitOutcome::default(),
+    )?;
+    owners
+        .iter()
+        .map(|owner| {
+            let value = owner.accepted().unwrap();
+            Ok(EvictionRank::for_accepted(
+                value,
+                value.status(snapshot),
+                state.descendant_aggregate(&owner.hash_bytes())?,
+                owner.arrival,
+                &owner.hash(),
+            ))
+        })
+        .collect()
+}
+
 #[test]
-fn conditional_eviction_ranks_match_independent_descendant_sets() {
+fn live_eviction_ranks_match_independent_descendant_sets() {
     let snapshot = crate::test_support::genesis_snapshot();
     for mask in 0..(1 << 10) {
         let mut owners = fixture(&dag(5, mask), |index, size| {
@@ -671,22 +712,20 @@ fn conditional_eviction_ranks_match_independent_descendant_sets() {
                 })
                 .collect();
             assert_eq!(
-                Selection::new(&owners, &snapshot, 5)
+                live_eviction_ranks(&owners, &snapshot)
                     .unwrap()
-                    .eviction_ranks()
-                    .map(|ranks| ranks
-                        .into_iter()
-                        .map(|rank| {
-                            (
-                                rank.status,
-                                rank.fee,
-                                rank.descendants,
-                                rank.arrival,
-                                Byte32::from(&rank.hash),
-                            )
-                        })
-                        .collect::<Vec<_>>()),
-                Ok(expected),
+                    .into_iter()
+                    .map(|rank| {
+                        (
+                            rank.status,
+                            rank.fee,
+                            rank.descendants,
+                            rank.arrival,
+                            Byte32::from(&rank.hash),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                expected,
                 "mask={mask}"
             );
             owners.reverse();
@@ -695,16 +734,13 @@ fn conditional_eviction_ranks_match_independent_descendant_sets() {
 }
 
 #[test]
-fn conditional_eviction_clamps_wide_fees_and_rejects_resource_overflow() {
+fn live_eviction_clamps_wide_fees_and_rejects_resource_overflow() {
     let snapshot = crate::test_support::genesis_snapshot();
     let parents = [vec![], vec![0], vec![0]];
     let owners = fixture(&parents, |index, _| {
         (if index == 0 { 1 } else { u64::MAX - 1 }, 1, 0)
     });
-    let ranks = Selection::new(&owners, &snapshot, 3)
-        .unwrap()
-        .eviction_ranks()
-        .unwrap();
+    let ranks = live_eviction_ranks(&owners, &snapshot).unwrap();
     let bytes = owners
         .iter()
         .map(|owner| owner.accepted().unwrap().size)
@@ -730,12 +766,17 @@ fn conditional_eviction_clamps_wide_fees_and_rejects_resource_overflow() {
         }
         // Every ancestor package fits its integer type; only the root's
         // descendant total overflows, so graph construction must succeed.
-        assert_eq!(
-            Selection::new(&owners, &snapshot, 3)
-                .unwrap()
-                .eviction_ranks(),
-            Err(PackingError::Arithmetic)
-        );
+        Selection::new(&owners, &snapshot, 3).unwrap();
+        // These synthetic totals cannot pass the live quota preflight.
+        // Exercise the aggregate itself without installing an invalid batch.
+        use crate::authority::membership::Aggregate;
+        let total = owners
+            .iter()
+            .try_fold(Aggregate::default(), |total, owner| {
+                total.add(Aggregate::one(owner.accepted().unwrap()))
+            });
+        assert!(matches!(total, Err(Error::Rejected(Reject::Full(reason)))
+            if reason == "accepted pool aggregate capacity overflow"));
     }
 }
 

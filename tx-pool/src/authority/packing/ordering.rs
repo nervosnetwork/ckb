@@ -1,30 +1,25 @@
-//! Complete read-before-spend prerequisites for block selection and replay.
+//! Proposal eligibility follows causal parents. A cell reader precedes its
+//! spender only in an execution order containing both transactions.
 
-use super::{EvictionRank, Links, PackingError, Selection, Status, package_order_key};
-use crate::authority::{
-    model::OutPointKey,
-    state::{FastHashMap, HashKeyBuildHasher},
-};
+use super::{Links, PackingError, Selection, Status, package_order_key};
+use crate::authority::model::OutPointKey;
 use ckb_types::core::TransactionView;
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
+};
 
 const MAX_CONDITIONAL_CYCLE_ROUNDS: usize = 64;
 
-pub(super) struct Precedence {
-    parents: Links,
+pub(super) struct CausalOrder {
     positions: Vec<usize>,
-    pub(super) active: Vec<bool>,
     pub(super) eligible: Vec<usize>,
 }
 
-impl Precedence {
-    pub(super) fn prerequisites(&self, index: usize) -> &[usize] {
-        &self.parents[index]
-    }
-
+impl CausalOrder {
     #[expect(
         clippy::indexing_slicing,
-        reason = "The packing run collects only indices of this precedence graph."
+        reason = "The packing run collects only indices of this causal graph."
     )]
     pub(super) fn order_package(&self, package: &mut [usize]) {
         package.sort_unstable_by_key(|member| self.positions[*member]);
@@ -33,8 +28,8 @@ impl Precedence {
 
 impl Selection<'_> {
     /// Persist every accepted body in dependency order, regardless of proposal
-    /// phase. Recovery must retain the same readers that block selection orders
-    /// before a spender; raw cell deps cannot reconstruct expanded group members.
+    /// phase. All owners participate here, including readers outside the
+    /// current block. Raw cell deps cannot reconstruct expanded group members.
     #[expect(
         clippy::indexing_slicing,
         reason = "Both traversals contain only indices from the compiled candidate graph."
@@ -46,7 +41,7 @@ impl Selection<'_> {
         // Persistence ranks every active body, regardless of proposal phase.
         let mut ordered = topological_active_order(
             &remaining,
-            &self.precedence_graph()?,
+            &self.execution_graph(self.read_before_spend()?)?,
             |_| true,
             |index| Reverse(self.candidates[index].arrival),
         )?
@@ -72,81 +67,45 @@ impl Selection<'_> {
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "The compiled precedence graph and activity mask share checked candidate indices."
+        reason = "Graph and candidate slices share checked indices."
     )]
-    pub(super) fn precedence(&self) -> Result<Precedence, PackingError> {
+    pub(super) fn causal_order(&self) -> Result<CausalOrder, PackingError> {
         let len = self.candidates.len();
-        if self.independent_leaves {
-            let active = vec![true; len];
-            let parents = Links::empty(len);
-            let mut ranked: Vec<(super::PackageOrderKey<'_>, usize)> = self
-                .candidates
+        let eligible = if self.graph.parents.is_empty() {
+            // Singleton packages never need an internal priority order.
+            // PackingRun already ranks their roots against each other.
+            self.candidates
                 .iter()
                 .enumerate()
-                .filter(|(_, candidate)| candidate.status == Status::Proposed)
-                .map(|(index, candidate)| {
-                    (
-                        package_order_key(index, candidate, self.graph.ancestors[index]),
-                        index,
-                    )
+                .filter_map(|(index, candidate)| {
+                    (candidate.status == Status::Proposed).then_some(index)
                 })
-                .collect();
-            ranked.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-            let mut positions = vec![0usize; len];
-            let mut eligible = Vec::with_capacity(ranked.len());
-            for (position, (_, index)) in ranked.into_iter().enumerate() {
-                positions[index] = position;
-                eligible.push(index);
-            }
-            return Ok(Precedence {
-                parents,
-                positions,
-                active,
-                eligible,
-            });
-        }
-        let mut active = vec![true; len];
-        let graph = self.precedence_graph()?;
-        let mut cycle_round = 0usize;
-        let mut eviction = None;
-        loop {
-            let ordered = topological_active_order(
-                &active,
-                &graph,
+                .collect()
+        } else {
+            topological_active_order(
+                &vec![true; len],
+                &self.graph.children,
                 |index| self.candidates[index].status == Status::Proposed,
                 |index| {
                     package_order_key(index, &self.candidates[index], self.graph.ancestors[index])
                 },
-            )?;
-            if ordered.complete {
-                let parents = graph.reversed(&active)?;
-                let mut positions = vec![0usize; len];
-                for (position, &index) in ordered.eligible.iter().enumerate() {
-                    positions[index] = position;
-                }
-                return Ok(Precedence {
-                    parents,
-                    positions,
-                    active,
-                    eligible: ordered.eligible,
-                });
-            }
-            let mut cyclic = strongly_connected_active(&active, &graph)?;
-            cyclic.retain(|component| component.len() > 1);
-            if cyclic.is_empty() {
-                return Err(PackingError::Projection);
-            }
-            cycle_round = cycle_round.checked_add(1).ok_or(PackingError::Arithmetic)?;
-            let eviction = match &eviction {
-                Some(ranks) => ranks,
-                None => eviction.insert(self.eviction_ranks()?),
-            };
-            let roots = self.cycle_drop_roots(eviction, cyclic, cycle_round)?;
-            drop_package_descendants(&mut active, roots, &self.graph.children)?;
+            )?
+            .eligible
+        };
+        let mut positions = vec![0; len];
+        for (position, &index) in eligible.iter().enumerate() {
+            positions[index] = position;
         }
+        Ok(CausalOrder {
+            eligible,
+            positions,
+        })
     }
 
-    fn precedence_graph(&self) -> Result<Links, PackingError> {
+    pub(super) fn read_before_spend(&self) -> Result<Vec<(usize, usize)>, PackingError> {
+        if self.independent_leaves {
+            return Ok(Vec::new());
+        }
         let input_count = self
             .candidates
             .iter()
@@ -155,10 +114,7 @@ impl Selection<'_> {
                     .checked_add(candidate.accepted.transaction.resolved_inputs.len())
                     .ok_or(PackingError::Arithmetic)
             })?;
-        let mut spenders = FastHashMap::<OutPointKey, usize>::with_capacity_and_hasher(
-            input_count,
-            HashKeyBuildHasher,
-        );
+        let mut spenders = HashMap::with_capacity(input_count);
         for (index, candidate) in self.candidates.iter().enumerate() {
             // Accepted resolution preserves every input's outpoint and order.
             for input in &candidate.accepted.transaction.resolved_inputs {
@@ -172,9 +128,6 @@ impl Selection<'_> {
         }
         let mut edges = Vec::new();
         for (reader, candidate) in self.candidates.iter().enumerate() {
-            // Admission closes the reader set when a spender enters the pool.
-            // Every retained reader must precede it, including readers that do
-            // not fit this block or have not reached the commit window yet.
             for dependency in candidate.accepted.transaction.related_dep_out_points() {
                 if let Some(spender) = spenders
                     .get(&OutPointKey::from_out_point(dependency))
@@ -185,6 +138,10 @@ impl Selection<'_> {
                 }
             }
         }
+        Ok(edges)
+    }
+
+    fn execution_graph(&self, mut edges: Vec<(usize, usize)>) -> Result<Links, PackingError> {
         for (parent, children) in self.graph.children.iter().enumerate() {
             edges.extend(children.iter().map(|child| (parent, *child)));
         }
@@ -193,53 +150,88 @@ impl Selection<'_> {
         Links::from_edges(self.candidates.len(), &edges)
     }
 
+    /// Keep the selected fee order unless a selected reader would follow
+    /// its spender. The activity mask induces both kinds of edge on this block.
     #[expect(
         clippy::indexing_slicing,
-        reason = "SCC members and eviction ranks belong to the same compiled graph."
+        reason = "The packing run and the reader index use this selection's candidate indices."
     )]
-    fn cycle_drop_roots(
+    pub(super) fn order_selected(
         &self,
-        eviction: &[EvictionRank],
-        components: Vec<Vec<usize>>,
-        round: usize,
-    ) -> Result<Vec<usize>, PackingError> {
-        let mut dropped = Vec::new();
-        // The stored package graph is acyclic even when conditional ordering
-        // is not. Drop a package leaf within this SCC so its ancestors remain;
-        // the bounded fallback retains a package root for the same reason.
-        // SCC members are sorted by strongly_connected_active. A package path
-        // between two members cannot leave the SCC, so direct edges suffice.
-        for component in components {
-            debug_assert!(component.is_sorted(), "SCC membership uses binary search");
-            if round > MAX_CONDITIONAL_CYCLE_ROUNDS {
-                let mut roots = component.iter().copied().filter(|index| {
-                    self.graph.parents[*index]
-                        .iter()
-                        .all(|parent| component.binary_search(parent).is_err())
-                });
-                let mut retained = roots.next().ok_or(PackingError::Projection)?;
-                for root in roots {
-                    if eviction[root] > eviction[retained] {
-                        retained = root;
-                    }
-                }
-                dropped.extend(component.into_iter().filter(|index| *index != retained));
-            } else {
-                let leaf = component
-                    .iter()
-                    .copied()
-                    .filter(|index| {
-                        self.graph.children[*index]
-                            .iter()
-                            .all(|child| component.binary_search(child).is_err())
-                    })
-                    .min_by_key(|index| &eviction[*index])
-                    .ok_or(PackingError::Projection)?;
-                dropped.push(leaf);
-            }
+        selected: Vec<usize>,
+        edges: Vec<(usize, usize)>,
+    ) -> Result<Vec<crate::TxEntry>, PackingError> {
+        let project = |indices: Vec<usize>| {
+            indices
+                .into_iter()
+                .map(|index| self.candidates[index].accepted.projection())
+                .collect()
+        };
+        if edges.is_empty() || selected.len() < 2 {
+            return Ok(project(selected));
         }
-        Ok(dropped)
+        let mut positions = vec![usize::MAX; self.candidates.len()];
+        for (position, &index) in selected.iter().enumerate() {
+            positions[index] = position;
+        }
+        if !edges.iter().any(|&(reader, spender)| {
+            positions[reader] != usize::MAX && positions[reader] > positions[spender]
+        }) {
+            return Ok(project(selected));
+        }
+        let mut active: Vec<_> = positions.iter().map(|&pos| pos != usize::MAX).collect();
+        let graph = self.execution_graph(edges)?;
+        for round in 1..=MAX_CONDITIONAL_CYCLE_ROUNDS + 2 {
+            let ordered = topological_active_order(
+                &active,
+                &graph,
+                |_| true,
+                |index| Reverse(positions[index]),
+            )?;
+            if ordered.complete {
+                return Ok(project(ordered.eligible));
+            }
+            let components = strongly_connected_active(&active, &graph)?;
+            let roots = cycle_drop_roots(&positions, components, round)?;
+            drop_package_descendants(&mut active, roots, &self.graph.children)?;
+        }
+        Err(PackingError::Projection)
     }
+}
+
+/// The selection is already parent-first. The last selected member of a
+/// cycle is therefore a causal leaf within it, and the first is a causal root.
+/// After the round bound, retaining just that root breaks the entire component.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Components are indexed by the selection's active mask."
+)]
+fn cycle_drop_roots(
+    positions: &[usize],
+    components: Vec<Vec<usize>>,
+    round: usize,
+) -> Result<Vec<usize>, PackingError> {
+    let mut dropped = Vec::new();
+    for component in components.into_iter().filter(|members| members.len() > 1) {
+        if round > MAX_CONDITIONAL_CYCLE_ROUNDS {
+            let first = *component
+                .iter()
+                .min_by_key(|&&i| positions[i])
+                .ok_or(PackingError::Projection)?;
+            dropped.extend(component.into_iter().filter(|&i| i != first));
+        } else {
+            dropped.push(
+                component
+                    .into_iter()
+                    .max_by_key(|&i| positions[i])
+                    .ok_or(PackingError::Projection)?,
+            );
+        }
+    }
+    if dropped.is_empty() {
+        return Err(PackingError::Projection);
+    }
+    Ok(dropped)
 }
 
 struct TopologicalOrder {
@@ -332,8 +324,7 @@ fn topological_active_order<K: Ord>(
 }
 
 /// Iterative Kosaraju traversal; template input is attacker-shaped, so no
-/// recursive stack growth is permitted. Each component has sorted, unique
-/// indices so cycle_drop_roots can test package edges by binary search.
+/// recursive stack growth is permitted. Each component contains unique active indices.
 #[expect(
     clippy::indexing_slicing,
     reason = "Links validates every endpoint; the activity mask is checked against its node count before traversal."
