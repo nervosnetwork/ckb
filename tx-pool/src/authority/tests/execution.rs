@@ -3965,6 +3965,40 @@ async fn admitted_ingress_batch_returns_a_poll_boundary_and_preserves_the_stoppe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_pressure_rebuilds_waiters_without_invalidating_accepted_results() {
+    let (pool, _, _, _) = fixture();
+    let (sink, receiver) =
+        crate::authority::relay::production_authority_relay_mailbox(2, 1).unwrap();
+    let drain = RelayDrain::new(receiver, &pool.store);
+    let missing = tx(8130).hash();
+    let waiter = entry(&pool.store, tx(8131), remote(61, 1))
+        .with_phase(Phase::Waiting([OutPoint::new(missing.clone(), 0)].into()));
+    insert(&pool.store, waiter);
+    for byte in [1, 2] {
+        sink.publish(TxVerificationResult::Ok {
+            tx_hash: Byte32::new([byte; 32]),
+            original_peer: None,
+        });
+    }
+    sink.publish(TxVerificationResult::UnknownParents {
+        peer: 61.into(),
+        parents: [missing.clone()].into_iter().collect(),
+    });
+    within(drain.wait_for_drain()).await;
+    for byte in [1, 2] {
+        assert!(
+            matches!(drain.try_recv(), Some(TxVerificationResult::Ok { tx_hash, .. }) if tx_hash == Byte32::new([byte;32]))
+        );
+    }
+    within(drain.wait_for_drain()).await;
+    assert!(
+        matches!(drain.try_recv(), Some(TxVerificationResult::UnknownParents { peer, parents })
+        if peer == PeerIndex::from(61) && parents == [missing].into_iter().collect())
+    );
+    assert!(drain.try_recv().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_relay_batch_drain_keeps_raw_reset_order_before_waiter_reconstruction() {
     for limit in [0, 1, 2, 3, usize::MAX] {
         let (pool, sink, drain, _) = fixture();

@@ -61,14 +61,12 @@ fn uak_relay_mailbox_retains_early_wakes_for_order_barriers() {
 fn uak_production_relay_mailbox_fits_reset_and_one_maximum_parent_frontier() {
     let (sink, receiver) = production_authority_relay_mailbox(2, TEST_MAX_PARENTS)
         .expect("the production formula reserves one indivisible frontier behind reset");
-    for byte in [1, 2] {
-        assert_eq!(
-            sink.publish(TxVerificationResult::Reject {
-                tx_hash: Byte32::new([byte; 32]),
-            }),
-            RelayMailboxDisposition::Exact
-        );
-    }
+    let accepted = Byte32::new([1; 32]);
+    let ok = || TxVerificationResult::Ok {
+        tx_hash: accepted.clone(),
+        original_peer: None,
+    };
+    assert_eq!(sink.publish(ok()), RelayMailboxDisposition::Exact);
     let parents = (0..TEST_MAX_PARENTS)
         .map(|index| {
             let mut hash = [0u8; 32];
@@ -76,22 +74,32 @@ fn uak_production_relay_mailbox_fits_reset_and_one_maximum_parent_frontier() {
             Byte32::new(hash)
         })
         .collect::<HashSet<_>>();
+    let hint = || TxVerificationResult::UnknownParents {
+        peer: 10.into(),
+        parents: parents.clone(),
+    };
+    assert_eq!(sink.publish(hint()), RelayMailboxDisposition::Exact);
+    assert_eq!(sink.publish(hint()), RelayMailboxDisposition::Unavailable);
+    assert_eq!(sink.publish(ok()), RelayMailboxDisposition::Reconciled);
+    for _ in 0..2 {
+        assert!(
+            matches!(receiver.try_recv(), Some(TxVerificationResult::Ok { tx_hash, .. }) if tx_hash == accepted)
+        );
+    }
+    assert_eq!(receiver.observation(), (0, 0));
     assert_eq!(
-        sink.publish(TxVerificationResult::UnknownParents {
-            peer: PeerIndex::from(10),
-            parents,
-        }),
-        RelayMailboxDisposition::Reconciled
+        sink.publish(TxVerificationResult::GenerationReset),
+        RelayMailboxDisposition::Exact
     );
+    assert_eq!(sink.publish(hint()), RelayMailboxDisposition::Exact);
     assert!(matches!(
         receiver.try_recv(),
         Some(TxVerificationResult::GenerationReset)
     ));
-    assert!(matches!(
-        receiver.try_recv(),
-        Some(TxVerificationResult::UnknownParents { parents, .. })
-            if parents.len() == TEST_MAX_PARENTS
-    ));
+    assert!(
+        matches!(receiver.try_recv(), Some(TxVerificationResult::UnknownParents { parents, .. })
+            if parents.len() == TEST_MAX_PARENTS)
+    );
 }
 
 #[test]
@@ -112,10 +120,6 @@ fn uak_relay_mailbox_bounds_oversized_parent_detail_without_blocking() {
         }),
         RelayMailboxDisposition::Unavailable
     );
-    assert!(matches!(
-        receiver.try_recv(),
-        Some(TxVerificationResult::GenerationReset)
-    ));
     assert!(receiver.try_recv().is_none());
 }
 
@@ -268,11 +272,7 @@ fn relay_metrics_follow_bounded_backlog_reset_and_drain() {
         }),
         RelayMailboxDisposition::Unavailable
     );
-    assert_eq!(resets.capacity.get(), 2);
-    assert!(matches!(
-        receiver.try_recv(),
-        Some(TxVerificationResult::GenerationReset)
-    ));
+    assert_eq!(resets.capacity.get(), 1);
     assert!(receiver.try_recv().is_none());
 
     for (count, corrupted_bytes) in [(1, 0), (2, usize::MAX)] {
@@ -286,6 +286,6 @@ fn relay_metrics_follow_bounded_backlog_reset_and_drain() {
         ));
         assert_eq!(receiver.observation(), (0, 0));
         assert_eq!(resets.accounting.get(), count);
-        assert_eq!(resets.capacity.get(), 2);
+        assert_eq!(resets.capacity.get(), 1);
     }
 }

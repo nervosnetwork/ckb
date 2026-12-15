@@ -169,7 +169,7 @@ fn malformed_peer_revocation_is_atomic_and_preserves_other_peers_and_accepted_tr
     let (_, reject) =
         commit_admission(&store, &accepted_remote, 1, 1, Status::Pending, &config()).unwrap();
     assert!(reject.is_none());
-    ingress::commit_rejection(
+    let batch = ingress::commit_rejection(
         &store,
         store.snapshot().0,
         &Premises::default(),
@@ -178,7 +178,21 @@ fn malformed_peer_revocation_is_atomic_and_preserves_other_peers_and_accepted_tr
         source,
         malformed(),
     )
+    .unwrap()
     .unwrap();
+    let released: std::collections::BTreeSet<_> = batch
+        .effects()
+        .iter()
+        .filter_map(|effect| effect.relay_result())
+        .map(|result| match result {
+            crate::service::TxVerificationResult::Reject { tx_hash } => tx_hash.clone(),
+            _ => panic!("peer revocation must preserve unrelated announcements"),
+        })
+        .collect();
+    assert_eq!(
+        released,
+        [culprit.hash(), sibling.hash()].into_iter().collect()
+    );
     assert!(store.peer_banned(81.into()));
     assert!(!store.peer_banned(82.into()));
     assert!(store.point(&culprit.hash()).1.is_none());
@@ -311,7 +325,7 @@ fn declared_cycle_and_non_contextual_gates_reject_before_retaining_any_source() 
         .unwrap();
     assert!(batch.effects().iter().any(|effect| matches!(
         effect.relay_result(),
-        Some(crate::service::TxVerificationResult::GenerationReset)
+        Some(crate::service::TxVerificationResult::Reject { tx_hash }) if *tx_hash == transaction.hash()
     )));
     assert!(store.point(&transaction.hash()).1.is_none());
     assert!(store.peer_banned(89.into()));

@@ -441,6 +441,20 @@ pub(super) fn commit_rejection_locked(
             .get(&peer)
             .map(|members| members.iter().copied().collect())
             .unwrap_or_default();
+        let deadline = tx
+            .now
+            .checked_add(Duration::from_secs(
+                crate::constants::MALFORMED_TX_BAN_SECONDS,
+            ))
+            .ok_or(Error::Fault("ban deadline"))?;
+        let mut effects = vec![Effect::banned(hash, reject, peer, deadline)?];
+        // An ingress failure can precede ownership. Leave a different owner's
+        // relay state intact, including an already accepted witness.
+        if tx.state.owner(&hash_key(hash)).is_none() {
+            effects.push(Effect::relay(TxVerificationResult::Reject {
+                tx_hash: compact_packed(hash),
+            }));
+        }
         let mut edits = Vec::with_capacity(peer_hashes.len());
         for member_hash in peer_hashes {
             let entry = tx
@@ -449,16 +463,12 @@ pub(super) fn commit_rejection_locked(
                 .filter(|entry| entry.preaccepted_peer() == Some(peer))
                 .cloned()
                 .ok_or(Error::Fault("peer projection"))?;
+            effects.push(Effect::relay(TxVerificationResult::Reject {
+                tx_hash: Byte32::new(member_hash),
+            }));
             edits.push(OwnerEdit::remove(member_hash, entry));
         }
-        let deadline = tx
-            .now
-            .checked_add(Duration::from_secs(
-                crate::constants::MALFORMED_TX_BAN_SECONDS,
-            ))
-            .ok_or(Error::Fault("ban deadline"))?;
-        let effect = Effect::banned(hash, reject, peer, deadline)?;
-        tx.commit_edits(edits, Vec::new(), vec![effect], effect_class)?;
+        tx.commit_edits(edits, Vec::new(), effects, effect_class)?;
         tx.apply_ban(peer, deadline);
         return Ok(());
     }

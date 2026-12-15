@@ -227,14 +227,6 @@ impl Effect {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn relay_result(&self) -> Option<&TxVerificationResult> {
-        match self {
-            Self::PeerBanned { .. } => Some(&TxVerificationResult::GenerationReset),
-            _ => self.relay_ref(),
-        }
-    }
-
     /// Retire an existing owner. Accepted removals are eligible for relay
     /// rejection; unaccepted removals need a remote origin. Supply a callback
     /// snapshot if and only if the removed owner is accepted.
@@ -354,7 +346,7 @@ impl Effect {
         }
     }
 
-    fn relay_ref(&self) -> Option<&TxVerificationResult> {
+    pub(super) fn relay_result(&self) -> Option<&TxVerificationResult> {
         match self {
             Self::Accepted { relay, .. } | Self::Relay(relay) => Some(relay),
             Self::Rejected { relay, .. } => relay.as_ref(),
@@ -399,7 +391,7 @@ impl Effect {
                 .checked_add(entry.transaction.data().total_size())?
                 .checked_add(CALLBACK_METADATA_BYTES)?;
         }
-        if let Some(TxVerificationResult::UnknownParents { parents, .. }) = self.relay_ref() {
+        if let Some(TxVerificationResult::UnknownParents { parents, .. }) = self.relay_result() {
             bytes = bytes.checked_add(parents.capacity().checked_mul(128)?)?;
         }
         match self {
@@ -1639,7 +1631,6 @@ impl Endpoints {
                 {
                     self.ban_disabled = true;
                 }
-                self.publish_relay(&TxVerificationResult::GenerationReset);
             }
         }
     }

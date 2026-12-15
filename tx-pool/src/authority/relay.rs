@@ -104,6 +104,7 @@ pub(super) enum RelayMailboxDisposition {
 struct RelayMailboxState {
     queue: VecDeque<TxVerificationResult>,
     bytes: usize,
+    rebuild_missing: bool,
 }
 
 impl RelayMailboxState {
@@ -138,6 +139,22 @@ impl RelayMailboxState {
         Ok(crossed_watermark)
     }
 
+    /// Only missing parents can be recovered by scanning current waiters.
+    /// They must never displace an acceptance or a rejection.
+    fn defer_parents(&mut self) {
+        let old_len = self.queue.len();
+        self.queue
+            .retain(|result| !matches!(result, TxVerificationResult::UnknownParents { .. }));
+        if self.queue.len() != old_len {
+            self.rebuild_missing = true;
+            // The retained entries are fixed-size envelopes in an allocated deque.
+            self.bytes = self
+                .queue
+                .len()
+                .saturating_mul(size_of::<TxVerificationResult>());
+        }
+    }
+
     fn replace_with_reset(&mut self) {
         if let Some(metrics) = ckb_metrics::handle() {
             metrics
@@ -146,6 +163,7 @@ impl RelayMailboxState {
                 .inc();
         }
         self.queue.clear();
+        self.rebuild_missing = false;
         self.bytes = size_of::<TxVerificationResult>();
         self.queue.push_back(TxVerificationResult::GenerationReset);
     }
@@ -227,7 +245,11 @@ pub(super) fn authority_relay_mailbox(
         .try_reserve_exact(max_items)
         .map_err(|_| RelayMailboxConfigError::Allocation)?;
     let inner = Arc::new(RelayMailboxInner {
-        state: Mutex::new(RelayMailboxState { queue, bytes: 0 }),
+        state: Mutex::new(RelayMailboxState {
+            queue,
+            bytes: 0,
+            rebuild_missing: false,
+        }),
         receiver_alive: AtomicBool::new(true),
         drain_signal: Notify::new(),
         max_items,
@@ -284,10 +306,8 @@ fn relay_parent_frontier_bytes(max_parents: usize) -> Result<usize, RelayMailbox
 impl AuthorityRelaySink {
     /// Publish one committed relay result without waiting for a consumer.
     ///
-    /// Overflow clears only older derived detail, installs one reset before
-    /// the current result, and retains the queue allocation. Unknown-parent
-    /// detail that cannot fit even after reconciliation is a bounded Remote
-    /// availability loss, not a tx-pool authority failure.
+    /// Recover dropped parent hints from live waiters. Only loss of ordered
+    /// outcomes requires the relayer to invalidate its entire projection.
     pub(super) fn publish(&self, result: TxVerificationResult) -> RelayMailboxDisposition {
         if !self.inner.receiver_alive.load(Ordering::SeqCst) {
             return RelayMailboxDisposition::Disconnected;
@@ -300,48 +320,41 @@ impl AuthorityRelaySink {
             result,
             TxVerificationResult::GenerationReset | TxVerificationResult::UnknownParents { .. }
         );
-        let result = match state.try_push(result, &self.inner) {
-            Ok(crossed_watermark) => {
-                crate::metrics::relay_queue(state.queue.len(), self.inner.max_items);
+        let (disposition, wake) = match state.try_push(result, &self.inner) {
+            Ok(crossed) => (RelayMailboxDisposition::Exact, prompt || crossed),
+            Err(hint @ TxVerificationResult::UnknownParents { .. }) => {
+                state.rebuild_missing = true;
                 drop(state);
-                if prompt || crossed_watermark {
-                    self.inner.drain_signal.notify_one();
-                }
-                return RelayMailboxDisposition::Exact;
+                self.inner.drain_signal.notify_one();
+                drop(hint);
+                return RelayMailboxDisposition::Unavailable;
             }
-            Err(result) => result,
-        };
-
-        state.replace_with_reset();
-
-        let discarded = if matches!(result, TxVerificationResult::GenerationReset) {
-            Some(result)
-        } else {
-            state.try_push(result, &self.inner).err()
-        };
-        let disposition = if matches!(
-            discarded.as_ref(),
-            Some(TxVerificationResult::UnknownParents { .. })
-        ) {
-            RelayMailboxDisposition::Unavailable
-        } else {
-            // Reset conservatively clears known/pending relay state for an
-            // ordinary Ok/Reject result that cannot itself fit.
-            RelayMailboxDisposition::Reconciled
+            Err(result) => {
+                state.defer_parents();
+                if let Err(result) = state.try_push(result, &self.inner) {
+                    state.replace_with_reset();
+                    if !matches!(result, TxVerificationResult::GenerationReset) {
+                        // The mailbox always fits a reset and one ordinary result.
+                        let _ = state.try_push(result, &self.inner);
+                    }
+                }
+                (RelayMailboxDisposition::Reconciled, true)
+            }
         };
         crate::metrics::relay_queue(state.queue.len(), self.inner.max_items);
         drop(state);
-        self.inner.drain_signal.notify_one();
-        // Rejected detail can own a large parent frontier. Preserve its release
-        // after unlocking and notifying, just as for the original input value.
-        drop(discarded);
+        if wake {
+            self.inner.drain_signal.notify_one();
+        }
         disposition
     }
 }
 
 impl AuthorityRelayReceiver {
     pub(super) async fn wait_for_drain(&self) {
-        self.inner.drain_signal.notified().await;
+        if !self.inner.state.lock().rebuild_missing {
+            self.inner.drain_signal.notified().await;
+        }
     }
 
     pub(super) fn try_recv(&self) -> Option<TxVerificationResult> {
@@ -430,6 +443,12 @@ impl RelayDrain {
             return None;
         };
         let mut cursor = self.cursor.lock();
+        // Finish the current pass before consuming another request so a
+        // busy producer cannot keep rewinding the cursor to its first page.
+        if cursor.is_none() && std::mem::take(&mut self.receiver.inner.state.lock().rebuild_missing)
+        {
+            *cursor = Some(MissingCursor::new(store.snapshot().0));
+        }
         let current = cursor.as_mut()?;
         match next_missing(&store, current, REBUILD_PAGE_SIZE) {
             MissingPage::Waiter(result) => Some(result),
