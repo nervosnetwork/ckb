@@ -218,6 +218,21 @@ pub(crate) fn write_snapshot(base: &Path, snapshot: PersistenceSnapshot) -> Resu
             ))
             .into());
         }
+        // Persist the rename and migration cleanup in their shared directory.
+        #[cfg(unix)]
+        {
+            let directory = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::File::open(directory)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|err| {
+                    OtherError::new(format!(
+                        "Failed to sync tx-pool directory [{directory:?}]: {err}"
+                    ))
+                })?;
+        }
         Ok(())
     })();
     if write_result.is_err() {
