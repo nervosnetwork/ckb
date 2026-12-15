@@ -713,29 +713,28 @@ impl AccountUsage {
         Ok(())
     }
 
-    /// Check whether additional replacement-history entries fit both `History`
-    /// and `Pipeline` given `released_pipeline` already being freed in the same
-    /// admission (e.g., candidate moving from Verify/Resolve -> Accepted).
+    /// A submission can release its own pipeline and history reservations.
+    /// Retiring a prior recovery record offsets both charges equally.
     pub(super) fn history_fits(
         &self,
-        history_charge: Amount,
-        released_pipeline: Amount,
+        added: Amount,
+        before: Option<&Entry>,
         limits: &Limits,
     ) -> bool {
-        let Some(projected_history) = self.history.checked_add(history_charge) else {
-            return false;
-        };
-        if !projected_history.fits(limits.history) {
-            return false;
-        }
-        let Some(projected_pipeline) = self
-            .pipeline
-            .checked_sub(released_pipeline)
-            .and_then(|base| base.checked_add(history_charge))
-        else {
-            return false;
-        };
-        projected_pipeline.fits(limits.pipeline)
+        let released = before.map(owner_accounts).unwrap_or_default();
+        [Account::History, Account::Pipeline]
+            .into_iter()
+            .all(|account| {
+                let credit = released
+                    .iter()
+                    .flatten()
+                    .find(|(key, _)| *key == account)
+                    .map_or(Amount::default(), |(_, amount)| *amount);
+                self.get(account)
+                    .checked_sub(credit)
+                    .and_then(|used| used.checked_add(added))
+                    .is_some_and(|used| used.fits(limits.for_account(account)))
+            })
     }
 
     /// Apply one validated owner edit to live usage.

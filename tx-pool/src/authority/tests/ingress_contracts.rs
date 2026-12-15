@@ -561,3 +561,39 @@ fn proposal_promotion_keeps_the_queued_witness_and_rechecks_stale_resolution() {
         assert!(!store.is_faulted());
     }
 }
+
+#[test]
+fn capacity_history_accepts_fresh_submissions_but_blocked_history_waits() {
+    use super::super::model::RecoveryTriggers;
+    for source in [
+        Source::Proposal { remote: None },
+        ingress::remote_source(94.into(), 1).unwrap(),
+    ] {
+        for blocked in [true, false] {
+            let store = Store::new(chain_snapshot(), &config()).unwrap();
+            let input = OutPoint::new(funded_parent(8261, 20_000_000_000).hash(), 0);
+            let transaction = funded_tx(input.clone(), 19_999_999_000);
+            let triggers = if blocked {
+                RecoveryTriggers::BlockedDependencies([input].into())
+            } else {
+                RecoveryTriggers::RetryInputs([input].into())
+            };
+            let history = entry(&store, transaction.clone(), Source::Recovery)
+                .with_phase(Phase::Replaced(triggers));
+            insert(&store, Arc::clone(&history));
+            let id = history.proposal();
+            let fresh = store.filter_fresh_proposals(vec![id.clone()]);
+            assert_eq!(fresh, if blocked { vec![] } else { vec![id] });
+            ingress::commit_ingress(&store, Arc::new(transaction), source).unwrap();
+            let current = store.point(&history.hash()).1.unwrap();
+            if blocked {
+                assert!(Arc::ptr_eq(&history, &current));
+            } else {
+                assert_eq!(current.source, source);
+                assert!(matches!(current.phase, Phase::Resolve));
+                assert_eq!(store.state_read().usage.history.items, 0);
+                assert!(store.state_read().waiters.is_empty());
+            }
+        }
+    }
+}

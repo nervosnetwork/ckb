@@ -272,6 +272,8 @@ pub(super) struct AuthorityState {
     pub(super) bans: HashMap<PeerIndex, Instant>,
     pub(super) deadlines: BTreeSet<(Instant, [u8; 32])>,
     pub(super) accepted_times: BTreeSet<(u64, [u8; 32])>,
+    /// Optional recovery records, oldest original arrival first.
+    pub(super) history_by_arrival: BTreeSet<(u64, [u8; 32])>,
     pub(super) usage: AccountUsage,
     pub(super) gap_count: usize,
     pub(super) proposed_count: usize,
@@ -308,6 +310,7 @@ impl AuthorityState {
             bans: HashMap::new(),
             deadlines: BTreeSet::new(),
             accepted_times: BTreeSet::new(),
+            history_by_arrival: BTreeSet::new(),
             usage: AccountUsage::default(),
             gap_count: 0,
             proposed_count: 0,
@@ -833,7 +836,10 @@ impl AuthorityState {
                 self.accepted_removal_revision += 1;
             }
             Phase::Waiting(keys) => self.remove_waiter_keys(&hash, keys),
-            Phase::Replaced(triggers) => self.remove_waiter_keys(&hash, triggers.keys()),
+            Phase::Replaced(triggers) => {
+                self.history_by_arrival.remove(&(old.arrival, hash));
+                self.remove_waiter_keys(&hash, triggers.keys());
+            }
             Phase::Resolve | Phase::Verify(_) => {}
         }
         if removing {
@@ -906,6 +912,9 @@ impl AuthorityState {
                 }
             }
             Phase::Waiting(_) | Phase::Replaced(_) => {
+                if matches!(new.phase, Phase::Replaced(_)) {
+                    self.history_by_arrival.insert((new.arrival, hash));
+                }
                 new_wait_entries.push((hash, Arc::clone(&new)));
             }
             Phase::Resolve | Phase::Verify(_) => {}

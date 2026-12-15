@@ -993,3 +993,68 @@ fn batched_removal_totals_match_individual_snapshots_with_shared_ancestors_and_d
         }
     }
 }
+
+#[test]
+fn replacement_history_rotates_under_pressure_without_removing_live_owners() {
+    let config = rbf();
+    let snapshot = crate::test_support::genesis_snapshot();
+    let mut limits = super::super::budget::Limits::new(&config, snapshot.consensus()).unwrap();
+    limits.history.items = 1;
+    let store = Store::with_limits(snapshot, &config, limits).unwrap();
+    let mut retained = None;
+    let mut live = BTreeSet::new();
+    for n in 1..=3 {
+        let input = point(n);
+        let victim = accept(
+            &store,
+            spend(90_030, std::slice::from_ref(&input), &[]),
+            1,
+            1,
+            Status::Pending,
+        );
+        let candidate = entry(&store, spend(90_031, &[input], &[]), Source::Local);
+        let (_, reject) =
+            commit_admission(&store, &candidate, 1_000_000, 1, Status::Pending, &config).unwrap();
+        assert!(reject.is_none());
+        live.insert(candidate.hash());
+        assert_eq!(hashes(&store), live);
+        if let Some(old) = retained {
+            assert!(store.point(&old).1.is_none());
+        }
+        assert!(matches!(
+            store.point(&victim).1.unwrap().phase,
+            super::super::model::Phase::Replaced(_)
+        ));
+        retained = Some(victim);
+        let state = store.state_read();
+        assert_eq!(state.usage.history.items, 1);
+        assert_eq!(state.waiters.len(), 1);
+    }
+
+    // Neither a partial new group nor a gratuitous retirement is allowed.
+    let input = point(4);
+    let victim = accept(
+        &store,
+        spend(90_032, std::slice::from_ref(&input), &[]),
+        1,
+        1,
+        Status::Pending,
+    );
+    let child = accept(
+        &store,
+        spend(90_033, &[OutPoint::new(victim.clone(), 0)], &[]),
+        1,
+        1,
+        Status::Pending,
+    );
+    let candidate = entry(&store, spend(90_034, &[input], &[]), Source::Local);
+    let (_, reject) =
+        commit_admission(&store, &candidate, 1_000_000, 1, Status::Pending, &config).unwrap();
+    assert!(reject.is_none());
+    live.insert(candidate.hash());
+    assert_eq!(hashes(&store), live);
+    assert!(store.point(&victim).1.is_none());
+    assert!(store.point(&child).1.is_none());
+    assert!(store.point(&retained.unwrap()).1.is_some());
+    assert_eq!(store.state_read().usage.history.items, 1);
+}

@@ -262,6 +262,7 @@ pub(super) fn commit_ingress(
         }
         let current = tx.state.owner(&hash_bytes).cloned();
         let (next_source, phase) = match (current.as_deref(), source) {
+            (Some(old), _) if old.can_resubmit() => (source, Phase::Resolve),
             (Some(old), Source::Remote { origin, .. }) => {
                 let tx_hash = compact_packed(&hash);
                 let result = if old.accepted().is_some() {

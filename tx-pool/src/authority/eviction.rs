@@ -5,9 +5,9 @@
 
 use super::{
     budget::Amount,
-    membership::Aggregate,
+    membership::{Aggregate, affected_count},
     model::{Accepted, Entry, Error, Status},
-    state::{AuthorityState, FastHashMap},
+    state::{AuthorityState, FastHashMap, FastHashSet},
 };
 use crate::{constants::MAX_POOL_MUTATION_CANDIDATES, error::Reject};
 use ckb_types::core::{FeeRate, tx_pool::get_transaction_weight};
@@ -194,13 +194,7 @@ pub(super) fn select_victims(
     // `removed`, so `|removed ∪ late_descendants ∪ closure|` never shrinks.
     let mut skipped = HashSet::<[u8; 32]>::new();
 
-    // Base count of `|removed ∪ late_descendants|`, updated as `removed` grows.
-    let mut base_touched = removed.len().saturating_add(
-        late_descendants
-            .iter()
-            .filter(|hash| !removed.contains(*hash))
-            .count(),
-    );
+    let mut base_touched = affected_count(removed, late_descendants);
 
     let add_owner = |total: Aggregate, hash: &[u8; 32]| -> Result<Aggregate, Error> {
         let entry = state.owners.get(hash).ok_or(Error::Stale)?;
@@ -231,7 +225,10 @@ pub(super) fn select_victims(
     // RBF victims and any prior owner of this hash are absent from both
     // the proposal counts and the protected ancestors' virtual families.
     let all_pending = state.gap_count == 0 && state.proposed_count == 0;
-    if !all_pending || !protected_totals.is_empty() {
+    // Only a removed owner's strict ancestors lose a member of their
+    // descendant closure. Unrelated roots keep their exact cached rank.
+    let mut affected = FastHashSet::default();
+    if !all_pending || !protected_totals.is_empty() || !removed.is_empty() {
         let previous = (!removed.contains(&candidate_hash)).then_some(&candidate_hash);
         for hash in previous.into_iter().chain(removed.iter()) {
             let Some(old) = state.owner(hash).and_then(|entry| entry.accepted()) else {
@@ -240,12 +237,11 @@ pub(super) fn select_victims(
             if !all_pending {
                 remaining.remove(old.status(snapshot))?;
             }
-            if !protected_totals.is_empty() {
-                let own = Aggregate::one(old);
-                for anc in state.strict_ancestors(hash) {
-                    if let Some(total) = protected_totals.get_mut(&anc) {
-                        *total = total.checked_sub(own)?;
-                    }
+            for ancestor in state.strict_ancestors(hash) {
+                if let Some(total) = protected_totals.get_mut(&ancestor) {
+                    *total = total.checked_sub(Aggregate::one(old))?;
+                } else {
+                    affected.insert(ancestor);
                 }
             }
         }
@@ -359,7 +355,8 @@ pub(super) fn select_victims(
                 skipped.insert(bound.hash);
                 continue;
             }
-            if removed.is_empty() {
+            let unchanged = !affected.contains(&bound.hash);
+            if unchanged {
                 if late_descendants.is_empty()
                     && base_touched.saturating_add(live_agg.count) > MAX_POOL_MUTATION_CANDIDATES
                 {
@@ -390,7 +387,7 @@ pub(super) fn select_victims(
                 continue;
             }
 
-            let total = if removed.is_empty() {
+            let total = if unchanged {
                 live_agg
             } else {
                 family.iter().try_fold(Aggregate::default(), add_owner)?
@@ -425,24 +422,22 @@ pub(super) fn select_victims(
                 } else {
                     base_touched = base_touched.saturating_add(1);
                 }
-                if !protected_totals.is_empty() {
-                    let victim_own = Aggregate::one(
-                        state
-                            .owners
-                            .get(&hash)
-                            .ok_or(Error::Stale)?
-                            .accepted()
-                            .ok_or(Error::Stale)?,
-                    );
+                if excess != Amount::default() {
+                    let own = Aggregate::one(entry.accepted().ok_or(Error::Stale)?);
+                    // A late descendant belongs to every protected family,
+                    // including ancestors it did not have in the live graph.
                     if is_late {
                         for total in protected_totals.values_mut() {
-                            *total = total.checked_sub(victim_own)?;
+                            *total = total.checked_sub(own)?;
                         }
-                    } else {
-                        for anc in state.strict_ancestors(&hash) {
-                            if let Some(total) = protected_totals.get_mut(&anc) {
-                                *total = total.checked_sub(victim_own)?;
+                    }
+                    for ancestor in state.strict_ancestors(&hash) {
+                        if let Some(total) = protected_totals.get_mut(&ancestor) {
+                            if !is_late {
+                                *total = total.checked_sub(own)?;
                             }
+                        } else {
+                            affected.insert(ancestor);
                         }
                     }
                 }

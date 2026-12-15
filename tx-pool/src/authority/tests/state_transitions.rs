@@ -282,6 +282,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
     let mut owners: BTreeMap<[u8; 32], Arc<Entry>> = BTreeMap::new();
     let mut proposals: BTreeMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]> = BTreeMap::new();
     let mut deadlines: BTreeSet<(Instant, [u8; 32])> = BTreeSet::new();
+    let mut history_by_arrival = BTreeSet::new();
     let mut accepted_times: BTreeSet<(u64, [u8; 32])> = BTreeSet::new();
     let mut waiting_owners: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut preaccepted_owners: HashSet<[u8; 32]> = HashSet::new();
@@ -337,6 +338,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         } else {
             add(&mut usage.pipeline, amount);
             if expected.shape.history() {
+                history_by_arrival.insert((expected.owner.arrival, hash));
                 add(&mut usage.history, amount);
             } else {
                 if let Some(peer) = expected.origin.peer {
@@ -396,6 +398,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         state.deadlines, deadlines,
         "state oracle: deadline projection"
     );
+    assert_eq!(state.history_by_arrival, history_by_arrival);
     assert_eq!(
         state.accepted_times, accepted_times,
         "state oracle: accepted timestamps"

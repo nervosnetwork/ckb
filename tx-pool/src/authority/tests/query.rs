@@ -169,6 +169,27 @@ fn install_proposals(
 }
 
 #[test]
+fn proposed_detail_checks_the_limit_without_building_unused_pending_ranks() {
+    let store = store();
+    let proposed = accept(&store, tx(6555), 1, 1, Status::Proposed);
+    let root = accept(&store, output_tx(6556), 1, 1, Status::Pending);
+    accept(
+        &store,
+        spend(6557, &[OutPoint::new(root, 0)], &[]),
+        1,
+        1,
+        Status::Pending,
+    );
+    assert!(store.ranked_detail(&proposed, 1).is_err());
+    assert_eq!(
+        store.ranked_detail(&proposed, 2).unwrap().rank_in_pending,
+        0
+    );
+    let state = store.state_read();
+    assert!(!state.pending_ranks.is_current(state.rank_generation, 2));
+}
+
+#[test]
 fn pending_ranks_follow_proposal_window_changes_without_owner_edits() {
     let store = store();
     let high = accept(&store, tx(6560), 1000, 1, Status::Pending);
@@ -332,7 +353,7 @@ fn descendant_fee_saturation_remains_exact_after_removing_one_reader() {
 fn history_is_hidden_from_live_queries_but_exposed_in_conflicted_entries() {
     let store = store();
     let victim = entry(&store, tx(6004), Source::Local);
-    let victim = victim.with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs(
+    let victim = victim.with_phase(Phase::Replaced(RecoveryTriggers::BlockedDependencies(
         BTreeSet::new(),
     )));
     insert(&store, Arc::clone(&victim));
@@ -396,7 +417,7 @@ fn fresh_proposal_filter_preserves_absent_id_order_and_duplicates_across_all_pha
             OutPoint::new(tx(6606).hash(), 0),
         ])));
     let replaced = entry(&store, tx(6607), Source::Local).with_phase(Phase::Replaced(
-        RecoveryTriggers::RetryInputs(BTreeSet::new()),
+        RecoveryTriggers::BlockedDependencies(BTreeSet::new()),
     ));
     for owner in [resolving, verifying, waiting, replaced] {
         present.push(owner.proposal());

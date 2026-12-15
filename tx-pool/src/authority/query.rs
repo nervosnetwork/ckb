@@ -462,14 +462,18 @@ impl Store {
             .collect()
     }
 
-    /// Filter IDs already owned by any pool phase at one coherent cut. Keep
-    /// unknown and committed-only IDs in their input order, including repeats.
+    /// Keep unknown, committed-only and capacity-evicted IDs in input
+    /// order, including repeats. A blocked replacement still has to wait.
     pub(super) fn filter_fresh_proposals(
         &self,
         mut ids: Vec<ProposalShortId>,
     ) -> Vec<ProposalShortId> {
         let state = self.state_read();
-        ids.retain(|id| state.proposal_owner(&id.unpack()).is_none());
+        ids.retain(|id| {
+            state
+                .proposal_owner(&id.unpack())
+                .is_none_or(|owner| owner.can_resubmit())
+        });
         ids
     }
 
@@ -621,7 +625,11 @@ impl Store {
                 ancestors_count: ancestors.count - 1,
                 target: state.priority_for(owner, ancestors)?,
             };
-            if state.pending_ranks.is_current(state.rank_generation, limit) {
+            // Proposed has no pending position. Preserve the whole-pool
+            // ancestor check even for a caller with a stricter limit.
+            if state.pending_ranks.is_current(state.rank_generation, limit)
+                || (status == Status::Proposed && state.certifies_ancestor_limit(limit))
+            {
                 return Ok(stats.into_info(&state.pending_ranks));
             }
             let owners: Vec<Arc<Entry>> = state

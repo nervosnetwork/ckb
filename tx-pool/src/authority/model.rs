@@ -577,6 +577,15 @@ impl Entry {
         }
     }
 
+    /// Capacity eviction has no blocking conflict. A new submission may
+    /// retry under normal ingress limits without waiting for an input change.
+    pub(super) fn can_resubmit(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Replaced(RecoveryTriggers::RetryInputs(_))
+        )
+    }
+
     pub(super) fn preaccepted(&self) -> bool {
         !matches!(self.phase, Phase::Accepted(_) | Phase::Replaced(_))
     }
