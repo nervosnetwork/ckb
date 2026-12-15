@@ -572,3 +572,63 @@ fn recovery_retry_wakes_as_soon_as_any_input_becomes_available() {
     }
     assert!(!store.is_faulted());
 }
+
+#[test]
+fn a_wake_probes_only_decisive_keys_and_skips_a_reregistered_owner() {
+    let store = store();
+    let parent = output_tx(7830);
+    let trigger = OutPoint::new(parent.hash(), 0);
+    let missing = [7831, 7832].map(|n| OutPoint::new(tx(n).hash(), 0));
+    let blocked = entry(&store, tx(7833), remote(1, 1)).with_phase(Phase::Waiting(
+        [trigger.clone(), missing[0].clone(), missing[1].clone()].into(),
+    ));
+    let ready =
+        entry(&store, tx(7834), remote(1, 1)).with_phase(Phase::Waiting([trigger.clone()].into()));
+    let changed =
+        entry(&store, tx(7835), remote(1, 1)).with_phase(Phase::Waiting([trigger].into()));
+    for owner in [&blocked, &ready, &changed] {
+        insert(&store, Arc::clone(owner));
+    }
+    accept(&store, parent, 1, 1, Status::Pending);
+    let page = store.wake_page(&mut None).unwrap();
+    let mut probes = Vec::new();
+    waiting::commit_page(&store, page, |_, point| {
+        probes.push(point.clone());
+        replace(&store, Arc::clone(&changed), changed.phase.clone());
+        false
+    })
+    .unwrap();
+    assert_eq!(probes, [missing.into_iter().min().unwrap()]);
+    assert!(matches!(
+        store.point(&ready.hash()).1.unwrap().phase,
+        Phase::Resolve
+    ));
+    assert!(matches!(
+        store.point(&changed.hash()).1.unwrap().phase,
+        Phase::Waiting(_)
+    ));
+    assert!(Arc::ptr_eq(
+        &store.point(&blocked.hash()).1.unwrap(),
+        &blocked
+    ));
+    assert!(store.wake_page(&mut None).is_none());
+}
+
+#[test]
+fn a_wake_page_limits_total_edges_even_with_few_owners() {
+    let store = store();
+    let parent = output_tx(7850);
+    let trigger = OutPoint::new(parent.hash(), 0);
+    let count = store.budget.limits.per_job.edges / 2 + 1;
+    let keys: BTreeSet<_> = (0..count)
+        .map(|index| OutPoint::new(trigger.tx_hash(), index as u32))
+        .collect();
+    for nonce in [7851, 7852] {
+        let owner =
+            entry(&store, tx(nonce), Source::Recovery).with_phase(Phase::Waiting(keys.clone()));
+        insert(&store, owner);
+    }
+    accept(&store, parent, 1, 1, Status::Pending);
+    assert_eq!(store.wake_page(&mut None).unwrap().entries.len(), 1);
+    assert_eq!(drain_wakes(&store), 2);
+}

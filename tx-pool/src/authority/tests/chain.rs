@@ -2169,12 +2169,21 @@ fn reorg_reuses_a_plan_only_when_every_intervening_leaf_is_still_recorded() {
     use crate::authority::state::MAX_RECENT_LEAF_INSERTS;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for (inserts, expected_attempts) in [
-        (1, 1),
-        (MAX_RECENT_LEAF_INSERTS, 1),
-        (MAX_RECENT_LEAF_INSERTS + 1, 2),
+    for (inserts, watched, expected_attempts) in [
+        (1, None, 1),
+        (MAX_RECENT_LEAF_INSERTS, None, 1),
+        (MAX_RECENT_LEAF_INSERTS + 1, None, 2),
+        (1, Some(11_000), 1),
+        (1, Some(10_000), 2),
     ] {
         let store = store();
+        if let Some(seed) = watched {
+            let point = OutPoint::new(output_tx(seed).hash(), 0);
+            let history = entry(&store, tx(11_100), Source::Recovery).with_phase(Phase::Replaced(
+                RecoveryTriggers::RetryInputs([point].into()),
+            ));
+            insert(&store, history);
+        }
         let attached_tx = output_tx(8820);
         let attached_hash = accept(&store, attached_tx.clone(), 10, 1, Status::Proposed);
         let solo_tx = output_tx(8821);

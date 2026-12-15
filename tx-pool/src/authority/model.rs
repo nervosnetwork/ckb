@@ -1,7 +1,4 @@
-use super::{
-    budget::{Amount, compute_owner_amount, finish_accepted_amount},
-    state::{FastHashMap, FastHashSet},
-};
+use super::budget::{Amount, compute_owner_amount, finish_accepted_amount};
 use crate::component::entry::TxEntry;
 use crate::error::Reject;
 use ckb_network::PeerIndex;
@@ -13,7 +10,7 @@ use ckb_types::{
 };
 use ckb_verification::cache::ScriptVerificationProof;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -214,11 +211,9 @@ pub(super) fn proposal_key(hash: &[u8; 32]) -> [u8; ProposalShortId::TOTAL_SIZE]
 
 /// Compact stack-owned 36-byte outpoint key (`tx_hash[0..32] || index_le[32..36]`).
 ///
-/// Eliminates heap `Bytes` allocations (`compact_packed`), prevents accidental
-/// retention of enclosing transaction or block buffers by construction, and
-/// hashes in 4 instructions using the Blake2b-256 prefix mixed with bijective
-/// Fibonacci hashing of the output index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Own all bytes without retaining a transaction buffer. Unresolved outpoints
+/// come from the wire, so hash the entire key in randomly seeded maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct OutPointKey([u8; OutPoint::TOTAL_SIZE]);
 
 impl OutPointKey {
@@ -258,23 +253,6 @@ impl OutPointKey {
     }
 }
 
-impl std::hash::Hash for OutPointKey {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        if let (Some(head), Some(tail)) = (self.0.first_chunk::<16>(), self.0.last_chunk::<4>())
-            && let (Some(lo), Some(hi)) = (head.first_chunk::<8>(), head.last_chunk::<8>())
-        {
-            let idx = u32::from_le_bytes(*tail);
-            let mixed = u64::from_le_bytes(*lo)
-                ^ u64::from(idx).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ u64::from_le_bytes(*hi).rotate_left(idx & 63);
-            state.write_u64(mixed);
-        } else {
-            state.write(&self.0);
-        }
-    }
-}
-
 pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<Entry>>) -> bool {
     expected.as_ref().map(Weak::as_ptr) == current.map(Arc::as_ptr)
 }
@@ -287,8 +265,8 @@ pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<
 /// eviction read the live AuthorityState directly under one write guard.
 #[derive(Clone, Debug, Default)]
 pub(in crate::authority) struct Premises {
-    pub(super) owners: FastHashMap<[u8; 32], Option<Weak<Entry>>>,
-    pub(super) spenders: FastHashMap<OutPointKey, Option<[u8; 32]>>,
+    pub(super) owners: HashMap<[u8; 32], Option<Weak<Entry>>>,
+    pub(super) spenders: HashMap<OutPointKey, Option<[u8; 32]>>,
     has_spent: bool,
 }
 
@@ -616,10 +594,7 @@ impl Entry {
 
     /// Find the first cell dependency of a preaccepted owner that appears in `spent`.
     /// Declared inputs/cell-deps are checked first, followed by expanded Verify or Waiting keys.
-    pub(super) fn find_spent_preaccepted(
-        &self,
-        spent: &FastHashSet<OutPointKey>,
-    ) -> Option<OutPoint> {
+    pub(super) fn find_spent_preaccepted(&self, spent: &HashSet<OutPointKey>) -> Option<OutPoint> {
         if let Some(point) = self
             .transaction
             .input_pts_iter()
@@ -650,20 +625,32 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authority::state::HashKeyBuildHasher;
-    use std::hash::BuildHasher;
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
     #[test]
     fn out_point_key_round_trips_and_spreads_same_tx_indices() {
         let tx_hash = Byte32::new([0x5a; 32]);
-        let mut hashes = std::collections::HashSet::new();
+        let mut hashes = HashSet::new();
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
         for idx in 0..1024u32 {
             let point = OutPoint::new(tx_hash.clone(), idx);
             let key = OutPointKey::from_out_point(&point);
             assert_eq!(key.tx_hash(), &[0x5a; 32]);
             assert_eq!(key.index(), idx);
             assert_eq!(key.to_out_point(), point);
-            assert!(hashes.insert(HashKeyBuildHasher.hash_one(key)));
+            assert!(hashes.insert(hasher.hash_one(key)));
+        }
+    }
+
+    #[test]
+    fn out_point_identity_covers_the_entire_transaction_hash() {
+        let state = BuildHasherDefault::<DefaultHasher>::default();
+        let mut ids = HashSet::new();
+        for byte in 0..32 {
+            let mut hash = [0; 32];
+            hash[byte] = 1;
+            let point = OutPointKey::from_parts(hash, 5);
+            assert!(ids.insert(state.hash_one(point)));
         }
     }
 }

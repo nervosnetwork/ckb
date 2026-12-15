@@ -20,7 +20,7 @@ use ckb_snapshot::Snapshot;
 use ckb_types::{core::BlockView, packed::ProposalShortId, prelude::*};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry as MapEntry},
-    hash::Hash,
+    hash::{BuildHasher, Hash},
     sync::Arc,
     time::Instant,
 };
@@ -34,9 +34,8 @@ pub(super) use waiters::{WAKE_PAGE, WaitRow};
 pub(super) const COMMITTED_HASH_CACHE_CAPACITY: usize = 100_000;
 pub(super) type CommittedHashes = lru::LruCache<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>;
 
-/// Fast zero-dependency hasher for Blake2b-256 digest keys (`[u8; 32]`,
-/// 10-byte proposal prefixes, and `OutPointKey`). Taking an 8-byte word
-/// directly avoids SipHash overhead without exposing hash-collision DoS.
+/// Only for locally computed transaction digests and their proposal prefixes.
+/// Use the standard randomized maps for outpoints and other unverified keys.
 #[derive(Clone, Copy, Default)]
 pub(super) struct HashKeyBuildHasher;
 
@@ -127,13 +126,21 @@ impl ReaderSet {
     }
 }
 
-fn insert_reader<K: Eq + Hash>(map: &mut FastHashMap<K, ReaderSet>, key: K, hash: [u8; 32]) {
+fn insert_reader<K: Eq + Hash>(
+    map: &mut HashMap<K, ReaderSet, impl BuildHasher>,
+    key: K,
+    hash: [u8; 32],
+) {
     map.entry(key)
         .and_modify(|readers| readers.insert(hash))
         .or_insert(ReaderSet::One(hash));
 }
 
-fn clear_if_owner<K: Eq + Hash>(map: &mut FastHashMap<K, [u8; 32]>, key: K, hash: [u8; 32]) {
+fn clear_if_owner<K: Eq + Hash>(
+    map: &mut HashMap<K, [u8; 32], impl BuildHasher>,
+    key: K,
+    hash: [u8; 32],
+) {
     if let MapEntry::Occupied(entry) = map.entry(key)
         && *entry.get() == hash
     {
@@ -141,7 +148,11 @@ fn clear_if_owner<K: Eq + Hash>(map: &mut FastHashMap<K, [u8; 32]>, key: K, hash
     }
 }
 
-fn remove_reader<K: Eq + Hash>(map: &mut FastHashMap<K, ReaderSet>, key: K, hash: &[u8; 32]) {
+fn remove_reader<K: Eq + Hash>(
+    map: &mut HashMap<K, ReaderSet, impl BuildHasher>,
+    key: K,
+    hash: &[u8; 32],
+) {
     if let MapEntry::Occupied(mut entry) = map.entry(key)
         && entry.get_mut().remove(hash)
     {
@@ -244,13 +255,13 @@ pub(super) struct AuthorityState {
     recent_leaf_inserts: VecDeque<[u8; 32]>,
     pub(super) owners: FastHashMap<[u8; 32], Arc<Entry>>,
     pub(super) proposals: FastHashMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>,
-    pub(super) spenders: FastHashMap<OutPointKey, [u8; 32]>,
-    pub(super) cell_deps: FastHashMap<OutPointKey, ReaderSet>,
+    pub(super) spenders: HashMap<OutPointKey, [u8; 32]>,
+    pub(super) cell_deps: HashMap<OutPointKey, ReaderSet>,
     pub(super) children: FastHashMap<[u8; 32], ReaderSet>,
     /// Live descendant closure aggregates for accepted owners with at least one
     /// accepted child (`count > 1`). Leaves are omitted (`Aggregate::one`).
     pub(super) descendants: FastHashMap<[u8; 32], Aggregate>,
-    pub(super) waiters: FastHashMap<OutPointKey, WaitRow>,
+    pub(super) waiters: HashMap<OutPointKey, WaitRow>,
     pub(super) dirty_wakes: BTreeSet<OutPointKey>,
     /// Monotonic high-water mark across retired `WaitRow` lifetimes so a newly
     /// recreated row never aliases an in-flight wake page's pass number.
@@ -284,11 +295,11 @@ impl AuthorityState {
             recent_leaf_inserts: VecDeque::new(),
             owners: FastHashMap::default(),
             proposals: FastHashMap::default(),
-            spenders: FastHashMap::default(),
-            cell_deps: FastHashMap::default(),
+            spenders: HashMap::new(),
+            cell_deps: HashMap::new(),
             children: FastHashMap::default(),
             descendants: FastHashMap::default(),
-            waiters: FastHashMap::default(),
+            waiters: HashMap::new(),
             dirty_wakes: BTreeSet::new(),
             wake_epoch: 0,
             waiting_owners: BTreeSet::new(),
@@ -434,7 +445,7 @@ impl AuthorityState {
             .ok_or(Error::Fault("accepted removal revision"))?;
         if has_after {
             let mut new_proposals = FastHashMap::default();
-            let mut new_spenders = FastHashMap::default();
+            let mut new_spenders = HashMap::new();
             for edit in edits {
                 let Some(after) = &edit.after else {
                     continue;
@@ -566,7 +577,9 @@ impl AuthorityState {
         }
 
         let descendants_update = self.prepare_descendants_update(edit_slice)?;
-        let pure_leaf_insert = if extra_wake_keys.is_empty() && !had_waiters {
+        // Unrelated history may outlive many blocks. Only a matching wake
+        // key couples an otherwise independent insert to the waiter index.
+        let pure_leaf_insert = if extra_wake_keys.is_empty() {
             match edit_slice {
                 [edit]
                     if edit.before.is_none()
@@ -704,10 +717,10 @@ impl AuthorityState {
                 && new_wait_entries
                     .iter()
                     .any(|(_, entry)| matches!(entry.phase, Phase::Replaced(_)));
-            let wake_set: FastHashSet<OutPointKey> = if needs_wake_set {
+            let wake_set: HashSet<OutPointKey> = if needs_wake_set {
                 extra_wake_keys.iter().copied().collect()
             } else {
-                FastHashSet::default()
+                HashSet::new()
             };
             for (hash, entry) in new_wait_entries {
                 match &entry.phase {
@@ -733,7 +746,7 @@ impl AuthorityState {
         }
 
         if had_waiters && !extra_wake_keys.is_empty() && !self.waiters.is_empty() {
-            let mut seen_wakes = FastHashSet::default();
+            let mut seen_wakes = HashSet::new();
             for key in extra_wake_keys {
                 if self.waiters.contains_key(&key)
                     && seen_wakes.insert(key)

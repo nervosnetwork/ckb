@@ -5,7 +5,6 @@
 use super::super::{
     budget::{compute_resolved_amount, compute_waiting_amount},
     model::{Entry, Error, OutPointKey, Premises, Resolved},
-    state::FastHashMap,
     store::{Store, materialize_pool_cell},
     waiting::pending_producer,
 };
@@ -28,7 +27,7 @@ use ckb_types::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     mem::size_of,
     sync::Arc,
 };
@@ -140,7 +139,7 @@ pub(in crate::authority) fn resolve_prefetched(
     view: u64,
     snapshot: &Snapshot,
     premises: Premises,
-    prefetched: FastHashMap<OutPointKey, Option<Arc<Entry>>>,
+    prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
 ) -> Result<Resolution, Error> {
     #[cfg(feature = "profiling")]
     let _span =
@@ -214,7 +213,7 @@ pub(in crate::authority) fn resolve_prefetched(
 #[derive(Default)]
 struct Observed {
     premises: Premises,
-    cells: FastHashMap<OutPointKey, (CellMeta, usize)>,
+    cells: HashMap<OutPointKey, (CellMeta, usize)>,
     pool: BTreeSet<OutPoint>,
     bytes: usize,
     error: Option<Error>,
@@ -222,7 +221,7 @@ struct Observed {
 struct Provider<'a> {
     store: &'a Store,
     snapshot: &'a Snapshot,
-    prefetched: FastHashMap<OutPointKey, Option<Arc<Entry>>>,
+    prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
     observed: RefCell<Observed>,
     max_bytes: usize,
     max_edges: usize,
@@ -230,14 +229,14 @@ struct Provider<'a> {
 impl<'a> Provider<'a> {
     #[cfg(test)]
     fn new(store: &'a Store, snapshot: &'a Snapshot) -> Self {
-        Self::with_prefetched(store, snapshot, Premises::default(), FastHashMap::default())
+        Self::with_prefetched(store, snapshot, Premises::default(), HashMap::new())
     }
 
     fn with_prefetched(
         store: &'a Store,
         snapshot: &'a Snapshot,
         premises: Premises,
-        prefetched: FastHashMap<OutPointKey, Option<Arc<Entry>>>,
+        prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
     ) -> Self {
         Self {
             store,
@@ -526,7 +525,6 @@ mod tests {
         packed::{CellDep, CellOutput},
         prelude::*,
     };
-    use std::collections::HashMap;
 
     #[test]
     fn pool_cell_detaches_all_backing_within_its_materialization_limit() {
@@ -600,7 +598,7 @@ mod tests {
         let mut provider = Provider {
             store: &store,
             snapshot: &snapshot,
-            prefetched: FastHashMap::default(),
+            prefetched: HashMap::new(),
             observed: RefCell::new(Observed::default()),
             max_bytes: 100_000,
             max_edges: 4,
@@ -927,7 +925,7 @@ mod tests {
         let provider = Provider {
             store: &store,
             snapshot: &snapshot,
-            prefetched: FastHashMap::default(),
+            prefetched: HashMap::new(),
             observed: RefCell::new(Observed::default()),
             max_bytes: 100_000,
             max_edges: 4,

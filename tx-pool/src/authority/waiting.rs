@@ -19,10 +19,7 @@ use ckb_types::{
     },
     packed::OutPoint,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 /// A trusted missing input can wait only for a known, not-yet-accepted
 /// producer with that exact output. Absence is terminal on its current cut.
@@ -40,24 +37,59 @@ fn db_available(snapshot: &Snapshot, point: &OutPoint) -> bool {
     )
 }
 
-fn live_available(
-    state: &AuthorityState,
-    point: &OutPoint,
-    db_cache: &HashMap<OutPoint, bool>,
-) -> bool {
-    if state
-        .spenders
-        .contains_key(&OutPointKey::from_out_point(point))
-    {
-        return false;
+/// None requires a snapshot lookup, which must happen after dropping the guard.
+fn pool_available(state: &AuthorityState, point: &OutPoint) -> Option<bool> {
+    let key = OutPointKey::from_out_point(point);
+    if state.spenders.contains_key(&key) {
+        return Some(false);
     }
-    if let Some(owner) = state.owner(&hash_key(&point.tx_hash()))
-        && owner.accepted().is_some()
-    {
-        let index: u32 = point.index().into();
-        return (index as usize) < owner.transaction.outputs().len();
+    let producer = state.owner(key.tx_hash())?;
+    producer.accepted()?;
+    Some((key.index() as usize) < producer.transaction.outputs().len())
+}
+
+enum Wake {
+    Wait,
+    Resolve(Source),
+    Lost(OutPoint),
+}
+
+/// Planning and commit stop at the same decisive fact. A trusted waiter
+/// must still check for a lost producer after a merely pending one.
+fn readiness(
+    entry: &Entry,
+    mut available: impl FnMut(&OutPoint) -> Result<bool, Error>,
+    pending: impl Fn(&OutPoint) -> bool,
+) -> Result<Wake, Error> {
+    match &entry.phase {
+        Phase::Waiting(keys) => {
+            let mut action = Wake::Resolve(entry.source);
+            for point in keys {
+                if available(point)? {
+                    continue;
+                }
+                if !entry.source.requires_known_producer() {
+                    return Ok(Wake::Wait);
+                }
+                if !pending(point) {
+                    return Ok(Wake::Lost(point.clone()));
+                }
+                action = Wake::Wait;
+            }
+            Ok(action)
+        }
+        Phase::Replaced(triggers) if triggers.is_ready(available)? => {
+            Ok(Wake::Resolve(Source::Recovery))
+        }
+        _ => Ok(Wake::Wait),
     }
-    db_cache.get(point).copied().unwrap_or(false)
+}
+
+fn has_pending_producer(state: &AuthorityState, point: &OutPoint) -> bool {
+    pending_producer(
+        state.owner(&hash_key(&point.tx_hash())).map(Arc::as_ref),
+        point,
+    )
 }
 
 /// Process one dirty dependency page. Returns `Ok(None)` when no dirty wake
@@ -66,50 +98,43 @@ pub(super) fn commit_wake(
     store: &Store,
     cursor: &mut Option<OutPointKey>,
 ) -> Result<Option<Option<Arc<Batch>>>, Error> {
-    let Some(WakePageSnapshot {
+    let Some(page) = store.wake_page(cursor) else {
+        return Ok(None);
+    };
+    commit_page(store, page, db_available).map(Some)
+}
+
+pub(super) fn commit_page(
+    store: &Store,
+    page: WakePageSnapshot,
+    mut lookup: impl FnMut(&Snapshot, &OutPoint) -> bool,
+) -> Result<Option<Arc<Batch>>, Error> {
+    let WakePageSnapshot {
         view,
         snapshot,
         key,
         pass,
         after,
         entries,
-    }) = store.wake_page(cursor)
-    else {
-        return Ok(None);
-    };
+    } = page;
     #[cfg(feature = "profiling")]
     let _span =
         tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.maintenance.wake").entered();
 
-    // Collect every dependency key referenced by this bounded wake page, filter
-    // out pool-accepted producers under ONE short read lock, then probe RocksDB off-lock.
-    let mut keys_to_probe: HashSet<OutPoint> = HashSet::new();
-    keys_to_probe.insert(key.to_out_point());
+    let mut cells = HashMap::new();
     for entry in &entries {
-        match &entry.phase {
-            Phase::Waiting(keys) => keys_to_probe.extend(keys.iter().cloned()),
-            Phase::Replaced(triggers) => keys_to_probe.extend(triggers.keys().iter().cloned()),
-            _ => {}
-        }
-    }
-    let db_points: Vec<OutPoint> = {
-        let state = store.state_read();
-        if state.view != view {
-            return Err(Error::Stale);
-        }
-        keys_to_probe
-            .into_iter()
-            .filter(|point| {
-                state
-                    .owner(&hash_key(&point.tx_hash()))
-                    .is_none_or(|owner| owner.accepted().is_none())
-            })
-            .collect()
-    };
-    let mut db_cache: HashMap<OutPoint, bool> = HashMap::with_capacity(db_points.len());
-    for point in db_points {
-        let live = db_available(&snapshot, &point);
-        db_cache.insert(point, live);
+        readiness(
+            entry,
+            |point| {
+                let live = pool_available(&store.state_read(), point);
+                Ok(live.unwrap_or_else(|| {
+                    *cells
+                        .entry(point.clone())
+                        .or_insert_with(|| lookup(&snapshot, point))
+                }))
+            },
+            |point| has_pending_producer(&store.state_read(), point),
+        )?;
     }
 
     let (_, batch) = store.commit_with(|tx| {
@@ -127,58 +152,45 @@ pub(super) fn commit_wake(
         let mut effects = Vec::new();
         for original in &entries {
             let hash = original.hash_bytes();
-            let Some(entry) = tx.state.owner(&hash).cloned() else {
+            // Re-registration records the current pass as its lower bound.
+            // A replacement cannot belong to the page we are advancing.
+            if !tx
+                .state
+                .owner(&hash)
+                .is_some_and(|current| Arc::ptr_eq(current, original))
+            {
                 continue;
-            };
-            // Only act on the exact owner observed in the wake page; if replaced
-            // concurrently, let its own phase/pass govern it.
-            if !Arc::ptr_eq(&entry, original) {
-                return Err(Error::Stale);
             }
-            match &entry.phase {
-                Phase::Waiting(keys) => {
-                    let mut all_ready = true;
-                    let mut lost = None;
-                    for point in keys {
-                        if live_available(tx.state, point, &db_cache) {
-                            continue;
-                        }
-                        all_ready = false;
-                        if !entry.source.requires_known_producer() {
-                            break;
-                        }
-                        if !pending_producer(
-                            tx.state.owner(&hash_key(&point.tx_hash())).map(Arc::as_ref),
-                            point,
-                        ) {
-                            lost = Some(point.clone());
-                            break;
-                        }
-                    }
-                    if let Some(point) = lost {
-                        effects.push(Effect::removed(
-                            &entry,
-                            Reject::Resolve(OutPointError::Unknown(point)),
-                            None,
-                        )?);
-                        edits.push(OwnerEdit::remove(hash, entry));
-                    } else if all_ready {
-                        let next = entry.try_with_phase(Phase::Resolve)?;
-                        edits.push(OwnerEdit::new(hash, Some(entry), Some(next)));
-                    }
+            let action = readiness(
+                original,
+                |point| {
+                    // A concurrent change can expose a previously unvisited key.
+                    // Never infer absence from a missing probe.
+                    pool_available(tx.state, point)
+                        .or_else(|| cells.get(point).copied())
+                        .ok_or(Error::Stale)
+                },
+                |point| has_pending_producer(tx.state, point),
+            )?;
+            match action {
+                Wake::Wait => {}
+                Wake::Lost(point) => {
+                    effects.push(Effect::removed(
+                        original,
+                        Reject::Resolve(OutPointError::Unknown(point)),
+                        None,
+                    )?);
+                    edits.push(OwnerEdit::remove(hash, Arc::clone(original)));
                 }
-                Phase::Replaced(triggers)
-                    if triggers.is_ready(|dep| Ok(live_available(tx.state, dep, &db_cache)))? =>
-                {
+                Wake::Resolve(source) => {
                     let next = Entry::try_new(
-                        Arc::clone(&entry.transaction),
-                        entry.arrival,
-                        Source::Recovery,
+                        Arc::clone(&original.transaction),
+                        original.arrival,
+                        source,
                         Phase::Resolve,
                     )?;
-                    edits.push(OwnerEdit::new(hash, Some(entry), Some(next)));
+                    edits.push(OwnerEdit::new(hash, Some(Arc::clone(original)), Some(next)));
                 }
-                _ => {}
             }
         }
 
@@ -186,5 +198,5 @@ pub(super) fn commit_wake(
         tx.advance_wake(&key, pass, after);
         Ok(())
     })?;
-    Ok(Some(batch))
+    Ok(batch)
 }

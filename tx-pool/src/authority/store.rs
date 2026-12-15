@@ -12,7 +12,7 @@ use super::{
     notice::{Batch, Class, Effect, Outbox},
     queue::{Queues, WorkSelection, WorkStage},
     ranks::RankedPriorities,
-    state::{AuthorityState, CommitOutcome, EditBatch, FastHashMap, OwnerEdit, WAKE_PAGE},
+    state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit, WAKE_PAGE},
     template::TemplateSource,
 };
 use crate::util::compact_packed;
@@ -31,6 +31,7 @@ use ckb_types::{
 use ckb_util::parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use lru::LruCache;
 use std::{
+    collections::HashMap,
     ops::Bound::{Excluded, Unbounded},
     sync::{
         Arc,
@@ -53,7 +54,7 @@ pub(super) struct ResolutionObservation {
     pub(super) view: u64,
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) before: Option<Arc<Entry>>,
-    pub(super) prefetched: FastHashMap<OutPointKey, Option<Arc<Entry>>>,
+    pub(super) prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
 }
 
 /// Copy one accepted pool cell output/data within `byte_limit` outside any lock.
@@ -774,8 +775,7 @@ impl Store {
         points: &[OutPointKey],
         premises: &mut Premises,
     ) -> Result<ResolutionObservation, Error> {
-        let mut prefetched =
-            FastHashMap::with_capacity_and_hasher(points.len(), Default::default());
+        let mut prefetched = HashMap::with_capacity(points.len());
         premises.reserve(points.len());
         let state = self.state.read();
         let view = state.view;
@@ -1054,18 +1054,26 @@ impl Store {
             .and_then(|after| state.dirty_wakes.range((Excluded(after), Unbounded)).next())
             .or_else(|| state.dirty_wakes.first())?;
         *cursor = Some(key);
-        let wake = state.waiters.get(&key)?.wake.as_ref()?;
         let row = state.waiters.get(&key)?;
-        let hashes: Vec<[u8; 32]> = row
+        let wake = row.wake.as_ref()?;
+        // The owner's edge charge covers every trigger. Admit the first
+        // owner unconditionally so that even a large row makes progress.
+        let mut remaining = self.budget.limits.per_job.edges;
+        let mut after = wake.after;
+        let mut entries = Vec::new();
+        for hash in row
             .wake_candidates(wake.pass, wake.after.as_ref())
             .take(WAKE_PAGE)
-            .copied()
-            .collect();
-        let after = hashes.last().copied().or(wake.after);
-        let entries = hashes
-            .iter()
-            .filter_map(|hash| state.owners.get(hash).cloned())
-            .collect();
+        {
+            let entry = state.owners.get(hash)?;
+            let edges = entry.charge().edges;
+            if !entries.is_empty() && edges > remaining {
+                break;
+            }
+            remaining = remaining.saturating_sub(edges);
+            entries.push(Arc::clone(entry));
+            after = Some(*hash);
+        }
         Some(WakePageSnapshot {
             view: state.view,
             snapshot: Arc::clone(&state.snapshot),

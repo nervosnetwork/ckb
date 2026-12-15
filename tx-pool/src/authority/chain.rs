@@ -208,7 +208,7 @@ fn extract_detached_txs(
 /// Canonical facts extracted off-lock from a fork transition.
 struct ChainFacts {
     attached: FastHashSet<[u8; 32]>,
-    spent: FastHashSet<OutPointKey>,
+    spent: HashSet<OutPointKey>,
     detached_headers: HashSet<Byte32>,
     detached_transactions: HashSet<Byte32>,
     detached: Vec<Arc<TransactionView>>,
@@ -220,7 +220,7 @@ impl ChainFacts {
         attached_blocks: &VecDeque<BlockView>,
     ) -> Result<Self, Error> {
         let mut attached = FastHashSet::default();
-        let mut spent = FastHashSet::default();
+        let mut spent = HashSet::new();
         for block in attached_blocks {
             for (index, tx) in block.transactions().iter().enumerate() {
                 attached.insert(hash_key(tx.hash_ref()));
@@ -431,7 +431,7 @@ fn script_rules(snapshot: &Snapshot) -> ScriptVerificationRules {
     )
 }
 
-fn first_spent_accepted(entry: &Entry, spent: &FastHashSet<OutPointKey>) -> Option<OutPoint> {
+fn first_spent_accepted(entry: &Entry, spent: &HashSet<OutPointKey>) -> Option<OutPoint> {
     let value = entry.accepted()?;
     value
         .transaction
@@ -578,10 +578,7 @@ impl ReconcilePlan {
         if state.mutation_epoch() == self.base_epoch {
             return Ok(());
         }
-        if !self.can_tolerate_disjoint_leaves
-            || !state.preaccepted_owners.is_empty()
-            || !state.waiters.is_empty()
-        {
+        if !self.can_tolerate_disjoint_leaves || !state.preaccepted_owners.is_empty() {
             return Err(Error::Stale);
         }
         for hash in state.leaf_inserts_since(self.base_epoch)? {
@@ -759,10 +756,8 @@ fn plan_reconcile(
     }
     let proposals = proposal_status_changes(state, snapshot);
     let rules_changed = script_rules(&state.snapshot) != *next_rules;
-    let can_tolerate_disjoint_leaves = detached_blocks.is_empty()
-        && !rules_changed
-        && state.preaccepted_owners.is_empty()
-        && state.waiters.is_empty();
+    let can_tolerate_disjoint_leaves =
+        detached_blocks.is_empty() && !rules_changed && state.preaccepted_owners.is_empty();
 
     let ReorgImpacts {
         conflicts,
