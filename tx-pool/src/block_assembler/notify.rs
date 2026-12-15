@@ -17,7 +17,8 @@ use tokio::time::timeout;
 
 impl BlockAssembler {
     pub(crate) fn notifications_enabled(&self) -> bool {
-        self.poster.is_some() || !self.config.notify_scripts.is_empty()
+        self.config.update_interval_millis != 0
+            && (self.poster.is_some() || !self.config.notify_scripts.is_empty())
     }
 
     pub(crate) async fn notify(&self) {

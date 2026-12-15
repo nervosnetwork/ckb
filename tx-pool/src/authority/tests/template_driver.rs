@@ -35,8 +35,14 @@ fn fixture_with_miner(miner: ckb_app_config::BlockAssemblerConfig) -> Arc<Driver
 
 #[tokio::test]
 async fn only_configured_miner_notifications_start_a_delivery_task() {
-    for (http, script) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut miner = template_config(60_000);
+    for (http, script, interval) in [
+        (false, false, 60_000),
+        (true, false, 60_000),
+        (false, true, 60_000),
+        (true, true, 60_000),
+        (true, true, 0),
+    ] {
+        let mut miner = template_config(interval);
         if http {
             miner.notify.push("http://127.0.0.1/".parse().unwrap());
         }
@@ -46,7 +52,14 @@ async fn only_configured_miner_notifications_start_a_delivery_task() {
         let driver = fixture_with_miner(miner);
         let mut tasks = JoinSet::new();
         driver.start(&mut tasks);
-        assert_eq!(tasks.len(), if http || script { 2 } else { 1 });
+        assert_eq!(
+            tasks.len(),
+            if interval != 0 && (http || script) {
+                2
+            } else {
+                1
+            }
+        );
         // This current-thread runtime has not polled the tasks yet.
         driver.store.stop();
         while let Some(result) = tasks.join_next().await {
@@ -910,10 +923,10 @@ async fn template_refresh_wait_has_one_deadline_and_keeps_valid_cache_available(
     tokio::time::advance(crate::constants::BLOCK_TEMPLATE_TIMEOUT / 2).await;
     // A completed but stale shared build may wake readers. That wake must not
     // renew a request's original deadline under repeated source changes.
-    driver.updated.notify_waiters();
+    driver.store.template_updated.notify_waiters();
     assert!(futures_util::poll!(&mut read).is_pending());
     tokio::time::advance(crate::constants::BLOCK_TEMPLATE_TIMEOUT / 2).await;
-    driver.updated.notify_waiters();
+    driver.store.template_updated.notify_waiters();
     assert!(matches!(
         read.await,
         Err(Error::Full(FullReason::Other("template refresh timeout")))
@@ -986,5 +999,68 @@ fn identical_tip_new_view_rebuilds_mandatory_parts_and_enforces_its_byte_limit()
         error,
         BuildError::Assembly(error)
             if matches!(error.downcast_ref::<BlockAssemblerError>(), Some(BlockAssemblerError::Overflow))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn template_waiters_observe_stop_and_fault_without_a_running_driver() {
+    for fault in [false, true] {
+        let driver = fixture();
+        let request = driver.read(deadline());
+        tokio::pin!(request);
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        if fault {
+            driver.store.fault();
+            assert!(matches!(
+                futures_util::poll!(request.as_mut()),
+                std::task::Poll::Ready(Err(Error::Fault("template generation")))
+            ));
+        } else {
+            driver.store.stop();
+            assert!(matches!(
+                futures_util::poll!(request.as_mut()),
+                std::task::Poll::Ready(Err(Error::Closed))
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_miner_intervals_bound_the_same_view_delay() {
+    for millis in [0, 25] {
+        let driver = fixture_with_miner(template_config(millis));
+        let view = driver.store.snapshot().0;
+        let wait = driver.coalesce(view);
+        tokio::pin!(wait);
+        if millis != 0 {
+            assert!(futures_util::poll!(wait.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(millis)).await;
+        }
+        assert!(futures_util::poll!(wait.as_mut()).is_ready());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn miner_delivery_respects_the_full_interval_without_delaying_shutdown() {
+    let driver = fixture_with_miner(template_config(800));
+    // No current template or external endpoint is needed to observe delivery
+    // slots. A second publication stays pending across unrelated state wakes.
+    let delivery = Arc::clone(&driver).notify();
+    tokio::pin!(delivery);
+    driver.notification.notify_one();
+    assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+    driver.notification.notify_one();
+    driver.store.changed.notify_waiters();
+    tokio::time::advance(Duration::from_millis(799)).await;
+    assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+    assert!(futures_util::poll!(std::pin::pin!(driver.notification.notified())).is_ready());
+    driver.notification.notify_one();
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+    assert!(futures_util::poll!(std::pin::pin!(driver.notification.notified())).is_pending());
+    driver.store.stop();
+    assert!(matches!(
+        futures_util::poll!(delivery.as_mut()),
+        std::task::Poll::Ready(Ok(()))
     ));
 }

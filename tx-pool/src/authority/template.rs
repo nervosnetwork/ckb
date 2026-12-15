@@ -129,7 +129,6 @@ pub(super) struct Driver {
     cache: Arc<RwLock<TxVerificationCache>>,
     max_ancestors: usize,
     pub(super) requested: Notify,
-    updated: Notify,
     notification: Notify,
     failed: AtomicBool,
     #[cfg(test)]
@@ -148,7 +147,6 @@ impl Driver {
             cache,
             max_ancestors,
             requested: Notify::new(),
-            updated: Notify::new(),
             notification: Notify::new(),
             failed: AtomicBool::new(false),
             #[cfg(test)]
@@ -281,7 +279,7 @@ impl Driver {
     ) -> Result<JsonBlockTemplate, Error> {
         let mut attempted = false;
         loop {
-            let updated = self.updated.notified();
+            let updated = self.store.template_updated.notified();
             if let Some(current) = self.current_validated(deadline)? {
                 return block_offload(|| self.materialize_response(&current, deadline));
             }
@@ -455,7 +453,11 @@ impl Driver {
     }
 
     async fn coalesce(&self, view: u64) {
-        let delay = tokio::time::sleep(Duration::from_millis(100));
+        let millis = self.assembler.config.update_interval_millis.min(100);
+        if millis == 0 {
+            return;
+        }
+        let delay = tokio::time::sleep(Duration::from_millis(millis));
         let requested = self.requested.notified();
         tokio::pin!(delay, requested);
         requested.as_mut().enable();
@@ -504,11 +506,9 @@ impl Driver {
                 requested.as_mut().enable();
             }
             if self.store.is_faulted() {
-                self.updated.notify_waiters();
                 return Err(Error::Fault("template generation"));
             }
             if self.store.is_stopped() {
-                self.updated.notify_waiters();
                 return Ok(());
             }
             let outcome = self.rebuild(&mut packing);
@@ -518,7 +518,7 @@ impl Driver {
             match outcome {
                 Ok(()) => {}
                 Err(BuildError::Pool(Error::Stale)) => {
-                    self.updated.notify_waiters();
+                    self.store.template_updated.notify_waiters();
                     // Only publication can become stale after a coherent capture.
                     // Let concurrent commits finish before recapturing, retaining
                     // the same-view coalescing policy for stale attempts.
@@ -533,7 +533,7 @@ impl Driver {
                     ckb_logger::error!("template build failed: {error}");
                 }
             }
-            self.updated.notify_waiters();
+            self.store.template_updated.notify_waiters();
             coalesce = tokio::select! {
                 biased;
                 _ = &mut requested => false,
@@ -543,22 +543,28 @@ impl Driver {
     }
 
     async fn notify(self: Arc<Self>) -> Result<(), Error> {
+        let interval = Duration::from_millis(self.assembler.config.update_interval_millis);
+        let cooldown = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(cooldown);
+        let mut cooling = false;
         loop {
-            // Stop and fault wake state waiters. Only a published template
-            // needs to wake this task for ordinary membership changes.
             let changed = self.store.changed.notified();
-            let notification = self.notification.notified();
-            tokio::pin!(changed, notification);
-            notification.as_mut().enable();
             if self.store.is_stopped() {
                 return Ok(());
             }
             if self.store.is_faulted() {
                 return Err(Error::Fault("miner notification generation"));
             }
+            // Leave the publication permit pending until the next delivery
+            // slot. Notify coalesces intermediate templates into the latest.
             tokio::select! {
-                _ = &mut notification => self.assembler.notify().await,
-                _ = &mut changed => {},
+                _ = changed => {},
+                _ = &mut cooldown, if cooling => cooling = false,
+                _ = self.notification.notified(), if !cooling => {
+                    cooldown.set(tokio::time::sleep(interval));
+                    cooling = true;
+                    self.assembler.notify().await;
+                }
             }
         }
     }

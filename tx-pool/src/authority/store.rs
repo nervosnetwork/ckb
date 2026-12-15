@@ -425,6 +425,8 @@ pub(super) struct Store {
     budget_cooldown: TimeBudgetCooldown,
     pub(super) changed: Notify,
     pub(super) template_changed: Notify,
+    /// Publication or a terminal state. Readers must wake even if the driver exits.
+    pub(super) template_updated: Notify,
     pub(super) work: Notify,
 }
 
@@ -471,6 +473,7 @@ impl Store {
             budget_cooldown: TimeBudgetCooldown::new(),
             changed: Notify::new(),
             template_changed: Notify::new(),
+            template_updated: Notify::new(),
             work: Notify::new(),
         }))
     }
@@ -719,6 +722,7 @@ impl Store {
         }
         self.changed.notify_waiters();
         self.template_changed.notify_waiters();
+        self.template_updated.notify_waiters();
         self.work.notify_waiters();
         self.outbox.failed.notify_waiters();
         self.outbox.changed.notify_waiters();
@@ -735,6 +739,7 @@ impl Store {
         self.work.notify_waiters();
         self.changed.notify_waiters();
         self.template_changed.notify_waiters();
+        self.template_updated.notify_waiters();
     }
 
     pub(super) fn is_stopped(&self) -> bool {
