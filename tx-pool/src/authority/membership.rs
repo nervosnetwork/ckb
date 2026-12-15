@@ -841,10 +841,16 @@ fn retain_replacement_history(
         return Ok(());
     }
 
-    let remaining = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(affected_count(
-        &prepared.removed,
-        &prepared.late_descendants,
-    ));
+    // Pure capacity evictions may use spare history space. Only conflicting
+    // replacements can retire older records and their wake registrations.
+    let remaining = if prepared.replaced.is_empty() {
+        0
+    } else {
+        MAX_POOL_MUTATION_CANDIDATES.saturating_sub(affected_count(
+            &prepared.removed,
+            &prepared.late_descendants,
+        ))
+    };
     let mut oldest = state
         .history_by_arrival
         .iter()

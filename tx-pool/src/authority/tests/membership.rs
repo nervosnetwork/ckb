@@ -1058,3 +1058,46 @@ fn replacement_history_rotates_under_pressure_without_removing_live_owners() {
     assert!(store.point(&retained.unwrap()).1.is_some());
     assert_eq!(store.state_read().usage.history.items, 1);
 }
+
+#[test]
+fn capacity_churn_cannot_displace_the_only_recovery_record() {
+    use super::super::model::{Phase, RecoveryTriggers};
+
+    let input = point(10);
+    let low = spend(90_035, std::slice::from_ref(&input), &[]);
+    let mut config = rbf();
+    config.max_tx_pool_size = low.data().serialized_size_in_block();
+    let snapshot = crate::test_support::genesis_snapshot();
+    let mut limits = super::super::budget::Limits::new(&config, snapshot.consensus()).unwrap();
+    limits.history.items = 1;
+    let store = Store::with_limits(snapshot, &config, limits).unwrap();
+
+    let submit = |nonce, input, fee| {
+        let tx = entry(&store, spend(nonce, &[input], &[]), Source::Local);
+        let (_, reject) = commit_admission(&store, &tx, fee, 1, Status::Pending, &config).unwrap();
+        assert!(reject.is_none());
+        assert_eq!(hashes(&store), BTreeSet::from([tx.hash()]));
+        tx.hash()
+    };
+    let first = accept(&store, low, 1, 1, Status::Pending);
+    let second = submit(90_036, point(11), 1_000);
+    assert!(matches!(
+        store.point(&first).1.unwrap().phase,
+        Phase::Replaced(RecoveryTriggers::RetryInputs(_))
+    ));
+    let third = submit(90_037, point(12), 2_000);
+    assert!(store.point(&first).1.is_some());
+    assert!(store.point(&second).1.is_none());
+
+    let fourth = submit(90_038, point(12), 100_000);
+    assert!(store.point(&first).1.is_none());
+    let blocked = store.point(&third).1.unwrap();
+    assert!(matches!(
+        blocked.phase,
+        Phase::Replaced(RecoveryTriggers::BlockedDependencies(_))
+    ));
+    submit(90_039, point(13), 200_000);
+    assert!(store.is_current(&blocked));
+    assert!(store.point(&fourth).1.is_none());
+    assert_eq!(store.state_read().usage.history.items, 1);
+}
