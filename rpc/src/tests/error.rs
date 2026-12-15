@@ -101,4 +101,12 @@ fn interrupted_verification_in_rpc_is_an_internal_error() {
     let error = RPCError::from_submit_transaction_reject(&reject);
     assert_eq!(error.code, jsonrpc_core::ErrorCode::ServerError(-1));
     assert!(error.message.contains("VM Interrupts"), "{}", error.message);
+
+    let error = RPCError::from_submit_transaction_reject(&Reject::VerificationPanic);
+    assert_eq!(error.code, jsonrpc_core::ErrorCode::ServerError(-1));
+    assert!(
+        error.message.contains("internal panic"),
+        "{}",
+        error.message
+    );
 }

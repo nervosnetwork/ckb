@@ -53,6 +53,27 @@ fn consume_cpu(duration: Duration) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_catches_blocking_vm_panic() {
+    let (_commands, mut receiver) = watch::channel(ChunkCommand::Resume);
+    let mut runner = VmRunner {
+        command: &mut receiver,
+        remaining: Some(TEST_TIMEOUT),
+    };
+    let tx_hash = ckb_types::packed::Byte32::new([0; 32]);
+    let result = super::super::catch_verification_panic(&tx_hash, async {
+        runner
+            .run_vm(|_| panic!("VM panic"))
+            .await
+            .map_err(|_| crate::error::Reject::ExcessiveVerifyTime)
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(crate::error::Reject::VerificationPanic)
+    ));
+}
+
 #[test]
 fn failed_measurement_cannot_accept_or_resume_but_preserves_vm_failures() {
     for result in [Ok(success()), Err(Error::Pause)] {
