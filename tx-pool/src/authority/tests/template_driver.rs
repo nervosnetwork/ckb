@@ -1026,17 +1026,34 @@ async fn template_waiters_observe_stop_and_fault_without_a_running_driver() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn short_miner_intervals_bound_the_same_view_delay() {
-    for millis in [0, 25] {
-        let driver = fixture_with_miner(template_config(millis));
-        let view = driver.store.snapshot().0;
-        let wait = driver.coalesce(view);
-        tokio::pin!(wait);
-        if millis != 0 {
-            assert!(futures_util::poll!(wait.as_mut()).is_pending());
-            tokio::time::advance(Duration::from_millis(millis)).await;
+async fn background_batching_survives_disabled_delivery_and_honors_short_intervals() {
+    for (configured, delay) in [(0, 100), (25, 25), (800, 100)] {
+        let driver = fixture_with_miner(template_config(configured));
+        let run = Arc::clone(&driver).run();
+        tokio::pin!(run);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        let initial = selected(&driver).template.work_id;
+        for nonce in 7200..7216 {
+            accept(&driver.store, tx(nonce), 1, 1, Status::Pending);
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
         }
-        assert!(futures_util::poll!(wait.as_mut()).is_ready());
+        tokio::time::advance(Duration::from_millis(delay - 1)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(selected(&driver).template.work_id, initial);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        let batch = selected(&driver);
+        assert_eq!(batch.template.work_id, initial + 1);
+        assert_eq!(batch.template.proposals.len(), 16);
+
+        accept(&driver.store, tx(7216), 1, 1, Status::Pending);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        driver.requested.notify_one();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(selected(&driver).template.work_id, initial + 2);
+        assert_eq!(selected(&driver).template.proposals.len(), 17);
+        driver.store.stop();
+        assert!(matches!(run.await, Ok(())));
     }
 }
 

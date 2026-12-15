@@ -453,10 +453,12 @@ impl Driver {
     }
 
     async fn coalesce(&self, view: u64) {
-        let millis = self.assembler.config.update_interval_millis.min(100);
-        if millis == 0 {
-            return;
-        }
+        // Disabling miner delivery must leave the background batching bound
+        // intact. Explicit requests and tip changes still bypass this wait.
+        let millis = match self.assembler.config.update_interval_millis {
+            0 => 100,
+            interval => interval.min(100),
+        };
         let delay = tokio::time::sleep(Duration::from_millis(millis));
         let requested = self.requested.notified();
         tokio::pin!(delay, requested);

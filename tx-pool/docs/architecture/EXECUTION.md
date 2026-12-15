@@ -653,8 +653,9 @@ delivering success; if the caller times out while construction is still running,
 the executor keeps the permit until construction finishes (preserving shutdown
 drain and lane isolation) and silently discards the late template.
 
-The driver coalesces same-lifecycle membership changes for the shorter of
-`update_interval_millis` and 100 ms. Zero disables the wait. Explicit
+The driver coalesces same-lifecycle membership changes for 100 ms. A
+shorter positive `update_interval_millis` shortens that window. Zero
+disables miner delivery while preserving background batching. Explicit
 reader and uncle requests bypass that wait. Lifecycle changes, stop and fault
 interrupt it through Store's state notification; maintenance-only wakes recheck
 the state without renewing the deadline. Subscriptions established before capture

@@ -72,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   If the spender confirms first, remaining readers and their descendants
   leave the pool.
 - Honor `update_interval_millis` for miner deliveries and cap same-tip
-  template batching at 100 ms. Zero disables batching and miner deliveries.
+  template batching at 100 ms. Zero disables miner deliveries and keeps the
+  100 ms background batching window. Explicit requests bypass that window.
 - Rotate optional recovery records under quota pressure. Capacity-only
   evictions can re-enter through ordinary transaction and proposal ingress.
 - Intentionally change the public Rust API: fallible builder construction returns
