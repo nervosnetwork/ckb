@@ -26,7 +26,7 @@ use ckb_verification::cache::TxVerificationCache;
 use futures_util::FutureExt;
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{RwLock, mpsc},
+    sync::{RwLock, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -55,6 +55,8 @@ struct GenerationGuard<'a> {
     pool: &'a Pool,
     signal: &'a CancellationToken,
     gate: &'a RequestGate,
+    handle: &'a Handle,
+    publisher_exit: Option<oneshot::Receiver<()>>,
     completed: bool,
 }
 
@@ -65,6 +67,36 @@ impl Drop for GenerationGuard<'_> {
             self.signal.cancel();
             self.pool.fault();
             self.pool.close_outbox();
+        }
+        if let Some(mut exit) = self.publisher_exit.take()
+            && matches!(exit.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        {
+            // A cancelled generation can leave a native callback in flight.
+            // Give the runtime the final wait after closing request intake.
+            let pending = PublisherExit(Some(exit));
+            drop(self.handle.spawn(pending.wait()));
+        }
+    }
+}
+
+/// A live runtime can wait asynchronously, even with one blocking slot. Only
+/// runtime teardown can discard this detached wait. It must then finish
+/// releasing the callback endpoints before the runtime owner returns.
+struct PublisherExit(Option<oneshot::Receiver<()>>);
+
+impl PublisherExit {
+    async fn wait(mut self) {
+        if let Some(exit) = &mut self.0 {
+            let _ = exit.await;
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for PublisherExit {
+    fn drop(&mut self) {
+        if let Some(exit) = self.0.take() {
+            let _ = crate::util::block_offload(|| exit.blocking_recv());
         }
     }
 }
@@ -236,6 +268,8 @@ impl TxPoolServiceBuilder {
             pool: &pool,
             signal: &signal,
             gate: &gate,
+            handle: &handle,
+            publisher_exit: None,
             completed: false,
         };
         let config = Arc::clone(&pool.config);
@@ -262,8 +296,9 @@ impl TxPoolServiceBuilder {
             recent_reject,
             estimator,
         );
-        let (mut background, publisher) =
+        let (mut background, publisher, exited) =
             pool.start_background(&handle, endpoints, chain_receiver, &signal);
+        generation.publisher_exit = Some(exited);
         let mut publisher = Some(publisher);
         let mut startup_complete = false;
         {

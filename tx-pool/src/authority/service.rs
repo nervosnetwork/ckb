@@ -494,8 +494,12 @@ impl Pool {
         endpoints: Endpoints,
         chain: mpsc::Receiver<ChainControl>,
         signal: &CancellationToken,
-    ) -> (JoinSet<Result<(), Error>>, JoinHandle<Result<(), Error>>) {
-        let publisher =
+    ) -> (
+        JoinSet<Result<(), Error>>,
+        JoinHandle<Result<(), Error>>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (publisher, exited) =
             Arc::clone(&self.store.outbox).spawn_dedicated(handle, endpoints, signal.clone());
         let mut tasks = JoinSet::new();
         let workers = self.store.budget.limits.workers;
@@ -517,7 +521,7 @@ impl Pool {
         if let Some(driver) = &self.template {
             driver.start(&mut tasks);
         }
-        (tasks, publisher)
+        (tasks, publisher, exited)
     }
 
     async fn compute_with(

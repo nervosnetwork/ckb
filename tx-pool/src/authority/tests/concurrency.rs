@@ -623,7 +623,7 @@ async fn concurrent_remote_pipeline(shared_code: bool) {
         FeeEstimator::new_dummy(),
     );
     let (_chain, chain) = mpsc::channel(2);
-    let (mut tasks, publisher) =
+    let (mut tasks, publisher, _) =
         pool.start_background(&handle, endpoints, chain, &CancellationToken::new());
     for (index, tx) in pair.into_iter().enumerate() {
         pool.submit_remote(
@@ -717,7 +717,7 @@ async fn local_submissions_sharing_read_only_cell_dep_verify_concurrently() {
         FeeEstimator::new_dummy(),
     );
     let (_chain, chain) = mpsc::channel(2);
-    let (mut tasks, publisher) =
+    let (mut tasks, publisher, _) =
         pool.start_background(&handle, endpoints, chain, &CancellationToken::new());
 
     let pool_a = Arc::clone(&pool);

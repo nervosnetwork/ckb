@@ -221,7 +221,7 @@ async fn zero_workers_leave_remote_work_queued_while_direct_submission_completes
         .unwrap()
         .cycles;
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -472,7 +472,7 @@ async fn remote_receive_resolve_verify_commit_publish_and_join() {
         }
     }));
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, callbacks),
         chain,
@@ -511,7 +511,7 @@ async fn suspended_workers_keep_verification_queued_and_dry_run_declines_without
         .cycles;
     pool.verification.suspend().unwrap();
     let (chain_sender, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -794,7 +794,7 @@ async fn stop_joins_a_suspended_verification_queue_and_preserves_accepted_state(
         .cycles;
     pool.verification.suspend().unwrap();
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -984,6 +984,17 @@ async fn one_runtime_worker_keeps_two_public_requests_live_without_background_wo
 #[cfg(feature = "internal")]
 #[test]
 fn runtime_shutdown_joins_an_entered_public_request_callback() {
+    check_callback_lifetime(false);
+}
+
+#[cfg(feature = "internal")]
+#[test]
+fn aborting_the_generation_keeps_the_only_blocking_slot_available_until_runtime_shutdown() {
+    check_callback_lifetime(true);
+}
+
+#[cfg(feature = "internal")]
+fn check_callback_lifetime(abort_generation: bool) {
     let timeout = Duration::from_secs(10);
     let (entered, callback_entered) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
@@ -994,11 +1005,11 @@ fn runtime_shutdown_joins_an_entered_public_request_callback() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(2)
+            .max_blocking_threads(if abort_generation { 1 } else { 2 })
             .enable_all()
             .build()
             .unwrap();
-        let (controller, pool, submission) = runtime.block_on(async {
+        let (controller, pool, submission, generation) = runtime.block_on(async {
             let configuration = TxPoolConfig {
                 persisted_data: directory.path().join("pool"),
                 recent_reject: Default::default(),
@@ -1028,7 +1039,7 @@ fn runtime_shutdown_joins_an_entered_public_request_callback() {
                     held.lock().recv_timeout(timeout).unwrap();
                 }
             }));
-            drop(builder.start_with_handle(DummyTxPoolNetwork));
+            let generation = builder.start_with_handle(DummyTxPoolNetwork);
             within(async {
                 while !controller.service_started() {
                     tokio::task::yield_now().await;
@@ -1037,10 +1048,22 @@ fn runtime_shutdown_joins_an_entered_public_request_callback() {
             .await;
             let submit = controller.clone();
             let submission = std::thread::spawn(move || submit.submit_local_tx(transaction));
-            (controller, Arc::downgrade(&pool), submission)
+            (controller, Arc::downgrade(&pool), submission, generation)
         });
         // The callback must have entered before runtime cancellation begins.
         callback_entered.recv_timeout(timeout).unwrap();
+        if abort_generation {
+            generation.abort();
+            runtime.block_on(async {
+                assert!(within(generation).await.unwrap_err().is_cancelled());
+                // Another blocking job must finish while this callback is held.
+                within(tokio::task::spawn_blocking(|| ())).await.unwrap();
+            });
+            assert!(matches!(
+                endpoint_released.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
         ready.send(controller).unwrap();
         drop(runtime);
         assert!(matches!(
@@ -1221,7 +1244,7 @@ async fn remote_waiting_transaction_accepts_after_its_parent_completes_normal_ve
     );
     assert!(pool.store.point(&child.hash()).1.is_none());
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -2096,7 +2119,7 @@ async fn claimed_worker_retains_rejection_under_remote_notice_pressure_while_tru
     ));
     let settlement = tokio::spawn(settlement);
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -2143,7 +2166,7 @@ async fn one_runtime_worker_preserves_direct_verification_query_and_shutdown_pro
     let (pool, sink, _, handle) = fixture();
     let transaction = fund(&pool, 4093);
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -2442,7 +2465,7 @@ async fn zero_worker_low_concurrency_preserves_proposal_queue_capacity_under_64k
     .unwrap();
     let signal = CancellationToken::new();
     let (_chain_tx, chain_rx) = mpsc::channel(4);
-    let (mut tasks, publisher) = pool.start_background(
+    let (mut tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain_rx,
@@ -2637,7 +2660,7 @@ async fn legal_ingress_pressure_releases_remote_filter_without_ban_or_generation
         )
         .build();
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -2845,7 +2868,7 @@ async fn committed_chain_reconciliation_publishes_detached_uncle_candidates() {
     )
     .unwrap();
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,
@@ -4350,7 +4373,7 @@ async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_time
     }));
 
     let (_chain, chain) = mpsc::channel(2);
-    let (tasks, publisher) = pool.start_background(
+    let (tasks, publisher, _) = pool.start_background(
         &handle,
         endpoints(sink, Callbacks::new()),
         chain,

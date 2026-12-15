@@ -1203,16 +1203,27 @@ impl Outbox {
     /// Run the sole publisher on one dedicated OS thread so synchronous
     /// endpoints (callbacks, `recent_reject`, `fee_estimator`, `ban_peer`)
     /// never invoke Tokio `block_in_place` or churn `GlobalRt` threads.
+    /// The task reports publication success. The receiver closes only when
+    /// the native publisher has released its endpoints or failed to start.
     pub(super) fn spawn_dedicated(
         self: Arc<Self>,
         handle: &ckb_async_runtime::Handle,
         endpoints: Endpoints,
         signal: CancellationToken,
-    ) -> tokio::task::JoinHandle<Result<(), Error>> {
+    ) -> (
+        tokio::task::JoinHandle<Result<(), Error>>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        // Only the native thread owns this sender. A failed spawn drops it
+        // immediately, so runtime teardown never waits on a fallback task.
+        let (lifetime, exited) = tokio::sync::oneshot::channel();
         {
             let mut publisher = self.publisher.lock();
             if publisher.is_some() {
-                return handle.spawn(async { Err(Error::Fault("duplicate notice publisher")) });
+                return (
+                    handle.spawn(async { Err(Error::Fault("duplicate notice publisher")) }),
+                    exited,
+                );
             }
             *publisher = Some(endpoints);
         }
@@ -1222,6 +1233,7 @@ impl Outbox {
         let spawned = std::thread::Builder::new()
             .name("TxPoolPublisher".to_owned())
             .spawn(move || {
+                let _lifetime = lifetime;
                 struct Completion {
                     outbox: Arc<Outbox>,
                     signal: CancellationToken,
@@ -1275,7 +1287,7 @@ impl Outbox {
                 drop(completion);
                 let _ = done_tx.send(result);
             });
-        match spawned {
+        let task = match spawned {
             Ok(thread_handle) => {
                 struct AbortGuard {
                     outbox: Arc<Outbox>,
@@ -1317,7 +1329,8 @@ impl Outbox {
                     self.run(endpoints, signal).await
                 })
             }
-        }
+        };
+        (task, exited)
     }
 
     pub(super) async fn run(

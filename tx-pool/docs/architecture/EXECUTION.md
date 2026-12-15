@@ -819,6 +819,16 @@ the service signal. Dropping an unstarted builder closes `RequestGate` through
 cancels the service signal, stops `Pool`, awaits both `gate.wait_drained()` and
 all `background` task joins, then closes and joins the publisher before saving
 persistence. The publisher runs callbacks and waits for them to return.
+
+The publisher task reports the service result. A separate one-shot channel
+tracks the lifetime of the native thread, including release of its endpoints.
+If the generation is cancelled or a drain times out, cancelling the task
+signals failure without joining the thread. After closing intake, the builder
+hands an unfinished lifetime wait to the runtime. It occupies no blocking
+slot while the runtime is running. Normal runtime destruction waits for any
+entered callback to release its endpoints, even if the wait never polled.
+A callback that never returns can therefore delay runtime destruction.
+
 A submitter can borrow the publisher lease only to drain a callback-free
 in-memory prefix. If the dedicated thread cannot start, the fallback task
 signals cancellation before reclaiming the lease on an abnormal exit.

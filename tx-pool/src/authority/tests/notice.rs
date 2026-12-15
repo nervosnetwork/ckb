@@ -971,7 +971,7 @@ async fn cancelling_the_dedicated_publisher_does_not_join_a_running_callback() {
     batch.activate(&outbox);
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let signal = CancellationToken::new();
-    let publisher = Arc::clone(&outbox).spawn_dedicated(&handle, endpoints, signal.clone());
+    let (publisher, _) = Arc::clone(&outbox).spawn_dedicated(&handle, endpoints, signal.clone());
     started.await.unwrap();
     publisher.abort();
     assert!(publisher.await.unwrap_err().is_cancelled());
@@ -1652,7 +1652,7 @@ fn nonblocking_inline_publish_handles_contention_and_close_without_lost_wakeups(
         let handle = ckb_async_runtime::Handle::new(rt.handle().clone(), None);
         let (outbox, endpoints, _receiver) = fixture(Callbacks::new());
         let signal = CancellationToken::new();
-        let publisher = Arc::clone(&outbox).spawn_dedicated(&handle, endpoints, signal);
+        let (publisher, _) = Arc::clone(&outbox).spawn_dedicated(&handle, endpoints, signal);
 
         let barrier = Arc::new(std::sync::Barrier::new(8));
         let mut threads = Vec::new();
