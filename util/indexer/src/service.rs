@@ -1163,7 +1163,7 @@ mod tests {
         }
 
         let no_scan_rpc = IndexerHandle {
-            store: rpc.store.clone(),
+            store: rpc.store,
             pool: None,
             request_limit: usize::MAX,
             timeout_limit: Duration::ZERO,
