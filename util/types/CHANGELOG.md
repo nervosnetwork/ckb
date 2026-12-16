@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `resolve_block_transactions` to resolve an ordered block against a
+  stable parent view with bounded reuse of unspent dependencies.
+
 ## [1.1.4](https://github.com/nervosnetwork/ckb/compare/ckb-types-v1.1.3...ckb-types-v1.1.4) - 2026-09-28
 
 ### Fixed

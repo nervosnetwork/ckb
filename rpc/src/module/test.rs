@@ -502,8 +502,9 @@ pub trait IntegrationTestRpc {
     #[rpc(name = "calculate_dao_field")]
     fn calculate_dao_field(&self, block_template: BlockTemplate) -> Result<Byte32>;
 
-    /// Submits a new test local transaction into the transaction pool, only for testing.
-    /// If the transaction is already in the pool, rebroadcast it to peers.
+    /// Resolves a local test transaction and queues its script verification.
+    /// Missing or spent dependencies are rejected before queueing. A successful
+    /// response acknowledges the queue; final validity is reported by `get_transaction`.
     ///
     /// ## Params
     ///
@@ -649,10 +650,9 @@ impl IntegrationTestRpc for IntegrationTestRpcImpl {
             .map_err(|err| RPCError::custom(RPCError::Invalid, err.to_string()))?;
 
         // Clear the tx_pool
-        let new_snapshot = Arc::clone(&self.shared.snapshot());
         let tx_pool = self.shared.tx_pool_controller();
         tx_pool
-            .clear_pool(new_snapshot)
+            .clear_current_pool()
             .map_err(|err| RPCError::custom(RPCError::Invalid, err.to_string()))?;
 
         Ok(())

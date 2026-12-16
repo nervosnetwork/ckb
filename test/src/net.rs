@@ -173,7 +173,7 @@ impl Net {
 
     pub fn should_receive<Predicate>(&self, node: &Node, predicate: Predicate) -> bool
     where
-        Predicate: Fn(&Bytes) -> bool,
+        Predicate: FnMut(&Bytes) -> bool,
     {
         self.should_receive_within(node, tweaked_duration(30), predicate)
     }
@@ -185,7 +185,7 @@ impl Net {
         predicate: Predicate,
     ) -> bool
     where
-        Predicate: Fn(&Bytes) -> bool,
+        Predicate: FnMut(&Bytes) -> bool,
     {
         self.wait_for_message_within(node, timeout, predicate) == ReceiveOutcome::Matched
     }
@@ -197,7 +197,7 @@ impl Net {
         predicate: Predicate,
     ) -> ReceiveOutcome
     where
-        Predicate: Fn(&Bytes) -> bool,
+        Predicate: FnMut(&Bytes) -> bool,
     {
         let node_id = node.node_id();
         let (_, receiver) = self
@@ -219,10 +219,10 @@ fn wait_for_message_on_receiver<Predicate>(
     receiver: &Receiver<NetMessage>,
     peer_desc: &str,
     timeout: Duration,
-    predicate: Predicate,
+    mut predicate: Predicate,
 ) -> ReceiveOutcome
 where
-    Predicate: Fn(&Bytes) -> bool,
+    Predicate: FnMut(&Bytes) -> bool,
 {
     let deadline = Instant::now() + timeout;
     let mut seen = Vec::new();

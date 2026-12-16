@@ -1,70 +1,78 @@
-use crate::relayer::Relayer;
+use crate::relayer::{MAX_RELAY_TXS_BYTES_PER_BATCH, Relayer};
 use crate::{Status, StatusCode};
 use ckb_logger::warn_target;
+use ckb_network::PeerIndex;
 use ckb_types::{core, packed, prelude::*};
 
 pub struct BlockProposalProcess<'a> {
     message: packed::BlockProposalReader<'a>,
     relayer: &'a Relayer,
+    peer: PeerIndex,
 }
 
 impl<'a> BlockProposalProcess<'a> {
-    pub fn new(message: packed::BlockProposalReader<'a>, relayer: &'a Relayer) -> Self {
-        BlockProposalProcess { message, relayer }
+    pub fn new(
+        message: packed::BlockProposalReader<'a>,
+        relayer: &'a Relayer,
+        peer: PeerIndex,
+    ) -> Self {
+        BlockProposalProcess {
+            message,
+            relayer,
+            peer,
+        }
     }
 
     pub async fn execute(self) -> Status {
         let shared = self.relayer.shared();
         let sync_state = shared.state();
+        {
+            let block_proposals = self.message;
+            let limit = match self.relayer.proposal_limit() {
+                Ok(limit) => limit,
+                Err(status) => return status,
+            };
+            if block_proposals.transactions().len() as u64 > limit {
+                return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
+                    "Transactions count({}) > consensus proposal limit({limit})",
+                    block_proposals.transactions().len(),
+                ));
+            }
+
+            let mut transaction_bytes = 0usize;
+            for transaction in block_proposals.transactions().iter() {
+                transaction_bytes = match transaction_bytes.checked_add(transaction.total_size()) {
+                    Some(bytes) if bytes <= MAX_RELAY_TXS_BYTES_PER_BATCH => bytes,
+                    _ => {
+                        return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
+                            "BlockProposal transactions exceed relay batch limit({MAX_RELAY_TXS_BYTES_PER_BATCH})"
+                        ));
+                    }
+                };
+            }
+        }
+
+        // Hostile protocol input is fully validated before this message can
+        // mutate either maintenance or message-derived relay state.
         sync_state.clear_expired_inflight_proposals(
             shared
                 .active_chain()
                 .tip_number()
                 .saturating_sub(shared.consensus().tx_proposal_window().farthest()),
         );
-        {
-            let block_proposals = self.message;
-            let max_block_proposals_limit = shared.consensus().max_block_proposals_limit();
-            let max_uncles_num = shared.consensus().max_uncles_num() as u64;
-            let Some(limit) = max_block_proposals_limit.checked_mul(max_uncles_num) else {
-                return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
-                    "consensus max_block_proposals_limit({max_block_proposals_limit}) * max_uncles_num({max_uncles_num}) overflows"
-                ));
-            };
-            if (block_proposals.transactions().len() as u64) > limit {
-                return StatusCode::ProtocolMessageIsMalformed.with_context(format!(
-                    "Transactions count({}) > consensus max_block_proposals_limit({}) * max_uncles_num({})",
-                    block_proposals.transactions().len(),
-                    max_block_proposals_limit,
-                    max_uncles_num,
-                ));
-            }
-        }
 
-        let unknown_txs: Vec<core::TransactionView> = self
+        // A network response consumes only its own request, exactly once.
+        // Only a committed acceptance can mark the body known.
+        let asked_txs: Vec<core::TransactionView> = self
             .message
             .transactions()
             .iter()
-            .map(|x| x.to_entity().into_view())
-            .filter(|tx| !sync_state.already_known_tx(&tx.hash()))
+            .map(|tx| tx.to_entity().into_view())
+            .filter(|tx| {
+                !sync_state.already_known_tx(&tx.hash())
+                    && sync_state.take_proposal_response(&tx.proposal_short_id(), self.peer)
+            })
             .collect();
-
-        if unknown_txs.is_empty() {
-            return Status::ignored();
-        }
-
-        let proposals: Vec<packed::ProposalShortId> = unknown_txs
-            .iter()
-            .map(|tx| packed::ProposalShortId::from_tx_hash(&tx.hash()))
-            .collect();
-        let removes = sync_state.remove_inflight_proposals(&proposals);
-        let mut asked_txs = Vec::new();
-        for (previously_in, tx) in removes.into_iter().zip(unknown_txs) {
-            if previously_in {
-                sync_state.mark_as_known_tx(tx.hash());
-                asked_txs.push(tx);
-            }
-        }
 
         if asked_txs.is_empty() {
             return Status::ignored();
