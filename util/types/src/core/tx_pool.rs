@@ -130,9 +130,9 @@ impl Reject {
             }
             Reject::LowFeeRate(..)
             | Reject::ExceededTransactionSizeLimit(..)
+            | Reject::VerificationPanic
             | Reject::PoolPolicy(..) => RelayDisposition::RejectVariant,
             Reject::ExcessiveVerifyTime
-            | Reject::VerificationPanic
             | Reject::ExceededMaximumAncestorsCount
             | Reject::Full(..)
             | Reject::Resolve(_)
@@ -154,12 +154,12 @@ impl Reject {
         !matches!(self, Self::Duplicated(..)) && !self.is_verification_interrupted()
     }
 
-    /// A local resource limit, interruption, or panic stopped verification.
+    /// A local resource limit or interruption stopped verification.
     /// These failures are retryable; exceeding the consensus cycle limit is
     /// still an ordinary verification rejection.
     pub fn is_verification_interrupted(&self) -> bool {
         match self {
-            Self::ExcessiveVerifyTime | Self::VerificationPanic => true,
+            Self::ExcessiveVerifyTime => true,
             Self::Verification(error) => {
                 error.kind() == ErrorKind::Internal
                     && error
@@ -173,6 +173,7 @@ impl Reject {
             | Self::ExceededTransactionSizeLimit(..)
             | Self::Malformed(..)
             | Self::DeclaredWrongCycles(..)
+            | Self::VerificationPanic
             | Self::PoolPolicy(..)
             | Self::Resolve(..)
             | Self::Expiry(..)

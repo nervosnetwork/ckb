@@ -17,7 +17,7 @@ use ckb_types::{
 use tempfile::TempDir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn synchronous_verification_panic_is_retryable() {
+async fn synchronous_verification_panic_is_rejected_as_variant() {
     use ckb_types::core::tx_pool::RelayDisposition;
 
     let tx_hash = ckb_types::packed::Byte32::new([0; 32]);
@@ -27,9 +27,9 @@ async fn synchronous_verification_panic_is_retryable() {
     .await
     .unwrap_err();
     assert!(matches!(reject, Reject::VerificationPanic));
-    assert!(reject.is_verification_interrupted());
-    assert!(!reject.should_recorded());
-    assert_eq!(reject.relay_disposition(), RelayDisposition::AllowRetry);
+    assert!(!reject.is_verification_interrupted());
+    assert!(reject.should_recorded());
+    assert_eq!(reject.relay_disposition(), RelayDisposition::RejectVariant);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
