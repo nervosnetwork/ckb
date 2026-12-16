@@ -351,8 +351,13 @@ another batch's cancellation. Cleanup neither refreshes TTL/LRU nor recreates a
 mark removed by rejection, reset or eviction. Its sole result
 consumer drains committed observations synchronously before async network sends.
 [Reset and reconstruction](architecture/EXECUTION.md#waiting-chain-and-recovery)
-restore waiting-parent requests, not all accepted results. Mailbox delivery does
-not guarantee network delivery.
+restore waiting-parent requests. A reset clears known hashes and checks
+pending announcements against the pool. It preserves still-accepted hashes
+in broadcast order. Under pressure the mailbox first defers parent hints,
+then coalesces consecutive invalidations in place. If neither frees a slot,
+it keeps the ordered prefix that fits beside a reset and the newest result.
+A reset cannot recover an acceptance lost before it reached this cache.
+Mailbox delivery does not guarantee network delivery.
 
 The `ckb_relay_tx_verify_result_queue_size` metric observes this mailbox, with
 its item bound exposed as `ckb_relay_tx_verify_result_queue_capacity`. Mailbox
@@ -365,8 +370,8 @@ does not increment it unless the mailbox also overflows. The accounting reason
 indicates an internal projection inconsistency, not normal pressure.
 
 `ckb_relay_pending_transactions_discarded{reason="capacity"|"reset"}` counts
-announcements evicted by the relayer cache or discarded when its projection is
-reset. Updating an existing announcement, draining it for a broadcast attempt
+announcements evicted by the relayer cache or found stale during a reset.
+Updating an existing announcement, draining it for a broadcast attempt
 or removing a rejected transaction does not count as capacity loss. A reset can
 originate from authority policy or mailbox reconstruction; these counters do not
 establish whether a peer received a transaction.

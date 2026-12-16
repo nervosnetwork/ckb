@@ -6,7 +6,7 @@
 //! authority guard, or shutdown edge.
 
 use super::{
-    model::{Entry, Phase},
+    model::{Entry, Phase, hash_key},
     store::Store,
 };
 use crate::{service::TxVerificationResult, util::compact_packed};
@@ -139,33 +139,75 @@ impl RelayMailboxState {
         Ok(crossed_watermark)
     }
 
-    /// Only missing parents can be recovered by scanning current waiters.
-    /// They must never displace an acceptance or a rejection.
-    fn defer_parents(&mut self) {
-        let old_len = self.queue.len();
+    fn envelope_bytes(&self) -> usize {
         self.queue
-            .retain(|result| !matches!(result, TxVerificationResult::UnknownParents { .. }));
-        if self.queue.len() != old_len {
-            self.rebuild_missing = true;
-            // The retained entries are fixed-size envelopes in an allocated deque.
-            self.bytes = self
-                .queue
-                .len()
-                .saturating_mul(size_of::<TxVerificationResult>());
-        }
+            .len()
+            .saturating_mul(size_of::<TxVerificationResult>())
     }
 
-    fn replace_with_reset(&mut self) {
-        if let Some(metrics) = ckb_metrics::handle() {
-            metrics
-                .ckb_relay_tx_verify_result_queue_resets
-                .capacity
-                .inc();
+    /// Find a run of invalidations that one reset can replace in place.
+    /// Acceptances separate runs because a reset on either side of one has
+    /// different effects on the known filter.
+    fn reset_range(&self) -> std::ops::Range<usize> {
+        let accepted =
+            |result: &TxVerificationResult| matches!(result, TxVerificationResult::Ok { .. });
+        let mut entries = self.queue.iter();
+        // Each reverse search consumes the invalidations and the preceding
+        // acceptance, leaving just the older prefix for the next search.
+        while entries.len() >= MIN_RELAY_MAILBOX_ITEMS {
+            let end = entries.len();
+            let start = entries
+                .rposition(accepted)
+                .map_or(0, |index| index.saturating_add(1));
+            if (start..end).len() >= MIN_RELAY_MAILBOX_ITEMS {
+                return start..end;
+            }
         }
-        self.queue.clear();
-        self.rebuild_missing = false;
-        self.bytes = size_of::<TxVerificationResult>();
-        self.queue.push_back(TxVerificationResult::GenerationReset);
+
+        // No two invalidations are adjacent. Keep the longest prefix
+        // through an acceptance that fits beside a reset and the new result.
+        let len = self.queue.len();
+        let limit = len.saturating_sub(MIN_RELAY_MAILBOX_ITEMS);
+        let keep = self
+            .queue
+            .range(..limit)
+            .rposition(accepted)
+            .map_or(0, |index| index.saturating_add(1));
+        keep..len
+    }
+
+    /// An ordered result always fits in one envelope. Make room by
+    /// deferring reconstructible hints before sacrificing ordered detail.
+    fn reconcile_overflow(&mut self, newest: TxVerificationResult) {
+        let len = self.queue.len();
+        // Every waiting owner has at least one missing parent. Only their
+        // hints carry payloads beyond the envelope.
+        if self.bytes > self.envelope_bytes() {
+            self.queue
+                .retain(|result| !matches!(result, TxVerificationResult::UnknownParents { .. }));
+        }
+        if self.queue.len() < len {
+            self.rebuild_missing = !matches!(newest, TxVerificationResult::GenerationReset);
+        } else {
+            if let Some(metrics) = ckb_metrics::handle() {
+                metrics
+                    .ckb_relay_tx_verify_result_queue_resets
+                    .capacity
+                    .inc();
+            }
+            self.rebuild_missing = false;
+            if matches!(newest, TxVerificationResult::GenerationReset) {
+                self.queue.clear();
+            } else {
+                let range = self.reset_range();
+                let start = range.start;
+                self.queue.drain(range);
+                self.queue
+                    .insert(start, TxVerificationResult::GenerationReset);
+            }
+        }
+        self.queue.push_back(newest);
+        self.bytes = self.envelope_bytes();
     }
 
     fn pop_front(&mut self) -> Option<TxVerificationResult> {
@@ -306,8 +348,8 @@ fn relay_parent_frontier_bytes(max_parents: usize) -> Result<usize, RelayMailbox
 impl AuthorityRelaySink {
     /// Publish one committed relay result without waiting for a consumer.
     ///
-    /// Recover dropped parent hints from live waiters. Only loss of ordered
-    /// outcomes requires the relayer to invalidate its entire projection.
+    /// Recover dropped parent hints from live waiters. Lost ordered outcomes
+    /// invalidate the known filter and require checking pending announcements.
     pub(super) fn publish(&self, result: TxVerificationResult) -> RelayMailboxDisposition {
         if !self.inner.receiver_alive.load(Ordering::SeqCst) {
             return RelayMailboxDisposition::Disconnected;
@@ -330,14 +372,7 @@ impl AuthorityRelaySink {
                 return RelayMailboxDisposition::Unavailable;
             }
             Err(result) => {
-                state.defer_parents();
-                if let Err(result) = state.try_push(result, &self.inner) {
-                    state.replace_with_reset();
-                    if !matches!(result, TxVerificationResult::GenerationReset) {
-                        // The mailbox always fits a reset and one ordinary result.
-                        let _ = state.try_push(result, &self.inner);
-                    }
-                }
+                state.reconcile_overflow(result);
                 (RelayMailboxDisposition::Reconciled, true)
             }
         };
@@ -424,6 +459,22 @@ impl RelayDrain {
             store: Arc::downgrade(store),
             cursor: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn retain_stale_announcements(&self, hashes: &mut Vec<Byte32>) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        // A reset can cover the whole relay LRU. Do not pin a pool read
+        // guard across the scan or call the relayer under a pool lock.
+        hashes.retain(|hash| {
+            let Ok(state) = store.open_state_read() else {
+                return true;
+            };
+            state
+                .owner(&hash_key(hash))
+                .is_none_or(|entry| entry.accepted().is_none())
+        });
     }
 
     pub(crate) fn try_recv(&self) -> Option<TxVerificationResult> {

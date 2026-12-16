@@ -1609,7 +1609,7 @@ pub struct SyncState {
 
     /// Accepted hashes whose one-shot relay opportunity is waiting for a
     /// usable peer. This projection shares the known-filter's fixed 50k bound,
-    /// coalesces by hash, is removed by Reject/reset and drains in
+    /// coalesces by hash, drops rejected or stale announcements and drains in
     /// protocol-sized slices. Relay remains best-effort beyond that bound,
     /// while endpoint absence can never create unbounded memory or block the
     /// tx-pool's committed-effect sink.
@@ -1770,11 +1770,25 @@ impl SyncState {
 
     pub fn reset_tx_pool_relay_projection(&self) {
         self.reset_known_txs();
+        // The sole relay consumer owns announcements. Check membership outside
+        // the LRU lock so survivors keep their original peer and broadcast order.
+        let mut stale = self
+            .pending_relay_txs
+            .lock()
+            .iter()
+            .map(|(hash, _)| hash.clone())
+            .collect::<Vec<_>>();
+        self.tx_relay_receiver
+            .retain_stale_announcements(&mut stale);
+        if stale.is_empty() {
+            return;
+        }
         let discarded = {
             let mut pending = self.pending_relay_txs.lock();
-            let discarded = pending.len();
-            pending.clear();
-            discarded
+            stale
+                .iter()
+                .filter(|hash| pending.pop(*hash).is_some())
+                .count()
         };
         if let Some(metrics) = ckb_metrics::handle() {
             metrics

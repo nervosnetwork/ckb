@@ -118,8 +118,8 @@ pub enum TxVerificationResult {
         /// Canonical hash of the rejected transaction.
         tx_hash: Byte32,
     },
-    /// Discard stale known/pending relay state after committed detail was
-    /// invalidated or coalesced.
+    /// Invalidate known hashes and recheck pending announcements against
+    /// accepted membership after committed detail was lost or superseded.
     GenerationReset,
 }
 
@@ -129,6 +129,12 @@ pub struct TxVerificationResultReceiver(crate::authority::service::RelayDrain);
 impl TxVerificationResultReceiver {
     pub(crate) fn from_authority(receiver: crate::authority::service::RelayDrain) -> Self {
         Self(receiver)
+    }
+
+    /// Keep only hashes whose pending announcements no longer have an
+    /// accepted owner. A disconnected pool cannot back an announcement.
+    pub fn retain_stale_announcements(&self, hashes: &mut Vec<Byte32>) {
+        self.0.retain_stale_announcements(hashes);
     }
 
     /// Receives one committed result without waiting.

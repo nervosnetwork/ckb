@@ -513,10 +513,18 @@ revalidates bodies without restoring proof or blocker predicates.
 
 Relay pressure can defer missing-parent hints to a bounded reconstruction
 pass. Ordered results take precedence. A peer ban releases the affected
-transaction hashes. A generation change or overflow of the ordered results
-still resets sync's known and pending relay state. After the mailbox drains,
-`RelayDrain` rebuilds current waiting-parent requests in bounded pages.
-Accepted results are not replayed.
+transaction hashes. If deferring hints cannot free an envelope for a new
+acceptance or rejection, the mailbox replaces the last run of two or more
+consecutive rejections or resets with one reset at the same position.
+This preserves acceptances on both sides of the run. If every invalidation
+is isolated, it keeps the longest prefix ending in an acceptance that fits
+beside a reset and the newest result. An explicit reset that still cannot fit
+supersedes the queue. A reset invalidates the known filter.
+The sole consumer rechecks the bounded pending announcements
+against accepted membership, outside the announcement lock. Only stale hashes
+leave the cache. Survivors keep their original peer and broadcast order.
+After the mailbox drains, `RelayDrain` rebuilds current waiting-parent
+requests in bounded pages. Accepted results are not replayed.
 The [relay module](../../src/authority/relay.rs) owns both the mailbox and this
 reconstruction cursor. It holds Store weakly; the public receiver cannot prolong
 the service generation. Batched drains reserve a bounded prefix before removal

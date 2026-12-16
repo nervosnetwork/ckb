@@ -196,6 +196,163 @@ fn relay_batch_drain_matches_single_receive_order_for_every_prefix() {
 }
 
 #[test]
+fn rejection_bursts_keep_the_undrained_acceptances_that_fit_before_the_reset() {
+    for accepted in 1..=4 {
+        let (sink, receiver) = authority_relay_mailbox(4, TEST_BYTES, TEST_MAX_PARENTS).unwrap();
+        let peer = Some(PeerIndex::from(7));
+        for byte in 42..42 + accepted {
+            sink.publish(TxVerificationResult::Ok {
+                original_peer: peer,
+                tx_hash: Byte32::new([byte; 32]),
+            });
+        }
+        for byte in 1..=12 {
+            sink.publish(TxVerificationResult::Reject {
+                tx_hash: Byte32::new([byte; 32]),
+            });
+            assert!(receiver.observation().0 <= 4);
+        }
+        // The reset and the latest rejection need two of the four envelopes.
+        let kept = accepted.min(2);
+        let len = usize::from(kept) + 2;
+        assert_eq!(
+            receiver.observation(),
+            (len, len * size_of::<TxVerificationResult>())
+        );
+        for byte in 42..42 + kept {
+            assert!(matches!(
+                receiver.try_recv(),
+                Some(TxVerificationResult::Ok { original_peer, tx_hash })
+                    if tx_hash == Byte32::new([byte; 32]) && original_peer == peer
+            ));
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Some(TxVerificationResult::GenerationReset)
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Some(TxVerificationResult::Reject { tx_hash }) if tx_hash == Byte32::new([12; 32])
+        ));
+        assert_eq!(receiver.observation(), (0, 0));
+    }
+}
+
+#[test]
+fn interleaved_rejections_keep_queued_acceptances_in_order() {
+    use TxVerificationResult::{GenerationReset, Ok, Reject};
+
+    let peer = Some(PeerIndex::from(7));
+    let accepted = |byte| Ok {
+        original_peer: peer,
+        tx_hash: Byte32::new([byte; 32]),
+    };
+    let reject = |byte| Reject {
+        tx_hash: Byte32::new([byte; 32]),
+    };
+    // The only acceptance can land at the very end of the production queue.
+    let slots = crate::service::DEFAULT_CHANNEL_SIZE;
+    let (sink, receiver) = production_authority_relay_mailbox(slots, slots).unwrap();
+    for index in 1..slots {
+        let mut hash = [0u8; 32];
+        hash[..size_of::<usize>()].copy_from_slice(&index.to_le_bytes());
+        sink.publish(Reject {
+            tx_hash: Byte32::new(hash),
+        });
+    }
+    sink.publish(accepted(2));
+    assert_eq!(receiver.observation().0, slots);
+    sink.publish(reject(3));
+    assert!(matches!(
+        receiver.drain(slots).as_slice(),
+        [GenerationReset, Ok { original_peer, tx_hash }, Reject { tx_hash: last }]
+            if *original_peer == peer && *tx_hash == Byte32::new([2; 32])
+                && *last == Byte32::new([3; 32])
+    ));
+
+    // Wrap the deque and force the byte limit before the item limit.
+    let bytes = 4 * size_of::<TxVerificationResult>();
+    let (sink, receiver) = authority_relay_mailbox(5, bytes, 0).unwrap();
+    for _ in 0..4 {
+        sink.publish(reject(0));
+        receiver.try_recv().unwrap();
+    }
+    for result in [accepted(1), reject(2), reject(3), accepted(4), accepted(5)] {
+        sink.publish(result);
+    }
+    assert_eq!(receiver.observation(), (4, bytes));
+    assert!(matches!(
+        receiver.drain(5).as_slice(),
+        [Ok { tx_hash: first, .. }, GenerationReset, Ok { tx_hash: second, .. }, Ok { tx_hash: last, .. }]
+            if *first == Byte32::new([1; 32]) && *second == Byte32::new([4; 32])
+                && *last == Byte32::new([5; 32])
+    ));
+    assert_eq!(receiver.observation(), (0, 0));
+}
+
+#[test]
+fn overflow_preserves_order_only_when_the_reset_and_new_result_fit() {
+    let ok = |byte| TxVerificationResult::Ok {
+        original_peer: None,
+        tx_hash: Byte32::new([byte; 32]),
+    };
+    let reject = || TxVerificationResult::Reject {
+        tx_hash: Byte32::new([9; 32]),
+    };
+    for slots in [3, 4] {
+        let (sink, receiver) =
+            authority_relay_mailbox(slots, TEST_BYTES, TEST_MAX_PARENTS).unwrap();
+        sink.publish(TxVerificationResult::GenerationReset);
+        sink.publish(ok(1));
+        for _ in 2..slots {
+            sink.publish(reject());
+        }
+        assert_eq!(sink.publish(ok(2)), RelayMailboxDisposition::Reconciled);
+        if slots == 4 {
+            assert!(matches!(
+                receiver.try_recv(),
+                Some(TxVerificationResult::GenerationReset)
+            ));
+            assert!(
+                matches!(receiver.try_recv(), Some(TxVerificationResult::Ok { tx_hash, .. })
+                if tx_hash == Byte32::new([1; 32]))
+            );
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Some(TxVerificationResult::GenerationReset)
+        ));
+        assert!(
+            matches!(receiver.try_recv(), Some(TxVerificationResult::Ok { tx_hash, .. })
+            if tx_hash == Byte32::new([2; 32]))
+        );
+        assert_eq!(receiver.observation(), (0, 0));
+    }
+}
+
+#[test]
+fn explicit_reset_supersedes_a_byte_limited_backlog() {
+    let bytes = 4 * size_of::<TxVerificationResult>();
+    let (sink, receiver) = authority_relay_mailbox(8, bytes, 0).unwrap();
+    for byte in 0..5 {
+        sink.publish(TxVerificationResult::Ok {
+            original_peer: None,
+            tx_hash: Byte32::new([byte; 32]),
+        });
+    }
+    assert_eq!(receiver.observation(), (4, bytes));
+    assert_eq!(
+        sink.publish(TxVerificationResult::GenerationReset),
+        RelayMailboxDisposition::Reconciled
+    );
+    assert!(matches!(
+        receiver.drain(8).as_slice(),
+        [TxVerificationResult::GenerationReset]
+    ));
+    assert_eq!(receiver.observation(), (0, 0));
+}
+
+#[test]
 fn relay_batch_drain_preserves_overflow_and_accounting_resets() {
     let (sink, receiver) = authority_relay_mailbox(2, TEST_BYTES, TEST_MAX_PARENTS).unwrap();
     for byte in [1, 2, 3] {

@@ -76,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   100 ms background batching window. Explicit requests bypass that window.
 - Prioritize conflicting replacements when recovery history fills. Capacity
   evictions use spare space and can re-enter through normal submission.
+- Coalesce adjacent relay invalidations before discarding queued acceptances
+  under pressure. Retain still-accepted announcements on reset.
 - Intentionally change the public Rust API: fallible builder construction returns
   the controller and sole verification-result receiver; callbacks receive
   immutable snapshots and the old mutable TxPool export is removed.

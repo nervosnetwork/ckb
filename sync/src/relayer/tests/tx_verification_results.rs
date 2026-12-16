@@ -70,10 +70,8 @@ fn rejected_tx_can_be_requested_again_from_another_peer() {
     let tx_hash = new_transaction(&relayer, 2, &always_success_out_point).hash();
     let state = relayer.shared.state();
 
-    // Peer-cohort cleanup is a one-shot generation reset. A Remote message
-    // already queued before the ban can reach tx-pool after that reset and
-    // mark the raw hash known again; its exact terminal release must clear the
-    // later projection as well.
+    // A message queued before reset can mark its hash known again afterwards.
+    // Its terminal rejection must clear that later mark too.
     state.mark_as_known_tx(tx_hash.clone());
     state.reset_tx_pool_relay_projection();
     assert!(!state.already_known_tx(&tx_hash));
@@ -94,6 +92,36 @@ fn rejected_tx_can_be_requested_again_from_another_peer() {
         state.pop_ask_for_txs().get(&replacement_peer),
         Some(&vec![tx_hash])
     );
+}
+
+#[test]
+fn reset_keeps_only_pending_announcements_still_accepted_by_the_pool() {
+    let (_chain, relayer, always_success) = build_chain(1);
+    let pool = relayer.shared.shared().tx_pool_controller();
+    let state = relayer.shared.state();
+    let accepted = new_transaction(&relayer, 42, &always_success);
+    let hash = accepted.hash();
+    pool.submit_local_tx(accepted).unwrap().unwrap();
+    relayer.drain_tx_verification_results();
+    assert!(state.already_known_tx(&hash));
+
+    let stale = Byte32::new([7; 32]);
+    state.record_accepted_tx(stale.clone(), None);
+    state.reset_tx_pool_relay_projection();
+    assert!(!state.already_known_tx(&stale));
+    assert!(!state.already_known_tx(&hash));
+    assert_eq!(state.take_pending_relay_txs(2), vec![(hash.clone(), None)]);
+
+    let peer = Some(PeerIndex::from(9));
+    state.record_accepted_tx(hash.clone(), peer);
+    pool.clear_verify_queue().unwrap();
+    relayer.drain_tx_verification_results();
+    assert_eq!(state.take_pending_relay_txs(1), vec![(hash.clone(), peer)]);
+
+    state.record_accepted_tx(hash, peer);
+    pool.clear_current_pool().unwrap();
+    relayer.drain_tx_verification_results();
+    assert!(state.take_pending_relay_txs(1).is_empty());
 }
 
 #[test]

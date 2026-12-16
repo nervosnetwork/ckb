@@ -4022,6 +4022,32 @@ async fn parent_pressure_rebuilds_waiters_without_invalidating_accepted_results(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_overflow_rechecks_pending_hashes_against_accepted_owners() {
+    let (pool, sink, drain, _) = fixture();
+    let accepted = accept(&pool.store, tx(8120), 1, 1, Status::Pending);
+    let unverified = entry(&pool.store, tx(8121), Source::Local);
+    insert(&pool.store, Arc::clone(&unverified));
+    let receiver = crate::service::TxVerificationResultReceiver::from_authority(drain);
+    for i in 0..=crate::service::DEFAULT_CHANNEL_SIZE {
+        sink.publish(TxVerificationResult::Reject {
+            tx_hash: tx(u32::try_from(i).unwrap()).hash(),
+        });
+    }
+    assert!(matches!(
+        receiver.try_recv(),
+        Some(TxVerificationResult::GenerationReset)
+    ));
+    let absent = tx(8122).hash();
+    let mut pending = vec![unverified.hash(), accepted.clone(), absent.clone()];
+    receiver.retain_stale_announcements(&mut pending);
+    assert_eq!(pending, vec![unverified.hash(), absent]);
+    drop(pool);
+    let mut pending = vec![accepted.clone()];
+    receiver.retain_stale_announcements(&mut pending);
+    assert_eq!(pending, vec![accepted]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_relay_batch_drain_keeps_raw_reset_order_before_waiter_reconstruction() {
     for limit in [0, 1, 2, 3, usize::MAX] {
         let (pool, sink, drain, _) = fixture();
