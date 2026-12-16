@@ -151,7 +151,8 @@ impl Reject {
 
     /// Returns true if the reject should be recorded.
     pub fn should_recorded(&self) -> bool {
-        !matches!(self, Self::Duplicated(..)) && !self.is_verification_interrupted()
+        !matches!(self, Self::Duplicated(..) | Self::VerificationPanic)
+            && !self.is_verification_interrupted()
     }
 
     /// A CPU budget or node interruption stopped verification.

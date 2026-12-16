@@ -28,7 +28,7 @@ async fn synchronous_verification_panic_is_rejected_as_variant() {
     .unwrap_err();
     assert!(matches!(reject, Reject::VerificationPanic));
     assert!(!reject.is_verification_interrupted());
-    assert!(reject.should_recorded());
+    assert!(!reject.should_recorded());
     assert_eq!(reject.relay_disposition(), RelayDisposition::RejectVariant);
 }
 
