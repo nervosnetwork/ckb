@@ -146,6 +146,48 @@ pub(crate) fn build_chain_at(
     tip: BlockNumber,
     genesis_time: u64,
 ) -> (ChainServiceScope, Relayer, OutPoint) {
+    build_chain_with_pool(tip, genesis_time, true)
+}
+
+pub(crate) fn build_chain_with_pool(
+    tip: BlockNumber,
+    genesis_time: u64,
+    start_pool: bool,
+) -> (ChainServiceScope, Relayer, OutPoint) {
+    let mode = if start_pool {
+        PoolMode::Start
+    } else {
+        PoolMode::Closed
+    };
+    let (chain, relayer, outpoint, _) = build_chain_pool_mode(tip, genesis_time, mode);
+    (chain, relayer, outpoint)
+}
+
+pub(crate) fn build_chain_with_held_pool() -> (
+    ChainServiceScope,
+    Relayer,
+    ckb_tx_pool::TxPoolServiceBuilder,
+) {
+    let (chain, relayer, _, pool) = build_chain_pool_mode(0, unix_time_as_millis(), PoolMode::Held);
+    (chain, relayer, pool.expect("pool receiver retained"))
+}
+
+enum PoolMode {
+    Start,
+    Closed,
+    Held,
+}
+
+fn build_chain_pool_mode(
+    tip: BlockNumber,
+    genesis_time: u64,
+    pool_mode: PoolMode,
+) -> (
+    ChainServiceScope,
+    Relayer,
+    OutPoint,
+    Option<ckb_tx_pool::TxPoolServiceBuilder>,
+) {
     let (always_success_cell, always_success_cell_data, always_success_script) =
         always_success_cell();
     let always_success_tx = TransactionBuilder::default()
@@ -181,8 +223,17 @@ pub(crate) fn build_chain_at(
             .unwrap()
     };
 
-    let network = dummy_network(&shared);
-    pack.take_tx_pool_builder().start(network);
+    let pool = match pool_mode {
+        PoolMode::Start => {
+            pack.take_tx_pool_builder().start(dummy_network(&shared));
+            None
+        }
+        PoolMode::Closed => {
+            drop(pack.take_tx_pool_builder());
+            None
+        }
+        PoolMode::Held => Some(pack.take_tx_pool_builder()),
+    };
 
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
 
@@ -240,7 +291,7 @@ pub(crate) fn build_chain_at(
         pack.take_relay_tx_receiver(),
     ));
     let relayer = Relayer::new(chain.chain_controller().clone(), sync_shared);
-    (chain, relayer, always_success_out_point)
+    (chain, relayer, always_success_out_point, pool)
 }
 
 pub fn inherit_cellbase(snapshot: &Snapshot, parent_number: BlockNumber) -> TransactionView {
