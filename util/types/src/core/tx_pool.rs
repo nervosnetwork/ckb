@@ -154,9 +154,9 @@ impl Reject {
         !matches!(self, Self::Duplicated(..)) && !self.is_verification_interrupted()
     }
 
-    /// A local resource limit or interruption stopped verification.
-    /// These failures are retryable; exceeding the consensus cycle limit is
-    /// still an ordinary verification rejection.
+    /// A CPU budget or node interruption stopped verification.
+    /// CPU budget exhaustion and node interruption are retryable; exceeding
+    /// the consensus cycle limit is still an ordinary verification rejection.
     pub fn is_verification_interrupted(&self) -> bool {
         match self {
             Self::ExcessiveVerifyTime => true,
