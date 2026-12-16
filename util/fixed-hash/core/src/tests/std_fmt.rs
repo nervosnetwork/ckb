@@ -27,6 +27,10 @@ macro_rules! add_tests {
                 let display_str = format!("{}", value);
                 assert_str_0x(&display_str, &display_alt_str);
                 assert_eq!($low_hex_str, &display_str);
+                assert_eq!($low_hex_str, &format!("{:>140}", value));
+                assert_eq!($low_hex_str, &format!("{:0140x}", value));
+                assert_eq!($low_hex_str, &format!("{:+}", value));
+                assert_eq!($low_hex_str, &format!("{:.4}", value));
             }
         }
     };

@@ -57,6 +57,9 @@ where
             .lock()
             .map_err(|e| VMError::Unexpected(e.to_string()))?;
 
+        // For compatibility reasons, we call sc.load_data to fetch the complete data before
+        // checking the size specified by the caller. Retrieving data from sg is very fast and
+        // typically does not pose a performance issue.
         match sc.load_data(&data_piece_id, offset, u64::MAX) {
             Ok((cell, _)) => {
                 let size = machine.memory_mut().load64(&size_addr)?.to_u64();
@@ -123,9 +126,12 @@ where
             .snapshot2_context
             .lock()
             .map_err(|e| VMError::Unexpected(e.to_string()))?;
-        // We are using 0..u64::MAX to fetch full cell, there is
-        // also no need to keep the full length value. Since cell's length
-        // is already full length.
+        // For compatibility reasons, we call sc.load_data to fetch the complete data before
+        // checking the size specified by the caller. Retrieving data from sg is very fast and
+        // typically does not pose a performance issue.
+        //
+        // We are using 0..u64::MAX to fetch full cell, there is also no need to keep the full
+        // length value. Since cell's length is already full length.
         let (cell, _) = match sc.load_data(&data_piece_id, 0, u64::MAX) {
             Ok(val) => {
                 if content_size == 0 {

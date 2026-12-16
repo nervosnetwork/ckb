@@ -990,7 +990,7 @@ mod tests {
         },
         packed::{CellInput, CellOutputBuilder, OutPoint, Script, ScriptBuilder},
     };
-    use faster_hex::hex_decode;
+    use faster_hex::hex_decode_array;
 
     fn new_store(prefix: &str) -> RocksdbStore {
         let tmp_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
@@ -1946,8 +1946,7 @@ mod tests {
             .output_data(Bytes::default())
             .build();
 
-        let mut data = [0u8; 7];
-        hex_decode("62e907b15cbfaa".as_bytes(), &mut data).unwrap();
+        let data = hex_decode_array::<7>(b"62e907b15cbfaa").unwrap();
         let tx01 = TransactionBuilder::default()
             .output(
                 CellOutputBuilder::default()
@@ -1969,8 +1968,7 @@ mod tests {
         indexer.append(&block0).unwrap();
 
         // test get_cells rpc with output_data Prefix search mode
-        let mut data = [0u8; 1];
-        hex_decode("62".as_bytes(), &mut data).unwrap();
+        let data = hex_decode_array::<1>(b"62").unwrap();
         let cells = rpc
             .get_cells(
                 IndexerSearchKey {
@@ -2009,8 +2007,7 @@ mod tests {
         assert_eq!(1, cells.objects.len(),);
 
         // test get_cells rpc with output_data Partial search mode
-        let mut data = [0u8; 3];
-        hex_decode("e907b1".as_bytes(), &mut data).unwrap();
+        let data = hex_decode_array::<3>(b"e907b1").unwrap();
         let cells = rpc
             .get_cells(
                 IndexerSearchKey {
@@ -2030,8 +2027,7 @@ mod tests {
         assert_eq!(1, cells.objects.len(),);
 
         // test get_cells rpc with output_data Exact search mode
-        let mut data = [0u8; 7];
-        hex_decode("62e907b15cbfaa".as_bytes(), &mut data).unwrap();
+        let data = hex_decode_array::<7>(b"62e907b15cbfaa").unwrap();
         let cells = rpc
             .get_cells(
                 IndexerSearchKey {
@@ -2070,8 +2066,7 @@ mod tests {
         assert_eq!(1, cells.objects.len(),);
 
         // test get_cells_capacity rpc with output_data Exact search mode
-        let mut data = [0u8; 7];
-        hex_decode("62e907b15cbfaa".as_bytes(), &mut data).unwrap();
+        let data = hex_decode_array::<7>(b"62e907b15cbfaa").unwrap();
         let cells_capacity = rpc
             .get_cells_capacity(IndexerSearchKey {
                 script: lock_script11.clone().into(),
@@ -2087,8 +2082,7 @@ mod tests {
         assert_eq!(200000000000, capacity);
 
         // test get_cells_capacity rpc with output_data Prefix search mode
-        let mut data = [0u8; 6];
-        hex_decode("62e907b15cbf".as_bytes(), &mut data).unwrap();
+        let data = hex_decode_array::<6>(b"62e907b15cbf").unwrap();
         let cells_capacity = rpc
             .get_cells_capacity(IndexerSearchKey {
                 script: lock_script11.clone().into(),
@@ -2119,8 +2113,7 @@ mod tests {
         assert_eq!(200000000000, capacity);
 
         // test get_cells_capacity rpc with output_data Partial search mode
-        let mut data = [0u8; 2];
-        hex_decode("5cbf".as_bytes(), &mut data).unwrap();
+        let data = hex_decode_array::<2>(b"5cbf").unwrap();
         let cells_capacity = rpc
             .get_cells_capacity(IndexerSearchKey {
                 script: lock_script11.clone().into(),

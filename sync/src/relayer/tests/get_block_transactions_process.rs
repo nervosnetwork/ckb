@@ -4,9 +4,74 @@ use crate::relayer::tests::helper::{MockProtocolContext, build_chain};
 use crate::relayer::{MAX_RELAY_TXS_BYTES_PER_BATCH, MAX_RELAY_TXS_NUM_PER_BATCH};
 use ckb_network::{PeerIndex, SupportProtocols};
 use ckb_store::ChainStore;
+use ckb_types::core::{BlockBuilder, TransactionBuilder};
 use ckb_types::packed;
 use ckb_types::prelude::*;
 use std::sync::Arc;
+
+#[test]
+fn test_response_preserves_index_order_and_skips_out_of_bounds() {
+    let (_chain, relayer, _) = build_chain(5);
+    let transactions: Vec<_> = (0u32..3)
+        .map(|i| TransactionBuilder::default().version(i).build())
+        .collect();
+    let uncles: Vec<_> = (0..2)
+        .map(|i| BlockBuilder::default().timestamp(i).build().as_uncle())
+        .collect();
+    let block = BlockBuilder::default()
+        .transactions(transactions.clone())
+        .uncles(uncles.clone())
+        .build();
+    let store = relayer.shared().shared().store();
+    let db_txn = store.begin_transaction();
+    db_txn.insert_block(&block).unwrap();
+    db_txn.commit().unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (indexes, uncle_indexes, tx_order, uncle_order) in [
+        (vec![2u32, 0, 1], vec![1u32, 0], vec![2, 0, 1], vec![1, 0]),
+        (vec![2u32, 99, 0], vec![99u32, 0], vec![2, 0], vec![0]),
+    ] {
+        let request = packed::GetBlockTransactions::new_builder()
+            .block_hash(block.hash())
+            .indexes(indexes)
+            .uncle_indexes(uncle_indexes)
+            .build();
+        let nc = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let peer: PeerIndex = 1.into();
+        let process = GetBlockTransactionsProcess::new(
+            request.as_reader(),
+            &relayer,
+            Arc::<MockProtocolContext>::clone(&nc),
+            peer,
+        );
+        assert_eq!(rt.block_on(process.execute()), StatusCode::OK.into());
+        let response = packed::BlockTransactions::new_builder()
+            .block_hash(block.hash())
+            .transactions(
+                tx_order
+                    .into_iter()
+                    .map(|i| transactions[i].data())
+                    .collect::<Vec<_>>(),
+            )
+            .uncles(
+                uncle_order
+                    .into_iter()
+                    .map(|i| uncles[i].data())
+                    .collect::<Vec<_>>(),
+            )
+            .build();
+        let message = packed::RelayMessage::new_builder().set(response).build();
+        assert!(nc.has_sent(
+            SupportProtocols::RelayV3.protocol_id(),
+            peer,
+            message.as_bytes()
+        ));
+    }
+}
 
 #[test]
 fn test_reject_duplicate_transaction_indexes() {

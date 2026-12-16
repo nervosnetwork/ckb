@@ -409,13 +409,13 @@ fn relay_retries_failed_send_at_virtual_timeout() {
                 .received(Arc::clone(&protocol), peer, announcement.clone())
                 .await;
         }
-        let start = tokio::time::Instant::now();
         // Fill the transport so the first request fails synchronously.
         context.send_message_to(first, vec![0].into()).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         relayer
             .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
             .await;
+        let start = tokio::time::Instant::now();
         assert_eq!(
             relayer
                 .shared()
