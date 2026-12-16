@@ -651,16 +651,16 @@ impl TxPoolService {
                 );
                 let Some(orphan) = orphan else { continue };
                 let cycles = orphan.remote.declared_cycles;
-                match AssertUnwindSafe(self._process_tx(
-                    orphan.tx.clone(),
-                    cycles,
-                    None,
-                    calibration::time_limit(cycles),
-                ))
-                .catch_unwind()
-                .await
+                if let Some((result, snapshot)) = self
+                    ._process_tx(
+                        orphan.tx.clone(),
+                        cycles,
+                        None,
+                        calibration::time_limit(cycles),
+                    )
+                    .await
                 {
-                    Ok(Some((result, snapshot))) => match result {
+                    match result {
                         Ok(_) => {
                             self.send_result_to_relayer(TxVerificationResult::Ok {
                                 original_peer: Some(orphan.remote.peer),
@@ -676,15 +676,6 @@ impl TxPoolService {
                             self.handle_rejected_tx(&orphan.tx, Some(orphan.remote.peer), &reject)
                                 .await
                         }
-                    },
-                    Ok(None) => {}
-                    Err(payload) => {
-                        let tx_hash = orphan.tx.hash();
-                        error!(
-                            "orphan transaction verification panicked for {tx_hash}: {}",
-                            crate::verify_mgr::panic_payload_to_string(payload.as_ref())
-                        );
-                        self.send_result_to_relayer(TxVerificationResult::Reject { tx_hash });
                     }
                 }
             }

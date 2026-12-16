@@ -609,6 +609,7 @@ async fn interrupted_relay_and_proposal_verification_releases_without_recording(
         Some(crate::component::recent_reject::RecentReject::build(tmp.path(), 1, 10, -1).unwrap());
     for reject in [
         crate::error::Reject::ExcessiveVerifyTime,
+        crate::error::Reject::VerificationPanic,
         crate::error::Reject::Verification(
             ckb_script::ScriptError::Interrupts.unknown_source().into(),
         ),

@@ -345,7 +345,7 @@ impl TryFrom<Reject> for PoolTransactionReject {
                 Self::ExceededTransactionSizeLimit(format!("{reject}"))
             }
             Reject::Full(..) => Self::Full(format!("{reject}")),
-            Reject::ExcessiveVerifyTime => return Err(reject),
+            Reject::ExcessiveVerifyTime | Reject::VerificationPanic => return Err(reject),
             Reject::Duplicated(_) => Self::Duplicated(format!("{reject}")),
             Reject::Malformed(_, _) => Self::Malformed(format!("{reject}")),
             Reject::DeclaredWrongCycles(..) => Self::DeclaredWrongCycles(format!("{reject}")),

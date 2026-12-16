@@ -16,6 +16,10 @@ fn public_rejection_preserves_pool_full_and_excludes_network_verification_timeou
         PoolTransactionReject::try_from(Reject::ExcessiveVerifyTime),
         Err(Reject::ExcessiveVerifyTime)
     ));
+    assert!(matches!(
+        PoolTransactionReject::try_from(Reject::VerificationPanic),
+        Err(Reject::VerificationPanic)
+    ));
 }
 
 #[test]

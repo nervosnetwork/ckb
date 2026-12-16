@@ -186,6 +186,7 @@ impl RPCError {
             }
             Reject::Full(_) => RPCError::PoolIsFull,
             Reject::ExcessiveVerifyTime => RPCError::PoolRejectedTransactionByVerifyTimeLimit,
+            Reject::VerificationPanic => RPCError::CKBInternalError,
             Reject::Duplicated(_) => RPCError::PoolRejectedDuplicatedTransaction,
             Reject::Malformed(_, _) => RPCError::PoolRejectedMalformedTransaction,
             Reject::DeclaredWrongCycles(..) => RPCError::PoolRejectedMalformedTransaction,

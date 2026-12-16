@@ -50,6 +50,10 @@ pub enum Reject {
     #[error("Transaction verification exceeded the local tx-pool CPU-time limit")]
     ExcessiveVerifyTime,
 
+    /// Transaction verification panicked inside the local node.
+    #[error("Transaction verification encountered an internal panic")]
+    VerificationPanic,
+
     /// Resolve failed
     #[error("Resolve failed {0}")]
     Resolve(OutPointError),
@@ -128,6 +132,7 @@ impl Reject {
             | Reject::ExceededTransactionSizeLimit(..)
             | Reject::PoolPolicy(..) => RelayDisposition::RejectVariant,
             Reject::ExcessiveVerifyTime
+            | Reject::VerificationPanic
             | Reject::ExceededMaximumAncestorsCount
             | Reject::Full(..)
             | Reject::Resolve(_)
@@ -149,12 +154,12 @@ impl Reject {
         !matches!(self, Self::Duplicated(..)) && !self.is_verification_interrupted()
     }
 
-    /// A CPU budget or node interruption stopped verification.
-    /// CPU budget exhaustion and node interruption are retryable; exceeding
-    /// the consensus cycle limit is still an ordinary verification rejection.
+    /// A local resource limit, interruption, or panic stopped verification.
+    /// These failures are retryable; exceeding the consensus cycle limit is
+    /// still an ordinary verification rejection.
     pub fn is_verification_interrupted(&self) -> bool {
         match self {
-            Self::ExcessiveVerifyTime => true,
+            Self::ExcessiveVerifyTime | Self::VerificationPanic => true,
             Self::Verification(error) => {
                 error.kind() == ErrorKind::Internal
                     && error
