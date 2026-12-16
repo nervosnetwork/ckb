@@ -855,6 +855,8 @@ impl IndexerHandle {
 }
 
 const MAX_PREFIX_SEARCH_SIZE: usize = u16::MAX as usize;
+// key bytes after the script: BlockNumber (8) + TxIndex (4) + OutputIndex or CellIndex (4) + CellType (1)
+const MAX_KEY_SUFFIX_SIZE: usize = 17;
 
 // a helper fn to build query options from search parameters, returns prefix, from_key, direction and skip offset
 fn build_query_options(
@@ -887,7 +889,7 @@ fn build_query_options(
                 (
                     [
                         prefix.clone(),
-                        vec![0xff; MAX_PREFIX_SEARCH_SIZE - args_len],
+                        vec![0xff; MAX_PREFIX_SEARCH_SIZE - args_len + MAX_KEY_SUFFIX_SIZE],
                     ]
                     .concat(),
                     Direction::Reverse,
@@ -2142,5 +2144,88 @@ mod tests {
             .unwrap();
         let capacity: u64 = cells_capacity.unwrap().capacity.into();
         assert_eq!(200000000000, capacity);
+    }
+
+    #[test]
+    fn max_args_len_order_rpc() {
+        for args_len in [MAX_PREFIX_SEARCH_SIZE, MAX_PREFIX_SEARCH_SIZE - 1] {
+            let store = new_store("max_args_len_order_rpc");
+            let indexer =
+                Indexer::new(store.clone(), 10, 100, None, CustomFilters::new(None, None));
+            let rpc = IndexerHandle {
+                store,
+                pool: None,
+                request_limit: usize::MAX,
+                timeout_limit: Duration::from_secs(u64::MAX),
+            };
+
+            let lock_script = ScriptBuilder::default()
+                .code_hash(H256(rand::random()))
+                .hash_type(ScriptHashType::Type)
+                .args(Bytes::from(vec![0x11; args_len]))
+                .build();
+            let output = CellOutputBuilder::default()
+                .capacity(capacity_bytes!(1000))
+                .lock(lock_script.clone())
+                .build();
+
+            let cellbase0 = TransactionBuilder::default()
+                .input(CellInput::new_cellbase_input(0))
+                .witness(Script::default().into_witness())
+                .output(output.clone())
+                .output_data(Bytes::default())
+                .build();
+
+            let tx00 = TransactionBuilder::default()
+                .output(output.clone())
+                .output_data(Bytes::default())
+                .output(output)
+                .output_data(Bytes::default())
+                .build();
+
+            let block0 = BlockBuilder::default()
+                .transaction(cellbase0)
+                .transaction(tx00)
+                .header(HeaderBuilder::default().number(0).build())
+                .build();
+
+            indexer.append(&block0).unwrap();
+
+            for mode in [IndexerSearchMode::Prefix, IndexerSearchMode::Exact] {
+                let search_key = || IndexerSearchKey {
+                    script: lock_script.clone().into(),
+                    script_search_mode: Some(mode),
+                    ..Default::default()
+                };
+
+                let get_cells = |order: IndexerOrder| {
+                    rpc.get_cells(search_key(), order, 100.into(), None)
+                        .unwrap()
+                        .objects
+                        .into_iter()
+                        .map(|cell| cell.out_point)
+                        .collect::<Vec<_>>()
+                };
+                let asc = get_cells(IndexerOrder::Asc);
+                let mut desc = get_cells(IndexerOrder::Desc);
+                desc.reverse();
+                assert_eq!(3, asc.len(), "get_cells asc, args len {args_len}");
+                assert_eq!(asc, desc, "get_cells desc, args len {args_len}");
+
+                let get_transactions = |order: IndexerOrder| {
+                    rpc.get_transactions(search_key(), order, 100.into(), None)
+                        .unwrap()
+                        .objects
+                        .into_iter()
+                        .map(|tx| tx.tx_hash())
+                        .collect::<Vec<_>>()
+                };
+                let asc = get_transactions(IndexerOrder::Asc);
+                let mut desc = get_transactions(IndexerOrder::Desc);
+                desc.reverse();
+                assert_eq!(3, asc.len(), "get_transactions asc, args len {args_len}");
+                assert_eq!(asc, desc, "get_transactions desc, args len {args_len}");
+            }
+        }
     }
 }
