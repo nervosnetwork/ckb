@@ -50,6 +50,10 @@ pub enum Reject {
     #[error("Transaction verification exceeded the local tx-pool CPU-time limit")]
     ExcessiveVerifyTime,
 
+    /// Transaction verification panicked inside the local node.
+    #[error("Transaction verification encountered an internal panic")]
+    VerificationPanic,
+
     /// Resolve failed
     #[error("Resolve failed {0}")]
     Resolve(OutPointError),
@@ -126,6 +130,7 @@ impl Reject {
             }
             Reject::LowFeeRate(..)
             | Reject::ExceededTransactionSizeLimit(..)
+            | Reject::VerificationPanic
             | Reject::PoolPolicy(..) => RelayDisposition::RejectVariant,
             Reject::ExcessiveVerifyTime
             | Reject::ExceededMaximumAncestorsCount
@@ -146,7 +151,8 @@ impl Reject {
 
     /// Returns true if the reject should be recorded.
     pub fn should_recorded(&self) -> bool {
-        !matches!(self, Self::Duplicated(..)) && !self.is_verification_interrupted()
+        !matches!(self, Self::Duplicated(..) | Self::VerificationPanic)
+            && !self.is_verification_interrupted()
     }
 
     /// A CPU budget or node interruption stopped verification.
@@ -168,6 +174,7 @@ impl Reject {
             | Self::ExceededTransactionSizeLimit(..)
             | Self::Malformed(..)
             | Self::DeclaredWrongCycles(..)
+            | Self::VerificationPanic
             | Self::PoolPolicy(..)
             | Self::Resolve(..)
             | Self::Expiry(..)
