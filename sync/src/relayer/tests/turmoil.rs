@@ -429,6 +429,16 @@ fn relay_retries_failed_send_at_virtual_timeout() {
         assert_eq!(receiver.try_recv().unwrap().2.as_ref(), &[0]);
         assert!(receiver.try_recv().is_err());
 
+        // The transport has capacity again, but the failed request still waits
+        // for its retry deadline.
+        relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "request must not retry immediately after the queue is drained"
+        );
+
         tokio::time::sleep_until(start + ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE).await;
         relayer
             .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
