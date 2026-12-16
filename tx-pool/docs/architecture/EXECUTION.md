@@ -860,8 +860,15 @@ is logged and startup uses an empty replay set. `PreparedReplay` is the consumed
 result of that preparation, preserving accepted order and sorting/deduplicating
 recovery before the background service starts. Saving uses the captured accepted
 graph to order resolved parents and readers before spenders, across all proposal
-phases. Conditional cycles retain the remaining bodies in causal order. Loading
-preserves that accepted prefix; raw bodies cannot reconstruct every expanded
+phases. Conditional cycles retain the remaining bodies in causal order.
+Saving also checks optional replacement history against the same chain snapshot
+outside the pool lock. A missing cell proves a spend only when its producer
+is recorded on chain. The save follows missing outputs from a pruned producer
+to dependent history using both the raw body and recorded blockers, including
+expanded group members. A live chain output stops propagation. Only optional
+history enters this temporary index. Active recovery stays in the file,
+and a save leaves live history intact for subsequent reorgs. Loading
+preserves the accepted prefix. Raw bodies cannot reconstruct every expanded
 dependency. Recovery bodies and v1 migration use
 [dependency ordering](../../src/dependency_sort.rs), preferring earlier input
 among ready entries and preserving original order for a cyclic cohort. Every

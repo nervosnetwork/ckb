@@ -39,6 +39,7 @@ use ckb_fee_estimator::FeeEstimator;
 use ckb_network::PeerIndex;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
+use ckb_store::ChainStore;
 use ckb_types::{
     core::{
         Cycle, EstimateMode, TransactionView,
@@ -54,6 +55,7 @@ pub(crate) use compute::{ComputePool, LocalStep, LocalTask, PushErrorKind};
 #[cfg(feature = "internal")]
 use std::collections::BTreeSet;
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -1104,27 +1106,15 @@ impl Pool {
         if self.store.is_faulted() {
             return Err(Error::Fault("persistence generation").into());
         }
-        let saved = block_offload(|| {
-            let Captured {
-                owners, snapshot, ..
-            } = self.store.capture_all();
-            if self.store.is_faulted() {
-                return Err(Error::Fault("persistence generation"));
-            }
-            let accepted = Selection::new(&owners, &snapshot, self.config.max_ancestors_count)?
-                .replay_transactions()?;
-            let recovery = owners
-                .iter()
-                .filter(|entry| {
-                    entry.accepted().is_none() && matches!(entry.source, Source::Recovery)
-                })
-                .map(|entry| entry.transaction.as_ref().clone())
-                .collect();
-            Ok(PersistenceSnapshot { accepted, recovery })
-        })?;
+        let captured = block_offload(|| self.store.capture_all());
+        if self.store.is_faulted() {
+            return Err(Error::Fault("persistence generation").into());
+        }
         let base = self.config.persisted_data.clone();
+        let max_ancestors = self.config.max_ancestors_count;
         tokio::task::spawn_blocking(move || {
             let _save_guard = save_guard;
+            let saved = persistence_snapshot(captured, max_ancestors)?;
             write_snapshot(&base, saved)
         })
         .await??;
@@ -1178,4 +1168,70 @@ impl Pool {
         })
         .await
     }
+}
+
+/// Both partitions come from one cut. Drop the owners and chain snapshot
+/// before writing the file. The live pool keeps its history across reorgs.
+fn persistence_snapshot(
+    captured: Captured,
+    max_ancestors: usize,
+) -> Result<PersistenceSnapshot, Error> {
+    let Captured {
+        owners, snapshot, ..
+    } = captured;
+    let accepted = Selection::new(&owners, &snapshot, max_ancestors)?.replay_transactions()?;
+    let recovery = recovery_transactions(owners, &snapshot);
+    Ok(PersistenceSnapshot { accepted, recovery })
+}
+
+/// A confirmed spend invalidates optional history and anything that needs
+/// its unavailable outputs. Active recovery is always replayed.
+fn recovery_transactions(mut owners: Vec<Arc<Entry>>, snapshot: &Snapshot) -> Vec<TransactionView> {
+    owners.retain(|entry| entry.source == Source::Recovery && entry.accepted().is_none());
+
+    // Raw transaction order cannot express expanded dep-group members.
+    // Index their consumers alongside direct inputs and dependencies.
+    let history = owners.iter().filter_map(|entry| match &entry.phase {
+        Phase::Replaced(triggers) => Some((entry.transaction.as_ref(), triggers.keys())),
+        _ => None,
+    });
+    let mut dependents: HashMap<_, Vec<_>> = history
+        .clone()
+        .map(|(tx, _)| (tx.hash_ref(), Vec::new()))
+        .collect();
+    let mut lost = Vec::new();
+    for (tx, keys) in history {
+        let declared = tx
+            .input_pts_iter()
+            .chain(tx.cell_deps_iter().map(|dep| dep.out_point()))
+            .filter(|point| !keys.contains(point));
+        for point in keys.iter().cloned().chain(declared) {
+            if snapshot.have_cell(&point) {
+                continue;
+            }
+            let producer = point.tx_hash();
+            if snapshot.transaction_exists(&producer) {
+                lost.push(tx.hash_ref());
+                break;
+            }
+            // An unknown producer may still arrive after restart.
+            if let Some(children) = dependents.get_mut(&producer) {
+                children.push(tx.hash_ref());
+            }
+        }
+    }
+
+    // Removing each producer once also bounds propagation through shared descendants.
+    while let Some(hash) = lost.pop() {
+        if let Some(children) = dependents.remove(hash) {
+            lost.extend(children);
+        }
+    }
+    owners
+        .iter()
+        .filter(|entry| {
+            entry.preaccepted() || dependents.contains_key(entry.transaction.hash_ref())
+        })
+        .map(|entry| entry.transaction.as_ref().clone())
+        .collect()
 }

@@ -3237,6 +3237,104 @@ async fn saved_replacement_history_reenters_through_verified_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn save_omits_chain_spent_history_without_losing_live_recovery() {
+    use crate::authority::model::RecoveryTriggers;
+    use ckb_store::ChainStore;
+    use ckb_test_chain_utils::{always_success_consensus, create_always_success_out_point};
+    use ckb_types::{core::DepType, packed::CellDep, prelude::*};
+
+    let directory = tempfile::tempdir().unwrap();
+    let configuration = TxPoolConfig {
+        persisted_data: directory.path().join("pool"),
+        ..config()
+    };
+    let (pool, _, _, _) = fixture_with_config(configuration.clone());
+    let (chain, live) = chain_store(Arc::new(always_success_consensus()));
+    let point = create_always_success_out_point();
+    assert!(live.have_cell(&point));
+    assert!(live.transaction_exists(&point.tx_hash()));
+    install_snapshot(&pool.store, Arc::clone(&live), vec![]).unwrap();
+
+    let history = |nonce, input: OutPoint| {
+        let tx = spend(nonce, std::slice::from_ref(&input), &[]);
+        let owner = entry(&pool.store, tx, Source::Recovery);
+        insert(&pool.store, Arc::clone(&owner));
+        let triggers = RecoveryTriggers::BlockedDependencies([input].into());
+        replace(&pool.store, owner, Phase::Replaced(triggers))
+    };
+    let old = history(6404, point.clone());
+    let child = history(6405, OutPoint::new(old.hash(), 0));
+    // The raw body names the group. Only the recovery trigger names the member.
+    let group_reader = |nonce, member| {
+        let group = CellDep::new_builder()
+            .out_point(OutPoint::new(tx(nonce).hash(), 0))
+            .dep_type(DepType::DepGroup)
+            .build();
+        let body = output_tx(nonce)
+            .as_advanced_builder()
+            .cell_dep(group)
+            .build();
+        let reader = entry(&pool.store, body, Source::Recovery);
+        insert(&pool.store, Arc::clone(&reader));
+        replace(
+            &pool.store,
+            reader,
+            Phase::Replaced(RecoveryTriggers::BlockedDependencies([member].into())),
+        )
+    };
+    let reader = group_reader(6407, point.clone());
+    let indirect = group_reader(6408, OutPoint::new(child.hash(), 0));
+    let active = entry(
+        &pool.store,
+        spend(6406, std::slice::from_ref(&point), &[]),
+        Source::Recovery,
+    );
+    insert(&pool.store, Arc::clone(&active));
+
+    within(pool.save()).await.unwrap();
+    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
+    assert_eq!(saved.recovery.len(), 5);
+
+    let write = chain.store().begin_transaction();
+    write.delete_cells(std::iter::once(point.clone())).unwrap();
+    write.commit().unwrap();
+    let spent = Arc::new(Snapshot::new(
+        live.tip_header().clone(),
+        live.total_difficulty().clone(),
+        live.epoch_ext().clone(),
+        chain.store().get_snapshot(),
+        Default::default(),
+        live.cloned_consensus(),
+    ));
+    assert!(!spent.have_cell(&point));
+    assert!(spent.transaction_exists(&point.tx_hash()));
+    install_snapshot(&pool.store, spent, vec![]).unwrap();
+    let expected = vec![active.transaction.as_ref().clone()];
+    // Store iteration can put a reader before its transitive producer.
+    let mut captured = pool.store.capture_all();
+    captured
+        .owners
+        .sort_by_key(|entry| !Arc::ptr_eq(entry, &indirect));
+    let saved = persistence_snapshot(captured, configuration.max_ancestors_count).unwrap();
+    assert_eq!(saved.recovery, expected);
+
+    within(pool.save()).await.unwrap();
+    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
+    assert_eq!(saved.recovery, expected);
+    // The captured cut only governs the file. A detach can still revive history.
+    for owner in [old, child, reader, indirect] {
+        assert!(Arc::ptr_eq(
+            &owner,
+            &pool.store.point(&owner.hash()).1.unwrap()
+        ));
+    }
+    install_snapshot(&pool.store, live, vec![]).unwrap();
+    within(pool.save()).await.unwrap();
+    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
+    assert_eq!(saved.recovery.len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_save_reports_a_disk_write_failure() {
     let directory = tempfile::tempdir().unwrap();
     let configuration = TxPoolConfig {

@@ -78,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evictions use spare space and can re-enter through normal submission.
 - Coalesce adjacent relay invalidations before discarding queued acceptances
   under pressure. Retain still-accepted announcements on reset.
+- Omit replacement history invalidated by confirmed spends from new snapshots,
+  including dependent history reached through recorded dep-group members.
+  Keep live history available for reorgs.
 - Intentionally change the public Rust API: fallible builder construction returns
   the controller and sole verification-result receiver; callbacks receive
   immutable snapshots and the old mutable TxPool export is removed.

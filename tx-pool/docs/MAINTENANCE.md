@@ -325,8 +325,11 @@ After committing v2, the writer removes the superseded v1 migration file.
 The accepted partition retains resolved parent and read-before-spend order across
 save and load, independently of proposal phase. Conditional cycles retain every
 body in causal order for fresh admission. Recovery bodies follow the accepted
-prefix and are ordered by their raw dependencies. Replay verifies every body;
-it does not restore prior acceptance proof or replacement blockers.
+prefix and are ordered by their raw dependencies. Saving leaves active recovery
+intact and omits optional history that lost support to a confirmed spend,
+including transitive consumers identified by recorded dep-group members.
+Replay verifies every body without restoring prior acceptance proofs or
+replacement blockers.
 Back up persisted data before upgrade. Downgrade
 and reverse conversion are unsupported. Invalid v2 input is logged and startup
 continues with an empty replay set; v1 is only considered when v2 is absent.
