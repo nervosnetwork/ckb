@@ -34,10 +34,8 @@ use ckb_verification::{
         VerifyCacheKey,
     },
 };
-use futures_util::FutureExt;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
