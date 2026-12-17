@@ -130,13 +130,20 @@ fn run(seed: u64, events: Vec<Event>) -> Result<Vec<usize>, String> {
                     });
                     relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
                     if let Ok((id, peer, bytes)) = requests.try_recv() {
-                        if early
-                            || state.already_known_tx(&hash)
-                            || id != ctx.protocol_id()
-                            || requests.try_recv().is_ok()
-                        {
+                        let violation = if early {
+                            Some("early retry")
+                        } else if state.already_known_tx(&hash) {
+                            Some("request for known transaction")
+                        } else if id != ctx.protocol_id() {
+                            Some("unexpected protocol")
+                        } else if requests.try_recv().is_ok() {
+                            Some("duplicate request")
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = violation {
                             return Err(std::io::Error::other(format!(
-                                "unexpected request at event {index}"
+                                "{reason} at event {index}"
                             ))
                             .into());
                         }
@@ -195,14 +202,194 @@ fn run(seed: u64, events: Vec<Event>) -> Result<Vec<usize>, String> {
     Ok(destinations.lock().unwrap().clone())
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    version: u8,
+    seed: u64,
+    events: Vec<Event>,
+}
+
+impl Case {
+    fn read(path: &std::path::Path) -> Self {
+        let case: Self = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(case.version, 1, "unsupported Relay fault case");
+        assert!(case.events.len() <= 32);
+        for event in &case.events {
+            match event {
+                Event::Announce(slot) | Event::Disconnect(slot) => assert!(*slot < 3),
+                Event::Poll(ms) => assert!(*ms <= 30_001),
+                _ => {}
+            }
+        }
+        case
+    }
+
+    fn write(&self, path: &std::path::Path) {
+        std::fs::write(path, serde_json::to_vec_pretty(self).unwrap()).unwrap();
+    }
+}
+
+fn signature(error: &str) -> &str {
+    error
+        .split_once(" at event ")
+        .map_or(error, |(reason, _)| reason)
+}
+
+// Try large deletions first. Limit the number of fresh chain fixtures per failure.
+fn reduce(mut events: Vec<Event>, mut reproduces: impl FnMut(&[Event]) -> bool) -> Vec<Event> {
+    let mut budget = 48;
+    let mut width = events.len().div_ceil(2);
+    while width > 0 && budget > 0 {
+        let mut start = 0;
+        while start < events.len() && budget > 0 {
+            let mut candidate = events.clone();
+            candidate.drain(start..(start + width).min(events.len()));
+            budget -= 1;
+            if reproduces(&candidate) {
+                events = candidate;
+            } else {
+                start += width;
+            }
+        }
+        width /= 2;
+    }
+    events
+}
+
+fn exercise(
+    mut case: Case,
+    root: &std::path::Path,
+    mut execute: impl FnMut(u64, &[Event]) -> Result<(), String>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("relay-")
+        .tempdir_in(root)
+        .unwrap()
+        .keep();
+    let original = dir.join("original.json");
+    case.write(&original);
+    eprintln!("Relay seed={} input={}", case.seed, original.display());
+    let Err(error) = execute(case.seed, &case.events) else {
+        std::fs::remove_file(original).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        return Ok(());
+    };
+    std::fs::write(dir.join("failure.txt"), &error).unwrap();
+    let mut reproduces = |events: &[Event]| {
+        execute(case.seed, events).is_err_and(|other| signature(&other) == signature(&error))
+    };
+    if reproduces(&case.events) {
+        let length = case.events.len();
+        case.events = reduce(case.events, &mut reproduces);
+        if case.events.len() < length && reproduces(&case.events) {
+            case.write(&dir.join("reduced.json"));
+        }
+    }
+    Err(format!(
+        "seed={} artifacts={}: {error}",
+        case.seed,
+        dir.display()
+    ))
+}
+
 #[test]
 fn seeded_relay_faults() {
-    for seed in super::super::tentacle_turmoil::simulation_seeds() {
-        let events = generate(seed);
-        let result = run(seed, events.clone())
-            .unwrap_or_else(|error| panic!("seed={seed} {events:?}: {error}"));
-        assert!(!result.is_empty(), "seed={seed}");
+    if let Some(path) = std::env::var_os("CKB_DST_RELAY_CASE") {
+        let case = Case::read(std::path::Path::new(&path));
+        run(case.seed, case.events).unwrap();
+        return;
     }
+    let root = std::env::var_os("CKB_DST_FAILURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    for seed in super::super::tentacle_turmoil::simulation_seeds() {
+        exercise(
+            Case {
+                version: 1,
+                seed,
+                events: generate(seed),
+            },
+            &root,
+            |seed, events| run(seed, events.to_vec()).map(|_| ()),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn reduced_case_preserves_the_original_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let events = vec![
+        Event::Poll(100),
+        Event::Announce(0),
+        Event::DropReply,
+        Event::Disconnect(0),
+    ];
+    let result = exercise(
+        Case {
+            version: 1,
+            seed: 7,
+            events: events.clone(),
+        },
+        root.path(),
+        |_, input| {
+            if input.contains(&Event::Announce(0)) && input.contains(&Event::Disconnect(0)) {
+                Err(format!("missing peer at event {}", input.len()))
+            } else {
+                Err("different error".to_owned())
+            }
+        },
+    );
+    assert!(result.unwrap_err().contains("missing peer"));
+    let dir = root
+        .path()
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(Case::read(&dir.join("original.json")).events, events);
+    let reduced = Case::read(&dir.join("reduced.json"));
+    assert_eq!(
+        reduced.events,
+        vec![Event::Announce(0), Event::Disconnect(0)]
+    );
+    assert_eq!(reduced.seed, 7);
+}
+
+#[test]
+fn intermittent_failure_keeps_only_the_original_case() {
+    let root = tempfile::tempdir().unwrap();
+    let mut first = true;
+    let result = exercise(
+        Case {
+            version: 1,
+            seed: 7,
+            events: generate(7),
+        },
+        root.path(),
+        |_, _| {
+            if std::mem::take(&mut first) {
+                Err("intermittent".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(result.is_err());
+    let dir = root
+        .path()
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(dir.join("original.json").is_file());
+    assert!(!dir.join("reduced.json").exists());
 }
 
 #[test]

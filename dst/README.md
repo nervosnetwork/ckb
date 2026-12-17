@@ -299,3 +299,20 @@ must complete within a bounded number of retries.
 These are application events. This model does not drive all background timers,
 simulate TCP retransmission or check transaction validity. Seeds default to 7
 and 19. Keep the generated input when comparing different dependency versions.
+
+Set `CKB_DST_FAILURE_DIR` to a directory for Relay exploration artifacts.
+The default is the system temporary directory. Each run saves its versioned
+`original.json` before execution and removes it on success. If the run returns
+an error, the driver keeps `failure.txt`, checks reproducibility and tries up
+to 48 event deletions or contiguous chunk deletions. It saves `reduced.json`
+only after a shorter input reproduces the same diagnostic again, ignoring the
+event index. Panics and forced exits leave the original input without reduction.
+
+Replay either file in a fresh process with an absolute path:
+
+```sh
+CKB_DST_RELAY_CASE=/tmp/relay-example/original.json cargo test -p ckb-sync --lib seeded_relay_faults -- --nocapture
+```
+
+This replays input events with the same recovery rule. It does not compare
+every output byte or guarantee a globally minimal reproducer.
