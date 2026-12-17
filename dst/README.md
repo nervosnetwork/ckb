@@ -389,3 +389,12 @@ This reproduces a previously observed delay in the model. It does not identify
 the cause of a particular live stall. The 33-minute watchdog bounds the
 experiment and allows earlier retries. The block recovery budget starts again
 when the retry is sent. Run the corpus with `--nocapture` to see the delay.
+
+Mixed-protocol integration runs the same serialized seed and hold durations in
+two fresh processes. It compares six milestones in order: Sync hold and release,
+the observed chain tip, Relay hold and release, and the final transaction hash
+and learned address. Completion also requires a Ping RTT. Failure artifacts
+contain a mixed `original.json` that the same `CKB_DST_CORPUS` command accepts.
+Worker journals include virtual times for diagnosis. They are excluded from
+the comparison. This is input replay with selected observations, not a replay
+of Tentacle frames, encryption randomness or background thread scheduling.

@@ -634,6 +634,7 @@ fn seeded_sync_faults() {
 enum Regression {
     Relay(Case),
     Sync(SyncCase),
+    Mixed(super::super::tentacle_turmoil::MixedCase),
 }
 
 // Read checked-in JSON files or a sweep artifact with one directory per
@@ -677,6 +678,7 @@ fn replay_regression_corpus() {
         let input = std::fs::read(&path).unwrap();
         match serde_json::from_slice::<Regression>(&input).unwrap() {
             Regression::Sync(case) => case.replay(),
+            Regression::Mixed(case) => case.replay(),
             Regression::Relay(case) => {
                 case.validate();
                 run(case.seed, case.events).unwrap();

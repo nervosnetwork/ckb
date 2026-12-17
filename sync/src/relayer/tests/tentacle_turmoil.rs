@@ -173,7 +173,8 @@ pub(super) fn simulation_seeds() -> Vec<u64> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProtocolDelays {
     sync_ms: u64,
     relay_ms: u64,
@@ -526,12 +527,14 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             _ = ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connected.load(Ordering::Relaxed) >= 4) => {
                 if delays.is_some() {
                     turmoil::hold("leader", "follower");
+                    mixed_stage(format_args!("hold-relay"));
                 }
                 shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.unwrap();
                 if let Some(plan) = delays {
                     tokio::time::sleep(Duration::from_millis(plan.relay_ms)).await;
                     relay_released.store(true, Ordering::Release);
                     turmoil::release("leader", "follower");
+                    mixed_stage(format_args!("release-relay"));
                 }
                 submitted = true;
             }
@@ -588,6 +591,9 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                                 && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())
                         }));
                         assert!(connected, "real protocol sessions were not registered");
+                        if delays.is_some() {
+                            mixed_stage(format_args!("tip {:?}", shared.active_chain().tip_header().hash()));
+                        }
                         chain_ready.send(true).unwrap();
                         synchronized = true;
                     }
@@ -602,6 +608,10 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                     let discovered = advertised.as_ref().is_none_or(|addr| network_controller.addr_info(addr)
                         .is_some_and(|info| info.last_connected_at_ms == 0 && info.flags == (Flags::SYNC | Flags::DISCOVERY | Flags::RELAY).bits()));
                     if discovered && transaction_received && ping_received && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
+                        if let Some(address) = &advertised {
+                            let tx = transaction.as_ref().expect("mixed workload transaction");
+                            mixed_stage(format_args!("received {:?} {address}", tx.hash()));
+                        }
                         finished.send(true).unwrap();
                         break;
                     }
@@ -673,17 +683,100 @@ fn real_tentacle_sync_reorganizes_a_shorter_fork() {
     }
 }
 
+// Keep the milestone in the parent-owned journal even if the worker
+// times out. Only compare causal stages, never scheduler timestamps.
+fn mixed_stage(stage: std::fmt::Arguments<'_>) {
+    super::turmoil::progress(|| format!("{:?} {stage}", turmoil::elapsed()));
+    eprintln!("MIXED {stage}");
+}
+
+const MIXED_INPUT: &str = "CKB_DST_MIXED_WORKER_CASE";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MixedCase {
+    version: u8,
+    seed: u64,
+    delays: ProtocolDelays,
+}
+
+impl MixedCase {
+    fn execute(&self) {
+        assert_eq!(self.version, 1);
+        assert!((1100..=2800).contains(&self.delays.sync_ms));
+        assert!((1200..=3200).contains(&self.delays.relay_ms));
+        run_scenario(self.seed, LinkFault::Mixed(self.delays), false);
+    }
+
+    pub(super) fn replay(&self) {
+        let json = serde_json::to_string(self).unwrap();
+        let run = || {
+            let output = super::turmoil::run_trace_child(
+                "relayer::tests::tentacle_turmoil::seeded_protocol_delays_preserve_discovery_and_relay",
+                MIXED_INPUT, &json, Duration::from_secs(90),
+            ).unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{json}: {stderr}");
+            let trace: Vec<_> = stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("MIXED ").map(str::to_owned))
+                .collect();
+            let stages: Vec<_> = trace
+                .iter()
+                .map(|line| line.split_whitespace().next().unwrap())
+                .collect();
+            assert_eq!(
+                stages,
+                [
+                    "hold-sync",
+                    "release-sync",
+                    "tip",
+                    "hold-relay",
+                    "release-relay",
+                    "received"
+                ],
+                "{json}: {trace:?}"
+            );
+            trace
+        };
+        assert_eq!(run(), run(), "mixed protocol outcomes differed for {json}");
+    }
+}
+
 #[test]
 fn seeded_protocol_delays_preserve_discovery_and_relay() {
     use rand::{Rng, SeedableRng, rngs::StdRng};
+    if let Some(json) = std::env::var_os(MIXED_INPUT) {
+        serde_json::from_str::<MixedCase>(json.to_str().unwrap())
+            .unwrap()
+            .execute();
+        return;
+    }
+    let root = std::env::var_os("CKB_DST_FAILURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root).unwrap();
     for seed in simulation_seeds() {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x5032_5000);
-        let delays = ProtocolDelays {
-            sync_ms: rng.gen_range(1100..=2800),
-            relay_ms: rng.gen_range(1200..=3200),
+        let case = MixedCase {
+            version: 1,
+            seed,
+            delays: ProtocolDelays {
+                sync_ms: rng.gen_range(1100..=2800),
+                relay_ms: rng.gen_range(1200..=3200),
+            },
         };
-        eprintln!("seed={seed} {delays:?}");
-        run_scenario(seed, LinkFault::Mixed(delays), false);
+        let dir = tempfile::Builder::new()
+            .prefix("mixed-")
+            .tempdir_in(&root)
+            .unwrap()
+            .keep();
+        let input = dir.join("original.json");
+        std::fs::write(&input, serde_json::to_vec_pretty(&case).unwrap()).unwrap();
+        eprintln!("seed={seed} input={}", input.display());
+        case.replay();
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }
 
@@ -970,6 +1063,7 @@ fn run_pair(
             turmoil::hold("leader", "follower");
             let held_at = tokio::time::Instant::now();
             let delay = if let Some(plan) = delays {
+                mixed_stage(format_args!("hold-sync"));
                 assert!(
                     !*fault_chain_ready.borrow(),
                     "sync finished before the hold"
@@ -1042,6 +1136,9 @@ fn run_pair(
                 );
             }
             turmoil::release("leader", "follower");
+            if delays.is_some() {
+                mixed_stage(format_args!("release-sync"));
+            }
             Ok(())
         });
     }

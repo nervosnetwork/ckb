@@ -99,7 +99,7 @@ fn replay_now_ns() -> u64 {
 // Parent owns the file so a killed worker cannot lose its last completed write.
 const JOURNAL: &str = "CKB_DST_WORKER_JOURNAL";
 
-fn progress(event: impl FnOnce() -> String) {
+pub(super) fn progress(event: impl FnOnce() -> String) {
     use std::io::Write;
     thread_local! {
         static FILE: Option<std::fs::File> = std::env::var_os(JOURNAL).map(|path| {
@@ -2949,7 +2949,7 @@ fn resume_persisted_node(
 }
 
 // Collect child output in files so a full pipe cannot block the watchdog.
-fn run_trace_child(
+pub(super) fn run_trace_child(
     test_name: &str,
     env_key: &str,
     env_value: &str,
