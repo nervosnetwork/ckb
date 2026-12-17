@@ -115,6 +115,18 @@ fn progress(event: impl FnOnce() -> String) {
     });
 }
 
+fn worker_journal() -> tempfile::NamedTempFile {
+    let root = std::env::var_os("CKB_DST_FAILURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new()
+        .prefix("worker-")
+        .suffix(".log")
+        .tempfile_in(root)
+        .unwrap()
+}
+
 fn preserve_journal(file: tempfile::NamedTempFile) -> String {
     match file.keep() {
         Ok((_, path)) => format!("DST progress: {}", path.display()),
@@ -1800,7 +1812,7 @@ fn two_node_trace_records_protocol_and_tip_events() {
     let path = dir.path().join("trace");
     let mut stdout = tempfile::tempfile().unwrap();
     let mut stderr = tempfile::tempfile().unwrap();
-    let journal = tempfile::NamedTempFile::new().unwrap();
+    let journal = worker_journal();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .env(JOURNAL, journal.path())
         .args([
@@ -1968,7 +1980,7 @@ fn controlled_block_sync_replays_across_processes() {
         };
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
-        let journal = tempfile::NamedTempFile::new().unwrap();
+        let journal = worker_journal();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .env(JOURNAL, journal.path())
             .args([
@@ -2106,7 +2118,7 @@ fn seeded_two_nodes_replay_across_processes() {
                reconnect: bool| {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
-        let journal = tempfile::NamedTempFile::new().unwrap();
+        let journal = worker_journal();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .env(JOURNAL, journal.path())
             .args([
@@ -2947,7 +2959,7 @@ fn run_trace_child(
     use std::process::{Command, Stdio};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
-    let journal = tempfile::NamedTempFile::new().unwrap();
+    let journal = worker_journal();
     let mut child = Command::new(std::env::current_exe()?)
         .env(JOURNAL, journal.path())
         .args(["--exact", test_name, "--nocapture"])

@@ -807,7 +807,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
         use std::io::{Read, Seek};
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
-        let journal = tempfile::NamedTempFile::new().unwrap();
+        let journal = worker_journal();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "relayer::tests::turmoil::replay::recorded_sync_relay_session_replays_in_new_process", "--nocapture"])
             .env(JOURNAL, journal.path())

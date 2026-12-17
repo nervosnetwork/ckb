@@ -316,3 +316,13 @@ CKB_DST_RELAY_CASE=/tmp/relay-example/original.json cargo test -p ckb-sync --lib
 
 This replays input events with the same recovery rule. It does not compare
 every output byte or guarantee a globally minimal reproducer.
+
+### Continuous checks
+
+The P2P simulation workflow runs fast checks, replay and default Relay seeds on relevant pull
+requests. Scheduled and manual runs also explore 32 seeds derived from the
+workflow run number and exercise Tentacle and real services. The controlled
+block queue experiment stays local. Scheduled runs use the default branch.
+On failure, download the workflow artifact for the revision, toolchain and
+available worker journals or Relay cases. Journals contain diagnostic progress,
+not a complete replay case. The workflow retains artifacts for 14 days.

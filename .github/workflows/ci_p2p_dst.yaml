@@ -1,0 +1,65 @@
+name: P2P simulation
+on:
+  pull_request:
+    paths:
+      - 'sync/**'
+      - 'network/**'
+      - 'dst/**'
+      - 'shared/**'
+      - 'util/systemtime/**'
+      - 'Cargo.*'
+      - 'Makefile'
+      - '.github/workflows/ci_p2p_dst.yaml'
+  schedule:
+    - cron: '17 19 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p2p-dst-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  simulation:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUST_BACKTRACE: '1'
+      CKB_DST_FAILURE_DIR: ${{ github.workspace }}/target/dst-failures
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config libclang-dev build-essential
+      - name: Record revision and toolchain
+        run: |
+          mkdir -p "$CKB_DST_FAILURE_DIR"
+          git rev-parse HEAD > "$CKB_DST_FAILURE_DIR/revision.txt"
+          rustc -Vv >> "$CKB_DST_FAILURE_DIR/revision.txt"
+      - name: Check protocol behavior and replay
+        run: make test-dst-p2p-fast test-dst-p2p-replay
+      - name: Check default Relay schedules
+        if: github.event_name == 'pull_request'
+        run: make test-dst-p2p-explore
+      - name: Explore Relay schedules
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        timeout-minutes: 25
+        run: |
+          first=$((GITHUB_RUN_NUMBER * 32))
+          export CKB_DST_SEEDS="$(seq -s, "$first" "$((first + 31))")"
+          echo "$CKB_DST_SEEDS" | tee "$CKB_DST_FAILURE_DIR/seeds.txt"
+          make test-dst-p2p-explore
+      - name: Check Tentacle and real services
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        run: make test-dst-p2p-integration
+      - name: Preserve failed schedules and worker journals
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: p2p-dst-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/dst-failures/
+          retention-days: 14
