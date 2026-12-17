@@ -69,6 +69,43 @@ fn protocol_trace_rejects_multi_process_scenarios() {
     assert!(!path.exists());
 }
 
+#[test]
+fn standalone_runner_rejects_invalid_scenario_arguments() {
+    for (args, expected_error) in [
+        (["not-a-seed", "3", "none", "sync"], "seed must be a u64"),
+        (
+            ["7", "0", "none", "sync"],
+            "height must be between 1 and 100",
+        ),
+        (
+            ["7", "101", "none", "sync"],
+            "height must be between 1 and 100",
+        ),
+        (
+            ["7", "3", "unknown-fault", "sync"],
+            "unknown fault scenario",
+        ),
+        (
+            ["7", "3", "none", "unknown-workload"],
+            "workload must be sync or relay",
+        ),
+    ] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+        process.args(args);
+        let command = format!("ckb-dst {}", args.join(" "));
+        let (status, stdout, stderr) = run_runner(process, &command);
+        assert!(!status.success(), "invalid arguments succeeded: {command}");
+        assert!(
+            stderr.contains(expected_error),
+            "unexpected error for {command}: {stderr}"
+        );
+        assert!(
+            !stdout.contains("follower synchronized"),
+            "invalid scenario reported success: {command}"
+        );
+    }
+}
+
 fn simulation_seeds() -> Vec<u64> {
     match std::env::var("CKB_DST_SEEDS") {
         Ok(seeds) => seeds

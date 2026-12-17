@@ -281,6 +281,32 @@ fn simulation_rpc_handler(
 #[cfg(test)]
 mod rpc_adapter_tests {
     #[test]
+    fn nested_worker_clock_restores_previous_snapshot() {
+        assert_eq!(super::rpc_worker_time(), None);
+        super::with_rpc_worker_time(Some(123), || {
+            assert_eq!(ckb_systemtime::unix_time_as_millis(), 123);
+            super::with_rpc_worker_time(Some(456), || {
+                assert_eq!(ckb_systemtime::unix_time_as_millis(), 456);
+            });
+            assert_eq!(ckb_systemtime::unix_time_as_millis(), 123);
+            let inner_panic = std::panic::catch_unwind(|| {
+                super::with_rpc_worker_time(Some(789), || {
+                    assert_eq!(ckb_systemtime::unix_time_as_millis(), 789);
+                    panic!("exercise nested clock restoration");
+                });
+            });
+            assert!(inner_panic.is_err());
+            assert_eq!(ckb_systemtime::unix_time_as_millis(), 123);
+            super::with_rpc_worker_time(None, || {
+                assert_eq!(ckb_systemtime::unix_time_as_millis(), 123);
+            });
+            assert_eq!(ckb_systemtime::unix_time_as_millis(), 123);
+        });
+        assert_eq!(super::rpc_worker_time(), None);
+        assert!(!ckb_systemtime::simulation_clock_active());
+    }
+
+    #[test]
     fn worker_clock_restores_after_panic() {
         let result = std::panic::catch_unwind(|| {
             super::with_rpc_worker_time(Some(123), || {

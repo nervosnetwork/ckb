@@ -234,8 +234,6 @@ fn test_insert_child_block_with_stored_but_unverified_parent() {
         Arc::new(parent)
     };
 
-    let _logger = ckb_logger_service::init_for_test("info,ckb-chain=debug").expect("init log");
-
     let parent_hash = parent.header().hash();
     let child = Arc::new(block);
     let child_hash = child.header().hash();
@@ -361,8 +359,6 @@ fn test_switch_valid_fork() {
 
 #[test]
 fn test_sync_relay_collaboration() {
-    let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
-
     let (shared, chain) = build_chain(2);
     let sync_shared = Arc::new(shared);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -441,8 +437,6 @@ fn test_sync_relay_collaboration() {
 
 #[test]
 fn test_sync_relay_collaboration2() {
-    let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
-
     let (shared, chain) = build_chain(2);
     let sync_shared = Arc::new(shared);
     let rt = tokio::runtime::Builder::new_current_thread()

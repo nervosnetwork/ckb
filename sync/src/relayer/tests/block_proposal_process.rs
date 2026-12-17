@@ -16,6 +16,70 @@ fn proposal_marked_known_when_pool_queue_is_full() {
     check_proposal_when_pool_unavailable(true);
 }
 
+#[test]
+fn full_pool_preserves_unrequested_proposals_in_mixed_batch() {
+    let (_chain, relayer, _held_pool) = build_chain_with_held_pool();
+    let controller = relayer.shared.shared().tx_pool_controller();
+    let mut count = 0;
+    while controller.notify_txs(Vec::new()).is_ok() {
+        count += 1;
+        assert!(count < 10_000, "queue did not fill");
+    }
+    assert!(count > 0, "queue closed before it filled");
+
+    let requested = ckb_types::core::TransactionBuilder::default().build();
+    let unrequested = ckb_types::core::TransactionBuilder::default()
+        .version(1u32)
+        .build();
+    let requested_id = requested.proposal_short_id();
+    let unrequested_id = unrequested.proposal_short_id();
+    assert_ne!(requested_id, unrequested_id);
+    relayer
+        .shared
+        .state()
+        .insert_inflight_proposals(vec![requested_id.clone()], 0);
+    let message = packed::BlockProposal::new_builder()
+        .transactions(vec![requested.data(), unrequested.data()])
+        .build();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let error = controller
+            .notify_txs_async(Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no available capacity"),
+            "unexpected queue error: {error}"
+        );
+        assert_eq!(
+            BlockProposalProcess::new(message.as_reader(), &relayer)
+                .execute()
+                .await,
+            Status::ok()
+        );
+    });
+
+    assert!(relayer.shared.state().already_known_tx(&requested.hash()));
+    assert!(!relayer.shared.state().already_known_tx(&unrequested.hash()));
+    assert!(
+        !relayer
+            .shared
+            .state()
+            .contains_inflight_proposal(&requested_id)
+    );
+    assert!(
+        !relayer
+            .shared
+            .state()
+            .contains_inflight_proposal(&unrequested_id)
+    );
+}
+
 fn check_proposal_when_pool_unavailable(full: bool) {
     let (_chain, relayer, held_pool) = if full {
         let (chain, relayer, pool) = build_chain_with_held_pool();

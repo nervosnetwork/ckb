@@ -300,6 +300,50 @@ fn tentacle_turmoil_tcp_recovers_after_link_hold() {
     }
 }
 
+#[test]
+fn turmoil_hold_releases_buffered_tcp_data() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (ready, mut connected) = tokio::sync::watch::channel(false);
+    let (delivered, received) = tokio::sync::watch::channel(false);
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .simulation_duration(Duration::from_secs(10))
+        .build();
+
+    sim.host("listener", move || {
+        let ready = ready.clone();
+        let delivered = delivered.clone();
+        async move {
+            let listener = turmoil::net::TcpListener::bind("0.0.0.0:7896").await?;
+            let (mut socket, _) = listener.accept().await?;
+            ready.send(true)?;
+            let mut buf = [0u8; 2];
+            socket.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"ab");
+            delivered.send(true)?;
+            socket.write_all(b"c").await?;
+            Ok(())
+        }
+    });
+    sim.client("dialer", async move {
+        let mut socket = turmoil::net::TcpStream::connect(("listener", 7896)).await?;
+        connected.changed().await?;
+        turmoil::hold("listener", "dialer");
+        socket.write_all(b"a").await?;
+        socket.write_all(b"b").await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!*received.borrow(), "held data arrived before release");
+        turmoil::release("listener", "dialer");
+        let mut reply = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut reply)).await??;
+        assert_eq!(&reply, b"c");
+        assert!(*received.borrow(), "listener did not observe the held data");
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
 // Turmoil drops a partitioned TCP segment without retransmitting it. Keep this
 // transport limitation explicit so tests do not treat it as a CKB failure.
 #[test]

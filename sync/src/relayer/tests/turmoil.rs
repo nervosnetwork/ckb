@@ -609,6 +609,13 @@ fn check_relay_when_pool_unavailable(full: bool) {
         // request; it does not automatically restore the lost request.
         relayer.shared().state().remove_from_known_txs(&hash);
         relayer
+            .notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "clearing the known marker alone must not create a request"
+        );
+        relayer
             .received(Arc::clone(&protocol), peer, announcement)
             .await;
         tokio::time::sleep(Duration::from_millis(100)).await;

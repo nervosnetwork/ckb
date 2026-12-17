@@ -28,6 +28,10 @@ timer firings, exact expected output bytes and transaction acceptance. Replay dr
 and Relay handlers with the simulated protocol context, checks timer order,
 output bytes and final transaction state, and rejects an altered timer or output,
 a missing connection, or a timer omitted during a recorded event-loop idle interval.
+Focused negative tests also reject a modified accepted transaction hash, a
+modified failed-send payload, duplicate peer connections, non-monotonic event
+times, and traces truncated before transaction acceptance. These checks validate
+the replay oracle and do not establish that tx-pool verification succeeded.
 Version 2 records when the loop becomes ready to wait: callbacks and writes may
 cross a timer deadline while the loop is busy, so their duration is not treated as
 an idle interval. Version 1 remains readable but cannot validate timer omissions

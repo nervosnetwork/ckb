@@ -394,6 +394,100 @@ fn replay_rejects_a_missing_ready_marker() {
 }
 
 #[test]
+fn replay_rejects_a_mismatched_accepted_transaction() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    let tx_hash = case
+        .actions
+        .iter_mut()
+        .find_map(|action| match action {
+            ReplayAction::Accepted { tx_hash, .. } => Some(tx_hash),
+            _ => None,
+        })
+        .expect("recorded acceptance");
+    tx_hash[0] ^= 1;
+
+    let error = replay_case(case).expect_err("wrong transaction hash must fail replay");
+    assert!(
+        error.contains("transaction acceptance differs from recording"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_rejects_nonmonotonic_events_before_running_simulation() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    assert!(case.actions.len() > 1);
+    let last = case.actions.len() - 1;
+    case.actions.swap(0, last);
+
+    let error = replay_case(case).expect_err("events must be chronological");
+    assert!(
+        error.contains("replay times are not monotonic"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_rejects_duplicate_connection_for_same_peer() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    assert!(matches!(case.actions[0], ReplayAction::Connected { .. }));
+    case.actions.insert(1, case.actions[0].clone());
+
+    let error = replay_case(case).expect_err("a peer must not connect twice without disconnecting");
+    assert!(
+        error.contains("invalid replay action order"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_rejects_a_mismatched_failed_send() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-failed-send-seed7.json"))
+            .expect("valid pinned replay case");
+    let bytes = case
+        .actions
+        .iter_mut()
+        .find_map(|action| match action {
+            ReplayAction::FailedSend { bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .expect("recorded failed send");
+    bytes[0] ^= 1;
+
+    let error = replay_case(case).expect_err("a modified failed send must fail replay");
+    assert!(
+        error.contains("failed send differs from recording"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn replay_rejects_trace_truncated_before_transaction_acceptance() {
+    let mut case: ReplayCase =
+        serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
+            .expect("valid pinned replay case");
+    let acceptance = case
+        .actions
+        .iter()
+        .position(|action| matches!(action, ReplayAction::Accepted { .. }))
+        .expect("recorded acceptance");
+    case.actions.truncate(acceptance);
+
+    let error = replay_case(case).expect_err("a truncated trace must not report success");
+    assert!(
+        error.contains("replay ended with incomplete or unexpected state"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn replay_rejects_an_input_disguised_as_nested() {
     let case: ReplayCase =
         serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
@@ -440,33 +534,18 @@ fn replay_rejects_an_input_disguised_as_nested() {
 
 #[test]
 fn replay_rejects_a_mismatched_nested_announcement() {
-    let case: ReplayCase =
+    let mut case: ReplayCase =
         serde_json::from_slice(include_bytes!("fixtures/sync-relay-failed-send-seed7.json"))
             .expect("valid pinned replay case");
-    let mut case = with_ready_markers(case);
-    let index = case
+    let bytes = case
         .actions
-        .iter()
-        .position(|action| matches!(action, ReplayAction::Incoming { peer: 1, .. }))
-        .unwrap();
-    case.actions.remove(index - 1);
-    if let ReplayAction::Incoming {
-        at_ns,
-        protocol,
-        peer,
-        mut bytes,
-    } = case.actions[index - 1].clone()
-    {
-        bytes[0] ^= 1;
-        case.actions[index - 1] = ReplayAction::NestedIncoming {
-            at_ns,
-            protocol,
-            peer,
-            bytes,
-        };
-    } else {
-        panic!("expected nested announcement");
-    }
+        .iter_mut()
+        .find_map(|action| match action {
+            ReplayAction::NestedIncoming { peer: 1, bytes, .. } => Some(bytes),
+            _ => None,
+        })
+        .expect("recorded nested announcement");
+    bytes[0] ^= 1;
     let error = replay_case(case).expect_err("nested announcement must match the original");
     assert!(
         error.contains("invalid nested input"),
