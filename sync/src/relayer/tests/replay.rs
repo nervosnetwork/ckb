@@ -181,7 +181,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         ..
                     } if !accepted && !connected.contains(&PeerIndex::from(recorded_peer)) => {
                         let peer = PeerIndex::from(recorded_peer);
-                        sync_context.add_peer(simulated_peer(peer));
+                        register_session(&sync_context, &relay_context, peer, &version);
                         sync.connected(Arc::clone(&sync_protocol), peer, &version)
                             .await;
                         relayer
@@ -294,7 +294,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                             .disconnected(Arc::clone(&relay_protocol), peer)
                             .await;
                         sync.disconnected(Arc::clone(&sync_protocol), peer).await;
-                        sync_context.remove_peer(peer);
+                        unregister_session(&sync_context, &relay_context, peer);
                         connected.remove(&peer);
                     }
                     _ => return Err(std::io::Error::other(format!("action {index}: invalid replay action order"))),

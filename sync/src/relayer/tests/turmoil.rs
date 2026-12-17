@@ -312,6 +312,42 @@ fn simulated_peer(peer: PeerIndex) -> ckb_network::Peer {
     )
 }
 
+fn register_session(
+    sync: &MockProtocolContext,
+    relay: &MockProtocolContext,
+    peer: PeerIndex,
+    version: &str,
+) {
+    let mut info = simulated_peer(peer);
+    for protocol in [SupportProtocols::Sync, SupportProtocols::RelayV3] {
+        info.protocols
+            .insert(protocol.protocol_id(), version.to_owned());
+    }
+    sync.add_peer(info.clone());
+    relay.add_peer(info);
+}
+
+fn unregister_session(sync: &MockProtocolContext, relay: &MockProtocolContext, peer: PeerIndex) {
+    sync.remove_peer(peer);
+    relay.remove_peer(peer);
+}
+
+#[test]
+fn session_is_visible_to_both_protocols_until_disconnect() {
+    let sync = MockProtocolContext::new(SupportProtocols::Sync);
+    let relay = MockProtocolContext::new(SupportProtocols::RelayV3);
+    let peer = PeerIndex::from(1);
+    register_session(&sync, &relay, peer, "3");
+    assert_eq!(sync.connected_peers(), vec![peer]);
+    assert_eq!(relay.full_relay_connected_peers(), vec![peer]);
+    for context in [&sync, &relay] {
+        assert_eq!(context.get_peer(peer).unwrap().protocols.len(), 2);
+    }
+    unregister_session(&sync, &relay, peer);
+    assert!(sync.connected_peers().is_empty());
+    assert!(relay.full_relay_connected_peers().is_empty());
+}
+
 #[test]
 fn simulated_context_reports_closed_outbound_queue() {
     let (outbound, receiver) = tokio::sync::mpsc::channel(1);
@@ -404,7 +440,7 @@ fn relay_retries_failed_send_at_virtual_timeout() {
         relayer.shared().state().use_simulation_clock();
         assert!(!relayer.shared().active_chain().is_initial_block_download());
         for peer in [first, second, third] {
-            sync_context.add_peer(simulated_peer(peer));
+            register_session(&sync_context, &context, peer, "3");
             sync.connected(Arc::clone(&sync_context) as _, peer, "3")
                 .await;
             relayer.connected(Arc::clone(&protocol), peer, "3").await;
@@ -681,7 +717,7 @@ fn relay_ignores_late_response_from_previous_request_peer() {
     sim.client("relay", async move {
         relayer.shared().state().use_simulation_clock();
         for peer in [first, second] {
-            sync_context.add_peer(simulated_peer(peer));
+            register_session(&sync_context, &context, peer, "3");
             sync.connected(Arc::clone(&sync_context) as _, peer, "3")
                 .await;
             relayer.connected(Arc::clone(&protocol), peer, "3").await;
@@ -845,7 +881,7 @@ fn relay_retries_only_the_missing_transaction_from_a_partial_batch() {
     sim.client("relay", async move {
         relayer.shared().state().use_simulation_clock();
         for peer in [first, second] {
-            sync_context.add_peer(simulated_peer(peer));
+            register_session(&sync_context, &context, peer, "3");
             sync.connected(Arc::clone(&sync_context) as _, peer, "3")
                 .await;
             relayer.connected(Arc::clone(&protocol), peer, "3").await;
@@ -1372,16 +1408,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     let relay_protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&relay_context) as _;
     let mut peer = PeerIndex::from(0);
     let mut session_connected = true;
-    let mut sync_peer = simulated_peer(peer);
-    sync_peer
-        .protocols
-        .insert(SupportProtocols::Sync.protocol_id(), "3".to_owned());
-    sync_context.add_peer(sync_peer);
-    let mut relay_peer = simulated_peer(peer);
-    relay_peer
-        .protocols
-        .insert(SupportProtocols::RelayV3.protocol_id(), "3".to_owned());
-    relay_context.add_peer(relay_peer);
+    register_session(&sync_context, &relay_context, peer, "3");
     sync.init(Arc::clone(&sync_protocol)).await;
     if !controlled_blocks || controlled_tx_pool {
         relay.init(Arc::clone(&relay_protocol)).await;
@@ -1423,8 +1450,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         record(&|| format!("session-disconnected peer={}", peer.value()));
                         relay.disconnected(Arc::clone(&relay_protocol), peer).await;
                         sync.disconnected(Arc::clone(&sync_protocol), peer).await;
-                        sync_context.remove_peer(peer);
-                        relay_context.remove_peer(peer);
+                        unregister_session(&sync_context, &relay_context, peer);
                         session_connected = false;
                     }
                     Some(SimulatedSessionEvent::Reconnect) if !session_connected => {
@@ -1435,12 +1461,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         connection = Some(FramedConnection::new(socket));
                         record(&|| "transport-reconnected".into());
                         peer = PeerIndex::from(1);
-                        let mut sync_peer = simulated_peer(peer);
-                        sync_peer.protocols.insert(SupportProtocols::Sync.protocol_id(), "3".into());
-                        sync_context.add_peer(sync_peer);
-                        let mut relay_peer = simulated_peer(peer);
-                        relay_peer.protocols.insert(SupportProtocols::RelayV3.protocol_id(), "3".into());
-                        relay_context.add_peer(relay_peer);
+                        register_session(&sync_context, &relay_context, peer, "3");
                         record(&|| format!("session-reconnected peer={}", peer.value()));
                         sync.connected(Arc::clone(&sync_protocol), peer, "3").await;
                         relay.connected(Arc::clone(&relay_protocol), peer, "3").await;
@@ -1643,7 +1664,10 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         record(&|| "disconnected".into());
         relay.disconnected(relay_protocol, peer).await;
         sync.disconnected(sync_protocol, peer).await;
+        unregister_session(&sync_context, &relay_context, peer);
     }
+    assert!(sync_context.connected_peers().is_empty());
+    assert!(relay_context.connected_peers().is_empty());
     assert!(!shared.state().peers().state.contains_key(&peer));
     if controlled_blocks && result.is_ok() && observe_tip {
         assert_eq!(
@@ -3022,25 +3046,25 @@ fn run_relay_with_recording(
         });
         let mut peer = PeerIndex::from(0);
         assert!(!relayer.shared().active_chain().is_initial_block_download());
-        sync_context.add_peer(simulated_peer(peer));
+        register_session(&sync_context, &context, peer, "3");
         record_replay_action(&receiver_script, || ReplayAction::Connected { at_ns: replay_now_ns(), peer: peer.value(), version: "3".into() });
         sync.connected(Arc::clone(&sync_context) as _, peer, "3").await;
         relayer.connected(Arc::clone(&protocol), peer, "3").await;
         if disconnect_first {
             let second = PeerIndex::from(1);
-            sync_context.add_peer(simulated_peer(second));
+            register_session(&sync_context, &context, second, "3");
             record_replay_action(&receiver_script, || ReplayAction::Connected { at_ns: replay_now_ns(), peer: second.value(), version: "3".into() });
             sync.connected(Arc::clone(&sync_context) as _, second, "3").await;
             relayer.connected(Arc::clone(&protocol), second, "3").await;
             record_replay_action(&receiver_script, || ReplayAction::Disconnected { at_ns: replay_now_ns(), peer: peer.value() });
             relayer.disconnected(Arc::clone(&protocol), peer).await;
             sync.disconnected(Arc::clone(&sync_context) as _, peer).await;
-            sync_context.remove_peer(peer);
+            unregister_session(&sync_context, &context, peer);
             peer = second;
         }
         if fail_first_send {
             let second = PeerIndex::from(1);
-            sync_context.add_peer(simulated_peer(second));
+            register_session(&sync_context, &context, second, "3");
             record_replay_action(&receiver_script, || ReplayAction::Connected { at_ns: replay_now_ns(), peer: second.value(), version: "3".into() });
             sync.connected(Arc::clone(&sync_context) as _, second, "3").await;
             relayer.connected(Arc::clone(&protocol), second, "3").await;
@@ -3137,11 +3161,13 @@ fn run_relay_with_recording(
         record_replay_action(&receiver_script, || ReplayAction::Disconnected { at_ns: replay_now_ns(), peer: peer.value() });
         relayer.disconnected(Arc::clone(&protocol), peer).await;
         sync.disconnected(Arc::clone(&sync_context) as _, peer).await;
+        unregister_session(&sync_context, &context, peer);
         if fail_first_send {
             let first = PeerIndex::from(0);
             record_replay_action(&receiver_script, || ReplayAction::Disconnected { at_ns: replay_now_ns(), peer: first.value() });
             relayer.disconnected(Arc::clone(&protocol), first).await;
             sync.disconnected(Arc::clone(&sync_context) as _, first).await;
+            unregister_session(&sync_context, &context, first);
         }
         receiver_trace
             .lock()
@@ -3444,7 +3470,9 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             SupportProtocols::Sync,
             outbound,
         ));
-        context.add_peer(simulated_peer(peer));
+        let mut info = simulated_peer(peer);
+        info.protocols.insert(context.protocol_id(), "3".into());
+        context.add_peer(info);
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         sync.connected(Arc::clone(&protocol), peer, "3").await;
         relayer
@@ -3605,7 +3633,9 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             SupportProtocols::Sync,
             outbound,
         ));
-        context.add_peer(simulated_peer(peer));
+        let mut info = simulated_peer(peer);
+        info.protocols.insert(context.protocol_id(), "3".into());
+        context.add_peer(info);
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         follower.init(Arc::clone(&protocol)).await;
         let sync_interval = context
