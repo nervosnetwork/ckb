@@ -16,7 +16,7 @@ use ckb_types::{
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -173,7 +173,15 @@ pub(super) fn simulation_seeds() -> Vec<u64> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProtocolDelays {
+    sync_ms: u64,
+    relay_ms: u64,
+}
+
 struct NodeConfig {
+    delays: Option<ProtocolDelays>,
+    relay_released: Arc<AtomicBool>,
     consensus: ckb_chain_spec::consensus::Consensus,
     blocks: Vec<BlockView>,
     target_tip: packed::Byte32,
@@ -206,6 +214,8 @@ struct NodeConfig {
 
 async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Result<()> {
     let NodeConfig {
+        delays,
+        relay_released,
         consensus,
         blocks,
         target_tip,
@@ -308,6 +318,23 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         })
         .unwrap(),
     );
+    let advertised = delays.map(|_| {
+        let mut addr: ckb_network::multiaddr::Multiaddr = "/ip4/8.8.8.8/tcp/8114".parse().unwrap();
+        let id = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([5; 32])
+            .unwrap()
+            .peer_id();
+        addr.push(ckb_network::multiaddr::Protocol::P2P(
+            std::borrow::Cow::Owned(id.as_bytes().to_vec()),
+        ));
+        if leader {
+            ckb_network::simulation::seed_discovery_address(
+                &state,
+                addr.clone(),
+                Flags::SYNC | Flags::DISCOVERY | Flags::RELAY,
+            );
+        }
+        addr
+    });
     let mut dial_receiver = auto_dial
         .as_ref()
         .map(|_| ckb_network::simulation::dial_requests(&state));
@@ -381,7 +408,11 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         TransportType::Tcp,
     );
     let (network_controller, control, service_task) = network.start_simulation();
-    pack.take_tx_pool_builder().start(network_controller);
+    if !leader && let Some(addr) = &advertised {
+        assert!(network_controller.addr_info(addr).is_none());
+    }
+    pack.take_tx_pool_builder()
+        .start(network_controller.clone());
     if leader {
         ckb_block_filter::filter::BlockFilter::new(shared.shared().clone())
             .start_simulation()
@@ -493,7 +524,15 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                 incoming = None;
             }
             _ = ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connected.load(Ordering::Relaxed) >= 4) => {
+                if delays.is_some() {
+                    turmoil::hold("leader", "follower");
+                }
                 shared.shared().tx_pool_controller().notify_txs_async(vec![transaction.clone().unwrap()]).await.unwrap();
+                if let Some(plan) = delays {
+                    tokio::time::sleep(Duration::from_millis(plan.relay_ms)).await;
+                    relay_released.store(true, Ordering::Release);
+                    turmoil::release("leader", "follower");
+                }
                 submitted = true;
             }
             _ = poll.tick() => {
@@ -556,8 +595,13 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                         !shared.shared().tx_pool_controller()
                             .fetch_txs_with_cycles(std::collections::HashSet::from([tx.hash()])).await.unwrap().is_empty()
                     } else { true };
+                    if transaction_received {
+                        assert!(relay_released.load(Ordering::Acquire), "transaction arrived before link release");
+                    }
                     let ping_received = state.with_peer_registry(|registry| registry.peers().values().any(|peer| peer.ping_rtt.is_some()));
-                    if transaction_received && ping_received && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
+                    let discovered = advertised.as_ref().is_none_or(|addr| network_controller.addr_info(addr)
+                        .is_some_and(|info| info.last_connected_at_ms == 0 && info.flags == (Flags::SYNC | Flags::DISCOVERY | Flags::RELAY).bits()));
+                    if discovered && transaction_received && ping_received && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
                         finished.send(true).unwrap();
                         break;
                     }
@@ -629,8 +673,23 @@ fn real_tentacle_sync_reorganizes_a_shorter_fork() {
     }
 }
 
+#[test]
+fn seeded_protocol_delays_preserve_discovery_and_relay() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    for seed in simulation_seeds() {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x5032_5000);
+        let delays = ProtocolDelays {
+            sync_ms: rng.gen_range(1100..=2800),
+            relay_ms: rng.gen_range(1200..=3200),
+        };
+        eprintln!("seed={seed} {delays:?}");
+        run_scenario(seed, LinkFault::Mixed(delays), false);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkFault {
+    Mixed(ProtocolDelays),
     None,
     HoldAfterConnect,
     HoldBlocks,
@@ -784,7 +843,14 @@ fn run_pair(
         ));
         addr
     });
+    let delays = match fault {
+        LinkFault::Mixed(plan) => Some(plan),
+        _ => None,
+    };
+    let relay_released = Arc::new(AtomicBool::new(delays.is_none()));
     let leader = NodeConfig {
+        delays,
+        relay_released: Arc::clone(&relay_released),
         consensus: consensus.clone(),
         blocks,
         target_tip: target_tip.clone(),
@@ -821,6 +887,8 @@ fn run_pair(
     };
     let fault_target_tip = target_tip.clone();
     let follower = NodeConfig {
+        delays,
+        relay_released,
         consensus,
         blocks: follower_blocks,
         target_tip,
@@ -901,7 +969,13 @@ fn run_pair(
             }
             turmoil::hold("leader", "follower");
             let held_at = tokio::time::Instant::now();
-            let delay = if inflight.is_some() {
+            let delay = if let Some(plan) = delays {
+                assert!(
+                    !*fault_chain_ready.borrow(),
+                    "sync finished before the hold"
+                );
+                Duration::from_millis(plan.sync_ms)
+            } else if inflight.is_some() {
                 Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT + 2_000)
             } else {
                 Duration::from_secs(2)
@@ -911,6 +985,12 @@ fn run_pair(
                 !*fault_observer.borrow(),
                 "scenario finished while the link was held"
             );
+            if delays.is_some() {
+                assert!(
+                    !*fault_chain_ready.borrow(),
+                    "sync finished during the hold"
+                );
+            }
             if fault == LinkFault::PingTimeout {
                 tokio::time::timeout(Duration::from_secs(12), fault_observer.changed()).await??;
                 assert!(

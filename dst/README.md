@@ -341,3 +341,10 @@ interval, simulated transport delay and polling. Chain validation also has
 a separate wall-clock guard. The driver delays headers and block responses
 and may drop one SendBlock. Only the healthy peer uses the simulated TCP link.
 This does not exercise loss of the healthy peer's only header reply.
+
+The integration test `seeded_protocol_delays_preserve_discovery_and_relay`
+holds the real Tentacle link over Turmoil after protocol negotiation and
+again during transaction submission. It checks the follower's tip, pool
+contents after release, Ping RTT and a Discovery address initially known
+only to the source. Seeds choose the two hold durations. This is a behavioral
+check and does not require identical handshake bytes or task schedules.

@@ -11,6 +11,11 @@ use crate::{
 use tokio::sync::mpsc;
 use turmoil::net::{TcpListener, TcpStream};
 
+/// Seed a simulated source with a known outbound address for Discovery.
+pub fn seed_discovery_address(state: &NetworkState, address: Multiaddr, flags: crate::Flags) {
+    state.with_peer_store_mut(|store| store.add_outbound_addr(address, flags));
+}
+
 /// Route the node's outgoing peer-service decisions to a simulated host.
 pub fn dial_requests(state: &NetworkState) -> mpsc::UnboundedReceiver<(Multiaddr, TargetProtocol)> {
     let (sender, receiver) = mpsc::unbounded_channel();
