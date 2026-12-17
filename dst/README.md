@@ -283,3 +283,19 @@ After synchronization a separate simulated client queries the follower's
 checks the synchronized tip, deployment tip and connected peer list. It uses the production
 TCP RPC framing and handler. The separate `mine-http` and `mine-websocket`
 scenarios exercise the production HTTP and WebSocket routes.
+
+### Seeded Relay exploration
+
+Run `CKB_DST_SEEDS=0,1,2,3 make test-dst-p2p-explore` to exercise a single
+transaction across three logical peers. Each reconnect creates a new session.
+The driver invokes the real Sync/Relay connection handlers, injects announcements,
+advances virtual time between explicit Relay polls, and drops or delivers queued
+replies. It checks session registration, request ownership, retry spacing and
+Relay queue state after transitions. Requests to closed sessions receive no
+reply. The driver discards outstanding replies at the end of the fault window
+and introduces a fresh announcing peer if the hash is still unknown. Recovery
+must complete within a bounded number of retries.
+
+These are application events. This model does not drive all background timers,
+simulate TCP retransmission or check transaction validity. Seeds default to 7
+and 19. Keep the generated input when comparing different dependency versions.

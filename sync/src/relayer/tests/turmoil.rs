@@ -133,6 +133,9 @@ fn record_replay_action(
     }
 }
 
+#[path = "explore.rs"]
+mod explore;
+
 #[path = "replay.rs"]
 mod replay;
 

@@ -21,6 +21,7 @@ GRCOV_EXCL_LINE = \s*(((log|ckg_logger)::)?(trace|debug|info|warn|error)|(debug_
 
 ##@ Testing
 DST_SYNC := relayer::tests::turmoil::
+DST_EXPLORE := explore::
 DST_REPLAY := replay:: seeded_two_nodes_replay_across_processes sync_and_relay_node_replays_across_processes relay_simulation_replays_across_processes sync_simulation_replays_across_processes
 DST_SERVICE := two_node_trace_ two_simulated_nodes_ simulated_node_persists_ simulated_node_cleans_ sync_and_relay_complete_ sync_recovers_ sync_retries_lost_
 DST_EXPERIMENT := controlled_block_sync_replays_across_processes
@@ -31,6 +32,11 @@ test-dst-p2p: ## Run all P2P simulation layers sequentially
 	$(MAKE) test-dst-p2p-replay
 	$(MAKE) test-dst-p2p-integration
 	$(MAKE) test-dst-p2p-experimental
+	$(MAKE) test-dst-p2p-explore
+
+.PHONY: test-dst-p2p-explore
+test-dst-p2p-explore: ## Generate seeded Relay faults and check recovery
+	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPLORE) -- --test-threads=1
 
 test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
 	cargo test -p ckb-systemtime --features simulation --lib simulation_tests:: -- --test-threads=1
@@ -44,7 +50,7 @@ test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
 	cargo test -p ckb-network --features turmoil-transport --lib peer_registry::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib services::outbound_peer::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib simulated_seed_repeats_address_selection -- --test-threads=1
-	cargo test -p ckb-sync --lib $(DST_SYNC) -- --test-threads=1 $(foreach t,$(DST_REPLAY) $(DST_SERVICE) $(DST_EXPERIMENT),--skip $(DST_SYNC)$(t))
+	cargo test -p ckb-sync --lib $(DST_SYNC) -- --test-threads=1 $(foreach t,$(DST_EXPLORE) $(DST_REPLAY) $(DST_SERVICE) $(DST_EXPERIMENT),--skip $(DST_SYNC)$(t))
 	cargo test -p ckb-sync --features simulation --test simulation_api
 	cargo test -p ckb-dst --test runner standalone_runner_rejects_invalid_scenario_arguments
 

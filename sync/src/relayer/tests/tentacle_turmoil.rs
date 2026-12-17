@@ -154,7 +154,7 @@ impl ckb_network::CKBProtocolHandler for ObservedTimeProtocol {
     }
 }
 
-fn simulation_seeds() -> Vec<u64> {
+pub(super) fn simulation_seeds() -> Vec<u64> {
     match std::env::var("CKB_DST_SEEDS") {
         Ok(seeds) => {
             let parsed: Vec<_> = seeds
