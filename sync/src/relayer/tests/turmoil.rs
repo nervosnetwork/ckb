@@ -3488,15 +3488,42 @@ fn sync_retries_lost_block_after_virtual_timeout() {
     run_sync(false, true);
 }
 
+const SYNC_BLOCKS: u64 = 3;
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SyncFaults {
+    lost_header_requests: usize,
+    header_delay_ms: u64,
+    lost_block: Option<u64>,
+    block_delay_ms: u64,
+}
+
 fn run_sync(hold_headers: bool, drop_block: bool) {
+    let seed = std::env::var("CKB_TURMOIL_SYNC_REPLAY")
+        .map(|value| value.parse().expect("integer replay seed"))
+        .unwrap_or(7);
+    run_sync_schedule(
+        seed,
+        SyncFaults {
+            header_delay_ms: if hold_headers { 250 } else { 0 },
+            lost_block: drop_block.then_some(1),
+            ..Default::default()
+        },
+    );
+}
+
+fn run_sync_schedule(seed: u64, faults: SyncFaults) {
+    let hold_headers = faults.header_delay_ms > 0;
+    let drop_block = faults.lost_block.is_some();
+    progress(|| format!("seed={seed} {faults:?}"));
     use crate::synchronizer::Synchronizer;
     use ckb_chain::ChainServiceScope;
     use ckb_shared::SharedBuilder;
     use ckb_store::ChainStore;
     use ckb_verification_traits::Switch;
 
-    const BLOCKS: u64 = 3;
-    progress(|| format!("building chain hold={hold_headers} drop={drop_block}"));
+    const BLOCKS: u64 = SYNC_BLOCKS;
     let (source_chain, relayer, _) = build_chain(0);
     crate::tests::util::generate_blocks(
         relayer.shared().shared(),
@@ -3587,9 +3614,6 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         )
         .build()
         .as_bytes();
-    let seed = std::env::var("CKB_TURMOIL_SYNC_REPLAY")
-        .map(|value| value.parse().expect("integer replay seed"))
-        .unwrap_or(7);
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .simulation_duration(Duration::from_secs(65))
@@ -3642,9 +3666,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             SupportProtocols::Sync,
             outbound,
         ));
-        let mut info = simulated_peer(peer);
-        info.protocols.insert(context.protocol_id(), "3".into());
-        context.add_peer(info);
+        register_session(&context, &relay_context, peer, "3");
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         sync.connected(Arc::clone(&protocol), peer, "3").await;
         relayer
@@ -3656,6 +3678,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         let writer_trace = Arc::clone(&leader_trace);
         let writer_task = tokio::spawn(async move {
             let mut dropped = false;
+            let mut block_index = 0;
             for index in 0..(BLOCKS + 2 + u64::from(drop_block)) {
                 let (protocol_id, destination, bytes) =
                     outgoing.recv().await.expect("outbound message");
@@ -3668,9 +3691,13 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                     if matches!(
                         message.to_enum(),
                         packed::SyncMessageUnionReader::SendBlock(_)
-                    ) && drop_block
-                        && !dropped
-                    {
+                    ) {
+                        block_index += 1;
+                        if faults.block_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(faults.block_delay_ms)).await;
+                        }
+                    }
+                    if !dropped && faults.lost_block == Some(block_index) {
                         dropped = true;
                         progress(|| format!("{} block dropped", replay_now_ns()));
                         writer_trace
@@ -3682,7 +3709,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                 }
                 write_frame(&mut writer, protocol_id, &bytes).await?;
                 if index == 0 && hold_headers {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(faults.header_delay_ms)).await;
                     turmoil::release("sync", "peer");
                 }
             }
@@ -3818,9 +3845,8 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             SupportProtocols::Sync,
             outbound,
         ));
-        let mut info = simulated_peer(peer);
-        info.protocols.insert(context.protocol_id(), "3".into());
-        context.add_peer(info);
+        // Lose the outgoing request before attaching the healthy link.
+        // Each retry starts a distinct logical session on the follower.
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         follower.init(Arc::clone(&protocol)).await;
         let sync_interval = context
@@ -3830,6 +3856,39 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                 (token == crate::synchronizer::SEND_GET_HEADERS_TOKEN).then_some(interval)
             })
             .expect("header sync timer registered");
+        for id in 0..faults.lost_header_requests {
+            let stale = PeerIndex::from(id);
+            let mut info = simulated_peer(stale);
+            info.protocols.insert(context.protocol_id(), "3".into());
+            context.add_peer(info);
+            follower.connected(Arc::clone(&protocol), stale, "3").await;
+            tokio::time::sleep(sync_interval).await;
+            follower
+                .notify(
+                    Arc::clone(&protocol),
+                    crate::synchronizer::SEND_GET_HEADERS_TOKEN,
+                )
+                .await;
+            let (_, destination, bytes) = tokio::time::timeout(sync_interval, outgoing.recv())
+                .await
+                .expect("GetHeaders deadline")
+                .expect("GetHeaders before disconnect");
+            assert_eq!(destination, stale);
+            assert_eq!(bytes, request);
+            assert_eq!(context.take_sent_messages().len(), 1);
+            follower.disconnected(Arc::clone(&protocol), stale).await;
+            context.remove_peer(stale);
+            assert!(!follower.shared().state().peers().state.contains_key(&stale));
+            follower_trace
+                .lock()
+                .unwrap()
+                .push((turmoil::elapsed(), "GetHeaders lost before disconnect"));
+        }
+        let peer = PeerIndex::from(faults.lost_header_requests);
+        let mut info = simulated_peer(peer);
+        info.protocols.insert(context.protocol_id(), "3".into());
+        context.add_peer(info);
+
         follower.connected(Arc::clone(&protocol), peer, "3").await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         let mut socket = TcpStream::connect(("sync", 2345)).await?;
