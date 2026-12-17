@@ -3845,8 +3845,6 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             SupportProtocols::Sync,
             outbound,
         ));
-        // Lose the outgoing request before attaching the healthy link.
-        // Each retry starts a distinct logical session on the follower.
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         follower.init(Arc::clone(&protocol)).await;
         let sync_interval = context
@@ -3856,12 +3854,26 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 (token == crate::synchronizer::SEND_GET_HEADERS_TOKEN).then_some(interval)
             })
             .expect("header sync timer registered");
-        for id in 0..faults.lost_header_requests {
-            let stale = PeerIndex::from(id);
-            let mut info = simulated_peer(stale);
+        // Outside IBD, all newly eligible sessions can request headers on
+        // the same tick. Keep one longer-chain peer online through churn.
+        assert!(!follower.shared().active_chain().is_initial_block_download());
+        let peer = PeerIndex::from(faults.lost_header_requests);
+        let add = |id| {
+            let mut info = simulated_peer(id);
             info.protocols.insert(context.protocol_id(), "3".into());
             context.add_peer(info);
-            follower.connected(Arc::clone(&protocol), stale, "3").await;
+        };
+        add(peer);
+        follower.connected(Arc::clone(&protocol), peer, "3").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut socket = TcpStream::connect(("sync", 2345)).await?;
+        let mut healthy_request = None;
+        for id in 0..faults.lost_header_requests.max(1) {
+            let stale = (id < faults.lost_header_requests).then(|| PeerIndex::from(id));
+            if let Some(stale) = stale {
+                add(stale);
+                follower.connected(Arc::clone(&protocol), stale, "3").await;
+            }
             tokio::time::sleep(sync_interval).await;
             follower
                 .notify(
@@ -3869,40 +3881,47 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                     crate::synchronizer::SEND_GET_HEADERS_TOKEN,
                 )
                 .await;
-            let (_, destination, bytes) = tokio::time::timeout(sync_interval, outgoing.recv())
-                .await
-                .expect("GetHeaders deadline")
-                .expect("GetHeaders before disconnect");
-            assert_eq!(destination, stale);
-            assert_eq!(bytes, request);
-            assert_eq!(context.take_sent_messages().len(), 1);
-            follower.disconnected(Arc::clone(&protocol), stale).await;
-            context.remove_peer(stale);
-            assert!(!follower.shared().state().peers().state.contains_key(&stale));
-            follower_trace
-                .lock()
-                .unwrap()
-                .push((turmoil::elapsed(), "GetHeaders lost before disconnect"));
+            let mut expected_peers = std::collections::BTreeSet::from_iter(stale);
+            if id == 0 {
+                expected_peers.insert(peer);
+            }
+            let count = expected_peers.len();
+            while !expected_peers.is_empty() {
+                let (_, destination, bytes) = tokio::time::timeout(sync_interval, outgoing.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("seed={seed} missing GetHeaders for {expected_peers:?}")
+                    })
+                    .expect("GetHeaders channel");
+                assert!(
+                    expected_peers.remove(&destination),
+                    "unexpected GetHeaders for {destination:?}"
+                );
+                assert_eq!(bytes, request);
+                if destination == peer {
+                    healthy_request = Some(bytes);
+                }
+            }
+            assert_eq!(context.take_sent_messages().len(), count);
+            if let Some(stale) = stale {
+                follower.disconnected(Arc::clone(&protocol), stale).await;
+                context.remove_peer(stale);
+                follower_trace
+                    .lock()
+                    .unwrap()
+                    .push((turmoil::elapsed(), "GetHeaders lost before disconnect"));
+            }
+            let state = follower.shared().state();
+            assert_eq!(state.peers().state.len(), 1);
+            assert!(state.peers().state.get(&peer).unwrap().sync_started());
+            assert_eq!(state.n_sync_started().load(Ordering::Acquire), 1);
         }
-        let peer = PeerIndex::from(faults.lost_header_requests);
-        let mut info = simulated_peer(peer);
-        info.protocols.insert(context.protocol_id(), "3".into());
-        context.add_peer(info);
-
-        follower.connected(Arc::clone(&protocol), peer, "3").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let mut socket = TcpStream::connect(("sync", 2345)).await?;
-        tokio::time::sleep(sync_interval).await;
-        follower
-            .notify(
-                Arc::clone(&protocol),
-                crate::synchronizer::SEND_GET_HEADERS_TOKEN,
-            )
-            .await;
-        let (_, destination, outgoing_request) = outgoing.recv().await.expect("GetHeaders send");
-        assert_eq!(destination, peer);
-        assert_eq!(outgoing_request, request);
-        assert_eq!(context.take_sent_messages().len(), 1);
+        // Release the queued healthy request after the last fault. Include
+        // one download timeout and slack for compact-block protection and TCP.
+        let recovered_at = tokio::time::Instant::now();
+        let budget = Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT)
+            + Duration::from_secs(6);
+        let outgoing_request = healthy_request.expect("healthy peer must receive GetHeaders");
         write_frame(
             &mut socket,
             SupportProtocols::Sync.protocol_id(),
@@ -4132,6 +4151,21 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             context.take_bans().is_empty(),
             "peer was unexpectedly banned"
         );
+        assert!(
+            recovered_at.elapsed() <= budget,
+            "seed={seed} slow Sync recovery: {:?}, {faults:?}",
+            recovered_at.elapsed()
+        );
+        assert_eq!(
+            follower
+                .shared()
+                .state()
+                .read_inflight_blocks()
+                .total_inflight_count(),
+            0,
+            "inflight blocks after catch-up"
+        );
+        assert_eq!(context.connected_peers(), vec![peer]);
         progress(|| format!("{} block verified", replay_now_ns()));
         follower_trace
             .lock()

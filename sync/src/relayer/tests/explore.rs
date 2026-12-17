@@ -427,3 +427,16 @@ fn seeded_sync_faults() {
         run_sync_schedule(seed, faults);
     }
 }
+
+#[test]
+fn healthy_sync_peer_survives_churn_and_a_missing_middle_block() {
+    run_sync_schedule(
+        4,
+        SyncFaults {
+            lost_header_requests: 3,
+            header_delay_ms: 475,
+            lost_block: Some(2),
+            block_delay_ms: 44,
+        },
+    );
+}

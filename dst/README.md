@@ -326,3 +326,18 @@ block queue experiment stays local. Scheduled runs use the default branch.
 On failure, download the workflow artifact for the revision, toolchain and
 available worker journals or Relay cases. Journals contain diagnostic progress,
 not a complete replay case. The workflow retains artifacts for 14 days.
+
+### Sync recovery during session churn
+
+`CKB_DST_SEEDS=4,6,8 cargo test -p ckb-sync --lib seeded_sync_faults -- --nocapture`
+exercises the non-IBD follower with a healthy peer three blocks ahead.
+The handler sees up to three additional logical sessions. The harness drops
+their GetHeaders requests and disconnects them while the healthy request waits
+for delivery. It checks the remaining session and started-sync counter after
+each disconnect. Once delivery resumes, the follower must reach the exact
+source tip with no outstanding block downloads within one download timeout
+plus six virtual seconds. This allowance covers the compact-block protection
+interval, simulated transport delay and polling. Chain validation also has
+a separate wall-clock guard. The driver delays headers and block responses
+and may drop one SendBlock. Only the healthy peer uses the simulated TCP link.
+This does not exercise loss of the healthy peer's only header reply.
