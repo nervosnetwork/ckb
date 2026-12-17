@@ -183,9 +183,31 @@ fn run(seed: u64, events: Vec<Event>) -> Result<Vec<usize>, String> {
                     if let Some(peer) = replies.pop_front()
                         && connected.contains(&peer)
                     {
+                        let owner = || {
+                            state
+                                .unknown_tx_hashes()
+                                .get_priority(&hash)
+                                .and_then(|priority| priority.requesting_peer())
+                        };
+                        let previous = owner();
+                        let known = state.already_known_tx(&hash);
                         relay
                             .received(Arc::clone(&protocol), peer, response.clone())
                             .await;
+                        if previous != Some(peer)
+                            && (known != state.already_known_tx(&hash) || previous != owner())
+                        {
+                            return Err(std::io::Error::other(format!(
+                                "stale reply changed request state at event {index}"
+                            ))
+                            .into());
+                        }
+                        if previous == Some(peer) && !state.already_known_tx(&hash) {
+                            return Err(std::io::Error::other(format!(
+                                "current reply ignored at event {index}"
+                            ))
+                            .into());
+                        }
                     }
                 }
             }
@@ -213,16 +235,20 @@ struct Case {
 impl Case {
     fn read(path: &std::path::Path) -> Self {
         let case: Self = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(case.version, 1, "unsupported Relay fault case");
-        assert!(case.events.len() <= 32);
-        for event in &case.events {
+        case.validate();
+        case
+    }
+
+    fn validate(&self) {
+        assert_eq!(self.version, 1, "unsupported Relay fault case");
+        assert!(self.events.len() <= 32);
+        for event in &self.events {
             match event {
                 Event::Announce(slot) | Event::Disconnect(slot) => assert!(*slot < 3),
                 Event::Poll(ms) => assert!(*ms <= 30_001),
                 _ => {}
             }
         }
-        case
     }
 
     fn write(&self, path: &std::path::Path) {
@@ -301,9 +327,7 @@ fn seeded_relay_faults() {
         run(case.seed, case.events).unwrap();
         return;
     }
-    let root = std::env::var_os("CKB_DST_FAILURE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let root = failure_root();
     for seed in super::super::tentacle_turmoil::simulation_seeds() {
         exercise(
             Case {
@@ -419,24 +443,131 @@ fn sync_faults(seed: u64) -> SyncFaults {
     }
 }
 
-#[test]
-fn seeded_sync_faults() {
-    for seed in super::super::tentacle_turmoil::simulation_seeds() {
-        let faults = sync_faults(seed);
-        eprintln!("Sync seed={seed} {faults:?}");
-        run_sync_schedule(seed, faults);
+fn failure_root() -> std::path::PathBuf {
+    std::env::var_os("CKB_DST_FAILURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncCase {
+    version: u8,
+    seed: u64,
+    faults: SyncFaults,
+}
+
+impl SyncCase {
+    fn replay(&self) {
+        assert_eq!(self.version, 1, "unsupported Sync fault case");
+        let plan = self.faults;
+        assert!(plan.lost_header_requests <= 3);
+        assert!(plan.header_delay_ms == 0 || (150..=500).contains(&plan.header_delay_ms));
+        assert!(plan.block_delay_ms <= 100);
+        assert!(
+            plan.lost_block
+                .is_none_or(|n| (1..=SYNC_BLOCKS).contains(&n))
+        );
+        run_sync_schedule(self.seed, plan);
     }
 }
 
 #[test]
-fn healthy_sync_peer_survives_churn_and_a_missing_middle_block() {
-    run_sync_schedule(
-        4,
-        SyncFaults {
-            lost_header_requests: 3,
-            header_delay_ms: 475,
-            lost_block: Some(2),
-            block_delay_ms: 44,
-        },
+fn seeded_sync_faults() {
+    let root = failure_root();
+    std::fs::create_dir_all(&root).unwrap();
+    for seed in super::super::tentacle_turmoil::simulation_seeds() {
+        let case = SyncCase {
+            version: 1,
+            seed,
+            faults: sync_faults(seed),
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("sync-")
+            .tempdir_in(&root)
+            .unwrap()
+            .keep();
+        let input = dir.join("original.json");
+        std::fs::write(&input, serde_json::to_vec_pretty(&case).unwrap()).unwrap();
+        eprintln!(
+            "Sync seed={seed} {:?} input={}",
+            case.faults,
+            input.display()
+        );
+        case.replay();
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Regression {
+    Relay(Case),
+    Sync(SyncCase),
+}
+
+// Read checked-in JSON files or a sweep artifact with one directory per
+// failure. Prefer a verified reduction without deleting the original input.
+fn corpus_paths(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    if root.is_file() {
+        return vec![root.to_owned()];
+    }
+    if root.join("original.json").is_file() {
+        let reduced = root.join("reduced.json");
+        return vec![if reduced.is_file() {
+            reduced
+        } else {
+            root.join("original.json")
+        }];
+    }
+    let mut paths = Vec::new();
+    for entry in root.read_dir().unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        } else if path.join("original.json").is_file() {
+            paths.extend(corpus_paths(&path));
+        }
+    }
+    paths.sort();
+    assert!(!paths.is_empty(), "empty corpus: {}", root.display());
+    paths
+}
+
+#[test]
+fn replay_regression_corpus() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/relayer/tests/fixtures/corpus");
+    let mut paths = corpus_paths(&fixtures);
+    if let Some(root) = std::env::var_os("CKB_DST_CORPUS") {
+        paths.extend(corpus_paths(std::path::Path::new(&root)));
+    }
+    for path in paths {
+        eprintln!("replaying {}", path.display());
+        let input = std::fs::read(&path).unwrap();
+        match serde_json::from_slice::<Regression>(&input).unwrap() {
+            Regression::Sync(case) => case.replay(),
+            Regression::Relay(case) => {
+                case.validate();
+                run(case.seed, case.events).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn corpus_selects_reductions_in_stable_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["sync-b", "relay-a"] {
+        let case = dir.path().join(name);
+        std::fs::create_dir(&case).unwrap();
+        std::fs::write(case.join("original.json"), "{}").unwrap();
+    }
+    let reduced = dir.path().join("relay-a/reduced.json");
+    std::fs::write(&reduced, "{}").unwrap();
+    assert_eq!(
+        corpus_paths(dir.path()),
+        vec![reduced, dir.path().join("sync-b/original.json")]
     );
 }

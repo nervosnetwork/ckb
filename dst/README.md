@@ -355,3 +355,19 @@ failed test stops its own loop early, so the batch log marks that range failed
 and the sweep proceeds to the next batch. Build or runner errors stop the
 sweep. Results go to `target/dst-failures` or `CKB_DST_FAILURE_DIR`.
 Use distinct directories for concurrent scans with the same starting seed.
+
+### Regression corpus
+
+Run `cargo test -p ckb-sync --lib replay_regression_corpus -- --nocapture`.
+The checked-in schedules under `sync/src/relayer/tests/fixtures/corpus` run
+in filename order. They cover a delayed reply from a superseded Relay peer
+and Sync recovery with three disconnects and a missing middle block.
+
+For a downloaded sweep artifact, set `CKB_DST_CORPUS` to its absolute
+directory, a single failure directory or a JSON file. The test also runs the
+checked-in cases. Each failure directory contains `original.json` and may
+contain `reduced.json`, which takes precedence. Sync saves the concrete
+fault parameters before execution. Only Relay supports automatic reduction.
+To keep a confirmed regression, copy its JSON file into the corpus under a
+descriptive name and commit it with the fix. Test runs never modify the
+checked-in corpus.
