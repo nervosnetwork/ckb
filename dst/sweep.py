@@ -18,6 +18,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
     env.pop("CKB_DST_RELAY_CASE", None)
+    env.pop("CKB_DST_SYNC_WORKER_CASE", None)
     failures = Path(env.get("CKB_DST_FAILURE_DIR", root / "target/dst-failures")).resolve()
     failures.mkdir(parents=True, exist_ok=True)
     env["CKB_DST_FAILURE_DIR"] = str(failures)

@@ -436,11 +436,11 @@ fn fault_schedule_repeats_and_recovery_uses_a_new_session() {
 fn sync_faults(seed: u64) -> SyncFaults {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x5359_4e43);
     SyncFaults {
-        lose_first_headers: false,
         lost_header_requests: rng.gen_range(0..=3),
         header_delay_ms: rng.gen_range(150..=500),
         lost_block: rng.gen_bool(0.75).then(|| rng.gen_range(1..=SYNC_BLOCKS)),
         block_delay_ms: rng.gen_range(1..=100),
+        lose_first_headers: rng.gen_ratio(1, 8),
     }
 }
 
@@ -473,8 +473,120 @@ impl SyncCase {
     }
 }
 
+// Each attempt gets a fresh runtime, database and pair of Sync handlers.
+// Match the first panic rather than Turmoil's subsequent JoinError.
+fn panic_signature(stderr: &str) -> Option<(&str, &str)> {
+    let mut lines = stderr.strip_prefix("test failure\n")?.lines();
+    let site = lines.find_map(|line| line.split_once(" panicked at ").map(|(_, site)| site))?;
+    let message = lines.next()?;
+    (!site.is_empty() && !message.is_empty()).then_some((site, message))
+}
+
+fn shrink_sync(
+    original: SyncFaults,
+    mut reproduces: impl FnMut(SyncFaults) -> bool,
+) -> Option<SyncFaults> {
+    if !reproduces(original) {
+        return None;
+    }
+    let mut best = original;
+    let removals: [fn(&mut SyncFaults); 4] = [
+        |p| p.lost_block = None,
+        |p| p.header_delay_ms = 0,
+        |p| p.block_delay_ms = 0,
+        |p| p.lose_first_headers = false,
+    ];
+    for remove in removals {
+        let mut next = best;
+        remove(&mut next);
+        if next != best && reproduces(next) {
+            best = next;
+        }
+    }
+    for count in 0..best.lost_header_requests {
+        let next = SyncFaults {
+            lost_header_requests: count,
+            ..best
+        };
+        if reproduces(next) {
+            best = next;
+            break;
+        }
+    }
+    (best != original && reproduces(best)).then_some(best)
+}
+
+const SYNC_WORKER: &str = "CKB_DST_SYNC_WORKER_CASE";
+
+fn sync_worker(case: &SyncCase) -> Result<(), String> {
+    let json = serde_json::to_string(case).unwrap();
+    let output = run_trace_child(
+        "relayer::tests::turmoil::explore::seeded_sync_faults",
+        SYNC_WORKER,
+        &json,
+        Duration::from_secs(60),
+    )
+    .map_err(|err| err.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && stdout.lines().any(|line| line == "SYNC_CASE_COMPLETED") {
+        return Ok(());
+    }
+    let category = if output.status.code() == Some(101) {
+        "test failure"
+    } else {
+        "worker failure"
+    };
+    Err(format!(
+        "{category}\n{}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+#[test]
+fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
+    let original = SyncFaults {
+        lost_header_requests: 3,
+        lose_first_headers: true,
+        header_delay_ms: 300,
+        block_delay_ms: 55,
+        lost_block: Some(2),
+    };
+    let reduced = shrink_sync(original, |p| {
+        p.lost_header_requests >= 1 && p.lost_block == Some(2)
+    });
+    assert_eq!(
+        reduced,
+        Some(SyncFaults {
+            lost_header_requests: 1,
+            lost_block: Some(2),
+            ..Default::default()
+        })
+    );
+    assert!(shrink_sync(original, |_| false).is_none());
+    assert!(shrink_sync(original, |p| p == original).is_none());
+    assert_eq!(
+        panic_signature(
+            "test failure\nthread 'worker' panicked at sync.rs:1:2:\nmissing headers\nthread 'parent' panicked at join.rs:4:1:\nJoinError"
+        ),
+        Some(("sync.rs:1:2:", "missing headers"))
+    );
+    assert_eq!(
+        panic_signature(
+            "worker timeout\nthread 'worker' panicked at sync.rs:1:2:\nmissing headers"
+        ),
+        None
+    );
+}
+
 #[test]
 fn seeded_sync_faults() {
+    if let Some(input) = std::env::var_os(SYNC_WORKER) {
+        let case: SyncCase = serde_json::from_str(input.to_str().unwrap()).unwrap();
+        case.replay();
+        println!("SYNC_CASE_COMPLETED");
+        return;
+    }
     let root = failure_root();
     std::fs::create_dir_all(&root).unwrap();
     for seed in super::super::tentacle_turmoil::simulation_seeds() {
@@ -495,7 +607,23 @@ fn seeded_sync_faults() {
             case.faults,
             input.display()
         );
-        case.replay();
+        if let Err(error) = sync_worker(&case) {
+            std::fs::write(dir.join("failure.txt"), &error).unwrap();
+            if let Some(signature) = panic_signature(&error)
+                && let Some(faults) = shrink_sync(case.faults, |faults| {
+                    sync_worker(&SyncCase { faults, ..case })
+                        .is_err_and(|err| panic_signature(&err) == Some(signature))
+                })
+            {
+                let reduced = SyncCase { faults, ..case };
+                std::fs::write(
+                    dir.join("reduced.json"),
+                    serde_json::to_vec_pretty(&reduced).unwrap(),
+                )
+                .unwrap();
+            }
+            panic!("Sync seed={seed} artifacts={}: {error}", dir.display());
+        }
         std::fs::remove_file(input).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

@@ -340,7 +340,7 @@ plus six virtual seconds. This allowance covers the compact-block protection
 interval, simulated transport delay and polling. Chain validation also has
 a separate wall-clock guard. The driver delays headers and block responses
 and may drop one SendBlock. Only the healthy peer uses the simulated TCP link.
-This does not exercise loss of the healthy peer's only header reply.
+One in eight generated schedules on average also drops the initial healthy reply as described below.
 
 The integration test `seeded_protocol_delays_preserve_discovery_and_relay`
 holds the real Tentacle link over Turmoil after protocol negotiation and
@@ -367,7 +367,11 @@ For a downloaded sweep artifact, set `CKB_DST_CORPUS` to its absolute
 directory, a single failure directory or a JSON file. The test also runs the
 checked-in cases. Each failure directory contains `original.json` and may
 contain `reduced.json`, which takes precedence. Sync saves the concrete
-fault parameters before execution. Only Relay supports automatic reduction.
+fault parameters before execution. On a repeatable Sync test panic, isolated
+workers try removing each fault and reducing session churn. A candidate must
+reproduce the first panic location and message on a final rerun before it is
+saved. Worker timeouts, crashes without a test panic and intermittent failures
+keep the original input. Reduction is bounded and may leave redundant faults.
 To keep a confirmed regression, copy its JSON file into the corpus under a
 descriptive name and commit it with the fix. Test runs never modify the
 checked-in corpus.
