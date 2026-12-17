@@ -94,12 +94,40 @@ fn replay_now_ns() -> u64 {
     u64::try_from(turmoil::elapsed().as_nanos()).expect("simulation elapsed time fits u64")
 }
 
+// Parent owns the file so a killed worker cannot lose its last completed write.
+const JOURNAL: &str = "CKB_DST_WORKER_JOURNAL";
+
+fn progress(event: impl FnOnce() -> String) {
+    use std::io::Write;
+    thread_local! {
+        static FILE: Option<std::fs::File> = std::env::var_os(JOURNAL).map(|path| {
+            std::fs::OpenOptions::new().append(true).open(path).unwrap()
+        });
+    }
+    FILE.with(|file| {
+        if let Some(mut file) = file.as_ref() {
+            let mut line = event();
+            line.push('\n');
+            file.write_all(line.as_bytes()).unwrap();
+        }
+    });
+}
+
+fn preserve_journal(file: tempfile::NamedTempFile) -> String {
+    match file.keep() {
+        Ok((_, path)) => format!("DST progress: {}", path.display()),
+        Err(error) => format!("could not preserve DST progress: {error}"),
+    }
+}
+
 fn record_replay_action(
     script: &Option<Arc<Mutex<Vec<ReplayAction>>>>,
     action: impl FnOnce() -> ReplayAction,
 ) {
     if let Some(script) = script {
-        script.lock().unwrap().push(action());
+        let action = action();
+        progress(|| serde_json::to_string(&action).unwrap());
+        script.lock().unwrap().push(action);
     }
 }
 
@@ -1331,10 +1359,9 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     let node = if observe_tip { "follower" } else { "leader" };
     let record = |event: &dyn Fn() -> String| {
         if let Some(trace) = &trace {
-            trace
-                .lock()
-                .unwrap()
-                .push(format!("{} {node} {}", replay_now_ns(), event()));
+            let line = format!("{} {node} {}", replay_now_ns(), event());
+            progress(|| line.clone());
+            trace.lock().unwrap().push(line);
         }
     };
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -1686,7 +1713,9 @@ fn two_node_trace_records_protocol_and_tip_events() {
     let path = dir.path().join("trace");
     let mut stdout = tempfile::tempfile().unwrap();
     let mut stderr = tempfile::tempfile().unwrap();
+    let journal = tempfile::NamedTempFile::new().unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(JOURNAL, journal.path())
         .args([
             "--exact",
             "relayer::tests::turmoil::two_simulated_nodes_sync_real_blocks",
@@ -1703,12 +1732,14 @@ fn two_node_trace_records_protocol_and_tip_events() {
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             child.wait().unwrap();
+            eprintln!("{}", preserve_journal(journal));
             panic!("two-node trace child timed out");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let status = child.wait().unwrap();
     if !status.success() {
+        eprintln!("{}", preserve_journal(journal));
         use std::io::{Read, Seek};
         let mut output = String::new();
         stdout.rewind().unwrap();
@@ -1850,7 +1881,9 @@ fn controlled_block_sync_replays_across_processes() {
         };
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
+        let journal = tempfile::NamedTempFile::new().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(JOURNAL, journal.path())
             .args([
                 "--exact",
                 &format!("relayer::tests::turmoil::{test}"),
@@ -1872,12 +1905,14 @@ fn controlled_block_sync_replays_across_processes() {
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
                 child.wait().unwrap();
+                eprintln!("{}", preserve_journal(journal));
                 panic!("controlled block child timed out: {test}, seed {seed}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         let status = child.wait().unwrap();
         if !status.success() {
+            eprintln!("{}", preserve_journal(journal));
             use std::io::{Read, Seek};
             let mut output = String::new();
             stdout.rewind().unwrap();
@@ -1984,7 +2019,9 @@ fn seeded_two_nodes_replay_across_processes() {
                reconnect: bool| {
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
+        let journal = tempfile::NamedTempFile::new().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(JOURNAL, journal.path())
             .args([
                 "--exact",
                 "relayer::tests::turmoil::seeded_two_nodes_replay_across_processes",
@@ -2012,6 +2049,7 @@ fn seeded_two_nodes_replay_across_processes() {
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
                 child.wait().unwrap();
+                eprintln!("{}", preserve_journal(journal));
                 use std::io::{Read, Seek};
                 let mut output = Vec::new();
                 stdout.rewind().unwrap();
@@ -2027,6 +2065,7 @@ fn seeded_two_nodes_replay_across_processes() {
         }
         let status = child.wait().unwrap();
         if !status.success() {
+            eprintln!("{}", preserve_journal(journal));
             use std::io::{Read, Seek};
             let mut output = Vec::new();
             stdout.rewind().unwrap();
@@ -2237,6 +2276,11 @@ fn run_seeded_two_nodes(
     reconnect: bool,
 ) -> Vec<String> {
     use ckb_store::ChainStore;
+    progress(|| {
+        format!(
+            "seed={seed} relay={relay_tx} hold={hold_link} drop={drop_request} batch={batch} reconnect={reconnect}"
+        )
+    });
     let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, REPLAY_EPOCH_MS);
     let height = if relay_tx {
         fixture_relayer
@@ -2428,6 +2472,9 @@ fn run_seeded_two_nodes(
 
 fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: bool, seed: u64) {
     use ckb_store::ChainStore;
+    progress(|| {
+        format!("seed={seed} relay={relay_tx} hold={hold_link} drop={drop_block} persist={persist}")
+    });
     let trace_path = std::env::var_os("CKB_DST_TWO_NODE_TRACE");
     let controlled_blocks = std::env::var("CKB_DST_CONTROLLED_BLOCKS").as_deref() == Ok("1");
     let controlled_tx_pool = std::env::var("CKB_DST_CONTROLLED_TX_POOL").as_deref() == Ok("1");
@@ -2813,7 +2860,9 @@ fn run_trace_child(
     use std::process::{Command, Stdio};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
+    let journal = tempfile::NamedTempFile::new().unwrap();
     let mut child = Command::new(std::env::current_exe()?)
+        .env(JOURNAL, journal.path())
         .args(["--exact", test_name, "--nocapture"])
         .env(env_key, env_value)
         .stdout(Stdio::from(stdout.try_clone()?))
@@ -2829,6 +2878,7 @@ fn run_trace_child(
             Ok(None) => {
                 let _ = child.kill();
                 child.wait()?;
+                let progress = preserve_journal(journal);
                 stdout.rewind()?;
                 stderr.rewind()?;
                 let mut out = Vec::new();
@@ -2838,7 +2888,7 @@ fn run_trace_child(
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
-                        "trace child timed out: {test_name}, {env_key}={env_value}:\n{}\n{}",
+                        "trace child timed out: {progress}\n{test_name}, {env_key}={env_value}:\n{}\n{}",
                         String::from_utf8_lossy(&out),
                         String::from_utf8_lossy(&err)
                     ),
@@ -2851,6 +2901,9 @@ fn run_trace_child(
             }
         }
     };
+    if !status.success() {
+        eprintln!("{}", preserve_journal(journal));
+    }
     stdout.rewind()?;
     stderr.rewind()?;
     let mut out = Vec::new();
@@ -2869,6 +2922,7 @@ fn trace_child_watchdog_stops_a_hung_child() {
     const CHILD: &str = "CKB_DST_WATCHDOG_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         use std::io::Write;
+        progress(|| "watchdog progress".into());
         println!("watchdog-child-stdout");
         std::io::stdout().flush().unwrap();
         eprintln!("watchdog-child-ready");
@@ -2886,6 +2940,19 @@ fn trace_child_watchdog_stops_a_hung_child() {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert!(error.to_string().contains("watchdog-child-ready"));
     assert!(error.to_string().contains("watchdog-child-stdout"));
+    let message = error.to_string();
+    let path = message
+        .split_once("DST progress: ")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "watchdog progress\n"
+    );
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -2936,6 +3003,11 @@ fn run_relay_with_recording(
     fail_first_send: bool,
     script: Option<Arc<Mutex<Vec<ReplayAction>>>>,
 ) -> Vec<(Duration, String)> {
+    progress(|| {
+        format!(
+            "seed={seed} hold={hold_network} sync={drive_sync} disconnect={disconnect_first} fail={fail_first_send}"
+        )
+    });
     assert!(!disconnect_first || !drive_sync);
     assert!(!fail_first_send || (!drive_sync && !disconnect_first));
     let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
@@ -3325,6 +3397,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
     use ckb_verification_traits::Switch;
 
     const BLOCKS: u64 = 3;
+    progress(|| format!("building chain hold={hold_headers} drop={drop_block}"));
     let (source_chain, relayer, _) = build_chain(0);
     crate::tests::util::generate_blocks(
         relayer.shared().shared(),
@@ -3500,6 +3573,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                         && !dropped
                     {
                         dropped = true;
+                        progress(|| format!("{} block dropped", replay_now_ns()));
                         writer_trace
                             .lock()
                             .unwrap()
@@ -3517,6 +3591,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         });
         let (incoming_protocol, incoming) = read_frame(&mut reader).await?;
         assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
+        progress(|| format!("{} getheaders received", replay_now_ns()));
         leader_trace
             .lock()
             .unwrap()
@@ -3532,6 +3607,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         let sent = context.take_sent_messages();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1, peer);
+        progress(|| format!("{} headers sent", replay_now_ns()));
         leader_trace
             .lock()
             .unwrap()
@@ -3548,6 +3624,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         }
         let blocks = context.take_sent_messages();
         assert_eq!(blocks.len(), BLOCKS as usize);
+        progress(|| format!("{} block sent", replay_now_ns()));
         leader_trace
             .lock()
             .unwrap()
@@ -3599,6 +3676,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                 .state()
                 .already_known_tx(&leader_transaction_hash)
         );
+        progress(|| format!("{} transaction accepted", replay_now_ns()));
         leader_trace
             .lock()
             .unwrap()
@@ -3674,6 +3752,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                         .await
                         .is_err()
                 );
+                progress(|| format!("{} headers delayed", replay_now_ns()));
                 follower_trace
                     .lock()
                     .unwrap()
@@ -3683,6 +3762,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
         };
         assert_eq!(response_protocol, SupportProtocols::Sync.protocol_id());
         assert_eq!(response.as_slice(), expected.as_ref());
+        progress(|| format!("{} headers received", replay_now_ns()));
         follower_trace
             .lock()
             .unwrap()
@@ -3694,6 +3774,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             follower.shared().state().shared_best_header().hash(),
             expected_tip_hash
         );
+        progress(|| format!("{} best header advanced", replay_now_ns()));
         follower_trace
             .lock()
             .unwrap()
@@ -3864,6 +3945,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             follower
                 .received(Arc::clone(&protocol), peer, bytes.into())
                 .await;
+            progress(|| format!("{} lost block retried", replay_now_ns()));
             follower_trace
                 .lock()
                 .unwrap()
@@ -3884,6 +3966,7 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
             context.take_bans().is_empty(),
             "peer was unexpectedly banned"
         );
+        progress(|| format!("{} block verified", replay_now_ns()));
         follower_trace
             .lock()
             .unwrap()

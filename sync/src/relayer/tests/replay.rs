@@ -117,6 +117,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                 .ok_or_else(|| std::io::Error::other("simulation epoch is out of range"))?;
 
             for (index, action) in case.actions.into_iter().enumerate() {
+                progress(|| serde_json::to_string(&action).unwrap());
                 let at = Duration::from_nanos(action.at_ns());
                 let deadline = start.checked_add(at).ok_or_else(|| {
                     std::io::Error::other(format!("action {index} time is out of range"))
@@ -796,8 +797,10 @@ fn recorded_sync_relay_session_replays_in_new_process() {
         use std::io::{Read, Seek};
         let mut stdout = tempfile::tempfile().unwrap();
         let mut stderr = tempfile::tempfile().unwrap();
+        let journal = tempfile::NamedTempFile::new().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "relayer::tests::turmoil::replay::recorded_sync_relay_session_replays_in_new_process", "--nocapture"])
+            .env(JOURNAL, journal.path())
             .env(mode, &path)
             .env("CKB_DST_REPLAY_SEED", seed.to_string())
             .env("CKB_DST_REPLAY_SCENARIO", scenario)
@@ -810,6 +813,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
                 child.wait().unwrap();
+                eprintln!("{}", preserve_journal(journal));
                 stderr.rewind().unwrap();
                 let mut error = String::new();
                 let _ = stderr.read_to_string(&mut error);
@@ -818,6 +822,9 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let status = child.wait().unwrap();
+        if !status.success() && mode == RECORD {
+            eprintln!("{}", preserve_journal(journal));
+        }
         let mut out = Vec::new();
         let mut err = Vec::new();
         stdout.rewind().unwrap();
