@@ -3493,6 +3493,8 @@ const SYNC_BLOCKS: u64 = 3;
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct SyncFaults {
+    #[serde(default)]
+    lose_first_headers: bool,
     lost_header_requests: usize,
     header_delay_ms: u64,
     lost_block: Option<u64>,
@@ -3524,7 +3526,11 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
     use ckb_verification_traits::Switch;
 
     const BLOCKS: u64 = SYNC_BLOCKS;
-    let (source_chain, relayer, _) = build_chain(0);
+    let (source_chain, relayer, _) = if faults.lose_first_headers {
+        build_chain_at(0, REPLAY_EPOCH_MS)
+    } else {
+        build_chain(0)
+    };
     crate::tests::util::generate_blocks(
         relayer.shared().shared(),
         source_chain.chain_controller(),
@@ -3614,10 +3620,17 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         )
         .build()
         .as_bytes();
-    let mut sim = turmoil::Builder::new()
+    let mut builder = turmoil::Builder::new();
+    builder
         .rng_seed(seed)
-        .simulation_duration(Duration::from_secs(65))
-        .build();
+        .simulation_duration(Duration::from_secs(65));
+    if faults.lose_first_headers {
+        builder
+            .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+            .tick_duration(Duration::from_millis(10))
+            .simulation_duration(Duration::from_secs(34 * 60));
+    }
+    let mut sim = builder.build();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let leader_trace = Arc::clone(&trace);
     let follower_trace = Arc::clone(&trace);
@@ -3679,7 +3692,9 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         let writer_task = tokio::spawn(async move {
             let mut dropped = false;
             let mut block_index = 0;
-            for index in 0..(BLOCKS + 2 + u64::from(drop_block)) {
+            for index in
+                0..(BLOCKS + 2 + u64::from(drop_block) + u64::from(faults.lose_first_headers))
+            {
                 let (protocol_id, destination, bytes) =
                     outgoing.recv().await.expect("outbound message");
                 assert_eq!(destination, peer);
@@ -3715,29 +3730,31 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             }
             Ok::<_, std::io::Error>(writer)
         });
-        let (incoming_protocol, incoming) = read_frame(&mut reader).await?;
-        assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
-        progress(|| format!("{} getheaders received", replay_now_ns()));
-        leader_trace
-            .lock()
-            .unwrap()
-            .push((turmoil::elapsed(), "getheaders received"));
-        sync.received(Arc::clone(&protocol), peer, incoming.into())
-            .await;
-        for _ in 0..1000 {
-            if context.sent_messages_len() > 0 {
-                break;
+        for _ in 0..=usize::from(faults.lose_first_headers) {
+            let (incoming_protocol, incoming) = read_frame(&mut reader).await?;
+            assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
+            progress(|| format!("{} getheaders received", replay_now_ns()));
+            leader_trace
+                .lock()
+                .unwrap()
+                .push((turmoil::elapsed(), "getheaders received"));
+            sync.received(Arc::clone(&protocol), peer, incoming.into())
+                .await;
+            for _ in 0..1000 {
+                if context.sent_messages_len() > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
+            let sent = context.take_sent_messages();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].1, peer);
+            progress(|| format!("{} headers sent", replay_now_ns()));
+            leader_trace
+                .lock()
+                .unwrap()
+                .push((turmoil::elapsed(), "headers sent"));
         }
-        let sent = context.take_sent_messages();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1, peer);
-        progress(|| format!("{} headers sent", replay_now_ns()));
-        leader_trace
-            .lock()
-            .unwrap()
-            .push((turmoil::elapsed(), "headers sent"));
         let (incoming_protocol, get_blocks) = read_frame(&mut reader).await?;
         assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
         sync.received(Arc::clone(&protocol), peer, get_blocks.into())
@@ -3847,13 +3864,17 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         ));
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         follower.init(Arc::clone(&protocol)).await;
-        let sync_interval = context
-            .take_notifications()
-            .into_iter()
+        let notifications = context.take_notifications();
+        let sync_interval = notifications
+            .iter()
+            .copied()
             .find_map(|(interval, token)| {
                 (token == crate::synchronizer::SEND_GET_HEADERS_TOKEN).then_some(interval)
             })
             .expect("header sync timer registered");
+        assert!(
+            notifications.contains(&(sync_interval, crate::synchronizer::TIMEOUT_EVICTION_TOKEN))
+        );
         // Outside IBD, all newly eligible sessions can request headers on
         // the same tick. Keep one longer-chain peer online through churn.
         assert!(!follower.shared().active_chain().is_initial_block_download());
@@ -3918,7 +3939,7 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         }
         // Release the queued healthy request after the last fault. Include
         // one download timeout and slack for compact-block protection and TCP.
-        let recovered_at = tokio::time::Instant::now();
+        let mut recovered_at = tokio::time::Instant::now();
         let budget = Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT)
             + Duration::from_secs(6);
         let outgoing_request = healthy_request.expect("healthy peer must receive GetHeaders");
@@ -3928,7 +3949,7 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             &outgoing_request,
         )
         .await?;
-        let (response_protocol, response) = {
+        let (response_protocol, mut response) = {
             let read = read_frame(&mut socket);
             tokio::pin!(read);
             if hold_headers {
@@ -3947,6 +3968,43 @@ fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         };
         assert_eq!(response_protocol, SupportProtocols::Sync.protocol_id());
         assert_eq!(response.as_slice(), expected.as_ref());
+        if faults.lose_first_headers {
+            // Discard the first valid application message. Keep the session
+            // and both handlers alive, with no unsolicited tip announcements.
+            let first = response;
+            let started = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(sync_interval).await;
+                for token in [
+                    crate::synchronizer::SEND_GET_HEADERS_TOKEN,
+                    crate::synchronizer::TIMEOUT_EVICTION_TOKEN,
+                ] {
+                    follower.notify(Arc::clone(&protocol), token).await;
+                }
+                tokio::task::yield_now().await;
+                if let Ok((id, to, bytes)) = outgoing.try_recv() {
+                    assert_eq!((id, to), (context.protocol_id(), peer));
+                    assert_eq!(bytes, request);
+                    assert_eq!(context.take_sent_messages().len(), 1);
+                    let waited = started.elapsed();
+                    eprintln!(
+                        "seed={seed} GetHeaders retried after {waited:?} on session {peer:?}"
+                    );
+                    assert!(recovered_at.elapsed() >= Duration::from_secs(15));
+                    recovered_at = tokio::time::Instant::now();
+                    write_frame(&mut socket, id, &bytes).await?;
+                    let (reply_id, retry_response) = read_frame(&mut socket).await?;
+                    assert_eq!(reply_id, id);
+                    assert_eq!(retry_response, first);
+                    response = retry_response;
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(33 * 60),
+                    "no header retry within 33 virtual minutes"
+                );
+            }
+        }
         progress(|| format!("{} headers received", replay_now_ns()));
         follower_trace
             .lock()

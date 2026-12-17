@@ -436,6 +436,7 @@ fn fault_schedule_repeats_and_recovery_uses_a_new_session() {
 fn sync_faults(seed: u64) -> SyncFaults {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x5359_4e43);
     SyncFaults {
+        lose_first_headers: false,
         lost_header_requests: rng.gen_range(0..=3),
         header_delay_ms: rng.gen_range(150..=500),
         lost_block: rng.gen_bool(0.75).then(|| rng.gen_range(1..=SYNC_BLOCKS)),

@@ -371,3 +371,17 @@ fault parameters before execution. Only Relay supports automatic reduction.
 To keep a confirmed regression, copy its JSON file into the corpus under a
 descriptive name and commit it with the fix. Test runs never modify the
 checked-in corpus.
+
+The separate `sync-lost-first-headers.json` case discards the first valid
+SendHeaders response before dispatch. A single inbound session remains
+connected, with no unsolicited announcements. The driver dispatches the
+registered header and eviction timers every virtual second. On the current
+implementation the next request arrived about 1,919 seconds after the drop.
+The 15-second GetHeaders deduplication window only permits a new request.
+It does not schedule one. Near the tip, the header controller waits for the
+estimated lag to exceed its inspection threshold.
+
+This reproduces a previously observed delay in the model. It does not identify
+the cause of a particular live stall. The 33-minute watchdog bounds the
+experiment and allows earlier retries. The block recovery budget starts again
+when the retry is sent. Run the corpus with `--nocapture` to see the delay.
