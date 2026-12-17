@@ -319,8 +319,8 @@ every output byte or guarantee a globally minimal reproducer.
 
 ### Continuous checks
 
-The P2P simulation workflow runs fast checks, replay and default Relay seeds on relevant pull
-requests. Scheduled and manual runs also explore 32 seeds derived from the
+The P2P simulation workflow runs fast checks, replay and default Sync and Relay seeds on relevant pull
+requests. Scheduled and manual runs also explore 128 seeds in four independent jobs derived from the
 workflow run number and exercise Tentacle and real services. The controlled
 block queue experiment stays local. Scheduled runs use the default branch.
 On failure, download the workflow artifact for the revision, toolchain and
@@ -348,3 +348,10 @@ again during transaction submission. It checks the follower's tip, pool
 contents after release, Ping RTT and a Discovery address initially known
 only to the source. Seeds choose the two hold durations. This is a behavioral
 check and does not require identical handshake bytes or task schedules.
+
+Run `python3 dst/sweep.py --first 0 --count 128` to scan the same schedules
+locally. Each eight-seed batch runs the Sync and Relay drivers serially. A
+failed test stops its own loop early, so the batch log marks that range failed
+and the sweep proceeds to the next batch. Build or runner errors stop the
+sweep. Results go to `target/dst-failures` or `CKB_DST_FAILURE_DIR`.
+Use distinct directories for concurrent scans with the same starting seed.

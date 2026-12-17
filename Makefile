@@ -35,7 +35,7 @@ test-dst-p2p: ## Run all P2P simulation layers sequentially
 	$(MAKE) test-dst-p2p-explore
 
 .PHONY: test-dst-p2p-explore
-test-dst-p2p-explore: ## Generate seeded Relay faults and check recovery
+test-dst-p2p-explore: ## Generate seeded Sync and Relay faults and check recovery
 	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPLORE) -- --test-threads=1
 
 test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
