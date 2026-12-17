@@ -24,14 +24,17 @@ transaction selection does not include the disconnected-peer change from
 verify that change and an observed old-peer request must not be reported as a new
 Turmoil finding. Each case stores
 its fixture version, scenario, seed, epoch, connection and disconnection, timed inputs,
-timer firings, exact expected output bytes and transaction acceptance. Replay drives the real Sync
+timer firings, exact expected output bytes and the Relay known marker. Replay drives the real Sync
 and Relay handlers with the simulated protocol context, checks timer order,
 output bytes and final transaction state, and rejects an altered timer or output,
 a missing connection, or a timer omitted during a recorded event-loop idle interval.
-Focused negative tests also reject a modified accepted transaction hash, a
+Focused negative tests also reject a modified hash in the Relay known marker, a
 modified failed-send payload, duplicate peer connections, non-monotonic event
-times, and traces truncated before transaction acceptance. These checks validate
-the replay oracle and do not establish that tx-pool verification succeeded.
+times, and traces truncated before the Relay known marker. These checks validate
+the replay oracle. The v1/v2 wire name `Accepted` means Relay marked the hash
+known and removed its request. The asynchronous pool submission can still fail.
+The closed/full queue tests check that distinction. Two-node tests separately
+record `transaction-verified` after fetching the transaction with cycles from the pool.
 Version 2 records when the loop becomes ready to wait: callbacks and writes may
 cross a timer deadline while the loop is busy, so their duration is not treated as
 an idle interval. Version 1 remains readable but cannot validate timer omissions
@@ -39,7 +42,7 @@ this way. Version 2 also requires a readiness marker before each event-loop disp
 validates nested duplicate announcements against the preceding input. An input
 at the exact timer deadline can precede the callback, matching the biased event loop.
 Timers are initialized before the first connection but dispatched only after its
-callbacks complete; after transaction acceptance the recorder stops driving timers. For each of the controlled scenarios and seeds 7 and 19,
+callbacks complete; after the Relay known marker the recorder stops driving timers. For each of the controlled scenarios and seeds 7 and 19,
 the test also compares two recordings generated in separate processes byte for byte. It does not replay Tentacle, sockets, arbitrary node scheduling or
 all chain-service behavior.
 The case records delivery times after the initial link hold; replay injects the

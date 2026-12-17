@@ -111,7 +111,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
             let mut connected = std::collections::HashSet::new();
             let mut loop_ready = false;
             let mut nested_input = None;
-            let mut accepted = false;
+            let mut marked_known = false;
             let start = tokio::time::Instant::now()
                 .checked_sub(turmoil::elapsed())
                 .ok_or_else(|| std::io::Error::other("simulation epoch is out of range"))?;
@@ -173,14 +173,14 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     )));
                 }
                 match action {
-                    ReplayAction::LoopReady { .. } if case.version == 2 && !accepted && !loop_ready => {
+                    ReplayAction::LoopReady { .. } if case.version == 2 && !marked_known && !loop_ready => {
                         loop_ready = true;
                     }
                     ReplayAction::Connected {
                         peer: recorded_peer,
                         version,
                         ..
-                    } if !accepted && !connected.contains(&PeerIndex::from(recorded_peer)) => {
+                    } if !marked_known && !connected.contains(&PeerIndex::from(recorded_peer)) => {
                         let peer = PeerIndex::from(recorded_peer);
                         register_session(&sync_context, &relay_context, peer, &version);
                         sync.connected(Arc::clone(&sync_protocol), peer, &version)
@@ -200,7 +200,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         peer: recorded_peer,
                         bytes,
                         ..
-                    } if !accepted && connected.contains(&PeerIndex::from(recorded_peer)) => {
+                    } if !marked_known && connected.contains(&PeerIndex::from(recorded_peer)) => {
                         let peer = PeerIndex::from(recorded_peer);
                         let id = ProtocolId::new(protocol);
                         if id == SupportProtocols::Sync.protocol_id() {
@@ -216,7 +216,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     }
                     ReplayAction::Timer {
                         protocol, token, ..
-                    } if !accepted => {
+                    } if !marked_known => {
                         let id = ProtocolId::new(protocol);
                         let due = timers.pop_due();
                         if due != Some((id, token)) {
@@ -241,7 +241,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         peer: destination,
                         bytes,
                         ..
-                    } if !accepted => {
+                    } if !marked_known => {
                         let (actual_protocol, actual_peer, actual_bytes) =
                             tokio::time::timeout(Duration::from_secs(1), outgoing.recv())
                                 .await
@@ -260,17 +260,17 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                         sync_context.take_sent_messages();
                         relay_context.take_sent_messages();
                     }
-                    ReplayAction::FailNextSend { .. } if !accepted && !relay_context.send_failure_pending() => {
+                    ReplayAction::FailNextSend { .. } if !marked_known && !relay_context.send_failure_pending() => {
                         relay_context.fail_next_send();
                     }
-                    ReplayAction::FailedSend { protocol, peer, bytes, .. } if !accepted => {
+                    ReplayAction::FailedSend { protocol, peer, bytes, .. } if !marked_known => {
                         let failed = relay_context.take_failed_sends();
                         if failed.len() != 1 || failed[0].0.value() != protocol
                             || failed[0].1.value() != peer || failed[0].2.as_ref() != bytes {
                             return Err(std::io::Error::other("failed send differs from recording"));
                         }
                     }
-                    ReplayAction::Accepted { tx_hash, .. } if !connected.is_empty() && !accepted => {
+                    ReplayAction::RelayMarkedKnown { tx_hash, .. } if !connected.is_empty() && !marked_known => {
                         if tx_hash != expected_hash.as_slice()
                             || !relayer.shared().state().already_known_tx(&expected_hash)
                             || relayer
@@ -281,10 +281,10 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                                 .is_some()
                         {
                             return Err(std::io::Error::other(
-                                "transaction acceptance differs from recording",
+                                "Relay known state differs from recording",
                             ));
                         }
-                        accepted = true;
+                        marked_known = true;
                     }
                     ReplayAction::Disconnected {
                         peer: recorded_peer,
@@ -301,7 +301,7 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     _ => return Err(std::io::Error::other(format!("action {index}: invalid replay action order"))),
                 }
             }
-            if !connected.is_empty() || !accepted || outgoing.try_recv().is_ok()
+            if !connected.is_empty() || !marked_known || outgoing.try_recv().is_ok()
                 || relay_context.send_failure_pending()
                 || !relay_context.take_failed_sends().is_empty() {
                 return Err(std::io::Error::other(
@@ -359,7 +359,7 @@ fn replay_rejects_a_missing_due_timer() {
     for action in &mut case.actions {
         match action {
             ReplayAction::Incoming { at_ns, .. }
-            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::RelayMarkedKnown { at_ns, .. }
             | ReplayAction::Disconnected { at_ns, .. }
                 if *at_ns >= 177_000_000 =>
             {
@@ -395,7 +395,15 @@ fn replay_rejects_a_missing_ready_marker() {
 }
 
 #[test]
-fn replay_rejects_a_mismatched_accepted_transaction() {
+fn relay_known_marker_preserves_the_legacy_wire_name() {
+    let wire = r#"{"Accepted":{"at_ns":7,"tx_hash":[1]}}"#;
+    let action: ReplayAction = serde_json::from_str(wire).unwrap();
+    assert!(matches!(action, ReplayAction::RelayMarkedKnown { .. }));
+    assert_eq!(serde_json::to_string(&action).unwrap(), wire);
+}
+
+#[test]
+fn replay_rejects_a_mismatched_known_transaction() {
     let mut case: ReplayCase =
         serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
             .expect("valid pinned replay case");
@@ -403,15 +411,15 @@ fn replay_rejects_a_mismatched_accepted_transaction() {
         .actions
         .iter_mut()
         .find_map(|action| match action {
-            ReplayAction::Accepted { tx_hash, .. } => Some(tx_hash),
+            ReplayAction::RelayMarkedKnown { tx_hash, .. } => Some(tx_hash),
             _ => None,
         })
-        .expect("recorded acceptance");
+        .expect("recorded Relay known marker");
     tx_hash[0] ^= 1;
 
     let error = replay_case(case).expect_err("wrong transaction hash must fail replay");
     assert!(
-        error.contains("transaction acceptance differs from recording"),
+        error.contains("Relay known state differs from recording"),
         "unexpected error: {error}"
     );
 }
@@ -470,16 +478,16 @@ fn replay_rejects_a_mismatched_failed_send() {
 }
 
 #[test]
-fn replay_rejects_trace_truncated_before_transaction_acceptance() {
+fn replay_rejects_trace_truncated_before_relay_marks_transaction_known() {
     let mut case: ReplayCase =
         serde_json::from_slice(include_bytes!("fixtures/sync-relay-disconnect-seed7.json"))
             .expect("valid pinned replay case");
-    let acceptance = case
+    let marker = case
         .actions
         .iter()
-        .position(|action| matches!(action, ReplayAction::Accepted { .. }))
-        .expect("recorded acceptance");
-    case.actions.truncate(acceptance);
+        .position(|action| matches!(action, ReplayAction::RelayMarkedKnown { .. }))
+        .expect("recorded Relay known marker");
+    case.actions.truncate(marker);
 
     let error = replay_case(case).expect_err("a truncated trace must not report success");
     assert!(
@@ -504,7 +512,7 @@ fn replay_rejects_an_input_disguised_as_nested() {
     for action in &mut case.actions[index..] {
         match action {
             ReplayAction::Incoming { at_ns, .. }
-            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::RelayMarkedKnown { at_ns, .. }
             | ReplayAction::Disconnected { at_ns, .. } => *at_ns += 100_000_000,
             _ => panic!("unexpected pinned action"),
         }
@@ -565,7 +573,7 @@ fn replay_allows_input_at_the_timer_deadline() {
     for action in &mut case.actions {
         match action {
             ReplayAction::Incoming { at_ns, .. }
-            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::RelayMarkedKnown { at_ns, .. }
             | ReplayAction::Disconnected { at_ns, .. }
                 if *at_ns == 177_000_000 =>
             {
@@ -606,7 +614,7 @@ fn replay_allows_a_callback_to_cross_a_timer_deadline() {
     for action in &mut case.actions[response..] {
         match action {
             ReplayAction::Incoming { at_ns, .. }
-            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::RelayMarkedKnown { at_ns, .. }
             | ReplayAction::Disconnected { at_ns, .. } => *at_ns += 100_000_000,
             _ => panic!("unexpected pinned action"),
         }
@@ -652,7 +660,7 @@ fn replay_allows_a_timer_due_before_the_first_connection() {
                 *at_ns = 260_000_000
             }
             ReplayAction::Incoming { at_ns, .. }
-            | ReplayAction::Accepted { at_ns, .. }
+            | ReplayAction::RelayMarkedKnown { at_ns, .. }
             | ReplayAction::Disconnected { at_ns, .. }
                 if *at_ns == 177_000_000 =>
             {
@@ -937,14 +945,14 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 assert_eq!((failed.1, retry.1), (0, 1));
                 assert!(retry.0 >= failed.0 + 30_000_000_000);
                 let mut case = original.clone();
-                let accepted = case
+                let marked_known = case
                     .actions
                     .iter()
-                    .position(|action| matches!(action, ReplayAction::Accepted { .. }))
+                    .position(|action| matches!(action, ReplayAction::RelayMarkedKnown { .. }))
                     .unwrap();
-                let at_ns = case.actions[accepted].at_ns();
+                let at_ns = case.actions[marked_known].at_ns();
                 case.actions
-                    .insert(accepted, ReplayAction::FailNextSend { at_ns });
+                    .insert(marked_known, ReplayAction::FailNextSend { at_ns });
                 std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
                 let output = child(REPLAY, seed, scenario);
                 assert!(

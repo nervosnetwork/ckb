@@ -63,7 +63,9 @@ enum ReplayAction {
         peer: usize,
         bytes: Vec<u8>,
     },
-    Accepted {
+    // Versions 1 and 2 use this wire name for Relay bookkeeping only.
+    #[serde(rename = "Accepted")]
+    RelayMarkedKnown {
         at_ns: u64,
         tx_hash: Vec<u8>,
     },
@@ -84,7 +86,7 @@ impl ReplayAction {
             | Self::Outgoing { at_ns, .. }
             | Self::FailNextSend { at_ns, .. }
             | Self::FailedSend { at_ns, .. }
-            | Self::Accepted { at_ns, .. }
+            | Self::RelayMarkedKnown { at_ns, .. }
             | Self::Disconnected { at_ns, .. } => *at_ns,
         }
     }
@@ -1211,7 +1213,7 @@ fn sync_and_relay_timers_share_one_simulated_node() {
     assert!(
         trace
             .iter()
-            .any(|(_, event)| event == "transaction accepted")
+            .any(|(_, event)| event == "relay marked transaction known")
     );
 }
 
@@ -3178,7 +3180,7 @@ fn run_relay_with_recording(
                     relayer.received(Arc::clone(&protocol), peer, bytes.into()).await;
                     if relayer.shared().state().already_known_tx(&expected_hash) {
                         assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_none());
-                        record_replay_action(&receiver_script, || ReplayAction::Accepted { at_ns: replay_now_ns(), tx_hash: expected_hash.as_slice().to_vec() });
+                        record_replay_action(&receiver_script, || ReplayAction::RelayMarkedKnown { at_ns: replay_now_ns(), tx_hash: expected_hash.as_slice().to_vec() });
                         break;
                     }
                     assert!(relayer.shared().state().unknown_tx_hashes().get_priority(&expected_hash).is_some());
@@ -3244,7 +3246,7 @@ fn run_relay_with_recording(
         receiver_trace
             .lock()
             .unwrap()
-            .push((turmoil::elapsed(), "transaction accepted".into()));
+            .push((turmoil::elapsed(), "relay marked transaction known".into()));
         Ok(())
     });
     sim.client("sender", async move {
@@ -3676,11 +3678,19 @@ fn run_sync(hold_headers: bool, drop_block: bool) {
                 .state()
                 .already_known_tx(&leader_transaction_hash)
         );
-        progress(|| format!("{} transaction accepted", replay_now_ns()));
+        assert!(
+            relayer
+                .shared()
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&leader_transaction_hash)
+                .is_none()
+        );
+        progress(|| format!("{} relay marked transaction known", replay_now_ns()));
         leader_trace
             .lock()
             .unwrap()
-            .push((turmoil::elapsed(), "transaction accepted"));
+            .push((turmoil::elapsed(), "relay marked transaction known"));
         let mut writer = writer_task.await.unwrap()?;
         writer.write_all(b"ok").await?;
         Ok(())
