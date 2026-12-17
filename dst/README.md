@@ -81,6 +81,14 @@ passing run does not guarantee byte-for-byte replay or cover every peer schedule
 
 ## Running scenarios
 
+Use `make test-dst-p2p-fast` for local protocol checks and
+`make test-dst-p2p-replay` for recorded cases and selected trace comparisons.
+Run `make test-dst-p2p-integration` for real services and Tentacle.
+`make test-dst-p2p-experimental` isolates the controlled block queue.
+The replay target still uses real services in some fixtures. Its comparisons
+apply only to recorded events. New Sync tests default to the fast group unless
+classified in the Makefile.
+
 Run `make test-dst-p2p` for the simulation clock and header-storage adapter
 checks, network protocol and peer-selection tests, Sync/Relay tests, the public
 simulation API check, and standalone P2P scenarios. Set `CKB_DST_SEEDS=1,2,3` to select seeds for the
