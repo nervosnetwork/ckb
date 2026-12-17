@@ -362,6 +362,88 @@ fn unregister_session(sync: &MockProtocolContext, relay: &MockProtocolContext, p
     relay.remove_peer(peer);
 }
 
+// Only for the single-driver fixtures where every session negotiates both
+// protocols. Run after both callbacks, never during a partial transition.
+fn check_session_state(
+    shared: &crate::SyncShared,
+    sync: &MockProtocolContext,
+    relay: &MockProtocolContext,
+    connected: &std::collections::HashSet<PeerIndex>,
+    hash: &packed::Byte32,
+) -> Result<(), String> {
+    let mut expected: Vec<_> = connected.iter().copied().collect();
+    expected.sort();
+    for context in [sync, relay] {
+        let actual = context.connected_peers();
+        if actual != expected {
+            return Err(format!(
+                "protocol {:?}: expected {expected:?}, observed {actual:?}",
+                context.protocol_id()
+            ));
+        }
+        let bans = context.take_bans();
+        if !bans.is_empty() {
+            return Err(format!("unexpected peer bans: {bans:?}"));
+        }
+    }
+    let state = shared.state();
+    let peers = &state.peers().state;
+    if peers.len() != expected.len() {
+        return Err(format!(
+            "expected {expected:?}, shared state has {} peers",
+            peers.len()
+        ));
+    }
+    let mut started = 0;
+    for peer in expected {
+        let entry = peers
+            .get(&peer)
+            .ok_or_else(|| format!("missing shared peer {peer:?}"))?;
+        started += usize::from(entry.sync_started());
+    }
+    let counted = state.n_sync_started().load(Ordering::Acquire);
+    if started != counted {
+        return Err(format!(
+            "sync started on {started} peers, counter is {counted}"
+        ));
+    }
+    if state.already_known_tx(hash) && state.unknown_tx_hashes().get_priority(hash).is_some() {
+        return Err(format!("known transaction {hash:?} remains queued"));
+    }
+    Ok(())
+}
+
+#[test]
+fn session_checks_detect_missing_registration_and_unexpected_bans() {
+    let (_chain, relayer, _) = build_chain(0);
+    let sync = MockProtocolContext::new(SupportProtocols::Sync);
+    let relay = MockProtocolContext::new(SupportProtocols::RelayV3);
+    let hash = packed::Byte32::zero();
+    let peer = PeerIndex::from(1);
+    let connected = std::collections::HashSet::from([peer]);
+    let check = || check_session_state(relayer.shared(), &sync, &relay, &connected, &hash);
+    register_session(&sync, &relay, peer, "3");
+    assert!(check().unwrap_err().contains("shared state"));
+    relayer.shared().state().peers().relay_connected(peer);
+    check().unwrap();
+    let state = relayer.shared().state();
+    state.n_sync_started().store(1, Ordering::Release);
+    assert!(check().unwrap_err().contains("counter"));
+    state.n_sync_started().store(0, Ordering::Release);
+    state.mark_as_known_txs(std::iter::once(hash.clone()));
+    state.unknown_tx_hashes().push(
+        hash.clone(),
+        crate::types::UnknownTxHashPriority::for_test(peer, std::time::Instant::now(), false),
+    );
+    assert!(check().unwrap_err().contains("remains queued"));
+    state.mark_as_known_txs(std::iter::once(hash.clone()));
+    check().unwrap();
+    relay.ban_peer(peer, Duration::from_secs(1), "unexpected".into());
+    assert!(check().unwrap_err().contains("unexpected peer bans"));
+    relay.remove_peer(peer);
+    assert!(check().unwrap_err().contains("protocol"));
+}
+
 #[test]
 fn session_is_visible_to_both_protocols_until_disconnect() {
     let sync = MockProtocolContext::new(SupportProtocols::Sync);

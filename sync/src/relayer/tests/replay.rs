@@ -300,6 +300,8 @@ fn replay_case(case: ReplayCase) -> Result<(), String> {
                     }
                     _ => return Err(std::io::Error::other(format!("action {index}: invalid replay action order"))),
                 }
+                check_session_state(relayer.shared(), &sync_context, &relay_context, &connected, &expected_hash)
+                    .map_err(|reason| std::io::Error::other(format!("action {index} at {at:?}: {reason}")))?;
             }
             if !connected.is_empty() || !marked_known || outgoing.try_recv().is_ok()
                 || relay_context.send_failure_pending()
