@@ -3,6 +3,9 @@ name = "ckb-dst"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+description = "Deterministic simulation runner for CKB peer-to-peer protocols"
+homepage = "https://github.com/nervosnetwork/ckb"
+repository = "https://github.com/nervosnetwork/ckb"
 publish = false
 
 [dependencies]

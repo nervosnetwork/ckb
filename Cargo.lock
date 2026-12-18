@@ -1777,7 +1777,6 @@ dependencies = [
  "ckb-jsonrpc-types",
  "ckb-light-client-protocol-server",
  "ckb-logger",
- "ckb-logger-service",
  "ckb-metrics",
  "ckb-network",
  "ckb-proposal-table",
