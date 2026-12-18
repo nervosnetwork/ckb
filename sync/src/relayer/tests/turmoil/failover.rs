@@ -1,0 +1,313 @@
+//! Three Sync handlers with independent stores and Turmoil TCP connections.
+use super::*;
+use crate::synchronizer::{NOT_IBD_BLOCK_FETCH_TOKEN, SEND_GET_HEADERS_TOKEN, Synchronizer};
+use ckb_chain::ChainServiceScope;
+use ckb_chain_spec::consensus::Consensus;
+use ckb_store::ChainStore;
+use ckb_types::packed::Byte32;
+
+struct Node {
+    sync: Synchronizer,
+    context: Arc<MockProtocolContext>,
+    trace: Vec<String>,
+    _chain: ChainServiceScope,
+}
+
+impl Node {
+    async fn new(consensus: Consensus, height: u64) -> Self {
+        let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+            .consensus(consensus)
+            .async_handle(handle)
+            .build()
+            .unwrap();
+        let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+        crate::tests::util::generate_blocks(&shared, chain.chain_controller(), height);
+        let shared = Arc::new(crate::SyncShared::new(
+            shared,
+            Default::default(),
+            pack.take_relay_tx_receiver(),
+        ));
+        shared.use_simulation_clock(1_000);
+        let mut sync = Synchronizer::new(chain.chain_controller().clone(), shared);
+        sync.inline_blocking_for_simulation();
+        let context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+        sync.init(Arc::clone(&context) as _).await;
+        Self {
+            sync,
+            context,
+            trace: Vec::new(),
+            _chain: chain,
+        }
+    }
+
+    fn record(&mut self, event: impl std::fmt::Display) {
+        let entry = format!("{} {event}", replay_now_ns());
+        progress(|| entry.clone());
+        self.trace.push(entry);
+    }
+
+    async fn connect(&mut self, peer: PeerIndex) {
+        self.record(format!("connect {peer:?}"));
+        let mut info = simulated_peer(peer);
+        info.protocols
+            .insert(self.context.protocol_id(), "3".into());
+        self.context.add_peer(info);
+        self.sync
+            .connected(Arc::clone(&self.context) as _, peer, "3")
+            .await;
+    }
+
+    async fn disconnect(&mut self, peer: PeerIndex) {
+        self.record(format!("disconnect {peer:?}"));
+        self.sync
+            .disconnected(Arc::clone(&self.context) as _, peer)
+            .await;
+        self.context.remove_peer(peer);
+        assert!(!self.sync.shared().state().peers().state.contains_key(&peer));
+        assert!(self.context.take_bans().is_empty());
+    }
+
+    async fn deliver(&mut self, peer: PeerIndex, bytes: Vec<u8>) {
+        self.record(format!(
+            "incoming {peer:?} {:?}",
+            ckb_hash::blake2b_256(&bytes)
+        ));
+        self.sync
+            .received(Arc::clone(&self.context) as _, peer, bytes.into())
+            .await;
+    }
+
+    async fn receive(&mut self, peer: PeerIndex, socket: &mut TcpStream) {
+        let (id, bytes) = read_frame(socket).await.unwrap();
+        assert_eq!(id, self.context.protocol_id());
+        self.deliver(peer, bytes).await;
+    }
+
+    async fn send(&mut self, peer: PeerIndex, socket: &mut TcpStream, count: usize, limit: usize) {
+        self.context.wait_for_sent_messages(count).await;
+        let sent = self.context.take_sent_messages();
+        assert_eq!(sent.len(), count);
+        for (id, to, bytes) in sent.into_iter().take(limit) {
+            assert_eq!((id, to), (self.context.protocol_id(), peer));
+            self.record(format!(
+                "outgoing {to:?} {:?}",
+                ckb_hash::blake2b_256(&bytes)
+            ));
+            write_frame(socket, id, &bytes).await.unwrap();
+        }
+    }
+
+    async fn request(&mut self, peer: PeerIndex, socket: &mut TcpStream, token: u64) {
+        self.record(format!("notify {token}"));
+        self.sync
+            .notify(Arc::clone(&self.context) as _, token)
+            .await;
+        self.send(peer, socket, 1, 1).await;
+    }
+
+    fn check_inflight(&self, peer: PeerIndex, hashes: &[Byte32], first: usize) {
+        let inflight = self.sync.shared().state().read_inflight_blocks();
+        assert_eq!(inflight.total_inflight_count(), hashes.len() - first);
+        for (index, hash) in hashes.iter().enumerate().skip(first) {
+            let key = (index as u64 + 1, hash.clone()).into();
+            assert_eq!(inflight.inflight_state_by_block(&key).unwrap().peer, peer);
+        }
+    }
+}
+
+async fn serve(consensus: Consensus, primary: bool) -> turmoil::Result {
+    let mut source = Node::new(consensus, SYNC_BLOCKS).await;
+    let listener = TcpListener::bind("0.0.0.0:2345").await?;
+    let (mut socket, _) = listener.accept().await?;
+    let peer = PeerIndex::from(0);
+    source.connect(peer).await;
+    source.receive(peer, &mut socket).await;
+    source.send(peer, &mut socket, 1, 1).await;
+    let (id, request) = read_frame(&mut socket).await?;
+    assert_eq!(id, source.context.protocol_id());
+    let first = if primary { 1 } else { 2 };
+    let hashes = (first..=SYNC_BLOCKS)
+        .map(|n| source.sync.shared().store().get_block_hash(n).unwrap())
+        .collect::<Vec<_>>();
+    let count = hashes.len();
+    let expected = packed::SyncMessage::new_builder()
+        .set(
+            packed::GetBlocks::new_builder()
+                .block_hashes(hashes)
+                .build(),
+        )
+        .build();
+    assert_eq!(request, expected.as_slice());
+    source.deliver(peer, request).await;
+    // A processes the whole request, but the transport closes before block 3.
+    source.send(peer, &mut socket, count, 2).await;
+    if primary {
+        drop(socket);
+        source.disconnect(peer).await;
+        let (mut socket, _) = listener.accept().await?;
+        let new_peer = PeerIndex::from(1);
+        source.connect(new_peer).await;
+        source.receive(new_peer, &mut socket).await;
+        source.send(new_peer, &mut socket, 1, 1).await;
+        assert_eq!(socket.read(&mut [0]).await?, 0);
+        source.disconnect(new_peer).await;
+    } else {
+        assert_eq!(socket.read(&mut [0]).await?, 0);
+        source.disconnect(peer).await;
+    }
+    Ok(())
+}
+
+#[test]
+fn three_node_sync_failover() {
+    const TRACE: &str = "CKB_DST_FAILOVER_TRACE";
+    let Some(path) = std::env::var_os(TRACE) else {
+        for seed in [7, 19] {
+            for early in [false, true] {
+                let run = || {
+                    watchdog::node_trace(
+                        "failover::three_node_sync_failover",
+                        seed,
+                        TRACE,
+                        &format!("early={early}"),
+                        |cmd| {
+                            cmd.env("CKB_DST_EARLY_REPLY", early.to_string());
+                        },
+                    )
+                };
+                assert_eq!(run(), run(), "seed={seed}, early={early}");
+            }
+        }
+        return;
+    };
+    let seed = std::env::var("CKB_DST_SEEDS")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let early = std::env::var("CKB_DST_EARLY_REPLY")
+        .unwrap()
+        .parse::<bool>()
+        .unwrap();
+    progress(|| format!("seed={seed} early={early}"));
+    let consensus = {
+        let (_chain, relay, _) = build_chain_with_pool(0, REPLAY_EPOCH_MS, false);
+        relay.shared().consensus().clone()
+    };
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(10))
+        .build();
+    sim.client("a", serve(consensus.clone(), true));
+    sim.client("b", serve(consensus.clone(), false));
+    sim.client("c", async move {
+        let mut c = Node::new(consensus, 0).await;
+        let shared = Arc::clone(c.sync.shared());
+        let mut updates = shared
+            .shared()
+            .notify_controller()
+            .watch_new_block("failover")
+            .await;
+        let [a, b, new_a] = [0, 1, 2].map(PeerIndex::from);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Ask both sources before processing either response, so both
+        // peers advertise the same tip to C.
+        let mut primary = TcpStream::connect(("a", 2345)).await?;
+        let mut backup = TcpStream::connect(("b", 2345)).await?;
+        c.connect(a).await;
+        c.request(a, &mut primary, SEND_GET_HEADERS_TOKEN).await;
+        c.connect(b).await;
+        c.request(b, &mut backup, SEND_GET_HEADERS_TOKEN).await;
+        c.receive(a, &mut primary).await;
+        c.receive(b, &mut backup).await;
+        let tip = shared.state().shared_best_header();
+        assert_eq!(tip.number(), SYNC_BLOCKS);
+        let hashes: Vec<_> = (1..=SYNC_BLOCKS)
+            .map(|n| {
+                shared
+                    .active_chain()
+                    .get_ancestor(&tip.hash(), n)
+                    .unwrap()
+                    .hash()
+            })
+            .collect();
+        c.request(a, &mut primary, NOT_IBD_BLOCK_FETCH_TOKEN).await;
+        c.check_inflight(a, &hashes, 0);
+        c.receive(a, &mut primary).await;
+        let (id, late) = read_frame(&mut primary).await?;
+        assert_eq!(id, c.context.protocol_id());
+        wait_for_tip(
+            &c.context,
+            &mut updates,
+            || shared.active_chain().tip_header().number() == 1,
+            Duration::from_secs(5),
+        )
+        .await?;
+        c.record("block 1 verified");
+        c.check_inflight(a, &hashes, 1);
+        assert_eq!(primary.read(&mut [0]).await?, 0);
+        drop(primary);
+        c.disconnect(a).await;
+        assert_eq!(
+            shared.state().read_inflight_blocks().total_inflight_count(),
+            0
+        );
+        // Drive the next fetch callback without waiting for a download timeout.
+        // The expected destination is only checked after Sync selects it.
+        c.request(b, &mut backup, NOT_IBD_BLOCK_FETCH_TOKEN).await;
+        c.check_inflight(b, &hashes, 1);
+        let mut reconnected = TcpStream::connect(("a", 2345)).await?;
+        c.connect(new_a).await;
+        c.request(new_a, &mut reconnected, SEND_GET_HEADERS_TOKEN)
+            .await;
+        c.receive(new_a, &mut reconnected).await;
+        c.check_inflight(b, &hashes, 1);
+        // The old frame was buffered before EOF. Never relabel it with the new session ID.
+        let (id, second) = read_frame(&mut backup).await?;
+        assert_eq!(id, c.context.protocol_id());
+        assert_eq!(second, late);
+        let mut buffered = Some(late);
+        if early {
+            c.deliver(a, buffered.take().unwrap()).await;
+            let remaining = shared.state().read_inflight_blocks().peer_inflight_count(b);
+            c.record(format!("after old reply: {remaining} outstanding on B"));
+            assert!(!shared.state().peers().state.contains_key(&a));
+        }
+        c.deliver(b, second).await;
+        c.check_inflight(b, &hashes, 2);
+        c.receive(b, &mut backup).await;
+        wait_for_tip(
+            &c.context,
+            &mut updates,
+            || shared.active_chain().tip_header().hash() == tip.hash(),
+            Duration::from_secs(5),
+        )
+        .await?;
+        assert_eq!(
+            shared.state().read_inflight_blocks().total_inflight_count(),
+            0
+        );
+        // In the control case B must finish independently of the buffered reply.
+        if let Some(bytes) = buffered {
+            c.deliver(a, bytes).await;
+            assert_eq!(shared.active_chain().tip_header().hash(), tip.hash());
+        }
+        assert!(!shared.state().peers().state.contains_key(&a));
+        assert_eq!(shared.state().peers().state.len(), 2);
+        for (i, hash) in hashes.iter().enumerate() {
+            assert_eq!(shared.store().get_block_hash(i as u64 + 1).unwrap(), *hash);
+        }
+        c.record(format!("tip {:?}", tip.hash()));
+        drop(backup);
+        drop(reconnected);
+        c.disconnect(b).await;
+        c.disconnect(new_a).await;
+        assert!(shared.state().peers().state.is_empty());
+        assert_eq!(shared.state().n_sync_started().load(Ordering::Acquire), 0);
+        assert_eq!(c.context.sent_messages_len(), 0);
+        std::fs::write(path, c.trace.join("\n"))?;
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}

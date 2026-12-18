@@ -129,7 +129,7 @@ pub(super) fn run(
     Ok((output, journal))
 }
 
-pub(super) fn two_node_trace(
+pub(super) fn node_trace(
     test: &str,
     seed: u64,
     trace_key: &str,

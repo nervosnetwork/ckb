@@ -24,7 +24,7 @@ DST_SYNC := relayer::tests::turmoil::
 DST_EXPLORE := explore::
 DST_CORPUS := $(addprefix $(DST_EXPLORE),replay_ corpus_)
 DST_REPLAY := replay:: $(DST_CORPUS)
-DST_TRACES := seeded_two_nodes_replay_across_processes sync_and_relay_node_replays_across_processes relay_simulation_replays_across_processes sync_simulation_replays_across_processes
+DST_TRACES := failover::three_node_sync_failover seeded_two_nodes_replay_across_processes sync_and_relay_node_replays_across_processes relay_simulation_replays_across_processes sync_simulation_replays_across_processes
 DST_SERVICE := two_node_trace_ two_simulated_nodes_ simulated_node_persists_ simulated_node_cleans_ sync_and_relay_complete_ sync_recovers_ sync_retries_lost_
 DST_EXPERIMENT := controlled_block_sync_replays_across_processes
 

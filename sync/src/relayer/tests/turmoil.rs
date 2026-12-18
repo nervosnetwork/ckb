@@ -249,6 +249,7 @@ fn record_replay_action(
     }
 }
 
+mod failover;
 mod relay_schedule;
 mod sync_schedule;
 mod two_nodes;
@@ -1633,7 +1634,7 @@ fn sync_and_relay_timers_share_one_simulated_node() {
 
 #[test]
 fn two_node_trace_records_protocol_and_tip_events() {
-    let trace = watchdog::two_node_trace(
+    let trace = watchdog::node_trace(
         "two_simulated_nodes_sync_real_blocks",
         7,
         "CKB_DST_TWO_NODE_TRACE",
@@ -1719,7 +1720,7 @@ fn controlled_block_sync_replays_across_processes() {
         } else {
             "two_simulated_nodes_sync_real_blocks"
         };
-        watchdog::two_node_trace(
+        watchdog::node_trace(
             test,
             seed,
             "CKB_DST_TWO_NODE_TRACE",
@@ -1827,7 +1828,7 @@ fn seeded_two_nodes_replay_across_processes() {
         let scenario = format!(
             "relay={relay_tx}, hold={hold_link}, drop={drop_request}, batch={batch}, reconnect={reconnect}"
         );
-        watchdog::two_node_trace(
+        watchdog::node_trace(
             "seeded_two_nodes_replay_across_processes",
             seed,
             TRACE,
