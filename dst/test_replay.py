@@ -114,6 +114,15 @@ class ReplayCommandTest(unittest.TestCase):
             scenario = "disconnect-before-announcement"
             self.invoke(tmp, original, "--record", scenario)
             case = json.loads(original.read_bytes())
+            environment = case["environment"]
+            self.assertIn("rustc", environment["rustc"])
+            self.assertTrue(environment["lock_hash"])
+            self.assertIn("turmoil", environment["dependencies"])
+            old_revision = environment["revision"]
+            environment["revision"] = "other-revision"
+            original.write_text(json.dumps(case), encoding="utf-8")
+            self.assertIn("DST environment changed", self.invoke(tmp, original))
+            environment["revision"] = old_revision
             del case["kind"]
             failure = {"version": 1, "reason": "timeout", "actions": case["actions"][:3]}
             artifact = Path(tmp) / "failure.json"
@@ -189,6 +198,7 @@ class ReplayCommandTest(unittest.TestCase):
 
             artifact, = Path(tmp).glob("failures/session-*/failure.json")
             failure = json.loads(artifact.read_bytes())
+            self.assertEqual(failure["environment"], case["environment"])
             self.assertEqual(failure["actions"], case["actions"][:index + 1])
             second.unlink()
             self.assertIn("matching failure", self.invoke(tmp, artifact, "--reproduce"))

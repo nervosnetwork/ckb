@@ -31,6 +31,8 @@ enum Reason {
 #[serde(deny_unknown_fields)]
 struct Failure {
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<Environment>,
     job: Job,
     reason: Reason,
     actions: Vec<ReplayAction>,
@@ -76,6 +78,7 @@ impl Run {
         let dir = self.dir.keep();
         let failure = Failure {
             version: 1,
+            environment: Some(Environment::current().clone()),
             job,
             reason,
             actions: Self::actions(&dir),
@@ -321,6 +324,9 @@ pub(super) fn dispatch() -> bool {
     } else if let Some(path) = env::var_os(REPRODUCE) {
         let failure: Failure = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(failure.version, 1, "unsupported failure format");
+        if let Some(environment) = &failure.environment {
+            environment.warn_if_changed();
+        }
         if let Some(output) = env::var_os("CKB_DST_PROMOTE") {
             failure.promote(Path::new(&output));
             return true;

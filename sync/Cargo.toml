@@ -62,6 +62,7 @@ ckb-block-filter = { workspace = true, features = ["simulation"] }
 ckb-jsonrpc-types.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+toml.workspace = true
 turmoil = "=0.7.2"
 
 [features]

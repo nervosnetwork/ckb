@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub(in crate::relayer::tests) struct ReplayCase {
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<Environment>,
     seed: u64,
     epoch_ms: u64,
     fixture: String,
@@ -16,6 +18,93 @@ pub(in crate::relayer::tests) struct ReplayCase {
     #[serde(default = "default_sync_timers")]
     sync_timers: bool,
     actions: Vec<ReplayAction>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Environment {
+    revision: Option<String>,
+    tracked_changes: Option<bool>,
+    rustc: Option<String>,
+    platform: String,
+    features: Vec<String>,
+    debug_assertions: bool,
+    lock_hash: Option<String>,
+    dependencies: BTreeMap<String, Vec<String>>,
+}
+
+impl Environment {
+    fn current() -> &'static Self {
+        static CURRENT: std::sync::LazyLock<Environment> = std::sync::LazyLock::new(|| {
+            use std::process::Command;
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap();
+            let read = |program: &str, args: &[&str]| {
+                let output = Command::new(program)
+                    .args(args)
+                    .current_dir(root)
+                    .output()
+                    .ok()?;
+                output
+                    .status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            };
+            let lock = std::fs::read_to_string(root.join("Cargo.lock")).ok();
+            let mut dependencies = BTreeMap::<String, Vec<String>>::new();
+            if let Some(packages) = lock
+                .as_deref()
+                .and_then(|s| toml::from_str::<toml::Value>(s).ok())
+                .as_ref()
+                .and_then(|v| v.get("package")?.as_array())
+            {
+                for package in packages {
+                    if let Some(name @ ("tokio" | "tentacle" | "turmoil" | "rand")) =
+                        package.get("name").and_then(toml::Value::as_str)
+                        && let Some(version) = package.get("version").and_then(toml::Value::as_str)
+                    {
+                        dependencies
+                            .entry(name.into())
+                            .or_default()
+                            .push(version.into());
+                    }
+                }
+            }
+            Environment {
+                revision: read("git", &["rev-parse", "HEAD"]),
+                tracked_changes: read("git", &["status", "--porcelain", "--untracked-files=no"])
+                    .map(|s| !s.is_empty()),
+                rustc: read("rustc", &["--version"]),
+                platform: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+                features: [
+                    ("simulation", cfg!(feature = "simulation")),
+                    ("stats", cfg!(feature = "stats")),
+                    ("with_sentry", cfg!(feature = "with_sentry")),
+                ]
+                .into_iter()
+                .filter(|(_, enabled)| *enabled)
+                .map(|(name, _)| name.to_owned())
+                .collect(),
+                debug_assertions: cfg!(debug_assertions),
+                lock_hash: lock.map(|s| {
+                    format!(
+                        "{:#x}",
+                        ckb_types::H256::from(ckb_hash::blake2b_256(s.as_bytes()))
+                    )
+                }),
+                dependencies,
+            }
+        });
+        &CURRENT
+    }
+
+    fn warn_if_changed(&self) {
+        let current = Self::current();
+        if self != current {
+            eprintln!("DST environment changed: recorded {self:?}, current {current:?}");
+        }
+    }
 }
 
 fn default_sync_timers() -> bool {
@@ -810,6 +899,9 @@ pub(super) mod failure;
 use failure::Job;
 
 pub(super) fn replay_session(case: ReplayCase) {
+    if let Some(environment) = &case.environment {
+        environment.warn_if_changed();
+    }
     Job::Replay(case).check(None);
 }
 
@@ -824,6 +916,7 @@ fn session_case(seed: u64, scenario: String, actions: Vec<ReplayAction>) -> Repl
     };
     ReplayCase {
         version,
+        environment: Some(Environment::current().clone()),
         seed,
         epoch_ms: REPLAY_EPOCH_MS,
         fixture: fixture.into(),

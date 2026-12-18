@@ -122,6 +122,17 @@ untagged files remain readable.
 Only session cases contain the recorded protocol messages. Runner logs and
 worker progress files are diagnostic output and cannot be replayed.
 
+### Recording environment
+
+New session and failure files include the Git revision and tracked-change
+flag, local Rust version, architecture and OS, selected ckb-sync features,
+debug assertions, Cargo.lock digest and locked versions of Tokio, Tentacle,
+Turmoil and rand. The versions describe the workspace lockfile, including
+multiple versions of the same crate. Missing tools or a source archive can
+leave fields empty. Untracked files and the contents of local edits are not
+saved. Replay warns on environment drift and still runs the case. Legacy
+inputs without this metadata remain valid.
+
 ### Reproduce a failed session
 
 The parent process supervises each controlled session for 30 seconds of wall
