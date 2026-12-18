@@ -261,10 +261,10 @@ Other targets exercise separate parts of the simulation.
 - `make test-dst-p2p-fast` checks local protocol behavior.
 - `make test-dst-p2p-traces` compares selected events from independent seeded
   runs without feeding a recorded session back into the handlers.
-  It includes [three-node Sync failover](../sync/src/relayer/tests/turmoil/failover.rs)
-  over Turmoil TCP with two real sources, a reconnect and a buffered reply
-  from the old session. Run `cargo test -p ckb-sync --lib three_node_sync_failover`
-  for that scenario alone.
+  It includes [three- and four-node Sync failover](../sync/src/relayer/tests/turmoil/failover.rs)
+  over Turmoil TCP. Run `cargo test -p ckb-sync --lib four_node_sync_failover`
+  for consecutive disconnects, a reply from the old session after reconnect,
+  and the missing-headers control.
   On a busy host, `CKB_DST_TRACE_TIMEOUT_SECS=120 make test-dst-p2p-traces`
   allows each comparison worker up to two minutes of wall time. The default
   is 30 seconds. See [timeout diagnosis](../sync/src/relayer/tests/turmoil.md#trace-worker-timeouts).

@@ -382,6 +382,21 @@ fetch callback must report height 1 with no outstanding requests. Delaying
 delivery of the last block must report height 2 with one block outstanding
 on B. These stalls are injected by the test driver.
 
+`four_node_sync_failover` adds a third source. D asks A, B and C for headers
+and buffers C's valid reply. A and B each deliver one usable block before
+disconnecting. After each disconnect D must clear the remaining requests
+before assigning them to another peer. The driver then dispatches C's headers.
+While C owns the request for block 3, A reconnects under a new session ID.
+Dispatching the old A session's buffered copy of block 2 must leave C's
+request intact. D must verify the exact tip and finish with no outstanding
+blocks or active Sync sessions. Seeds 7 and 19 each run twice in fresh processes.
+
+`four_node_sync_failover_detects_missing_headers` discards C's checked reply.
+The one-second virtual deadline starts when D requests C's headers. Progress
+on A or B cannot extend it. The test expects C's session to remain in
+`Started` at local height 2. This control checks stall detection before the
+normal retry interval. It makes no claim about eventual retry or recovery.
+
 `seeded_two_nodes_replay_across_processes` is a narrower deterministic baseline:
 two real Sync and Relay handlers start with the same fixed three-block chain and
 exchange GetHeaders/SendHeaders in both directions over simulated TCP. A startup

@@ -1,4 +1,4 @@
-//! Three Sync handlers with independent stores and Turmoil TCP connections.
+//! Sync handlers with independent stores and Turmoil TCP connections.
 use super::*;
 use crate::synchronizer::{NOT_IBD_BLOCK_FETCH_TOKEN, SEND_GET_HEADERS_TOKEN, Synchronizer};
 use ckb_chain::ChainServiceScope;
@@ -108,6 +108,7 @@ impl Node {
     fn check_inflight(&self, peer: PeerIndex, hashes: &[Byte32], first: usize) {
         let inflight = self.sync.shared().state().read_inflight_blocks();
         assert_eq!(inflight.total_inflight_count(), hashes.len() - first);
+        assert_eq!(inflight.peer_inflight_count(peer), hashes.len() - first);
         for (index, hash) in hashes.iter().enumerate().skip(first) {
             let key = (index as u64 + 1, hash.clone()).into();
             assert_eq!(inflight.inflight_state_by_block(&key).unwrap().peer, peer);
@@ -115,7 +116,13 @@ impl Node {
     }
 }
 
-async fn serve(consensus: Consensus, primary: bool) -> turmoil::Result {
+enum Source {
+    Primary,
+    Middle,
+    Final(u64),
+}
+
+async fn serve(consensus: Consensus, role: Source) -> turmoil::Result {
     let mut source = Node::new(consensus, SYNC_BLOCKS).await;
     let listener = TcpListener::bind("0.0.0.0:2345").await?;
     let (mut socket, _) = listener.accept().await?;
@@ -125,7 +132,12 @@ async fn serve(consensus: Consensus, primary: bool) -> turmoil::Result {
     source.send(peer, &mut socket, 1, 1).await;
     let (id, request) = read_frame(&mut socket).await?;
     assert_eq!(id, source.context.protocol_id());
-    let first = if primary { 1 } else { 2 };
+    // A buffers block 2 on the wire. The middle source closes after block 2.
+    let first = match role {
+        Source::Primary => 1,
+        Source::Middle => 2,
+        Source::Final(first) => first,
+    };
     let hashes = (first..=SYNC_BLOCKS)
         .map(|n| source.sync.shared().store().get_block_hash(n).unwrap())
         .collect::<Vec<_>>();
@@ -139,9 +151,13 @@ async fn serve(consensus: Consensus, primary: bool) -> turmoil::Result {
         .build();
     assert_eq!(request, expected.as_slice());
     source.deliver(peer, request).await;
-    // A processes the whole request, but the transport closes before block 3.
-    source.send(peer, &mut socket, count, 2).await;
-    if primary {
+    let limit = match role {
+        Source::Primary => 2,
+        Source::Middle => 1,
+        Source::Final(_) => count,
+    };
+    source.send(peer, &mut socket, count, limit).await;
+    if matches!(role, Source::Primary) {
         drop(socket);
         source.disconnect(peer).await;
         let (mut socket, _) = listener.accept().await?;
@@ -152,7 +168,10 @@ async fn serve(consensus: Consensus, primary: bool) -> turmoil::Result {
         assert_eq!(socket.read(&mut [0]).await?, 0);
         source.disconnect(new_peer).await;
     } else {
-        assert_eq!(socket.read(&mut [0]).await?, 0);
+        if matches!(role, Source::Final(_)) {
+            assert_eq!(socket.read(&mut [0]).await?, 0);
+        }
+        drop(socket);
         source.disconnect(peer).await;
     }
     Ok(())
@@ -223,13 +242,13 @@ fn three_node_sync_failover_detects_stalls() {
     }
 }
 
-// B stays connected and serves the entire remaining chain without injected
-// loss. Five fetch intervals are a budget for this scenario only.
+// Five fetch intervals are a budget for a healthy link in this fixture only.
 const STALL_WINDOW: Duration = Duration::from_secs(1);
 
 async fn watch_progress(
     shared: &crate::SyncShared,
     peer: PeerIndex,
+    goal: u64,
     mut updates: tokio::sync::watch::Receiver<Byte32>,
 ) -> std::io::Result<()> {
     let state = shared.state();
@@ -239,8 +258,11 @@ async fn watch_progress(
         .expect("backup header");
     assert_eq!(target.hash(), state.shared_best_header().hash());
     let mut height = shared.active_chain().tip_header().number();
-    assert!(height < target.number(), "backup must be ahead");
-    while height < target.number() {
+    assert!(
+        height < goal && goal <= target.number(),
+        "backup must be ahead"
+    );
+    while height < goal {
         let advanced = updates.wait_for(|_| shared.active_chain().tip_header().number() > height);
         match tokio::time::timeout(STALL_WINDOW, advanced).await {
             Ok(Ok(_)) => height = shared.active_chain().tip_header().number(),
@@ -250,8 +272,7 @@ async fn watch_progress(
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
-                        "Sync stalled for {STALL_WINDOW:?} at height {height}, backup={peer:?}, target={}, inflight={inflight}",
-                        target.number()
+                        "Sync stalled for {STALL_WINDOW:?} at height {height}, peer={peer:?}, target={goal}, inflight={inflight}"
                     ),
                 ));
             }
@@ -263,19 +284,14 @@ async fn watch_progress(
 fn run_failover(seed: u64, scenario: Scenario) -> turmoil::Result {
     let early = matches!(scenario, Scenario::Replay { early: true, .. });
     progress(|| format!("seed={seed} early={early}"));
-    let consensus = {
-        let (_runtime, builder) = fixture_builder();
-        let (_chain, relay, _, _) =
-            build_chain_pool_mode(0, REPLAY_EPOCH_MS, PoolMode::Closed, builder);
-        relay.shared().consensus().clone()
-    };
+    let consensus = fixture_consensus();
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
         .simulation_duration(Duration::from_secs(10))
         .build();
-    sim.client("a", serve(consensus.clone(), true));
-    sim.client("b", serve(consensus.clone(), false));
+    sim.client("a", serve(consensus.clone(), Source::Primary));
+    sim.client("b", serve(consensus.clone(), Source::Final(2)));
     sim.client("c", async move {
         let mut c = Node::new(consensus, 0).await;
         let shared = Arc::clone(c.sync.shared());
@@ -298,15 +314,7 @@ fn run_failover(seed: u64, scenario: Scenario) -> turmoil::Result {
         c.receive(b, &mut backup).await;
         let tip = shared.state().shared_best_header();
         assert_eq!(tip.number(), SYNC_BLOCKS);
-        let hashes: Vec<_> = (1..=SYNC_BLOCKS)
-            .map(|n| {
-                shared
-                    .active_chain()
-                    .get_ancestor(&tip.hash(), n)
-                    .unwrap()
-                    .hash()
-            })
-            .collect();
+        let hashes = expected_hashes(&shared, &tip.hash());
         c.request(a, &mut primary, NOT_IBD_BLOCK_FETCH_TOKEN).await;
         c.check_inflight(a, &hashes, 0);
         c.receive(a, &mut primary).await;
@@ -329,7 +337,7 @@ fn run_failover(seed: u64, scenario: Scenario) -> turmoil::Result {
             0
         );
         assert!(c.context.get_peer(b).is_some());
-        let monitor = watch_progress(&shared, b, updates.clone());
+        let monitor = watch_progress(&shared, b, SYNC_BLOCKS, updates.clone());
         let recover = async {
             match scenario {
                 Scenario::IdleFetch => tokio::time::sleep(STALL_WINDOW * 2).await,
@@ -410,6 +418,229 @@ fn run_failover(seed: u64, scenario: Scenario) -> turmoil::Result {
         assert_eq!(c.context.sent_messages_len(), 0);
         if let Scenario::Replay { path, .. } = scenario {
             std::fs::write(path, c.trace.join("\n"))?;
+        }
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run())
+}
+
+fn expected_hashes(shared: &crate::SyncShared, tip: &Byte32) -> Vec<Byte32> {
+    let chain = shared.active_chain();
+    (1..=SYNC_BLOCKS)
+        .map(|n| chain.get_ancestor(tip, n).unwrap().hash())
+        .collect()
+}
+
+fn fixture_consensus() -> Consensus {
+    let (_runtime, builder) = fixture_builder();
+    let (_chain, relay, _, _) =
+        build_chain_pool_mode(0, REPLAY_EPOCH_MS, PoolMode::Closed, builder);
+    relay.shared().consensus().clone()
+}
+
+#[test]
+fn four_node_sync_failover() {
+    const TRACE: &str = "CKB_DST_FOUR_NODE_TRACE";
+    let Some(path) = std::env::var_os(TRACE) else {
+        for seed in [7, 19] {
+            let run = || {
+                watchdog::node_trace(
+                    "failover::four_node_sync_failover",
+                    seed,
+                    TRACE,
+                    "two disconnects",
+                    |_| {},
+                )
+            };
+            assert_eq!(run(), run(), "seed={seed}");
+        }
+        return;
+    };
+    let seed = std::env::var("CKB_DST_SEEDS").unwrap().parse().unwrap();
+    progress(|| format!("seed={seed} two disconnects"));
+    run_cascade(seed, Cascade::Replay(path)).unwrap();
+}
+
+enum Cascade {
+    Replay(std::ffi::OsString),
+    DropHeaders,
+}
+
+#[test]
+fn four_node_sync_failover_detects_missing_headers() {
+    let error = run_cascade(7, Cascade::DropHeaders).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("GetHeaders stalled at height 2"),
+        "{message}"
+    );
+    assert!(message.contains("phase=started"), "{message}");
+}
+
+fn run_cascade(seed: u64, scenario: Cascade) -> turmoil::Result {
+    let consensus = fixture_consensus();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(10))
+        .build();
+    sim.client("a", serve(consensus.clone(), Source::Primary));
+    sim.client("b", serve(consensus.clone(), Source::Middle));
+    sim.client("c", serve(consensus.clone(), Source::Final(3)));
+    sim.client("d", async move {
+        let mut d = Node::new(consensus, 0).await;
+        let shared = Arc::clone(d.sync.shared());
+        let mut updates = shared
+            .shared()
+            .notify_controller()
+            .watch_new_block("cascade")
+            .await;
+        let [a, b, c, new_a] = [0, 1, 2, 3].map(PeerIndex::from);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut first = TcpStream::connect(("a", 2345)).await?;
+        let mut middle = TcpStream::connect(("b", 2345)).await?;
+        let mut last = TcpStream::connect(("c", 2345)).await?;
+        for (peer, socket) in [(a, &mut first), (b, &mut middle)] {
+            d.connect(peer).await;
+            d.request(peer, socket, SEND_GET_HEADERS_TOKEN).await;
+        }
+        d.connect(c).await;
+        let header_deadline = tokio::time::Instant::now() + STALL_WINDOW;
+        d.request(c, &mut last, SEND_GET_HEADERS_TOKEN).await;
+        d.receive(a, &mut first).await;
+        d.receive(b, &mut middle).await;
+        let tip = shared.state().shared_best_header();
+        assert_eq!(tip.number(), SYNC_BLOCKS);
+        let hashes = expected_hashes(&shared, &tip.hash());
+
+        // Check C's real response before delaying or dropping its dispatch.
+        let (id, headers) =
+            tokio::time::timeout_at(header_deadline, read_frame(&mut last)).await??;
+        assert_eq!(id, d.context.protocol_id());
+        let msg = packed::SyncMessageReader::from_slice(&headers).unwrap();
+        let packed::SyncMessageUnionReader::SendHeaders(reply) = msg.to_enum() else {
+            panic!("expected SendHeaders from C")
+        };
+        assert_eq!(
+            reply
+                .headers()
+                .iter()
+                .map(|h| h.calc_header_hash())
+                .collect::<Vec<_>>(),
+            hashes
+        );
+        let mut late = None;
+        for (index, (peer, mut socket)) in [(a, first), (b, middle)].into_iter().enumerate() {
+            let height = index as u64 + 1;
+            let monitor = watch_progress(&shared, peer, height, updates.clone());
+            let fetch = async {
+                d.request(peer, &mut socket, NOT_IBD_BLOCK_FETCH_TOKEN)
+                    .await;
+                d.check_inflight(peer, &hashes, index);
+                let (id, block) = read_frame(&mut socket).await?;
+                assert_eq!(id, d.context.protocol_id());
+                if peer == b {
+                    assert_eq!(late.as_ref(), Some(&block));
+                }
+                d.deliver(peer, block).await;
+                if peer == a {
+                    let (id, bytes) = read_frame(&mut socket).await?;
+                    assert_eq!(id, d.context.protocol_id());
+                    late = Some(bytes);
+                }
+                wait_for_tip(
+                    &d.context,
+                    &mut updates,
+                    || shared.active_chain().tip_header().number() == height,
+                    Duration::from_secs(5),
+                )
+                .await
+            };
+            tokio::try_join!(biased; monitor, fetch)?;
+            assert_eq!(shared.active_chain().tip_header().hash(), hashes[index]);
+            d.record(format!("block {height} verified"));
+            d.check_inflight(peer, &hashes, index + 1);
+            assert_eq!(socket.read(&mut [0]).await?, 0);
+            d.disconnect(peer).await;
+            d.check_inflight(peer, &hashes, hashes.len());
+        }
+
+        // Progress on A and B must not restart C's header deadline.
+        assert!(d.context.get_peer(c).is_some());
+        assert_eq!(shared.state().peers().state.len(), 1);
+        assert!(shared.state().peers().get_best_known_header(c).is_none());
+        assert!(tokio::time::Instant::now() < header_deadline);
+        let dispatch = async {
+            if matches!(scenario, Cascade::DropHeaders) {
+                d.record("dropped C headers");
+                d.receive(c, &mut last).await;
+            } else {
+                d.deliver(c, headers).await;
+            }
+        };
+        tokio::time::timeout_at(header_deadline, dispatch)
+            .await
+            .map_err(|_| {
+                let (phase, _) = shared
+                    .state()
+                    .peers()
+                    .state
+                    .get(&c)
+                    .unwrap()
+                    .chain_sync
+                    .header_phase();
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "GetHeaders stalled at height {}, peer={c:?}, phase={phase}",
+                        shared.active_chain().tip_header().number()
+                    ),
+                )
+            })?;
+        let monitor = watch_progress(&shared, c, SYNC_BLOCKS, updates.clone());
+        let finish = async {
+            d.request(c, &mut last, NOT_IBD_BLOCK_FETCH_TOKEN).await;
+            d.check_inflight(c, &hashes, 2);
+            let mut reconnected = TcpStream::connect(("a", 2345)).await?;
+            d.connect(new_a).await;
+            d.request(new_a, &mut reconnected, SEND_GET_HEADERS_TOKEN)
+                .await;
+            d.receive(new_a, &mut reconnected).await;
+            d.check_inflight(c, &hashes, 2);
+            d.deliver(a, late.expect("buffered block 2 from A")).await;
+            d.check_inflight(c, &hashes, 2);
+            for old in [a, b] {
+                assert!(!shared.state().peers().state.contains_key(&old));
+                assert_eq!(
+                    shared
+                        .state()
+                        .read_inflight_blocks()
+                        .peer_inflight_count(old),
+                    0
+                );
+            }
+            d.receive(c, &mut last).await;
+            wait_for_tip(
+                &d.context,
+                &mut updates,
+                || shared.active_chain().tip_header().hash() == tip.hash(),
+                Duration::from_secs(5),
+            )
+            .await?;
+            Ok::<_, std::io::Error>(reconnected)
+        };
+        let (_, reconnected) = tokio::try_join!(biased; monitor, finish)?;
+        d.check_inflight(c, &hashes, hashes.len());
+        d.record(format!("tip {:?}", tip.hash()));
+        drop(last);
+        drop(reconnected);
+        d.disconnect(c).await;
+        d.disconnect(new_a).await;
+        assert!(shared.state().peers().state.is_empty());
+        assert_eq!(shared.state().n_sync_started().load(Ordering::Acquire), 0);
+        assert_eq!(d.context.sent_messages_len(), 0);
+        if let Cascade::Replay(path) = scenario {
+            std::fs::write(path, d.trace.join("\n"))?;
         }
         Ok(())
     });
