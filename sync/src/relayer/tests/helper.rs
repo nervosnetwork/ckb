@@ -135,6 +135,13 @@ pub(crate) fn dummy_network(shared: &Shared) -> NetworkController {
 }
 
 pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutPoint) {
+    build_chain_with_pool(tip, true)
+}
+
+pub(crate) fn build_chain_with_pool(
+    tip: BlockNumber,
+    start_pool: bool,
+) -> (ChainServiceScope, Relayer, OutPoint) {
     let (always_success_cell, always_success_cell_data, always_success_script) =
         always_success_cell();
     let always_success_tx = TransactionBuilder::default()
@@ -170,8 +177,12 @@ pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutP
             .unwrap()
     };
 
-    let network = dummy_network(&shared);
-    pack.take_tx_pool_builder().start(network);
+    let pool = pack.take_tx_pool_builder();
+    if start_pool {
+        pool.start(dummy_network(&shared));
+    } else {
+        drop(pool);
+    }
 
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
 
