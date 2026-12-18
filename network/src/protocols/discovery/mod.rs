@@ -228,12 +228,14 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
         for (id, state) in self.sessions.iter_mut() {
             state.send_messages(context, *id).await;
 
-            if let Some(addr) = state
-                .check_timer(now, ANNOUNCE_INTERVAL)
-                .filter(|addr| self.addr_mgr.is_valid_addr(addr))
-                && let Some(flags) = self.addr_mgr.node_flags(*id)
-            {
-                announce_list.push((addr.clone(), flags));
+            if let Some(candidate) = state.announce_candidate(now, ANNOUNCE_INTERVAL, |addr| {
+                if self.addr_mgr.is_valid_addr(addr) {
+                    self.addr_mgr.node_flags(*id)
+                } else {
+                    None
+                }
+            }) {
+                announce_list.push(candidate);
             }
         }
 

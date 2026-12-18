@@ -91,21 +91,24 @@ impl SessionState {
         }
     }
 
-    pub(crate) fn check_timer(&mut self, now: Instant, interval: Duration) -> Option<&Multiaddr> {
+    pub(crate) fn announce_candidate(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        eligible_flags: impl FnOnce(&Multiaddr) -> Option<Flags>,
+    ) -> Option<(Multiaddr, Flags)> {
         if self
             .last_announce
-            .map(|time| now.saturating_duration_since(time) > interval)
-            .unwrap_or(true)
+            .is_some_and(|last| now.saturating_duration_since(last) <= interval)
         {
-            self.last_announce = Some(now);
-            if let RemoteAddress::Listen(addr) = &self.remote_addr {
-                Some(addr)
-            } else {
-                None
-            }
-        } else {
-            None
+            return None;
         }
+        let RemoteAddress::Listen(addr) = &self.remote_addr else {
+            return None;
+        };
+        let flags = eligible_flags(addr)?;
+        self.last_announce = Some(now);
+        Some((addr.clone(), flags))
     }
 
     pub(crate) async fn send_messages(&mut self, cx: &mut ProtocolContext, id: SessionId) {
@@ -164,5 +167,74 @@ impl RemoteAddress {
                 .collect();
             *self = RemoteAddress::Listen(addr);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ANNOUNCE_CHECK_INTERVAL, ANNOUNCE_INTERVAL};
+    use super::*;
+
+    fn session(remote_addr: RemoteAddress) -> SessionState {
+        SessionState {
+            addr_known: AddrKnown::default(),
+            remote_addr,
+            last_announce: None,
+            announce_multiaddrs: Vec::new(),
+            received_get_nodes: false,
+            received_nodes: false,
+        }
+    }
+
+    #[test]
+    fn announce_on_next_check_after_learning_listen_port() {
+        let now = Instant::now();
+        let mut state = session(RemoteAddress::Init(
+            "/ip4/127.0.0.1/tcp/1000".parse().unwrap(),
+        ));
+        assert!(
+            state
+                .announce_candidate(now, ANNOUNCE_INTERVAL, |_| Some(Flags::empty()))
+                .is_none()
+        );
+        state.remote_addr.update_port(8114);
+        assert_eq!(
+            state.announce_candidate(now + ANNOUNCE_CHECK_INTERVAL, ANNOUNCE_INTERVAL, |_| Some(
+                Flags::empty()
+            )),
+            Some(("/ip4/127.0.0.1/tcp/8114".parse().unwrap(), Flags::empty()))
+        );
+    }
+
+    #[test]
+    fn announce_interval_starts_when_flags_are_available() {
+        let now = Instant::now();
+        let addr: Multiaddr = "/ip4/127.0.0.1/tcp/8114".parse().unwrap();
+        let mut state = session(RemoteAddress::Listen(addr.clone()));
+        assert!(
+            state
+                .announce_candidate(now, ANNOUNCE_INTERVAL, |_| None)
+                .is_none()
+        );
+        let first = now + ANNOUNCE_CHECK_INTERVAL;
+        assert_eq!(
+            state.announce_candidate(first, ANNOUNCE_INTERVAL, |_| Some(Flags::empty())),
+            Some((addr.clone(), Flags::empty()))
+        );
+        assert!(
+            state
+                .announce_candidate(first + ANNOUNCE_INTERVAL, ANNOUNCE_INTERVAL, |_| Some(
+                    Flags::empty()
+                ))
+                .is_none()
+        );
+        assert_eq!(
+            state.announce_candidate(
+                first + ANNOUNCE_INTERVAL + ANNOUNCE_CHECK_INTERVAL,
+                ANNOUNCE_INTERVAL,
+                |_| Some(Flags::empty())
+            ),
+            Some((addr, Flags::empty()))
+        );
     }
 }
