@@ -16,9 +16,8 @@ struct Node {
 impl Node {
     async fn new(consensus: Consensus, height: u64) -> Self {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db_and_handle(handle)
             .consensus(consensus)
-            .async_handle(handle)
             .build()
             .unwrap();
         let chain = ChainServiceScope::new(pack.take_chain_services_builder());
@@ -191,7 +190,9 @@ fn three_node_sync_failover() {
         .unwrap();
     progress(|| format!("seed={seed} early={early}"));
     let consensus = {
-        let (_chain, relay, _) = build_chain_with_pool(0, REPLAY_EPOCH_MS, false);
+        let (_runtime, builder) = fixture_builder();
+        let (_chain, relay, _, _) =
+            build_chain_pool_mode(0, REPLAY_EPOCH_MS, PoolMode::Closed, builder);
         relay.shared().consensus().clone()
     };
     let mut sim = turmoil::Builder::new()

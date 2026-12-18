@@ -18,7 +18,7 @@ pub(super) fn run_relay_with_recording(
     });
     assert!(!disconnect_first || !drive_sync);
     assert!(!fail_first_send || (!drive_sync && !disconnect_first));
-    let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let (_runtime, _fixture_chain, fixture_relayer, _) = build_fixture_chain(REPLAY_EPOCH_MS);
     let consensus = fixture_relayer.shared().consensus().clone();
     let network = helper::dummy_network(fixture_relayer.shared().shared());
     let (outbound, mut outgoing) = tokio::sync::mpsc::channel(16);
@@ -79,9 +79,7 @@ pub(super) fn run_relay_with_recording(
 
     sim.client("receiver", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
-            .consensus(consensus)
-            .async_handle(handle)
+        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db_and_handle(handle).consensus(consensus)
             .build()
             .unwrap();
         pack.take_tx_pool_builder().start(network);

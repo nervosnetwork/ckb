@@ -56,6 +56,14 @@ to combine real Tentacle, chain service and transaction pool in the same virtual
 world. In particular, Tentacle's encrypted handshake uses randomness outside the
 seed, and real chain workers can make same-seed observations differ.
 
+Chain fixtures run outside Turmoil on a dedicated two-worker Tokio runtime.
+Keep its owner alive until the fixture chain and relayer have dropped. Some
+services wait for process-wide shutdown, so releasing a handle alone can leave
+tasks running across scenarios. Simulated nodes pass their current runtime to
+`SharedBuilder::with_temp_db_and_handle` to avoid starting another thread pool.
+Run `cargo test -p ckb-sync --lib simulated_node_cleans_up_fixture_runtime`
+to check that pending fixture tasks are cancelled at teardown.
+
 The proposed next direction is to keep the deterministic P2P main path focused on
 real Sync/Relay handlers with controlled messages, connections, timers, and an
 explicit chain-state boundary. Define which behaviors are real and which are

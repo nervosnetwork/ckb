@@ -159,7 +159,8 @@ pub(crate) fn build_chain_with_pool(
     } else {
         PoolMode::Closed
     };
-    let (chain, relayer, outpoint, _) = build_chain_pool_mode(tip, genesis_time, mode);
+    let (chain, relayer, outpoint, _) =
+        build_chain_pool_mode(tip, genesis_time, mode, SharedBuilder::with_temp_db());
     (chain, relayer, outpoint)
 }
 
@@ -168,20 +169,50 @@ pub(crate) fn build_chain_with_held_pool() -> (
     Relayer,
     ckb_tx_pool::TxPoolServiceBuilder,
 ) {
-    let (chain, relayer, _, pool) = build_chain_pool_mode(0, unix_time_as_millis(), PoolMode::Held);
+    let (chain, relayer, _, pool) = build_chain_pool_mode(
+        0,
+        unix_time_as_millis(),
+        PoolMode::Held,
+        SharedBuilder::with_temp_db(),
+    );
     (chain, relayer, pool.expect("pool receiver retained"))
 }
 
-enum PoolMode {
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn fixture_builder() -> (ckb_async_runtime::Runtime, SharedBuilder) {
+    let (handle, _, runtime) = ckb_async_runtime::new_global_runtime(Some(2));
+    (runtime, SharedBuilder::with_temp_db_and_handle(handle))
+}
+
+// Fixture services can wait for process-wide shutdown. Own their runtime
+// outside Turmoil so dropping the fixture cancels them between scenarios.
+// Bind the runtime first so it drops after the chain and relayer.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn build_fixture_chain(
+    genesis_time: u64,
+) -> (
+    ckb_async_runtime::Runtime,
+    ChainServiceScope,
+    Relayer,
+    OutPoint,
+) {
+    let (runtime, builder) = fixture_builder();
+    let (chain, relay, outpoint, _) =
+        build_chain_pool_mode(0, genesis_time, PoolMode::Start, builder);
+    (runtime, chain, relay, outpoint)
+}
+
+pub(super) enum PoolMode {
     Start,
     Closed,
     Held,
 }
 
-fn build_chain_pool_mode(
+pub(super) fn build_chain_pool_mode(
     tip: BlockNumber,
     genesis_time: u64,
     pool_mode: PoolMode,
+    builder: SharedBuilder,
 ) -> (
     ChainServiceScope,
     Relayer,
@@ -217,10 +248,7 @@ fn build_chain_pool_mode(
         let consensus = ConsensusBuilder::new(genesis, epoch_ext)
             .cellbase_maturity(EpochNumberWithFraction::new(0, 0, 1))
             .build();
-        SharedBuilder::with_temp_db()
-            .consensus(consensus)
-            .build()
-            .unwrap()
+        builder.consensus(consensus).build().unwrap()
     };
 
     let pool = match pool_mode {

@@ -1,4 +1,4 @@
-use super::helper::{build_chain_at, new_transaction};
+use super::helper::{build_fixture_chain, new_transaction};
 use crate::{Relayer, SyncShared, synchronizer::Synchronizer};
 use ckb_app_config::{NetworkConfig, SupportProtocol};
 use ckb_chain::ChainServiceScope;
@@ -254,9 +254,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
         };
         SharedBuilder::new("ckb", &path, &db, None, handle, consensus).unwrap()
     } else {
-        SharedBuilder::with_temp_db()
-            .consensus(consensus)
-            .async_handle(handle)
+        SharedBuilder::with_temp_db_and_handle(handle).consensus(consensus)
     };
     let assembler = ckb_app_config::BlockAssemblerConfig {
         code_hash: Default::default(),
@@ -795,7 +793,8 @@ enum LinkFault {
 
 fn run_scenario(seed: u64, fault: LinkFault, persist: bool) {
     eprintln!("running real-network simulation with seed {seed}");
-    let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, GENESIS_TIME_MS);
+    let (_runtime, fixture_chain, fixture_relayer, always_success) =
+        build_fixture_chain(GENESIS_TIME_MS);
     let height = fixture_relayer
         .shared()
         .consensus()

@@ -30,7 +30,8 @@ fn generate(seed: u64) -> Vec<Event> {
 }
 
 fn run(seed: u64, events: Vec<Event>) -> Result<Vec<usize>, String> {
-    let (chain, mut relay, _) = build_chain(0);
+    let (_runtime, chain, mut relay, _) =
+        build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let mut sync = crate::synchronizer::Synchronizer::new(
         chain.chain_controller().clone(),
         Arc::clone(relay.shared()),

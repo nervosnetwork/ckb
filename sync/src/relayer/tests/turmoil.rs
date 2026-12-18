@@ -1,6 +1,6 @@
 use super::helper::{
-    MockProtocolContext, TimerUpdate, build_chain, build_chain_at, build_chain_with_held_pool,
-    build_chain_with_pool,
+    MockProtocolContext, PoolMode, TimerUpdate, build_chain_pool_mode, build_fixture_chain,
+    fixture_builder,
 };
 use crate::relayer::ASK_FOR_TXS_TOKEN;
 use ckb_network::{
@@ -537,7 +537,7 @@ fn check_session_state(
 
 #[test]
 fn session_checks_detect_missing_registration_and_unexpected_bans() {
-    let (_chain, relayer, _) = build_chain(0);
+    let (_runtime, _chain, relayer, _) = build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let sync = MockProtocolContext::new(SupportProtocols::Sync);
     let relay = MockProtocolContext::new(SupportProtocols::RelayV3);
     let hash = packed::Byte32::zero();
@@ -762,7 +762,8 @@ fn simulated_broadcast_respects_target_selection() {
 
 #[test]
 fn simulated_relay_refills_rate_limit_on_virtual_time() {
-    let (_chain, mut relay, _) = build_chain(0);
+    let (_runtime, _chain, mut relay, _) =
+        build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let mut sim = turmoil::Builder::new().rng_seed(7).build();
     sim.client("relay", async move {
         let state = relay.shared().state();
@@ -806,7 +807,8 @@ fn simulated_relay_refills_rate_limit_on_virtual_time() {
 
 #[test]
 fn simulated_relay_sends_batches_in_peer_order() {
-    let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db().build().unwrap();
+    let (_runtime, builder) = fixture_builder();
+    let (shared, mut pack) = builder.build().unwrap();
     let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
     let (sender, receiver) = ckb_channel::unbounded();
     let shared = Arc::new(crate::SyncShared::new(shared, Default::default(), receiver));
@@ -851,7 +853,8 @@ fn simulated_relay_sends_batches_in_peer_order() {
 
 #[test]
 fn relay_retries_failed_send_at_virtual_timeout() {
-    let (chain, mut relayer, _) = build_chain(0);
+    let (_runtime, chain, mut relayer, _) =
+        build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let mut sync = crate::synchronizer::Synchronizer::new(
         chain.chain_controller().clone(),
         Arc::clone(relayer.shared()),
@@ -983,14 +986,14 @@ fn relay_marks_tx_known_when_pool_queue_is_full() {
 }
 
 fn check_relay_when_pool_unavailable(full: bool) {
-    let (_chain, mut relayer, _held_pool) = if full {
-        let (chain, relayer, pool) = build_chain_with_held_pool();
-        (chain, relayer, Some(pool))
+    let (_runtime, builder) = fixture_builder();
+    let mode = if full {
+        PoolMode::Held
     } else {
-        let (chain, relayer, _) =
-            build_chain_with_pool(0, ckb_systemtime::unix_time_as_millis(), false);
-        (chain, relayer, None)
+        PoolMode::Closed
     };
+    let (_chain, mut relayer, _, _held_pool) =
+        build_chain_pool_mode(0, ckb_systemtime::unix_time_as_millis(), mode, builder);
     if full {
         let pool = relayer.shared().shared().tx_pool_controller();
         let mut count = 0;
@@ -1118,7 +1121,8 @@ fn check_relay_when_pool_unavailable(full: bool) {
 
 #[test]
 fn relay_ignores_late_response_from_previous_request_peer() {
-    let (chain, mut relayer, _) = build_chain(0);
+    let (_runtime, chain, mut relayer, _) =
+        build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let mut sync = crate::synchronizer::Synchronizer::new(
         chain.chain_controller().clone(),
         Arc::clone(relayer.shared()),
@@ -1273,7 +1277,7 @@ fn relay_ignores_late_response_from_previous_request_peer() {
 
 #[test]
 fn relay_retries_only_the_missing_transaction_from_a_partial_batch() {
-    let (chain, mut relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let (_runtime, chain, mut relayer, _) = build_fixture_chain(REPLAY_EPOCH_MS);
     let mut sync = crate::synchronizer::Synchronizer::new(
         chain.chain_controller().clone(),
         Arc::clone(relayer.shared()),
@@ -1462,7 +1466,7 @@ fn inflight_block_timeout_follows_simulated_time() {
 
 #[test]
 fn sync_headers_moves_to_another_peer_after_disconnect() {
-    let (_chain, relayer, _) = build_chain_at(0, 1);
+    let (_runtime, _chain, relayer, _) = build_fixture_chain(1);
     let consensus = relayer.shared().consensus().clone();
     let (outbound, mut receiver) = tokio::sync::mpsc::channel(4);
     let context = Arc::new(MockProtocolContext::with_outbound(
@@ -1478,9 +1482,8 @@ fn sync_headers_moves_to_another_peer_after_disconnect() {
         .build();
     sim.client("sync", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db_and_handle(handle)
             .consensus(consensus)
-            .async_handle(handle)
             .build()
             .unwrap();
         let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
@@ -1557,7 +1560,7 @@ fn sync_headers_moves_to_another_peer_after_disconnect() {
 #[test]
 fn getheaders_dedup_follows_simulated_time() {
     use ckb_shared::SharedBuilder;
-    let (_chain, relayer, _) = build_chain(0);
+    let (_runtime, _chain, relayer, _) = build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let consensus = relayer.shared().consensus().clone();
     let mut sim = turmoil::Builder::new()
         .rng_seed(7)
@@ -1565,9 +1568,8 @@ fn getheaders_dedup_follows_simulated_time() {
         .build();
     sim.client("sync", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-        let (shared, mut pack) = SharedBuilder::with_temp_db()
+        let (shared, mut pack) = SharedBuilder::with_temp_db_and_handle(handle)
             .consensus(consensus)
-            .async_handle(handle)
             .build()
             .unwrap();
         let shared =
@@ -1703,6 +1705,32 @@ fn two_simulated_nodes_resume_after_link_hold() {
 #[test]
 fn simulated_node_persists_synced_chain() {
     run_two_nodes(false, true, false, true, 7);
+}
+
+#[test]
+fn simulated_node_cleans_up_fixture_runtime() {
+    let task = std::thread::spawn(|| {
+        let (_runtime, _chain, relay, _) = build_fixture_chain(REPLAY_EPOCH_MS);
+        // Use the underlying Tokio handle so the probe itself holds no CKB guard.
+        relay
+            .shared()
+            .shared()
+            .async_handle()
+            .clone()
+            .into_inner()
+            .spawn(std::future::pending::<()>())
+    })
+    .join()
+    .unwrap();
+    assert!(
+        task.is_finished(),
+        "fixture runtime outlived the test thread"
+    );
+    assert!(
+        futures::executor::block_on(task)
+            .unwrap_err()
+            .is_cancelled()
+    );
 }
 
 #[test]
@@ -2174,7 +2202,7 @@ fn sync_received_requires_a_multithread_runtime() {
     use crate::synchronizer::Synchronizer;
     use futures::FutureExt;
 
-    let (chain, relayer, _) = build_chain(0);
+    let (_runtime, chain, relayer, _) = build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let mut sync = Synchronizer::new(
         chain.chain_controller().clone(),
         Arc::clone(relayer.shared()),

@@ -13,11 +13,11 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
     use ckb_verification_traits::Switch;
 
     const BLOCKS: u64 = SYNC_BLOCKS;
-    let (source_chain, relayer, _) = if faults.lose_first_headers {
-        build_chain_at(0, REPLAY_EPOCH_MS)
+    let (_runtime, source_chain, relayer, _) = build_fixture_chain(if faults.lose_first_headers {
+        REPLAY_EPOCH_MS
     } else {
-        build_chain(0)
-    };
+        ckb_systemtime::unix_time_as_millis()
+    });
     crate::tests::util::generate_blocks(
         relayer.shared().shared(),
         source_chain.chain_controller(),
@@ -123,9 +123,8 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
     let follower_trace = Arc::clone(&trace);
     sim.client("sync", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-        let (shared, mut pack) = SharedBuilder::with_temp_db()
+        let (shared, mut pack) = SharedBuilder::with_temp_db_and_handle(handle)
             .consensus(consensus)
-            .async_handle(handle)
             .build()
             .unwrap();
         let chain = ChainServiceScope::new(pack.take_chain_services_builder());
@@ -310,9 +309,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
     });
     sim.client("peer", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-        let (shared, mut pack) = SharedBuilder::with_temp_db()
-            .consensus(follower_consensus)
-            .async_handle(handle)
+        let (shared, mut pack) = SharedBuilder::with_temp_db_and_handle(handle).consensus(follower_consensus)
             .build()
             .unwrap();
         let chain = ChainServiceScope::new(pack.take_chain_services_builder());

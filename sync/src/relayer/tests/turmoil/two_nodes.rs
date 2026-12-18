@@ -224,9 +224,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         };
         ckb_shared::SharedBuilder::new("ckb", path, &db, None, handle, consensus).unwrap()
     } else {
-        ckb_shared::SharedBuilder::with_temp_db()
-            .consensus(consensus)
-            .async_handle(handle)
+        ckb_shared::SharedBuilder::with_temp_db_and_handle(handle).consensus(consensus)
     };
     let (shared, mut pack) = builder.build().unwrap();
     if let Some(expected) = initial_tip {
@@ -548,7 +546,8 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
 }
 
 pub(super) fn check_invalid_protocol_cleanup() {
-    let (_fixture_chain, fixture_relayer, _) = build_chain(0);
+    let (_runtime, _fixture_chain, fixture_relayer, _) =
+        build_fixture_chain(ckb_systemtime::unix_time_as_millis());
     let consensus = fixture_relayer.shared().consensus().clone();
     let network = helper::dummy_network(fixture_relayer.shared().shared());
     let scope = Arc::new(Mutex::new(None));
@@ -628,7 +627,8 @@ pub(super) fn run_seeded_two_nodes(
             "seed={seed} relay={relay_tx} hold={hold_link} drop={drop_request} batch={batch} reconnect={reconnect}"
         )
     });
-    let (fixture_chain, fixture_relayer, always_success) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let (_runtime, fixture_chain, fixture_relayer, always_success) =
+        build_fixture_chain(REPLAY_EPOCH_MS);
     let height = if relay_tx {
         fixture_relayer
             .shared()
@@ -850,11 +850,12 @@ pub(super) fn run_two_nodes(
         .map(|_| Arc::new(Mutex::new(Vec::new())));
     let leader_trace = trace.clone();
     let follower_trace = trace.clone();
-    let (fixture_chain, fixture_relayer, always_success) = if trace.is_some() {
-        build_chain_at(0, REPLAY_EPOCH_MS)
-    } else {
-        build_chain(0)
-    };
+    let (_runtime, fixture_chain, fixture_relayer, always_success) =
+        build_fixture_chain(if trace.is_some() {
+            REPLAY_EPOCH_MS
+        } else {
+            ckb_systemtime::unix_time_as_millis()
+        });
     let height = if relay_tx {
         fixture_relayer
             .shared()
@@ -1061,7 +1062,7 @@ pub(super) fn run_two_nodes(
             &db_path,
             &db,
             None,
-            ckb_async_runtime::new_background_runtime(),
+            fixture_relayer.shared().shared().async_handle().clone(),
             verify_consensus.clone(),
         )
         .unwrap()

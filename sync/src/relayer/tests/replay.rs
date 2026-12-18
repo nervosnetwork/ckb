@@ -210,7 +210,7 @@ fn replay_actions(case: ReplayCase, prefix: bool) -> Result<(), String> {
         return Err("invalid replay action order: missing initial connection".into());
     }
 
-    let (_fixture_chain, fixture_relayer, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let (_runtime, _fixture_chain, fixture_relayer, _) = build_fixture_chain(REPLAY_EPOCH_MS);
     let consensus = fixture_relayer.shared().consensus().clone();
     let network = super::super::helper::dummy_network(fixture_relayer.shared().shared());
     let chain_scope = Arc::new(Mutex::new(None));
@@ -224,9 +224,8 @@ fn replay_actions(case: ReplayCase, prefix: bool) -> Result<(), String> {
     sim.client("receiver", async move {
         let result: std::io::Result<()> = async {
             let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-            let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+            let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db_and_handle(handle)
                 .consensus(consensus)
-                .async_handle(handle)
                 .build()
                 .map_err(|error| std::io::Error::other(format!("shared: {error:?}")))?;
             pack.take_tx_pool_builder().start(network);

@@ -269,7 +269,7 @@ pub(super) fn run(case: ReplayCase, mode: Mode) -> Result<ReplayCase, String> {
     {
         return Err("unsupported Sync session".into());
     }
-    let (source, relay, _) = build_chain_at(0, REPLAY_EPOCH_MS);
+    let (_runtime, source, relay, _) = build_fixture_chain(REPLAY_EPOCH_MS);
     crate::tests::util::generate_blocks(
         relay.shared().shared(),
         source.chain_controller(),
@@ -298,9 +298,8 @@ pub(super) fn run(case: ReplayCase, mode: Mode) -> Result<ReplayCase, String> {
             index: 0,
         };
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
-        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db()
+        let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db_and_handle(handle)
             .consensus(consensus)
-            .async_handle(handle)
             .build()
             .unwrap();
         let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());

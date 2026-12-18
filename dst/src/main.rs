@@ -885,7 +885,8 @@ fn fixture(
         consensus.epoch_duration_target = 240;
         consensus.permanent_difficulty_in_dummy = true;
     }
-    let (shared, mut pack) = SharedBuilder::with_temp_db()
+    let (handle, _, _runtime) = ckb_async_runtime::new_global_runtime(Some(2));
+    let (shared, mut pack) = SharedBuilder::with_temp_db_and_handle(handle)
         .consensus(consensus.clone())
         .build()
         .map_err(|e| anyhow::anyhow!("shared initialization: {e:?}"))?;
@@ -902,10 +903,11 @@ fn fixture(
         blocks.push(block);
     }
     let follower_blocks = if fork && late_fork {
-        let (fork_shared, mut fork_pack) = SharedBuilder::with_temp_db()
-            .consensus(consensus.clone())
-            .build()
-            .map_err(|error| anyhow::anyhow!("fork fixture initialization: {error:?}"))?;
+        let (fork_shared, mut fork_pack) =
+            SharedBuilder::with_temp_db_and_handle(shared.async_handle().clone())
+                .consensus(consensus.clone())
+                .build()
+                .map_err(|error| anyhow::anyhow!("fork fixture initialization: {error:?}"))?;
         let fork_chain = ChainServiceScope::new(fork_pack.take_chain_services_builder());
         let reward_target = consensus
             .finalize_target(height - 1)
@@ -966,7 +968,8 @@ fn recovery_fixture(
     let saved: Vec<ckb_jsonrpc_types::Block> = serde_json::from_slice(&std::fs::read(path)?)?;
     ensure!(!saved.is_empty(), "empty recovered chain");
     let consensus = always_success_consensus();
-    let (shared, mut pack) = SharedBuilder::with_temp_db()
+    let (handle, _, _runtime) = ckb_async_runtime::new_global_runtime(Some(2));
+    let (shared, mut pack) = SharedBuilder::with_temp_db_and_handle(handle)
         .consensus(consensus.clone())
         .build()
         .map_err(|error| anyhow::anyhow!("recovery fixture initialization: {error:?}"))?;
@@ -1373,9 +1376,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         SharedBuilder::new("ckb", &path, &db, None, handle, consensus)
             .map_err(|e| anyhow::anyhow!("database initialization: {e:?}"))?
     } else {
-        SharedBuilder::with_temp_db()
-            .consensus(consensus)
-            .async_handle(handle)
+        SharedBuilder::with_temp_db_and_handle(handle).consensus(consensus)
     };
     let (shared, mut pack) = builder
         .block_assembler_config(Some(assembler))
