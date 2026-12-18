@@ -900,13 +900,23 @@ impl NetworkService {
         let async_control = p2p_service.control().clone();
         let p2p_control = async_control.clone().into();
         let task = tokio::spawn(async move {
-            let background: Vec<_> = bg_services.into_iter().map(tokio::spawn).collect();
-            p2p_service.run().await;
-            for task in &background {
-                task.abort();
+            // The JoinSet cancels background services if this task is aborted.
+            let mut background = tokio::task::JoinSet::new();
+            for service in bg_services {
+                background.spawn(service);
             }
-            for task in background {
-                let _ = task.await;
+            p2p_service.run().await;
+            background.abort_all();
+            let mut first_panic = None;
+            while let Some(result) = background.join_next().await {
+                if let Err(error) = result
+                    && error.is_panic()
+                {
+                    first_panic.get_or_insert_with(|| error.into_panic());
+                }
+            }
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
             }
         });
         (
@@ -1750,4 +1760,63 @@ pub(crate) fn find_type(addr: &Multiaddr) -> TransportType {
         _ => None,
     })
     .unwrap_or(TransportType::Tcp)
+}
+
+#[cfg(all(test, feature = "simulation", not(target_family = "wasm")))]
+mod simulation_lifecycle {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn service(dir: &tempfile::TempDir) -> NetworkService {
+        let state = NetworkState::from_config(NetworkConfig {
+            path: dir.path().to_owned(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        NetworkService::new(
+            Arc::new(state),
+            vec![],
+            vec![],
+            ("dst".into(), "test".into(), Flags::SYNC),
+            TransportType::Tcp,
+        )
+    }
+
+    #[tokio::test]
+    async fn cancelling_service_drops_background_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(&dir);
+        let (started, ready) = oneshot::channel();
+        let (mut guard, dropped) = oneshot::channel::<()>();
+        service.bg_services.push(Box::pin(async move {
+            started.send(()).unwrap();
+            guard.closed().await;
+        }));
+        let (_network, _control, task) = service.start_simulation();
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), dropped)
+            .await
+            .expect("background task still running")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn background_panic_fails_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(&dir);
+        let (started, ready) = oneshot::channel();
+        service.bg_services.push(Box::pin(async move {
+            started.send(()).unwrap();
+            panic!("background probe");
+        }));
+        let (_network, control, task) = service.start_simulation();
+        ready.await.unwrap();
+        let _ = control.shutdown().await;
+        let panic = task.await.unwrap_err().into_panic();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"background probe"));
+    }
 }
