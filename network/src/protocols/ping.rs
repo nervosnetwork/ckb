@@ -358,6 +358,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_peer_waiting_for_pong_keeps_its_original_round() {
+        let first_time = Instant::now();
+        let second_time = first_time + Duration::from_millis(1);
+        let fast = SessionId::new(1);
+        let slow = SessionId::new(2);
+        let idle = PingStatus {
+            processing: false,
+            last_ping_sent_at: first_time,
+            nonce: 0,
+        };
+        let mut sessions = HashMap::from([(fast, idle.clone()), (slow, idle)]);
+        let mut next_nonce = 0;
+        let (first, peers) =
+            prepare_ping_round(&mut sessions, &mut next_nonce, first_time).unwrap();
+        assert_eq!(peers, HashSet::from([fast, slow]));
+        assert_eq!(
+            sessions.get_mut(&fast).unwrap().accept_pong(first),
+            Some(first_time)
+        );
+
+        let (second, peers) =
+            prepare_ping_round(&mut sessions, &mut next_nonce, second_time).unwrap();
+        assert_eq!(peers, HashSet::from([fast]));
+        assert_ne!(first, second);
+        assert_eq!(
+            sessions.get_mut(&slow).unwrap().accept_pong(first),
+            Some(first_time)
+        );
+        assert_eq!(
+            sessions.get_mut(&fast).unwrap().accept_pong(second),
+            Some(second_time)
+        );
+    }
+
+    #[test]
     fn consecutive_rounds_at_the_same_instant_have_distinct_nonces() {
         let now = Instant::now();
         let peer = SessionId::new(1);
