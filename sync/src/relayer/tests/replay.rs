@@ -998,14 +998,30 @@ fn recorded_sync_relay_session_replays_in_new_process() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
     let reject = || Job::Replay(read_session(&path)).reject();
+    let mut seeds = std::collections::BTreeSet::from([7_u64, 19]);
+    if let Ok(extra) = std::env::var("CKB_DST_REPLAY_EXTRA_SEEDS") {
+        for value in extra.split(',') {
+            seeds.insert(value.trim().parse().expect("invalid extra session seed"));
+        }
+    }
+    let runs = std::env::var("CKB_DST_REPLAY_RUNS").map_or(2, |value| {
+        value
+            .parse::<usize>()
+            .expect("invalid session repeat count")
+    });
+    assert!(runs >= 2, "need at least two recordings");
     for scenario in [
         "initial-link-hold",
         "disconnect-before-announcement",
         "failed-send-retry",
+        "sync-block-download",
+        "sync-block-retry",
+        "sync-block-failover",
     ] {
-        for seed in [7, 19] {
+        for &seed in &seeds {
+            eprintln!("checking {scenario} seed={seed} runs={runs}");
             let mut first_recording: Option<Vec<u8>> = None;
-            for _ in 0..2 {
+            for attempt in 1..=runs {
                 Job::Record {
                     seed,
                     scenario: scenario.into(),
@@ -1013,17 +1029,32 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 .check(Some(&path));
                 let recorded = std::fs::read(&path).unwrap();
                 if let Some(first) = &first_recording {
-                    assert!(
-                        *first == recorded,
-                        "scenario {scenario}, seed {seed}: recordings differ: {}",
-                        payload_difference(first, &recorded),
-                    );
+                    if *first != recorded {
+                        let root = std::env::var_os("CKB_DST_FAILURE_DIR")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(std::env::temp_dir);
+                        let drift = tempfile::Builder::new()
+                            .prefix("drift-")
+                            .tempdir_in(root)
+                            .unwrap()
+                            .keep();
+                        std::fs::write(drift.join("first.json"), first).unwrap();
+                        std::fs::write(drift.join("divergent.json"), &recorded).unwrap();
+                        panic!(
+                            "scenario {scenario}, seed {seed}, run {attempt}: recordings differ: {}, artifacts={}",
+                            payload_difference(first, &recorded),
+                            drift.display()
+                        );
+                    }
                 } else {
                     first_recording = Some(recorded);
                 }
+                replay_session(read_session(&path));
+            }
+            if blocks::supports(scenario) || !matches!(seed, 7 | 19) {
+                continue;
             }
             let original = read_session(&path);
-            replay_session(original.clone());
             assert_eq!(original.version, 5);
             if seed == 7 && scenario == "failed-send-retry" {
                 let mut altered = original.clone();

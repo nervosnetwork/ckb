@@ -226,6 +226,20 @@ payload byte when the bytes differ. Session checkpoints compare selected
 protocol state. Storage and background service scheduling remain outside
 the recording.
 
+All six session scenarios run with seeds 7 and 19. Each is recorded twice
+in separate workers and every recording is replayed in a fresh process.
+Recordings must match byte for byte within a seed. A mismatch preserves both
+JSON files in a `drift-*` directory under the failure root. Scheduled and
+manual CI also include seeds 0 and 42 and use three repetitions. Run the
+same stability check locally with
+
+```sh
+CKB_DST_REPLAY_EXTRA_SEEDS=0,42 CKB_DST_REPLAY_RUNS=3 make test-dst-p2p-replay
+```
+
+The block fixture uses scripted events. Changing its Turmoil seed checks
+repeatability across runtime seeds without generating new fault schedules.
+
 Other targets exercise separate parts of the simulation.
 
 - `make test-dst-p2p-fast` checks local protocol behavior.

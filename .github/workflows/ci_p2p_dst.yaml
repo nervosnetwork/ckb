@@ -42,7 +42,12 @@ jobs:
           git rev-parse HEAD > "$CKB_DST_FAILURE_DIR/revision.txt"
           rustc -Vv >> "$CKB_DST_FAILURE_DIR/revision.txt"
       - name: Replay P2P sessions and regression cases
-        run: make test-dst-p2p-replay
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            export CKB_DST_REPLAY_EXTRA_SEEDS="0,42"
+            export CKB_DST_REPLAY_RUNS=3
+          fi
+          make test-dst-p2p-replay
       - name: Check protocol behavior and compare seeded traces
         run: make test-dst-p2p-fast test-dst-p2p-traces
       - name: Check default Sync and Relay schedules
