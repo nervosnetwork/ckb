@@ -79,6 +79,33 @@ This classification describes the current branch, not a completed separation int
 independent test packages. `make test-dst-p2p` runs tests from these layers; a
 passing run does not guarantee byte-for-byte replay or cover every peer schedule.
 
+## Record and replay P2P cases
+
+From the repository root, choose a new filename and run:
+
+```sh
+python3 dst/replay.py /tmp/session.json --record failed-send-retry --seed 7
+python3 dst/replay.py /tmp/session.json
+python3 dst/replay.py sync/src/relayer/tests/fixtures/corpus
+```
+
+Recording also supports `initial-link-hold` and `disconnect-before-announcement`.
+The command refuses to overwrite files. Replay selects only the supplied file
+or directory. A failure directory uses its verified reduction if available.
+Pass the original JSON file directly to bypass reduction. All cases carry
+`version` and `seed`. New files identify their payload with `kind`; older
+untagged files remain readable.
+
+| Kind | Input | What replay checks |
+| --- | --- | --- |
+| session | Fixed fixture, epoch and timed actions | Protocol outputs, deadlines, final state and v3 checkpoints |
+| relay | Peer and transaction events | Request ownership, retry timing and recovery |
+| sync | Session and message faults | Header progress, block retries and final tip |
+| mixed | Two link holds | Six milestones across two Tentacle processes |
+
+Only session cases contain the recorded protocol messages. Runner logs and
+worker progress files are diagnostic output and cannot be replayed.
+
 ## Running scenarios
 
 Use `make test-dst-p2p-fast` for local protocol checks and

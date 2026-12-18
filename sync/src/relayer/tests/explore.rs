@@ -742,10 +742,15 @@ fn corpus_paths(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 fn replay_regression_corpus() {
     let fixtures =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/relayer/tests/fixtures/corpus");
-    let mut paths = corpus_paths(&fixtures);
-    if let Some(root) = std::env::var_os("CKB_DST_CORPUS") {
-        paths.extend(corpus_paths(std::path::Path::new(&root)));
-    }
+    let paths = if let Some(root) = std::env::var_os("CKB_DST_REPLAY_ONLY") {
+        corpus_paths(std::path::Path::new(&root))
+    } else {
+        let mut paths = corpus_paths(&fixtures);
+        if let Some(root) = std::env::var_os("CKB_DST_CORPUS") {
+            paths.extend(corpus_paths(std::path::Path::new(&root)));
+        }
+        paths
+    };
     for path in paths {
         eprintln!("replaying {}", path.display());
         ReplayInput::read(&path).replay();
