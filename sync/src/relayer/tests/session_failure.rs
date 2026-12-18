@@ -73,6 +73,39 @@ impl Run {
             .collect()
     }
 
+    fn context(job: &Job, journal: &[ReplayAction]) -> String {
+        use std::fmt::Write;
+        let Some(index) = journal.len().checked_sub(1) else {
+            return "No complete journal entries".into();
+        };
+        let events = match job {
+            Job::Record { .. } => journal,
+            Job::Replay(case) | Job::Prefix(case) => &case.actions,
+        };
+        let mut text = String::from("Last attempted action (>) and adjacent recorded events:\n");
+        for (i, event) in events
+            .iter()
+            .enumerate()
+            .take(index + 3)
+            .skip(index.saturating_sub(2))
+        {
+            let marker = if i == index { ">" } else { " " };
+            let json = serde_json::to_value(event).unwrap();
+            let (name, fields) = json.as_object().unwrap().iter().next().unwrap();
+            write!(text, "{marker} {i} @ {}ns {name}", event.at_ns()).unwrap();
+            for key in ["peer", "protocol", "token", "tip", "best_header"] {
+                if let Some(value) = fields.get(key) {
+                    write!(text, " {key}={value}").unwrap();
+                }
+            }
+            if let Some(bytes) = fields.get("bytes").and_then(|v| v.as_array()) {
+                write!(text, " len={}", bytes.len()).unwrap();
+            }
+            text.push('\n');
+        }
+        text
+    }
+
     fn save(self, job: Job) -> PathBuf {
         let reason = self.reason();
         let dir = self.dir.keep();
@@ -85,6 +118,11 @@ impl Run {
         };
         let path = dir.join("failure.json");
         fs::write(&path, serde_json::to_vec_pretty(&failure).unwrap()).unwrap();
+        let context = Self::context(&failure.job, &failure.actions);
+        eprintln!("{context}");
+        if let Err(error) = fs::write(dir.join("context.log"), context) {
+            eprintln!("Could not save event context: {error}");
+        }
         path
     }
 }

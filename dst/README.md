@@ -166,7 +166,11 @@ observed events against the journal. This can help when the failure occurred
 in the recorder, transport or an unrecorded wait after the last event.
 Both commands report a clean run as a failure to reproduce.
 The directory also retains worker output and the raw journal, including
-any unfinished last line. A partial recording cannot be used as a complete
+any unfinished last line. In `context.log`, `>` marks the last attempted
+action. Up to two nearby entries on either side show the recorded context.
+Entries after the marker have not run. Checkpoint diagnostics report the
+first different field and both values. For example, `inflight[0][2]` is the
+first in-flight block's request time. A partial recording cannot be used as a complete
 session.
 
 The command exits successfully only for a matching nonempty action sequence

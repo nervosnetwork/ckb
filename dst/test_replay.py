@@ -104,7 +104,7 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertEqual(cooldown[2], 15_000)
             cooldown[2] -= 1
             path.write_text(json.dumps(case), encoding="utf-8")
-            self.invoke(tmp, path, failure="expected SyncCheckpoint")
+            self.invoke(tmp, path, failure="headers.getheaders[0][2]: expected 14999, observed 15000")
             cooldown[2] += 1
             case["version"] = 4
             for state in states:
@@ -116,7 +116,7 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertEqual(after["inflight"], [[3, 0, 32001]])
             after["inflight"][0][2] -= 1
             path.write_text(json.dumps(case), encoding="utf-8")
-            self.invoke(tmp, path, failure="expected SyncCheckpoint")
+            self.invoke(tmp, path, failure="inflight[0][2]: expected 32000, observed 32001")
             after["inflight"][0][2] += 1
             outgoing = [a["Outgoing"] for a in case["actions"] if "Outgoing" in a]
             self.assertEqual(len(outgoing), 3)
@@ -216,6 +216,10 @@ class ReplayCommandTest(unittest.TestCase):
 
             artifact, = Path(tmp).glob("failures/session-*/failure.json")
             failure = json.loads(artifact.read_bytes())
+            context = artifact.with_name("context.log").read_text()
+            self.assertIn(f"> {index} @ {message['at_ns']}ns Outgoing peer={message['peer']}", context)
+            self.assertIn(f"  {index+1} @ ", context)
+            self.assertNotIn(str(message["bytes"]), context)
             self.assertEqual(failure["environment"], case["environment"])
             self.assertEqual(failure["actions"], case["actions"][:index + 1])
             second.unlink()

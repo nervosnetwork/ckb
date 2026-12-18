@@ -242,8 +242,8 @@ impl Tape {
                         ReplayAction::Outgoing { bytes, .. },
                         ReplayAction::Outgoing { bytes: actual, .. },
                     ) => payload_difference(bytes, actual),
-                    (ReplayAction::SyncCheckpoint { .. }, _) => {
-                        format!("expected {recorded:?}, observed {expected:?}")
+                    (ReplayAction::SyncCheckpoint { .. }, ReplayAction::SyncCheckpoint { .. }) => {
+                        format!("state mismatch: {}", state_difference(recorded, &expected))
                     }
                     _ => "unexpected input or order".into(),
                 };

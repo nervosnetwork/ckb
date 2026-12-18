@@ -111,6 +111,38 @@ fn default_sync_timers() -> bool {
     true
 }
 
+// Only serialize on divergence. Report the first unequal leaf rather than
+// dumping the complete peer list and every in-flight block.
+fn state_difference<T: Serialize>(expected: &T, actual: &T) -> String {
+    use serde_json::Value;
+    fn first(path: String, a: &Value, b: &Value) -> String {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                for key in x.keys().chain(y.keys()) {
+                    if x.get(key) != y.get(key) {
+                        return first(format!("{path}.{key}"), &a[key], &b[key]);
+                    }
+                }
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                for (i, (left, right)) in x.iter().zip(y).enumerate() {
+                    if left != right {
+                        return first(format!("{path}[{i}]"), left, right);
+                    }
+                }
+                return format!("{path}.length: expected {}, observed {}", x.len(), y.len());
+            }
+            _ => {}
+        }
+        format!("{path}: expected {a}, observed {b}")
+    }
+    first(
+        "state".into(),
+        &serde_json::to_value(expected).unwrap(),
+        &serde_json::to_value(actual).unwrap(),
+    )
+}
+
 fn payload_difference(expected: &[u8], actual: &[u8]) -> String {
     let offset = expected
         .iter()
@@ -309,7 +341,7 @@ fn replay_actions(case: ReplayCase, prefix: bool) -> Result<(), String> {
                                 actual.tx_retry_in_ms = None;
                             }
                             if actual != expected {
-                                return Err(std::io::Error::other(format!("{location}: state mismatch: expected {expected:?}, observed {actual:?}")));
+                                return Err(std::io::Error::other(format!("{location}: state mismatch: {}",state_difference(&expected,&actual))));
                             }
                         }
                         loop_ready = true;
