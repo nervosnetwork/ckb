@@ -24,6 +24,20 @@ exercise both individual protocol handlers with a simulated context and real
 Tentacle services over Turmoil TCP. The former do not test Tentacle framing or
 backpressure. Seed and selected-trace checks cover the recorded outcomes only.
 
+## Production isolation
+
+Run `python3 dst/check_isolation.py` to check the default node and the production
+build with `with_sentry,with_dns_seeding`. The check walks normal and build
+dependencies for the host target. It rejects Turmoil, the DST runner and CKB
+simulation features. Development dependencies are intentionally excluded.
+
+Building the entire workspace can unify features with the runner. Even then,
+remote transaction submission keeps the native blocking reply outside an active
+simulation clock. A single-threaded simulation needs an asynchronous reply so
+the pool can run. Address selection only sorts hash sets inside a seeded scope.
+`make test-dst-p2p-fast` checks the dependency graph and runs the controller
+tests both with and without the simulation feature.
+
 ## Architecture review and proposed direction
 
 The current branch explores both a controlled protocol boundary and real

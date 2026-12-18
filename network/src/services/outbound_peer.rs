@@ -153,11 +153,9 @@ impl OutboundPeerService {
                             .bootnodes
                             .iter()
                             .choose_multiple(rng, count)
-                            .into_iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
                     })
-                    .into_iter(),
+                    .into_iter()
+                    .cloned(),
                 )
             }
         } else {

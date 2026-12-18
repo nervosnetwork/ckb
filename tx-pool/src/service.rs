@@ -119,7 +119,9 @@ pub(crate) enum Message {
     SubmitLocalTx(Request<TransactionView, SubmitTxResult>),
     RemoveLocalTx(Request<Byte32, bool>),
     TestAcceptTx(Request<TransactionView, TestAcceptTxResult>),
-    SubmitRemoteTx(AsyncRequest<(TransactionView, Cycle, PeerIndex), ()>),
+    SubmitRemoteTx(Request<(TransactionView, Cycle, PeerIndex), ()>),
+    #[cfg(feature = "simulation")]
+    SubmitRemoteTxSimulation(AsyncRequest<(TransactionView, Cycle, PeerIndex), ()>),
     NotifyTxs(Notify<Vec<TransactionView>>),
     FreshProposalsFilter(AsyncRequest<Vec<ProposalShortId>, Vec<ProposalShortId>>),
     FetchTxs(AsyncRequest<HashSet<ProposalShortId>, HashMap<ProposalShortId, TransactionView>>),
@@ -281,15 +283,21 @@ impl TxPoolController {
         declared_cycles: Cycle,
         peer: PeerIndex,
     ) -> Result<(), AnyError> {
-        let (responder, response) = tokio::sync::oneshot::channel();
-        let request = AsyncRequest::call((tx, declared_cycles, peer), responder);
-        self.sender
-            .try_send(Message::SubmitRemoteTx(request))
-            .map_err(|e| {
-                let (_m, e) = handle_try_send_error(e);
-                e
-            })?;
-        response.await.map_err(Into::into)
+        // The single-threaded simulation must yield for the pool to reply.
+        // Feature unification alone must not change native controller behavior.
+        #[cfg(feature = "simulation")]
+        if ckb_systemtime::simulation_clock_active() {
+            let (responder, response) = tokio::sync::oneshot::channel();
+            let request = AsyncRequest::call((tx, declared_cycles, peer), responder);
+            self.sender
+                .try_send(Message::SubmitRemoteTxSimulation(request))
+                .map_err(|e| {
+                    let (_m, e) = handle_try_send_error(e);
+                    e
+                })?;
+            return response.await.map_err(Into::into);
+        }
+        send_message!(self, SubmitRemoteTx, (tx, declared_cycles, peer))
     }
 
     /// Receive txs from network, try to add txs to tx-pool
@@ -862,7 +870,17 @@ async fn process(mut service: TxPoolService, message: Message) {
                 error!("Responder sending test_accept_tx result failed {:?}", e);
             };
         }
-        Message::SubmitRemoteTx(AsyncRequest {
+        Message::SubmitRemoteTx(Request {
+            responder,
+            arguments: (tx, declared_cycles, peer),
+        }) => {
+            let _result = service.submit_remote_tx(tx, declared_cycles, peer).await;
+            if let Err(e) = responder.send(()) {
+                error!("Responder sending submit_tx result failed {:?}", e);
+            };
+        }
+        #[cfg(feature = "simulation")]
+        Message::SubmitRemoteTxSimulation(AsyncRequest {
             responder,
             arguments: (tx, declared_cycles, peer),
         }) => {

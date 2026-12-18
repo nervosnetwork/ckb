@@ -42,6 +42,9 @@ test-dst-p2p-explore: ## Generate seeded Sync and Relay faults and check recover
 	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPLORE) -- --test-threads=1 $(foreach t,$(DST_CORPUS),--skip $(DST_SYNC)$(t))
 
 test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
+	python3 dst/check_isolation.py
+	cargo test -p ckb-tx-pool --lib service::tests::
+	cargo test -p ckb-tx-pool --features simulation --lib service::tests::
 	cargo test -p ckb-systemtime --features simulation --lib simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-shared --features simulation --lib spills_headers_in_single_thread_simulation -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib simulation_rng_tests:: -- --test-threads=1

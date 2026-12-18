@@ -345,16 +345,27 @@ impl NetworkState {
     }
 
     pub(crate) fn public_addrs(&self, count: usize) -> Vec<Multiaddr> {
-        let public_addrs = self.public_addrs.read();
-        let mut addrs: Vec<_> = public_addrs.iter().cloned().collect();
+        Self::sample_addrs(self.public_addrs.read().iter().cloned(), count)
+    }
+
+    fn sample_addrs(
+        addrs: impl ExactSizeIterator<Item = Multiaddr>,
+        count: usize,
+    ) -> Vec<Multiaddr> {
+        // Only seeded replay needs a stable order before sampling a hash set.
+        #[cfg(feature = "simulation")]
         if crate::seeded_network_rng_active() {
-            addrs.sort_by_key(ToString::to_string);
+            let mut ordered: Vec<_> = addrs.collect();
+            ordered.sort_by_key(ToString::to_string);
+            if ordered.len() <= count {
+                return ordered;
+            }
+            return crate::with_network_rng(|rng| ordered.into_iter().choose_multiple(rng, count));
         }
         if addrs.len() <= count {
-            return addrs;
-        } else {
-            crate::with_network_rng(|rng| addrs.into_iter().choose_multiple(rng, count))
+            return addrs.collect();
         }
+        addrs.choose_multiple(&mut rand::thread_rng(), count)
     }
 
     /// After onion service created,
@@ -561,15 +572,7 @@ impl NetworkState {
             .values()
             .cloned()
             .collect::<HashSet<_>>();
-        let mut addrs: Vec<_> = observed_addrs.into_iter().collect();
-        if crate::seeded_network_rng_active() {
-            addrs.sort_by_key(ToString::to_string);
-        }
-        if addrs.len() <= count {
-            return addrs;
-        } else {
-            crate::with_network_rng(|rng| addrs.into_iter().choose_multiple(rng, count))
-        }
+        Self::sample_addrs(observed_addrs.into_iter(), count)
     }
 
     /// Network message processing controller, default is true, if false, discard any received messages
@@ -1279,11 +1282,8 @@ impl NetworkService {
                     .bootnodes
                     .iter()
                     .choose_multiple(rng, count.saturating_sub(addrs.len()))
-                    .into_iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
             });
-            addrs.extend(bootnodes);
+            addrs.extend(bootnodes.into_iter().cloned());
             addrs
         });
 
