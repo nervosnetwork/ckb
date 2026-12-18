@@ -368,6 +368,20 @@ callbacks, message hashes and selected state observations across processes.
 The driver dispatches Sync notifications explicitly. It models delayed
 handler dispatch, without assuming Tentacle delivers frames after EOF.
 
+After A disconnects, C checks that B is connected and has advertised the
+target tip. A progress monitor runs alongside recovery until C reaches that
+height. Only an increase in verified tip height resets its one-second virtual
+deadline. This budget assumes a healthy backup link and immediate fetch
+scheduling in this fixture. It does not apply to production downloads or to
+scenarios that deliberately wait for retry timers. Real chain verification
+keeps its separate wall-clock timeout.
+
+`three_node_sync_failover_detects_stalls` checks both sides of this rule.
+Two delays of 600 ms separated by a verified block must pass. Withholding the
+fetch callback must report height 1 with no outstanding requests. Delaying
+delivery of the last block must report height 2 with one block outstanding
+on B. These stalls are injected by the test driver.
+
 `seeded_two_nodes_replay_across_processes` is a narrower deterministic baseline:
 two real Sync and Relay handlers start with the same fixed three-block chain and
 exchange GetHeaders/SendHeaders in both directions over simulated TCP. A startup

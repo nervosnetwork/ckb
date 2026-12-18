@@ -188,6 +188,80 @@ fn three_node_sync_failover() {
         .unwrap()
         .parse::<bool>()
         .unwrap();
+    run_failover(seed, Scenario::Replay { early, path }).unwrap();
+}
+
+enum Scenario {
+    Replay {
+        early: bool,
+        path: std::ffi::OsString,
+    },
+    IdleFetch,
+    IdleDownload,
+    SlowProgress,
+}
+
+#[test]
+fn three_node_sync_failover_detects_stalls() {
+    // Total delay exceeds the window, but each block arrives in time.
+    run_failover(7, Scenario::SlowProgress).unwrap();
+    for (scenario, height, inflight) in
+        [(Scenario::IdleFetch, 1, 0), (Scenario::IdleDownload, 2, 1)]
+    {
+        let error = run_failover(7, scenario).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "Sync stalled for {STALL_WINDOW:?} at height {height},"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("inflight={inflight}")),
+            "{message}"
+        );
+    }
+}
+
+// B stays connected and serves the entire remaining chain without injected
+// loss. Five fetch intervals are a budget for this scenario only.
+const STALL_WINDOW: Duration = Duration::from_secs(1);
+
+async fn watch_progress(
+    shared: &crate::SyncShared,
+    peer: PeerIndex,
+    mut updates: tokio::sync::watch::Receiver<Byte32>,
+) -> std::io::Result<()> {
+    let state = shared.state();
+    let target = state
+        .peers()
+        .get_best_known_header(peer)
+        .expect("backup header");
+    assert_eq!(target.hash(), state.shared_best_header().hash());
+    let mut height = shared.active_chain().tip_header().number();
+    assert!(height < target.number(), "backup must be ahead");
+    while height < target.number() {
+        let advanced = updates.wait_for(|_| shared.active_chain().tip_header().number() > height);
+        match tokio::time::timeout(STALL_WINDOW, advanced).await {
+            Ok(Ok(_)) => height = shared.active_chain().tip_header().number(),
+            Ok(Err(_)) => return Err(std::io::Error::other("tip notifications closed")),
+            Err(_) => {
+                let inflight = state.read_inflight_blocks().peer_inflight_count(peer);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "Sync stalled for {STALL_WINDOW:?} at height {height}, backup={peer:?}, target={}, inflight={inflight}",
+                        target.number()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_failover(seed: u64, scenario: Scenario) -> turmoil::Result {
+    let early = matches!(scenario, Scenario::Replay { early: true, .. });
     progress(|| format!("seed={seed} early={early}"));
     let consensus = {
         let (_runtime, builder) = fixture_builder();
@@ -254,37 +328,64 @@ fn three_node_sync_failover() {
             shared.state().read_inflight_blocks().total_inflight_count(),
             0
         );
-        // Drive the next fetch callback without waiting for a download timeout.
-        // The expected destination is only checked after Sync selects it.
-        c.request(b, &mut backup, NOT_IBD_BLOCK_FETCH_TOKEN).await;
-        c.check_inflight(b, &hashes, 1);
-        let mut reconnected = TcpStream::connect(("a", 2345)).await?;
-        c.connect(new_a).await;
-        c.request(new_a, &mut reconnected, SEND_GET_HEADERS_TOKEN)
-            .await;
-        c.receive(new_a, &mut reconnected).await;
-        c.check_inflight(b, &hashes, 1);
-        // The old frame was buffered before EOF. Never relabel it with the new session ID.
-        let (id, second) = read_frame(&mut backup).await?;
-        assert_eq!(id, c.context.protocol_id());
-        assert_eq!(second, late);
-        let mut buffered = Some(late);
-        if early {
-            c.deliver(a, buffered.take().unwrap()).await;
-            let remaining = shared.state().read_inflight_blocks().peer_inflight_count(b);
-            c.record(format!("after old reply: {remaining} outstanding on B"));
-            assert!(!shared.state().peers().state.contains_key(&a));
-        }
-        c.deliver(b, second).await;
-        c.check_inflight(b, &hashes, 2);
-        c.receive(b, &mut backup).await;
-        wait_for_tip(
-            &c.context,
-            &mut updates,
-            || shared.active_chain().tip_header().hash() == tip.hash(),
-            Duration::from_secs(5),
-        )
-        .await?;
+        assert!(c.context.get_peer(b).is_some());
+        let monitor = watch_progress(&shared, b, updates.clone());
+        let recover = async {
+            match scenario {
+                Scenario::IdleFetch => tokio::time::sleep(STALL_WINDOW * 2).await,
+                Scenario::SlowProgress => tokio::time::sleep(STALL_WINDOW * 3 / 5).await,
+                Scenario::IdleDownload | Scenario::Replay { .. } => {}
+            }
+            // Drive the next fetch callback without waiting for a download timeout.
+            // The expected destination is only checked after Sync selects it.
+            c.request(b, &mut backup, NOT_IBD_BLOCK_FETCH_TOKEN).await;
+            c.check_inflight(b, &hashes, 1);
+            let mut reconnected = TcpStream::connect(("a", 2345)).await?;
+            c.connect(new_a).await;
+            c.request(new_a, &mut reconnected, SEND_GET_HEADERS_TOKEN)
+                .await;
+            c.receive(new_a, &mut reconnected).await;
+            c.check_inflight(b, &hashes, 1);
+            // The old frame was buffered before EOF. Never relabel it with the new session ID.
+            let (id, second) = read_frame(&mut backup).await?;
+            assert_eq!(id, c.context.protocol_id());
+            assert_eq!(second, late);
+            let mut buffered = Some(late);
+            if early {
+                c.deliver(a, buffered.take().unwrap()).await;
+                let remaining = shared.state().read_inflight_blocks().peer_inflight_count(b);
+                c.record(format!("after old reply: {remaining} outstanding on B"));
+                assert!(!shared.state().peers().state.contains_key(&a));
+            }
+            c.deliver(b, second).await;
+            c.check_inflight(b, &hashes, 2);
+            if matches!(scenario, Scenario::IdleDownload | Scenario::SlowProgress) {
+                wait_for_tip(
+                    &c.context,
+                    &mut updates,
+                    || shared.active_chain().tip_header().number() == 2,
+                    Duration::from_secs(5),
+                )
+                .await?;
+                // Keep the last response buffered on the healthy connection.
+                let delay = if matches!(scenario, Scenario::SlowProgress) {
+                    STALL_WINDOW * 3 / 5
+                } else {
+                    STALL_WINDOW * 2
+                };
+                tokio::time::sleep(delay).await;
+            }
+            c.receive(b, &mut backup).await;
+            wait_for_tip(
+                &c.context,
+                &mut updates,
+                || shared.active_chain().tip_header().hash() == tip.hash(),
+                Duration::from_secs(5),
+            )
+            .await?;
+            Ok::<_, std::io::Error>((reconnected, buffered))
+        };
+        let (_, (reconnected, buffered)) = tokio::try_join!(biased; monitor, recover)?;
         assert_eq!(
             shared.state().read_inflight_blocks().total_inflight_count(),
             0
@@ -307,8 +408,10 @@ fn three_node_sync_failover() {
         assert!(shared.state().peers().state.is_empty());
         assert_eq!(shared.state().n_sync_started().load(Ordering::Acquire), 0);
         assert_eq!(c.context.sent_messages_len(), 0);
-        std::fs::write(path, c.trace.join("\n"))?;
+        if let Scenario::Replay { path, .. } = scenario {
+            std::fs::write(path, c.trace.join("\n"))?;
+        }
         Ok(())
     });
-    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run())
 }
