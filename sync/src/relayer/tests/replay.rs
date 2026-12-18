@@ -37,7 +37,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
             )
             | ("multi-peer-sync-relay-v1", "failed-send-retry", false)
     );
-    if !matches!(case.version, 1 | 2)
+    if !matches!(case.version, 1..=3)
         || case.epoch_ms != REPLAY_EPOCH_MS
         || !valid_fixture
         || case.actions.is_empty()
@@ -129,14 +129,14 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                         | ReplayAction::Timer { .. }
                         | ReplayAction::Outgoing { .. }
                 );
-                if case.version == 2 && dispatch && !loop_ready {
+                if case.version >= 2 && dispatch && !loop_ready {
                     return Err(std::io::Error::other(format!(
                         "action {index}: missing event-loop readiness marker"
                     )));
                 }
                 let previous_input = nested_input.take();
                 if let ReplayAction::NestedIncoming { protocol, peer, bytes, .. } = &action
-                    && (case.version != 2
+                    && (case.version < 2
                         || loop_ready
                         || case.scenario != "failed-send-retry"
                         || !matches!(previous_input, Some((previous_protocol, previous_peer, previous_bytes))
@@ -146,7 +146,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                         "action {index}: invalid nested input"
                     )));
                 }
-                if case.version == 2 && case.scenario == "failed-send-retry"
+                if case.version >= 2 && case.scenario == "failed-send-retry"
                     && let ReplayAction::Incoming { protocol, peer, bytes, .. } = &action
                 {
                     nested_input = Some((*protocol, *peer, bytes.clone()));
@@ -174,7 +174,16 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                     )));
                 }
                 match action {
-                    ReplayAction::LoopReady { .. } if case.version == 2 && !marked_known && !loop_ready => {
+                    ReplayAction::LoopReady { state, .. } if case.version >= 2 && !marked_known && !loop_ready => {
+                        if (case.version == 3) != state.is_some() {
+                            return Err(std::io::Error::other(format!("action {index} at {at:?}: invalid checkpoint for version {}", case.version)));
+                        }
+                        if let Some(expected) = state {
+                            let actual = SessionState::capture(relayer.shared(), &relay_context, &expected_hash);
+                            if actual != expected {
+                                return Err(std::io::Error::other(format!("action {index} at {at:?}: state mismatch: expected {expected:?}, observed {actual:?}")));
+                            }
+                        }
                         loop_ready = true;
                     }
                     ReplayAction::Connected {
@@ -342,7 +351,10 @@ fn with_ready_markers(mut case: ReplayCase) -> ReplayCase {
                 | ReplayAction::Timer { .. }
                 | ReplayAction::Outgoing { .. }
         ) {
-            actions.push(ReplayAction::LoopReady { at_ns: previous });
+            actions.push(ReplayAction::LoopReady {
+                at_ns: previous,
+                state: None,
+            });
         }
         previous = action.at_ns();
         actions.push(action);
@@ -609,7 +621,7 @@ fn replay_allows_a_callback_to_cross_a_timer_deadline() {
         .unwrap();
     // The preceding write completes at 250 ms; both 200 ms timers are then
     // dispatched before the response arrives at 277 ms.
-    if let ReplayAction::LoopReady { at_ns } = &mut case.actions[response - 1] {
+    if let ReplayAction::LoopReady { at_ns, .. } = &mut case.actions[response - 1] {
         *at_ns = 250_000_000;
     } else {
         panic!("expected loop-ready marker");
@@ -633,7 +645,10 @@ fn replay_allows_a_callback_to_cross_a_timer_deadline() {
         );
         case.actions.insert(
             response + offset * 2 + 1,
-            ReplayAction::LoopReady { at_ns: 250_000_000 },
+            ReplayAction::LoopReady {
+                at_ns: 250_000_000,
+                state: None,
+            },
         );
     }
     replay_case(case).expect("a busy event loop may cross a timer deadline");
@@ -792,7 +807,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
         std::fs::write(
             path,
             serde_json::to_vec(&super::explore::ReplayInput::Session(ReplayCase {
-                version: 2,
+                version: 3,
                 seed,
                 epoch_ms: REPLAY_EPOCH_MS,
                 fixture: fixture.into(),
@@ -886,6 +901,39 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 }
             }
             let original = read_session(&path);
+            assert_eq!(original.version, 3);
+            if seed == 7 && scenario == "failed-send-retry" {
+                let mut altered = original.clone();
+                let checkpoint = altered
+                    .actions
+                    .iter_mut()
+                    .find_map(|action| match action {
+                        ReplayAction::LoopReady { state, .. }
+                            if state.as_ref().is_some_and(|s| s.fail_next_send) =>
+                        {
+                            Some(state)
+                        }
+                        _ => None,
+                    })
+                    .expect("armed failure checkpoint");
+                checkpoint.as_mut().unwrap().queued = false;
+                assert!(
+                    replay_case(altered.clone())
+                        .unwrap_err()
+                        .contains("state mismatch")
+                );
+                for action in &mut altered.actions {
+                    if let ReplayAction::LoopReady { state, .. } = action {
+                        *state = None;
+                        break;
+                    }
+                }
+                assert!(
+                    replay_case(altered)
+                        .unwrap_err()
+                        .contains("invalid checkpoint")
+                );
+            }
             if scenario == "disconnect-before-announcement" {
                 let connected: Vec<_> = original
                     .actions

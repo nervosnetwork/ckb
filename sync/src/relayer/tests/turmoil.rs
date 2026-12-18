@@ -21,10 +21,57 @@ use turmoil::net::{TcpListener, TcpStream};
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 const REPLAY_EPOCH_MS: u64 = 1_700_000_000_000;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionState {
+    peers: Vec<usize>,
+    syncing: usize,
+    best_header: u64,
+    inflight: usize,
+    queued: bool,
+    requested_from: Option<usize>,
+    fail_next_send: bool,
+}
+
+impl SessionState {
+    fn capture(
+        shared: &crate::SyncShared,
+        relay: &MockProtocolContext,
+        hash: &packed::Byte32,
+    ) -> Self {
+        let state = shared.state();
+        let (queued, requested_from) = {
+            let queue = state.unknown_tx_hashes();
+            let priority = queue.get_priority(hash);
+            (
+                priority.is_some(),
+                priority
+                    .and_then(|p| p.requesting_peer())
+                    .map(|peer| peer.value()),
+            )
+        };
+        Self {
+            peers: relay
+                .connected_peers()
+                .into_iter()
+                .map(|peer| peer.value())
+                .collect(),
+            syncing: state.n_sync_started().load(Ordering::Acquire),
+            best_header: state.shared_best_header().number(),
+            inflight: state.read_inflight_blocks().total_inflight_count(),
+            queued,
+            requested_from,
+            fail_next_send: relay.send_failure_pending(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum ReplayAction {
     LoopReady {
         at_ns: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<SessionState>,
     },
     Connected {
         at_ns: u64,
@@ -63,7 +110,7 @@ enum ReplayAction {
         peer: usize,
         bytes: Vec<u8>,
     },
-    // Versions 1 and 2 use this wire name for Relay bookkeeping only.
+    // Versions 1 through 3 use this wire name for Relay bookkeeping only.
     #[serde(rename = "Accepted")]
     RelayMarkedKnown {
         at_ns: u64,
@@ -78,7 +125,7 @@ enum ReplayAction {
 impl ReplayAction {
     fn at_ns(&self) -> u64 {
         match self {
-            Self::LoopReady { at_ns }
+            Self::LoopReady { at_ns, .. }
             | Self::Connected { at_ns, .. }
             | Self::Incoming { at_ns, .. }
             | Self::NestedIncoming { at_ns, .. }
@@ -3243,7 +3290,10 @@ fn run_relay_with_recording(
         let mut announced = false;
         let mut ticks_before_announcement = 0;
         loop {
-            record_replay_action(&receiver_script, || ReplayAction::LoopReady { at_ns: replay_now_ns() });
+            record_replay_action(&receiver_script, || ReplayAction::LoopReady {
+                at_ns: replay_now_ns(),
+                state: Some(SessionState::capture(relayer.shared(), &context, &expected_hash)),
+            });
             tokio::select! {
                 biased;
                 frame = incoming.recv() => {
