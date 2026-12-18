@@ -22,6 +22,24 @@ fn default_sync_timers() -> bool {
     true
 }
 
+fn payload_difference(expected: &[u8], actual: &[u8]) -> String {
+    let offset = expected
+        .iter()
+        .zip(actual)
+        .position(|(a, b)| a != b)
+        .unwrap_or(expected.len().min(actual.len()));
+    if expected.len() == actual.len() && offset == expected.len() {
+        return "identical payloads".into();
+    }
+    format!(
+        "first differing byte {offset}: expected {:?}, observed {:?} (lengths {} and {})",
+        expected.get(offset),
+        actual.get(offset),
+        expected.len(),
+        actual.len()
+    )
+}
+
 pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
     let valid_fixture = matches!(
         (
@@ -44,12 +62,15 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
     {
         return Err("unsupported or empty replay case".into());
     }
-    if case
+    if let Some(previous) = case
         .actions
         .windows(2)
-        .any(|pair| pair[0].at_ns() > pair[1].at_ns())
+        .position(|pair| pair[0].at_ns() > pair[1].at_ns())
     {
-        return Err("replay times are not monotonic".into());
+        return Err(format!(
+            "action {}: replay times are not monotonic",
+            previous + 1
+        ));
     }
     if !matches!(case.actions.first(), Some(ReplayAction::Connected { .. })) {
         return Err("invalid replay action order: missing initial connection".into());
@@ -120,8 +141,9 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
             for (index, action) in case.actions.into_iter().enumerate() {
                 progress(|| serde_json::to_string(&action).unwrap());
                 let at = Duration::from_nanos(action.at_ns());
+                let location = format!("scenario={} seed={} action {index} at {at:?}", case.scenario, case.seed);
                 let deadline = start.checked_add(at).ok_or_else(|| {
-                    std::io::Error::other(format!("action {index} time is out of range"))
+                    std::io::Error::other(format!("{location} time is out of range"))
                 })?;
                 let dispatch = matches!(
                     &action,
@@ -131,7 +153,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                 );
                 if case.version >= 2 && dispatch && !loop_ready {
                     return Err(std::io::Error::other(format!(
-                        "action {index}: missing event-loop readiness marker"
+                        "{location}: missing event-loop readiness marker"
                     )));
                 }
                 let previous_input = nested_input.take();
@@ -143,7 +165,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                             if previous_protocol == *protocol && previous_peer != *peer && previous_bytes == *bytes))
                 {
                     return Err(std::io::Error::other(format!(
-                        "action {index}: invalid nested input"
+                        "{location}: invalid nested input"
                     )));
                 }
                 if case.version >= 2 && case.scenario == "failed-send-retry"
@@ -160,7 +182,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                     && next < deadline
                 {
                     return Err(std::io::Error::other(format!(
-                        "action {index}: unrecorded timer due before {at:?}"
+                        "{location}: unrecorded timer due before {at:?}"
                     )));
                 }
                 if loop_ready && dispatch {
@@ -169,19 +191,19 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                 tokio::time::sleep_until(deadline).await;
                 if start.elapsed() != at {
                     return Err(std::io::Error::other(format!(
-                        "action {index} missed its recorded time: expected {at:?}, observed {:?}",
+                        "{location} missed its recorded time: expected {at:?}, observed {:?}",
                         start.elapsed()
                     )));
                 }
                 match action {
                     ReplayAction::LoopReady { state, .. } if case.version >= 2 && !marked_known && !loop_ready => {
                         if (case.version == 3) != state.is_some() {
-                            return Err(std::io::Error::other(format!("action {index} at {at:?}: invalid checkpoint for version {}", case.version)));
+                            return Err(std::io::Error::other(format!("{location}: invalid checkpoint for version {}", case.version)));
                         }
                         if let Some(expected) = state {
                             let actual = SessionState::capture(relayer.shared(), &relay_context, &expected_hash);
                             if actual != expected {
-                                return Err(std::io::Error::other(format!("action {index} at {at:?}: state mismatch: expected {expected:?}, observed {actual:?}")));
+                                return Err(std::io::Error::other(format!("{location}: state mismatch: expected {expected:?}, observed {actual:?}")));
                             }
                         }
                         loop_ready = true;
@@ -221,7 +243,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                                 .received(Arc::clone(&relay_protocol), peer, bytes.into())
                                 .await;
                         } else {
-                            return Err(std::io::Error::other("unexpected input protocol"));
+                            return Err(std::io::Error::other(format!("{location}: unexpected input protocol")));
                         }
                     }
                     ReplayAction::Timer {
@@ -231,7 +253,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                         let due = timers.pop_due();
                         if due != Some((id, token)) {
                             return Err(std::io::Error::other(format!(
-                                "action {index}: recorded timer ({id:?}, {token}) differs from next due {due:?}"
+                                "{location}: recorded timer ({id:?}, {token}) differs from next due {due:?}"
                             )));
                         }
                         if id == SupportProtocols::Sync.protocol_id() {
@@ -243,7 +265,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                             timers.schedule((id, token));
                             timers.update(&relay_context);
                         } else {
-                            return Err(std::io::Error::other("unexpected timer protocol"));
+                            return Err(std::io::Error::other(format!("{location}: unexpected timer protocol")));
                         }
                     }
                     ReplayAction::Outgoing {
@@ -255,16 +277,16 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                         let (actual_protocol, actual_peer, actual_bytes) =
                             tokio::time::timeout(Duration::from_secs(1), outgoing.recv())
                                 .await
-                                .map_err(std::io::Error::other)?
-                                .ok_or_else(|| std::io::Error::other("outgoing queue closed"))?;
+                                .map_err(|_| std::io::Error::other(format!("{location}: timed out waiting for protocol={protocol} peer={destination}")))?
+                                .ok_or_else(|| std::io::Error::other(format!("{location}: outgoing queue closed")))?;
                         if actual_protocol.value() != protocol
                             || actual_peer.value() != destination
                             || actual_bytes.as_ref() != bytes
                             || start.elapsed() != at
                         {
                             return Err(std::io::Error::other(format!(
-                                "action {index}: outgoing message differs from recording: expected protocol={protocol} peer={destination} len={} hash={:?}; observed protocol={actual_protocol:?} peer={actual_peer:?} len={} hash={:?} at {:?}",
-                                bytes.len(), ckb_hash::blake2b_256(&bytes), actual_bytes.len(), ckb_hash::blake2b_256(&actual_bytes), start.elapsed()
+                                "{location}: outgoing message differs from recording: expected protocol={protocol} peer={destination}, observed protocol={actual_protocol:?} peer={actual_peer:?} at {:?}, {}",
+                                start.elapsed(), payload_difference(&bytes, &actual_bytes)
                             )));
                         }
                         sync_context.take_sent_messages();
@@ -277,7 +299,11 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                         let failed = relay_context.take_failed_sends();
                         if failed.len() != 1 || failed[0].0.value() != protocol
                             || failed[0].1.value() != peer || failed[0].2.as_ref() != bytes {
-                            return Err(std::io::Error::other("failed send differs from recording"));
+                            let detail = match failed.as_slice() {
+                                [(id, destination, actual)] => format!("observed protocol={id:?} peer={destination:?}, {}", payload_difference(&bytes, actual)),
+                                _ => format!("observed {} failed sends", failed.len()),
+                            };
+                            return Err(std::io::Error::other(format!("{location}: failed send differs from recording: expected protocol={protocol} peer={peer}, {detail}")));
                         }
                     }
                     ReplayAction::RelayMarkedKnown { tx_hash, .. } if !connected.is_empty() && !marked_known => {
@@ -291,7 +317,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                                 .is_some()
                         {
                             return Err(std::io::Error::other(
-                                "Relay known state differs from recording",
+                                format!("{location}: Relay known state differs from recording"),
                             ));
                         }
                         marked_known = true;
@@ -308,10 +334,10 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                         unregister_session(&sync_context, &relay_context, peer);
                         connected.remove(&peer);
                     }
-                    _ => return Err(std::io::Error::other(format!("action {index}: invalid replay action order"))),
+                    _ => return Err(std::io::Error::other(format!("{location}: invalid replay action order"))),
                 }
                 check_session_state(relayer.shared(), &sync_context, &relay_context, &connected, &expected_hash)
-                    .map_err(|reason| std::io::Error::other(format!("action {index} at {at:?}: {reason}")))?;
+                    .map_err(|reason| std::io::Error::other(format!("{location}: {reason}")))?;
             }
             if !connected.is_empty() || !marked_known || outgoing.try_recv().is_ok()
                 || relay_context.send_failure_pending()
@@ -329,6 +355,13 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
     drop(sim);
     drop(chain_scope.lock().unwrap().take());
     result.map_err(|error| error.to_string())
+}
+
+#[test]
+fn payload_difference_handles_equal_and_truncated_messages() {
+    assert_eq!(payload_difference(&[1], &[1]), "identical payloads");
+    assert!(payload_difference(&[1, 2], &[1]).contains("byte 1: expected Some(2), observed None"));
+    assert!(payload_difference(&[], &[3]).contains("byte 0: expected None, observed Some(3)"));
 }
 
 #[test]
@@ -877,7 +910,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
         "failed-send-retry",
     ] {
         for seed in [7, 19] {
-            let mut first_recording = None;
+            let mut first_recording: Option<Vec<u8>> = None;
             for mode in [RECORD, RECORD, REPLAY] {
                 let output = child(mode, seed, scenario);
                 assert!(
@@ -891,9 +924,8 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                     if let Some(first) = &first_recording {
                         assert!(
                             *first == recorded,
-                            "scenario {scenario}, seed {seed}: recordings differ (hashes {:?} and {:?})",
-                            ckb_hash::blake2b_256(first),
-                            ckb_hash::blake2b_256(&recorded),
+                            "scenario {scenario}, seed {seed}: recordings differ: {}",
+                            payload_difference(first, &recorded),
                         );
                     } else {
                         first_recording = Some(recorded);
@@ -1043,11 +1075,16 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 );
             }
             let mut case = original.clone();
-            let bytes = case
+            let (index, at, peer, bytes) = case
                 .actions
                 .iter_mut()
-                .find_map(|action| match action {
-                    ReplayAction::Outgoing { bytes, .. } if !bytes.is_empty() => Some(bytes),
+                .enumerate()
+                .find_map(|(index, action)| match action {
+                    ReplayAction::Outgoing {
+                        bytes, peer, at_ns, ..
+                    } if !bytes.is_empty() => {
+                        Some((index, Duration::from_nanos(*at_ns), *peer, bytes))
+                    }
                     _ => None,
                 })
                 .expect("recorded outgoing message");
@@ -1055,10 +1092,10 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
             let output = child(REPLAY, seed, scenario);
             assert!(!output.status.success(), "altered output must fail replay");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("outgoing message differs from recording")
-            );
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(diagnostic.contains(&format!("scenario={scenario} seed={seed} action {index} at {at:?}: outgoing message differs from recording"))
+                && diagnostic.contains(&format!("peer={peer},"))
+                && diagnostic.contains("first differing byte 0"), "{diagnostic}");
             let mut case = original.clone();
             let token = case
                 .actions
