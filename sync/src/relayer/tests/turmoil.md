@@ -22,8 +22,15 @@ exchange between independent Sync states. Two tests compare selected event trace
 from fresh processes with the same seed, including timer firings and hashes of
 inbound and outbound protocol messages. Their genesis timestamp and simulated
 epoch are fixed so the block locator is comparable across processes. The
-cross-process trace comparisons use a 30-second real-time watchdog per child;
-a timeout terminates and reaps the child and reports its captured output.
+cross-process trace comparisons use a [30-second real-time watchdog](turmoil/watchdog.rs)
+per child. On timeout the parent terminates and reaps the child, preserves its
+journal and reports the scenario, captured output, journal age and last entry.
+The age is measured from the file modification time and can be unavailable.
+A recent entry can help distinguish a busy run from a long wait, but a timer
+can keep firing while protocol progress has stopped. Check the last protocol
+milestone before drawing conclusions. Timing diagnostics stay outside the trace.
+Each two-node child must report exactly one requested seed in its journal and
+write a nonempty trace to a fresh file.
 
 `recorded_sync_relay_session_replays_in_new_process` also records one controlled
 single-peer session, a two-peer disconnect scenario, and a send-failure retry

@@ -596,6 +596,12 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 .inflight_state_by_block(&missing_key)
                 .unwrap()
                 .timestamp;
+            progress(|| {
+                format!(
+                    "{} waiting for block {missing_number} retry deadline",
+                    replay_now_ns()
+                )
+            });
             tokio::time::sleep_until(
                 fetch_started + Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT),
             )
@@ -637,6 +643,12 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 }
                 tokio::task::yield_now().await;
             }
+            progress(|| {
+                format!(
+                    "{} checking retry for block {missing_number}",
+                    replay_now_ns()
+                )
+            });
             let retries = context.take_sent_messages();
             assert_eq!(retries.len(), 1);
             assert!(
@@ -682,6 +694,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 .push((turmoil::elapsed(), "lost block retried"));
         }
         assert!(expected_blocks.is_empty());
+        progress(|| format!("{} waiting for chain tip", replay_now_ns()));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while follower.shared().active_chain().tip_header().hash() != expected_tip_hash {
             let bans = context.take_bans();

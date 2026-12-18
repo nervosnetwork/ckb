@@ -791,10 +791,12 @@ pub(super) fn run_seeded_two_nodes(
             acknowledgements.recv().await.unwrap();
         }
         tokio::time::sleep(Duration::from_secs(if drop_request { 34 } else { 4 })).await;
+        progress(|| format!("{} stopping both nodes", replay_now_ns()));
         stop.send(true).unwrap();
         Ok(())
     });
     let result = ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run());
+    progress(|| "shutting down simulated hosts".into());
     drop(sim);
     drop(leader_scope.lock().unwrap().take());
     drop(follower_scope.lock().unwrap().take());

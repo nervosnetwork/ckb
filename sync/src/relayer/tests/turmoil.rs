@@ -235,24 +235,7 @@ pub(super) fn progress(event: impl FnOnce() -> String) {
     });
 }
 
-fn worker_journal() -> tempfile::NamedTempFile {
-    let root = std::env::var_os("CKB_DST_FAILURE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&root).unwrap();
-    tempfile::Builder::new()
-        .prefix("worker-")
-        .suffix(".log")
-        .tempfile_in(root)
-        .unwrap()
-}
-
-fn preserve_journal(file: tempfile::NamedTempFile) -> String {
-    match file.keep() {
-        Ok((_, path)) => format!("DST progress: {}", path.display()),
-        Err(error) => format!("could not preserve DST progress: {error}"),
-    }
-}
+mod watchdog;
 
 fn record_replay_action(
     script: &Option<Arc<Mutex<Vec<ReplayAction>>>>,
@@ -1445,46 +1428,13 @@ fn sync_and_relay_timers_share_one_simulated_node() {
 
 #[test]
 fn two_node_trace_records_protocol_and_tip_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("trace");
-    let mut stdout = tempfile::tempfile().unwrap();
-    let mut stderr = tempfile::tempfile().unwrap();
-    let journal = worker_journal();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .env(JOURNAL, journal.path())
-        .args([
-            "--exact",
-            "relayer::tests::turmoil::two_simulated_nodes_sync_real_blocks",
-            "--nocapture",
-        ])
-        .env("CKB_DST_SEEDS", "7")
-        .env("CKB_DST_TWO_NODE_TRACE", &path)
-        .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
-        .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait().unwrap();
-            eprintln!("{}", preserve_journal(journal));
-            panic!("two-node trace child timed out");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let status = child.wait().unwrap();
-    if !status.success() {
-        eprintln!("{}", preserve_journal(journal));
-        use std::io::{Read, Seek};
-        let mut output = String::new();
-        stdout.rewind().unwrap();
-        stdout.read_to_string(&mut output).unwrap();
-        stderr.rewind().unwrap();
-        stderr.read_to_string(&mut output).unwrap();
-        panic!("two-node trace child failed: {output}");
-    }
-    let trace = std::fs::read_to_string(path).unwrap();
+    let trace = watchdog::two_node_trace(
+        "two_simulated_nodes_sync_real_blocks",
+        7,
+        "CKB_DST_TWO_NODE_TRACE",
+        "sync",
+        |_| {},
+    );
     for expected in [
         "leader connected",
         "follower connected",
@@ -1556,9 +1506,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
 
 #[test]
 fn controlled_block_sync_replays_across_processes() {
-    let dir = tempfile::tempdir().unwrap();
     let run = |seed: u64, lose_block: bool, relay_tx: bool| {
-        let path = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         let test = if lose_block {
             "two_simulated_nodes_retry_a_lost_block"
         } else if relay_tx {
@@ -1566,55 +1514,18 @@ fn controlled_block_sync_replays_across_processes() {
         } else {
             "two_simulated_nodes_sync_real_blocks"
         };
-        let mut stdout = tempfile::tempfile().unwrap();
-        let mut stderr = tempfile::tempfile().unwrap();
-        let journal = worker_journal();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(JOURNAL, journal.path())
-            .args([
-                "--exact",
-                &format!("relayer::tests::turmoil::{test}"),
-                "--nocapture",
-            ])
-            .env("CKB_DST_SEEDS", seed.to_string())
-            .env("CKB_DST_TWO_NODE_TRACE", path.path())
-            .env("CKB_DST_CONTROLLED_BLOCKS", "1")
-            .env(
-                "CKB_DST_CONTROLLED_TX_POOL",
-                if relay_tx { "1" } else { "0" },
-            )
-            .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
-            .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while child.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                child.wait().unwrap();
-                eprintln!("{}", preserve_journal(journal));
-                panic!("controlled block child timed out: {test}, seed {seed}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let status = child.wait().unwrap();
-        if !status.success() {
-            eprintln!("{}", preserve_journal(journal));
-            use std::io::{Read, Seek};
-            let mut output = String::new();
-            stdout.rewind().unwrap();
-            stdout.read_to_string(&mut output).unwrap();
-            stderr.rewind().unwrap();
-            stderr.read_to_string(&mut output).unwrap();
-            panic!("controlled block child failed: {test}, seed {seed}: {output}");
-        }
-        let progress = std::fs::read_to_string(journal.path()).unwrap();
-        let runs: Vec<_> = progress
-            .lines()
-            .filter_map(|line| line.strip_prefix("seed=")?.split_whitespace().next())
-            .collect();
-        assert_eq!(runs, [seed.to_string()], "unexpected child runs for {test}");
-        std::fs::read_to_string(path.path()).unwrap()
+        watchdog::two_node_trace(
+            test,
+            seed,
+            "CKB_DST_TWO_NODE_TRACE",
+            "controlled",
+            |command| {
+                command.env("CKB_DST_CONTROLLED_BLOCKS", "1").env(
+                    "CKB_DST_CONTROLLED_TX_POOL",
+                    if relay_tx { "1" } else { "0" },
+                );
+            },
+        )
     };
     for (lose_block, relay_tx) in [(false, false), (true, false), (false, true)] {
         for seed in [7, 19] {
@@ -1702,75 +1613,33 @@ fn seeded_two_nodes_replay_across_processes() {
         .unwrap();
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("idle.trace");
     let run = |seed: u64,
                relay_tx: bool,
                hold_link: bool,
                drop_request: bool,
                batch: bool,
                reconnect: bool| {
-        let mut stdout = tempfile::tempfile().unwrap();
-        let mut stderr = tempfile::tempfile().unwrap();
-        let journal = worker_journal();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(JOURNAL, journal.path())
-            .args([
-                "--exact",
-                "relayer::tests::turmoil::seeded_two_nodes_replay_across_processes",
-                "--nocapture",
-            ])
-            .env(TRACE, &path)
-            .env("CKB_DST_REPLAY_SEED", seed.to_string())
-            .env("CKB_DST_IDLE_RELAY", if relay_tx { "1" } else { "0" })
-            .env("CKB_DST_IDLE_HOLD", if hold_link { "1" } else { "0" })
-            .env(
-                "CKB_DST_IDLE_DROP_REQUEST",
-                if drop_request { "1" } else { "0" },
-            )
-            .env("CKB_DST_IDLE_BATCH", if batch { "1" } else { "0" })
-            .env("CKB_DST_IDLE_RECONNECT", if reconnect { "1" } else { "0" })
-            .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
-            .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
-            .spawn()
-            .unwrap();
         let scenario = format!(
-            "seed={seed}, relay={relay_tx}, hold={hold_link}, drop={drop_request}, batch={batch}, reconnect={reconnect}"
+            "relay={relay_tx}, hold={hold_link}, drop={drop_request}, batch={batch}, reconnect={reconnect}"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while child.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                child.wait().unwrap();
-                eprintln!("{}", preserve_journal(journal));
-                use std::io::{Read, Seek};
-                let mut output = Vec::new();
-                stdout.rewind().unwrap();
-                stdout.read_to_end(&mut output).unwrap();
-                stderr.rewind().unwrap();
-                stderr.read_to_end(&mut output).unwrap();
-                panic!(
-                    "idle two-node child timed out ({scenario}): {}",
-                    String::from_utf8_lossy(&output)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let status = child.wait().unwrap();
-        if !status.success() {
-            eprintln!("{}", preserve_journal(journal));
-            use std::io::{Read, Seek};
-            let mut output = Vec::new();
-            stdout.rewind().unwrap();
-            stdout.read_to_end(&mut output).unwrap();
-            stderr.rewind().unwrap();
-            stderr.read_to_end(&mut output).unwrap();
-            panic!(
-                "idle two-node child failed ({scenario}), status {status}: {}",
-                String::from_utf8_lossy(&output)
-            );
-        }
-        std::fs::read_to_string(&path).unwrap()
+        watchdog::two_node_trace(
+            "seeded_two_nodes_replay_across_processes",
+            seed,
+            TRACE,
+            &scenario,
+            |command| {
+                command
+                    .env("CKB_DST_REPLAY_SEED", seed.to_string())
+                    .env("CKB_DST_IDLE_RELAY", if relay_tx { "1" } else { "0" })
+                    .env("CKB_DST_IDLE_HOLD", if hold_link { "1" } else { "0" })
+                    .env(
+                        "CKB_DST_IDLE_DROP_REQUEST",
+                        if drop_request { "1" } else { "0" },
+                    )
+                    .env("CKB_DST_IDLE_BATCH", if batch { "1" } else { "0" })
+                    .env("CKB_DST_IDLE_RECONNECT", if reconnect { "1" } else { "0" });
+            },
+        )
     };
     for (relay_tx, hold_link, drop_request, batch, reconnect) in [
         (false, false, false, false, false),
@@ -1958,72 +1827,21 @@ fn seeded_two_nodes_replay_across_processes() {
     }
 }
 
-// Collect child output in files so a full pipe cannot block the watchdog.
 pub(super) fn run_trace_child(
     test_name: &str,
     env_key: &str,
     env_value: &str,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    use std::io::{Read, Seek};
-    use std::process::{Command, Stdio};
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let journal = worker_journal();
-    let mut child = Command::new(std::env::current_exe()?)
-        .env(JOURNAL, journal.path())
-        .args(["--exact", test_name, "--nocapture"])
-        .env(env_key, env_value)
-        .stdout(Stdio::from(stdout.try_clone()?))
-        .stderr(Stdio::from(stderr.try_clone()?))
-        .spawn()?;
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                child.wait()?;
-                let progress = preserve_journal(journal);
-                stdout.rewind()?;
-                stderr.rewind()?;
-                let mut out = Vec::new();
-                let mut err = Vec::new();
-                stdout.read_to_end(&mut out)?;
-                stderr.read_to_end(&mut err)?;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "trace child timed out: {progress}\n{test_name}, {env_key}={env_value}:\n{}\n{}",
-                        String::from_utf8_lossy(&out),
-                        String::from_utf8_lossy(&err)
-                    ),
-                ));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        }
-    };
-    if !status.success() {
-        eprintln!("{}", preserve_journal(journal));
-    }
-    stdout.rewind()?;
-    stderr.rewind()?;
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    stdout.read_to_end(&mut out)?;
-    stderr.read_to_end(&mut err)?;
-    Ok(std::process::Output {
-        status,
-        stdout: out,
-        stderr: err,
-    })
+    let (output, _) = watchdog::run(
+        test_name,
+        timeout,
+        &format!("{env_key}={env_value}"),
+        |command| {
+            command.env(env_key, env_value);
+        },
+    )?;
+    Ok(output)
 }
 
 #[test]
@@ -2062,6 +1880,11 @@ fn trace_child_watchdog_stops_a_hung_child() {
         "watchdog progress\n"
     );
     std::fs::remove_file(path).unwrap();
+    assert!(
+        message.contains("last event: watchdog progress"),
+        "{message}"
+    );
+    assert!(message.contains("journal age"), "{message}");
 }
 
 #[test]
