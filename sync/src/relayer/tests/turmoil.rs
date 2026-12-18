@@ -2229,6 +2229,8 @@ const SYNC_BLOCKS: u64 = 3;
 struct SyncFaults {
     #[serde(default)]
     lose_first_headers: bool,
+    #[serde(default)]
+    churn_during_retry: bool,
     lost_header_requests: usize,
     header_delay_ms: u64,
     lost_block: Option<u64>,

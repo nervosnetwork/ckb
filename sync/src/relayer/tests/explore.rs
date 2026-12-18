@@ -440,13 +440,16 @@ fn fault_schedule_repeats_and_recovery_uses_a_new_session() {
 
 fn sync_faults(seed: u64) -> SyncFaults {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x5359_4e43);
-    SyncFaults {
+    let mut plan = SyncFaults {
         lost_header_requests: rng.gen_range(0..=3),
         header_delay_ms: rng.gen_range(150..=500),
         lost_block: rng.gen_bool(0.75).then(|| rng.gen_range(1..=SYNC_BLOCKS)),
         block_delay_ms: rng.gen_range(1..=100),
         lose_first_headers: rng.gen_ratio(1, 8),
-    }
+        churn_during_retry: false,
+    };
+    plan.churn_during_retry = plan.lose_first_headers && rng.gen_bool(0.5);
+    plan
 }
 
 fn failure_root() -> std::path::PathBuf {
@@ -468,6 +471,7 @@ impl SyncCase {
         assert_eq!(self.version, 1, "unsupported Sync fault case");
         let plan = self.faults;
         assert!(plan.lost_header_requests <= 3);
+        assert!(!plan.churn_during_retry || plan.lose_first_headers);
         assert!(plan.header_delay_ms == 0 || (150..=500).contains(&plan.header_delay_ms));
         assert!(plan.block_delay_ms <= 100);
         assert!(
@@ -495,11 +499,15 @@ fn shrink_sync(
         return None;
     }
     let mut best = original;
-    let removals: [fn(&mut SyncFaults); 4] = [
+    let removals: [fn(&mut SyncFaults); 5] = [
         |p| p.lost_block = None,
         |p| p.header_delay_ms = 0,
         |p| p.block_delay_ms = 0,
-        |p| p.lose_first_headers = false,
+        |p| p.churn_during_retry = false,
+        |p| {
+            p.lose_first_headers = false;
+            p.churn_during_retry = false;
+        },
     ];
     for remove in removals {
         let mut next = best;
@@ -553,6 +561,7 @@ fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
     let original = SyncFaults {
         lost_header_requests: 3,
         lose_first_headers: true,
+        churn_during_retry: true,
         header_delay_ms: 300,
         block_delay_ms: 55,
         lost_block: Some(2),
@@ -565,6 +574,17 @@ fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
         Some(SyncFaults {
             lost_header_requests: 1,
             lost_block: Some(2),
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        shrink_sync(original, |p| {
+            assert!(!p.churn_during_retry || p.lose_first_headers);
+            p.churn_during_retry
+        }),
+        Some(SyncFaults {
+            lose_first_headers: true,
+            churn_during_retry: true,
             ..Default::default()
         })
     );

@@ -515,6 +515,8 @@ interval, simulated transport delay and polling. Chain validation also has
 a separate wall-clock guard. The driver delays headers and block responses
 and may drop one SendBlock. Only the healthy peer uses the simulated TCP link.
 One in eight generated schedules on average also drops the initial healthy reply as described below.
+Half of those schedules also enable `churn_during_retry`. This optional flag
+defaults to false for existing recordings and requires `lose_first_headers`.
 
 The integration test `seeded_protocol_delays_preserve_discovery_and_relay`
 holds the real Tentacle link over Turmoil after protocol negotiation and
@@ -536,6 +538,8 @@ Run `cargo test -p ckb-sync --lib replay_regression_corpus -- --nocapture`.
 The checked-in schedules under `sync/src/relayer/tests/fixtures/corpus` run
 in filename order. They cover a delayed reply from a superseded Relay peer
 and Sync recovery with three disconnects and a missing middle block.
+Two additional cases compare a lost header response with and without churn
+while waiting for the retry.
 
 For a downloaded sweep artifact, set `CKB_DST_CORPUS` to its absolute
 directory, a single failure directory or a JSON file. The test also runs the
@@ -558,6 +562,16 @@ implementation the next request arrived about 1,919 seconds after the drop.
 The 15-second GetHeaders deduplication window only permits a new request.
 It does not schedule one. Near the tip, the header controller waits for the
 estimated lag to exceed its inspection threshold.
+
+`sync-churn-during-retry.json` uses the same seed and lost reply. Once per
+virtual minute for up to ten minutes, a fresh logical session connects,
+receives GetHeaders, returns empty SendHeaders and disconnects. These peers
+model the follower's current height. Only the original peer can advance the
+chain. Each empty reply must release just its own started-sync slot. The
+disconnect must leave the original session active with the same local tip
+and best header. Both seed 7 cases retried after 1,919 virtual seconds and
+then caught up. The test permits faster recovery and stops injecting churn
+once the original peer retries.
 
 This reproduces a previously observed delay in the model. It does not identify
 the cause of a particular live stall. The 33-minute watchdog bounds the

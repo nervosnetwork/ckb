@@ -321,7 +321,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             Default::default(),
             pack.take_relay_tx_receiver(),
         ));
-        let mut follower = Synchronizer::new(chain.chain_controller().clone(), shared);
+        let mut follower = Synchronizer::new(chain.chain_controller().clone(), Arc::clone(&shared));
         follower.inline_blocking_for_simulation();
         follower.shared().state().use_simulation_clock();
         follower
@@ -355,6 +355,12 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             let mut info = simulated_peer(id);
             info.protocols.insert(context.protocol_id(), "3".into());
             context.add_peer(info);
+        };
+        let check_stable_session = || {
+            let state = shared.state();
+            assert_eq!(state.peers().state.len(), 1);
+            assert!(state.peers().state.get(&peer).unwrap().sync_started());
+            assert_eq!(state.n_sync_started().load(Ordering::Acquire), 1);
         };
         add(peer);
         follower.connected(Arc::clone(&protocol), peer, "3").await;
@@ -404,10 +410,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                     .unwrap()
                     .push((turmoil::elapsed(), "GetHeaders lost before disconnect"));
             }
-            let state = follower.shared().state();
-            assert_eq!(state.peers().state.len(), 1);
-            assert!(state.peers().state.get(&peer).unwrap().sync_started());
-            assert_eq!(state.n_sync_started().load(Ordering::Acquire), 1);
+            check_stable_session();
         }
         // Release the queued healthy request after the last fault. Include
         // one download timeout and slack for compact-block protection and TCP.
@@ -445,17 +448,55 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             // and both handlers alive, with no unsolicited tip announcements.
             let first = response;
             let started = tokio::time::Instant::now();
+            const CHURN_MINUTES: u64 = 10;
+            let mut churned = 0;
             let (id, to, bytes) = loop {
                 // Wait for a spawned send or the next notification, whichever comes first.
                 if let Ok(message) = tokio::time::timeout(sync_interval, outgoing.recv()).await {
                     break message.expect("GetHeaders retry channel closed");
                 }
-                for token in [
-                    crate::synchronizer::SEND_GET_HEADERS_TOKEN,
-                    crate::synchronizer::TIMEOUT_EVICTION_TOKEN,
-                ] {
-                    follower.notify(Arc::clone(&protocol), token).await;
+                // Only the stable session has a longer chain. A fresh session
+                // at the local tip may complete its own sync but not the stable one.
+                let transient = (faults.churn_during_retry
+                    && churned < CHURN_MINUTES
+                    && started.elapsed() >= Duration::from_secs(60 * (churned + 1)))
+                    .then(|| PeerIndex::from(peer.value() + 1 + churned as usize));
+                if let Some(id) = transient {
+                    add(id);
+                    follower.connected(Arc::clone(&protocol), id, "3").await;
                 }
+                follower
+                    .notify(Arc::clone(&protocol), crate::synchronizer::SEND_GET_HEADERS_TOKEN)
+                    .await;
+                if let Some(id) = transient {
+                    let (protocol_id, to, bytes) = tokio::time::timeout(sync_interval, outgoing.recv())
+                        .await
+                        .expect("missing transient GetHeaders")
+                        .expect("GetHeaders channel closed");
+                    assert_eq!((protocol_id, to), (context.protocol_id(), id));
+                    assert_eq!(bytes, request);
+                    assert_eq!(context.take_sent_messages().len(), 1);
+                    let state = shared.state();
+                    assert_eq!(state.n_sync_started().load(Ordering::Acquire), 2);
+                    let empty = packed::SyncMessage::new_builder()
+                        .set(packed::SendHeaders::default())
+                        .build();
+                    follower.received(Arc::clone(&protocol), id, empty.as_bytes()).await;
+                    assert!(!state.peers().state.get(&id).unwrap().sync_started());
+                    assert_eq!(state.n_sync_started().load(Ordering::Acquire), 1);
+                    follower.disconnected(Arc::clone(&protocol), id).await;
+                    context.remove_peer(id);
+                    check_stable_session();
+                    assert_eq!(state.shared_best_header().number(), 0);
+                    assert_eq!(shared.active_chain().tip_header().number(), 0);
+                    churned += 1;
+                    progress(|| format!("{} empty headers then disconnect {id:?}", replay_now_ns()));
+                    follower_trace.lock().unwrap()
+                        .push((turmoil::elapsed(), "empty headers then disconnect"));
+                }
+                follower
+                    .notify(Arc::clone(&protocol), crate::synchronizer::TIMEOUT_EVICTION_TOKEN)
+                    .await;
                 assert!(
                     started.elapsed() < Duration::from_secs(33 * 60),
                     "no header retry within 33 virtual minutes"
@@ -465,7 +506,10 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             assert_eq!(bytes, request);
             assert_eq!(context.take_sent_messages().len(), 1);
             let waited = started.elapsed();
-            eprintln!("seed={seed} GetHeaders retried after {waited:?} on session {peer:?}");
+            if faults.churn_during_retry && waited >= Duration::from_secs(60 * CHURN_MINUTES) {
+                assert_eq!(churned, CHURN_MINUTES);
+            }
+            eprintln!("seed={seed} GetHeaders retried after {waited:?} on session {peer:?}, churned={churned}");
             assert!(recovered_at.elapsed() >= Duration::from_secs(15));
             recovered_at = tokio::time::Instant::now();
             write_frame(&mut socket, id, &bytes).await?;
