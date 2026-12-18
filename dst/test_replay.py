@@ -57,6 +57,33 @@ class ReplayCommandTest(unittest.TestCase):
                 self.invoke(tmp, again, "--record", scenario, "--seed", "19")
                 self.assertTrue(again.read_bytes() == path.read_bytes(), "failover drift")
 
+    def test_interrupted_sync_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scenario = "sync-block-failover"
+            path = Path(tmp) / "session.json"
+            self.invoke(tmp, path, "--record", scenario)
+            session = json.loads(path.read_bytes())
+            actions = session["actions"]
+            i = next(i for i, a in enumerate(actions) if "Disconnected" in a)
+            # A time absent from the script proves the worker used the journal.
+            actions[i]["Disconnected"]["at_ns"] -= 1_000_000
+            actions[i+1]["SyncCheckpoint"]["at_ns"] -= 1_000_000
+            failure = {"version": 1, "reason": "timeout",
+                       "job": {"record": {"seed": 7, "scenario": scenario}}}
+            artifact = Path(tmp) / "failure.json"
+            for end in (i, i+3, i+4):
+                failure["actions"] = actions[:end+1]
+                artifact.write_text(json.dumps(failure), encoding="utf-8")
+                self.invoke(tmp, artifact, "--reproduce", failure="saved prefix completed")
+            self.invoke(tmp, artifact, "--rerun", failure="not reproduced: session completed")
+            failure["actions"][-1]["SyncCheckpoint"]["inflight"].clear()
+            artifact.write_text(json.dumps(failure), encoding="utf-8")
+            self.invoke(tmp, artifact, "--reproduce", failure="different failure")
+            session["actions"] = actions[:i+1]
+            session["actions"][-1]["Disconnected"]["at_ns"] += 1_000_000
+            path.write_text(json.dumps(session), encoding="utf-8")
+            self.invoke(tmp, path, failure="missing action")
+
     def test_sync_block_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "block.json"

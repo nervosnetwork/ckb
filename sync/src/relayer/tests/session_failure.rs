@@ -16,6 +16,7 @@ const TEST: &str =
 pub(super) enum Job {
     Record { seed: u64, scenario: String },
     Replay(ReplayCase),
+    Prefix(ReplayCase),
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -174,6 +175,27 @@ impl Job {
 }
 
 impl Failure {
+    fn reproduce(&self, root: &Path, rerun: bool) -> Result<Run, String> {
+        if let Job::Record { seed, scenario } = &self.job
+            && !rerun
+        {
+            if self.actions.is_empty() {
+                return Err("inconclusive: no recorded actions".into());
+            }
+            let case = session_case(*seed, scenario.clone(), self.actions.clone());
+            println!("replaying {} journal actions directly", case.actions.len());
+            let run = Job::Prefix(case).run(root, None);
+            if run.output.status.success() {
+                if Run::actions(run.dir.path()) != self.actions {
+                    return Err("inconclusive: worker did not consume the saved prefix".into());
+                }
+                return Err("not reproduced: saved prefix completed".into());
+            }
+            return Ok(run);
+        }
+        Ok(self.job.run(root, None))
+    }
+
     fn compare(&self, run: &Run) -> Result<(), String> {
         if !run.timed_out && run.output.status.success() {
             return Err("not reproduced: session completed".into());
@@ -217,11 +239,15 @@ pub(super) fn dispatch() -> bool {
                 fs::write(dir.join("session.json"), bytes).unwrap();
             }
             Job::Replay(case) => replay_case(case).expect("recorded session replay"),
+            Job::Prefix(case) => replay_actions(case, true).expect("recorded failure prefix"),
         }
     } else if let Some(path) = env::var_os(REPRODUCE) {
         let failure: Failure = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(failure.version, 1, "unsupported failure format");
-        let run = failure.job.run(&env::temp_dir(), None);
+        let rerun = env::var_os("CKB_DST_RERUN").is_some();
+        let run = failure
+            .reproduce(&env::temp_dir(), rerun)
+            .unwrap_or_else(|error| panic!("{error}"));
         if let Err(error) = failure.compare(&run) {
             panic!("{error}");
         }
@@ -290,6 +316,11 @@ fn recording_failure_preserves_last_action_and_checks_signature() {
             failure.actions.as_slice(),
             [ReplayAction::Connected { peer: 0, .. }]
         ));
+        // Fault injection is local to the original worker. A direct replay
+        // consumes exactly the saved input without rearming the test probe.
+        assert!(
+            matches!(failure.reproduce(root.path(), false), Err(reason) if reason.contains("saved prefix completed"))
+        );
         let repeated = failure.job.run(root.path(), Some(probe));
         failure.compare(&repeated).unwrap();
         let different = failure.job.run(

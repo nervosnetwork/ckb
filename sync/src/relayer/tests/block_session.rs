@@ -161,6 +161,63 @@ fn schedule(scenario: &str, blocks: &[BlockView], genesis: packed::Byte32) -> Ve
     steps
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Record,
+    Replay,
+    Prefix,
+}
+
+// A journal can stop after an input, an output, or a complete checkpoint.
+// Never invent a subsequent timer or peer reply from the scenario seed.
+fn prefix_steps(actions: &[ReplayAction]) -> Result<Vec<Step>, String> {
+    let mut events = actions.iter().peekable();
+    let mut steps = Vec::new();
+    let mut peers = std::collections::BTreeSet::new();
+    let sync = SupportProtocols::Sync.protocol_id().value();
+    if actions.is_empty() || actions.windows(2).any(|a| a[0].at_ns() > a[1].at_ns()) {
+        return Err("empty or unordered Sync prefix".into());
+    }
+    while let Some(input) = events.next() {
+        let valid = match input {
+            ReplayAction::Connected { peer, version, .. } => version == "3" && peers.insert(*peer),
+            ReplayAction::Disconnected { peer, .. } => peers.remove(peer),
+            ReplayAction::Incoming { protocol, peer, .. } => {
+                *protocol == sync && peers.contains(peer)
+            }
+            ReplayAction::Timer {
+                protocol,
+                token: FETCH | HEADERS,
+                ..
+            } => *protocol == sync && !peers.is_empty(),
+            _ => false,
+        };
+        if !valid || input.at_ns() >= 45_000_000_000 {
+            return Err("invalid Sync prefix input".into());
+        }
+        let request =
+            if let Some(ReplayAction::Outgoing { peer, bytes, .. }) = events.peek().copied() {
+                let request = (*peer, bytes.clone());
+                events.next();
+                Some(request)
+            } else {
+                None
+            };
+        let tip = match events.next() {
+            Some(ReplayAction::SyncCheckpoint { tip, .. }) if *tip <= SYNC_BLOCKS => *tip,
+            // The unfinished step returns before reading the tip.
+            None => 0,
+            _ => return Err("invalid Sync prefix checkpoint".into()),
+        };
+        steps.push(Step {
+            input: input.clone(),
+            request,
+            tip,
+        });
+    }
+    Ok(steps)
+}
+
 struct Tape {
     case: ReplayCase,
     recording: bool,
@@ -204,7 +261,7 @@ impl Tape {
     }
 }
 
-pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, String> {
+pub(super) fn run(case: ReplayCase, mode: Mode) -> Result<ReplayCase, String> {
     if case.version != 4
         || case.epoch_ms != REPLAY_EPOCH_MS
         || !case.sync_timers
@@ -223,7 +280,11 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
     let blocks: Vec<_> = (1..=SYNC_BLOCKS)
         .map(|n| store.get_block(&store.get_block_hash(n).unwrap()).unwrap())
         .collect();
-    let steps = schedule(&case.scenario, &blocks, consensus.genesis_hash());
+    let steps = if mode == Mode::Prefix {
+        prefix_steps(&case.actions)?
+    } else {
+        schedule(&case.scenario, &blocks, consensus.genesis_hash())
+    };
     let mut sim = turmoil::Builder::new()
         .rng_seed(case.seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
@@ -233,7 +294,7 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
     sim.client("sync", async move {
         let mut tape = Tape {
             case,
-            recording,
+            recording: mode == Mode::Record,
             index: 0,
         };
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -287,22 +348,9 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
                 }
                 _ => unreachable!(),
             }
-            // Wait for real verification before sampling the tip. Keep virtual time fixed.
-            let limit = std::time::Instant::now() + Duration::from_secs(5);
-            while sync.shared().active_chain().tip_header().number() < step.tip {
-                assert!(
-                    std::time::Instant::now() < limit,
-                    "verification stalled at action {}",
-                    tape.index - 1
-                );
-                std::thread::sleep(Duration::from_millis(2));
+            if mode == Mode::Prefix && tape.index == tape.case.actions.len() {
+                break;
             }
-            let tip = sync.shared().active_chain().tip_header();
-            assert_eq!(tip.number(), step.tip);
-            if step.tip > 0 {
-                assert_eq!(tip.hash(), blocks[step.tip as usize - 1].hash());
-            }
-            assert!(context.take_bans().is_empty());
             if let Some((peer, request)) = step.request {
                 let (id, destination, bytes) =
                     tokio::time::timeout(Duration::from_millis(50), outgoing.recv())
@@ -321,6 +369,25 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
                     bytes: bytes.to_vec(),
                 })?;
             }
+            if mode == Mode::Prefix && tape.index == tape.case.actions.len() {
+                break;
+            }
+            // Wait for real verification before sampling the tip. Keep virtual time fixed.
+            let limit = std::time::Instant::now() + Duration::from_secs(5);
+            while sync.shared().active_chain().tip_header().number() < step.tip {
+                assert!(
+                    std::time::Instant::now() < limit,
+                    "verification stalled at action {}",
+                    tape.index - 1
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let tip = sync.shared().active_chain().tip_header();
+            assert_eq!(tip.number(), step.tip);
+            if step.tip > 0 {
+                assert_eq!(tip.hash(), blocks[step.tip as usize - 1].hash());
+            }
+            assert!(context.take_bans().is_empty());
             assert!(outgoing.try_recv().is_err(), "unexpected Sync request");
             let state = sync.shared().state();
             let requests = state.read_inflight_blocks();

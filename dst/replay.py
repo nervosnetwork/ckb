@@ -32,6 +32,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reproduce", action="store_true",
                       help="check a saved session failure in a fresh worker")
+    mode.add_argument("--rerun", action="store_true",
+                      help="repeat the original failed job, including the recording script")
     mode.add_argument("--record", choices=["initial-link-hold",
                         "disconnect-before-announcement", "failed-send-retry",
                         "sync-block-retry", "sync-block-failover", "sync-block-download"])
@@ -43,13 +45,14 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        if args.reproduce:
+        if args.reproduce or args.rerun:
             if path.is_dir():
                 path = path / "failure.json"
             if not path.is_file():
                 parser.error(f"missing session failure: {path}")
             invoke("replay::recorded_sync_relay_session_replays_in_new_process",
-                   CKB_DST_REPRODUCE=str(path))
+                   CKB_DST_REPRODUCE=str(path),
+                   **({"CKB_DST_RERUN": "1"} if args.rerun else {}))
         else:
             invoke("explore::replay_regression_corpus", CKB_DST_REPLAY_ONLY=str(path))
         return

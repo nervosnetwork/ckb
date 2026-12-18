@@ -135,9 +135,18 @@ python3 dst/replay.py /path/to/session-XXXXXX/failure.json --reproduce
 ```
 
 The file contains the input, failure signature and complete journal entries
-through the last attempted action. For a failed recording the worker runs
-the same scenario and seed again. For a failed replay it consumes the saved
-session, including the expected outputs. No original file is needed.
+through the last attempted action. For a failed recording, `--reproduce`
+dispatches the saved events directly to the protocol handlers in a fresh
+worker. It checks available outputs and checkpoints, stopping at the last
+journal entry even if that entry is mid-step. For a failed replay it consumes
+the saved complete session, including the expected outputs. No original file
+is needed.
+
+Use `--rerun` in place of `--reproduce` to repeat the original worker job.
+For a recording this regenerates the scenario from its seed and checks the
+observed events against the journal. This can help when the failure occurred
+in the recorder, transport or an unrecorded wait after the last event.
+Both commands report a clean run as a failure to reproduce.
 The directory also retains worker output and the raw journal, including
 any unfinished last line. A partial recording cannot be used as a complete
 session.

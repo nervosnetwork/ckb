@@ -41,8 +41,18 @@ fn payload_difference(expected: &[u8], actual: &[u8]) -> String {
 }
 
 pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
+    replay_actions(case, false)
+}
+
+// Only failure reproduction may end inside an unfinished session.
+fn replay_actions(case: ReplayCase, prefix: bool) -> Result<(), String> {
     if case.fixture == blocks::FIXTURE {
-        return blocks::run(case, false).map(|_| ());
+        let mode = if prefix {
+            blocks::Mode::Prefix
+        } else {
+            blocks::Mode::Replay
+        };
+        return blocks::run(case, mode).map(|_| ());
     }
     let valid_fixture = matches!(
         (
@@ -342,6 +352,7 @@ pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
                 check_session_state(relayer.shared(), &sync_context, &relay_context, &connected, &expected_hash)
                     .map_err(|reason| std::io::Error::other(format!("{location}: {reason}")))?;
             }
+            if prefix { return Ok(()); }
             if !connected.is_empty() || !marked_known || outgoing.try_recv().is_ok()
                 || relay_context.send_failure_pending()
                 || !relay_context.take_failed_sends().is_empty() {
@@ -802,41 +813,17 @@ pub(super) fn replay_session(case: ReplayCase) {
     Job::Replay(case).check(None);
 }
 
-fn record_session(seed: u64, scenario: String) -> ReplayCase {
-    if blocks::supports(&scenario) {
-        return blocks::run(
-            ReplayCase {
-                version: 4,
-                seed,
-                scenario,
-                fixture: blocks::FIXTURE.into(),
-                epoch_ms: REPLAY_EPOCH_MS,
-                sync_timers: true,
-                actions: Vec::new(),
-            },
-            true,
-        )
-        .expect("record block session");
-    }
-    let actions = Arc::new(Mutex::new(Vec::new()));
-    let (fixture, sync_timers) = match scenario.as_str() {
-        "initial-link-hold" => {
-            run_relay_with_recording(seed, true, true, false, false, Some(Arc::clone(&actions)));
-            ("single-peer-sync-relay-v1", true)
+fn session_case(seed: u64, scenario: String, actions: Vec<ReplayAction>) -> ReplayCase {
+    let (version, fixture, sync_timers) = match scenario.as_str() {
+        "initial-link-hold" => (3, "single-peer-sync-relay-v1", true),
+        "disconnect-before-announcement" | "failed-send-retry" => {
+            (3, "multi-peer-sync-relay-v1", false)
         }
-        "disconnect-before-announcement" => {
-            run_relay_with_recording(seed, false, false, true, false, Some(Arc::clone(&actions)));
-            ("multi-peer-sync-relay-v1", false)
-        }
-        "failed-send-retry" => {
-            run_relay_with_recording(seed, false, false, false, true, Some(Arc::clone(&actions)));
-            ("multi-peer-sync-relay-v1", false)
-        }
+        name if blocks::supports(name) => (4, blocks::FIXTURE, true),
         _ => panic!("unknown replay scenario: {scenario}"),
     };
-    let actions = Arc::try_unwrap(actions).unwrap().into_inner().unwrap();
     ReplayCase {
-        version: 3,
+        version,
         seed,
         epoch_ms: REPLAY_EPOCH_MS,
         fixture: fixture.into(),
@@ -844,6 +831,24 @@ fn record_session(seed: u64, scenario: String) -> ReplayCase {
         sync_timers,
         actions,
     }
+}
+
+fn record_session(seed: u64, scenario: String) -> ReplayCase {
+    let mut case = session_case(seed, scenario, Vec::new());
+    if case.fixture == blocks::FIXTURE {
+        return blocks::run(case, blocks::Mode::Record).expect("record block session");
+    }
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    run_relay_with_recording(
+        seed,
+        case.scenario == "initial-link-hold",
+        case.sync_timers,
+        case.scenario == "disconnect-before-announcement",
+        case.scenario == "failed-send-retry",
+        Some(Arc::clone(&actions)),
+    );
+    case.actions = Arc::try_unwrap(actions).unwrap().into_inner().unwrap();
+    case
 }
 
 #[test]
