@@ -1499,23 +1499,35 @@ fn two_node_trace_records_protocol_and_tip_events() {
     }
 }
 
+fn two_node_seeds() -> Vec<u64> {
+    let seeds = super::tentacle_turmoil::simulation_seeds();
+    if std::env::var_os("CKB_DST_TWO_NODE_TRACE").is_some() {
+        assert_eq!(
+            seeds.len(),
+            1,
+            "set exactly one CKB_DST_SEEDS value per two-node trace"
+        );
+    }
+    seeds
+}
+
 #[test]
 fn two_simulated_nodes_sync_real_blocks() {
-    for seed in [7, 19] {
+    for seed in two_node_seeds() {
         run_two_nodes(false, false, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_retry_a_lost_block() {
-    for seed in [7, 19] {
+    for seed in two_node_seeds() {
         run_two_nodes(true, false, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_relay_verified_transaction() {
-    for seed in [7, 19] {
+    for seed in two_node_seeds() {
         run_two_nodes(false, true, false, false, seed);
     }
 }
@@ -1527,7 +1539,7 @@ fn two_simulated_nodes_relay_after_block_loss() {
 
 #[test]
 fn two_simulated_nodes_resume_after_link_hold() {
-    for seed in [7, 19] {
+    for seed in two_node_seeds() {
         run_two_nodes(false, true, true, false, seed);
     }
 }
@@ -1545,8 +1557,8 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
 #[test]
 fn controlled_block_sync_replays_across_processes() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("blocks.trace");
     let run = |seed: u64, lose_block: bool, relay_tx: bool| {
+        let path = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         let test = if lose_block {
             "two_simulated_nodes_retry_a_lost_block"
         } else if relay_tx {
@@ -1565,7 +1577,7 @@ fn controlled_block_sync_replays_across_processes() {
                 "--nocapture",
             ])
             .env("CKB_DST_SEEDS", seed.to_string())
-            .env("CKB_DST_TWO_NODE_TRACE", &path)
+            .env("CKB_DST_TWO_NODE_TRACE", path.path())
             .env("CKB_DST_CONTROLLED_BLOCKS", "1")
             .env(
                 "CKB_DST_CONTROLLED_TX_POOL",
@@ -1596,7 +1608,13 @@ fn controlled_block_sync_replays_across_processes() {
             stderr.read_to_string(&mut output).unwrap();
             panic!("controlled block child failed: {test}, seed {seed}: {output}");
         }
-        std::fs::read_to_string(&path).unwrap()
+        let progress = std::fs::read_to_string(journal.path()).unwrap();
+        let runs: Vec<_> = progress
+            .lines()
+            .filter_map(|line| line.strip_prefix("seed=")?.split_whitespace().next())
+            .collect();
+        assert_eq!(runs, [seed.to_string()], "unexpected child runs for {test}");
+        std::fs::read_to_string(path.path()).unwrap()
     };
     for (lose_block, relay_tx) in [(false, false), (true, false), (false, true)] {
         for seed in [7, 19] {

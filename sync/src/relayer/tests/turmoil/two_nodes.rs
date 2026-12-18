@@ -112,6 +112,70 @@ struct SyncNodeConfig {
     controlled_tx_pool: bool,
 }
 
+// A blocking task inhibits Tokio's paused clock auto-advance while the host
+// keeps servicing the pool. Bound the actual receive, not just the join handle.
+async fn await_verification(
+    timeout: Duration,
+    submit: impl FnOnce(ckb_chain::VerifyCallback) + Send + 'static,
+) -> std::io::Result<ckb_chain::VerifyResult> {
+    tokio::task::spawn_blocking(move || {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        submit(Box::new(move |result| {
+            // A late callback can outlive the test's real-time deadline.
+            let _ = tx.send(result);
+        }));
+        rx.recv_timeout(timeout).map_err(|err| {
+            use std::sync::mpsc::RecvTimeoutError;
+            let kind = match err {
+                RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
+                RecvTimeoutError::Disconnected => std::io::ErrorKind::BrokenPipe,
+            };
+            std::io::Error::new(kind, format!("controlled block verification: {err}"))
+        })
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+#[test]
+fn controlled_verification_services_the_host_without_advancing_time() {
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("host", async {
+        let start = tokio::time::Instant::now();
+        let (send, receive) = tokio::sync::oneshot::channel::<ckb_chain::VerifyCallback>();
+        tokio::spawn(async move {
+            let callback = receive.await.unwrap();
+            callback(Ok(true));
+        });
+        let result = await_verification(Duration::from_secs(5), move |callback| {
+            assert!(send.send(callback).is_ok());
+        })
+        .await?;
+        assert!(result.unwrap());
+        assert_eq!(start, tokio::time::Instant::now());
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+#[tokio::test]
+async fn controlled_verification_distinguishes_late_and_dropped_callbacks() {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let late = await_verification(Duration::ZERO, move |callback| {
+        assert!(send.send(callback).is_ok());
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
+    let callback = receive.await.unwrap();
+    callback(Ok(false));
+
+    let dropped = await_verification(Duration::from_secs(5), drop)
+        .await
+        .unwrap_err();
+    assert_eq!(dropped.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
 async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std::io::Result<()> {
     let SyncNodeConfig {
         consensus,
@@ -320,23 +384,11 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                     if controlled_blocks {
                         while let Some(remote) = shared.take_ready_controlled_block() {
                             let started = tokio::time::Instant::now();
-                            let result = if controlled_tx_pool {
-                                let controller = controller.clone();
-                                let block = Arc::clone(&remote.block);
-                                let task = tokio::task::spawn_blocking(move || controller.blocking_process_block(block));
-                                // Keep this host runnable so its paused runtime can process
-                                // tx-pool requests without advancing the simulation tick.
-                                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                                while !task.is_finished() {
-                                    if std::time::Instant::now() >= deadline {
-                                        return Err(std::io::Error::other("controlled chain processing timed out"));
-                                    }
-                                    tokio::task::yield_now().await;
-                                }
-                                task.await.map_err(std::io::Error::other)?
-                            } else {
-                                controller.blocking_process_block(Arc::clone(&remote.block))
-                            };
+                            let block = Arc::clone(&remote.block);
+                            let chain = controller.clone();
+                            let result = await_verification(Duration::from_secs(10), move |verify_callback| {
+                                chain.asynchronous_process_remote_block(ckb_chain::RemoteBlock { block, verify_callback });
+                            }).await?;
                             if tokio::time::Instant::now() != started {
                                 return Err(std::io::Error::other("virtual time advanced during controlled chain processing"));
                             }

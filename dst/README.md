@@ -67,19 +67,13 @@ is a useful comparison: it runs real business actors with a simulated peer adapt
 and mock chain. Its boundary and guarantees should not be assumed to apply to CKB
 without verification.
 
-Before extending the branch, review its test-specific changes and classify them as
-needed for the deterministic main path, needed for real integration testing, or
-experimental; decide what to retain based on the behavior and coverage of each.
-The controlled block queue is an experimental model with explicitly different
-scheduling and orphan handling, not automatically accepted infrastructure merely
-because its tests pass. The branch also contains an experimental change in
-`sync/src/relayer/tests/turmoil/two_nodes.rs` that tries to let the transaction pool make
-progress while waiting for chain work by repeatedly yielding. Its first
-cross-process test passed, but it depends on scheduler behavior and had not
-completed review, Clippy, or stability validation at the time of the architecture
-review. It should not be treated as a reliable DST primitive without that work.
-These are proposed boundaries and review criteria; they do not claim that the
-branch has already been restructured.
+The [controlled block queue](../sync/src/relayer/tests/turmoil/two_nodes.rs)
+remains experimental. It serializes verification and waits for stored parents,
+so it cannot reproduce production orphan handling or chain worker scheduling.
+The driver waits for a chain callback on a blocking worker. Tokio inhibits
+automatic time advancement during this wait and the host can service the
+transaction pool. The driver checks that virtual time stays fixed for every
+block. The regular two-node tests retain asynchronous block processing.
 
 ## Current P2P test boundaries
 

@@ -271,6 +271,8 @@ registered timers and transaction pools on both simulated runtimes. Set
 `CKB_DST_SEEDS=7 CKB_DST_TWO_NODE_TRACE=/tmp/two-node.trace` when running
 `cargo test -p ckb-sync --lib two_simulated_nodes_sync_real_blocks` to record
 selected handler input, output, timer, connection and tip-observation events.
+Select exactly one seed when writing a two-node trace. Without a trace path,
+the configurable two-node cases default to seeds 7 and 19.
 This diagnostic uses a fixed genesis and virtual epoch. It records message hashes,
 not payloads or every callback or chain-thread event; it is not a replay file.
 The real chain worker remains uncontrolled, and repeated same-seed traces have
@@ -323,13 +325,19 @@ These cases do not reproduce a live chain worker's scheduling or Tentacle behavi
 
 `controlled_block_sync_replays_across_processes` covers dynamic block download
 with a test-only chain boundary. Real Sync handlers enqueue received blocks; the
-adapter waits until a block's parent is stored, then synchronously submits it to
-the real chain service and invokes the original verification callback. It runs
-with and without a transaction-pool workload; the Sync-only variant does not
+adapter submits one block at a time once its parent is stored. A blocking
+worker submits the block through the real chain controller and waits up to ten
+wall-clock seconds for its callback after submission. The simulated host awaits
+the worker, so transaction-pool tasks can run while Tokio inhibits automatic
+clock advancement. The driver checks virtual time before forwarding the result
+to the original verification callback. A dropped callback and a timeout fail
+the scenario separately. A late result is discarded. The outer process watchdog
+still covers a blocked submission or stalled runtime. The Sync-only variant does not
 run Relay timers. The loss scenario drops the first SendBlock, checks that later
 children wait, and verifies that retrying the parent allows all three blocks to
 be processed in order. For seeds 7 and 19, independent
-processes compare the selected timed protocol and chain trace. Synchronous
+processes compare the selected timed protocol and chain trace. Each child writes
+a separate file and its journal must report exactly the requested seed. Synchronous
 submission blocks the simulated world and serializes verification; the queue does
 not implement the production orphan pool's limits, eviction or timing. This is a
 restricted model, not replay of production chain-thread interleavings. The regular
