@@ -613,9 +613,25 @@ impl Relayer {
         }
     }
 
+    // Only order destinations in simulation. Preserve the hash order within
+    // each peer's batch, including which hashes survive the request limit.
+    fn peer_batches(
+        &self,
+        batches: HashMap<PeerIndex, Vec<Byte32>>,
+    ) -> impl Iterator<Item = (PeerIndex, Vec<Byte32>)> {
+        let batches = batches.into_iter();
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        let batches = if self.shared.state().simulation_clock_active() && batches.len() > 1 {
+            itertools::Either::Left(batches.sorted_unstable_by_key(|(peer, _)| *peer))
+        } else {
+            itertools::Either::Right(batches)
+        };
+        batches
+    }
+
     /// Ask for relay transaction by hash from all peers
     pub async fn ask_for_txs(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        for (peer, mut tx_hashes) in self.shared().state().pop_ask_for_txs() {
+        for (peer, mut tx_hashes) in self.peer_batches(self.shared().state().pop_ask_for_txs()) {
             if !tx_hashes.is_empty() {
                 debug_target!(
                     crate::LOG_TARGET_RELAY,
@@ -700,7 +716,7 @@ impl Relayer {
                 }
             }
         }
-        for (peer, hashes) in selected {
+        for (peer, hashes) in self.peer_batches(selected) {
             let content = packed::RelayTransactionHashes::new_builder()
                 .tx_hashes(hashes)
                 .build();

@@ -144,6 +144,22 @@ request queue and GetHeaders dedup deadlines. The hook must be installed before
 either state is populated, and all accesses to that simulated node must remain on
 the same simulated runtime. Production and ordinary tests use the system clock.
 
+Turmoil's seed does not determine the iteration order of Rust hash maps.
+On nodes that explicitly enable the simulation clock, Sync considers eligible
+header peers in ascending `PeerIndex` order. Block downloads still prefer higher
+capacity and use `PeerIndex` to break ties. Relay sends transaction requests and
+announcements in `PeerIndex` order after grouping them, preserving the hashes in
+each batch and excluding the announcing peer from rebroadcast. Enabling the
+simulation feature alone leaves the ordinary scheduling policy unchanged.
+
+These rules cover dispatch for a fixed set of sessions. They do not control
+network delivery or completion order on background threads. The Tentacle harness
+uses `with_simulation_seed` for network choices on its thread. Random draws on
+other threads remain independent. Relay's rate limiter uses the real `governor`
+clock for each peer and message type. Scenarios near its quota can therefore differ
+across hosts even with the same seed. Replay cases should stay below that quota
+until the limiter has an injectable clock.
+
 `sync_headers_moves_to_another_peer_after_disconnect` exercises Sync callbacks
 with two modeled IBD-eligible peers. Once one peer starts headers synchronization,
 its disconnect releases the started-sync slot and a subsequent notification sends
@@ -156,8 +172,8 @@ in flight at the exact timeout and is retried after the boundary. This clock als
 requires accesses on the same simulated runtime; it does not virtualize wall-clock
 reads in real chain-service threads.
 
-The `ckb-systemtime` simulation feature additionally installs a scoped, thread-local
-Unix clock around each simulation run, following Fiber's simulation-clock approach.
+Scenarios that call `ckb_systemtime::with_simulation_clock` additionally install
+a scoped, thread-local Unix clock around the run, following Fiber's approach.
 Calls made inside a Turmoil host observe its virtual epoch and elapsed time; calls
 outside a host fall back to the normal clock. This lets block selection check the
 two-second pending compact-block deadline with simulated time. The hook is not

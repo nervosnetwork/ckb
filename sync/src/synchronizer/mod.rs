@@ -668,11 +668,20 @@ impl Synchronizer {
         }
     }
 
+    // DashMap iteration varies across processes. In simulation the first
+    // eligible IBD peer and ties in the stable download sort must be repeatable.
+    fn order_simulated_peers(&self, _peers: &mut [PeerIndex]) {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if self.shared.state().simulation_clock_active() {
+            _peers.sort_unstable();
+        }
+    }
+
     fn start_sync_headers(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
         let now = unix_time_as_millis();
         let active_chain = self.shared.active_chain();
         let ibd = active_chain.is_initial_block_download();
-        let peers: Vec<PeerIndex> = self
+        let mut peers: Vec<PeerIndex> = self
             .peers()
             .state
             .iter()
@@ -684,6 +693,7 @@ impl Synchronizer {
             return;
         }
 
+        self.order_simulated_peers(&mut peers);
         let tip = self.better_tip_header();
 
         for peer in peers {
@@ -741,6 +751,7 @@ impl Synchronizer {
             })
             .map(|kv_pair| *kv_pair.key())
             .collect();
+        self.order_simulated_peers(&mut peers);
         peers.sort_by_key(|id| {
             ::std::cmp::Reverse(
                 state
@@ -1080,6 +1091,34 @@ impl CKBProtocolHandler for Synchronizer {
 mod block_fetch_cmd_tests {
     use super::*;
     use crate::tests::util::build_chain;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn simulated_fetch_breaks_ties_by_peer_index() {
+        let (shared, chain) = build_chain(0);
+        shared.state().use_simulation_clock();
+        let sync = Synchronizer::new(chain.chain_controller().clone(), Arc::new(shared));
+        let peers: Vec<_> = (0..8).map(PeerIndex::from).collect();
+        for &peer in peers.iter().rev() {
+            sync.peers().sync_connected(peer, false, true, true);
+        }
+        let excluded = HashSet::from([peers[0]]);
+        assert_eq!(sync.get_peers_to_fetch(IBDState::In, &excluded), peers[1..]);
+
+        // A fast response increases capacity, which takes precedence over peer ID.
+        ckb_systemtime::with_simulation_clock(
+            || Some(1_000),
+            || {
+                let mut inflight = sync.shared.state().write_inflight_blocks();
+                let block = ckb_types::BlockNumberAndHash::from((1, Byte32::zero()));
+                assert!(inflight.insert(peers[7], block.clone()));
+                assert!(inflight.remove_by_block(block));
+            },
+        );
+        let mut expected = peers[1..].to_vec();
+        expected.rotate_right(1);
+        assert_eq!(sync.get_peers_to_fetch(IBDState::In, &excluded), expected);
+    }
 
     #[test]
     fn block_download_worker_releases_sync_state_when_channel_closes() {

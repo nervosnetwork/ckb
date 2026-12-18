@@ -659,6 +659,51 @@ fn simulated_broadcast_respects_target_selection() {
 }
 
 #[test]
+fn simulated_relay_sends_batches_in_peer_order() {
+    let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db().build().unwrap();
+    let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
+    let (sender, receiver) = ckb_channel::unbounded();
+    let shared = Arc::new(crate::SyncShared::new(shared, Default::default(), receiver));
+    let relayer = crate::Relayer::new(chain.chain_controller().clone(), shared);
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("relay", async move {
+        let state = relayer.shared().state();
+        state.use_simulation_clock();
+        let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        let peers: Vec<_> = (0..8).map(PeerIndex::from).collect();
+        for &peer in peers.iter().rev() {
+            let mut info = simulated_peer(peer);
+            info.protocols.insert(context.protocol_id(), "3".into());
+            context.add_peer(info);
+            state.peers().sync_connected(peer, false, false, true);
+            let hash = packed::Byte32::from_slice(&[peer.value() as u8; 32]).unwrap();
+            assert!(state.add_ask_for_txs(peer, vec![hash]).is_ok());
+        }
+        let destinations = || {
+            context
+                .take_sent_messages()
+                .into_iter()
+                .map(|(_, peer, _)| peer)
+                .collect::<Vec<_>>()
+        };
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        relayer.ask_for_txs(&protocol).await;
+        assert_eq!(destinations(), peers);
+        sender
+            .send(ckb_tx_pool::service::TxVerificationResult::Ok {
+                original_peer: Some(peers[0]),
+                tx_hash: packed::Byte32::from_slice(&[99; 32]).unwrap(),
+            })
+            .unwrap();
+        relayer.send_bulk_of_tx_hashes(&protocol).await;
+        assert_eq!(destinations(), peers[1..]);
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}
+
+#[test]
 fn relay_retries_failed_send_at_virtual_timeout() {
     let (chain, mut relayer, _) = build_chain(0);
     let mut sync = crate::synchronizer::Synchronizer::new(
@@ -1302,7 +1347,7 @@ fn sync_headers_moves_to_another_peer_after_disconnect() {
             crate::synchronizer::Synchronizer::new(chain.chain_controller().clone(), shared);
         sync.shared().state().use_simulation_clock();
         assert!(sync.shared().active_chain().is_initial_block_download());
-        for peer in peers {
+        for peer in peers.into_iter().rev() {
             let mut info = simulated_peer(peer);
             info.is_whitelist = true;
             context.add_peer(info);
@@ -1314,6 +1359,7 @@ fn sync_headers_moves_to_another_peer_after_disconnect() {
         )
         .await;
         let (_, first, bytes) = receiver.recv().await.expect("first GetHeaders");
+        assert_eq!(first, peers[0]);
         let message = packed::SyncMessageReader::from_slice(&bytes).unwrap();
         assert!(matches!(
             message.to_enum(),
@@ -1343,8 +1389,7 @@ fn sync_headers_moves_to_another_peer_after_disconnect() {
         )
         .await;
         let (_, second, bytes) = receiver.recv().await.expect("backup GetHeaders");
-        assert_ne!(first, second);
-        assert!(peers.contains(&second));
+        assert_eq!(second, peers[1]);
         let message = packed::SyncMessageReader::from_slice(&bytes).unwrap();
         assert!(matches!(
             message.to_enum(),
