@@ -363,6 +363,8 @@ pub(crate) fn gen_block(
 pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    #[cfg(not(target_family = "wasm"))]
+    message_sent: tokio::sync::Notify,
     notifications: Mutex<Vec<(Duration, u64)>>,
     #[cfg(not(target_family = "wasm"))]
     timer_updates: Mutex<Vec<TimerUpdate>>,
@@ -387,6 +389,8 @@ impl MockProtocolContext {
         Self {
             protocol,
             sent_messages: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            message_sent: Default::default(),
             notifications: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             timer_updates: Default::default(),
@@ -452,6 +456,8 @@ impl MockProtocolContext {
             .lock()
             .unwrap()
             .push((proto_id, peer, data));
+        #[cfg(not(target_family = "wasm"))]
+        self.message_sent.notify_one();
         Ok(())
     }
 
@@ -502,6 +508,24 @@ impl MockProtocolContext {
 
     pub(crate) fn sent_messages_len(&self) -> usize {
         self.sent_messages.lock().unwrap().len()
+    }
+
+    // The transport writer owns the outbound receiver. The single test observer
+    // waits on the recorded count because notifications may coalesce.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn wait_for_sent_messages(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while self.sent_messages_len() < count {
+                self.message_sent.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {count} messages, recorded {}",
+                self.sent_messages_len()
+            )
+        });
     }
 
     pub(crate) fn take_sent_messages(&self) -> Vec<(ProtocolId, PeerIndex, P2pBytes)> {

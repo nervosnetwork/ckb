@@ -227,12 +227,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 .push((turmoil::elapsed(), "getheaders received"));
             sync.received(Arc::clone(&protocol), peer, incoming.into())
                 .await;
-            for _ in 0..1000 {
-                if context.sent_messages_len() > 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            context.wait_for_sent_messages(1).await;
             let sent = context.take_sent_messages();
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0].1, peer);
@@ -246,12 +241,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
         sync.received(Arc::clone(&protocol), peer, get_blocks.into())
             .await;
-        for _ in 0..1000 {
-            if context.sent_messages_len() >= BLOCKS as usize {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        context.wait_for_sent_messages(BLOCKS as usize).await;
         let blocks = context.take_sent_messages();
         assert_eq!(blocks.len(), BLOCKS as usize);
         progress(|| format!("{} block sent", replay_now_ns()));
@@ -267,12 +257,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             assert_eq!(incoming_protocol, SupportProtocols::Sync.protocol_id());
             sync.received(Arc::clone(&protocol), peer, retry.into())
                 .await;
-            for _ in 0..1000 {
-                if context.sent_messages_len() > 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            context.wait_for_sent_messages(1).await;
             let retry_blocks = context.take_sent_messages();
             assert_eq!(retry_blocks.len(), 1);
             assert_eq!(retry_blocks[0].1, peer);
@@ -460,37 +445,34 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             // and both handlers alive, with no unsolicited tip announcements.
             let first = response;
             let started = tokio::time::Instant::now();
-            loop {
-                tokio::time::sleep(sync_interval).await;
+            let (id, to, bytes) = loop {
+                // Wait for a spawned send or the next notification, whichever comes first.
+                if let Ok(message) = tokio::time::timeout(sync_interval, outgoing.recv()).await {
+                    break message.expect("GetHeaders retry channel closed");
+                }
                 for token in [
                     crate::synchronizer::SEND_GET_HEADERS_TOKEN,
                     crate::synchronizer::TIMEOUT_EVICTION_TOKEN,
                 ] {
                     follower.notify(Arc::clone(&protocol), token).await;
                 }
-                tokio::task::yield_now().await;
-                if let Ok((id, to, bytes)) = outgoing.try_recv() {
-                    assert_eq!((id, to), (context.protocol_id(), peer));
-                    assert_eq!(bytes, request);
-                    assert_eq!(context.take_sent_messages().len(), 1);
-                    let waited = started.elapsed();
-                    eprintln!(
-                        "seed={seed} GetHeaders retried after {waited:?} on session {peer:?}"
-                    );
-                    assert!(recovered_at.elapsed() >= Duration::from_secs(15));
-                    recovered_at = tokio::time::Instant::now();
-                    write_frame(&mut socket, id, &bytes).await?;
-                    let (reply_id, retry_response) = read_frame(&mut socket).await?;
-                    assert_eq!(reply_id, id);
-                    assert_eq!(retry_response, first);
-                    response = retry_response;
-                    break;
-                }
                 assert!(
                     started.elapsed() < Duration::from_secs(33 * 60),
                     "no header retry within 33 virtual minutes"
                 );
-            }
+            };
+            assert_eq!((id, to), (context.protocol_id(), peer));
+            assert_eq!(bytes, request);
+            assert_eq!(context.take_sent_messages().len(), 1);
+            let waited = started.elapsed();
+            eprintln!("seed={seed} GetHeaders retried after {waited:?} on session {peer:?}");
+            assert!(recovered_at.elapsed() >= Duration::from_secs(15));
+            recovered_at = tokio::time::Instant::now();
+            write_frame(&mut socket, id, &bytes).await?;
+            let (reply_id, retry_response) = read_frame(&mut socket).await?;
+            assert_eq!(reply_id, id);
+            assert_eq!(retry_response, first);
+            response = retry_response;
         }
         progress(|| format!("{} headers received", replay_now_ns()));
         follower_trace
@@ -522,28 +504,21 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 );
             }
         }
-        follower
-            .notify(
-                Arc::clone(&protocol),
-                crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
-            )
-            .await;
-        assert!(
-            context.take_sent_messages().is_empty(),
-            "pending compact block should suppress download"
-        );
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        follower
-            .notify(
-                Arc::clone(&protocol),
-                crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
-            )
-            .await;
-        assert!(
-            context.take_sent_messages().is_empty(),
-            "pending compact block remains protected at the boundary"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        // Check the whole protected interval, including the notification at
+        // exactly two seconds. Sends run in separate tasks after notify returns.
+        for delay in [Duration::from_secs(2), Duration::from_millis(1)] {
+            follower
+                .notify(
+                    Arc::clone(&protocol),
+                    crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
+                )
+                .await;
+            assert!(
+                tokio::time::timeout(delay, outgoing.recv()).await.is_err(),
+                "pending compact block should suppress download"
+            );
+            assert!(context.take_sent_messages().is_empty());
+        }
         let fetch_started = tokio::time::Instant::now();
         follower
             .notify(
@@ -551,17 +526,16 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
             )
             .await;
-        for _ in 0..1000 {
-            if context.sent_messages_len() > 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        let (id, destination, outgoing_request) =
+            tokio::time::timeout(sync_interval, outgoing.recv())
+                .await
+                .expect("GetBlocks send timed out")
+                .expect("GetBlocks channel closed");
+        assert_eq!(id, context.protocol_id());
         let requests = context.take_sent_messages();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].1, peer);
         assert_eq!(requests[0].2, block_request);
-        let (_, destination, outgoing_request) = outgoing.recv().await.expect("GetBlocks send");
         assert_eq!(destination, peer);
         assert_eq!(outgoing_request, requests[0].2);
         write_frame(
@@ -612,14 +586,14 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                     crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
                 )
                 .await;
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-            }
+            // Observe the entire interval before the next fetch notification.
             assert!(
-                context.take_sent_messages().is_empty(),
+                tokio::time::timeout(Duration::from_millis(1), outgoing.recv())
+                    .await
+                    .is_err(),
                 "block request retried at the exact timeout"
             );
-            assert!(outgoing.try_recv().is_err());
+            assert!(context.take_sent_messages().is_empty());
             assert_eq!(
                 follower
                     .shared()
@@ -630,25 +604,24 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                     .timestamp,
                 original_timestamp
             );
-            tokio::time::sleep(Duration::from_millis(1)).await;
             follower
                 .notify(
                     Arc::clone(&protocol),
                     crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN,
                 )
                 .await;
-            for _ in 0..1000 {
-                if context.sent_messages_len() > 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
             progress(|| {
                 format!(
                     "{} checking retry for block {missing_number}",
                     replay_now_ns()
                 )
             });
+            let (id, destination, outgoing_request) =
+                tokio::time::timeout(sync_interval, outgoing.recv())
+                    .await
+                    .expect("GetBlocks retry timed out")
+                    .expect("GetBlocks retry channel closed");
+            assert_eq!(id, context.protocol_id());
             let retries = context.take_sent_messages();
             assert_eq!(retries.len(), 1);
             assert!(
@@ -671,8 +644,6 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 .as_bytes();
             assert_eq!(retries[0].1, peer);
             assert_eq!(retries[0].2, expected_retry);
-            let (_, destination, outgoing_request) =
-                outgoing.recv().await.expect("GetBlocks retry send");
             assert_eq!(destination, peer);
             assert_eq!(outgoing_request, retries[0].2);
             write_frame(

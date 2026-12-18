@@ -397,21 +397,15 @@ async fn read_frame<R: AsyncRead + Unpin>(
 fn transport_frames_preserve_protocols_and_reject_oversize() {
     let mut sim = turmoil::Builder::new().rng_seed(7).build();
     sim.client("frames", async {
-        let (mut writer, mut reader) = tokio::io::duplex(64);
+        // A one-byte buffer forces partial reads of both header and payload.
+        let (mut writer, mut reader) = tokio::io::duplex(1);
         let send = tokio::spawn(async move {
-            let protocol = SupportProtocols::Sync.protocol_id();
-            // Split the first header and body across writes, then write a second frame.
-            writer
-                .write_all(&(protocol.value() as u32).to_be_bytes()[..2])
-                .await?;
-            tokio::task::yield_now().await;
-            writer
-                .write_all(&(protocol.value() as u32).to_be_bytes()[2..])
-                .await?;
-            writer.write_u32(3).await?;
-            writer.write_all(&[1]).await?;
-            tokio::task::yield_now().await;
-            writer.write_all(&[2, 3]).await?;
+            write_frame(
+                &mut writer,
+                SupportProtocols::Sync.protocol_id(),
+                &[1, 2, 3],
+            )
+            .await?;
             write_frame(
                 &mut writer,
                 SupportProtocols::RelayV3.protocol_id(),
@@ -597,6 +591,27 @@ fn simulated_context_reports_closed_outbound_queue() {
         matches!(result, Err(ckb_network::Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe)
     );
     assert_eq!(context.sent_messages_len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulated_context_waits_for_the_complete_batch() {
+    let context = MockProtocolContext::new(SupportProtocols::Sync);
+    let peer = PeerIndex::from(0);
+    context.send_message_to(peer, vec![1].into()).unwrap();
+    context.send_message_to(peer, vec![2].into()).unwrap();
+    context.wait_for_sent_messages(2).await;
+    assert_eq!(context.take_sent_messages().len(), 2);
+
+    // A notification left over from the previous batch must not satisfy this wait.
+    let send = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        context.send_message_to(peer, vec![3].into()).unwrap();
+    };
+    let receive = async {
+        context.wait_for_sent_messages(1).await;
+        assert_eq!(context.take_sent_messages()[0].2.as_ref(), &[3]);
+    };
+    tokio::join!(receive, send);
 }
 
 #[test]
