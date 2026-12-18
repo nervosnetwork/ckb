@@ -11,7 +11,7 @@ const REPRODUCE: &str = "CKB_DST_REPRODUCE";
 const TEST: &str =
     "relayer::tests::turmoil::replay::recorded_sync_relay_session_replays_in_new_process";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Job {
     Record { seed: u64, scenario: String },
@@ -19,7 +19,7 @@ pub(super) enum Job {
     Prefix(ReplayCase),
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Reason {
     Timeout,
@@ -27,7 +27,7 @@ enum Reason {
     WorkerExit,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Failure {
     version: u8,
@@ -196,6 +196,60 @@ impl Failure {
         Ok(self.job.run(root, None))
     }
 
+    fn verify(&self) -> Result<(), String> {
+        self.compare(&self.reproduce(&env::temp_dir(), false)?)
+    }
+
+    fn minimize(&self) -> Result<Self, String> {
+        self.verify()?;
+        let (last, rest) = self.actions.split_last().ok_or("empty failure journal")?;
+        let mut best = self.clone();
+        let mut candidate = |events: &[ReplayAction]| {
+            let mut next = self.clone();
+            next.actions = events.to_vec();
+            next.actions.push(last.clone());
+            if !matches!(next.actions.first(), Some(ReplayAction::Connected { .. })) {
+                return false;
+            }
+            if let Job::Replay(case) | Job::Prefix(case) = &mut next.job {
+                case.actions.clone_from(&next.actions);
+            }
+            // Only the action position can change. Preserve the virtual time,
+            // panic site, peer, bytes and every other part of the diagnostic.
+            if let Reason::Panic { message, .. } = &mut next.reason {
+                *message = message.replacen(
+                    &format!(" action {} at ", rest.len()),
+                    &format!(" action {} at ", events.len()),
+                    1,
+                );
+            }
+            if next.verify().is_err() {
+                return false;
+            }
+            best = next;
+            true
+        };
+        // Replay failures can have a long, unexecuted suffix.
+        if matches!(&self.job, Job::Replay(case) if case.actions.len() > self.actions.len()) {
+            candidate(rest);
+        }
+        let budget = if self.reason == Reason::Timeout {
+            4
+        } else {
+            24
+        };
+        explore::reduce(rest.to_vec(), budget, candidate);
+        let size = |f: &Self| match &f.job {
+            Job::Replay(case) | Job::Prefix(case) => case.actions.len(),
+            Job::Record { .. } => f.actions.len(),
+        };
+        if size(&best) >= size(self) {
+            return Err("no smaller reproducing session within the attempt budget".into());
+        }
+        best.verify()?;
+        Ok(best)
+    }
+
     fn compare(&self, run: &Run) -> Result<(), String> {
         if !run.timed_out && run.output.status.success() {
             return Err("not reproduced: session completed".into());
@@ -244,6 +298,15 @@ pub(super) fn dispatch() -> bool {
     } else if let Some(path) = env::var_os(REPRODUCE) {
         let failure: Failure = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(failure.version, 1, "unsupported failure format");
+        if let Some(output) = env::var_os("CKB_DST_MINIMIZE") {
+            let reduced = failure.minimize().unwrap_or_else(|e| panic!("{e}"));
+            fs::write(output, serde_json::to_vec_pretty(&reduced).unwrap()).unwrap();
+            println!(
+                "verified reduced failure with {} executed actions",
+                reduced.actions.len()
+            );
+            return true;
+        }
         let rerun = env::var_os("CKB_DST_RERUN").is_some();
         let run = failure
             .reproduce(&env::temp_dir(), rerun)

@@ -34,6 +34,8 @@ def main():
                       help="check a saved session failure in a fresh worker")
     mode.add_argument("--rerun", action="store_true",
                       help="repeat the original failed job, including the recording script")
+    mode.add_argument("--minimize", type=Path, metavar="OUTPUT",
+                      help="save a smaller, independently verified failure")
     mode.add_argument("--record", choices=["initial-link-hold",
                         "disconnect-before-announcement", "failed-send-retry",
                         "sync-block-retry", "sync-block-failover", "sync-block-download"])
@@ -45,11 +47,15 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        if args.reproduce or args.rerun:
+        if args.reproduce or args.rerun or args.minimize:
             if path.is_dir():
                 path = path / "failure.json"
             if not path.is_file():
                 parser.error(f"missing session failure: {path}")
+            if args.minimize:
+                publish(parser, args.minimize.absolute(), "CKB_DST_MINIMIZE",
+                        CKB_DST_REPRODUCE=str(path))
+                return
             invoke("replay::recorded_sync_relay_session_replays_in_new_process",
                    CKB_DST_REPRODUCE=str(path),
                    **({"CKB_DST_RERUN": "1"} if args.rerun else {}))
@@ -59,6 +65,12 @@ def main():
     seed = 7 if args.seed is None else args.seed
     if not 0 <= seed < 2**64:
         parser.error("seed must be a u64")
+    publish(parser, path, "CKB_DST_RECORD_CASE", CKB_DST_REPLAY_SEED=str(seed),
+            CKB_DST_REPLAY_SCENARIO=args.record)
+    print(f"Recorded {args.record} seed={seed} to {path}")
+
+
+def publish(parser, path, setting, **settings):
     if path.exists() or path.is_symlink():
         parser.error(f"refusing to replace {path}")
     if not path.parent.is_dir():
@@ -66,11 +78,9 @@ def main():
     # Publish the complete recording without overwriting a concurrent writer.
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         output = Path(tmp) / "session.json"
-        invoke("replay::recorded_sync_relay_session_replays_in_new_process",
-               CKB_DST_RECORD_CASE=str(output), CKB_DST_REPLAY_SEED=str(seed),
-               CKB_DST_REPLAY_SCENARIO=args.record)
+        settings[setting] = str(output)
+        invoke("replay::recorded_sync_relay_session_replays_in_new_process", **settings)
         os.link(output, path)
-    print(f"Recorded {args.record} seed={seed} to {path}")
 
 
 if __name__ == "__main__":

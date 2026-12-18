@@ -160,6 +160,24 @@ a different failure and insufficient evidence all exit unsuccessfully with
 distinct diagnostics. This check covers the session worker only. Build
 errors and failures of the supervising process are outside its scope.
 
+### Minimize a session failure
+
+```sh
+python3 dst/replay.py failure.json --minimize short.json
+python3 dst/replay.py short.json --reproduce
+```
+
+The reducer verifies the original, drops unexecuted trailing events when
+possible and tries deleting contiguous groups before individual events. Each
+candidate must reproduce the same failure in a fresh worker with the same
+terminal event. The diagnostic action index can move. A final independent
+check must pass before publishing a smaller file. The command refuses to
+overwrite files and leaves no output for an unstable or irreducible input.
+The search allows 24 deletion attempts for panics and four for timeouts.
+This bounds the work without guaranteeing a globally minimal example.
+A reduced failure can be incomplete. Keep the original session for regression
+testing after a fix.
+
 ## Running scenarios
 
 Start with `make test-dst-p2p-replay`. It checks recorded Sync/Relay

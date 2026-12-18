@@ -106,6 +106,27 @@ class ReplayCommandTest(unittest.TestCase):
             path.write_text(json.dumps(case), encoding="utf-8")
             self.invoke(tmp, path, failure="first differing byte 0")
 
+    def test_minimize_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.json"
+            case = json.loads((FIXTURES / "sync-relay-disconnect-seed7.json").read_bytes())
+            case["actions"].insert(2, case["actions"][0])
+            path.write_text(json.dumps(case), encoding="utf-8")
+            self.invoke(tmp, path, failure="invalid replay action order")
+            artifact, = Path(tmp).glob("failures/session-*/failure.json")
+            original = artifact.read_bytes()
+            reduced = Path(tmp) / "short.json"
+            self.invoke(tmp, artifact, "--minimize", reduced)
+            self.assertEqual(artifact.read_bytes(), original)
+            result = json.loads(reduced.read_bytes())
+            self.assertEqual(result["actions"], [case["actions"][0]] * 2)
+            self.assertEqual(result["job"]["replay"]["actions"], result["actions"])
+            self.invoke(tmp, reduced, "--reproduce")
+            self.invoke(tmp, artifact, "--minimize", artifact, failure="refusing to replace")
+            output = Path(tmp) / "unchanged.json"
+            self.invoke(tmp, reduced, "--minimize", output, failure="no smaller reproducing")
+            self.assertFalse(output.exists())
+
     def test_session_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "saved sessions"

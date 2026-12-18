@@ -265,8 +265,11 @@ fn signature(error: &str) -> &str {
 }
 
 // Try large deletions first. Limit the number of fresh chain fixtures per failure.
-fn reduce(mut events: Vec<Event>, mut reproduces: impl FnMut(&[Event]) -> bool) -> Vec<Event> {
-    let mut budget = 48;
+pub(super) fn reduce<T: Clone>(
+    mut events: Vec<T>,
+    mut budget: usize,
+    mut reproduces: impl FnMut(&[T]) -> bool,
+) -> Vec<T> {
     let mut width = events.len().div_ceil(2);
     while width > 0 && budget > 0 {
         let mut start = 0;
@@ -310,7 +313,7 @@ fn exercise(
     };
     if reproduces(&case.events) {
         let length = case.events.len();
-        case.events = reduce(case.events, &mut reproduces);
+        case.events = reduce(case.events, 48, &mut reproduces);
         if case.events.len() < length && reproduces(&case.events) {
             case.write(&dir.join("reduced.json"));
         }
