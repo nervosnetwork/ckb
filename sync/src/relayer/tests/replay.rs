@@ -6,7 +6,8 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
-struct ReplayCase {
+#[serde(deny_unknown_fields)]
+pub(in crate::relayer::tests) struct ReplayCase {
     version: u8,
     seed: u64,
     epoch_ms: u64,
@@ -21,7 +22,7 @@ fn default_sync_timers() -> bool {
     true
 }
 
-fn replay_case(case: ReplayCase) -> Result<(), String> {
+pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
     let valid_fixture = matches!(
         (
             case.fixture.as_str(),
@@ -731,6 +732,14 @@ fn pinned_send_failure_retry_case_replays() {
     replay_case(case).expect("pinned send failure retry case replay");
 }
 
+fn read_session(path: &std::path::Path) -> ReplayCase {
+    let input = super::explore::ReplayInput::read(path);
+    let super::explore::ReplayInput::Session(case) = input else {
+        panic!("expected a recorded Sync/Relay session");
+    };
+    case
+}
+
 #[test]
 fn recorded_sync_relay_session_replays_in_new_process() {
     const RECORD: &str = "CKB_DST_RECORD_CASE";
@@ -782,7 +791,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
         let actions = Arc::try_unwrap(actions).unwrap().into_inner().unwrap();
         std::fs::write(
             path,
-            serde_json::to_vec(&ReplayCase {
+            serde_json::to_vec(&super::explore::ReplayInput::Session(ReplayCase {
                 version: 2,
                 seed,
                 epoch_ms: REPLAY_EPOCH_MS,
@@ -790,14 +799,14 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 scenario,
                 sync_timers,
                 actions,
-            })
+            }))
             .unwrap(),
         )
         .unwrap();
         return;
     }
     if let Some(path) = std::env::var_os(REPLAY) {
-        let case = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let case = read_session(std::path::Path::new(&path));
         replay_case(case).expect("recorded session replay");
         return;
     }
@@ -876,8 +885,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                     }
                 }
             }
-            let original: ReplayCase =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let original = read_session(&path);
             if scenario == "disconnect-before-announcement" {
                 let connected: Vec<_> = original
                     .actions

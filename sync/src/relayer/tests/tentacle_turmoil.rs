@@ -692,7 +692,7 @@ fn mixed_stage(stage: std::fmt::Arguments<'_>) {
 
 const MIXED_INPUT: &str = "CKB_DST_MIXED_WORKER_CASE";
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MixedCase {
     version: u8,
@@ -772,7 +772,7 @@ fn seeded_protocol_delays_preserve_discovery_and_relay() {
             .unwrap()
             .keep();
         let input = dir.join("original.json");
-        std::fs::write(&input, serde_json::to_vec_pretty(&case).unwrap()).unwrap();
+        super::turmoil::explore::ReplayInput::Mixed(case.clone()).write(&input);
         eprintln!("seed={seed} input={}", input.display());
         case.replay();
         std::fs::remove_file(input).unwrap();

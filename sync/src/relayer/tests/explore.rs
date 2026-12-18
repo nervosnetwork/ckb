@@ -224,9 +224,9 @@ fn run(seed: u64, events: Vec<Event>) -> Result<Vec<usize>, String> {
     Ok(destinations.lock().unwrap().clone())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Case {
+pub(in crate::relayer::tests) struct Case {
     version: u8,
     seed: u64,
     events: Vec<Event>,
@@ -234,7 +234,9 @@ struct Case {
 
 impl Case {
     fn read(path: &std::path::Path) -> Self {
-        let case: Self = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let ReplayInput::Relay(case) = ReplayInput::read(path) else {
+            panic!("expected a Relay schedule");
+        };
         case.validate();
         case
     }
@@ -252,7 +254,7 @@ impl Case {
     }
 
     fn write(&self, path: &std::path::Path) {
-        std::fs::write(path, serde_json::to_vec_pretty(self).unwrap()).unwrap();
+        ReplayInput::Relay(self.clone()).write(path);
     }
 }
 
@@ -450,9 +452,9 @@ fn failure_root() -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SyncCase {
+pub(in crate::relayer::tests) struct SyncCase {
     version: u8,
     seed: u64,
     faults: SyncFaults,
@@ -601,7 +603,7 @@ fn seeded_sync_faults() {
             .unwrap()
             .keep();
         let input = dir.join("original.json");
-        std::fs::write(&input, serde_json::to_vec_pretty(&case).unwrap()).unwrap();
+        ReplayInput::Sync(case.clone()).write(&input);
         eprintln!(
             "Sync seed={seed} {:?} input={}",
             case.faults,
@@ -616,11 +618,7 @@ fn seeded_sync_faults() {
                 })
             {
                 let reduced = SyncCase { faults, ..case };
-                std::fs::write(
-                    dir.join("reduced.json"),
-                    serde_json::to_vec_pretty(&reduced).unwrap(),
-                )
-                .unwrap();
+                ReplayInput::Sync(reduced).write(&dir.join("reduced.json"));
             }
             panic!("Sync seed={seed} artifacts={}: {error}", dir.display());
         }
@@ -629,12 +627,87 @@ fn seeded_sync_faults() {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Regression {
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::relayer::tests) enum ReplayInput {
+    Session(super::replay::ReplayCase),
     Relay(Case),
     Sync(SyncCase),
     Mixed(super::super::tentacle_turmoil::MixedCase),
+}
+
+impl ReplayInput {
+    fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        // Every legacy schema denies unknown fields, so a present but
+        // invalid tag cannot fall back to an untagged case.
+        serde_json::from_slice(bytes).or_else(|tagged_error| {
+            serde_json::from_slice(bytes)
+                .map(Self::Session)
+                .or_else(|_| serde_json::from_slice(bytes).map(Self::Relay))
+                .or_else(|_| serde_json::from_slice(bytes).map(Self::Sync))
+                .or_else(|_| serde_json::from_slice(bytes).map(Self::Mixed))
+                .map_err(|_| tagged_error)
+        })
+    }
+
+    pub(super) fn read(path: &std::path::Path) -> Self {
+        let bytes = std::fs::read(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        Self::decode(&bytes).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+    }
+
+    pub(in crate::relayer::tests) fn write(&self, path: &std::path::Path) {
+        std::fs::write(path, serde_json::to_vec_pretty(self).unwrap()).unwrap();
+    }
+
+    fn replay(self) {
+        match self {
+            Self::Session(case) => super::replay::replay_case(case).unwrap(),
+            Self::Sync(case) => case.replay(),
+            Self::Mixed(case) => case.replay(),
+            Self::Relay(case) => {
+                case.validate();
+                run(case.seed, case.events).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_input_preserves_legacy_files_and_rejects_wrong_tags() {
+    assert!(
+        ReplayInput::decode(br#"{"kind":"relay","version":1,"seed":7,"seed":9,"events":[]}"#)
+            .is_err()
+    );
+    for (bytes, expected) in [
+        (
+            include_bytes!("fixtures/sync-relay-disconnect-seed7.json").as_slice(),
+            "session",
+        ),
+        (
+            include_bytes!("fixtures/corpus/relay-delayed-old-reply.json").as_slice(),
+            "relay",
+        ),
+        (
+            include_bytes!("fixtures/corpus/sync-churn-middle-block.json").as_slice(),
+            "sync",
+        ),
+        (
+            br#"{"seed":7,"version":1,"delays":{"sync_ms":1248,"relay_ms":2010}}"#.as_slice(),
+            "mixed",
+        ),
+    ] {
+        let input = ReplayInput::decode(bytes).unwrap();
+        let mut tagged = serde_json::to_value(input).unwrap();
+        assert_eq!(tagged["kind"], expected);
+        let encoded = serde_json::to_vec(&tagged).unwrap();
+        assert_eq!(
+            serde_json::to_value(ReplayInput::decode(&encoded).unwrap()).unwrap(),
+            tagged
+        );
+        tagged["kind"] = "invalid".into();
+        assert!(ReplayInput::decode(&serde_json::to_vec(&tagged).unwrap()).is_err());
+    }
+    assert!(ReplayInput::decode(br#"{"seed":1,"version":1,"events":[],"faults":{}}"#).is_err());
 }
 
 // Read checked-in JSON files or a sweep artifact with one directory per
@@ -675,15 +748,7 @@ fn replay_regression_corpus() {
     }
     for path in paths {
         eprintln!("replaying {}", path.display());
-        let input = std::fs::read(&path).unwrap();
-        match serde_json::from_slice::<Regression>(&input).unwrap() {
-            Regression::Sync(case) => case.replay(),
-            Regression::Mixed(case) => case.replay(),
-            Regression::Relay(case) => {
-                case.validate();
-                run(case.seed, case.events).unwrap();
-            }
-        }
+        ReplayInput::read(&path).replay();
     }
 }
 
