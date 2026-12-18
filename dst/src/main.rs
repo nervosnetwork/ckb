@@ -1,6 +1,6 @@
 //! A small standalone two-node CKB simulation runner.
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -280,6 +280,40 @@ fn simulation_rpc_handler(
 
 #[cfg(test)]
 mod rpc_adapter_tests {
+    #[tokio::test]
+    async fn pipelined_rpc_matches_out_of_order_replies_by_id() {
+        let stream = br#"{"id":6,"result":{"objects":[]}}
+{"id":5,"result":{"block_hash":"tip"}}
+{"id":1,"result":{"hash":"header"}}
+"#;
+        let replies = super::read_rpc_responses(&stream[..], &[1, 5, 6])
+            .await
+            .unwrap();
+        assert_eq!(replies[&1]["result"]["hash"], "header");
+        assert_eq!(replies[&5]["result"]["block_hash"], "tip");
+        assert!(replies[&6]["result"]["objects"].is_array());
+    }
+
+    #[tokio::test]
+    async fn pipelined_rpc_rejects_invalid_replies() {
+        for (stream, expected) in [
+            (r#"{"id":5,"result":null}"#, "missing RPC response"),
+            (r#"{"id":7,"result":null}"#, "unexpected RPC response"),
+            (
+                r#"{"id":5,"result":null}
+{"id":5,"result":null}"#,
+                "duplicate RPC response",
+            ),
+            (r#"{"id":5,"error":{"code":-1}}"#, "RPC error"),
+            (r#"{"result":null}"#, "missing numeric RPC response id"),
+        ] {
+            let error = super::read_rpc_responses(stream.as_bytes(), &[5, 6])
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn nested_worker_clock_restores_previous_snapshot() {
         assert_eq!(super::rpc_worker_time(), None);
@@ -497,7 +531,8 @@ async fn indexer_tip(rpc: &ckb_rpc::IoHandler) -> Result<Option<ckb_types::H256>
         return Ok(None);
     }
     Ok(Some(
-        serde_json::from_value(result["block_hash"].clone()).context("invalid indexer tip")?,
+        serde_json::from_value(result["block_hash"].clone())
+            .with_context(|| format!("invalid indexer tip while polling: {response}"))?,
     ))
 }
 
@@ -535,6 +570,42 @@ struct IndexerChecks {
     fork_transaction: Option<TransactionView>,
 }
 
+// The TCP server processes pipelined requests concurrently. A cell query
+// can finish before the preceding indexer tip query.
+async fn read_rpc_responses(
+    mut read: impl tokio::io::AsyncBufRead + Unpin,
+    ids: &[u64],
+) -> Result<BTreeMap<u64, serde_json::Value>> {
+    let mut replies = BTreeMap::new();
+    let mut line = String::new();
+    for _ in ids {
+        line.clear();
+        ensure!(
+            read.read_line(&mut line).await? != 0,
+            "missing RPC response for ids {ids:?}, received {:?}",
+            replies.keys()
+        );
+        let response: serde_json::Value = serde_json::from_str(&line)?;
+        let id = response["id"]
+            .as_u64()
+            .context("missing numeric RPC response id")?;
+        ensure!(ids.contains(&id), "unexpected RPC response id {id}");
+        ensure!(
+            response.get("error").is_none(),
+            "RPC error for id {id}: {response}"
+        );
+        ensure!(
+            response.get("result").is_some(),
+            "missing RPC result for id {id}"
+        );
+        ensure!(
+            replies.insert(id, response).is_none(),
+            "duplicate RPC response id {id}"
+        );
+    }
+    Ok(replies)
+}
+
 async fn query_simulated_rpc(
     ready: Arc<AtomicBool>,
     verified: Arc<AtomicBool>,
@@ -562,7 +633,9 @@ async fn query_simulated_rpc(
     write
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_tip_header\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get_peers\",\"params\":[]}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"get_deployments_info\",\"params\":[]}\n")
         .await?;
+    let mut ids = vec![1, 2, 3];
     if indexer {
+        ids.push(5);
         write
             .write_all(
                 b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"get_indexer_tip\",\"params\":[]}\n",
@@ -570,12 +643,14 @@ async fn query_simulated_rpc(
             .await?;
     }
     if let Some(tx) = &indexed_transaction {
+        ids.push(6);
         write
             .write_all(indexer_cells_request(tx, 6)?.as_bytes())
             .await?;
         write.write_all(b"\n").await?;
     }
     if let Some(tx) = &fork_transaction {
+        ids.push(7);
         write
             .write_all(indexer_cells_request(tx, 7)?.as_bytes())
             .await?;
@@ -585,10 +660,8 @@ async fn query_simulated_rpc(
         sent.store(true, Ordering::Release);
     }
     write.shutdown().await?;
-    let mut response = String::new();
-    let mut read = BufReader::new(read);
-    read.read_line(&mut response).await?;
-    let header_response: serde_json::Value = serde_json::from_str(&response)?;
+    let replies = read_rpc_responses(BufReader::new(read), &ids).await?;
+    let header_response = &replies[&1];
     let header: ckb_jsonrpc_types::HeaderView =
         serde_json::from_value(header_response["result"].clone())
             .context("invalid get_tip_header response")?;
@@ -597,52 +670,38 @@ async fn query_simulated_rpc(
         header.hash == expected,
         "RPC tip differs from synchronized chain tip"
     );
-    response.clear();
-    read.read_line(&mut response).await?;
-    let peers: serde_json::Value = serde_json::from_str(&response)?;
+    let peers = &replies[&2];
     ensure!(
-        peers["id"] == 2
-            && peers["result"]
-                .as_array()
-                .is_some_and(|peers| peers.iter().any(|peer| peer["node_id"] == expected_peer)),
+        peers["result"]
+            .as_array()
+            .is_some_and(|peers| peers.iter().any(|peer| peer["node_id"] == expected_peer)),
         "RPC did not report the expected connected peer"
     );
-    response.clear();
-    read.read_line(&mut response).await?;
-    let deployments: serde_json::Value = serde_json::from_str(&response)?;
+    let deployments = &replies[&3];
     let deployment_tip: ckb_types::H256 =
         serde_json::from_value(deployments["result"]["hash"].clone())
             .context("invalid deployments tip")?;
     ensure!(
-        deployments["id"] == 3 && deployment_tip == expected,
+        deployment_tip == expected,
         "deployment RPC tip differs from synchronized chain tip"
     );
     if indexer {
-        response.clear();
-        read.read_line(&mut response).await?;
-        let indexed: serde_json::Value = serde_json::from_str(&response)?;
+        let indexed = &replies[&5];
         let hash: ckb_types::H256 = serde_json::from_value(indexed["result"]["block_hash"].clone())
-            .context("invalid indexer tip")?;
-        ensure!(
-            indexed["id"] == 5 && hash == expected,
-            "indexer RPC tip differs from chain tip"
-        );
+            .with_context(|| format!("invalid indexer tip over TCP: {indexed}"))?;
+        ensure!(hash == expected, "indexer RPC tip differs from chain tip");
     }
     if let Some(tx) = &indexed_transaction {
-        response.clear();
-        read.read_line(&mut response).await?;
-        let cells: serde_json::Value = serde_json::from_str(&response)?;
+        let cells = &replies[&6];
         ensure!(
-            indexer_contains_transaction(&cells, tx, 6)?,
+            indexer_contains_transaction(cells, tx, 6)?,
             "indexer did not return the committed transaction output"
         );
     }
     if let Some(tx) = &fork_transaction {
-        response.clear();
-        read.read_line(&mut response).await?;
-        let cells: serde_json::Value = serde_json::from_str(&response)?;
+        let cells = &replies[&7];
         ensure!(
-            !indexer_contains_transaction(&cells, tx, 7)?,
+            !indexer_contains_transaction(cells, tx, 7)?,
             "indexer retained the reverted fork output"
         );
     }
