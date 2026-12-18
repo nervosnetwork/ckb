@@ -56,6 +56,7 @@ test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
 
 test-dst-p2p-replay: ## Check recorded sessions and selected cross-process traces
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_REPLAY))
+	python3 dst/test_replay.py
 
 test-dst-p2p-integration: ## Exercise Tentacle, services and the standalone runner
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil:: -- --test-threads=1

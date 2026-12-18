@@ -1,0 +1,61 @@
+"""Exercise the public P2P replay command across fresh processes."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+DRIVER = Path(__file__).with_name("replay.py").resolve()
+FIXTURES = DRIVER.parents[1] / "sync/src/relayer/tests/fixtures"
+
+
+class ReplayCommandTest(unittest.TestCase):
+    def invoke(self, cwd, *args, failure=None):
+        result = subprocess.run(
+            [sys.executable, DRIVER, *args],
+            cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        if failure is None:
+            self.assertEqual(result.returncode, 0, result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(failure, result.stdout)
+        return result.stdout
+
+    def test_session_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "saved sessions"
+            corpus.mkdir()
+            first = corpus / "first.json"
+            second = corpus / "second.json"
+            scenario = "disconnect-before-announcement"
+            record = ["--record", scenario, "--seed", "19"]
+            for path in (first, second):
+                self.invoke(tmp, path.relative_to(tmp), *record)
+            self.assertTrue(first.read_bytes() == second.read_bytes(), "recordings differ")
+            self.invoke(tmp, first, *record, failure="refusing to replace")
+            output = self.invoke(tmp, corpus)
+            self.assertIn(f"replaying {first}", output)
+            self.assertIn(f"replaying {second}", output)
+            self.invoke(tmp, FIXTURES / "sync-relay-disconnect-seed7.json")
+
+            case = json.loads(first.read_bytes())
+            self.assertEqual((case["kind"], case["scenario"], case["seed"]),
+                             ("session", scenario, 19))
+            index, message = next(
+                (i, event["Outgoing"]) for i, event in enumerate(case["actions"])
+                if "Outgoing" in event
+            )
+            message["bytes"][-1] ^= 1
+            second.write_text(json.dumps(case), encoding="utf-8")
+            output = self.invoke(
+                tmp, corpus, failure=f"scenario={scenario} seed=19 action {index} at "
+            )
+            self.assertIn(f"first differing byte {len(message['bytes']) - 1}:", output)
+
+
+if __name__ == "__main__":
+    unittest.main()
