@@ -89,7 +89,15 @@ python3 dst/replay.py /tmp/session.json
 python3 dst/replay.py sync/src/relayer/tests/fixtures/corpus
 ```
 
-Recording also supports `initial-link-hold` and `disconnect-before-announcement`.
+Recording also supports `initial-link-hold`, `disconnect-before-announcement`
+and `sync-block-retry`. The latter uses the v4 three-block Sync fixture. It
+withholds block 3, polls at the download deadline and again 1 ms later, and
+checks the exact GetHeaders and GetBlocks messages. Each input has a checkpoint
+with the verified tip height, best header height and in-flight requests
+(height, peer and virtual request time in milliseconds). The simulation waits
+for verification after each delivered block. This fixes the observation
+boundary without recording chain-thread scheduling. The peer replies and
+timer polls follow an explicit script.
 The command refuses to overwrite files. Replay selects only the supplied file
 or directory. A failure directory uses its verified reduction if available.
 Pass the original JSON file directly to bypass reduction. All cases carry
@@ -98,7 +106,7 @@ untagged files remain readable.
 
 | Kind | Input | What replay checks |
 | --- | --- | --- |
-| session | Fixed fixture, epoch and timed actions | Protocol outputs, deadlines, final state and v3 checkpoints |
+| session | Fixed fixture, epoch and timed actions | Protocol outputs, deadlines, final state and v3/v4 checkpoints |
 | relay | Peer and transaction events | Request ownership, retry timing and recovery |
 | sync | Session and message faults | Header progress, block retries and final tip |
 | mixed | Two link holds | Six milestones across two Tentacle processes |

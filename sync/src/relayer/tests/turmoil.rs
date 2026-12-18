@@ -68,6 +68,13 @@ impl SessionState {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ReplayAction {
+    SyncCheckpoint {
+        at_ns: u64,
+        tip: u64,
+        best_header: u64,
+        // Height, requesting session, virtual request timestamp in milliseconds.
+        inflight: Vec<(u64, usize, u64)>,
+    },
     LoopReady {
         at_ns: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,7 +132,8 @@ enum ReplayAction {
 impl ReplayAction {
     fn at_ns(&self) -> u64 {
         match self {
-            Self::LoopReady { at_ns, .. }
+            Self::SyncCheckpoint { at_ns, .. }
+            | Self::LoopReady { at_ns, .. }
             | Self::Connected { at_ns, .. }
             | Self::Incoming { at_ns, .. }
             | Self::NestedIncoming { at_ns, .. }

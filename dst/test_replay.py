@@ -31,6 +31,28 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertIn(failure, result.stdout)
         return result.stdout
 
+    def test_sync_block_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "block.json"
+            self.invoke(tmp, path, "--record", "sync-block-retry")
+            self.invoke(tmp, path)
+            case = json.loads(path.read_bytes())
+            states = [a["SyncCheckpoint"] for a in case["actions"] if "SyncCheckpoint" in a]
+            self.assertEqual(states[-1]["tip"], 3)
+            self.assertEqual(states[-1]["inflight"], [])
+            before, after = states[-4:-2]
+            self.assertEqual(before["inflight"], [[3, 0, 2000]])
+            self.assertEqual(after["inflight"], [[3, 0, 32001]])
+            after["inflight"][0][2] -= 1
+            path.write_text(json.dumps(case), encoding="utf-8")
+            self.invoke(tmp, path, failure="expected SyncCheckpoint")
+            after["inflight"][0][2] += 1
+            outgoing = [a["Outgoing"] for a in case["actions"] if "Outgoing" in a]
+            self.assertEqual(len(outgoing), 3)
+            outgoing[-1]["bytes"][0] ^= 1
+            path.write_text(json.dumps(case), encoding="utf-8")
+            self.invoke(tmp, path, failure="first differing byte 0")
+
     def test_session_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "saved sessions"

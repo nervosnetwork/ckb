@@ -41,6 +41,9 @@ fn payload_difference(expected: &[u8], actual: &[u8]) -> String {
 }
 
 pub(super) fn replay_case(case: ReplayCase) -> Result<(), String> {
+    if case.fixture == blocks::FIXTURE {
+        return blocks::run(case, false).map(|_| ());
+    }
     let valid_fixture = matches!(
         (
             case.fixture.as_str(),
@@ -788,6 +791,9 @@ fn read_session(path: &std::path::Path) -> ReplayCase {
     case
 }
 
+#[path = "block_session.rs"]
+mod blocks;
+
 #[path = "session_failure.rs"]
 pub(super) mod failure;
 use failure::Job;
@@ -797,6 +803,21 @@ pub(super) fn replay_session(case: ReplayCase) {
 }
 
 fn record_session(seed: u64, scenario: String) -> ReplayCase {
+    if scenario == "sync-block-retry" {
+        return blocks::run(
+            ReplayCase {
+                version: 4,
+                seed,
+                scenario,
+                fixture: blocks::FIXTURE.into(),
+                epoch_ms: REPLAY_EPOCH_MS,
+                sync_timers: true,
+                actions: Vec::new(),
+            },
+            true,
+        )
+        .expect("record block session");
+    }
     let actions = Arc::new(Mutex::new(Vec::new()));
     let (fixture, sync_timers) = match scenario.as_str() {
         "initial-link-hold" => {
