@@ -38,9 +38,9 @@ impl<'a> TransactionsProcess<'a> {
         let shared_state = self.relayer.shared().state();
         let txs: Vec<(TransactionView, Cycle)> = {
             // ignore the tx if it's already known or it has never been requested before
+            let unknown_tx_hashes = shared_state.unknown_tx_hashes();
             let mut tx_filter = shared_state.tx_filter();
             tx_filter.remove_expired();
-            let unknown_tx_hashes = shared_state.unknown_tx_hashes();
 
             self.message
                 .transactions()
@@ -73,9 +73,7 @@ impl<'a> TransactionsProcess<'a> {
             return Status::ok();
         }
 
-        shared_state.mark_as_known_txs(txs.iter().map(|(tx, _)| tx.hash()));
-
-        let tx_pool = self.relayer.shared.shared().tx_pool_controller().clone();
+        let shared = Arc::clone(&self.relayer.shared);
         let peer = self.peer;
         self.relayer
             .shared
@@ -83,11 +81,39 @@ impl<'a> TransactionsProcess<'a> {
             .async_handle()
             .spawn(async move {
                 for (tx, declared_cycles) in txs {
-                    if let Err(e) = tx_pool
-                        .submit_remote_tx(tx.clone(), declared_cycles, peer)
-                        .await
-                    {
-                        error!("submit_tx error {}", e);
+                    let hash = tx.hash();
+                    let receipt = {
+                        let state = shared.state();
+                        let mut pending = state.unknown_tx_hashes();
+                        let mut known = state.tx_filter();
+                        if known.contains(&hash)
+                            || pending
+                                .get_priority(&hash)
+                                .and_then(|p| p.requesting_peer())
+                                != Some(peer)
+                        {
+                            continue;
+                        }
+                        // Consume the request even on admission failure so a new announcement
+                        // can immediately register it again.
+                        pending.remove(&hash);
+                        match shared.shared().tx_pool_controller().try_enqueue_remote_tx(
+                            tx,
+                            declared_cycles,
+                            peer,
+                        ) {
+                            Ok(receipt) => {
+                                known.insert(hash);
+                                receipt
+                            }
+                            Err(error) => {
+                                error!("submit_tx error {}", error);
+                                continue;
+                            }
+                        }
+                    };
+                    if let Err(error) = receipt.await {
+                        error!("submit_tx acknowledgement error {}", error);
                     }
                 }
             });
