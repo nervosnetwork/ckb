@@ -89,10 +89,18 @@ python3 dst/replay.py /tmp/session.json
 python3 dst/replay.py sync/src/relayer/tests/fixtures/corpus
 ```
 
-Recording also supports `initial-link-hold`, `disconnect-before-announcement`
-and `sync-block-retry`. The latter uses the v4 three-block Sync fixture. It
-withholds block 3, polls at the download deadline and again 1 ms later, and
-checks the exact GetHeaders and GetBlocks messages. Each input has a checkpoint
+The v3 Sync/Relay scenarios are `initial-link-hold`,
+`disconnect-before-announcement` and `failed-send-retry`.
+The v4 Sync fixture checks exact GetHeaders and GetBlocks messages in three
+scenarios.
+
+- `sync-block-download` delivers all three blocks from one peer.
+- `sync-block-retry` withholds block 3, polls at the download deadline and
+  again 1 ms later.
+- `sync-block-failover` connects two peers, disconnects the first after
+  block 1 and requests only blocks 2 and 3 from the remaining peer.
+
+Each Sync input has a checkpoint
 with the verified tip height, best header height and in-flight requests
 (height, peer and virtual request time in milliseconds). The simulation waits
 for verification after each delivered block. This fixes the observation

@@ -34,7 +34,7 @@ def main():
                       help="check a saved session failure in a fresh worker")
     mode.add_argument("--record", choices=["initial-link-hold",
                         "disconnect-before-announcement", "failed-send-retry",
-                        "sync-block-retry"])
+                        "sync-block-retry", "sync-block-failover", "sync-block-download"])
     parser.add_argument("--seed", type=int, help="recording seed (default 7)")
     args = parser.parse_args()
     path = args.path.absolute()

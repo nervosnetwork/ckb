@@ -11,11 +11,18 @@ pub(super) const FIXTURE: &str = "three-block-sync-v1";
 
 struct Step {
     input: ReplayAction,
-    request: Option<Vec<u8>>,
+    request: Option<(usize, Vec<u8>)>,
     tip: u64,
 }
 
-fn schedule(blocks: &[BlockView], genesis: packed::Byte32) -> Vec<Step> {
+pub(super) fn supports(name: &str) -> bool {
+    matches!(
+        name,
+        "sync-block-retry" | "sync-block-failover" | "sync-block-download"
+    )
+}
+
+fn schedule(scenario: &str, blocks: &[BlockView], genesis: packed::Byte32) -> Vec<Step> {
     let protocol = SupportProtocols::Sync.protocol_id().value();
     let headers = packed::SyncMessage::new_builder()
         .set(
@@ -52,15 +59,16 @@ fn schedule(blocks: &[BlockView], genesis: packed::Byte32) -> Vec<Step> {
         protocol,
         token,
     };
-    let incoming = |at_ns, message: packed::SyncMessage| ReplayAction::Incoming {
+    let incoming = |at_ns, peer, message: packed::SyncMessage| ReplayAction::Incoming {
         at_ns,
         protocol,
-        peer: 0,
+        peer,
         bytes: message.as_slice().to_vec(),
     };
-    let block = |at_ns, i: usize| Step {
+    let block = |at_ns, peer, i: usize| Step {
         input: incoming(
             at_ns,
+            peer,
             packed::SyncMessage::new_builder()
                 .set(
                     packed::SendBlock::new_builder()
@@ -74,54 +82,83 @@ fn schedule(blocks: &[BlockView], genesis: packed::Byte32) -> Vec<Step> {
     };
     let start = 1_000_000_000;
     let deadline = start + ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT * 1_000_000;
-    vec![
-        Step {
-            input: ReplayAction::Connected {
-                at_ns: 10_000_000,
-                peer: 0,
-                version: "3".into(),
-            },
-            request: None,
-            tip: 0,
+    let connect = |at_ns, peer| Step {
+        input: ReplayAction::Connected {
+            at_ns,
+            peer,
+            version: "3".into(),
         },
-        Step {
-            input: timer(500_000_000, HEADERS),
-            request: Some(locator.as_slice().to_vec()),
-            tip: 0,
-        },
-        Step {
-            input: incoming(600_000_000, headers),
-            request: None,
-            tip: 0,
-        },
+        request: None,
+        tip: 0,
+    };
+    let disconnect = |at_ns, peer, tip| Step {
+        input: ReplayAction::Disconnected { at_ns, peer },
+        request: None,
+        tip,
+    };
+    let ask = |at_ns, peer| Step {
+        input: timer(at_ns, HEADERS),
+        request: Some((peer, locator.as_slice().to_vec())),
+        tip: 0,
+    };
+    let reply = |at_ns, peer| Step {
+        input: incoming(at_ns, peer, headers.clone()),
+        request: None,
+        tip: 0,
+    };
+    let mut steps = vec![connect(10_000_000, 0), ask(500_000_000, 0)];
+    if scenario == "sync-block-failover" {
+        // Start the second peer while the first header reply is still in transit.
+        steps.extend([connect(520_000_000, 1), ask(550_000_000, 1)]);
+    }
+    steps.extend([
+        reply(600_000_000, 0),
         Step {
             input: timer(start, FETCH),
-            request: Some(fetch(0)),
+            request: Some((0, fetch(0))),
             tip: 0,
         },
-        block(start + 10_000_000, 0),
-        block(start + 20_000_000, 1),
-        // Withhold the third response through the exact deadline.
-        Step {
-            input: timer(deadline, FETCH),
-            request: None,
-            tip: 2,
-        },
-        Step {
-            input: timer(deadline + 1_000_000, FETCH),
-            request: Some(fetch(2)),
-            tip: 2,
-        },
-        block(deadline + 10_000_000, 2),
-        Step {
-            input: ReplayAction::Disconnected {
-                at_ns: deadline + 20_000_000,
-                peer: 0,
+    ]);
+    match scenario {
+        "sync-block-failover" => steps.extend([
+            reply(start + 5_000_000, 1),
+            block(start + 10_000_000, 0, 0),
+            disconnect(start + 20_000_000, 0, 1),
+            Step {
+                input: timer(start + 30_000_000, FETCH),
+                request: Some((1, fetch(1))),
+                tip: 1,
             },
-            request: None,
-            tip: 3,
-        },
-    ]
+            block(start + 40_000_000, 1, 1),
+            block(start + 50_000_000, 1, 2),
+            disconnect(start + 60_000_000, 1, 3),
+        ]),
+        "sync-block-retry" => steps.extend([
+            block(start + 10_000_000, 0, 0),
+            block(start + 20_000_000, 0, 1),
+            // Withhold the third response through the exact deadline.
+            Step {
+                input: timer(deadline, FETCH),
+                request: None,
+                tip: 2,
+            },
+            Step {
+                input: timer(deadline + 1_000_000, FETCH),
+                request: Some((0, fetch(2))),
+                tip: 2,
+            },
+            block(deadline + 10_000_000, 0, 2),
+            disconnect(deadline + 20_000_000, 0, 3),
+        ]),
+        "sync-block-download" => steps.extend([
+            block(start + 10_000_000, 0, 0),
+            block(start + 20_000_000, 0, 1),
+            block(start + 30_000_000, 0, 2),
+            disconnect(start + 40_000_000, 0, 3),
+        ]),
+        _ => unreachable!(),
+    }
+    steps
 }
 
 struct Tape {
@@ -171,7 +208,7 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
     if case.version != 4
         || case.epoch_ms != REPLAY_EPOCH_MS
         || !case.sync_timers
-        || case.scenario != "sync-block-retry"
+        || !supports(&case.scenario)
     {
         return Err("unsupported Sync session".into());
     }
@@ -186,7 +223,7 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
     let blocks: Vec<_> = (1..=SYNC_BLOCKS)
         .map(|n| store.get_block(&store.get_block_hash(n).unwrap()).unwrap())
         .collect();
-    let steps = schedule(&blocks, consensus.genesis_hash());
+    let steps = schedule(&case.scenario, &blocks, consensus.genesis_hash());
     let mut sim = turmoil::Builder::new()
         .rng_seed(case.seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
@@ -224,13 +261,14 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
         let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         sync.init(Arc::clone(&nc)).await;
         let start = tokio::time::Instant::now() - turmoil::elapsed();
-        let peer = PeerIndex::from(0);
+
         for step in steps {
             let at_ns = step.input.at_ns();
             tokio::time::sleep_until(start + Duration::from_nanos(at_ns)).await;
             assert_eq!(replay_now_ns(), at_ns);
             match tape.event(step.input)? {
-                ReplayAction::Connected { version, .. } => {
+                ReplayAction::Connected { peer, version, .. } => {
+                    let peer = PeerIndex::from(peer);
                     let mut info = simulated_peer(peer);
                     info.protocols
                         .insert(context.protocol_id(), version.clone());
@@ -238,10 +276,12 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
                     sync.connected(Arc::clone(&nc), peer, &version).await;
                 }
                 ReplayAction::Timer { token, .. } => sync.notify(Arc::clone(&nc), token).await,
-                ReplayAction::Incoming { bytes, .. } => {
+                ReplayAction::Incoming { peer, bytes, .. } => {
+                    let peer = PeerIndex::from(peer);
                     sync.received(Arc::clone(&nc), peer, bytes.into()).await
                 }
-                ReplayAction::Disconnected { .. } => {
+                ReplayAction::Disconnected { peer, .. } => {
+                    let peer = PeerIndex::from(peer);
                     sync.disconnected(Arc::clone(&nc), peer).await;
                     context.remove_peer(peer);
                 }
@@ -263,7 +303,7 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
                 assert_eq!(tip.hash(), blocks[step.tip as usize - 1].hash());
             }
             assert!(context.take_bans().is_empty());
-            if let Some(request) = step.request {
+            if let Some((peer, request)) = step.request {
                 let (id, destination, bytes) =
                     tokio::time::timeout(Duration::from_millis(50), outgoing.recv())
                         .await
@@ -272,7 +312,7 @@ pub(super) fn run(case: ReplayCase, recording: bool) -> Result<ReplayCase, Strin
                         })?
                         .expect("Sync channel open");
                 assert_eq!(id, context.protocol_id());
-                assert_eq!(destination, peer);
+                assert_eq!(destination.value(), peer);
                 assert_eq!(bytes.as_ref(), request.as_slice());
                 tape.event(ReplayAction::Outgoing {
                     at_ns: replay_now_ns(),

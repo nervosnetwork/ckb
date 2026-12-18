@@ -803,7 +803,7 @@ pub(super) fn replay_session(case: ReplayCase) {
 }
 
 fn record_session(seed: u64, scenario: String) -> ReplayCase {
-    if scenario == "sync-block-retry" {
+    if blocks::supports(&scenario) {
         return blocks::run(
             ReplayCase {
                 version: 4,

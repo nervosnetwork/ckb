@@ -31,6 +31,32 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertIn(failure, result.stdout)
         return result.stdout
 
+    def test_sync_download_and_failover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for scenario in ("sync-block-download", "sync-block-failover"):
+                path = Path(tmp) / f"{scenario}.json"
+                self.invoke(tmp, path, "--record", scenario, "--seed", "19")
+                self.invoke(tmp, path)
+                actions = json.loads(path.read_bytes())["actions"]
+                final = actions[-1]["SyncCheckpoint"]
+                self.assertEqual((final["tip"], final["best_header"], final["inflight"]),
+                                 (3, 3, []))
+                peers = [a["Outgoing"]["peer"] for a in actions if "Outgoing" in a]
+                if scenario == "sync-block-download":
+                    self.assertEqual(peers, [0, 0])
+                    continue
+                self.assertEqual(peers, [0, 1, 0, 1])
+                i = next(i for i, a in enumerate(actions) if "Disconnected" in a)
+                self.assertEqual(actions[i]["Disconnected"]["peer"], 0)
+                self.assertEqual(actions[i-1]["SyncCheckpoint"]["inflight"],
+                                 [[2, 0, 2000], [3, 0, 2000]])
+                self.assertEqual(actions[i+1]["SyncCheckpoint"]["inflight"], [])
+                self.assertEqual(actions[i+4]["SyncCheckpoint"]["inflight"],
+                                 [[2, 1, 2030], [3, 1, 2030]])
+                again = Path(tmp) / "repeat.json"
+                self.invoke(tmp, again, "--record", scenario, "--seed", "19")
+                self.assertTrue(again.read_bytes() == path.read_bytes(), "failover drift")
+
     def test_sync_block_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "block.json"
