@@ -73,7 +73,7 @@ experimental; decide what to retain based on the behavior and coverage of each.
 The controlled block queue is an experimental model with explicitly different
 scheduling and orphan handling, not automatically accepted infrastructure merely
 because its tests pass. The branch also contains an experimental change in
-`sync/src/relayer/tests/turmoil.rs` that tries to let the transaction pool make
+`sync/src/relayer/tests/turmoil/two_nodes.rs` that tries to let the transaction pool make
 progress while waiting for chain work by repeatedly yielding. Its first
 cross-process test passed, but it depends on scheduler behavior and had not
 completed review, Clippy, or stability validation at the time of the architecture
