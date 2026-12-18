@@ -155,10 +155,17 @@ simulation feature alone leaves the ordinary scheduling policy unchanged.
 These rules cover dispatch for a fixed set of sessions. They do not control
 network delivery or completion order on background threads. The Tentacle harness
 uses `with_simulation_seed` for network choices on its thread. Random draws on
-other threads remain independent. Relay's rate limiter uses the real `governor`
-clock for each peer and message type. Scenarios near its quota can therefore differ
-across hosts even with the same seed. Replay cases should stay below that quota
-until the limiter has an injectable clock.
+other threads remain independent.
+
+With the node simulation clock enabled before processing Relay messages,
+`governor` uses Tokio time for quota refill and cleanup on disconnect. Its time
+origin is captured on the first rate-limited message, since construction may
+happen outside the simulated runtime. The quota remains 30 messages per second
+per peer and message type, with the usual CompactBlock exemption.
+`simulated_relay_refills_rate_limit_on_virtual_time` exhausts one peer's burst,
+checks another peer can still send, and verifies exactly one slot becomes
+available between 33 and 34 ms of virtual time. Ordinary nodes keep the default
+`governor` clock.
 
 `sync_headers_moves_to_another_peer_after_disconnect` exercises Sync callbacks
 with two modeled IBD-eligible peers. Once one peer starts headers synchronization,

@@ -659,6 +659,50 @@ fn simulated_broadcast_respects_target_selection() {
 }
 
 #[test]
+fn simulated_relay_refills_rate_limit_on_virtual_time() {
+    let (_chain, mut relay, _) = build_chain(0);
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("relay", async move {
+        let state = relay.shared().state();
+        state.use_simulation_clock();
+        let peer = PeerIndex::from(0);
+        let other = PeerIndex::from(1);
+        for id in [peer, other] {
+            state.peers().sync_connected(id, false, false, true);
+        }
+        let context: Arc<dyn CKBProtocolContext + Sync> =
+            Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let hashes = packed::RelayTransactionHashes::default();
+        let message = packed::RelayMessageUnionReader::RelayTransactionHashes(hashes.as_reader());
+        let mut announce = async |id| relay.try_process(Arc::clone(&context), id, message).await;
+        for _ in 0..30 {
+            assert!(announce(peer).await.is_ok());
+        }
+        assert!(announce(other).await.is_ok());
+        // At 30 messages/s, one slot becomes available between 33 and 34 ms.
+        tokio::time::sleep(Duration::from_millis(33)).await;
+        assert_eq!(
+            announce(peer).await.code(),
+            crate::StatusCode::TooManyRequests
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(announce(peer).await.is_ok());
+        assert_eq!(
+            announce(peer).await.code(),
+            crate::StatusCode::TooManyRequests
+        );
+
+        assert!(relay.rate_limiter.is_empty());
+        assert_eq!(relay.simulation_limiter.as_ref().unwrap().len(), 2);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        relay.disconnected(context, peer).await;
+        assert!(relay.simulation_limiter.as_ref().unwrap().is_empty());
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}
+
+#[test]
 fn simulated_relay_sends_batches_in_peer_order() {
     let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db().build().unwrap();
     let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
