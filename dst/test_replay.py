@@ -51,6 +51,9 @@ class ReplayCommandTest(unittest.TestCase):
                 self.assertEqual(actions[i-1]["SyncCheckpoint"]["inflight"],
                                  [[2, 0, 2000], [3, 0, 2000]])
                 self.assertEqual(actions[i+1]["SyncCheckpoint"]["inflight"], [])
+                remaining = actions[i+1]["SyncCheckpoint"]["headers"]["peers"]
+                self.assertEqual([peer["peer"] for peer in remaining], [1])
+                self.assertEqual(remaining[0]["best_known"], 3)
                 self.assertEqual(actions[i+4]["SyncCheckpoint"]["inflight"],
                                  [[2, 1, 2030], [3, 1, 2030]])
                 again = Path(tmp) / "repeat.json"
@@ -68,6 +71,8 @@ class ReplayCommandTest(unittest.TestCase):
             # A time absent from the script proves the worker used the journal.
             actions[i]["Disconnected"]["at_ns"] -= 1_000_000
             actions[i+1]["SyncCheckpoint"]["at_ns"] -= 1_000_000
+            for entry in actions[i+1]["SyncCheckpoint"]["headers"]["getheaders"]:
+                entry[2] += 1
             failure = {"version": 1, "reason": "timeout",
                        "job": {"record": {"seed": 7, "scenario": scenario}}}
             artifact = Path(tmp) / "failure.json"
@@ -93,6 +98,19 @@ class ReplayCommandTest(unittest.TestCase):
             states = [a["SyncCheckpoint"] for a in case["actions"] if "SyncCheckpoint" in a]
             self.assertEqual(states[-1]["tip"], 3)
             self.assertEqual(states[-1]["inflight"], [])
+            self.assertEqual(case["version"], 5)
+            self.assertEqual(states[1]["headers"]["peers"][0]["phase"], "started")
+            cooldown = states[1]["headers"]["getheaders"][0]
+            self.assertEqual(cooldown[2], 15_000)
+            cooldown[2] -= 1
+            path.write_text(json.dumps(case), encoding="utf-8")
+            self.invoke(tmp, path, failure="expected SyncCheckpoint")
+            cooldown[2] += 1
+            case["version"] = 4
+            for state in states:
+                del state["headers"]
+            path.write_text(json.dumps(case), encoding="utf-8")
+            self.invoke(tmp, path)
             before, after = states[-4:-2]
             self.assertEqual(before["inflight"], [[3, 0, 2000]])
             self.assertEqual(after["inflight"], [[3, 0, 32001]])

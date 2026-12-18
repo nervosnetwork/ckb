@@ -89,9 +89,9 @@ python3 dst/replay.py /tmp/session.json
 python3 dst/replay.py sync/src/relayer/tests/fixtures/corpus
 ```
 
-The v3 Sync/Relay scenarios are `initial-link-hold`,
+The Sync/Relay scenarios are `initial-link-hold`,
 `disconnect-before-announcement` and `failed-send-retry`.
-The v4 Sync fixture checks exact GetHeaders and GetBlocks messages in three
+The Sync fixture checks exact GetHeaders and GetBlocks messages in three
 scenarios.
 
 - `sync-block-download` delivers all three blocks from one peer.
@@ -114,13 +114,20 @@ untagged files remain readable.
 
 | Kind | Input | What replay checks |
 | --- | --- | --- |
-| session | Fixed fixture, epoch and timed actions | Protocol outputs, deadlines, final state and v3/v4 checkpoints |
+| session | Fixed fixture, epoch and timed actions | Protocol outputs, deadlines, final state and versioned checkpoints |
 | relay | Peer and transaction events | Request ownership, retry timing and recovery |
 | sync | Session and message faults | Header progress, block retries and final tip |
 | mixed | Two link holds | Six milestones across two Tentacle processes |
 
 Only session cases contain the recorded protocol messages. Runner logs and
 worker progress files are diagnostic output and cannot be replayed.
+
+Version 5 adds per-peer header sync phases, suspension or tip deadlines,
+best known heights and chain timeouts to both fixtures. The GetHeaders
+cache records peer, locator hash and remaining cooldown in virtual
+milliseconds. A zero cooldown means an entry can be retried even if the LRU
+still contains it. Relay also records the queued transaction retry delay.
+Older sessions check the fields available in their format.
 
 ### Recording environment
 

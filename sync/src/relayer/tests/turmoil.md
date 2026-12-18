@@ -31,15 +31,18 @@ a missing connection, or a timer omitted during a recorded event-loop idle inter
 Focused negative tests also reject a modified hash in the Relay known marker, a
 modified failed-send payload, duplicate peer connections, non-monotonic event
 times, and traces truncated before the Relay known marker. These checks validate
-the replay oracle. The v1–v3 wire name `Accepted` means Relay marked the hash
+the replay oracle. The Relay wire name `Accepted` means Relay marked the hash
 known and removed its request. The asynchronous pool submission can still fail.
 The closed/full queue tests check that distinction. Two-node tests separately
 record `transaction-verified` after fetching the transaction with cycles from the pool.
-Version 3 recordings include a state checkpoint on each LoopReady marker.
+Version 3 and 5 Relay recordings include a state checkpoint on each LoopReady marker.
 Replay compares connected peer IDs, the active header sync count, best header
 height, in-flight block count, transaction queue membership and request owner,
 and whether the next send is set to fail. These are observations between
 callbacks. They do not cover intermediate states inside a handler.
+Version 5 also compares per-peer header state, GetHeaders cooldowns and the
+transaction retry delay. The block download fixture checks header state
+alongside each block checkpoint in version 5 and accepts version 4 without it.
 A missing checkpoint fails replay. Version 1 and 2 inputs remain readable.
 
 Version 2 records when the loop becomes ready to wait: callbacks and writes may

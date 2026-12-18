@@ -262,7 +262,7 @@ impl Tape {
 }
 
 pub(super) fn run(case: ReplayCase, mode: Mode) -> Result<ReplayCase, String> {
-    if case.version != 4
+    if !matches!(case.version, 4 | 5)
         || case.epoch_ms != REPLAY_EPOCH_MS
         || !case.sync_timers
         || !supports(&case.scenario)
@@ -402,6 +402,7 @@ pub(super) fn run(case: ReplayCase, mode: Mode) -> Result<ReplayCase, String> {
             assert_eq!(requests.total_inflight_count(), inflight.len());
             drop(requests);
             tape.event(ReplayAction::SyncCheckpoint {
+                headers: (tape.case.version == 5).then(|| HeaderSnapshot::capture(state)),
                 at_ns: replay_now_ns(),
                 tip: step.tip,
                 best_header: state.shared_best_header().number(),

@@ -157,7 +157,7 @@ fn replay_actions(case: ReplayCase, prefix: bool) -> Result<(), String> {
             )
             | ("multi-peer-sync-relay-v1", "failed-send-retry", false)
     );
-    if !matches!(case.version, 1..=3)
+    if !matches!(case.version, 1..=3 | 5)
         || case.epoch_ms != REPLAY_EPOCH_MS
         || !valid_fixture
         || case.actions.is_empty()
@@ -299,11 +299,15 @@ fn replay_actions(case: ReplayCase, prefix: bool) -> Result<(), String> {
                 }
                 match action {
                     ReplayAction::LoopReady { state, .. } if case.version >= 2 && !marked_known && !loop_ready => {
-                        if (case.version == 3) != state.is_some() {
+                        if (case.version >= 3) != state.is_some() {
                             return Err(std::io::Error::other(format!("{location}: invalid checkpoint for version {}", case.version)));
                         }
                         if let Some(expected) = state {
-                            let actual = SessionState::capture(relayer.shared(), &relay_context, &expected_hash);
+                            let mut actual = SessionState::capture(relayer.shared(), &relay_context, &expected_hash);
+                            if case.version < 5 {
+                                actual.headers = None;
+                                actual.tx_retry_in_ms = None;
+                            }
                             if actual != expected {
                                 return Err(std::io::Error::other(format!("{location}: state mismatch: expected {expected:?}, observed {actual:?}")));
                             }
@@ -914,8 +918,18 @@ fn session_case(seed: u64, scenario: String, actions: Vec<ReplayAction>) -> Repl
         name if blocks::supports(name) => (4, blocks::FIXTURE, true),
         _ => panic!("unknown replay scenario: {scenario}"),
     };
+    // Older failed recordings carry only the events, without a session version.
+    let legacy = actions.iter().any(|a| {
+        matches!(
+            a,
+            ReplayAction::LoopReady {
+                state: Some(SessionState { headers: None, .. }),
+                ..
+            } | ReplayAction::SyncCheckpoint { headers: None, .. }
+        )
+    });
     ReplayCase {
-        version,
+        version: if legacy { version } else { 5 },
         environment: Some(Environment::current().clone()),
         seed,
         epoch_ms: REPLAY_EPOCH_MS,
@@ -978,7 +992,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             }
             let original = read_session(&path);
             replay_session(original.clone());
-            assert_eq!(original.version, 3);
+            assert_eq!(original.version, 5);
             if seed == 7 && scenario == "failed-send-retry" {
                 let mut altered = original.clone();
                 let checkpoint = altered

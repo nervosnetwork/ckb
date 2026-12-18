@@ -23,7 +23,63 @@ const REPLAY_EPOCH_MS: u64 = 1_700_000_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct HeaderPeer {
+    peer: usize,
+    phase: String,
+    until_ms: Option<u64>,
+    best_known: Option<u64>,
+    chain_timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderSnapshot {
+    peers: Vec<HeaderPeer>,
+    // Peer, locator hash, remaining suppression time in virtual milliseconds.
+    getheaders: Vec<(usize, String, u64)>,
+}
+
+impl HeaderSnapshot {
+    fn capture(state: &crate::types::SyncState) -> Self {
+        let mut peers: Vec<_> = state
+            .peers()
+            .state
+            .iter()
+            .map(|entry| {
+                let (phase, until_ms) = entry.chain_sync.header_phase();
+                HeaderPeer {
+                    peer: entry.key().value(),
+                    phase: phase.into(),
+                    until_ms,
+                    best_known: entry.best_known_header.as_ref().map(|h| h.number()),
+                    chain_timeout_ms: entry.chain_sync.timeout,
+                }
+            })
+            .collect();
+        peers.sort_by_key(|p| p.peer);
+        let mut getheaders: Vec<_> = state
+            .getheaders_cooldowns()
+            .into_iter()
+            .map(|(id, hash, remaining)| {
+                (
+                    id.value(),
+                    format!("{hash:#x}"),
+                    remaining.as_millis() as u64,
+                )
+            })
+            .collect();
+        getheaders.sort_unstable();
+        Self { peers, getheaders }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    headers: Option<HeaderSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tx_retry_in_ms: Option<u64>,
     peers: Vec<usize>,
     syncing: usize,
     best_header: u64,
@@ -40,7 +96,7 @@ impl SessionState {
         hash: &packed::Byte32,
     ) -> Self {
         let state = shared.state();
-        let (queued, requested_from) = {
+        let (queued, requested_from, tx_retry_in_ms) = {
             let queue = state.unknown_tx_hashes();
             let priority = queue.get_priority(hash);
             (
@@ -48,9 +104,16 @@ impl SessionState {
                 priority
                     .and_then(|p| p.requesting_peer())
                     .map(|peer| peer.value()),
+                priority.map(|p| {
+                    p.next_request_at()
+                        .saturating_duration_since(tokio::time::Instant::now().into_std())
+                        .as_millis() as u64
+                }),
             )
         };
         Self {
+            headers: Some(HeaderSnapshot::capture(state)),
+            tx_retry_in_ms,
             peers: relay
                 .connected_peers()
                 .into_iter()
@@ -69,6 +132,8 @@ impl SessionState {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ReplayAction {
     SyncCheckpoint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<HeaderSnapshot>,
         at_ns: u64,
         tip: u64,
         best_header: u64,

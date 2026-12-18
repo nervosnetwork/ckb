@@ -77,6 +77,17 @@ pub struct ChainSyncState {
 }
 
 impl ChainSyncState {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn header_phase(&self) -> (&'static str, Option<u64>) {
+        match self.headers_sync_state {
+            HeadersSyncState::Initialized => ("initialized", None),
+            HeadersSyncState::SyncProtocolConnected => ("connected", None),
+            HeadersSyncState::Started => ("started", None),
+            HeadersSyncState::Suspend(until) => ("suspended", Some(until)),
+            HeadersSyncState::TipSynced(until) => ("tip_synced", Some(until)),
+        }
+    }
+
     fn can_start_sync(&self, now: u64) -> bool {
         match self.headers_sync_state {
             HeadersSyncState::Initialized => false,
@@ -1466,6 +1477,23 @@ impl SyncState {
     #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     pub(crate) fn simulation_clock_active(&self) -> bool {
         self.simulation_clock.load(Ordering::Relaxed)
+    }
+
+    // Inspect without changing the LRU order or nesting the cache and peer locks.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn getheaders_cooldowns(&self) -> Vec<(PeerIndex, Byte32, Duration)> {
+        let now = self.protocol_clock_now();
+        self.pending_get_headers
+            .read()
+            .iter()
+            .map(|((peer, hash), sent)| {
+                (
+                    *peer,
+                    hash.clone(),
+                    GET_HEADERS_TIMEOUT.saturating_sub(now.saturating_duration_since(*sent)),
+                )
+            })
+            .collect()
     }
 
     fn protocol_clock_now(&self) -> Instant {
