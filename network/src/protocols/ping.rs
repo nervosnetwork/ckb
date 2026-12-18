@@ -35,7 +35,7 @@ pub struct PingHandler {
     connected_session_ids: HashMap<SessionId, PingStatus>,
     network_state: Arc<NetworkState>,
     control_receiver: Receiver<()>,
-    start_time: Instant,
+    next_nonce: u32,
 }
 
 impl PingHandler {
@@ -45,7 +45,6 @@ impl PingHandler {
         network_state: Arc<NetworkState>,
     ) -> (PingHandler, Sender<()>) {
         let (control_sender, control_receiver) = channel(CONTROL_CHANNEL_BUFFER_SIZE);
-        let now = Instant::now();
         (
             PingHandler {
                 interval,
@@ -53,7 +52,7 @@ impl PingHandler {
                 connected_session_ids: Default::default(),
                 network_state,
                 control_receiver,
-                start_time: now,
+                next_nonce: 0,
             },
             control_sender,
         )
@@ -79,23 +78,11 @@ impl PingHandler {
     }
 
     async fn ping_peers(&mut self, context: &ProtocolContext) {
-        let now = Instant::now();
-        let send_nonce = nonce(&now, self.start_time);
-        let peers: HashSet<SessionId> = self
-            .connected_session_ids
-            .iter_mut()
-            .filter_map(|(session_id, ps)| {
-                if ps.processing {
-                    None
-                } else {
-                    ps.processing = true;
-                    ps.last_ping_sent_at = now;
-                    ps.nonce = send_nonce;
-                    Some(*session_id)
-                }
-            })
-            .collect();
-        if !peers.is_empty() {
+        if let Some((send_nonce, peers)) = prepare_ping_round(
+            &mut self.connected_session_ids,
+            &mut self.next_nonce,
+            Instant::now(),
+        ) {
             debug!("start ping peers: {:?}", peers);
             let ping_msg = PingMessage::build_ping(send_nonce);
             let proto_id = context.proto_id;
@@ -114,8 +101,29 @@ impl PingHandler {
     }
 }
 
-fn nonce(t: &Instant, start_time: Instant) -> u32 {
-    t.saturating_duration_since(start_time).as_secs() as u32
+fn prepare_ping_round(
+    sessions: &mut HashMap<SessionId, PingStatus>,
+    next_nonce: &mut u32,
+    now: Instant,
+) -> Option<(u32, HashSet<SessionId>)> {
+    let nonce = *next_nonce;
+    let peers: HashSet<_> = sessions
+        .iter_mut()
+        .filter_map(|(id, status)| {
+            if status.processing {
+                return None;
+            }
+            status.processing = true;
+            status.last_ping_sent_at = now;
+            status.nonce = nonce;
+            Some(*id)
+        })
+        .collect();
+    if peers.is_empty() {
+        return None;
+    }
+    *next_nonce = nonce.wrapping_add(1);
+    Some((nonce, peers))
 }
 
 /// PingStatus of a peer
@@ -129,9 +137,13 @@ struct PingStatus {
 }
 
 impl PingStatus {
-    /// A meaningless value, peer must send a pong has same nonce to respond a ping.
-    fn nonce(&self) -> u32 {
-        self.nonce
+    fn accept_pong(&mut self, nonce: u32) -> Option<Instant> {
+        if self.processing && self.nonce == nonce {
+            self.processing = false;
+            Some(self.last_ping_sent_at)
+        } else {
+            None
+        }
     }
 
     /// Time duration since we last send ping.
@@ -225,10 +237,8 @@ impl ServiceProtocol for PingHandler {
                     PingPayload::Pong(nonce) => {
                         // check pong
                         if let Some(status) = self.connected_session_ids.get_mut(&session.id)
-                            && (true, nonce) == (status.processing, status.nonce())
+                            && let Some(last_ping_sent_at) = status.accept_pong(nonce)
                         {
-                            status.processing = false;
-                            let last_ping_sent_at = status.last_ping_sent_at;
                             self.pong_received(session.id, last_ping_sent_at);
                             return;
                         }
@@ -340,5 +350,38 @@ impl PingMessage {
                 Some(PingPayload::Pong(nonce))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_rounds_at_the_same_instant_have_distinct_nonces() {
+        let now = Instant::now();
+        let peer = SessionId::new(1);
+        let mut sessions = HashMap::from([(
+            peer,
+            PingStatus {
+                processing: false,
+                last_ping_sent_at: now,
+                nonce: 0,
+            },
+        )]);
+        let mut next_nonce = u32::MAX;
+        let (first, peers) = prepare_ping_round(&mut sessions, &mut next_nonce, now).unwrap();
+        assert!(peers.contains(&peer));
+        assert!(prepare_ping_round(&mut sessions, &mut next_nonce, now).is_none());
+        assert_eq!(
+            sessions.get_mut(&peer).unwrap().accept_pong(first),
+            Some(now)
+        );
+        let (second, _) = prepare_ping_round(&mut sessions, &mut next_nonce, now).unwrap();
+        assert_eq!((first, second), (u32::MAX, 0));
+        let status = sessions.get_mut(&peer).unwrap();
+        assert_eq!(status.accept_pong(first), None);
+        assert_eq!(status.accept_pong(second), Some(now));
+        assert_eq!(status.accept_pong(second), None);
     }
 }
