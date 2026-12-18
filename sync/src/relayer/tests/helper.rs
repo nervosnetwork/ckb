@@ -135,13 +135,16 @@ pub(crate) fn dummy_network(shared: &Shared) -> NetworkController {
 }
 
 pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutPoint) {
-    build_chain_with_pool(tip, true)
+    let (chain, relayer, outpoint, ()) = build_chain_with_pool(tip, |pool, shared| {
+        pool.start(dummy_network(shared));
+    });
+    (chain, relayer, outpoint)
 }
 
-pub(crate) fn build_chain_with_pool(
+pub(crate) fn build_chain_with_pool<T>(
     tip: BlockNumber,
-    start_pool: bool,
-) -> (ChainServiceScope, Relayer, OutPoint) {
+    configure_pool: impl FnOnce(ckb_tx_pool::TxPoolServiceBuilder, &Shared) -> T,
+) -> (ChainServiceScope, Relayer, OutPoint, T) {
     let (always_success_cell, always_success_cell_data, always_success_script) =
         always_success_cell();
     let always_success_tx = TransactionBuilder::default()
@@ -177,12 +180,7 @@ pub(crate) fn build_chain_with_pool(
             .unwrap()
     };
 
-    let pool = pack.take_tx_pool_builder();
-    if start_pool {
-        pool.start(dummy_network(&shared));
-    } else {
-        drop(pool);
-    }
+    let pool = configure_pool(pack.take_tx_pool_builder(), &shared);
 
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
 
@@ -240,7 +238,7 @@ pub(crate) fn build_chain_with_pool(
         pack.take_relay_tx_receiver(),
     ));
     let relayer = Relayer::new(chain.chain_controller().clone(), sync_shared);
-    (chain, relayer, always_success_out_point)
+    (chain, relayer, always_success_out_point, pool)
 }
 
 pub fn inherit_cellbase(snapshot: &Snapshot, parent_number: BlockNumber) -> TransactionView {

@@ -119,7 +119,7 @@ pub(crate) enum Message {
     SubmitLocalTx(Request<TransactionView, SubmitTxResult>),
     RemoveLocalTx(Request<Byte32, bool>),
     TestAcceptTx(Request<TransactionView, TestAcceptTxResult>),
-    SubmitRemoteTx(Request<(TransactionView, Cycle, PeerIndex), ()>),
+    SubmitRemoteTx(AsyncRequest<(TransactionView, Cycle, PeerIndex), ()>),
     NotifyTxs(Notify<Vec<TransactionView>>),
     FreshProposalsFilter(AsyncRequest<Vec<ProposalShortId>, Vec<ProposalShortId>>),
     FetchTxs(AsyncRequest<HashSet<ProposalShortId>, HashMap<ProposalShortId, TransactionView>>),
@@ -281,7 +281,22 @@ impl TxPoolController {
         declared_cycles: Cycle,
         peer: PeerIndex,
     ) -> Result<(), AnyError> {
-        send_message!(self, SubmitRemoteTx, (tx, declared_cycles, peer))
+        self.try_enqueue_remote_tx(tx, declared_cycles, peer)?.await
+    }
+
+    /// Queue a remote transaction. The returned future waits for service acknowledgement.
+    pub fn try_enqueue_remote_tx(
+        &self,
+        tx: TransactionView,
+        declared_cycles: Cycle,
+        peer: PeerIndex,
+    ) -> Result<impl Future<Output = Result<(), AnyError>> + use<>, AnyError> {
+        let (responder, response) = tokio::sync::oneshot::channel();
+        let request = AsyncRequest::call((tx, declared_cycles, peer), responder);
+        self.sender
+            .try_send(Message::SubmitRemoteTx(request))
+            .map_err(|error| handle_try_send_error(error).1)?;
+        Ok(async move { response.await.map_err(Into::into) })
     }
 
     /// Receive txs from network, try to add txs to tx-pool
@@ -854,7 +869,7 @@ async fn process(mut service: TxPoolService, message: Message) {
                 error!("Responder sending test_accept_tx result failed {:?}", e);
             };
         }
-        Message::SubmitRemoteTx(Request {
+        Message::SubmitRemoteTx(AsyncRequest {
             responder,
             arguments: (tx, declared_cycles, peer),
         }) => {
