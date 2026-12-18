@@ -108,13 +108,25 @@ worker progress files are diagnostic output and cannot be replayed.
 
 ## Running scenarios
 
-Use `make test-dst-p2p-fast` for local protocol checks and
-`make test-dst-p2p-replay` for recorded cases and selected trace comparisons.
-Run `make test-dst-p2p-integration` for real services and Tentacle.
-`make test-dst-p2p-experimental` isolates the controlled block queue.
-The replay target still uses real services in some fixtures. Its comparisons
-apply only to recorded events. New Sync tests default to the fast group unless
-classified in the Makefile.
+Start with `make test-dst-p2p-replay`. It checks recorded Sync/Relay
+sessions, the regression corpus and the CLI across fresh processes. For a
+session output mismatch, use the zero-based action index to look up the event
+in `actions`. The diagnostic includes virtual time and the first differing
+payload byte when the bytes differ. Session checkpoints compare selected
+protocol state. Storage and background service scheduling remain outside
+the recording.
+
+Other targets exercise separate parts of the simulation.
+
+- `make test-dst-p2p-fast` checks local protocol behavior.
+- `make test-dst-p2p-traces` compares selected events from independent seeded
+  runs without feeding a recorded session back into the handlers.
+- `make test-dst-p2p-explore` generates new Sync and Relay schedules.
+- `make test-dst-p2p-integration` exercises real services and Tentacle.
+- `make test-dst-p2p-experimental` isolates the controlled block queue.
+
+New Sync simulation tests default to the fast group unless classified in
+the Makefile.
 
 Run `make test-dst-p2p` for the simulation clock and header-storage adapter
 checks, network protocol and peer-selection tests, Sync/Relay tests, the public

@@ -41,8 +41,10 @@ jobs:
           mkdir -p "$CKB_DST_FAILURE_DIR"
           git rev-parse HEAD > "$CKB_DST_FAILURE_DIR/revision.txt"
           rustc -Vv >> "$CKB_DST_FAILURE_DIR/revision.txt"
-      - name: Check protocol behavior and replay
-        run: make test-dst-p2p-fast test-dst-p2p-replay
+      - name: Replay P2P sessions and regression cases
+        run: make test-dst-p2p-replay
+      - name: Check protocol behavior and compare seeded traces
+        run: make test-dst-p2p-fast test-dst-p2p-traces
       - name: Check default Sync and Relay schedules
         run: make test-dst-p2p-explore
       - name: Check Tentacle and real services
