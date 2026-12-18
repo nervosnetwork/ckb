@@ -83,7 +83,7 @@ impl ckb_network::CKBProtocolHandler for FilterProbe {
             filters.filters().get(0).unwrap().to_entity(),
             self.expected.lock().unwrap().clone().expect("built filter")
         );
-        self.replies.fetch_add(1, Ordering::Relaxed);
+        self.replies.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -121,7 +121,7 @@ impl ckb_network::CKBProtocolHandler for LightClientProbe {
             state.last_header().header().to_entity().into_view().hash(),
             self.tip
         );
-        self.replies.fetch_add(1, Ordering::Relaxed);
+        self.replies.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -150,7 +150,7 @@ impl ckb_network::CKBProtocolHandler for ObservedTimeProtocol {
             "invalid time message"
         );
         self.inner.received(context, peer, data).await;
-        self.received.fetch_add(1, Ordering::Relaxed);
+        self.received.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -511,7 +511,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
             biased;
             _ = stopped.changed() => break,
             Some((addr, target)) = async { dial_receiver.as_mut().unwrap().recv().await }, if dial_receiver.is_some() => {
-                if dial_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                if dial_attempts.fetch_add(1, Ordering::AcqRel) == 0 {
                     // Model a failed connection before the outbound service retries.
                     state.simulation_dial_failed(&addr);
                     continue;
@@ -524,7 +524,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                 control.raw_session(socket, remote, RawSessionInfo::inbound(local)).await.map_err(std::io::Error::other)?;
                 incoming = None;
             }
-            _ = ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connected.load(Ordering::Relaxed) >= 4) => {
+            _ = ready.changed(), if leader && !submitted && transaction.is_some() && (!reconnect || connected.load(Ordering::Acquire) >= 4) => {
                 if delays.is_some() {
                     turmoil::hold("leader", "follower");
                     mixed_stage(format_args!("hold-relay"));
@@ -539,7 +539,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                 submitted = true;
             }
             _ = poll.tick() => {
-                if reconnect && !ping_timeout_reconnect && leader && !disconnect_requested && connected.load(Ordering::Relaxed) >= 2 {
+                if reconnect && !ping_timeout_reconnect && leader && !disconnect_requested && connected.load(Ordering::Acquire) >= 2 {
                     assert!(!*chain_ready.borrow(), "follower already synchronized before disconnect");
                     let peer = state.with_peer_registry(|registry| registry.peers().keys().next().copied());
                     if let Some(peer) = peer {
@@ -549,7 +549,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                 }
                 if reconnect && observed_connection && state.with_peer_registry(|registry| registry.peers().is_empty()) {
                     observed_connection = false;
-                    disconnected.fetch_or(if leader { 1 } else { 2 }, Ordering::Relaxed);
+                    disconnected.fetch_or(if leader { 1 } else { 2 }, Ordering::AcqRel);
                     if !leader && !reconnect_started && auto_dial.is_none() {
                         let socket = TcpStream::connect(("leader", 7891)).await?;
                         let remote = socketaddr_to_multiaddr(socket.peer_addr()?);
@@ -576,8 +576,8 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                             assert_ne!(session, previous, "reconnect must use a new session");
                         }
                         previous_session = Some(session);
-                        registered.fetch_or(if leader { 1 } else { 2 }, Ordering::Relaxed);
-                        connected.fetch_add(1, Ordering::Relaxed);
+                        registered.fetch_or(if leader { 1 } else { 2 }, Ordering::AcqRel);
+                        connected.fetch_add(1, Ordering::AcqRel);
                         observed_connection = true;
                     }
                 }
@@ -607,7 +607,7 @@ async fn run_node(socket: Option<TcpStream>, config: NodeConfig) -> std::io::Res
                     let ping_received = state.with_peer_registry(|registry| registry.peers().values().any(|peer| peer.ping_rtt.is_some()));
                     let discovered = advertised.as_ref().is_none_or(|addr| network_controller.addr_info(addr)
                         .is_some_and(|info| info.last_connected_at_ms == 0 && info.flags == (Flags::SYNC | Flags::DISCOVERY | Flags::RELAY).bits()));
-                    if discovered && transaction_received && ping_received && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && (!reconnect || connected.load(Ordering::Relaxed) >= 4) {
+                    if discovered && transaction_received && ping_received && time_messages.load(Ordering::Acquire) > 0 && light_replies.load(Ordering::Acquire) > 0 && filter_replies.load(Ordering::Acquire) > 0 && (!reconnect || connected.load(Ordering::Acquire) >= 4) {
                         if let Some(address) = &advertised {
                             let tx = transaction.as_ref().expect("mixed workload transaction");
                             mixed_stage(format_args!("received {:?} {address}", tx.hash()));
@@ -1023,9 +1023,9 @@ fn run_pair(
         let disconnected = Arc::clone(&disconnected);
         let registered = Arc::clone(&registered);
         sim.client("fault", async move {
-            while connected.load(Ordering::Relaxed) < 2
+            while connected.load(Ordering::Acquire) < 2
                 || (fault == LinkFault::PingTimeoutReconnect
-                    && registered.load(Ordering::Relaxed) != 3)
+                    && registered.load(Ordering::Acquire) != 3)
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1094,7 +1094,7 @@ fn run_pair(
             }
             if fault == LinkFault::PingTimeoutReconnect {
                 tokio::time::timeout(Duration::from_secs(12), async {
-                    while disconnected.load(Ordering::Relaxed) != 3 {
+                    while disconnected.load(Ordering::Acquire) != 3 {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
@@ -1218,7 +1218,7 @@ fn run_pair(
         "follower did not synchronize and accept the transaction"
     );
     assert_eq!(
-        connected.load(Ordering::Relaxed),
+        connected.load(Ordering::Acquire),
         if matches!(
             fault,
             LinkFault::Reconnect | LinkFault::AutoReconnect | LinkFault::PingTimeoutReconnect
@@ -1233,7 +1233,7 @@ fn run_pair(
         LinkFault::AutoReconnect | LinkFault::PingTimeoutReconnect
     ) {
         assert!(
-            dial_attempts.load(Ordering::Relaxed) >= 3,
+            dial_attempts.load(Ordering::Acquire) >= 3,
             "expected a failed dial, successful dial and reconnect"
         );
     }

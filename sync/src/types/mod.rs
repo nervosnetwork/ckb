@@ -1471,12 +1471,12 @@ impl SyncState {
             self.pending_get_headers.read().is_empty(),
             "set simulation clock before requesting headers"
         );
-        self.simulation_clock.store(true, Ordering::Relaxed);
+        self.simulation_clock.store(true, Ordering::Release);
     }
 
     #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     pub(crate) fn simulation_clock_active(&self) -> bool {
-        self.simulation_clock.load(Ordering::Relaxed)
+        self.simulation_clock.load(Ordering::Acquire)
     }
 
     // Inspect without changing the LRU order or nesting the cache and peer locks.
@@ -1498,7 +1498,7 @@ impl SyncState {
 
     fn protocol_clock_now(&self) -> Instant {
         #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
-        if self.simulation_clock.load(Ordering::Relaxed) {
+        if self.simulation_clock.load(Ordering::Acquire) {
             return tokio::time::Instant::now().into_std();
         }
         Instant::now()

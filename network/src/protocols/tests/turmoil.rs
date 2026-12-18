@@ -118,7 +118,7 @@ impl CKBProtocolHandler for Probe {
             .async_send_message_to(peer, Bytes::from_static(b"hello"))
             .await
             .unwrap();
-        self.connected.fetch_add(1, Ordering::Relaxed);
+        self.connected.fetch_add(1, Ordering::AcqRel);
         *self.peer.lock().unwrap() = Some(peer);
         self.events.send("connected").unwrap();
     }
@@ -128,7 +128,7 @@ impl CKBProtocolHandler for Probe {
         _context: Arc<dyn CKBProtocolContext + Sync>,
         _peer: PeerIndex,
     ) {
-        self.disconnected.fetch_add(1, Ordering::Relaxed);
+        self.disconnected.fetch_add(1, Ordering::AcqRel);
         let _ = self.events.send("disconnected");
     }
 
@@ -656,7 +656,7 @@ fn run_simulation(seed: u64, hold_link: bool) -> (Vec<(&'static str, &'static st
         sim.client("fault", async move {
             turmoil::hold("listener", "dialer");
             tokio::time::sleep(Duration::from_secs(2)).await;
-            assert_eq!(observed.load(Ordering::Relaxed), 0);
+            assert_eq!(observed.load(Ordering::Acquire), 0);
             turmoil::release("listener", "dialer");
             Ok(())
         });
@@ -697,8 +697,8 @@ fn run_simulation(seed: u64, hold_link: bool) -> (Vec<(&'static str, &'static st
     .unwrap();
     #[cfg(not(feature = "simulation"))]
     sim.run().unwrap();
-    assert_eq!(connected.load(Ordering::Relaxed), 2);
-    assert_eq!(disconnected.load(Ordering::Relaxed), 2);
+    assert_eq!(connected.load(Ordering::Acquire), 2);
+    assert_eq!(disconnected.load(Ordering::Acquire), 2);
     let events = trace.lock().unwrap().clone();
     let written = written.lock().unwrap();
     assert!(!written.is_empty(), "dialer wrote no network data");
@@ -1071,7 +1071,7 @@ async fn check_incomplete_peer(
         .await
         .map_err(std::io::Error::other)?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while connected.load(Ordering::Relaxed) == 0 {
+        while connected.load(Ordering::Acquire) == 0 {
             receiver.recv().await.expect("protocol event channel");
         }
     })
@@ -1080,12 +1080,12 @@ async fn check_incomplete_peer(
     barrier.wait().await;
     tokio::time::sleep(Duration::from_secs(15)).await;
     assert_eq!(
-        disconnected.load(Ordering::Relaxed),
+        disconnected.load(Ordering::Acquire),
         0,
         "checker disconnected prematurely"
     );
     tokio::time::timeout(Duration::from_secs(25), async {
-        while disconnected.load(Ordering::Relaxed) == 0 {
+        while disconnected.load(Ordering::Acquire) == 0 {
             receiver.recv().await.expect("protocol event channel");
         }
     })
@@ -1562,12 +1562,12 @@ impl p2p::traits::ServiceProtocol for ObservedFeeler {
 
     async fn connected(&mut self, context: p2p::context::ProtocolContextMutRef<'_>, version: &str) {
         self.inner.connected(context, version).await;
-        self.connected.fetch_add(1, Ordering::Relaxed);
+        self.connected.fetch_add(1, Ordering::AcqRel);
     }
 
     async fn disconnected(&mut self, context: p2p::context::ProtocolContextMutRef<'_>) {
         self.inner.disconnected(context).await;
-        self.disconnected.fetch_add(1, Ordering::Relaxed);
+        self.disconnected.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1744,8 +1744,8 @@ fn feeler_connection_updates_store_and_cleans_up_over_turmoil() {
                 if refreshed
                     && cleaned
                     && second.can_dial(&address)
-                    && connected.load(Ordering::Relaxed) == 1
-                    && disconnected.load(Ordering::Relaxed) == 1
+                    && connected.load(Ordering::Acquire) == 1
+                    && disconnected.load(Ordering::Acquire) == 1
                 {
                     break;
                 }

@@ -1062,7 +1062,7 @@ impl ckb_network::CKBProtocolHandler for TimeObserver {
             "invalid time message"
         );
         self.protocol.received(context, peer, data).await;
-        self.received.fetch_add(1, Ordering::Relaxed);
+        self.received.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1117,7 +1117,7 @@ impl ckb_network::CKBProtocolHandler for FilterProbe {
             filters.filters().get(0).unwrap().to_entity(),
             self.expected.lock().unwrap().clone().expect("built filter")
         );
-        self.replies.fetch_add(1, Ordering::Relaxed);
+        self.replies.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1154,7 +1154,7 @@ impl ckb_network::CKBProtocolHandler for LightClientProbe {
             self.known_tips.lock().unwrap().contains(&tip),
             "unexpected light client tip {tip}"
         );
-        self.replies.fetch_add(1, Ordering::Relaxed);
+        self.replies.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1679,11 +1679,11 @@ async fn node(config: NodeConfig) -> Result<()> {
                 if discovered_probe {
                     discovered_feeler.store(true, Ordering::Release);
                 }
-                if block_primary.load(Ordering::Relaxed) && ckb_network::extract_peer_id(&addr).as_ref() == Some(&primary_peer) {
+                if block_primary.load(Ordering::Acquire) && ckb_network::extract_peer_id(&addr).as_ref() == Some(&primary_peer) {
                     state.simulation_dial_failed(&addr);
                     continue;
                 }
-                if fail_first_dial && !dial_failed.swap(true, Ordering::Relaxed) {
+                if fail_first_dial && !dial_failed.swap(true, Ordering::AcqRel) {
                     state.simulation_dial_failed(&addr);
                     continue;
                 }
@@ -1693,7 +1693,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     discovered_failure.store(true, Ordering::Release);
                 }
             }
-            _ = chain_ready.changed(), if leader && !submitted && subscription_ready.load(Ordering::Acquire) && transaction.is_some() && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) => {
+            _ = chain_ready.changed(), if leader && !submitted && subscription_ready.load(Ordering::Acquire) && transaction.is_some() && fault_done.load(Ordering::Acquire) && (!reconnect || connections.load(Ordering::Acquire) >= 4) => {
                 if protocol_trace.is_some() { record_trace(&protocol_trace, format!("node={node_key} follower-ready-observed")); }
                 let tx = transaction.as_ref().expect("relay transaction");
                 if reject_first {
@@ -1770,7 +1770,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                     (peer.identify_info.is_some() && peer.protocols.contains_key(&SupportProtocols::Sync.protocol_id()) && peer.protocols.contains_key(&SupportProtocols::RelayV3.protocol_id())).then_some(*id)
                 }));
                 if peer != last_peer {
-                    if peer.is_some() { connections.fetch_add(1, Ordering::Relaxed); }
+                    if peer.is_some() { connections.fetch_add(1, Ordering::AcqRel); }
                     last_peer = peer;
                 }
                 let tip = shared.active_chain().tip_header().hash();
@@ -1797,7 +1797,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                         let expected: ckb_types::H256 = tip.unpack();
                         indexer_tip(&rpc).await? == Some(expected)
                     } else { indexer_dir.is_none() };
-                    if tx_complete && mining_complete && indexer_complete && subscription_verified.load(Ordering::Acquire) && http_verified.load(Ordering::Acquire) && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Relaxed) > 0 && light_replies.load(Ordering::Relaxed) > 0 && filter_replies.load(Ordering::Relaxed) > 0 && fault_done.load(Ordering::Relaxed) && (!reconnect || connections.load(Ordering::Relaxed) >= 4) {
+                    if tx_complete && mining_complete && indexer_complete && subscription_verified.load(Ordering::Acquire) && http_verified.load(Ordering::Acquire) && proposal_verified.load(Ordering::Acquire) && time_messages.load(Ordering::Acquire) > 0 && light_replies.load(Ordering::Acquire) > 0 && filter_replies.load(Ordering::Acquire) > 0 && fault_done.load(Ordering::Acquire) && (!reconnect || connections.load(Ordering::Acquire) >= 4) {
                         ensure!(state.with_peer_registry(|peers| peers.peers().values().any(|peer| peer.identify_info.is_some())), "follower completed without an identified peer");
                         if let Some(backup) = &discovered_peer {
                             ensure!(state.with_peer_registry(|peers| {
@@ -2748,7 +2748,7 @@ fn main() -> Result<()> {
         let fault_done = Arc::clone(&fault_done);
         let leader_network = Arc::clone(&leader_network);
         sim.client("fault", async move {
-            while connections.load(Ordering::Relaxed) < 2 {
+            while connections.load(Ordering::Acquire) < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let (state, control) = leader_network
@@ -2805,7 +2805,7 @@ fn main() -> Result<()> {
         let connections = Arc::clone(&connections);
         let fault_done = Arc::clone(&fault_done);
         sim.client("fault", async move {
-            while connections.load(Ordering::Relaxed) < 2 {
+            while connections.load(Ordering::Acquire) < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             turmoil::hold("leader", "follower");
@@ -2815,7 +2815,7 @@ fn main() -> Result<()> {
                 "workload completed while link was held"
             );
             turmoil::release("leader", "follower");
-            fault_done.store(true, Ordering::Relaxed);
+            fault_done.store(true, Ordering::Release);
             Ok(())
         });
     }
@@ -2867,7 +2867,7 @@ fn main() -> Result<()> {
                 "block request was not retried"
             );
             turmoil::release("leader", "follower");
-            fault_done.store(true, Ordering::Relaxed);
+            fault_done.store(true, Ordering::Release);
             Ok(())
         });
     }
@@ -2940,7 +2940,7 @@ fn main() -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
-            block_primary.store(true, Ordering::Relaxed);
+            block_primary.store(true, Ordering::Release);
             let (state, control) = leader_network
                 .lock()
                 .unwrap()
@@ -3014,7 +3014,7 @@ fn main() -> Result<()> {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            fault_done.store(true, Ordering::Relaxed);
+            fault_done.store(true, Ordering::Release);
             Ok(())
         });
     }
@@ -3187,7 +3187,7 @@ fn main() -> Result<()> {
     ensure!(*observer.borrow(), "follower did not reach the target tip");
     if fault == "dial-failure" {
         ensure!(
-            dial_failed.load(Ordering::Relaxed),
+            dial_failed.load(Ordering::Acquire),
             "dial failure was not injected"
         );
     }

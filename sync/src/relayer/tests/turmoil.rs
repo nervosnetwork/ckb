@@ -1814,10 +1814,10 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         packed::SyncMessageUnionReader::GetBlocks(request) => {
                             if let Some(hash) = dropped_hash.lock().unwrap().as_ref()
                                 && request.block_hashes().iter().any(|item| item.to_entity() == *hash) {
-                                block_requests.fetch_add(1, Ordering::Relaxed);
+                                block_requests.fetch_add(1, Ordering::AcqRel);
                             }
                         }
-                        packed::SyncMessageUnionReader::SendBlock(block) if drop_block && !dropped.swap(true, Ordering::Relaxed) => {
+                        packed::SyncMessageUnionReader::SendBlock(block) if drop_block && !dropped.swap(true, Ordering::AcqRel) => {
                             *dropped_hash.lock().unwrap() = Some(block.block().calc_header_hash());
                             record(&|| format!("fault drop-block hash={}", block.block().calc_header_hash()));
                             continue;
@@ -1833,8 +1833,8 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                         packed::RelayMessageUnionReader::RelayTransactions(_) => 4,
                         _ => 0,
                     };
-                    relay_messages.fetch_or(bit, Ordering::Relaxed);
-                    if drop_relay_request && bit == 2 && !dropped.swap(true, Ordering::Relaxed) {
+                    relay_messages.fetch_or(bit, Ordering::AcqRel);
+                    if drop_relay_request && bit == 2 && !dropped.swap(true, Ordering::AcqRel) {
                         record(&|| "fault drop-get-relay-transactions".into());
                         continue;
                     }
@@ -1923,7 +1923,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
             "unprocessed controlled blocks"
         );
     }
-    disconnected.store(true, Ordering::Relaxed);
+    disconnected.store(true, Ordering::Release);
     result
 }
 
@@ -2084,7 +2084,7 @@ fn simulated_node_cleans_up_after_invalid_protocol() {
     drop(sim);
     drop(scope.lock().unwrap().take());
     result.unwrap();
-    assert!(disconnected.load(Ordering::Relaxed));
+    assert!(disconnected.load(Ordering::Acquire));
 }
 
 #[test]
@@ -2672,18 +2672,18 @@ fn run_seeded_two_nodes(
     drop(leader_scope.lock().unwrap().take());
     drop(follower_scope.lock().unwrap().take());
     result.unwrap();
-    assert!(leader_disconnected.load(Ordering::Relaxed));
-    assert!(follower_disconnected.load(Ordering::Relaxed));
+    assert!(leader_disconnected.load(Ordering::Acquire));
+    assert!(follower_disconnected.load(Ordering::Acquire));
     if relay_tx && !drop_request {
         assert_eq!(
-            relay_messages.load(Ordering::Relaxed) & 7,
+            relay_messages.load(Ordering::Acquire) & 7,
             7,
             "missing Relay transaction exchange"
         );
     }
     if drop_request {
         assert!(
-            dropped.load(Ordering::Relaxed),
+            dropped.load(Ordering::Acquire),
             "transaction request was not dropped"
         );
     }
@@ -2899,18 +2899,18 @@ fn run_two_nodes(drop_block: bool, relay_tx: bool, hold_link: bool, persist: boo
         *observer.borrow(),
         "follower did not verify the advertised blocks"
     );
-    assert!(leader_disconnected.load(Ordering::Relaxed));
-    assert!(follower_disconnected.load(Ordering::Relaxed));
+    assert!(leader_disconnected.load(Ordering::Acquire));
+    assert!(follower_disconnected.load(Ordering::Acquire));
     if drop_block {
-        assert!(dropped.load(Ordering::Relaxed));
+        assert!(dropped.load(Ordering::Acquire));
         assert!(
-            block_requests.load(Ordering::Relaxed) >= 1,
+            block_requests.load(Ordering::Acquire) >= 1,
             "missing block was not requested again"
         );
     }
     if relay_tx {
         assert_eq!(
-            relay_messages.load(Ordering::Relaxed) & 7,
+            relay_messages.load(Ordering::Acquire) & 7,
             7,
             "missing Relay transaction exchange"
         );
