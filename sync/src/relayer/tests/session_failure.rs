@@ -200,6 +200,29 @@ impl Failure {
         self.compare(&self.reproduce(&env::temp_dir(), false)?)
     }
 
+    fn promote(&self, output: &Path) {
+        assert!(!self.actions.is_empty(), "missing failure journal");
+        let case = match &self.job {
+            Job::Record { .. } => {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("session.json");
+                self.job.clone().check(Some(&path));
+                read_session(&path)
+            }
+            Job::Replay(case) => case.clone(),
+            Job::Prefix(_) => panic!("cannot promote a partial session"),
+        };
+        assert!(
+            case.actions.starts_with(&self.actions),
+            "session diverged from the failure journal"
+        );
+        // Normal replay enforces completion, including disconnect and queue checks.
+        for _ in 0..2 {
+            replay_session(case.clone());
+        }
+        explore::ReplayInput::Session(case).write(output);
+    }
+
     fn minimize(&self) -> Result<Self, String> {
         self.verify()?;
         let (last, rest) = self.actions.split_last().ok_or("empty failure journal")?;
@@ -298,6 +321,10 @@ pub(super) fn dispatch() -> bool {
     } else if let Some(path) = env::var_os(REPRODUCE) {
         let failure: Failure = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(failure.version, 1, "unsupported failure format");
+        if let Some(output) = env::var_os("CKB_DST_PROMOTE") {
+            failure.promote(Path::new(&output));
+            return true;
+        }
         if let Some(output) = env::var_os("CKB_DST_MINIMIZE") {
             let reduced = failure.minimize().unwrap_or_else(|e| panic!("{e}"));
             fs::write(output, serde_json::to_vec_pretty(&reduced).unwrap()).unwrap();

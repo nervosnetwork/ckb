@@ -34,6 +34,8 @@ def main():
                       help="check a saved session failure in a fresh worker")
     mode.add_argument("--rerun", action="store_true",
                       help="repeat the original failed job, including the recording script")
+    mode.add_argument("--promote", type=Path, metavar="OUTPUT.json",
+                      help="verify and export a fixed session to a regression corpus")
     mode.add_argument("--minimize", type=Path, metavar="OUTPUT",
                       help="save a smaller, independently verified failure")
     mode.add_argument("--record", choices=["initial-link-hold",
@@ -47,11 +49,18 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        if args.reproduce or args.rerun or args.minimize:
+        if args.reproduce or args.rerun or args.minimize or args.promote:
             if path.is_dir():
                 path = path / "failure.json"
             if not path.is_file():
                 parser.error(f"missing session failure: {path}")
+            if args.promote:
+                if args.promote.suffix != ".json":
+                    parser.error("corpus cases must use a .json extension")
+                publish(parser, args.promote.absolute(), "CKB_DST_PROMOTE",
+                        CKB_DST_REPRODUCE=str(path))
+                print(f"Verified regression case {args.promote}")
+                return
             if args.minimize:
                 publish(parser, args.minimize.absolute(), "CKB_DST_MINIMIZE",
                         CKB_DST_REPRODUCE=str(path))

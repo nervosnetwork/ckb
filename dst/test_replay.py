@@ -106,6 +106,31 @@ class ReplayCommandTest(unittest.TestCase):
             path.write_text(json.dumps(case), encoding="utf-8")
             self.invoke(tmp, path, failure="first differing byte 0")
 
+    def test_promote_fixed_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus"
+            corpus.mkdir()
+            original = Path(tmp) / "recording.json"
+            scenario = "disconnect-before-announcement"
+            self.invoke(tmp, original, "--record", scenario)
+            case = json.loads(original.read_bytes())
+            del case["kind"]
+            failure = {"version": 1, "reason": "timeout", "actions": case["actions"][:3]}
+            artifact = Path(tmp) / "failure.json"
+            for mode, job in (("record", {"seed": 7, "scenario": scenario}), ("replay", case)):
+                failure["job"] = {mode: job}
+                artifact.write_text(json.dumps(failure), encoding="utf-8")
+                path = corpus / f"{mode}.json"
+                self.invoke(tmp, artifact, "--promote", path)
+                self.assertEqual(json.loads(path.read_bytes()), {"kind": "session", **case})
+            self.invoke(tmp, corpus)
+            failure = json.loads(artifact.read_bytes())
+            failure["actions"][0]["Connected"]["peer"] = 100
+            artifact.write_text(json.dumps(failure), encoding="utf-8")
+            rejected = corpus / "drift.json"
+            self.invoke(tmp, artifact, "--promote", rejected, failure="session diverged")
+            self.assertFalse(rejected.exists())
+
     def test_minimize_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "input.json"
@@ -114,6 +139,9 @@ class ReplayCommandTest(unittest.TestCase):
             path.write_text(json.dumps(case), encoding="utf-8")
             self.invoke(tmp, path, failure="invalid replay action order")
             artifact, = Path(tmp).glob("failures/session-*/failure.json")
+            rejected = Path(tmp) / "still-failing.json"
+            self.invoke(tmp, artifact, "--promote", rejected, failure="invalid replay action order")
+            self.assertFalse(rejected.exists())
             original = artifact.read_bytes()
             reduced = Path(tmp) / "short.json"
             self.invoke(tmp, artifact, "--minimize", reduced)

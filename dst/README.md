@@ -178,6 +178,22 @@ This bounds the work without guaranteeing a globally minimal example.
 A reduced failure can be incomplete. Keep the original session for regression
 testing after a fix.
 
+### Promote a fixed session to the regression corpus
+
+After fixing a failure, use the original artifact and choose a descriptive
+filename under the checked-in corpus.
+
+```sh
+python3 dst/replay.py failure.json --promote sync/src/relayer/tests/fixtures/corpus/peer-recovery.json
+```
+
+A failed recording is first recorded again with the original scenario and
+seed. A failed replay already contains its input. The complete session must
+start with the saved journal and pass two fresh replays before publication.
+The output is a normal tagged case picked up by `make test-dst-p2p-replay`.
+If a fix intentionally changes earlier outputs, review the changed behavior
+and record a new fixture separately.
+
 ## Running scenarios
 
 Start with `make test-dst-p2p-replay`. It checks recorded Sync/Relay
