@@ -713,22 +713,17 @@ fn test_max_ancestors_evicts_stale_parent_descendant() {
 
     pool.add_proposed(TxEntry::new(
         dummy_resolve(tx1, |_| None),
-        MOCK_CYCLES,
+        1000,
         MOCK_FEE,
-        MOCK_SIZE,
+        100,
     ))
     .unwrap();
-    pool.add_proposed(TxEntry::dummy_resolve(
-        tx2,
-        MOCK_CYCLES,
-        MOCK_FEE,
-        MOCK_SIZE,
-    ))
-    .unwrap();
+    pool.add_proposed(TxEntry::dummy_resolve(tx2, 2000, MOCK_FEE, 200))
+        .unwrap();
 
     let (inserted, evicted) = pool
         .add_entry(
-            TxEntry::dummy_resolve(tx3, MOCK_CYCLES, MOCK_FEE, MOCK_SIZE),
+            TxEntry::dummy_resolve(tx3, 3000, MOCK_FEE, 300),
             Status::Proposed,
         )
         .unwrap();
@@ -745,6 +740,7 @@ fn test_max_ancestors_evicts_stale_parent_descendant() {
     assert!(pool.get(&tx2_id).is_none());
     assert!(pool.get(&tx3_id).is_some());
     assert!(pool.calc_ancestors(&tx3_id).is_empty());
+    assert_eq!((pool.total_tx_size, pool.total_tx_cycles), (300, 3000));
 }
 
 #[test]
