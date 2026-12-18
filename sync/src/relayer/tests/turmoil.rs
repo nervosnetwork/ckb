@@ -66,7 +66,7 @@ impl SessionState {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ReplayAction {
     LoopReady {
         at_ns: u64,
@@ -189,6 +189,7 @@ fn record_replay_action(
         let action = action();
         progress(|| serde_json::to_string(&action).unwrap());
         script.lock().unwrap().push(action);
+        replay::failure::probe_after_record();
     }
 }
 

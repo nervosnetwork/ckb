@@ -10,6 +10,8 @@ import tempfile
 def invoke(test, **settings):
     root = Path(__file__).resolve().parents[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith("CKB_DST_") or k == "CKB_DST_FAILURE_DIR"}
+    if "CKB_DST_FAILURE_DIR" in env:
+        env["CKB_DST_FAILURE_DIR"] = str(Path(env["CKB_DST_FAILURE_DIR"]).absolute())
     env.update(settings)
     name = f"relayer::tests::turmoil::{test}"
     result = subprocess.run(
@@ -27,7 +29,10 @@ def invoke(test, **settings):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="case file or corpus directory")
-    parser.add_argument("--record", choices=["initial-link-hold",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reproduce", action="store_true",
+                      help="check a saved session failure in a fresh worker")
+    mode.add_argument("--record", choices=["initial-link-hold",
                         "disconnect-before-announcement", "failed-send-retry"])
     parser.add_argument("--seed", type=int, help="recording seed (default 7)")
     args = parser.parse_args()
@@ -37,7 +42,15 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        invoke("explore::replay_regression_corpus", CKB_DST_REPLAY_ONLY=str(path))
+        if args.reproduce:
+            if path.is_dir():
+                path = path / "failure.json"
+            if not path.is_file():
+                parser.error(f"missing session failure: {path}")
+            invoke("replay::recorded_sync_relay_session_replays_in_new_process",
+                   CKB_DST_REPRODUCE=str(path))
+        else:
+            invoke("explore::replay_regression_corpus", CKB_DST_REPLAY_ONLY=str(path))
         return
     seed = 7 if args.seed is None else args.seed
     if not 0 <= seed < 2**64:

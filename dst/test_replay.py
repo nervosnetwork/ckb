@@ -1,6 +1,7 @@
 """Exercise the public P2P replay command across fresh processes."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,9 +15,14 @@ FIXTURES = DRIVER.parents[1] / "sync/src/relayer/tests/fixtures"
 
 class ReplayCommandTest(unittest.TestCase):
     def invoke(self, cwd, *args, failure=None):
+        env = os.environ.copy()
+        # Send unexpected failures to the CI artifact directory.
+        if failure is not None or "CKB_DST_FAILURE_DIR" not in env:
+            env["CKB_DST_FAILURE_DIR"] = str(Path(cwd) / "failures")
         result = subprocess.run(
             [sys.executable, DRIVER, *args],
-            cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            cwd=cwd, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         if failure is None:
             self.assertEqual(result.returncode, 0, result.stdout)
@@ -50,11 +56,30 @@ class ReplayCommandTest(unittest.TestCase):
                 if "Outgoing" in event
             )
             message["bytes"][-1] ^= 1
+            self.assertFalse(list(Path(tmp).glob("failures/session-*")))
             second.write_text(json.dumps(case), encoding="utf-8")
             output = self.invoke(
                 tmp, corpus, failure=f"scenario={scenario} seed=19 action {index} at "
             )
             self.assertIn(f"first differing byte {len(message['bytes']) - 1}:", output)
+
+            artifact, = Path(tmp).glob("failures/session-*/failure.json")
+            failure = json.loads(artifact.read_bytes())
+            self.assertEqual(failure["actions"], case["actions"][:index + 1])
+            second.unlink()
+            self.assertIn("matching failure", self.invoke(tmp, artifact, "--reproduce"))
+            panic = failure["reason"]["panic"]
+            message = panic["message"]
+            panic["message"] = "different panic"
+            artifact.write_text(json.dumps(failure), encoding="utf-8")
+            self.invoke(tmp, artifact, "--reproduce", failure="different failure: expected Panic")
+            panic["message"] = message
+            failure["actions"].pop()
+            artifact.write_text(json.dumps(failure), encoding="utf-8")
+            self.invoke(tmp, artifact.parent, "--reproduce", failure="first divergent action")
+            failure["job"]["replay"]["actions"][index]["Outgoing"]["bytes"][-1] ^= 1
+            artifact.write_text(json.dumps(failure), encoding="utf-8")
+            self.invoke(tmp, artifact, "--reproduce", failure="not reproduced: session completed")
 
 
 if __name__ == "__main__":

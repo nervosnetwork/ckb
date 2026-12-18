@@ -1,0 +1,313 @@
+//! The parent owns the input and progress log even when the worker is killed.
+use super::*;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+const WORKER: &str = "CKB_DST_SESSION_WORKER";
+const REPRODUCE: &str = "CKB_DST_REPRODUCE";
+const TEST: &str =
+    "relayer::tests::turmoil::replay::recorded_sync_relay_session_replays_in_new_process";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Job {
+    Record { seed: u64, scenario: String },
+    Replay(ReplayCase),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Reason {
+    Timeout,
+    Panic { site: String, message: String },
+    WorkerExit,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Failure {
+    version: u8,
+    job: Job,
+    reason: Reason,
+    actions: Vec<ReplayAction>,
+}
+
+struct Run {
+    dir: tempfile::TempDir,
+    output: Output,
+    timed_out: bool,
+}
+
+impl Run {
+    fn reason(&self) -> Reason {
+        if self.timed_out {
+            return Reason::Timeout;
+        }
+        let text = String::from_utf8_lossy(&self.output.stderr);
+        let mut lines = text.lines();
+        if let Some(site) = lines.find_map(|s| s.split_once(" panicked at ").map(|(_, site)| site))
+            && let Some(message) = lines.next()
+            && !message.is_empty()
+        {
+            return Reason::Panic {
+                site: site.into(),
+                message: message.into(),
+            };
+        }
+        Reason::WorkerExit
+    }
+
+    fn actions(dir: &Path) -> Vec<ReplayAction> {
+        let bytes = fs::read(dir.join("worker.log")).unwrap();
+        // A killed writer can leave a partial last line. Keep the raw log too.
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| line.ends_with(b"\n") && line.starts_with(b"{"))
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect()
+    }
+
+    fn save(self, job: Job) -> PathBuf {
+        let reason = self.reason();
+        let dir = self.dir.keep();
+        let failure = Failure {
+            version: 1,
+            job,
+            reason,
+            actions: Self::actions(&dir),
+        };
+        let path = dir.join("failure.json");
+        fs::write(&path, serde_json::to_vec_pretty(&failure).unwrap()).unwrap();
+        path
+    }
+}
+
+impl Job {
+    fn run(&self, root: &Path, probe: Option<&str>) -> Run {
+        fs::create_dir_all(root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("session-")
+            .tempdir_in(root)
+            .unwrap();
+        let path = dir.path();
+        fs::write(path.join("job.json"), serde_json::to_vec(self).unwrap()).unwrap();
+        let log = path.join("worker.log");
+        fs::File::create(&log).unwrap();
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args(["--exact", TEST, "--nocapture", "--color", "never"])
+            .env(WORKER, path)
+            .env(JOURNAL, &log)
+            .env_remove("CKB_DST_SESSION_PROBE")
+            .stdout(Stdio::from(
+                fs::File::create(path.join("stdout.log")).unwrap(),
+            ))
+            .stderr(Stdio::from(
+                fs::File::create(path.join("stderr.log")).unwrap(),
+            ));
+        if let Some(mode) = probe {
+            cmd.env("CKB_DST_SESSION_PROBE", mode);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut timed_out = false;
+        while child.try_wait().unwrap().is_none() {
+            let now = std::time::Instant::now();
+            // Exercise the real deadline branch without sleeping 30s per probe.
+            if probe == Some("hang") && path.join("blocked").exists() {
+                deadline = deadline.min(now + Duration::from_millis(100));
+            }
+            if now >= deadline {
+                child.kill().unwrap();
+                timed_out = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = Output {
+            status: child.wait().unwrap(),
+            stdout: fs::read(path.join("stdout.log")).unwrap(),
+            stderr: fs::read(path.join("stderr.log")).unwrap(),
+        };
+        if output.status.success() {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+                "session worker did not run"
+            );
+        }
+        Run {
+            dir,
+            output,
+            timed_out,
+        }
+    }
+
+    fn supervised(self, expect_rejection: bool) -> Run {
+        let root = env::var_os("CKB_DST_FAILURE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
+        let run = self.run(&root, None);
+        if run.timed_out || (!expect_rejection && !run.output.status.success()) {
+            let reason = run.reason();
+            let path = run.save(self);
+            panic!(
+                "session failed: {reason:?}\nReproduce with python3 dst/replay.py '{}' --reproduce\n{}",
+                path.display(),
+                fs::read_to_string(path.with_file_name("stderr.log")).unwrap_or_default()
+            );
+        }
+        run
+    }
+
+    pub(super) fn check(self, destination: Option<&Path>) {
+        let run = self.supervised(false);
+        if let Some(path) = destination {
+            fs::copy(run.dir.path().join("session.json"), path).unwrap();
+        }
+    }
+
+    pub(super) fn reject(self) -> Output {
+        self.supervised(true).output
+    }
+}
+
+impl Failure {
+    fn compare(&self, run: &Run) -> Result<(), String> {
+        if !run.timed_out && run.output.status.success() {
+            return Err("not reproduced: session completed".into());
+        }
+        let observed = run.reason();
+        if self.reason != observed {
+            return Err(format!(
+                "different failure: expected {:?}, observed {observed:?}",
+                self.reason
+            ));
+        }
+        if self.reason == Reason::WorkerExit || self.actions.is_empty() {
+            return Err("inconclusive: no panic signature or no recorded actions".into());
+        }
+        let actions = Run::actions(run.dir.path());
+        if self.actions != actions {
+            let index = self
+                .actions
+                .iter()
+                .zip(&actions)
+                .take_while(|(a, b)| a == b)
+                .count();
+            return Err(format!(
+                "different failure: first divergent action {index} (recorded {}, observed {})",
+                self.actions.len(),
+                actions.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn dispatch() -> bool {
+    if let Some(dir) = env::var_os(WORKER) {
+        let dir = PathBuf::from(dir);
+        let job: Job = serde_json::from_slice(&fs::read(dir.join("job.json")).unwrap()).unwrap();
+        match job {
+            Job::Record { seed, scenario } => {
+                let case = record_session(seed, scenario);
+                let bytes = serde_json::to_vec(&explore::ReplayInput::Session(case)).unwrap();
+                fs::write(dir.join("session.json"), bytes).unwrap();
+            }
+            Job::Replay(case) => replay_case(case).expect("recorded session replay"),
+        }
+    } else if let Some(path) = env::var_os(REPRODUCE) {
+        let failure: Failure = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(failure.version, 1, "unsupported failure format");
+        let run = failure.job.run(&env::temp_dir(), None);
+        if let Err(error) = failure.compare(&run) {
+            panic!("{error}");
+        }
+        println!(
+            "matching failure after {} actions: {:?}",
+            failure.actions.len(),
+            failure.reason
+        );
+    } else if let Some(path) = env::var_os("CKB_DST_RECORD_CASE") {
+        Job::Record {
+            seed: env::var("CKB_DST_REPLAY_SEED").unwrap().parse().unwrap(),
+            scenario: env::var("CKB_DST_REPLAY_SCENARIO")
+                .unwrap_or_else(|_| "initial-link-hold".into()),
+        }
+        .check(Some(Path::new(&path)));
+    } else if let Some(path) = env::var_os("CKB_DST_REPLAY_CASE") {
+        replay_session(read_session(Path::new(&path)));
+    } else {
+        return false;
+    }
+    true
+}
+
+// Only the watchdog test opts into these probes. A saved job cannot arm one.
+pub(in crate::relayer::tests::turmoil) fn probe_after_record() {
+    match env::var("CKB_DST_SESSION_PROBE").as_deref() {
+        Ok("panic") => panic!("session probe after recording"),
+        Ok("hang") => {
+            let dir = PathBuf::from(env::var_os(WORKER).unwrap());
+            use std::io::Write;
+            // Model a worker killed in the middle of its next journal write.
+            fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("worker.log"))
+                .unwrap()
+                .write_all(b"{")
+                .unwrap();
+            fs::write(dir.join("blocked"), []).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn recording_failure_preserves_last_action_and_checks_signature() {
+    let root = tempfile::tempdir().unwrap();
+    for probe in ["panic", "hang"] {
+        let job = Job::Record {
+            seed: 7,
+            scenario: "disconnect-before-announcement".into(),
+        };
+        let run = job.run(root.path(), Some(probe));
+        assert!(!run.output.status.success());
+        assert_eq!(run.timed_out, probe == "hang");
+        if probe == "hang" {
+            assert!(run.dir.path().join("blocked").exists());
+        } else {
+            assert!(matches!(run.reason(), Reason::Panic { .. }));
+        }
+        let path = run.save(job);
+        let mut failure: Failure = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(matches!(
+            failure.actions.as_slice(),
+            [ReplayAction::Connected { peer: 0, .. }]
+        ));
+        let repeated = failure.job.run(root.path(), Some(probe));
+        failure.compare(&repeated).unwrap();
+        let different = failure.job.run(
+            root.path(),
+            Some(if probe == "hang" { "panic" } else { "hang" }),
+        );
+        assert!(
+            failure
+                .compare(&different)
+                .unwrap_err()
+                .contains("different failure")
+        );
+        failure.actions.clear();
+        assert!(
+            failure
+                .compare(&repeated)
+                .unwrap_err()
+                .contains("inconclusive")
+        );
+    }
+}

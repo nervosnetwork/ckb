@@ -661,7 +661,7 @@ impl ReplayInput {
 
     fn replay(self) {
         match self {
-            Self::Session(case) => super::replay::replay_case(case).unwrap(),
+            Self::Session(case) => super::replay::replay_session(case),
             Self::Sync(case) => case.replay(),
             Self::Mixed(case) => case.replay(),
             Self::Relay(case) => {

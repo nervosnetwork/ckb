@@ -106,6 +106,35 @@ untagged files remain readable.
 Only session cases contain the recorded protocol messages. Runner logs and
 worker progress files are diagnostic output and cannot be replayed.
 
+### Reproduce a failed session
+
+The parent process supervises each controlled session for 30 seconds of wall
+time. A worker panic, unsuccessful exit or timeout leaves a unique
+`session-*/` directory under `CKB_DST_FAILURE_DIR` (default system temp).
+CI uploads this directory on failure. The parent prints its path. Successful
+workers clean up their temporary files.
+
+```sh
+python3 dst/replay.py /path/to/session-XXXXXX/failure.json --reproduce
+```
+
+The file contains the input, failure signature and complete journal entries
+through the last attempted action. For a failed recording the worker runs
+the same scenario and seed again. For a failed replay it consumes the saved
+session, including the expected outputs. No original file is needed.
+The directory also retains worker output and the raw journal, including
+any unfinished last line. A partial recording cannot be used as a complete
+session.
+
+The command exits successfully only for a matching nonempty action sequence
+and the same panic site and first message line, or another timeout at that
+point. Use the same revision for comparisons because source locations can
+move. A matching timeout identifies the same observed stall boundary. It
+cannot establish a common cause, especially under host load. Completion,
+a different failure and insufficient evidence all exit unsuccessfully with
+distinct diagnostics. This check covers the session worker only. Build
+errors and failures of the supervising process are outside its scope.
+
 ## Running scenarios
 
 Start with `make test-dst-p2p-replay`. It checks recorded Sync/Relay

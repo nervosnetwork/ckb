@@ -50,7 +50,7 @@ jobs:
       - name: Check Tentacle and real services
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         run: make test-dst-p2p-integration
-      - name: Preserve failed schedules and worker journals
+      - name: Preserve session failures, schedules and worker journals
         if: failure()
         uses: actions/upload-artifact@v6
         with:

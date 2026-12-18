@@ -368,7 +368,7 @@ fn payload_difference_handles_equal_and_truncated_messages() {
 fn pinned_sync_relay_case_replays() {
     let case = serde_json::from_slice(include_bytes!("fixtures/sync-relay-hold-seed7.json"))
         .expect("valid pinned replay case");
-    replay_case(case).expect("pinned Sync/Relay case replay");
+    replay_session(case);
 }
 
 // These synthetic cases use the pinned fixture as a starting point and
@@ -630,7 +630,7 @@ fn replay_allows_input_at_the_timer_deadline() {
             _ => {}
         }
     }
-    replay_case(case).expect("input at the timer deadline can be replayed");
+    replay_session(case);
 }
 
 #[test]
@@ -684,7 +684,7 @@ fn replay_allows_a_callback_to_cross_a_timer_deadline() {
             },
         );
     }
-    replay_case(case).expect("a busy event loop may cross a timer deadline");
+    replay_session(case);
 }
 
 #[test]
@@ -758,7 +758,7 @@ fn pinned_multi_peer_disconnect_case_replays() {
             .iter()
             .any(|action| matches!(action, ReplayAction::Disconnected { peer: 0, .. }))
     );
-    replay_case(case).expect("pinned multi-peer Sync/Relay case replay");
+    replay_session(case);
 }
 
 #[test]
@@ -777,7 +777,7 @@ fn pinned_send_failure_retry_case_replays() {
             .iter()
             .any(|action| matches!(action, ReplayAction::Outgoing { peer: 1, .. }))
     );
-    replay_case(case).expect("pinned send failure retry case replay");
+    replay_session(case);
 }
 
 fn read_session(path: &std::path::Path) -> ReplayCase {
@@ -788,122 +788,51 @@ fn read_session(path: &std::path::Path) -> ReplayCase {
     case
 }
 
+#[path = "session_failure.rs"]
+pub(super) mod failure;
+use failure::Job;
+
+pub(super) fn replay_session(case: ReplayCase) {
+    Job::Replay(case).check(None);
+}
+
+fn record_session(seed: u64, scenario: String) -> ReplayCase {
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let (fixture, sync_timers) = match scenario.as_str() {
+        "initial-link-hold" => {
+            run_relay_with_recording(seed, true, true, false, false, Some(Arc::clone(&actions)));
+            ("single-peer-sync-relay-v1", true)
+        }
+        "disconnect-before-announcement" => {
+            run_relay_with_recording(seed, false, false, true, false, Some(Arc::clone(&actions)));
+            ("multi-peer-sync-relay-v1", false)
+        }
+        "failed-send-retry" => {
+            run_relay_with_recording(seed, false, false, false, true, Some(Arc::clone(&actions)));
+            ("multi-peer-sync-relay-v1", false)
+        }
+        _ => panic!("unknown replay scenario: {scenario}"),
+    };
+    let actions = Arc::try_unwrap(actions).unwrap().into_inner().unwrap();
+    ReplayCase {
+        version: 3,
+        seed,
+        epoch_ms: REPLAY_EPOCH_MS,
+        fixture: fixture.into(),
+        scenario,
+        sync_timers,
+        actions,
+    }
+}
+
 #[test]
 fn recorded_sync_relay_session_replays_in_new_process() {
-    const RECORD: &str = "CKB_DST_RECORD_CASE";
-    const REPLAY: &str = "CKB_DST_REPLAY_CASE";
-    if let Some(path) = std::env::var_os(RECORD) {
-        let seed = std::env::var("CKB_DST_REPLAY_SEED")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let actions = Arc::new(Mutex::new(Vec::new()));
-        let scenario =
-            std::env::var("CKB_DST_REPLAY_SCENARIO").unwrap_or_else(|_| "initial-link-hold".into());
-        let (fixture, sync_timers) = match scenario.as_str() {
-            "initial-link-hold" => {
-                run_relay_with_recording(
-                    seed,
-                    true,
-                    true,
-                    false,
-                    false,
-                    Some(Arc::clone(&actions)),
-                );
-                ("single-peer-sync-relay-v1", true)
-            }
-            "disconnect-before-announcement" => {
-                run_relay_with_recording(
-                    seed,
-                    false,
-                    false,
-                    true,
-                    false,
-                    Some(Arc::clone(&actions)),
-                );
-                ("multi-peer-sync-relay-v1", false)
-            }
-            "failed-send-retry" => {
-                run_relay_with_recording(
-                    seed,
-                    false,
-                    false,
-                    false,
-                    true,
-                    Some(Arc::clone(&actions)),
-                );
-                ("multi-peer-sync-relay-v1", false)
-            }
-            _ => panic!("unknown replay scenario: {scenario}"),
-        };
-        let actions = Arc::try_unwrap(actions).unwrap().into_inner().unwrap();
-        std::fs::write(
-            path,
-            serde_json::to_vec(&super::explore::ReplayInput::Session(ReplayCase {
-                version: 3,
-                seed,
-                epoch_ms: REPLAY_EPOCH_MS,
-                fixture: fixture.into(),
-                scenario,
-                sync_timers,
-                actions,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        return;
-    }
-    if let Some(path) = std::env::var_os(REPLAY) {
-        let case = read_session(std::path::Path::new(&path));
-        replay_case(case).expect("recorded session replay");
+    if failure::dispatch() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
-    let child = |mode: &str, seed: u64, scenario: &str| {
-        use std::io::{Read, Seek};
-        let mut stdout = tempfile::tempfile().unwrap();
-        let mut stderr = tempfile::tempfile().unwrap();
-        let journal = worker_journal();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "relayer::tests::turmoil::replay::recorded_sync_relay_session_replays_in_new_process", "--nocapture"])
-            .env(JOURNAL, journal.path())
-            .env(mode, &path)
-            .env("CKB_DST_REPLAY_SEED", seed.to_string())
-            .env("CKB_DST_REPLAY_SCENARIO", scenario)
-            .stdout(std::process::Stdio::from(stdout.try_clone().unwrap()))
-            .stderr(std::process::Stdio::from(stderr.try_clone().unwrap()))
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while child.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                child.wait().unwrap();
-                eprintln!("{}", preserve_journal(journal));
-                stderr.rewind().unwrap();
-                let mut error = String::new();
-                let _ = stderr.read_to_string(&mut error);
-                panic!("{mode}, seed {seed}: replay child timed out: {error}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let status = child.wait().unwrap();
-        if !status.success() && mode == RECORD {
-            eprintln!("{}", preserve_journal(journal));
-        }
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        stdout.rewind().unwrap();
-        stderr.rewind().unwrap();
-        stdout.read_to_end(&mut out).unwrap();
-        stderr.read_to_end(&mut err).unwrap();
-        std::process::Output {
-            status,
-            stdout: out,
-            stderr: err,
-        }
-    };
+    let reject = || Job::Replay(read_session(&path)).reject();
     for scenario in [
         "initial-link-hold",
         "disconnect-before-announcement",
@@ -911,28 +840,25 @@ fn recorded_sync_relay_session_replays_in_new_process() {
     ] {
         for seed in [7, 19] {
             let mut first_recording: Option<Vec<u8>> = None;
-            for mode in [RECORD, RECORD, REPLAY] {
-                let output = child(mode, seed, scenario);
-                assert!(
-                    output.status.success(),
-                    "{mode}, scenario {scenario}, seed {seed}:\n{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                if mode == RECORD {
-                    let recorded = std::fs::read(&path).unwrap();
-                    if let Some(first) = &first_recording {
-                        assert!(
-                            *first == recorded,
-                            "scenario {scenario}, seed {seed}: recordings differ: {}",
-                            payload_difference(first, &recorded),
-                        );
-                    } else {
-                        first_recording = Some(recorded);
-                    }
+            for _ in 0..2 {
+                Job::Record {
+                    seed,
+                    scenario: scenario.into(),
+                }
+                .check(Some(&path));
+                let recorded = std::fs::read(&path).unwrap();
+                if let Some(first) = &first_recording {
+                    assert!(
+                        *first == recorded,
+                        "scenario {scenario}, seed {seed}: recordings differ: {}",
+                        payload_difference(first, &recorded),
+                    );
+                } else {
+                    first_recording = Some(recorded);
                 }
             }
             let original = read_session(&path);
+            replay_session(original.clone());
             assert_eq!(original.version, 3);
             if seed == 7 && scenario == "failed-send-retry" {
                 let mut altered = original.clone();
@@ -1006,7 +932,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                     .expect("recorded incoming message");
                 *peer = 0;
                 std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-                let output = child(REPLAY, seed, scenario);
+                let output = reject();
                 assert!(
                     !output.status.success(),
                     "input from disconnected peer must fail replay"
@@ -1044,7 +970,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 case.actions
                     .insert(marked_known, ReplayAction::FailNextSend { at_ns });
                 std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-                let output = child(REPLAY, seed, scenario);
+                let output = reject();
                 assert!(
                     !output.status.success(),
                     "unconsumed failure must fail replay"
@@ -1064,7 +990,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                     .unwrap();
                 bytes[0] ^= 1;
                 std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-                let output = child(REPLAY, seed, scenario);
+                let output = reject();
                 assert!(
                     !output.status.success(),
                     "altered failed send must fail replay"
@@ -1090,7 +1016,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 .expect("recorded outgoing message");
             bytes[0] ^= 1;
             std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-            let output = child(REPLAY, seed, scenario);
+            let output = reject();
             assert!(!output.status.success(), "altered output must fail replay");
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             assert!(diagnostic.contains(&format!("scenario={scenario} seed={seed} action {index} at {at:?}: outgoing message differs from recording"))
@@ -1107,7 +1033,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 .expect("recorded timer");
             *token ^= 1;
             std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-            let output = child(REPLAY, seed, scenario);
+            let output = reject();
             assert!(!output.status.success(), "altered timer must fail replay");
             assert!(String::from_utf8_lossy(&output.stderr).contains("differs from next due"));
 
@@ -1115,7 +1041,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
             case.actions
                 .retain(|action| !matches!(action, ReplayAction::Connected { .. }));
             std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-            let output = child(REPLAY, seed, scenario);
+            let output = reject();
             assert!(
                 !output.status.success(),
                 "missing connection must fail replay"
