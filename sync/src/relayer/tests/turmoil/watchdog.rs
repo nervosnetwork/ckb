@@ -5,6 +5,23 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
+const TRACE_TIMEOUT: &str = "CKB_DST_TRACE_TIMEOUT_SECS";
+
+pub(super) fn trace_timeout() -> Duration {
+    parse_trace_timeout(std::env::var_os(TRACE_TIMEOUT).as_deref())
+        .unwrap_or_else(|| panic!("{TRACE_TIMEOUT} must be an integer from 30 to 300 seconds"))
+}
+
+fn parse_trace_timeout(value: Option<&std::ffi::OsStr>) -> Option<Duration> {
+    let seconds = match value {
+        None => 30,
+        Some(raw) => raw.to_str()?.parse::<u64>().ok()?,
+    };
+    (30..=300)
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds))
+}
+
 fn worker_journal() -> NamedTempFile {
     let root = std::env::var_os("CKB_DST_FAILURE_DIR")
         .map(std::path::PathBuf::from)
@@ -101,7 +118,7 @@ pub(super) fn run(
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
-                "trace child timed out after {:?}: {test}, {scenario}\n{progress}\nDST progress: {}\n{}\n{}",
+                "trace child timed out after {:?} (limit {timeout:?}): {test}, {scenario}\n{progress}\nDST progress: {}\n{}\n{}",
                 start.elapsed(),
                 journal.path().display(),
                 String::from_utf8_lossy(&output.stdout),
@@ -123,7 +140,7 @@ pub(super) fn two_node_trace(
     let context = format!("seed={seed}, {scenario}");
     let (output, journal) = run(
         &format!("relayer::tests::turmoil::{test}"),
-        Duration::from_secs(30),
+        trace_timeout(),
         &context,
         |command| {
             command
@@ -161,4 +178,18 @@ fn timeout_diagnostics_handle_empty_and_interrupted_journals() {
     let summary = last_progress(&mut file).unwrap();
     assert!(summary.contains("partial entry: partial"));
     assert!(!summary.contains("waiting for retry"));
+}
+
+#[test]
+fn trace_timeout_defaults_to_thirty_seconds_and_stays_bounded() {
+    assert_eq!(parse_trace_timeout(None), Some(Duration::from_secs(30)));
+    for seconds in [30, 120, 300] {
+        assert_eq!(
+            parse_trace_timeout(Some(seconds.to_string().as_ref())),
+            Some(Duration::from_secs(seconds))
+        );
+    }
+    for invalid in ["", "none", "0", "29", "301", "1.5", "-1"] {
+        assert_eq!(parse_trace_timeout(Some(invalid.as_ref())), None);
+    }
 }

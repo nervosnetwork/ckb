@@ -21,9 +21,17 @@ transaction announcements, requests and replies, held links, and a three-block
 exchange between independent Sync states. Two tests compare selected event traces
 from fresh processes with the same seed, including timer firings and hashes of
 inbound and outbound protocol messages. Their genesis timestamp and simulated
-epoch are fixed so the block locator is comparable across processes. The
-cross-process trace comparisons use a [30-second real-time watchdog](turmoil/watchdog.rs)
-per child. On timeout the parent terminates and reaps the child, preserves its
+epoch are fixed so the block locator is comparable across processes.
+
+### Trace worker timeouts
+
+The [watchdog](turmoil/watchdog.rs) allows each Sync/Relay trace comparison
+child 30 seconds of wall time by default, including database setup and teardown.
+The simulation advances in virtual time. A lost block can require 30,000
+one-millisecond steps just to reach the retry boundary. When the host gives
+the worker little CPU time, the watchdog can expire before the boundary.
+
+On timeout the parent terminates and reaps the child, preserves its
 journal and reports the scenario, captured output, journal age and last entry.
 The age is measured from the file modification time and can be unavailable.
 A recent entry can help distinguish a busy run from a long wait, but a timer
@@ -31,6 +39,30 @@ can keep firing while protocol progress has stopped. Check the last protocol
 milestone before drawing conclusions. Timing diagnostics stay outside the trace.
 Each two-node child must report exactly one requested seed in its journal and
 write a nonempty trace to a fresh file.
+
+To investigate, keep the same revision and seeds and rerun the affected test
+with more wall time. For example, run
+`CKB_DST_TRACE_TIMEOUT_SECS=120 make test-dst-p2p-traces`. Compare the failed
+journal with a successful run up to its last complete event. A matching prefix
+is consistent with slow execution but cannot rule out a stall after that event.
+The override accepts 30 to 300 whole seconds. It also applies to two-node
+trace recording and controlled block comparisons. It leaves virtual deadlines,
+the simulation tick, recorded-session replay and exploration limits unchanged.
+No worker is retried automatically.
+
+The parent removes successful journals. To keep a reference journal for the
+lost-block scenario, run the child directly with the seed from the timeout
+report and an empty file. This bypasses the parent watchdog.
+
+```sh
+journal=$(mktemp)
+CKB_DST_WORKER_JOURNAL="$journal" CKB_TURMOIL_SYNC_REPLAY=7 \
+  cargo test -p ckb-sync --lib -- --exact \
+  relayer::tests::turmoil::sync_retries_lost_block_after_virtual_timeout --nocapture
+cat "$journal"
+```
+
+### Recorded sessions
 
 `recorded_sync_relay_session_replays_in_new_process` also records one controlled
 single-peer session, a two-peer disconnect scenario, and a send-failure retry

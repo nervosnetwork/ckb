@@ -253,6 +253,9 @@ Other targets exercise separate parts of the simulation.
 - `make test-dst-p2p-fast` checks local protocol behavior.
 - `make test-dst-p2p-traces` compares selected events from independent seeded
   runs without feeding a recorded session back into the handlers.
+  On a busy host, `CKB_DST_TRACE_TIMEOUT_SECS=120 make test-dst-p2p-traces`
+  allows each comparison worker up to two minutes of wall time. The default
+  is 30 seconds. See [timeout diagnosis](../sync/src/relayer/tests/turmoil.md#trace-worker-timeouts).
 - `make test-dst-p2p-explore` generates new Sync and Relay schedules.
 - `make test-dst-p2p-integration` exercises real services and Tentacle.
 - `make test-dst-p2p-experimental` isolates the controlled block queue.

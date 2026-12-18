@@ -1902,7 +1902,7 @@ fn sync_and_relay_node_replays_across_processes() {
             "relayer::tests::turmoil::sync_and_relay_node_replays_across_processes",
             CHILD,
             &seed.to_string(),
-            Duration::from_secs(30),
+            watchdog::trace_timeout(),
         )
         .expect("run simulated node child");
         assert!(
@@ -1942,7 +1942,7 @@ fn relay_simulation_replays_across_processes() {
             "relayer::tests::turmoil::relay_simulation_replays_across_processes",
             CHILD,
             &seed.to_string(),
-            Duration::from_secs(30),
+            watchdog::trace_timeout(),
         )
         .expect("run simulation child");
         assert!(
@@ -2051,7 +2051,7 @@ fn sync_simulation_replays_across_processes() {
             test_name,
             "CKB_TURMOIL_SYNC_REPLAY",
             &seed.to_string(),
-            Duration::from_secs(30),
+            watchdog::trace_timeout(),
         )
         .expect("run sync simulation child");
         assert!(
