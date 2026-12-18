@@ -73,7 +73,7 @@ impl<'a> TransactionsProcess<'a> {
             return Status::ok();
         }
 
-        let shared = self.relayer.shared.clone();
+        let shared = Arc::clone(&self.relayer.shared);
         let peer = self.peer;
         self.relayer
             .shared
