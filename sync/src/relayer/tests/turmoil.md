@@ -23,6 +23,15 @@ from fresh processes with the same seed, including timer firings and hashes of
 inbound and outbound protocol messages. Their genesis timestamp and simulated
 epoch are fixed so the block locator is comparable across processes.
 
+The scripted Sync schedule and block replay subscribe to new-block notifications
+before delivering blocks. A notification triggers a fresh snapshot check because
+updates may coalesce. Replay checks the expected height and hash at each block
+checkpoint. The scripted schedule waits for the expected tip hash. A blocking
+worker bounds the wait in wall time (5 seconds per replay checkpoint, 10 seconds
+for scripted catch-up) while the host dispatches notifications. The test checks
+that virtual time stays fixed during the wait. This observes the stored tip,
+without assuming that all chain callbacks have finished.
+
 ### Trace worker timeouts
 
 The [watchdog](turmoil/watchdog.rs) allows each Sync/Relay trace comparison

@@ -593,6 +593,107 @@ fn simulated_context_reports_closed_outbound_queue() {
     assert_eq!(context.sent_messages_len(), 0);
 }
 
+// Keep Tokio's paused clock from advancing during real chain verification.
+// The host must stay runnable to dispatch new-block notifications.
+async fn wait_for_tip(
+    context: &MockProtocolContext,
+    updates: &mut tokio::sync::watch::Receiver<packed::Byte32>,
+    reached: impl Fn() -> bool,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    if reached() {
+        return Ok(());
+    }
+    let start = tokio::time::Instant::now();
+    let (cancel, stop) = std::sync::mpsc::channel::<()>();
+    let mut deadline = tokio::task::spawn_blocking(move || {
+        let _ = stop.recv_timeout(timeout);
+    });
+    let ready = tokio::select! {
+        biased;
+        result = &mut deadline => {
+            result?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut, "block validation did not complete",
+            ));
+        }
+        bans = context.wait_for_ban() => Err(std::io::Error::other(format!("block rejected: {bans:?}"))),
+        // Release the watch read guard before waiting for worker shutdown.
+        result = updates.wait_for(|_| reached()) => result.map(|_| ()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "chain tip notifications closed")
+        }),
+    };
+    drop(cancel);
+    deadline.await?;
+    ready?;
+    assert_eq!(
+        start,
+        tokio::time::Instant::now(),
+        "virtual time advanced during verification"
+    );
+    Ok(())
+}
+
+#[test]
+fn tip_wait_services_the_host_without_advancing_time() {
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("peer", async {
+        let (send, mut updates) = tokio::sync::watch::channel(packed::Byte32::zero());
+        let reached = Arc::new(AtomicBool::new(false));
+        let tip = Arc::clone(&reached);
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tip.store(true, Ordering::Release);
+            send.send(packed::Byte32::zero()).unwrap();
+        });
+        let context = MockProtocolContext::new(SupportProtocols::Sync);
+        wait_for_tip(
+            &context,
+            &mut updates,
+            || reached.load(Ordering::Acquire),
+            Duration::from_secs(5),
+        )
+        .await?;
+        assert_eq!(tokio::time::Instant::now(), start);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
+#[tokio::test]
+async fn tip_wait_reports_rejection_without_a_new_block() {
+    let (_send, mut updates) = tokio::sync::watch::channel(packed::Byte32::zero());
+    let context = MockProtocolContext::new(SupportProtocols::Sync);
+    let reject = async {
+        context.ban_peer(
+            PeerIndex::from(0),
+            Duration::from_secs(1),
+            "invalid block".into(),
+        );
+    };
+    let (result, ()) = tokio::join!(
+        biased;
+        wait_for_tip(&context, &mut updates, || false, Duration::from_secs(5)),
+        reject,
+    );
+    assert!(result.unwrap_err().to_string().contains("invalid block"));
+}
+
+#[tokio::test]
+async fn tip_wait_distinguishes_timeout_from_shutdown() {
+    let (send, mut updates) = tokio::sync::watch::channel(packed::Byte32::zero());
+    let context = MockProtocolContext::new(SupportProtocols::Sync);
+    let timeout = wait_for_tip(&context, &mut updates, || false, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(timeout.kind(), std::io::ErrorKind::TimedOut);
+    drop(send);
+    let closed = wait_for_tip(&context, &mut updates, || false, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(closed.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
 #[tokio::test(start_paused = true)]
 async fn simulated_context_waits_for_the_complete_batch() {
     let context = MockProtocolContext::new(SupportProtocols::Sync);

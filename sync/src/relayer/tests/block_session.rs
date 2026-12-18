@@ -321,6 +321,12 @@ pub(super) fn run(case: ReplayCase, mode: Mode) -> Result<ReplayCase, String> {
         ));
         let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         sync.init(Arc::clone(&nc)).await;
+        let mut updates = sync
+            .shared()
+            .shared()
+            .notify_controller()
+            .watch_new_block("dst-replay-tip")
+            .await;
         let start = tokio::time::Instant::now() - turmoil::elapsed();
 
         for step in steps {
@@ -372,16 +378,14 @@ pub(super) fn run(case: ReplayCase, mode: Mode) -> Result<ReplayCase, String> {
             if mode == Mode::Prefix && tape.index == tape.case.actions.len() {
                 break;
             }
-            // Wait for real verification before sampling the tip. Keep virtual time fixed.
-            let limit = std::time::Instant::now() + Duration::from_secs(5);
-            while sync.shared().active_chain().tip_header().number() < step.tip {
-                assert!(
-                    std::time::Instant::now() < limit,
-                    "verification stalled at action {}",
-                    tape.index - 1
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            wait_for_tip(
+                &context,
+                &mut updates,
+                || sync.shared().active_chain().tip_header().number() >= step.tip,
+                Duration::from_secs(5),
+            )
+            .await
+            .map_err(|err| Error::new(err.kind(), format!("action {}: {err}", tape.index - 1)))?;
             let tip = sync.shared().active_chain().tip_header();
             assert_eq!(tip.number(), step.tip);
             if step.tip > 0 {

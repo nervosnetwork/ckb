@@ -519,6 +519,13 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             );
             assert!(context.take_sent_messages().is_empty());
         }
+        // Subscribe before any response can update the follower's snapshot.
+        let mut updates = follower
+            .shared()
+            .shared()
+            .notify_controller()
+            .watch_new_block("dst-sync-tip")
+            .await;
         let fetch_started = tokio::time::Instant::now();
         follower
             .notify(
@@ -666,20 +673,16 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         }
         assert!(expected_blocks.is_empty());
         progress(|| format!("{} waiting for chain tip", replay_now_ns()));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while follower.shared().active_chain().tip_header().hash() != expected_tip_hash {
-            let bans = context.take_bans();
-            assert!(bans.is_empty(), "block rejected: {bans:?}");
-            assert!(
-                std::time::Instant::now() < deadline,
-                "block validation did not complete"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            context.take_bans().is_empty(),
-            "peer was unexpectedly banned"
-        );
+        // Notifications may coalesce. Check the actual snapshot on every wakeup.
+        wait_for_tip(
+            &context,
+            &mut updates,
+            || follower.shared().active_chain().tip_header().hash() == expected_tip_hash,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let bans = context.take_bans();
+        assert!(bans.is_empty(), "block rejected: {bans:?}");
         assert!(
             recovered_at.elapsed() <= budget,
             "seed={seed} slow Sync recovery: {:?}, {faults:?}",

@@ -369,6 +369,8 @@ pub(crate) struct MockProtocolContext {
     #[cfg(not(target_family = "wasm"))]
     timer_updates: Mutex<Vec<TimerUpdate>>,
     bans: Mutex<Vec<String>>,
+    #[cfg(not(target_family = "wasm"))]
+    banned: tokio::sync::Notify,
     peers: Mutex<std::collections::HashMap<PeerIndex, Peer>>,
     #[cfg(not(target_family = "wasm"))]
     outbound: Option<tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>>,
@@ -395,6 +397,8 @@ impl MockProtocolContext {
             #[cfg(not(target_family = "wasm"))]
             timer_updates: Default::default(),
             bans: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            banned: Default::default(),
             peers: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             outbound: None,
@@ -539,6 +543,17 @@ impl MockProtocolContext {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn take_timer_updates(&self) -> Vec<TimerUpdate> {
         std::mem::take(&mut self.timer_updates.lock().unwrap())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn wait_for_ban(&self) -> Vec<String> {
+        loop {
+            let bans = self.take_bans();
+            if !bans.is_empty() {
+                return bans;
+            }
+            self.banned.notified().await;
+        }
     }
 
     pub(crate) fn take_bans(&self) -> Vec<String> {
@@ -750,6 +765,8 @@ impl CKBProtocolContext for MockProtocolContext {
     }
     fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, reason: String) {
         self.bans.lock().unwrap().push(reason);
+        #[cfg(not(target_family = "wasm"))]
+        self.banned.notify_one();
     }
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()
