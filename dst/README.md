@@ -333,7 +333,8 @@ Other targets exercise separate parts of the simulation.
 - `make test-dst-p2p-explore` generates new Sync and Relay schedules.
 - `make test-dst-p2p-integration` exercises real services and Tentacle.
 - `make test-dst-p2p-soak` repeats the three-node churn scenario 64 times
-  in one process. This optional local check runs separately from the suite.
+  in one process. Scheduled and manual CI run it after integration tests.
+  It stays separate from pull request checks and `make test-dst-p2p`.
 - `make test-dst-p2p-experimental` isolates the controlled block queue.
 
 New Sync simulation tests default to the fast group unless classified in
@@ -717,6 +718,10 @@ These budgets flag sustained changes for investigation. Allocator caches
 and host memory pressure affect RSS, and smaller leaks can escape detection.
 These measurements use wall time outside Turmoil and are not replay events.
 Unset `CKB_DST_PROTOCOL_TRACE` before running to avoid reusing a trace path.
+
+The Linux CI step has a 20-minute timeout. Each round prints `threads` and
+`rss_kib` in the workflow log. On failure, download `soak.log` and
+`revision.txt` from the `p2p-dst-*` artifact (retained for 14 days).
 
 ### Seeded Relay exploration
 
