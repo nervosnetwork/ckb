@@ -2,6 +2,7 @@ use super::*;
 use crate::relayer::tests::helper::MockProtocolContext;
 use crate::synchronizer::{GetHeadersProcess, HeadersProcess, Synchronizer};
 use crate::tests::util::build_chain;
+use ckb_network::SessionType;
 
 fn receive_message(context: &MockProtocolContext) -> packed::SyncMessage {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -23,6 +24,17 @@ fn receive_message(context: &MockProtocolContext) -> packed::SyncMessage {
 fn near_tip_retries_lost_getheaders_and_accepts_response() {
     run_isolated(
         "near_tip_retries_lost_getheaders_and_accepts_response",
+        SessionType::Inbound,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn near_tip_outbound_retries_before_chain_sync_timeout() {
+    run_isolated(
+        "near_tip_outbound_retries_before_chain_sync_timeout",
+        SessionType::Outbound,
         false,
         false,
     );
@@ -30,15 +42,30 @@ fn near_tip_retries_lost_getheaders_and_accepts_response() {
 
 #[test]
 fn near_tip_retry_empty_response_finishes_sync() {
-    run_isolated("near_tip_retry_empty_response_finishes_sync", true, false);
+    run_isolated(
+        "near_tip_retry_empty_response_finishes_sync",
+        SessionType::Inbound,
+        true,
+        false,
+    );
 }
 
 #[test]
 fn near_tip_retry_throttled_waits_for_next_probe() {
-    run_isolated("near_tip_retry_throttled_waits_for_next_probe", false, true);
+    run_isolated(
+        "near_tip_retry_throttled_waits_for_next_probe",
+        SessionType::Inbound,
+        false,
+        true,
+    );
 }
 
-fn run_isolated(test_name: &str, empty_response: bool, initially_throttled: bool) {
+fn run_isolated(
+    test_name: &str,
+    direction: SessionType,
+    empty_response: bool,
+    initially_throttled: bool,
+) {
     const CHILD: &str = "CKB_NEAR_TIP_RECOVERY_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -60,7 +87,8 @@ fn run_isolated(test_name: &str, empty_response: bool, initially_throttled: bool
     let (leader, leader_chain) = build_chain(u64::from(!empty_response));
     let tip = follower.active_chain().tip_header().timestamp();
     let clock = ckb_systemtime::faketime();
-    clock.set_faketime(tip + 1_000);
+    let now = tip + 1_000;
+    clock.set_faketime(now);
     let follower = Arc::new(follower);
     let leader = Arc::new(leader);
     let sync = Synchronizer::new(
@@ -73,7 +101,7 @@ fn run_isolated(test_name: &str, empty_response: bool, initially_throttled: bool
     follower
         .state()
         .peers()
-        .sync_connected(peer, false, false, false);
+        .sync_connected(peer, direction.is_outbound(), false, false);
     leader
         .state()
         .peers()
@@ -82,7 +110,7 @@ fn run_isolated(test_name: &str, empty_response: bool, initially_throttled: bool
         .state()
         .n_sync_started()
         .store(1, std::sync::atomic::Ordering::SeqCst);
-    let mut controller = HeadersSyncController::new(tip + 1_000, tip, tip + 1_000, tip, true);
+    let mut controller = HeadersSyncController::new(now, tip, now, tip, true);
     controller.last_near_tip_probe = Some(Instant::now() - Duration::from_secs(61));
     follower
         .state()
@@ -106,6 +134,14 @@ fn run_isolated(test_name: &str, empty_response: bool, initially_throttled: bool
     let follower_nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&follower_context) as _;
     let leader_nc: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&leader_context) as _;
     sync.eviction(&follower_nc);
+    if direction.is_outbound() {
+        // The near-tip probe must send the request while the separate outbound
+        // chain-sync timer is still pending.
+        let state = follower.state().peers().state.get(&peer).unwrap();
+        assert!(state.peer_flags.is_outbound);
+        assert!(state.chain_sync.timeout > now);
+        assert!(!state.chain_sync.sent_getheaders);
+    }
     if initially_throttled {
         let key = (peer, follower.active_chain().tip_header().hash());
         assert_eq!(
