@@ -2265,6 +2265,8 @@ const SYNC_BLOCKS: u64 = 3;
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct SyncFaults {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    outbound: bool,
     #[serde(default)]
     lose_first_headers: bool,
     #[serde(default)]

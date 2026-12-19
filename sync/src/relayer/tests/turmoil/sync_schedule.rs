@@ -2,7 +2,47 @@
 
 use super::*;
 
+// Include a notification tick of slack and allow faster recovery.
+const OUTBOUND_RETRY_LIMIT: Duration = Duration::from_secs(723);
+
+#[test]
+fn lost_headers_retry_by_session_direction() {
+    use ckb_network::SessionType::{Inbound, Outbound};
+
+    let compare = |direction: ckb_network::SessionType, limit| {
+        let run = |churn_during_retry| {
+            run_sync_schedule(
+                7,
+                SyncFaults {
+                    outbound: direction.is_outbound(),
+                    lose_first_headers: true,
+                    churn_during_retry,
+                    ..Default::default()
+                },
+            )
+            .expect("missing GetHeaders retry")
+        };
+        let quiet = run(false);
+        let churn = run(true);
+        // Permit faster recovery. One notification tick of jitter is harmless.
+        assert!(
+            quiet <= limit && churn <= limit,
+            "{direction:?}: {quiet:?}, {churn:?}"
+        );
+        assert!(quiet.abs_diff(churn) <= Duration::from_secs(1));
+        quiet
+    };
+    let inbound = compare(Inbound, Duration::from_secs(1920));
+    let outbound = compare(Outbound, OUTBOUND_RETRY_LIMIT);
+    assert!(outbound <= inbound + Duration::from_secs(1));
+}
+
 pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duration> {
+    let direction = if faults.outbound {
+        ckb_network::SessionType::Outbound
+    } else {
+        ckb_network::SessionType::Inbound
+    };
     let hold_headers = faults.header_delay_ms > 0;
     let drop_block = faults.lost_block.is_some();
     progress(|| format!("seed={seed} {faults:?}"));
@@ -352,6 +392,9 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
         let peer = PeerIndex::from(faults.lost_header_requests);
         let add = |id| {
             let mut info = simulated_peer(id);
+            if id == peer {
+                info.session_type = direction;
+            }
             info.protocols.insert(context.protocol_id(), "3".into());
             context.add_peer(info);
         };
@@ -363,6 +406,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
         };
         add(peer);
         follower.connected(Arc::clone(&protocol), peer, "3").await;
+        assert_eq!(shared.state().peers().state.get(&peer).unwrap().peer_flags.is_outbound, direction.is_outbound());
         tokio::time::sleep(Duration::from_millis(10)).await;
         let mut socket = TcpStream::connect(("sync", 2345)).await?;
         let mut healthy_request = None;
@@ -517,6 +561,9 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
             assert_eq!(bytes, request);
             assert_eq!(context.take_sent_messages().len(), 1);
             let waited = started.elapsed();
+            if faults.outbound {
+                assert!(waited <= OUTBOUND_RETRY_LIMIT, "seed={seed}: outbound GetHeaders retry took {waited:?}");
+            }
             follower_retry_delay.set(waited).unwrap();
             if faults.sustained_churn {
                 assert!(churned > 0);
@@ -525,7 +572,7 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
             } else if faults.churn_during_retry && waited >= Duration::from_secs(60 * CHURN_MINUTES) {
                 assert_eq!(churned, CHURN_MINUTES);
             }
-            eprintln!("seed={seed} GetHeaders retried after {waited:?} on session {peer:?}, churned={churned}");
+            eprintln!("seed={seed} GetHeaders retried after {waited:?} ({direction:?}) on session {peer:?}, churned={churned}");
             assert!(recovered_at.elapsed() >= Duration::from_secs(15));
             recovered_at = tokio::time::Instant::now();
             write_frame(&mut socket, id, &bytes).await?;

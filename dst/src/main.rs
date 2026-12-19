@@ -1127,17 +1127,56 @@ async fn wait_for_reconnect(
     Ok(new)
 }
 
+const LOST_HEADERS: &str = "multi-peer-lost-headers";
+
+#[derive(Clone)]
+enum ReceiveFault {
+    DropFirstHeaders(Arc<Mutex<Option<Duration>>>),
+    // Isolate local re-insertion from Relay until all pool checks finish.
+    PauseTransactions(Arc<AtomicBool>),
+}
+
+impl ReceiveFault {
+    fn discard(&self, data: &[u8]) -> bool {
+        match self {
+            Self::DropFirstHeaders(first) => {
+                if let Ok(msg) = packed::SyncMessageReader::from_compatible_slice(data)
+                    && let packed::SyncMessageUnionReader::SendHeaders(reply) = msg.to_enum()
+                    && !reply.headers().is_empty()
+                    && let mut first = first.lock().unwrap()
+                    && first.is_none()
+                {
+                    *first = turmoil::since_epoch();
+                    return true;
+                }
+                false
+            }
+            Self::PauseTransactions(done) => {
+                !done.load(Ordering::Acquire)
+                    && packed::RelayMessageReader::from_compatible_slice(data).is_ok_and(|msg| {
+                        matches!(
+                            msg.to_enum(),
+                            packed::RelayMessageUnionReader::RelayTransactions(_)
+                        )
+                    })
+            }
+        }
+    }
+}
+
 struct TracedProtocol {
+    fault: Option<ReceiveFault>,
     node: u8,
     protocol: &'static str,
     inner: Box<dyn ckb_network::CKBProtocolHandler>,
-    trace: ProtocolTrace,
+    trace: Option<ProtocolTrace>,
 }
 
 impl TracedProtocol {
     fn record(&self, event: String) {
         let time = turmoil::since_epoch().map(|time| time.as_millis());
-        self.trace.lock().unwrap().push(format!(
+        let Some(trace) = &self.trace else { return };
+        trace.lock().unwrap().push(format!(
             "{time:?} node={} protocol={} {event}",
             self.node, self.protocol
         ));
@@ -1176,11 +1215,21 @@ impl ckb_network::CKBProtocolHandler for TracedProtocol {
         peer: ckb_network::PeerIndex,
         data: ckb_network::bytes::Bytes,
     ) {
-        self.record(format!(
-            "received peer={peer:?} len={} hash={:?}",
-            data.len(),
-            ckb_hash::blake2b_256(&data)
-        ));
+        if self
+            .fault
+            .as_ref()
+            .is_some_and(|fault| fault.discard(&data))
+        {
+            self.record(format!("dropped peer={peer:?}"));
+            return;
+        }
+        if self.trace.is_some() {
+            self.record(format!(
+                "received peer={peer:?} len={} hash={:?}",
+                data.len(),
+                ckb_hash::blake2b_256(&data)
+            ));
+        }
         self.inner.received(context, peer, data).await;
         self.record(format!("received-complete peer={peer:?}"));
     }
@@ -1207,16 +1256,18 @@ fn trace_protocol(
     protocol: &'static str,
     inner: Box<dyn ckb_network::CKBProtocolHandler>,
     trace: &Option<ProtocolTrace>,
+    fault: Option<ReceiveFault>,
 ) -> Box<dyn ckb_network::CKBProtocolHandler> {
-    match trace {
-        Some(trace) => Box::new(TracedProtocol {
-            node,
-            protocol,
-            inner,
-            trace: Arc::clone(trace),
-        }),
-        None => inner,
+    if trace.is_none() && fault.is_none() {
+        return inner;
     }
+    Box::new(TracedProtocol {
+        node,
+        protocol,
+        inner,
+        trace: trace.clone(),
+        fault,
+    })
 }
 
 struct TimeObserver {
@@ -1346,6 +1397,7 @@ impl ckb_network::CKBProtocolHandler for LightClientProbe {
 
 #[derive(Clone)]
 struct NodeConfig {
+    receive_fault: Option<ReceiveFault>,
     probes: Option<soak::Probes>,
     consensus: ckb_chain_spec::consensus::Consensus,
     blocks: Vec<BlockView>,
@@ -1413,6 +1465,7 @@ struct NodeConfig {
 
 async fn node(config: NodeConfig) -> Result<()> {
     let NodeConfig {
+        receive_fault,
         probes,
         consensus,
         blocks,
@@ -1607,12 +1660,26 @@ async fn node(config: NodeConfig) -> Result<()> {
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::Sync,
-            trace_protocol(node_key, "sync", Box::new(sync), &protocol_trace),
+            trace_protocol(
+                node_key,
+                "sync",
+                Box::new(sync),
+                &protocol_trace,
+                receive_fault
+                    .clone()
+                    .filter(|f| matches!(f, ReceiveFault::DropFirstHeaders(_))),
+            ),
             Arc::clone(&state),
         ),
         CKBProtocol::new_with_support_protocol(
             SupportProtocols::RelayV3,
-            trace_protocol(node_key, "relay", Box::new(relay), &protocol_trace),
+            trace_protocol(
+                node_key,
+                "relay",
+                Box::new(relay),
+                &protocol_trace,
+                receive_fault.filter(|f| matches!(f, ReceiveFault::PauseTransactions(_))),
+            ),
             Arc::clone(&state),
         ),
         CKBProtocol::new_with_support_protocol(
@@ -2301,6 +2368,7 @@ fn run_scenario(
             growing_forks::SCENARIO,
             growing_forks::CONVERGENCE,
             growing_forks::POOL_REORG,
+            LOST_HEADERS,
             "multi-peer-churn",
             churn::SEEDED,
             "multi-peer-longer-chain",
@@ -2546,7 +2614,14 @@ fn run_scenario(
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
     let churn = matches!(fault.as_str(), "multi-peer-churn" | churn::SEEDED);
+    let lost_headers = fault == LOST_HEADERS;
+    ensure!(
+        !lost_headers || (height == 3 && workload == "sync"),
+        "lost headers requires height 3 and sync"
+    );
+    let dropped = Arc::new(Mutex::new(None));
     let multi_peer = partition
+        || lost_headers
         || churn
         || matches!(
             fault.as_str(),
@@ -2621,16 +2696,21 @@ fn run_scenario(
     let http_mode = http_check_mode || websocket_mode;
     let http_available = Arc::new(AtomicBool::new(false));
     let http_verified = Arc::new(AtomicBool::new(!http_check_mode));
-    let mut sim = turmoil::Builder::new()
+    let mut builder = turmoil::Builder::new();
+    // Bound the cost of simulating up to 35 minutes of header timers.
+    if lost_headers {
+        builder.tick_duration(Duration::from_millis(20));
+    }
+    let mut sim = builder
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
-        .simulation_duration(Duration::from_secs(
-            if fault == "multi-peer-discovery-retry" {
-                160
-            } else {
-                80
-            },
-        ))
+        .simulation_duration(Duration::from_secs(if lost_headers {
+            2100
+        } else if fault == "multi-peer-discovery-retry" {
+            160
+        } else {
+            80
+        }))
         .build();
     let leader_ip = sim.lookup("leader");
     let identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([1; 32])
@@ -2686,6 +2766,7 @@ fn run_scenario(
         leader_target
     };
     let mut leader = NodeConfig {
+        receive_fault: pool_reorg.then(|| ReceiveFault::PauseTransactions(Arc::clone(&fault_done))),
         probes: probes.clone(),
         consensus: consensus.clone(),
         blocks,
@@ -2767,6 +2848,11 @@ fn run_scenario(
     let backup = if multi_peer {
         let mut backup = leader.clone();
         backup.node_key = 3;
+        if lost_headers {
+            backup.blocks.clear();
+            backup.target = consensus.genesis_hash();
+            known_tips.lock().unwrap().insert(backup.target.clone());
+        }
         backup.node_sync = SyncHandle::default();
         backup.database = scratch.path().join("backup");
         backup.scope = Arc::clone(&backup_scope);
@@ -2795,6 +2881,11 @@ fn run_scenario(
         None
     };
     let follower = NodeConfig {
+        receive_fault: if lost_headers {
+            Some(ReceiveFault::DropFirstHeaders(Arc::clone(&dropped)))
+        } else {
+            leader.receive_fault.clone()
+        },
         probes,
         consensus,
         blocks: follower_blocks,
@@ -3190,6 +3281,58 @@ fn run_scenario(
                         state.with_peer_registry(|registry| registry.peers().len())
                     ),
                 );
+            }
+            if lost_headers {
+                let (state, control) = follower_network.lock().unwrap().clone().unwrap();
+                let stable = ready_session(&state, &primary).context("primary missing")?;
+                let start = tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if let Some(time) = *dropped.lock().unwrap() {
+                            break time;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .context("no nonempty SendHeaders to drop")?;
+                checkpoint("lost-headers", format_args!("dropped=1"));
+                let shared = follower();
+                let mut churned = 0;
+                let mut stalled = false;
+                for tick in 1..=2040 {
+                    if shared.active_chain().tip_header().hash() == expected_tip {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if tick == 600 {
+                        stalled = shared.active_chain().tip_header().number() == 0;
+                    }
+                    if tick <= 600 && tick % 60 == 0 {
+                        let old = ready_session(&state, &backup).context("backup missing")?;
+                        control.disconnect(old).await?;
+                        wait_for_reconnect(&state, &backup, old, Some((&primary, stable)), &trace)
+                            .await?;
+                        churned += 1;
+                    }
+                }
+                assert!(
+                    shared.active_chain().tip_header().hash() == expected_tip,
+                    "no recovery after lost headers"
+                );
+                assert!(
+                    ready_session(&state, &primary) == Some(stable),
+                    "primary session changed"
+                );
+                eprintln!(
+                    "headers recovery elapsed={:?} churn={churned}",
+                    turmoil::since_epoch().unwrap() - start
+                );
+                checkpoint(
+                    "header-recovery",
+                    format_args!("stable=true churn={churned} stalled_600s={stalled}"),
+                );
+                fault_done.store(true, Ordering::Release);
+                return Ok(());
             }
             if churn {
                 let (state, control) = follower_network.lock().unwrap().clone().unwrap();

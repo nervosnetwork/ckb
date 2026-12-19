@@ -510,10 +510,20 @@ Before failover, both the primary and follower pools must exclude all three
 test transactions. Before reconnecting the primary, the follower must have the first spend
 back in its pool. After convergence both the primary and follower must have
 only that spend among the three test transactions. The conflicting spend
-and the backup's committed spend must both be absent. This checks the
-observable pool contents. It does not distinguish local reinsertion from
-peer relay after reconnect. Use `relay` to also relay a separate spend of
+and the backup's committed spend must both be absent. Until the checks finish, the receive adapter drops incoming
+`RelayTransactions` on all three nodes. This excludes reinsertion through
+ordinary transaction relay while leaving block sync and compact blocks active. Use `relay` to also relay a separate spend of
 the height 17 reward after the pool checks.
+
+Run `cargo run -p ckb-dst -- 7 3 multi-peer-lost-headers sync` to drop the
+first nonempty SendHeaders at the follower's Sync handler. The primary has
+three blocks and must keep its original session. The backup stays at genesis
+and reconnects once per simulated minute for up to ten minutes. Checkpoints
+record the drop, reconnect count, whether the follower was still at genesis
+after 600 one-second waits and the recovered tip. Faster recovery is allowed.
+Seed 7 took about 722 simulated seconds in local runs. This is an injected
+message loss on a working TCP connection. It does not establish the cause of
+a production stall. This scenario uses a 20 ms simulation tick.
 
 `multi-peer-longer-chain` starts the primary at the requested height and the backup
 one block ahead. It holds the backup connection until the primary disconnects,
@@ -588,6 +598,7 @@ sequence, so two runs that both omit a checkpoint still fail.
 | Scenario | Intermediate checks |
 | --- | --- |
 | `multi-peer` | Both sources are ready, then the backup remains ready after failover. |
+| `multi-peer-lost-headers` | The first nonempty reply is discarded. Recovery must preserve the primary session and agree across both runs. |
 | `multi-peer-fork-partition` | A failed backup dial and the primary fork tip precede repair. The backup must become the only registered peer and supply the replacement block at height 3. |
 | `multi-peer-growing-forks` | Each height before the backup pulls ahead must have two distinct branch hashes. Both processes must agree on the ordered rounds, the tips and the post-repair reorganization. |
 | `multi-peer-fork-convergence` | After the follower reorganizes, the isolated primary must still have its shorter tip. Both sessions must be ready and all three active chains must converge with no outstanding downloads. |
@@ -739,6 +750,15 @@ and Sync recovery with three disconnects and a missing middle block.
 Two additional cases compare a lost header response with and without churn
 while waiting for the retry.
 
+- `relay-aged-first-request.json` waits 30,001 ms before the first request.
+  `ExpectKnown` checks that the reply resolved the transaction and cleared
+  the queue entry before the harness introduces its recovery peer.
+- `sync-outbound-lost-headers.json` loses the first response on an outbound
+  session during transient peer churn. The stable peer must retry within
+  723 virtual seconds. This upper bound captures the observed delay and
+  allows faster retries. Schedules without `outbound` still use inbound
+  sessions.
+
 For a downloaded sweep artifact, set `CKB_DST_CORPUS` to its absolute
 directory, a single failure directory or a JSON file. The test also runs the
 checked-in cases. Each failure directory contains `original.json` and may
@@ -751,6 +771,13 @@ keep the original input. Reduction is bounded and may leave redundant faults.
 To keep a confirmed regression, copy its JSON file into the corpus under a
 descriptive name and commit it with the fix. Test runs never modify the
 checked-in corpus.
+
+Run `cargo test -p ckb-sync --lib lost_headers_retry_by_session_direction -- --nocapture`
+to compare the same lost reply with an inbound or outbound stable session,
+each with and without ten transient connections. Only the stable session
+changes direction. Seed 7 produced retries after 1,919 and 722 virtual seconds
+respectively. The test bounds the delays and allows faster recovery. The
+outbound case has an extra chain-sync timeout probe outside IBD.
 
 The separate `sync-lost-first-headers.json` case discards the first valid
 SendHeaders response before dispatch. A single inbound session remains

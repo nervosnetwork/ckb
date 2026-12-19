@@ -222,6 +222,7 @@ fn run_p2p_scenarios(seed: u64) {
     run_case("12", "multi-peer-churn", "relay");
     run_case("12", churn::SEEDED, "relay");
     run_case("3", "multi-peer-longer-chain", "sync");
+    run_case("3", "multi-peer-lost-headers", "sync");
     run_case("4", "multi-peer-fork-partition", "sync");
     run_case("12", "multi-peer-fork-partition", "relay");
     run_case("12", "multi-peer-growing-forks", "relay");
@@ -729,6 +730,12 @@ impl RunnerCase {
                 stages.push("complete tip=");
                 stages
             }
+            "multi-peer-lost-headers" => vec![
+                "sources-ready peers=2",
+                "lost-headers dropped=1",
+                "header-recovery stable=true churn=",
+                "complete tip=",
+            ],
             "multi-peer-longer-chain" => vec![
                 "sources-ready peers=1",
                 "primary-offline missing_blocks=1",

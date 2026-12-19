@@ -12,6 +12,7 @@ enum Event {
     Poll(u32),
     DropReply,
     DeliverReply,
+    ExpectKnown,
 }
 
 fn generate(seed: u64) -> Vec<Event> {
@@ -175,6 +176,17 @@ fn run(seed: u64, events: Vec<Event>) -> Result<Vec<usize>, String> {
                         if connected.contains(&peer) {
                             replies.push_back(peer);
                         }
+                    }
+                }
+                Event::ExpectKnown => {
+                    // Check before the automatic recovery peer can mask a missed reply.
+                    if !state.already_known_tx(&hash)
+                        || state.unknown_tx_hashes().get_priority(&hash).is_some()
+                    {
+                        return Err(std::io::Error::other(format!(
+                            "transaction not resolved at event {index}"
+                        ))
+                        .into());
                     }
                 }
                 Event::DropReply => {
@@ -439,6 +451,19 @@ fn fault_schedule_repeats_and_recovery_uses_a_new_session() {
     assert_eq!(run(7, events).unwrap(), vec![0, 1]);
 }
 
+#[test]
+fn relay_expect_known_checks_before_recovery() {
+    let events = vec![Event::Announce(0), Event::Poll(30_001), Event::DropReply];
+    let mut checked = events.clone();
+    checked.push(Event::ExpectKnown);
+    let error = run(7, checked).unwrap_err();
+    assert!(
+        error.contains("transaction not resolved at event 3"),
+        "{error}"
+    );
+    run(7, events).expect("automatic recovery should still work");
+}
+
 fn sync_faults(seed: u64) -> SyncFaults {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x5359_4e43);
     let mut plan = SyncFaults {
@@ -628,6 +653,7 @@ fn sync_worker(case: &SyncCase) -> Result<(), String> {
 #[test]
 fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
     let original = SyncFaults {
+        outbound: false,
         lost_header_requests: 3,
         lose_first_headers: true,
         churn_during_retry: true,
