@@ -2262,6 +2262,8 @@ struct SyncFaults {
     churn_during_retry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sustained_churn: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reverse_blocks: bool,
     lost_header_requests: usize,
     header_delay_ms: u64,
     lost_block: Option<u64>,

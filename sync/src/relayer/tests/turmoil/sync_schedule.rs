@@ -612,10 +612,22 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duratio
         )
         .await?;
         let mut expected_blocks = expected_blocks;
+        // Reorder complete application messages, never the TCP byte stream.
+        // Keep the original streaming path for ordinary schedules.
+        let mut held = Vec::new();
         for _ in 0..(BLOCKS - u64::from(drop_block)) {
             let (response_protocol, block_bytes) = read_frame(&mut socket).await?;
             assert_eq!(response_protocol, SupportProtocols::Sync.protocol_id());
             assert!(expected_blocks.remove(block_bytes.as_slice()));
+            if faults.reverse_blocks {
+                held.push(block_bytes);
+                continue;
+            }
+            follower
+                .received(Arc::clone(&protocol), peer, block_bytes.into())
+                .await;
+        }
+        while let Some(block_bytes) = held.pop() {
             follower
                 .received(Arc::clone(&protocol), peer, block_bytes.into())
                 .await;

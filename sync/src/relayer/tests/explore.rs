@@ -447,11 +447,52 @@ fn sync_faults(seed: u64) -> SyncFaults {
         lost_block: rng.gen_bool(0.75).then(|| rng.gen_range(1..=SYNC_BLOCKS)),
         block_delay_ms: rng.gen_range(1..=100),
         lose_first_headers: rng.gen_ratio(1, 8),
-        churn_during_retry: false,
-        sustained_churn: false,
+        ..Default::default()
     };
     plan.churn_during_retry = plan.lose_first_headers && rng.gen_bool(0.5);
     plan
+}
+
+// Keep the original schedule for every seed. Add one longer paired run
+// per eight consecutive seeds, independent of how a sweep is sharded.
+fn sync_plans(seed: u64) -> impl Iterator<Item = SyncFaults> {
+    let original = sync_faults(seed);
+    let combined = (seed % 8 == 7).then(|| {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x4348_5552_4e21);
+        SyncFaults {
+            lose_first_headers: true,
+            churn_during_retry: true,
+            sustained_churn: true,
+            reverse_blocks: rng.gen_bool(0.5),
+            lost_block: Some(rng.gen_range(1..=SYNC_BLOCKS)),
+            ..original
+        }
+    });
+    std::iter::once(original).chain(combined)
+}
+
+#[test]
+fn combined_sync_plans_preserve_original_seeds_and_round_trip() {
+    let mut losses = std::collections::BTreeSet::new();
+    let mut orders = std::collections::BTreeSet::new();
+    for seed in 0..128 {
+        let mut plans = sync_plans(seed);
+        assert_eq!(plans.next(), Some(sync_faults(seed)));
+        if seed % 8 != 7 {
+            assert_eq!(plans.next(), None);
+            continue;
+        }
+        let plan = plans.next().unwrap();
+        assert!(plan.lose_first_headers && plan.churn_during_retry && plan.sustained_churn);
+        assert_eq!(sync_plans(seed).nth(1), Some(plan));
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        assert_eq!(serde_json::from_slice::<SyncFaults>(&bytes).unwrap(), plan);
+        losses.insert(plan.lost_block.unwrap());
+        orders.insert(plan.reverse_blocks);
+        assert_eq!(plans.next(), None);
+    }
+    assert!(losses.into_iter().eq(1..=SYNC_BLOCKS));
+    assert_eq!(orders.len(), 2);
 }
 
 fn failure_root() -> std::path::PathBuf {
@@ -521,7 +562,8 @@ fn shrink_sync(
         return None;
     }
     let mut best = original;
-    let removals: [fn(&mut SyncFaults); 6] = [
+    let removals: [fn(&mut SyncFaults); 7] = [
+        |p| p.reverse_blocks = false,
         |p| p.lost_block = None,
         |p| p.header_delay_ms = 0,
         |p| p.block_delay_ms = 0,
@@ -590,6 +632,7 @@ fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
         lose_first_headers: true,
         churn_during_retry: true,
         sustained_churn: true,
+        reverse_blocks: true,
         header_delay_ms: 300,
         block_delay_ms: 55,
         lost_block: Some(2),
@@ -626,6 +669,13 @@ fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
             ..Default::default()
         })
     );
+    assert_eq!(
+        shrink_sync(original, |p| p.reverse_blocks),
+        Some(SyncFaults {
+            reverse_blocks: true,
+            ..Default::default()
+        })
+    );
     assert!(shrink_sync(original, |_| false).is_none());
     assert!(shrink_sync(original, |p| p == original).is_none());
     assert_eq!(
@@ -652,11 +702,15 @@ fn seeded_sync_faults() {
     }
     let root = failure_root();
     std::fs::create_dir_all(&root).unwrap();
-    for seed in super::super::tentacle_turmoil::simulation_seeds() {
+    let seeds = super::super::tentacle_turmoil::simulation_seeds();
+    for (seed, faults) in seeds
+        .into_iter()
+        .flat_map(|seed| sync_plans(seed).map(move |plan| (seed, plan)))
+    {
         let case = SyncCase {
             version: 1,
             seed,
-            faults: sync_faults(seed),
+            faults,
         };
         let dir = tempfile::Builder::new()
             .prefix("sync-")

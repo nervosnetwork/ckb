@@ -529,8 +529,20 @@ and may drop one SendBlock. Only the healthy peer uses the simulated TCP link.
 One in eight generated schedules on average also drops the initial healthy reply as described below.
 Half of those schedules also enable `churn_during_retry`. This optional flag
 defaults to false for existing recordings and requires `lose_first_headers`.
-The opt-in `sustained_churn` flag requires `churn_during_retry`. Only explicit
-replays enable it, so generated schedules for existing seeds stay unchanged.
+The `sustained_churn` flag requires `churn_during_retry`.
+
+Every seed keeps its original schedule. Seeds with `seed % 8 == 7` also run
+a second schedule that combines sustained churn with a lost header reply,
+one randomly selected missing block and the original request losses and
+delays. A separate seeded RNG selects the block and whether to set
+`reverse_blocks`. When enabled, the follower buffers the surviving initial
+SendBlock messages and hands them to Sync in reverse order. The retry still
+arrives separately. This models out-of-order replies above TCP.
+
+Run `CKB_DST_SEEDS=7,15 make test-dst-p2p-explore` to include two combined
+schedules. Each has a no-churn control with identical losses and delivery
+order. Replaying a saved JSON file runs just the recorded plan and its
+control when applicable. It never generates additional plans from the seed.
 
 The integration test `seeded_protocol_delays_preserve_discovery_and_relay`
 holds the real Tentacle link over Turmoil after protocol negotiation and
