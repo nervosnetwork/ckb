@@ -13,9 +13,14 @@ def invoke(test, **settings):
     if "CKB_DST_FAILURE_DIR" in env:
         env["CKB_DST_FAILURE_DIR"] = str(Path(env["CKB_DST_FAILURE_DIR"]).absolute())
     env.update(settings)
-    name = f"relayer::tests::turmoil::{test}"
+    if test == "standalone_runner_replays_saved_case":
+        target = ["-p", "ckb-dst", "--test", "runner"]
+        name = test
+    else:
+        target = ["-p", "ckb-sync", "--lib"]
+        name = f"relayer::tests::turmoil::{test}"
     result = subprocess.run(
-        ["cargo", "test", "-p", "ckb-sync", "--lib", "--", "--exact", name,
+        ["cargo", "test", *target, "--", "--exact", name,
          "--nocapture", "--color", "never"],
         cwd=root, env=env, text=True, stdout=subprocess.PIPE,
     )
@@ -30,6 +35,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="case file or corpus directory")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runner", action="store_true",
+                      help="rerun a standalone runner case and its original checks")
     mode.add_argument("--reproduce", action="store_true",
                       help="check a saved session failure in a fresh worker")
     mode.add_argument("--rerun", action="store_true",
@@ -49,6 +56,13 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
+        if args.runner:
+            if path.is_dir():
+                path = path / "runner.json"
+            if not path.is_file():
+                parser.error(f"missing runner input: {path}")
+            invoke("standalone_runner_replays_saved_case", CKB_DST_RUNNER_CASE=str(path))
+            return
         if args.reproduce or args.rerun or args.minimize or args.promote:
             if path.is_dir():
                 path = path / "failure.json"

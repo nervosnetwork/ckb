@@ -2,9 +2,25 @@
 
 use std::{
     io::{Read, Seek},
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+#[test]
+fn standalone_runner_replays_saved_case() {
+    let input = match std::env::var_os("CKB_DST_RUNNER_CASE") {
+        Some(path) => std::fs::read(path).unwrap(),
+        None => br#"{"version":1,"seed":7,"height":3,"fault":"none","workload":"sync"}"#.to_vec(),
+    };
+    let case: RunnerCase = serde_json::from_slice(&input).expect("invalid runner case");
+    assert_eq!(case.version, 1, "unsupported runner case version");
+    eprintln!(
+        "Replaying runner seed={} height={} fault={} workload={}",
+        case.seed, case.height, case.fault, case.workload
+    );
+    case.run();
+}
 
 #[test]
 fn standalone_runner_exercises_p2p_scenarios() {
@@ -22,11 +38,10 @@ fn standalone_runner_exercises_extended_scenarios() {
 
 #[test]
 fn standalone_runner_protocol_trace_records_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("p2p-trace.txt");
-    run_case_with_trace(7, "12", "none", "relay", Some(&path));
-    let trace = std::fs::read_to_string(path).unwrap();
-    assert!(trace.starts_with("seed=7 height=12 fault=none workload=relay\n"));
+    run_case(7, "12", "none", "relay");
+}
+
+fn check_protocol_trace(trace: &str) {
     for protocol in ["sync", "relay"] {
         for event in [
             "connected peer=",
@@ -63,7 +78,7 @@ fn protocol_trace_rejects_multi_process_scenarios() {
         "CKB_DST_PROTOCOL_TRACE={:?} cargo run -p ckb-dst -- 7 3 restart sync",
         path
     );
-    let (status, _, stderr) = run_runner(process, &command);
+    let (status, _, stderr) = run_runner(process, &command, None);
     assert!(!status.success());
     assert!(stderr.contains("protocol tracing does not support"));
     assert!(!path.exists());
@@ -97,7 +112,7 @@ fn standalone_runner_rejects_invalid_scenario_arguments() {
         let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
         process.args(args);
         let command = format!("ckb-dst {}", args.join(" "));
-        let (status, stdout, stderr) = run_runner(process, &command);
+        let (status, stdout, stderr) = run_runner(process, &command, None);
         assert!(!status.success(), "invalid arguments succeeded: {command}");
         assert!(
             stderr.contains(expected_error),
@@ -133,24 +148,9 @@ fn run_p2p_scenarios(seed: u64) {
     run_case("12", "hold-connected", "relay");
     run_case("12", "hold-block", "relay");
     run_case("12", "fork", "relay");
-    let first = run_case("12", "multi-peer", "relay");
-    let second = run_case("12", "multi-peer", "relay");
-    assert_eq!(
-        first, second,
-        "multi-peer produced different outcome fingerprints; rerun with `cargo run -p ckb-dst -- {seed} 12 multi-peer relay`"
-    );
+    run_case("12", "multi-peer", "relay");
     run_case("12", "multi-peer-hold", "relay");
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("churn.trace");
-    let churn = run_case_with_trace(seed, "12", "multi-peer-churn", "relay", Some(&path));
-    assert_eq!(churn, run_case("12", "multi-peer-churn", "relay"));
-    let trace = std::fs::read_to_string(path).unwrap();
-    let (before, offline) = trace.split_once("churn all sources disconnected").unwrap();
-    assert_eq!(before.matches("churn reconnected").count(), 4);
-    let (_, recovery) = offline.split_once("churn backup advanced").unwrap();
-    assert_eq!(recovery.matches("churn reconnected").count(), 1);
-    let (_, synced) = recovery.split_once("node=2 tip-synchronized").unwrap();
-    assert!(synced.contains("node=3 rpc=send_transaction dispatch"));
+    run_case("12", "multi-peer-churn", "relay");
     run_case("3", "multi-peer-longer-chain", "sync");
     run_case("3", "multi-peer-discovery", "sync");
     run_case("12", "multi-peer-discovery", "relay");
@@ -178,55 +178,141 @@ fn run_extended_scenarios(seed: u64) {
     run_case("80", "fork-epoch-indexer", "relay");
     run_case("12", "fork-indexer", "relay");
     run_case("12", "fork-rich-indexer", "relay");
-    let mined_first = run_case("12", "mine-reconnect", "relay");
-    let mined_second = run_case("12", "mine-reconnect", "relay");
-    assert_eq!(
-        mined_first, mined_second,
-        "mine-reconnect produced different results; rerun with `cargo run -p ckb-dst -- {seed} 12 mine-reconnect relay`"
-    );
+    run_case("12", "mine-reconnect", "relay");
     run_case("12", "restart", "relay");
     run_case("12", "crash", "relay");
 }
 
-fn run_case(seed: u64, height: &str, fault: &str, workload: &str) -> String {
-    run_case_with_trace(seed, height, fault, workload, None)
+fn check_churn_trace(trace: &str) {
+    let (before, offline) = trace.split_once("churn all sources disconnected").unwrap();
+    assert_eq!(before.matches("churn reconnected").count(), 4);
+    let (_, recovery) = offline.split_once("churn backup advanced").unwrap();
+    assert_eq!(recovery.matches("churn reconnected").count(), 1);
+    let (_, synced) = recovery.split_once("node=2 tip-synchronized").unwrap();
+    assert!(synced.contains("node=3 rpc=send_transaction dispatch"));
 }
 
-fn run_case_with_trace(
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerCase {
+    version: u8,
     seed: u64,
-    height: &str,
-    fault: &str,
-    workload: &str,
-    trace: Option<&std::path::Path>,
-) -> String {
-    let seed = seed.to_string();
-    let command = format!("cargo run -p ckb-dst -- {seed} {height} {fault} {workload}");
-    let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
-    process.args([seed.as_str(), height, fault, workload]);
-    if let Some(path) = trace {
-        process.env("CKB_DST_PROTOCOL_TRACE", path);
-    } else {
-        process.env_remove("CKB_DST_PROTOCOL_TRACE");
-    }
-    let (status, stdout, stderr) = run_runner(process, &command);
-    assert!(
-        status.success(),
-        "runner failed; rerun with `{command}`: {stderr}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
-        )),
-        "runner output missing success marker; rerun with `{command}`: {}",
-        stdout
-    );
-    stdout
+    height: u64,
+    fault: String,
+    workload: String,
 }
 
-fn run_runner(mut process: Command, command: &str) -> (std::process::ExitStatus, String, String) {
+fn run_case(seed: u64, height: &str, fault: &str, workload: &str) {
+    RunnerCase {
+        version: 1,
+        seed,
+        height: height.parse().unwrap(),
+        fault: fault.into(),
+        workload: workload.into(),
+    }
+    .run();
+}
+
+impl RunnerCase {
+    fn run(&self) {
+        let root = std::env::var_os("CKB_DST_FAILURE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("runner-")
+            .tempdir_in(root)
+            .unwrap();
+        let input = dir.path().join("runner.json");
+        std::fs::write(&input, serde_json::to_vec_pretty(self).unwrap()).unwrap();
+        // Keep the parent assertions inside the same failure boundary as the
+        // worker. A successful process can still have a divergent fingerprint.
+        if let Err(error) = std::panic::catch_unwind(|| self.check(dir.path())) {
+            let path = dir.keep();
+            let reason = error
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| error.downcast_ref::<&str>().copied())
+                .unwrap_or("runner assertion failed");
+            let _ = std::fs::write(path.join("failure.txt"), reason);
+            eprintln!("Runner failure: python3 dst/replay.py --runner {:?}", input);
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    fn check(&self, dir: &Path) {
+        let churn = self.fault == "multi-peer-churn" && self.workload == "relay";
+        let protocol = self.fault == "none" && self.workload == "relay";
+        let trace = (churn || protocol).then(|| dir.join("protocol.trace"));
+        let first = self.launch(dir, 1, trace.as_deref());
+        if churn || matches!(self.fault.as_str(), "multi-peer" | "mine-reconnect") {
+            let second = self.launch(dir, 2, None);
+            assert_eq!(
+                first, second,
+                "{} produced different outcome fingerprints",
+                self.fault
+            );
+        }
+        if let Some(path) = trace {
+            let trace = std::fs::read_to_string(path).unwrap();
+            assert!(trace.starts_with(&format!(
+                "seed={} height={} fault={} workload={}\n",
+                self.seed, self.height, self.fault, self.workload
+            )));
+            if churn {
+                check_churn_trace(&trace);
+            } else {
+                check_protocol_trace(&trace);
+            }
+        }
+    }
+
+    fn launch(&self, dir: &Path, attempt: u8, trace: Option<&Path>) -> String {
+        let seed = self.seed.to_string();
+        let height = self.height.to_string();
+        let fault = self.fault.as_str();
+        let workload = self.workload.as_str();
+        let command = format!("cargo run -p ckb-dst -- {seed} {height} {fault} {workload}");
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+        process.args([seed.as_str(), height.as_str(), fault, workload]);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("CKB_DST_") {
+                process.env_remove(key);
+            }
+        }
+        if let Some(path) = trace {
+            process.env("CKB_DST_PROTOCOL_TRACE", path);
+        }
+        let (status, stdout, stderr) = run_runner(process, &command, Some((dir, attempt)));
+        assert!(
+            status.success(),
+            "runner failed; rerun with `{command}`: {stderr}"
+        );
+        let marker = format!(
+            "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
+        );
+        assert!(
+            stdout.contains(&marker),
+            "runner output missing success marker; rerun with `{command}`: {stdout}"
+        );
+        stdout
+    }
+}
+
+fn run_runner(
+    mut process: Command,
+    command: &str,
+    output: Option<(&Path, u8)>,
+) -> (std::process::ExitStatus, String, String) {
     // Files prevent the child from blocking on unread output while it is polled.
-    let mut stdout = tempfile::tempfile().unwrap();
-    let mut stderr = tempfile::tempfile().unwrap();
+    let log = |stream| match output {
+        Some((dir, attempt)) => {
+            std::fs::File::create_new(dir.join(format!("{attempt}.{stream}"))).unwrap()
+        }
+        None => tempfile::tempfile().unwrap(),
+    };
+    let mut stdout = log("stdout");
+    let mut stderr = log("stderr");
     process.stdout(Stdio::from(stdout.try_clone().unwrap()));
     process.stderr(Stdio::from(stderr.try_clone().unwrap()));
     let mut child = process.spawn().unwrap();

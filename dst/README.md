@@ -156,6 +156,30 @@ leave fields empty. Untracked files and the contents of local edits are not
 saved. Replay warns on environment drift and still runs the case. Legacy
 inputs without this metadata remain valid.
 
+### Rerun a standalone runner failure
+
+The integration tests in `dst/tests/runner.rs` save each workload in a
+unique `runner-*/` directory under `CKB_DST_FAILURE_DIR` (default system
+temp). They write `runner.json` before launch and keep the directory if a
+child fails, exceeds the 50-second wall-clock limit, misses its success
+marker, or fails a trace or cross-process comparison. Successful cases
+remove their own directories. Direct `cargo run` invocations do not use
+this test supervisor.
+
+```sh
+python3 dst/replay.py --runner /path/to/runner-XXXXXX
+python3 dst/replay.py --runner /path/to/runner-XXXXXX/runner.json
+```
+
+Version 1 records the seed, starting height, fault and workload. The
+supervisor repeats the scenario's checks, including the two launches for
+`multi-peer-churn relay`. A successful rerun exits zero. Another failure
+creates a separate directory. Inspect `failure.txt`, numbered stdout and
+stderr files and, when the scenario produced one, `protocol.trace`.
+Use the original revision when comparing results. The runner schedules
+real services and does not replay their exact callback order or verify a
+failure signature. Use the session commands below for recorded events.
+
 ### Reproduce a failed session
 
 The parent process supervises each controlled session for 30 seconds of wall
@@ -527,7 +551,7 @@ requests. Scheduled and manual runs also explore 128 seeds in four independent j
 workflow run number and exercise Tentacle and real services. The controlled
 block queue experiment stays local. Scheduled runs use the default branch.
 On failure, download the workflow artifact for the revision, toolchain and
-available worker journals or Relay cases. Journals contain diagnostic progress,
+available worker journals, runner inputs or Relay cases. Journals contain diagnostic progress,
 not a complete replay case. The workflow retains artifacts for 14 days.
 
 ### Sync recovery during session churn

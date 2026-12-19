@@ -39,3 +39,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }
 tokio-tungstenite = "0.29"
 turmoil = "=0.7.2"
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
