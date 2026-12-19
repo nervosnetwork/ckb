@@ -209,6 +209,11 @@ impl VerifyMgr {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn worker_commands(&self, index: usize) -> watch::Receiver<ChunkCommand> {
+        self.workers[index].0.subscribe()
+    }
+
     fn send_child_command(&self, command: ChunkCommand) {
         for w in &self.workers {
             if let Err(err) = w.0.send(command.clone()) {
@@ -275,7 +280,9 @@ impl VerifyMgr {
                     self.send_child_command(ChunkCommand::Stop);
                     break;
                 },
-                _ = self.command_rx.changed() => {
+                // A closed controller is not a new command. Keep supervising
+                // workers until the service receives its shutdown signal.
+                Ok(()) = self.command_rx.changed() => {
                     let command = self.command_rx.borrow().to_owned();
                     self.send_child_command(command);
                 },
