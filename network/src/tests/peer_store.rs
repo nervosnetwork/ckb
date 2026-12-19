@@ -9,6 +9,27 @@ use crate::{
 };
 use std::collections::HashSet;
 
+#[cfg(feature = "simulation")]
+#[test]
+fn simulated_seed_repeats_address_selection() {
+    let select = |seed| {
+        let mut store = PeerStore::default();
+        for n in 1..=12 {
+            let addr = format!("/ip4/10.0.0.{n}/tcp/8114").parse().unwrap();
+            store.add_outbound_addr(addr, Flags::COMPATIBILITY);
+        }
+        crate::with_simulation_seed(seed, || {
+            store
+                .fetch_random_addrs(5, Flags::COMPATIBILITY)
+                .into_iter()
+                .map(|info| info.addr)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(select(7), select(7));
+    assert_ne!(select(7), select(19));
+}
+
 #[test]
 fn test_add_connected_peer() {
     let mut peer_store: PeerStore = Default::default();

@@ -123,7 +123,7 @@ pub(crate) async fn verify_rtx(
         .await
         .map_err(Reject::Verification)
     } else {
-        block_in_place(|| {
+        let verify = || {
             verify_dao_script_size(&snapshot, Arc::clone(&rtx)).map_err(Reject::Verification)?;
             ContextualTransactionVerifier::new_with_cached_script_cycles(
                 Arc::clone(&rtx),
@@ -134,7 +134,12 @@ pub(crate) async fn verify_rtx(
             )
             .verify(max_tx_verify_cycles, false)
             .map_err(Reject::Verification)
-        })
+        };
+        #[cfg(feature = "simulation")]
+        if ckb_systemtime::simulation_clock_active() {
+            return verify();
+        }
+        block_in_place(verify)
     }
 }
 

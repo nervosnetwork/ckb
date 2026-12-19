@@ -20,6 +20,66 @@ GRCOV_EXCL_STOP  = ^\s*\)(;)?$$
 GRCOV_EXCL_LINE = \s*(((log|ckg_logger)::)?(trace|debug|info|warn|error)|(debug_)?assert(_eq|_ne|_error_eq))!\(.*\)(;)?$$
 
 ##@ Testing
+DST_SYNC := relayer::tests::turmoil::
+DST_EXPLORE := explore::
+DST_CORPUS := $(addprefix $(DST_EXPLORE),replay_ corpus_)
+DST_REPLAY := replay:: $(DST_CORPUS)
+DST_TRACES := failover:: seeded_two_nodes_replay_across_processes sync_and_relay_node_replays_across_processes relay_simulation_replays_across_processes sync_simulation_replays_across_processes
+DST_SERVICE := two_node_trace_ two_simulated_nodes_ simulated_node_persists_ simulated_node_cleans_ sync_and_relay_complete_ sync_recovers_ sync_retries_lost_
+DST_EXPERIMENT := controlled_block_sync_replays_across_processes
+
+.PHONY: test-dst-p2p test-dst-p2p-fast test-dst-p2p-replay test-dst-p2p-traces test-dst-p2p-integration test-dst-p2p-experimental
+test-dst-p2p: ## Run all P2P simulation layers sequentially
+	$(MAKE) test-dst-p2p-fast
+	$(MAKE) test-dst-p2p-replay
+	$(MAKE) test-dst-p2p-traces
+	$(MAKE) test-dst-p2p-integration
+	$(MAKE) test-dst-p2p-experimental
+	$(MAKE) test-dst-p2p-explore
+
+.PHONY: test-dst-p2p-explore
+test-dst-p2p-explore: ## Generate seeded Sync and Relay faults and check recovery
+	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPLORE) -- --test-threads=1 $(foreach t,$(DST_CORPUS),--skip $(DST_SYNC)$(t))
+
+.PHONY: test-dst-p2p-soak
+test-dst-p2p-soak: ## Check resource growth across 64 three-node simulations in one process
+	cargo run -p ckb-dst -- --soak 64 7
+
+test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
+	python3 dst/check_isolation.py
+	cargo test -p ckb-dst --bin ckb-dst soak::tests
+	cargo test -p ckb-tx-pool --lib service::tests::
+	cargo test -p ckb-tx-pool --features simulation --lib service::tests::
+	cargo test -p ckb-systemtime --features simulation --lib simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-shared --features simulation --lib spills_headers_in_single_thread_simulation -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib -- --test-threads=1 simulation_rng_tests:: network::simulation_lifecycle::
+	cargo test -p ckb-network --features turmoil-transport --lib simulation_test_process:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::addr::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::tests::simulation_session_order -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::identify::tests::simulation_timeout_order -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::ping::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib peer_registry::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib services::outbound_peer::simulation_tests:: -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib simulated_seed_repeats_address_selection -- --test-threads=1
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(DST_SYNC) synchronizer::block_fetch_cmd_tests::simulated_fetch_breaks_ties_by_peer_index $(foreach t,$(DST_EXPLORE) $(DST_REPLAY) $(DST_TRACES) $(DST_SERVICE) $(DST_EXPERIMENT),--skip $(DST_SYNC)$(t))
+	cargo test -p ckb-sync --features simulation --test simulation_api
+	cargo test -p ckb-dst --test runner -- standalone_runner_rejects_invalid checkpoints_detect
+
+test-dst-p2p-replay: ## Replay recorded sessions and the regression corpus
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_REPLAY))
+	python3 dst/test_replay.py
+
+test-dst-p2p-traces: ## Compare selected events from independent seeded runs
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_TRACES))
+
+test-dst-p2p-integration: ## Exercise Tentacle, services and the standalone runner
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil:: -- --test-threads=1
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_SERVICE)) relayer::tests::tentacle_turmoil::
+	cargo test -p ckb-dst --test runner -- --test-threads=1 standalone_runner_exercises_p2p_scenarios standalone_runner_releases_temporary_databases protocol_trace
+
+test-dst-p2p-experimental: ## Check the controlled block queue model separately
+	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPERIMENT) -- --test-threads=1
+
 .PHONY: doc-test
 doc-test: ## Run doc tests
 	cargo test --all --doc

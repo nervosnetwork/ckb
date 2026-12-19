@@ -187,7 +187,6 @@ fn test_locator() {
 
 #[test]
 fn test_locate_latest_common_block() {
-    let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
     let consensus = Consensus::default();
     let (chain1, shared1, synchronizer1) = start_chain(Some(consensus.clone()));
     let (chain2, shared2, synchronizer2) = start_chain(Some(consensus.clone()));

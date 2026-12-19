@@ -1,0 +1,708 @@
+# CKB simulation runner
+
+## Goal and scope
+
+The goal of this experiment is deterministic simulation testing of CKB's P2P
+behavior: peer connections and protocol lifecycle, Sync and Relay messages,
+timeouts, retries, disconnections, reconnections and recovery under network
+faults. Chain and transaction services may be used to drive and check those
+paths; they do not imply full-node deterministic simulation.
+
+The P2P work should exercise real protocol handlers, check fault injection and
+recovery, support seed sweeps with actionable failure information, and document
+which clocks, randomness and scheduling remain uncontrolled. A seed alone does
+not guarantee replay. Real Tentacle lifecycle tests remain valuable integration
+tests, but do not need to have identical internal schedules to validate the
+deterministic protocol model. The existing RPC, mining, indexer and storage
+scenarios remain useful integration experiments, but comprehensive coverage of
+those subsystems is not a completion criterion for the P2P goal.
+
+The P2P suite covers encrypted Tentacle sessions and protocol negotiation,
+Identify and Ping deadlines, Discovery address exchange, Sync and Relay,
+block and transaction retries, peer failover, and connection recovery. Tests
+exercise both individual protocol handlers with a simulated context and real
+Tentacle services over Turmoil TCP. The former do not test Tentacle framing or
+backpressure. Seed and selected-trace checks cover the recorded outcomes only.
+
+## Production isolation
+
+Run `python3 dst/check_isolation.py` to check the default node and the production
+build with `with_sentry,with_dns_seeding`. The check walks normal and build
+dependencies for the host target. It rejects Turmoil, the DST runner and CKB
+simulation features. Development dependencies are intentionally excluded.
+
+Building the entire workspace can unify features with the runner. Even then,
+remote transaction submission keeps the native blocking reply outside an active
+simulation clock. A single-threaded simulation needs an asynchronous reply so
+the pool can run. Address selection only sorts hash sets inside a seeded scope.
+`make test-dst-p2p-fast` checks the dependency graph and runs the controller
+tests both with and without the simulation feature.
+
+## Architecture review and proposed direction
+
+The current branch explores both a controlled protocol boundary and real
+Tentacle/chain-service integration. Combining the latter with a demand for complete
+deterministic replay has required simulation-specific scheduling and behavior:
+seeded ordering, a controlled block queue, and adapters around blocking work. These
+can make particular tests reproducible while changing which production
+interleavings they exercise. A passing simulated trace alone does not establish
+that the production execution has the same schedule.
+
+Some limits come from the simulation boundary. Turmoil controls its simulated
+network and runtime time; it does not automatically control OS threads, RocksDB,
+system randomness, or every background task. Its TCP partition model also does
+not reproduce normal TCP retransmission. Other difficulties come from our choice
+to combine real Tentacle, chain service and transaction pool in the same virtual
+world. In particular, Tentacle's encrypted handshake uses randomness outside the
+seed, and real chain workers can make same-seed observations differ.
+
+Chain fixtures run outside Turmoil on a dedicated two-worker Tokio runtime.
+Keep its owner alive until the fixture chain and relayer have dropped. Some
+services wait for process-wide shutdown, so releasing a handle alone can leave
+tasks running across scenarios. Simulated nodes pass their current runtime to
+`SharedBuilder` to avoid starting another thread pool. The standalone runner
+owns a fresh database directory for each round. Restart stages share only the
+follower database. Supervisors own worker scratch directories so they can
+remove RocksDB files after normal exit or forced termination. Replay inputs
+and failure journals live outside those scratch directories.
+Run `cargo test -p ckb-sync --lib simulated_node_cleans_up_fixture_runtime`
+to check that pending fixture tasks are cancelled at teardown.
+
+The proposed next direction is to keep the deterministic P2P main path focused on
+real Sync/Relay handlers with controlled messages, connections, timers, and an
+explicit chain-state boundary. Define which behaviors are real and which are
+modeled before adding more adapters. Keep real Tentacle and real chain-service
+scenarios as separate integration tests for behaviors that the model cannot cover;
+they need not reproduce every internal event byte for byte. Fiber's
+[local-reference DST design](https://github.com/nervosnetwork/fiber/blob/88beda96586bbdb5a31c741b37d91eefaa8b8905/tests/fiber-dst/README.md)
+is a useful comparison: it runs real business actors with a simulated peer adapter
+and mock chain. Its boundary and guarantees should not be assumed to apply to CKB
+without verification.
+
+The [controlled block queue](../sync/src/relayer/tests/turmoil/two_nodes.rs)
+remains experimental. It serializes verification and waits for stored parents,
+so it cannot reproduce production orphan handling or chain worker scheduling.
+The driver waits for a chain callback on a blocking worker. Tokio inhibits
+automatic time advancement during this wait and the host can service the
+transaction pool. The driver checks that virtual time stays fixed for every
+block. The regular two-node tests retain asynchronous block processing.
+
+## Current P2P test boundaries
+
+| Layer | What runs | What it establishes |
+| --- | --- | --- |
+| Controlled protocol | Real Sync and Relay handlers with a simulated protocol context, messages, peers and timers; selected sessions can be recorded and replayed. | Protocol behavior for the recorded inputs and the explicitly controlled event loop. The scripted peer and chain boundary are models. |
+| Network integration | Real Tentacle services and protocol handlers over Turmoil TCP, plus the standalone runner with chain and transaction services. | Handshake, protocol lifecycle and end-to-end behavior for selected faults. Real threads, storage and handshake randomness prevent complete deterministic replay. |
+| Experimental scheduling | Controlled block submission and the combined chain/transaction-pool waiting experiment. | Restricted interleavings only; these adapters serialize or alter scheduling and are not a substitute for the production asynchronous path. |
+
+This classification describes the current branch, not a completed separation into
+independent test packages. `make test-dst-p2p` runs tests from these layers; a
+passing run does not guarantee byte-for-byte replay or cover every peer schedule.
+
+## Record and replay P2P cases
+
+From the repository root, choose a new filename and run:
+
+```sh
+python3 dst/replay.py /tmp/session.json --record failed-send-retry --seed 7
+python3 dst/replay.py /tmp/session.json
+python3 dst/replay.py sync/src/relayer/tests/fixtures/corpus
+```
+
+The Sync/Relay scenarios are `initial-link-hold`,
+`disconnect-before-announcement` and `failed-send-retry`.
+The Sync fixture checks exact GetHeaders and GetBlocks messages in three
+scenarios.
+
+- `sync-block-download` delivers all three blocks from one peer.
+- `sync-block-retry` withholds block 3, polls at the download deadline and
+  again 1 ms later.
+- `sync-block-failover` connects two peers, disconnects the first after
+  block 1 and requests only blocks 2 and 3 from the remaining peer.
+
+Each Sync input has a checkpoint
+with the verified tip height, best header height and in-flight requests
+(height, peer and virtual request time in milliseconds). The simulation waits
+for verification after each delivered block. This fixes the observation
+boundary without recording chain-thread scheduling. The peer replies and
+timer polls follow an explicit script.
+The command refuses to overwrite files. Replay selects only the supplied file
+or directory. A failure directory uses its verified reduction if available.
+Pass the original JSON file directly to bypass reduction. All cases carry
+`version` and `seed`. New files identify their payload with `kind`; older
+untagged files remain readable.
+
+| Kind | Input | What replay checks |
+| --- | --- | --- |
+| session | Fixed fixture, epoch and timed actions | Protocol outputs, deadlines, final state and versioned checkpoints |
+| relay | Peer and transaction events | Request ownership, retry timing and recovery |
+| sync | Session and message faults | Header progress, block retries and final tip |
+| mixed | Two link holds | Six milestones across two Tentacle processes |
+
+Only session cases contain the recorded protocol messages. Runner logs and
+worker progress files are diagnostic output and cannot be replayed.
+
+Version 5 adds per-peer header sync phases, suspension or tip deadlines,
+best known heights and chain timeouts to both fixtures. The GetHeaders
+cache records peer, locator hash and remaining cooldown in virtual
+milliseconds. A zero cooldown means an entry can be retried even if the LRU
+still contains it. Relay also records the queued transaction retry delay.
+Older sessions check the fields available in their format.
+
+### Recording environment
+
+New session and failure files include the Git revision and tracked-change
+flag, local Rust version, architecture and OS, selected ckb-sync features,
+debug assertions, Cargo.lock digest and locked versions of Tokio, Tentacle,
+Turmoil and rand. The versions describe the workspace lockfile, including
+multiple versions of the same crate. Missing tools or a source archive can
+leave fields empty. Untracked files and the contents of local edits are not
+saved. Replay warns on environment drift and still runs the case. Legacy
+inputs without this metadata remain valid.
+
+### Rerun a standalone runner failure
+
+The integration tests in `dst/tests/runner.rs` save each workload in a
+unique `runner-*/` directory under `CKB_DST_FAILURE_DIR` (default system
+temp). They write `runner.json` before launch and keep the directory if a
+child fails, exceeds the 50-second wall-clock limit, misses its success
+marker, or fails a trace or cross-process comparison. Successful cases
+remove their own directories. Direct `cargo run` invocations do not use
+this test supervisor.
+
+```sh
+python3 dst/replay.py --runner /path/to/runner-XXXXXX
+python3 dst/replay.py --runner /path/to/runner-XXXXXX/runner.json
+```
+
+Version 1 records the seed, starting height, fault and workload. The
+supervisor repeats the scenario's checks, including the two launches for
+`multi-peer-churn relay`. A successful rerun exits zero. Another failure
+creates a separate directory. Inspect `failure.txt`, numbered stdout and
+stderr files and, when the scenario produced one, `protocol.trace`.
+Use the original revision when comparing results. The runner schedules
+real services and does not replay their exact callback order or verify a
+failure signature. Use the session commands below for recorded events.
+
+### Reproduce a failed session
+
+The parent process supervises each controlled session for 30 seconds of wall
+time. A worker panic, unsuccessful exit or timeout leaves a unique
+`session-*/` directory under `CKB_DST_FAILURE_DIR` (default system temp).
+CI uploads this directory on failure. The parent prints its path. Successful
+workers clean up their temporary files.
+
+```sh
+python3 dst/replay.py /path/to/session-XXXXXX/failure.json --reproduce
+```
+
+The file contains the input, failure signature and complete journal entries
+through the last attempted action. For a failed recording, `--reproduce`
+dispatches the saved events directly to the protocol handlers in a fresh
+worker. It checks available outputs and checkpoints, stopping at the last
+journal entry even if that entry is mid-step. For a failed replay it consumes
+the saved complete session, including the expected outputs. No original file
+is needed.
+
+Use `--rerun` in place of `--reproduce` to repeat the original worker job.
+For a recording this regenerates the scenario from its seed and checks the
+observed events against the journal. This can help when the failure occurred
+in the recorder, transport or an unrecorded wait after the last event.
+Both commands report a clean run as a failure to reproduce.
+The directory also retains worker output and the raw journal, including
+any unfinished last line. In `context.log`, `>` marks the last attempted
+action. Up to two nearby entries on either side show the recorded context.
+Entries after the marker have not run. Checkpoint diagnostics report the
+first different field and both values. For example, `inflight[0][2]` is the
+first in-flight block's request time. A partial recording cannot be used as a complete
+session.
+
+The command exits successfully only for a matching nonempty action sequence
+and the same panic site and first message line, or another timeout at that
+point. Use the same revision for comparisons because source locations can
+move. A matching timeout identifies the same observed stall boundary. It
+cannot establish a common cause, especially under host load. Completion,
+a different failure and insufficient evidence all exit unsuccessfully with
+distinct diagnostics. This check covers the session worker only. Build
+errors and failures of the supervising process are outside its scope.
+
+### Minimize a session failure
+
+```sh
+python3 dst/replay.py failure.json --minimize short.json
+python3 dst/replay.py short.json --reproduce
+```
+
+The reducer verifies the original, drops unexecuted trailing events when
+possible and tries deleting contiguous groups before individual events. Each
+candidate must reproduce the same failure in a fresh worker with the same
+terminal event. The diagnostic action index can move. A final independent
+check must pass before publishing a smaller file. The command refuses to
+overwrite files and leaves no output for an unstable or irreducible input.
+The search allows 24 deletion attempts for panics and four for timeouts.
+This bounds the work without guaranteeing a globally minimal example.
+A reduced failure can be incomplete. Keep the original session for regression
+testing after a fix.
+
+### Promote a fixed session to the regression corpus
+
+After fixing a failure, use the original artifact and choose a descriptive
+filename under the checked-in corpus.
+
+```sh
+python3 dst/replay.py failure.json --promote sync/src/relayer/tests/fixtures/corpus/peer-recovery.json
+```
+
+A failed recording is first recorded again with the original scenario and
+seed. A failed replay already contains its input. The complete session must
+start with the saved journal and pass two fresh replays before publication.
+The output is a normal tagged case picked up by `make test-dst-p2p-replay`.
+If a fix intentionally changes earlier outputs, review the changed behavior
+and record a new fixture separately.
+
+## Running scenarios
+
+Start with `make test-dst-p2p-replay`. It checks recorded Sync/Relay
+sessions, the regression corpus and the CLI across fresh processes. For a
+session output mismatch, use the zero-based action index to look up the event
+in `actions`. The diagnostic includes virtual time and the first differing
+payload byte when the bytes differ. Session checkpoints compare selected
+protocol state. Storage and background service scheduling remain outside
+the recording.
+
+All six session scenarios run with seeds 7 and 19. Each is recorded twice
+in separate workers and every recording is replayed in a fresh process.
+Recordings must match byte for byte within a seed. A mismatch preserves both
+JSON files in a `drift-*` directory under the failure root. Scheduled and
+manual CI also include seeds 0 and 42 and use three repetitions. Run the
+same stability check locally with
+
+```sh
+CKB_DST_REPLAY_EXTRA_SEEDS=0,42 CKB_DST_REPLAY_RUNS=3 make test-dst-p2p-replay
+```
+
+The block fixture uses scripted events. Changing its Turmoil seed checks
+repeatability across runtime seeds without generating new fault schedules.
+
+Other targets exercise separate parts of the simulation.
+
+- `make test-dst-p2p-fast` checks local protocol behavior.
+- `make test-dst-p2p-traces` compares selected events from independent seeded
+  runs without feeding a recorded session back into the handlers.
+  It includes [three- and four-node Sync failover](../sync/src/relayer/tests/turmoil/failover.rs)
+  over Turmoil TCP. Run `cargo test -p ckb-sync --lib four_node_sync_failover`
+  for consecutive disconnects, a reply from the old session after reconnect,
+  and the missing-headers control.
+  On a busy host, `CKB_DST_TRACE_TIMEOUT_SECS=120 make test-dst-p2p-traces`
+  allows each comparison worker up to two minutes of wall time. The default
+  is 30 seconds. See [timeout diagnosis](../sync/src/relayer/tests/turmoil.md#trace-worker-timeouts).
+- `make test-dst-p2p-explore` generates new Sync and Relay schedules.
+- `make test-dst-p2p-integration` exercises real services and Tentacle.
+- `make test-dst-p2p-soak` repeats the three-node churn scenario 64 times
+  in one process. This optional local check runs separately from the suite.
+- `make test-dst-p2p-experimental` isolates the controlled block queue.
+
+New Sync simulation tests default to the fast group unless classified in
+the Makefile.
+
+Run `make test-dst-p2p` for the simulation clock and header-storage adapter
+checks, network protocol and peer-selection tests, Sync/Relay tests, the public
+simulation API check, and standalone P2P scenarios. Set `CKB_DST_SEEDS=1,2,3` to select seeds for the
+configurable Sync/Relay and standalone scenarios; some protocol tests use fixed
+seeds. The extended standalone scenarios remain in a separate test;
+`cargo test -p ckb-dst` runs both. The protocol-level tests and their limits are
+described in `sync/src/relayer/tests/turmoil.md`, including how to record and
+replay controlled Sync/Relay sessions, including a send-failure retry, at the
+simulated protocol-context boundary.
+
+Run `cargo run -p ckb-dst -- 7 3` to synchronize a three-block fixture between
+two nodes over Turmoil TCP. The arguments are the seed and the fixture height
+(1–100). `cargo test -p ckb-dst` checks the executable in a separate process.
+Set `CKB_DST_SEEDS=1,2,3` to run all standalone scenarios for each listed seed;
+the default is seed 7. A failure prints the command for the failing scenario.
+The same seed and arguments do not guarantee identical scheduling or replay.
+To inspect Sync and Relay handler entry events, set a trace file path, for
+example `CKB_DST_PROTOCOL_TRACE=/tmp/ckb-p2p.trace cargo run -p ckb-dst -- 7 12 none relay`.
+The file includes the scenario, simulated timestamps, connection and timer
+events, hashes of received messages, chain notifications and ready markers,
+wallet requests and dispatch/completion of simulated blocking RPC calls.
+Notifications may be coalesced and are observed after publication. The log
+omits outgoing messages, other protocols, task scheduling and wire bytes; it is
+an observation log, not a complete replay. Existing OS threads can make the log
+differ for the same seed, and enabling observation itself can affect scheduling.
+Tracing is not supported for the multi-process restart and crash scenarios.
+Add `hold` as a third argument to hold the link for two virtual seconds before
+releasing it, then require synchronization to complete. The default is `none`.
+Use `hold-connected` to hold an established connection for two virtual seconds;
+the relay workload is submitted only after the link is released.
+Use `hold-block` to hold an in-flight block response past the download timeout;
+the runner requires the block request timestamp to advance before releasing the
+link and completing synchronization.
+Use `hold-rpc` to hold the established RPC connection after the request is
+written, require that it remains incomplete for two virtual seconds, then
+release the link and verify the responses.
+Use `mine` with the relay workload to build and fully verify blocks from the
+source's real templates, submit them through Miner RPC, and require the follower to
+adopt the proposal and transaction commitment. The harness waits for the follower
+to adopt each block before building the next; it is not a concurrent mining test.
+The simulated miner sets each block's timestamp to its parent timestamp plus one
+millisecond, removing template generation timing from this workload's outcome.
+Pool and Miner RPC requests use Turmoil TCP from a separate simulated wallet
+and the production stream handler. Their blocking methods are dispatched to real
+blocking threads by a simulation adapter, with the simulated wall-clock time
+sampled at dispatch and scoped to that call. Other threads and scheduling are
+not fully virtualized.
+The harness directs the wallet's requests through an in-process command channel.
+Use `mine-hold` to pause the P2P link after the follower adopts the proposal
+block, require the next mined block to remain undelivered, then release the link
+and complete transaction commitment.
+Use `mine-reconnect` to disconnect after the proposal block, wait for the real
+outbound service to reconnect, then continue transaction commitment.
+Use `mine-wallet-hold` to hold the wallet-to-node link after transaction
+submission is written, release it after two virtual seconds, and complete the
+relay and mining workload.
+Use `mine-crash` to kill the simulation process after the follower commits the
+transaction, then open the same database in a new process and check the saved
+tip and committed transaction. A further simulation reopens that database,
+reconstructs a source from the recovered chain and syncs one additional block.
+The recovered blocks are exported to construct a fixture with verification
+disabled; the restarted source verifies them before serving the follower. This
+does not simulate power loss or disk failures.
+Use `mine-indexer` to run the follower's real Indexer with a RocksDB secondary
+database, then query its tip and the committed transaction output over RPC. Its
+storage operations and blocking sync workers run outside virtual scheduling.
+Use `fork-indexer` to wait until the follower's Indexer has indexed a divergent
+chain and its unique output, then synchronize the longer chain and check the
+Indexer catches up and removes that fork-only output. It requires height 12–99
+and constructs the source one block higher than the requested fixture height.
+The fork-only output comes from a distinct miner reward script; the fork blocks
+are validated during fixture construction and again by the follower.
+`mine-rich-indexer` and `fork-rich-indexer` exercise the same transaction and
+rollback checks with the real SQLite-backed Rich Indexer. SQLite and the
+blocking initialization and sync workers remain outside virtual scheduling;
+the PostgreSQL backend is not covered.
+`mine-subscription` subscribes to source tip headers and new transactions over
+TCP, checks both notifications and unsubscribes. The client accepts both the existing
+JSON-string payload and a structured payload; the existing double encoding is
+tracked in `CODE_AUDIT.md`. Subscription IDs use randomness outside this runner's
+seed and are not part of its compared outcome fingerprints.
+Both TCP and WebSocket subscription scenarios also generate another block after
+unsubscribe and require no subsequent notification during a short virtual window.
+`mine-http` runs the production Axum HTTP RPC router on a Turmoil listener and
+checks health, invalid method, invalid JSON and the source chain tip from a
+separate simulated client. `mine-websocket`
+uses the production WebSocket route to subscribe, receive a mined header and
+unsubscribe; WebSocket handshake randomness remains outside the scenario seed.
+`mine-reject` first submits a transaction whose output exceeds its input, checks
+the RPC rejection and absence from the source pool, then completes the valid
+transaction workload.
+`mine-future` submits a block too far ahead of simulated time through Miner RPC,
+requires a timestamp rejection, and then commits the valid workload.
+`mine-epoch` uses a shortened dummy consensus epoch and verifies that the source
+and follower synchronize and commit a transaction across epoch boundaries. It
+requires height at least 22; the runner test uses height 80 and checks at least
+two boundaries. This is not a mainnet consensus configuration.
+`fork-epoch-indexer` combines that shortened epoch configuration with a fully
+verified fork and checks Indexer rollback after synchronizing the longer chain.
+Use `fork` to start the follower on a shorter divergent chain and require it to
+reorganize to the source chain. This mode requires height at least 4.
+Use `multi-peer` to connect the follower to two equivalent source nodes, remove
+the primary connection and suppress its redial, then require the backup peer to
+remain connected while the workload completes. With `relay`, the transaction is
+submitted after failover. Block synchronization may complete before or during
+failover; this scenario does not prove that the backup supplied the remaining
+blocks after primary disconnection. `multi-peer-hold` also holds the primary link
+while the connection is removed, then releases it before requiring failover and
+transaction relay to complete.
+
+Run `cargo run -p ckb-dst -- 7 12 multi-peer-churn relay` for three Tentacle
+nodes over Turmoil TCP. The follower disconnects the primary and backup in
+turn, twice each. Each redial must negotiate Identify, Sync and Relay on a
+new session for the same peer while the other session stays connected.
+The runner then suppresses primary redials, disconnects the last source
+and checks that the follower has no peers and lacks the target block.
+While the backup link is held, the backup alone verifies one additional
+fixture block. After release, the follower must reconnect, reach that exact
+tip and, for `relay`, accept a transaction. The `sync` workload omits the
+transaction. Use a starting height below 100.
+
+The runner test checks the first process's full protocol trace and compares
+selected checkpoints and final results with a second process using the same seed.
+The four alternating disconnects and final outage are scripted. Session
+numbers and the ordering of unrelated callbacks may vary between runs.
+
+`multi-peer-longer-chain` starts the primary at the requested height and the backup
+one block ahead. It holds the backup connection until the primary disconnects,
+checks that the follower has not reached the backup tip, then releases the link
+and requires the follower to synchronize that tip. This covers block sync from
+the backup after failover; the backup already has the extra block before the
+scenario starts. It uses the `sync` workload and requires height below 100.
+`multi-peer-discovery` gives the backup up to three additional blocks, limited
+by the height-100 fixture cap, and configures the follower with only the primary
+address. The primary's initial peer store contains
+the backup address. The test waits for Discovery and an outbound Feeler selection,
+disconnects the primary, then releases the held backup link and requires the
+follower to synchronize the backup tip. Local-address discovery is enabled for
+the virtual IPs. The peer-store fixture models prior knowledge; real sockets and
+whole-node deterministic replay are outside this scenario.
+With the `relay` workload, the synchronized follower also receives and verifies
+a transaction after the failover.
+`multi-peer-discovery-retry` initially leaves the backup offline. It waits for
+the discovered Feeler dial to fail and clear its pending state, disconnects the
+primary, then starts the backup and requires the retry, synchronization of its
+additional blocks, and optional transaction relay to complete.
+Use `reconnect` to disconnect an established session and require the outbound
+service to reconnect before the workload completes. Both reconnect scenarios
+require a different session ID with Identify and Sync connected before the
+relay workload proceeds.
+Use `message-reconnect` to send a real DisconnectMessage protocol message and
+require the remote node to disconnect and the outbound service to reconnect.
+Use `dial-failure` to fail the first outbound attempt and require a later retry
+to connect and complete the workload.
+Use `restart` to run two successive simulation processes against the same
+follower RocksDB. The second verifies the saved tip and synchronizes one more
+block. This is a normal shutdown and reopen, not a crash or disk fault; its
+initial height must be below 100.
+Use `crash` to kill the first process after the follower reaches the checked
+workload checkpoint, then reopen the same database in a second process and
+continue syncing. This tests process termination at that checkpoint only; it
+does not simulate power loss, disk write failures or tx-pool persistence.
+Add `relay` as the fourth argument to submit a transaction through Pool RPC after
+synchronization and require it to appear in the follower's transaction pool. For example,
+`cargo run -p ckb-dst -- 7 12 hold relay`. This workload needs a height with a
+spendable cellbase; the default fourth argument is `sync`.
+
+The nodes run real Tentacle, Identify, Ping, Discovery, Time, Sync, Relay,
+transaction pool and chain services, plus a real LightClient server queried by a
+scripted client. Completion requires a Time message and a LightClient response
+matching the source tip. Fixture construction inserts blocks with verification
+disabled; the source node then verifies them through the normal chain path, and
+the follower downloads through normal Sync. Divergent follower fixture blocks
+are also fully verified. The runner binds
+the virtual listener, and the real outbound peer service initiates the initial
+connection through the Turmoil transport adapter. Blocking chain workers, storage,
+handshake randomness and some scheduling remain outside Turmoil, so a seed does
+not yet guarantee full deterministic replay. For the broader integration tests
+and their limits, see `sync/src/relayer/tests/turmoil.md`.
+Real Tentacle secio handshakes use system randomness for nonces and ephemeral
+keys. Same-seed tests compare selected protocol events; a separate test confirms
+that the dialer's full outbound wire bytes differ across processes.
+In a seeded simulation Discovery uses a simulation-only stable Bloom filter
+whose hashing and bucket decay use seeded randomness. It follows the algorithm
+in `bloom-filters` 0.1.2, but is a separate implementation because that crate
+does not accept an RNG; ordinary nodes continue to use the production filter.
+The two implementations must be kept in sync when the dependency changes.
+The runner configures direct simulated connections and does not enable the
+HolePunching protocol. A separate network test checks protocol negotiation and
+registration over Turmoil; NAT traversal uses real sockets and randomness and is
+not covered. DNS seeding currently returns immediately in CKB because its
+verification key is empty; the runner does not simulate DNS resolution.
+The standalone supervisor compares both the final output and an ordered
+sequence of checkpoints in two fresh processes. Each scenario has a required
+sequence, so two runs that both omit a checkpoint still fail.
+
+| Scenario | Intermediate checks |
+| --- | --- |
+| `multi-peer` | Both sources are ready, then the backup remains ready after failover. |
+| `multi-peer-churn relay` | The primary and backup alternate twice. Retired sessions must leave Sync and release their downloads. Both sources go offline before the backup advances. Only the backup reconnects. |
+| `mine-reconnect` | The follower's active tip must match the proposal block before disconnection, while offline and after reconnection. |
+
+The last checkpoint compares the verified tip, best header, outstanding
+block count and transaction pool membership. Downloads must be clear.
+The second churn process keeps full tracing disabled. Both processes emit
+`DST_CHECKPOINT` lines in their numbered stderr files, retained on failure.
+The comparison excludes session IDs, timestamps and unrelated callbacks.
+Use `python3 dst/replay.py --runner /path/to/runner-XXXXXX` to repeat both
+processes and their checks.
+
+The source starts the real block-filter builder before receiving new blocks;
+the runner waits for the tip filter and checks a scripted genesis-filter query
+against the generated bytes. Initial filter construction uses a real blocking
+thread, while the simulated watcher performs subsequent builds inline.
+Both nodes also start the real block assembler. Before connecting peers, the
+source obtains a block template through Miner RPC and verifies that its parent
+matches the tip; the synchronous RPC handler runs on a real blocking thread.
+For the relay workload, a source must also produce a template proposing the
+relayed transaction before the scenario can finish. Only the `mine` mode then
+continues through proposal and commitment blocks.
+After synchronization a separate simulated client queries the follower's
+`get_tip_header`, `get_peers` and `get_deployments_info` over Turmoil TCP and
+checks the synchronized tip, deployment tip and connected peer list. It uses the production
+TCP RPC framing and handler. The separate `mine-http` and `mine-websocket`
+scenarios exercise the production HTTP and WebSocket routes.
+
+### Same-process P2P soak
+
+Run `cargo run -p ckb-dst -- --soak 64 7` on Linux or macOS. The arguments
+are the number of rounds (at least six) and the seed (default 7). Each
+round runs `multi-peer-churn relay` at height 12 with the same seed, then
+drops the simulation and chain services. Reusing the process exposes
+accumulated resources that process exit would otherwise reclaim.
+
+After a 200 ms settling interval, the runner allows up to two seconds for
+all three nodes to release their strong references to `SyncShared` and
+`NetworkState`. It reports the process thread count and current resident
+memory in KiB using Linux `/proc/self/status` or macOS `ps`. From round six
+onward it compares the median of the latest three samples with the median
+of the first three. Growth above two threads or 64 MiB fails the run.
+These budgets flag sustained changes for investigation. Allocator caches
+and host memory pressure affect RSS, and smaller leaks can escape detection.
+These measurements use wall time outside Turmoil and are not replay events.
+Unset `CKB_DST_PROTOCOL_TRACE` before running to avoid reusing a trace path.
+
+### Seeded Relay exploration
+
+Run `CKB_DST_SEEDS=0,1,2,3 make test-dst-p2p-explore` to exercise a single
+transaction across three logical peers. Each reconnect creates a new session.
+The driver invokes the real Sync/Relay connection handlers, injects announcements,
+advances virtual time between explicit Relay polls, and drops or delivers queued
+replies. It checks session registration, request ownership, retry spacing and
+Relay queue state after transitions. Requests to closed sessions receive no
+reply. The driver discards outstanding replies at the end of the fault window
+and introduces a fresh announcing peer if the hash is still unknown. Recovery
+must complete within a bounded number of retries.
+
+These are application events. This model does not drive all background timers,
+simulate TCP retransmission or check transaction validity. Seeds default to 7
+and 19. Keep the generated input when comparing different dependency versions.
+
+Set `CKB_DST_FAILURE_DIR` to a directory for Relay exploration artifacts.
+The default is the system temporary directory. Each run saves its versioned
+`original.json` before execution and removes it on success. If the run returns
+an error, the driver keeps `failure.txt`, checks reproducibility and tries up
+to 48 event deletions or contiguous chunk deletions. It saves `reduced.json`
+only after a shorter input reproduces the same diagnostic again, ignoring the
+event index. Panics and forced exits leave the original input without reduction.
+
+Replay either file in a fresh process with an absolute path:
+
+```sh
+CKB_DST_RELAY_CASE=/tmp/relay-example/original.json cargo test -p ckb-sync --lib seeded_relay_faults -- --nocapture
+```
+
+This replays input events with the same recovery rule. It does not compare
+every output byte or guarantee a globally minimal reproducer.
+
+### Continuous checks
+
+The P2P simulation workflow runs fast checks, replay and default Sync and Relay seeds on relevant pull
+requests. Scheduled and manual runs also explore 128 seeds in four independent jobs derived from the
+workflow run number and exercise Tentacle and real services. The controlled
+block queue experiment stays local. Scheduled runs use the default branch.
+On failure, download the workflow artifact for the revision, toolchain and
+available worker journals, runner inputs or Relay cases. Journals contain diagnostic progress,
+not a complete replay case. The workflow retains artifacts for 14 days.
+
+### Sync recovery during session churn
+
+`CKB_DST_SEEDS=4,6,8 cargo test -p ckb-sync --lib seeded_sync_faults -- --nocapture`
+exercises the non-IBD follower with a healthy peer three blocks ahead.
+The handler sees up to three additional logical sessions. The harness drops
+their GetHeaders requests and disconnects them while the healthy request waits
+for delivery. It checks the remaining session and started-sync counter after
+each disconnect. Once delivery resumes, the follower must reach the exact
+source tip with no outstanding block downloads within one download timeout
+plus six virtual seconds. This allowance covers the compact-block protection
+interval, simulated transport delay and polling. Chain validation also has
+a separate wall-clock guard. The driver delays headers and block responses
+and may drop one SendBlock. Only the healthy peer uses the simulated TCP link.
+One in eight generated schedules on average also drops the initial healthy reply as described below.
+Half of those schedules also enable `churn_during_retry`. This optional flag
+defaults to false for existing recordings and requires `lose_first_headers`.
+The `sustained_churn` flag requires `churn_during_retry`.
+
+Every seed keeps its original schedule. Seeds with `seed % 8 == 7` also run
+a second schedule that combines sustained churn with a lost header reply,
+one randomly selected missing block and the original request losses and
+delays. A separate seeded RNG selects the block and whether to set
+`reverse_blocks`. When enabled, the follower buffers the surviving initial
+SendBlock messages and hands them to Sync in reverse order. The retry still
+arrives separately. This models out-of-order replies above TCP.
+
+Run `CKB_DST_SEEDS=7,15 make test-dst-p2p-explore` to include two combined
+schedules. Each has a no-churn control with identical losses and delivery
+order. Replaying a saved JSON file runs just the recorded plan and its
+control when applicable. It never generates additional plans from the seed.
+
+The integration test `seeded_protocol_delays_preserve_discovery_and_relay`
+holds the real Tentacle link over Turmoil after protocol negotiation and
+again during transaction submission. It checks the follower's tip, pool
+contents after release, Ping RTT and a Discovery address initially known
+only to the source. Seeds choose the two hold durations. This is a behavioral
+check and does not require identical handshake bytes or task schedules.
+
+Run `python3 dst/sweep.py --first 0 --count 128` to scan the same schedules
+locally. Each eight-seed batch runs the Sync and Relay drivers serially. A
+failed test stops its own loop early, so the batch log marks that range failed
+and the sweep proceeds to the next batch. Build or runner errors stop the
+sweep. Results go to `target/dst-failures` or `CKB_DST_FAILURE_DIR`.
+Use distinct directories for concurrent scans with the same starting seed.
+
+### Regression corpus
+
+Run `cargo test -p ckb-sync --lib replay_regression_corpus -- --nocapture`.
+The checked-in schedules under `sync/src/relayer/tests/fixtures/corpus` run
+in filename order. They cover a delayed reply from a superseded Relay peer
+and Sync recovery with three disconnects and a missing middle block.
+Two additional cases compare a lost header response with and without churn
+while waiting for the retry.
+
+For a downloaded sweep artifact, set `CKB_DST_CORPUS` to its absolute
+directory, a single failure directory or a JSON file. The test also runs the
+checked-in cases. Each failure directory contains `original.json` and may
+contain `reduced.json`, which takes precedence. Sync saves the concrete
+fault parameters before execution. On a repeatable Sync test panic, isolated
+workers try removing each fault and reducing session churn. A candidate must
+reproduce the first panic location and message on a final rerun before it is
+saved. Worker timeouts, crashes without a test panic and intermittent failures
+keep the original input. Reduction is bounded and may leave redundant faults.
+To keep a confirmed regression, copy its JSON file into the corpus under a
+descriptive name and commit it with the fix. Test runs never modify the
+checked-in corpus.
+
+The separate `sync-lost-first-headers.json` case discards the first valid
+SendHeaders response before dispatch. A single inbound session remains
+connected, with no unsolicited announcements. The driver dispatches the
+registered header and eviction timers every virtual second. On the current
+implementation the next request arrived about 1,919 seconds after the drop.
+The 15-second GetHeaders deduplication window only permits a new request.
+It does not schedule one. Near the tip, the header controller waits for the
+estimated lag to exceed its inspection threshold.
+
+`sync-churn-during-retry.json` uses the same seed and lost reply. Once per
+virtual minute for up to ten minutes, a fresh logical session connects,
+receives GetHeaders, returns empty SendHeaders and disconnects. These peers
+model the follower's current height. Only the original peer can advance the
+chain. Each empty reply must release just its own started-sync slot. The
+disconnect must leave the original session active with the same local tip
+and best header. Both seed 7 cases retried after 1,919 virtual seconds and
+then caught up. The test permits faster recovery and stops injecting churn
+once the original peer retries.
+
+`sync-sustained-churn.json` adds a fresh logical Sync session on every
+one-second header tick until the stable peer retries. Sessions alternate
+between returning empty headers and disconnecting while still syncing.
+The replay runs a second time with the same seed and losses but no transient
+sessions. Churn must not delay the stable peer's GetHeaders retry relative
+to that control.
+
+The case also drops block 2. During the download timeout, a new session
+connects and disconnects each second around a fetch notification. The
+missing block must keep its original peer and timestamp through the timeout
+boundary. Both runs must recover the source tip and clear in-flight downloads.
+Only the stable peer uses Turmoil TCP. Transient sessions exercise the Sync
+callbacks directly.
+
+This reproduces a previously observed delay in the model. It does not identify
+the cause of a particular live stall. The 33-minute watchdog bounds the
+experiment and allows earlier retries. The block recovery budget starts again
+when the retry is sent. Run the corpus with `--nocapture` to see the delay.
+
+Mixed-protocol integration runs the same serialized seed and hold durations in
+two fresh processes. It compares six milestones in order: Sync hold and release,
+the observed chain tip, Relay hold and release, and the final transaction hash
+and learned address. Completion also requires a Ping RTT. Failure artifacts
+contain a mixed `original.json` that the same `CKB_DST_CORPUS` command accepts.
+Worker journals include virtual times for diagnosis. They are excluded from
+the comparison. This is input replay with selected observations, not a replay
+of Tentacle frames, encryption randomness or background thread scheduling.

@@ -1,0 +1,475 @@
+//! Integration tests for the standalone simulation runner.
+
+use std::{
+    io::{Read, Seek},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[test]
+fn standalone_runner_replays_saved_case() {
+    let input = match std::env::var_os("CKB_DST_RUNNER_CASE") {
+        Some(path) => std::fs::read(path).unwrap(),
+        None => br#"{"version":1,"seed":7,"height":3,"fault":"none","workload":"sync"}"#.to_vec(),
+    };
+    let case: RunnerCase = serde_json::from_slice(&input).expect("invalid runner case");
+    assert_eq!(case.version, 1, "unsupported runner case version");
+    eprintln!(
+        "Replaying runner seed={} height={} fault={} workload={}",
+        case.seed, case.height, case.fault, case.workload
+    );
+    case.run();
+}
+
+#[test]
+fn standalone_runner_exercises_p2p_scenarios() {
+    for seed in simulation_seeds() {
+        run_p2p_scenarios(seed);
+    }
+}
+
+#[test]
+fn standalone_runner_exercises_extended_scenarios() {
+    for seed in simulation_seeds() {
+        run_extended_scenarios(seed);
+    }
+}
+
+#[test]
+fn standalone_runner_protocol_trace_records_events() {
+    run_case(7, "12", "none", "relay");
+}
+
+fn check_protocol_trace(trace: &str) {
+    for protocol in ["sync", "relay"] {
+        for event in [
+            "connected peer=",
+            "received peer=",
+            "received-complete peer=",
+            "notify token=",
+        ] {
+            assert!(
+                trace
+                    .lines()
+                    .any(|line| line.contains(&format!("protocol={protocol} {event}"))),
+                "missing {protocol} {event}"
+            );
+        }
+    }
+    for event in [
+        "rpc=send_transaction dispatch",
+        "rpc=send_transaction complete ok=true",
+        "node=2 chain-notification",
+    ] {
+        assert!(trace.contains(event), "missing {event}");
+    }
+}
+
+#[test]
+fn protocol_trace_rejects_multi_process_scenarios() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p2p-trace.txt");
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+    process
+        .args(["7", "3", "restart", "sync"])
+        .env("CKB_DST_PROTOCOL_TRACE", &path);
+    let command = format!(
+        "CKB_DST_PROTOCOL_TRACE={:?} cargo run -p ckb-dst -- 7 3 restart sync",
+        path
+    );
+    let (status, _, stderr) = run_runner(process, &command, None);
+    assert!(!status.success());
+    assert!(stderr.contains("protocol tracing does not support"));
+    assert!(!path.exists());
+}
+
+// The parent can still clean up if the watchdog kills the runner.
+fn runner_scratch(process: &mut Command) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        process.env(key, root.path());
+    }
+    root
+}
+
+#[test]
+fn standalone_runner_releases_temporary_databases() {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+    process.args(["7", "3", "multi-peer-churn", "sync"]);
+    let root = runner_scratch(&mut process);
+    let (status, _, stderr) = run_runner(process, "ckb-dst 7 3 multi-peer-churn sync", None);
+    assert!(status.success(), "{stderr}");
+    assert_eq!(
+        std::fs::read_dir(root.path()).unwrap().count(),
+        0,
+        "temporary data survived runner exit"
+    );
+}
+
+#[test]
+fn standalone_runner_rejects_invalid_soak_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("previous.trace");
+    std::fs::write(&trace, "previous").unwrap();
+    for (rounds, reason) in [
+        ("5", "soak requires at least 6 rounds"),
+        ("6", "soak would overwrite the protocol trace"),
+    ] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+        process
+            .args(["--soak", rounds])
+            .env("CKB_DST_PROTOCOL_TRACE", &trace);
+        let (status, _, stderr) = run_runner(process, "ckb-dst --soak", None);
+        assert!(!status.success());
+        assert!(stderr.contains(reason), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&trace).unwrap(), "previous");
+    }
+}
+
+#[test]
+fn standalone_runner_rejects_invalid_scenario_arguments() {
+    for (args, expected_error) in [
+        (["not-a-seed", "3", "none", "sync"], "seed must be a u64"),
+        (
+            ["7", "0", "none", "sync"],
+            "height must be between 1 and 100",
+        ),
+        (
+            ["7", "101", "none", "sync"],
+            "height must be between 1 and 100",
+        ),
+        (
+            ["7", "100", "multi-peer-churn", "sync"],
+            "require height below 100",
+        ),
+        (
+            ["7", "3", "unknown-fault", "sync"],
+            "unknown fault scenario",
+        ),
+        (
+            ["7", "3", "none", "unknown-workload"],
+            "workload must be sync or relay",
+        ),
+    ] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+        process.args(args);
+        let command = format!("ckb-dst {}", args.join(" "));
+        let (status, stdout, stderr) = run_runner(process, &command, None);
+        assert!(!status.success(), "invalid arguments succeeded: {command}");
+        assert!(
+            stderr.contains(expected_error),
+            "unexpected error for {command}: {stderr}"
+        );
+        assert!(
+            !stdout.contains("follower synchronized"),
+            "invalid scenario reported success: {command}"
+        );
+    }
+}
+
+fn simulation_seeds() -> Vec<u64> {
+    match std::env::var("CKB_DST_SEEDS") {
+        Ok(seeds) => seeds
+            .split(',')
+            .map(|seed| {
+                seed.trim()
+                    .parse()
+                    .expect("CKB_DST_SEEDS must contain comma-separated u64 values")
+            })
+            .collect(),
+        Err(std::env::VarError::NotPresent) => vec![7],
+        Err(err) => panic!("invalid CKB_DST_SEEDS: {err}"),
+    }
+}
+
+fn run_p2p_scenarios(seed: u64) {
+    let run_case = |height, fault, workload| run_case(seed, height, fault, workload);
+    run_case("3", "none", "sync");
+    run_case("3", "hold", "sync");
+    run_case("12", "hold", "relay");
+    run_case("12", "hold-connected", "relay");
+    run_case("12", "hold-block", "relay");
+    run_case("12", "fork", "relay");
+    run_case("12", "multi-peer", "relay");
+    run_case("12", "multi-peer-hold", "relay");
+    run_case("12", "multi-peer-churn", "relay");
+    run_case("3", "multi-peer-longer-chain", "sync");
+    run_case("3", "multi-peer-discovery", "sync");
+    run_case("12", "multi-peer-discovery", "relay");
+    run_case("12", "multi-peer-discovery-retry", "relay");
+    run_case("12", "reconnect", "relay");
+    run_case("12", "message-reconnect", "relay");
+    run_case("12", "dial-failure", "relay");
+}
+
+fn run_extended_scenarios(seed: u64) {
+    let run_case = |height, fault, workload| run_case(seed, height, fault, workload);
+    run_case("12", "hold-rpc", "relay");
+    run_case("12", "mine", "relay");
+    run_case("12", "mine-hold", "relay");
+    run_case("12", "mine-wallet-hold", "relay");
+    run_case("12", "mine-crash", "relay");
+    run_case("12", "mine-indexer", "relay");
+    run_case("12", "mine-rich-indexer", "relay");
+    run_case("12", "mine-subscription", "relay");
+    run_case("12", "mine-http", "relay");
+    run_case("12", "mine-websocket", "relay");
+    run_case("12", "mine-reject", "relay");
+    run_case("12", "mine-future", "relay");
+    run_case("80", "mine-epoch", "relay");
+    run_case("80", "fork-epoch-indexer", "relay");
+    run_case("12", "fork-indexer", "relay");
+    run_case("12", "fork-rich-indexer", "relay");
+    run_case("12", "mine-reconnect", "relay");
+    run_case("12", "restart", "relay");
+    run_case("12", "crash", "relay");
+}
+
+fn check_churn_trace(trace: &str) {
+    let (before, offline) = trace.split_once("churn all sources disconnected").unwrap();
+    assert_eq!(before.matches("churn reconnected").count(), 4);
+    let (_, recovery) = offline.split_once("churn backup advanced").unwrap();
+    assert_eq!(recovery.matches("churn reconnected").count(), 1);
+    let (_, synced) = recovery.split_once("node=2 tip-synchronized").unwrap();
+    assert!(synced.contains("node=3 rpc=send_transaction dispatch"));
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerCase {
+    version: u8,
+    seed: u64,
+    height: u64,
+    fault: String,
+    workload: String,
+}
+
+fn run_case(seed: u64, height: &str, fault: &str, workload: &str) {
+    RunnerCase {
+        version: 1,
+        seed,
+        height: height.parse().unwrap(),
+        fault: fault.into(),
+        workload: workload.into(),
+    }
+    .run();
+}
+
+// Compare semantic transitions only. Raw diagnostics include session IDs,
+// TCP timing and interleaved callbacks that can differ between processes.
+fn compare_checkpoints(expected: &[&str], left: &str, right: &str) -> Result<(), String> {
+    let mut first = left
+        .lines()
+        .filter_map(|line| line.strip_prefix("DST_CHECKPOINT "));
+    let mut second = right
+        .lines()
+        .filter_map(|line| line.strip_prefix("DST_CHECKPOINT "));
+    for (index, stage) in expected.iter().enumerate() {
+        let a = first.next();
+        let b = second.next();
+        // A trailing '=' marks a value supplied by the fixture, such as a
+        // block hash. Fixed fields must match exactly in both processes.
+        let matches = a.is_some_and(|event| {
+            if stage.ends_with('=') {
+                event
+                    .strip_prefix(stage)
+                    .is_some_and(|value| !value.is_empty())
+            } else {
+                event == *stage
+            }
+        });
+        if a != b || !matches {
+            return Err(format!(
+                "checkpoint {index} expected {stage:?}, first={a:?}, second={b:?}"
+            ));
+        }
+    }
+    if first.next().is_some() || second.next().is_some() {
+        return Err("unexpected trailing checkpoint".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoints_detect_intermediate_drift_even_when_tips_match() {
+    let stages = ["proposal tip=", "complete tip="];
+    let log = "DST_CHECKPOINT proposal tip=A\nDST_CHECKPOINT complete tip=B";
+    compare_checkpoints(&stages, log, &format!("noise\n{log}")).unwrap();
+    for other in [
+        log.replace("tip=A", "tip=C"),
+        log.replace("proposal", "complete"),
+        format!("{log}\nDST_CHECKPOINT complete tip=B"),
+        "DST_CHECKPOINT complete tip=B".into(),
+    ] {
+        assert!(compare_checkpoints(&stages, log, &other).is_err());
+    }
+    assert!(compare_checkpoints(&stages, "", "").is_err());
+    let wrong = "DST_CHECKPOINT sources-ready peers=20";
+    assert!(compare_checkpoints(&["sources-ready peers=2"], wrong, wrong).is_err());
+    let missing = "DST_CHECKPOINT proposal tip=";
+    assert!(compare_checkpoints(&["proposal tip="], missing, missing).is_err());
+}
+
+impl RunnerCase {
+    fn checkpoints(&self) -> &'static [&'static str] {
+        match self.fault.as_str() {
+            "multi-peer" => &[
+                "sources-ready peers=2",
+                "failover backup_ready=true",
+                "complete tip=",
+            ],
+            "multi-peer-churn" if self.workload == "relay" => &[
+                "sources-ready peers=2",
+                "replaced role=primary retired_inflight=0",
+                "replaced role=backup retired_inflight=0",
+                "replaced role=primary retired_inflight=0",
+                "replaced role=backup retired_inflight=0",
+                "failover backup_ready=true",
+                "offline target_missing=true",
+                "backup-advanced tip=",
+                "backup-restored peers=1",
+                "complete tip=",
+            ],
+            "mine-reconnect" => &[
+                "proposal tip=",
+                "miner-offline tip=",
+                "miner-restored tip=",
+                "complete tip=",
+            ],
+            _ => &[],
+        }
+    }
+
+    fn run(&self) {
+        let root = std::env::var_os("CKB_DST_FAILURE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("runner-")
+            .tempdir_in(root)
+            .unwrap();
+        let input = dir.path().join("runner.json");
+        std::fs::write(&input, serde_json::to_vec_pretty(self).unwrap()).unwrap();
+        // Keep the parent assertions inside the same failure boundary as the
+        // worker. A successful process can still have a divergent fingerprint.
+        if let Err(error) = std::panic::catch_unwind(|| self.check(dir.path())) {
+            let path = dir.keep();
+            let reason = error
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| error.downcast_ref::<&str>().copied())
+                .unwrap_or("runner assertion failed");
+            let _ = std::fs::write(path.join("failure.txt"), reason);
+            eprintln!("Runner failure: python3 dst/replay.py --runner {:?}", input);
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    fn check(&self, dir: &Path) {
+        let churn = self.fault == "multi-peer-churn" && self.workload == "relay";
+        let protocol = self.fault == "none" && self.workload == "relay";
+        let trace = (churn || protocol).then(|| dir.join("protocol.trace"));
+        let (first, first_log) = self.launch(dir, 1, trace.as_deref());
+        if !self.checkpoints().is_empty() {
+            let (second, second_log) = self.launch(dir, 2, None);
+            compare_checkpoints(self.checkpoints(), &first_log, &second_log)
+                .unwrap_or_else(|error| panic!("{}: {error}", self.fault));
+            assert_eq!(
+                first, second,
+                "{} produced different outcome fingerprints",
+                self.fault
+            );
+        }
+        if let Some(path) = trace {
+            let trace = std::fs::read_to_string(path).unwrap();
+            assert!(trace.starts_with(&format!(
+                "seed={} height={} fault={} workload={}\n",
+                self.seed, self.height, self.fault, self.workload
+            )));
+            if churn {
+                check_churn_trace(&trace);
+            } else {
+                check_protocol_trace(&trace);
+            }
+        }
+    }
+
+    fn launch(&self, dir: &Path, attempt: u8, trace: Option<&Path>) -> (String, String) {
+        let seed = self.seed.to_string();
+        let height = self.height.to_string();
+        let fault = self.fault.as_str();
+        let workload = self.workload.as_str();
+        let command = format!("cargo run -p ckb-dst -- {seed} {height} {fault} {workload}");
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+        process.args([seed.as_str(), height.as_str(), fault, workload]);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("CKB_DST_") {
+                process.env_remove(key);
+            }
+        }
+        if !self.checkpoints().is_empty() {
+            process.env("CKB_DST_RUNNER_CHECKPOINTS", "1");
+        }
+        if let Some(path) = trace {
+            process.env("CKB_DST_PROTOCOL_TRACE", path);
+        }
+        let _scratch = runner_scratch(&mut process);
+        let (status, stdout, stderr) = run_runner(process, &command, Some((dir, attempt)));
+        assert!(
+            status.success(),
+            "runner failed; rerun with `{command}`: {stderr}"
+        );
+        let marker = format!(
+            "seed={seed} height={height}: follower synchronized (fault={fault}, workload={workload})"
+        );
+        assert!(
+            stdout.contains(&marker),
+            "runner output missing success marker; rerun with `{command}`: {stdout}"
+        );
+        (stdout, stderr)
+    }
+}
+
+fn run_runner(
+    mut process: Command,
+    command: &str,
+    output: Option<(&Path, u8)>,
+) -> (std::process::ExitStatus, String, String) {
+    // Files prevent the child from blocking on unread output while it is polled.
+    let log = |stream| match output {
+        Some((dir, attempt)) => {
+            std::fs::File::create_new(dir.join(format!("{attempt}.{stream}"))).unwrap()
+        }
+        None => tempfile::tempfile().unwrap(),
+    };
+    let mut stdout = log("stdout");
+    let mut stderr = log("stderr");
+    process.stdout(Stdio::from(stdout.try_clone().unwrap()));
+    process.stderr(Stdio::from(stderr.try_clone().unwrap()));
+    let mut child = process.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(50);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            let stdout = read_output(&mut stdout);
+            let stderr = read_output(&mut stderr);
+            panic!("runner timed out; rerun with `{command}`: {stdout}\n{stderr}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = child.wait().unwrap();
+    (status, read_output(&mut stdout), read_output(&mut stderr))
+}
+
+fn read_output(file: &mut std::fs::File) -> String {
+    file.rewind().unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}

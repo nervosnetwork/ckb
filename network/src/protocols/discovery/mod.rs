@@ -51,6 +51,26 @@ impl<M: AddressManager + Send> DiscoveryProtocol<M> {
     }
 }
 
+async fn process_session<M: AddressManager>(
+    state: &mut SessionState,
+    context: &mut ProtocolContext,
+    id: SessionId,
+    now: Instant,
+    addr_mgr: &M,
+) -> Option<(Multiaddr, Flags)> {
+    state.send_messages(context, id).await;
+    let addr = state
+        .check_timer(now, ANNOUNCE_INTERVAL)
+        .filter(|addr| addr_mgr.is_valid_addr(addr))?;
+    Some((addr.clone(), addr_mgr.node_flags(id)?))
+}
+
+fn simulation_session_order<T>(sessions: &HashMap<SessionId, T>) -> Vec<SessionId> {
+    let mut ids: Vec<_> = sessions.keys().copied().collect();
+    ids.sort();
+    ids
+}
+
 #[async_trait]
 impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
     async fn init(&mut self, context: &mut ProtocolContext) {
@@ -140,10 +160,9 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
 
                             let max = ::std::cmp::min(MAX_ADDR_TO_SEND, count as usize);
                             if items.len() > max {
-                                items = items
-                                    .choose_multiple(&mut rand::thread_rng(), max)
-                                    .cloned()
-                                    .collect();
+                                items = crate::with_network_rng(|rng| {
+                                    items.choose_multiple(rng, max).cloned().collect()
+                                });
                             }
 
                             state.addr_known.extend(items.iter());
@@ -222,26 +241,36 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
     }
 
     async fn notify(&mut self, context: &mut ProtocolContext, _token: u64) {
-        let now = Instant::now();
+        let now = crate::monotonic_now();
         // get announce list
         let mut announce_list = Vec::new();
-        for (id, state) in self.sessions.iter_mut() {
-            state.send_messages(context, *id).await;
-
-            if let Some(addr) = state
-                .check_timer(now, ANNOUNCE_INTERVAL)
-                .filter(|addr| self.addr_mgr.is_valid_addr(addr))
-                && let Some(flags) = self.addr_mgr.node_flags(*id)
-            {
-                announce_list.push((addr.clone(), flags));
+        if crate::seeded_network_rng_active() {
+            for id in simulation_session_order(&self.sessions) {
+                let state = self.sessions.get_mut(&id).expect("session exists");
+                if let Some(announce) =
+                    process_session(state, context, id, now, &self.addr_mgr).await
+                {
+                    announce_list.push(announce);
+                }
+            }
+        } else {
+            for (id, state) in self.sessions.iter_mut() {
+                if let Some(announce) =
+                    process_session(state, context, *id, now, &self.addr_mgr).await
+                {
+                    announce_list.push(announce);
+                }
             }
         }
 
         if !announce_list.is_empty() {
-            let mut rng = rand::thread_rng();
             let mut keys = self.sessions.keys().cloned().collect::<Vec<_>>();
+            if crate::seeded_network_rng_active() {
+                keys.sort();
+                announce_list.sort_by_key(|(addr, flags)| (addr.to_string(), flags.bits()));
+            }
             for announce_multiaddr in announce_list {
-                keys.shuffle(&mut rng);
+                crate::with_network_rng(|rng| keys.shuffle(rng));
                 for key in keys.iter().take(3) {
                     if let Some(value) = self.sessions.get_mut(key) {
                         trace!(
@@ -422,6 +451,21 @@ impl AddressManager for DiscoveryAddressManager {
 mod tests {
     use super::*;
     use crate::{PeerId, SupportProtocols};
+
+    #[test]
+    fn simulation_session_order_is_independent_of_map_insertion_order() {
+        let first: HashMap<_, _> = [4, 1, 3, 2]
+            .into_iter()
+            .map(|id| (SessionId::from(id), ()))
+            .collect();
+        let second: HashMap<_, _> = [2, 3, 1, 4]
+            .into_iter()
+            .map(|id| (SessionId::from(id), ()))
+            .collect();
+        let expected: Vec<_> = [1, 2, 3, 4].into_iter().map(SessionId::from).collect();
+        assert_eq!(simulation_session_order(&first), expected);
+        assert_eq!(simulation_session_order(&second), expected);
+    }
 
     #[test]
     fn rejects_nodes_message_with_three_thousand_addresses() {

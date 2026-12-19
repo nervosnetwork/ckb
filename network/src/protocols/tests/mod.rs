@@ -31,6 +31,8 @@ use tempfile::tempdir;
 mod discovery;
 #[cfg(not(target_family = "wasm"))]
 mod hole_punching;
+#[cfg(not(target_family = "wasm"))]
+mod turmoil;
 
 struct Node {
     listen_addr: Multiaddr,

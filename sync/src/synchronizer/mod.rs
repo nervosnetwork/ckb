@@ -353,6 +353,10 @@ pub struct Synchronizer {
     /// Sync shared state
     pub shared: Arc<SyncShared>,
     fetch_channel: Option<channel::Sender<FetchCMD>>,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    inline_blocking_for_simulation: bool,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    simulation_use_download_worker: bool,
 }
 
 impl Synchronizer {
@@ -364,12 +368,38 @@ impl Synchronizer {
             chain,
             shared,
             fetch_channel: None,
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            inline_blocking_for_simulation: false,
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            simulation_use_download_worker: false,
         }
     }
 
     /// Get shared state
     pub fn shared(&self) -> &Arc<SyncShared> {
         &self.shared
+    }
+
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    /// Run synchronous work and block fetching inline on a simulated host.
+    /// This changes scheduling and must not be used with a production runtime.
+    pub fn inline_blocking_for_simulation(&mut self) {
+        // Turmoil uses a current-thread runtime, where block_in_place panics.
+        // Simulation runs synchronous protocol handlers inline instead.
+        self.inline_blocking_for_simulation = true;
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn use_download_worker_for_simulation(&mut self) {
+        self.simulation_use_download_worker = true;
+    }
+
+    fn run_blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if self.inline_blocking_for_simulation {
+            return f();
+        }
+        tokio::task::block_in_place(f)
     }
 
     async fn try_process(
@@ -389,19 +419,13 @@ impl Synchronizer {
 
         match message {
             packed::SyncMessageUnionReader::GetHeaders(reader) => {
-                tokio::task::block_in_place(|| {
-                    GetHeadersProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| GetHeadersProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::SendHeaders(reader) => {
-                tokio::task::block_in_place(|| {
-                    HeadersProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| HeadersProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::GetBlocks(reader) => {
-                tokio::task::block_in_place(|| {
-                    GetBlocksProcess::new(reader, self, peer, &nc).execute()
-                })
+                self.run_blocking(|| GetBlocksProcess::new(reader, self, peer, &nc).execute())
             }
             packed::SyncMessageUnionReader::SendBlock(reader) => {
                 if reader.check_data() {
@@ -644,11 +668,20 @@ impl Synchronizer {
         }
     }
 
+    // DashMap iteration varies across processes. In simulation the first
+    // eligible IBD peer and ties in the stable download sort must be repeatable.
+    fn order_simulated_peers(&self, _peers: &mut [PeerIndex]) {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if self.shared.state().simulation_clock_active() {
+            _peers.sort_unstable();
+        }
+    }
+
     fn start_sync_headers(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
         let now = unix_time_as_millis();
         let active_chain = self.shared.active_chain();
         let ibd = active_chain.is_initial_block_download();
-        let peers: Vec<PeerIndex> = self
+        let mut peers: Vec<PeerIndex> = self
             .peers()
             .state
             .iter()
@@ -660,6 +693,7 @@ impl Synchronizer {
             return;
         }
 
+        self.order_simulated_peers(&mut peers);
         let tip = self.better_tip_header();
 
         for peer in peers {
@@ -717,6 +751,7 @@ impl Synchronizer {
             })
             .map(|kv_pair| *kv_pair.key())
             .collect();
+        self.order_simulated_peers(&mut peers);
         peers.sort_by_key(|id| {
             ::std::cmp::Reverse(
                 state
@@ -727,7 +762,11 @@ impl Synchronizer {
         peers
     }
 
-    fn find_blocks_to_fetch(&mut self, nc: &Arc<dyn CKBProtocolContext + Sync>, ibd: IBDState) {
+    async fn find_blocks_to_fetch(
+        &mut self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        ibd: IBDState,
+    ) {
         if self.chain.is_verifying_unverified_blocks_on_startup() {
             trace!(
                 "skip find_blocks_to_fetch, ckb_chain is verifying unverified blocks on startup"
@@ -784,7 +823,16 @@ impl Synchronizer {
 
         // fetch use a lot of cpu time, especially in ibd state
         // so, the fetch function use another thread
-        match nc.p2p_control() {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        let raw_control =
+            if self.inline_blocking_for_simulation && !self.simulation_use_download_worker {
+                None
+            } else {
+                nc.p2p_control()
+            };
+        #[cfg(not(all(any(test, feature = "simulation"), not(target_family = "wasm"))))]
+        let raw_control = nc.p2p_control();
+        match raw_control {
             Some(raw) => match self.fetch_channel {
                 Some(ref sender) => {
                     if !sender.is_full() {
@@ -830,9 +878,20 @@ impl Synchronizer {
             },
             None => {
                 for peer in self.get_peers_to_fetch(ibd, &disconnect_list) {
-                    if let Some(fetch) =
-                        tokio::task::block_in_place(|| self.get_blocks_to_fetch(peer, ibd))
-                    {
+                    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+                    let fetch = if self.inline_blocking_for_simulation {
+                        BlockFetcher::new(Arc::clone(&self.shared), peer, ibd)
+                            .fetch_for_simulation(BlockNumber::MAX)
+                            .await
+                    } else {
+                        self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd))
+                    };
+                    #[cfg(not(all(
+                        any(test, feature = "simulation"),
+                        not(target_family = "wasm")
+                    )))]
+                    let fetch = self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd));
+                    if let Some(fetch) = fetch {
                         for item in fetch {
                             self.send_getblocks(item, nc, peer);
                         }
@@ -994,7 +1053,7 @@ impl CKBProtocolHandler for Synchronizer {
                 }
                 IBD_BLOCK_FETCH_TOKEN => {
                     if self.shared.active_chain().is_initial_block_download() {
-                        self.find_blocks_to_fetch(&nc, IBDState::In);
+                        self.find_blocks_to_fetch(&nc, IBDState::In).await;
                     } else {
                         {
                             self.shared.state().write_inflight_blocks().adjustment = false;
@@ -1008,7 +1067,7 @@ impl CKBProtocolHandler for Synchronizer {
                 NOT_IBD_BLOCK_FETCH_TOKEN
                     if !self.shared.active_chain().is_initial_block_download() =>
                 {
-                    self.find_blocks_to_fetch(&nc, IBDState::Out);
+                    self.find_blocks_to_fetch(&nc, IBDState::Out).await;
                 }
                 TIMEOUT_EVICTION_TOKEN => {
                     self.eviction(&nc);
@@ -1032,6 +1091,34 @@ impl CKBProtocolHandler for Synchronizer {
 mod block_fetch_cmd_tests {
     use super::*;
     use crate::tests::util::build_chain;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn simulated_fetch_breaks_ties_by_peer_index() {
+        let (shared, chain) = build_chain(0);
+        shared.state().use_simulation_clock();
+        let sync = Synchronizer::new(chain.chain_controller().clone(), Arc::new(shared));
+        let peers: Vec<_> = (0..8).map(PeerIndex::from).collect();
+        for &peer in peers.iter().rev() {
+            sync.peers().sync_connected(peer, false, true, true);
+        }
+        let excluded = HashSet::from([peers[0]]);
+        assert_eq!(sync.get_peers_to_fetch(IBDState::In, &excluded), peers[1..]);
+
+        // A fast response increases capacity, which takes precedence over peer ID.
+        ckb_systemtime::with_simulation_clock(
+            || Some(1_000),
+            || {
+                let mut inflight = sync.shared.state().write_inflight_blocks();
+                let block = ckb_types::BlockNumberAndHash::from((1, Byte32::zero()));
+                assert!(inflight.insert(peers[7], block.clone()));
+                assert!(inflight.remove_by_block(block));
+            },
+        );
+        let mut expected = peers[1..].to_vec();
+        expected.rotate_right(1);
+        assert_eq!(sync.get_peers_to_fetch(IBDState::In, &excluded), expected);
+    }
 
     #[test]
     fn block_download_worker_releases_sync_state_when_channel_closes() {

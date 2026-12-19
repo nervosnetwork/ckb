@@ -748,8 +748,6 @@ fn test_invalid_difficulty_compact_block_does_not_enter_pending() {
 
 #[test]
 fn test_accept_block() {
-    let _log_guard = ckb_logger_service::init_for_test("info,ckb-chain=debug").expect("init log");
-
     let (_chain, relayer, _) = build_chain(5);
     let parent = {
         let active_chain = relayer.shared.active_chain();

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "seed": 4,
+  "faults": {
+    "lost_header_requests": 3,
+    "header_delay_ms": 475,
+    "lost_block": 2,
+    "block_delay_ms": 44
+  }
+}

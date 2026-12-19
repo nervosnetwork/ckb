@@ -30,10 +30,14 @@ use ckb_types::{
     },
     utilities::difficulty_to_compact,
 };
-use ckb_util::Mutex;
 use ckb_verification_traits::Switch;
 use std::collections::HashSet;
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub(crate) fn new_index_transaction(index: usize) -> IndexTransaction {
     let transaction = TransactionBuilder::default()
@@ -135,6 +139,86 @@ pub(crate) fn dummy_network(shared: &Shared) -> NetworkController {
 }
 
 pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutPoint) {
+    build_chain_at(tip, unix_time_as_millis())
+}
+
+pub(crate) fn build_chain_at(
+    tip: BlockNumber,
+    genesis_time: u64,
+) -> (ChainServiceScope, Relayer, OutPoint) {
+    build_chain_with_pool(tip, genesis_time, true)
+}
+
+pub(crate) fn build_chain_with_pool(
+    tip: BlockNumber,
+    genesis_time: u64,
+    start_pool: bool,
+) -> (ChainServiceScope, Relayer, OutPoint) {
+    let mode = if start_pool {
+        PoolMode::Start
+    } else {
+        PoolMode::Closed
+    };
+    let (chain, relayer, outpoint, _) =
+        build_chain_pool_mode(tip, genesis_time, mode, SharedBuilder::with_temp_db());
+    (chain, relayer, outpoint)
+}
+
+pub(crate) fn build_chain_with_held_pool() -> (
+    ChainServiceScope,
+    Relayer,
+    ckb_tx_pool::TxPoolServiceBuilder,
+) {
+    let (chain, relayer, _, pool) = build_chain_pool_mode(
+        0,
+        unix_time_as_millis(),
+        PoolMode::Held,
+        SharedBuilder::with_temp_db(),
+    );
+    (chain, relayer, pool.expect("pool receiver retained"))
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn fixture_builder() -> (ckb_async_runtime::Runtime, SharedBuilder) {
+    let (handle, _, runtime) = ckb_async_runtime::new_global_runtime(Some(2));
+    (runtime, SharedBuilder::with_temp_db_and_handle(handle))
+}
+
+// Fixture services can wait for process-wide shutdown. Own their runtime
+// outside Turmoil so dropping the fixture cancels them between scenarios.
+// Bind the runtime first so it drops after the chain and relayer.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn build_fixture_chain(
+    genesis_time: u64,
+) -> (
+    ckb_async_runtime::Runtime,
+    ChainServiceScope,
+    Relayer,
+    OutPoint,
+) {
+    let (runtime, builder) = fixture_builder();
+    let (chain, relay, outpoint, _) =
+        build_chain_pool_mode(0, genesis_time, PoolMode::Start, builder);
+    (runtime, chain, relay, outpoint)
+}
+
+pub(super) enum PoolMode {
+    Start,
+    Closed,
+    Held,
+}
+
+pub(super) fn build_chain_pool_mode(
+    tip: BlockNumber,
+    genesis_time: u64,
+    pool_mode: PoolMode,
+    builder: SharedBuilder,
+) -> (
+    ChainServiceScope,
+    Relayer,
+    OutPoint,
+    Option<ckb_tx_pool::TxPoolServiceBuilder>,
+) {
     let (always_success_cell, always_success_cell_data, always_success_script) =
         always_success_cell();
     let always_success_tx = TransactionBuilder::default()
@@ -148,7 +232,7 @@ pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutP
     let (shared, mut pack) = {
         let dao = genesis_dao_data(vec![&always_success_tx]).unwrap();
         let genesis = BlockBuilder::default()
-            .timestamp(unix_time_as_millis())
+            .timestamp(genesis_time)
             .dao(dao)
             .compact_target(difficulty_to_compact(U256::from(1000u64)))
             .transaction(always_success_tx)
@@ -164,14 +248,20 @@ pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutP
         let consensus = ConsensusBuilder::new(genesis, epoch_ext)
             .cellbase_maturity(EpochNumberWithFraction::new(0, 0, 1))
             .build();
-        SharedBuilder::with_temp_db()
-            .consensus(consensus)
-            .build()
-            .unwrap()
+        builder.consensus(consensus).build().unwrap()
     };
 
-    let network = dummy_network(&shared);
-    pack.take_tx_pool_builder().start(network);
+    let pool = match pool_mode {
+        PoolMode::Start => {
+            pack.take_tx_pool_builder().start(dummy_network(&shared));
+            None
+        }
+        PoolMode::Closed => {
+            drop(pack.take_tx_pool_builder());
+            None
+        }
+        PoolMode::Held => Some(pack.take_tx_pool_builder()),
+    };
 
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
 
@@ -229,7 +319,7 @@ pub(crate) fn build_chain(tip: BlockNumber) -> (ChainServiceScope, Relayer, OutP
         pack.take_relay_tx_receiver(),
     ));
     let relayer = Relayer::new(chain.chain_controller().clone(), sync_shared);
-    (chain, relayer, always_success_out_point)
+    (chain, relayer, always_success_out_point, pool)
 }
 
 pub fn inherit_cellbase(snapshot: &Snapshot, parent_number: BlockNumber) -> TransactionView {
@@ -301,6 +391,27 @@ pub(crate) fn gen_block(
 pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    #[cfg(not(target_family = "wasm"))]
+    message_sent: tokio::sync::Notify,
+    notifications: Mutex<Vec<(Duration, u64)>>,
+    #[cfg(not(target_family = "wasm"))]
+    timer_updates: Mutex<Vec<TimerUpdate>>,
+    bans: Mutex<Vec<String>>,
+    #[cfg(not(target_family = "wasm"))]
+    banned: tokio::sync::Notify,
+    peers: Mutex<std::collections::HashMap<PeerIndex, Peer>>,
+    #[cfg(not(target_family = "wasm"))]
+    outbound: Option<tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>>,
+    #[cfg(not(target_family = "wasm"))]
+    fail_next_send: Mutex<bool>,
+    #[cfg(not(target_family = "wasm"))]
+    failed_sends: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) enum TimerUpdate {
+    Set(Duration, u64),
+    Remove(u64),
 }
 
 impl MockProtocolContext {
@@ -308,7 +419,111 @@ impl MockProtocolContext {
         Self {
             protocol,
             sent_messages: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            message_sent: Default::default(),
+            notifications: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            timer_updates: Default::default(),
+            bans: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            banned: Default::default(),
+            peers: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            outbound: None,
+            #[cfg(not(target_family = "wasm"))]
+            fail_next_send: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            failed_sends: Default::default(),
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn with_outbound(
+        protocol: SupportProtocols,
+        outbound: tokio::sync::mpsc::Sender<(ProtocolId, PeerIndex, P2pBytes)>,
+    ) -> Self {
+        Self {
+            outbound: Some(outbound),
+            ..Self::new(protocol)
+        }
+    }
+
+    fn record_sent(
+        &self,
+        proto_id: ProtocolId,
+        peer: PeerIndex,
+        data: P2pBytes,
+    ) -> Result<(), Error> {
+        #[cfg(not(target_family = "wasm"))]
+        if std::mem::take(&mut *self.fail_next_send.lock().unwrap()) {
+            self.failed_sends
+                .lock()
+                .unwrap()
+                .push((proto_id, peer, data));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "injected simulation send failure",
+            )));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(outbound) = &self.outbound {
+            outbound
+                .try_send((proto_id, peer, data.clone()))
+                .map_err(|error| {
+                    let kind = match error {
+                        tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                            std::io::ErrorKind::WouldBlock
+                        }
+                        tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                            std::io::ErrorKind::BrokenPipe
+                        }
+                    };
+                    Error::Io(std::io::Error::new(
+                        kind,
+                        "simulation transport unavailable",
+                    ))
+                })?;
+        }
+        self.sent_messages
+            .lock()
+            .unwrap()
+            .push((proto_id, peer, data));
+        #[cfg(not(target_family = "wasm"))]
+        self.message_sent.notify_one();
+        Ok(())
+    }
+
+    fn record_broadcast(
+        &self,
+        proto_id: ProtocolId,
+        target: TargetSession,
+        data: P2pBytes,
+    ) -> Result<(), Error> {
+        let registered = || {
+            let mut peers: Vec<_> = self
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, peer)| peer.protocols.contains_key(&proto_id))
+                .map(|(index, _)| *index)
+                .collect();
+            peers.sort();
+            peers
+        };
+        let peers: Vec<_> = match target {
+            TargetSession::All => registered(),
+            TargetSession::Single(peer) => vec![peer],
+            TargetSession::Multi(peers) => peers.collect(),
+            TargetSession::Filter(mut filter) => registered()
+                .into_iter()
+                .filter(|peer| filter(peer))
+                .collect(),
+        };
+        for peer in peers {
+            self.record_sent(proto_id, peer, data.clone())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn has_sent(
@@ -319,21 +534,106 @@ impl MockProtocolContext {
     ) -> bool {
         self.sent_messages
             .lock()
+            .unwrap()
             .contains(&(protocol_id, peer_index, data))
     }
 
     pub(crate) fn sent_messages_len(&self) -> usize {
-        self.sent_messages.lock().len()
+        self.sent_messages.lock().unwrap().len()
+    }
+
+    // The transport writer owns the outbound receiver. The single test observer
+    // waits on the recorded count because notifications may coalesce.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn wait_for_sent_messages(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while self.sent_messages_len() < count {
+                self.message_sent.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {count} messages, recorded {}",
+                self.sent_messages_len()
+            )
+        });
+    }
+
+    pub(crate) fn take_sent_messages(&self) -> Vec<(ProtocolId, PeerIndex, P2pBytes)> {
+        std::mem::take(&mut self.sent_messages.lock().unwrap())
+    }
+
+    pub(crate) fn take_notifications(&self) -> Vec<(Duration, u64)> {
+        std::mem::take(&mut self.notifications.lock().unwrap())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn take_timer_updates(&self) -> Vec<TimerUpdate> {
+        std::mem::take(&mut self.timer_updates.lock().unwrap())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn wait_for_ban(&self) -> Vec<String> {
+        loop {
+            let bans = self.take_bans();
+            if !bans.is_empty() {
+                return bans;
+            }
+            self.banned.notified().await;
+        }
+    }
+
+    pub(crate) fn take_bans(&self) -> Vec<String> {
+        std::mem::take(&mut self.bans.lock().unwrap())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn fail_next_send(&self) {
+        *self.fail_next_send.lock().unwrap() = true;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn send_failure_pending(&self) -> bool {
+        *self.fail_next_send.lock().unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn take_failed_sends(&self) -> Vec<(ProtocolId, PeerIndex, P2pBytes)> {
+        std::mem::take(&mut self.failed_sends.lock().unwrap())
+    }
+
+    pub(crate) fn add_peer(&self, peer: Peer) {
+        self.peers.lock().unwrap().insert(peer.session_id, peer);
+    }
+
+    pub(crate) fn remove_peer(&self, peer: PeerIndex) {
+        self.peers.lock().unwrap().remove(&peer);
     }
 }
 
 #[async_trait]
 impl CKBProtocolContext for MockProtocolContext {
-    async fn set_notify(&self, _interval: Duration, _token: u64) -> Result<(), Error> {
-        unimplemented!()
+    async fn set_notify(&self, interval: Duration, token: u64) -> Result<(), Error> {
+        self.notifications.lock().unwrap().push((interval, token));
+        #[cfg(not(target_family = "wasm"))]
+        self.timer_updates
+            .lock()
+            .unwrap()
+            .push(TimerUpdate::Set(interval, token));
+        Ok(())
     }
-    async fn remove_notify(&self, _token: u64) -> Result<(), Error> {
-        unimplemented!()
+    async fn remove_notify(&self, token: u64) -> Result<(), Error> {
+        self.notifications
+            .lock()
+            .unwrap()
+            .retain(|(_, registered)| *registered != token);
+        #[cfg(not(target_family = "wasm"))]
+        self.timer_updates
+            .lock()
+            .unwrap()
+            .push(TimerUpdate::Remove(token));
+        Ok(())
     }
     async fn async_quick_send_message(
         &self,
@@ -345,10 +645,10 @@ impl CKBProtocolContext for MockProtocolContext {
     }
     async fn async_quick_send_message_to(
         &self,
-        _peer_index: PeerIndex,
-        _data: P2pBytes,
+        peer_index: PeerIndex,
+        data: P2pBytes,
     ) -> Result<(), Error> {
-        unimplemented!();
+        self.quick_send_message_to(peer_index, data)
     }
     async fn async_quick_filter_broadcast(
         &self,
@@ -370,8 +670,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages.lock().push((proto_id, peer_index, data));
-        Ok(())
+        self.record_sent(proto_id, peer_index, data)
     }
     async fn async_send_message_to(
         &self,
@@ -404,21 +703,7 @@ impl CKBProtocolContext for MockProtocolContext {
         target: TargetSession,
         data: Bytes,
     ) -> Result<(), Error> {
-        match target {
-            TargetSession::All => unimplemented!(),
-            TargetSession::Multi(peers) => {
-                for peer in peers {
-                    self.sent_messages
-                        .lock()
-                        .push((proto_id, peer, data.clone()));
-                }
-            }
-            TargetSession::Single(peer) => {
-                self.sent_messages.lock().push((proto_id, peer, data));
-            }
-            TargetSession::Filter(_filter) => {}
-        }
-        Ok(())
+        self.record_broadcast(proto_id, target, data)
     }
     async fn async_disconnect(&self, _peer_index: PeerIndex, _message: &str) -> Result<(), Error> {
         unimplemented!();
@@ -434,16 +719,16 @@ impl CKBProtocolContext for MockProtocolContext {
     fn quick_send_message_to(&self, peer_index: PeerIndex, data: P2pBytes) -> Result<(), Error> {
         self.send_message_to(peer_index, data)
     }
-    fn quick_filter_broadcast(&self, _target: TargetSession, _data: P2pBytes) -> Result<(), Error> {
-        Ok(())
+    fn quick_filter_broadcast(&self, target: TargetSession, data: P2pBytes) -> Result<(), Error> {
+        self.record_broadcast(self.protocol_id(), target, data)
     }
     fn quick_filter_broadcast_with_proto(
         &self,
-        _proto_id: ProtocolId,
-        _target: TargetSession,
-        _data: Bytes,
+        proto_id: ProtocolId,
+        target: TargetSession,
+        data: Bytes,
     ) -> Result<(), Error> {
-        Ok(())
+        self.record_broadcast(proto_id, target, data)
     }
     fn future_task(
         &self,
@@ -458,8 +743,7 @@ impl CKBProtocolContext for MockProtocolContext {
         peer_index: PeerIndex,
         data: P2pBytes,
     ) -> Result<(), Error> {
-        self.sent_messages.lock().push((proto_id, peer_index, data));
-        Ok(())
+        self.record_sent(proto_id, peer_index, data)
     }
     fn send_message_to(&self, peer_index: PeerIndex, data: P2pBytes) -> Result<(), Error> {
         let protocol_id = self.protocol_id();
@@ -472,23 +756,45 @@ impl CKBProtocolContext for MockProtocolContext {
     fn disconnect(&self, _peer_index: PeerIndex, _message: &str) -> Result<(), Error> {
         unimplemented!();
     }
-    fn get_peer(&self, _peer_index: PeerIndex) -> Option<Peer> {
-        unimplemented!();
+    fn get_peer(&self, peer_index: PeerIndex) -> Option<Peer> {
+        self.peers.lock().unwrap().get(&peer_index).cloned()
     }
     fn with_peer_mut(&self, _peer_index: PeerIndex, _f: Box<dyn FnOnce(&mut Peer)>) {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        let mut peers: Vec<_> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, peer)| peer.protocols.contains_key(&self.protocol_id()))
+            .map(|(index, _)| *index)
+            .collect();
+        peers.sort();
+        peers
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        let mut peers: Vec<_> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, peer)| {
+                peer.protocols.contains_key(&self.protocol_id()) && !peer.is_block_relay_only()
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        peers.sort();
+        peers
     }
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
     }
-    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, _reason: String) {
-        unimplemented!();
+    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, reason: String) {
+        self.bans.lock().unwrap().push(reason);
+        #[cfg(not(target_family = "wasm"))]
+        self.banned.notify_one();
     }
     fn protocol_id(&self) -> ProtocolId {
         self.protocol.protocol_id()

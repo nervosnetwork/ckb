@@ -28,6 +28,52 @@ where
     stats: Mutex<HeaderMapKernelStats>,
 }
 
+#[cfg(all(test, feature = "simulation"))]
+mod simulation_tests {
+    use super::{HeaderMapKernel, KeyValueBackend};
+    use crate::types::{HeaderIndexView, header_map::backend_sled::SledBackend};
+    use ckb_types::{U256, core::HeaderBuilder};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    #[test]
+    fn spills_headers_in_single_thread_simulation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        ckb_systemtime::with_simulation_clock(
+            || Some(1),
+            || {
+                runtime.block_on(async {
+                    let map = HeaderMapKernel::<SledBackend>::new(
+                        None::<&std::path::Path>,
+                        1,
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    let first: HeaderIndexView = (
+                        HeaderBuilder::default().timestamp(1u64).build(),
+                        U256::zero(),
+                    )
+                        .into();
+                    let second: HeaderIndexView = (
+                        HeaderBuilder::default().timestamp(2u64).build(),
+                        U256::zero(),
+                    )
+                        .into();
+                    let first_hash = first.hash();
+                    let second_hash = second.hash();
+                    map.insert(first);
+                    map.insert(second);
+                    map.limit_memory();
+                    assert_eq!(map.backend.len(), 1);
+                    assert!(map.get(&first_hash).is_some());
+                    assert!(map.get(&second_hash).is_some());
+                })
+            },
+        );
+    }
+}
+
 #[cfg(feature = "stats")]
 #[derive(Default)]
 struct HeaderMapKernelStats {
@@ -170,6 +216,13 @@ where
             .map(|handle| handle.ckb_header_map_limit_memory_duration.start_timer());
 
         if let Some(values) = self.memory.front_n(self.memory_limit) {
+            #[cfg(feature = "simulation")]
+            if ckb_systemtime::simulation_clock_active() {
+                self.backend.insert_batch(&values);
+            } else {
+                tokio::task::block_in_place(|| self.backend.insert_batch(&values));
+            }
+            #[cfg(not(feature = "simulation"))]
             tokio::task::block_in_place(|| {
                 self.backend.insert_batch(&values);
             });

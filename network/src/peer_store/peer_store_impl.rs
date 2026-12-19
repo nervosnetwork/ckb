@@ -376,14 +376,14 @@ impl PeerStore {
                     .take(len / 2)
                     .flat_map(move |addrs| {
                         if addrs.len() > 4 {
-                            Some(
+                            Some(crate::with_network_rng(|rng| {
                                 addrs
                                     .iter()
-                                    .choose_multiple(&mut rand::thread_rng(), 2)
+                                    .choose_multiple(rng, 2)
                                     .into_iter()
                                     .map(|addr| addr.addr.clone())
-                                    .collect::<Vec<Multiaddr>>(),
-                            )
+                                    .collect::<Vec<Multiaddr>>()
+                            }))
                         } else {
                             None
                         }
