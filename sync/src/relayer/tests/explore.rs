@@ -448,6 +448,7 @@ fn sync_faults(seed: u64) -> SyncFaults {
         block_delay_ms: rng.gen_range(1..=100),
         lose_first_headers: rng.gen_ratio(1, 8),
         churn_during_retry: false,
+        sustained_churn: false,
     };
     plan.churn_during_retry = plan.lose_first_headers && rng.gen_bool(0.5);
     plan
@@ -473,13 +474,33 @@ impl SyncCase {
         let plan = self.faults;
         assert!(plan.lost_header_requests <= 3);
         assert!(!plan.churn_during_retry || plan.lose_first_headers);
+        assert!(!plan.sustained_churn || plan.churn_during_retry);
         assert!(plan.header_delay_ms == 0 || (150..=500).contains(&plan.header_delay_ms));
         assert!(plan.block_delay_ms <= 100);
         assert!(
             plan.lost_block
                 .is_none_or(|n| (1..=SYNC_BLOCKS).contains(&n))
         );
-        run_sync_schedule(self.seed, plan);
+        let retry = run_sync_schedule(self.seed, plan);
+        if plan.sustained_churn {
+            // Compare virtual time against the same faults without transient peers.
+            // A faster retry policy should pass without updating the fixture.
+            let control = run_sync_schedule(
+                self.seed,
+                SyncFaults {
+                    sustained_churn: false,
+                    churn_during_retry: false,
+                    ..plan
+                },
+            )
+            .expect("control must retry GetHeaders");
+            let delay = retry.expect("stable peer must retry GetHeaders");
+            assert!(
+                delay <= control,
+                "seed={}: churn delayed GetHeaders from {control:?} to {delay:?}",
+                self.seed
+            );
+        }
     }
 }
 
@@ -500,12 +521,17 @@ fn shrink_sync(
         return None;
     }
     let mut best = original;
-    let removals: [fn(&mut SyncFaults); 5] = [
+    let removals: [fn(&mut SyncFaults); 6] = [
         |p| p.lost_block = None,
         |p| p.header_delay_ms = 0,
         |p| p.block_delay_ms = 0,
-        |p| p.churn_during_retry = false,
+        |p| p.sustained_churn = false,
         |p| {
+            p.churn_during_retry = false;
+            p.sustained_churn = false;
+        },
+        |p| {
+            p.sustained_churn = false;
             p.lose_first_headers = false;
             p.churn_during_retry = false;
         },
@@ -563,6 +589,7 @@ fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
         lost_header_requests: 3,
         lose_first_headers: true,
         churn_during_retry: true,
+        sustained_churn: true,
         header_delay_ms: 300,
         block_delay_ms: 55,
         lost_block: Some(2),
@@ -581,11 +608,21 @@ fn sync_reduction_requires_stable_failure_and_preserves_required_faults() {
     assert_eq!(
         shrink_sync(original, |p| {
             assert!(!p.churn_during_retry || p.lose_first_headers);
+            assert!(!p.sustained_churn || p.churn_during_retry);
             p.churn_during_retry
         }),
         Some(SyncFaults {
             lose_first_headers: true,
             churn_during_retry: true,
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        shrink_sync(original, |p| p.sustained_churn),
+        Some(SyncFaults {
+            lose_first_headers: true,
+            churn_during_retry: true,
+            sustained_churn: true,
             ..Default::default()
         })
     );

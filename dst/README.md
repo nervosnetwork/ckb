@@ -529,6 +529,8 @@ and may drop one SendBlock. Only the healthy peer uses the simulated TCP link.
 One in eight generated schedules on average also drops the initial healthy reply as described below.
 Half of those schedules also enable `churn_during_retry`. This optional flag
 defaults to false for existing recordings and requires `lose_first_headers`.
+The opt-in `sustained_churn` flag requires `churn_during_retry`. Only explicit
+replays enable it, so generated schedules for existing seeds stay unchanged.
 
 The integration test `seeded_protocol_delays_preserve_discovery_and_relay`
 holds the real Tentacle link over Turmoil after protocol negotiation and
@@ -584,6 +586,20 @@ disconnect must leave the original session active with the same local tip
 and best header. Both seed 7 cases retried after 1,919 virtual seconds and
 then caught up. The test permits faster recovery and stops injecting churn
 once the original peer retries.
+
+`sync-sustained-churn.json` adds a fresh logical Sync session on every
+one-second header tick until the stable peer retries. Sessions alternate
+between returning empty headers and disconnecting while still syncing.
+The replay runs a second time with the same seed and losses but no transient
+sessions. Churn must not delay the stable peer's GetHeaders retry relative
+to that control.
+
+The case also drops block 2. During the download timeout, a new session
+connects and disconnects each second around a fetch notification. The
+missing block must keep its original peer and timestamp through the timeout
+boundary. Both runs must recover the source tip and clear in-flight downloads.
+Only the stable peer uses Turmoil TCP. Transient sessions exercise the Sync
+callbacks directly.
 
 This reproduces a previously observed delay in the model. It does not identify
 the cause of a particular live stall. The 33-minute watchdog bounds the

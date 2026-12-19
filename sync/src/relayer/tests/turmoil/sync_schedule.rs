@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
+pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) -> Option<Duration> {
     let hold_headers = faults.header_delay_ms > 0;
     let drop_block = faults.lost_block.is_some();
     progress(|| format!("seed={seed} {faults:?}"));
@@ -118,6 +118,8 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
             .simulation_duration(Duration::from_secs(34 * 60));
     }
     let mut sim = builder.build();
+    let retry_delay = Arc::new(std::sync::OnceLock::new());
+    let follower_retry_delay = Arc::clone(&retry_delay);
     let trace = Arc::new(Mutex::new(Vec::new()));
     let leader_trace = Arc::clone(&trace);
     let follower_trace = Arc::clone(&trace);
@@ -440,13 +442,14 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
         };
         assert_eq!(response_protocol, SupportProtocols::Sync.protocol_id());
         assert_eq!(response.as_slice(), expected.as_ref());
+        let mut churned = 0;
         if faults.lose_first_headers {
             // Discard the first valid application message. Keep the session
             // and both handlers alive, with no unsolicited tip announcements.
             let first = response;
             let started = tokio::time::Instant::now();
             const CHURN_MINUTES: u64 = 10;
-            let mut churned = 0;
+            let mut ticks = 0;
             let (id, to, bytes) = loop {
                 // Wait for a spawned send or the next notification, whichever comes first.
                 if let Ok(message) = tokio::time::timeout(sync_interval, outgoing.recv()).await {
@@ -454,9 +457,10 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                 }
                 // Only the stable session has a longer chain. A fresh session
                 // at the local tip may complete its own sync but not the stable one.
-                let transient = (faults.churn_during_retry
+                ticks += 1;
+                let transient = (faults.sustained_churn || (faults.churn_during_retry
                     && churned < CHURN_MINUTES
-                    && started.elapsed() >= Duration::from_secs(60 * (churned + 1)))
+                    && started.elapsed() >= Duration::from_secs(60 * (churned + 1))))
                     .then(|| PeerIndex::from(peer.value() + 1 + churned as usize));
                 if let Some(id) = transient {
                     add(id);
@@ -475,35 +479,50 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                     assert_eq!(context.take_sent_messages().len(), 1);
                     let state = shared.state();
                     assert_eq!(state.n_sync_started().load(Ordering::Acquire), 2);
-                    let empty = packed::SyncMessage::new_builder()
-                        .set(packed::SendHeaders::default())
-                        .build();
-                    follower.received(Arc::clone(&protocol), id, empty.as_bytes()).await;
-                    assert!(!state.peers().state.get(&id).unwrap().sync_started());
-                    assert_eq!(state.n_sync_started().load(Ordering::Acquire), 1);
+                    // Exercise both cleanup paths: disconnect while Started,
+                    // or finish the short session before disconnecting it.
+                    let event = if faults.sustained_churn && churned % 2 == 1 {
+                        assert!(state.peers().state.get(&id).unwrap().sync_started());
+                        "disconnect before headers"
+                    } else {
+                        let empty = packed::SyncMessage::new_builder()
+                            .set(packed::SendHeaders::default())
+                            .build();
+                        follower.received(Arc::clone(&protocol), id, empty.as_bytes()).await;
+                        assert!(!state.peers().state.get(&id).unwrap().sync_started());
+                        assert_eq!(state.n_sync_started().load(Ordering::Acquire), 1);
+                        "empty headers then disconnect"
+                    };
                     follower.disconnected(Arc::clone(&protocol), id).await;
                     context.remove_peer(id);
                     check_stable_session();
                     assert_eq!(state.shared_best_header().number(), 0);
                     assert_eq!(shared.active_chain().tip_header().number(), 0);
                     churned += 1;
-                    progress(|| format!("{} empty headers then disconnect {id:?}", replay_now_ns()));
+                    if !faults.sustained_churn || churned.is_multiple_of(60) {
+                        progress(|| format!("{} {event} {id:?}", replay_now_ns()));
+                    }
                     follower_trace.lock().unwrap()
-                        .push((turmoil::elapsed(), "empty headers then disconnect"));
+                        .push((turmoil::elapsed(), event));
                 }
                 follower
                     .notify(Arc::clone(&protocol), crate::synchronizer::TIMEOUT_EVICTION_TOKEN)
                     .await;
                 assert!(
                     started.elapsed() < Duration::from_secs(33 * 60),
-                    "no header retry within 33 virtual minutes"
+                    "seed={seed}: no header retry within 33 virtual minutes on {peer:?} after {churned} disconnects"
                 );
             };
             assert_eq!((id, to), (context.protocol_id(), peer));
             assert_eq!(bytes, request);
             assert_eq!(context.take_sent_messages().len(), 1);
             let waited = started.elapsed();
-            if faults.churn_during_retry && waited >= Duration::from_secs(60 * CHURN_MINUTES) {
+            follower_retry_delay.set(waited).unwrap();
+            if faults.sustained_churn {
+                assert!(churned > 0);
+                assert_eq!(churned, ticks);
+                check_stable_session();
+            } else if faults.churn_during_retry && waited >= Duration::from_secs(60 * CHURN_MINUTES) {
                 assert_eq!(churned, CHURN_MINUTES);
             }
             eprintln!("seed={seed} GetHeaders retried after {waited:?} on session {peer:?}, churned={churned}");
@@ -624,10 +643,36 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
                     replay_now_ns()
                 )
             });
-            tokio::time::sleep_until(
-                fetch_started + Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT),
-            )
-            .await;
+            let deadline = fetch_started + Duration::from_millis(ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT);
+            if faults.sustained_churn {
+                // Keep the original block deadline while other sessions come
+                // and go. No transient has advertised the missing block.
+                let mut next = tokio::time::Instant::now() + sync_interval;
+                let mut block_churn = 0;
+                while next < deadline {
+                    tokio::time::sleep_until(next).await;
+                    next += sync_interval;
+                    churned += 1;
+                    let id = PeerIndex::from(peer.value() + churned as usize);
+                    add(id);
+                    follower.connected(Arc::clone(&protocol), id, "3").await;
+                    follower.notify(Arc::clone(&protocol), crate::synchronizer::NOT_IBD_BLOCK_FETCH_TOKEN).await;
+                    follower.disconnected(Arc::clone(&protocol), id).await;
+                    context.remove_peer(id);
+                    let state = shared.state();
+                    assert_eq!(state.peers().state.len(), 1);
+                    assert_eq!(state.n_sync_started().load(Ordering::Acquire), 0);
+                    assert_eq!(state.peers().get_best_known_header(peer).unwrap().hash(), expected_tip_hash);
+                    let inflight = state.read_inflight_blocks();
+                    let pending = inflight.inflight_state_by_block(&missing_key).expect("missing block lost during churn");
+                    assert_eq!((pending.peer, pending.timestamp), (peer, original_timestamp));
+                    assert_eq!(inflight.total_inflight_count(), 1);
+                    block_churn += 1;
+                }
+                assert!(block_churn > 0);
+                eprintln!("seed={seed} block {missing_number} pending through {block_churn} disconnects");
+            }
+            tokio::time::sleep_until(deadline).await;
             follower
                 .notify(
                     Arc::clone(&protocol),
@@ -768,4 +813,5 @@ pub(super) fn run_sync_schedule(seed: u64, faults: SyncFaults) {
     if std::env::var_os("CKB_TURMOIL_SYNC_REPLAY").is_some() {
         eprintln!("SYNC_TRACE={:?}", trace.lock().unwrap());
     }
+    retry_delay.get().copied()
 }
