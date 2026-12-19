@@ -176,8 +176,8 @@ python3 dst/replay.py --runner /path/to/runner-XXXXXX/runner.json
 ```
 
 Version 1 records the seed, starting height, fault and workload. The
-supervisor repeats the scenario's checks, including the two launches for
-`multi-peer-churn relay`. A successful rerun exits zero. Another failure
+supervisor repeats the scenario's checks, including both launches for
+scenarios with cross-process checkpoints. A successful rerun exits zero. Another failure
 creates a separate directory. Inspect `failure.txt`, numbered stdout and
 stderr files and, when the scenario produced one, `protocol.trace`.
 To check whether the original failure recurs, use the original revision and
@@ -443,6 +443,15 @@ selected checkpoints and final results with a second process using the same seed
 The four alternating disconnects and final outage are scripted. Session
 numbers and the ordering of unrelated callbacks may vary between runs.
 
+Run `cargo run -p ckb-dst -- 7 12 multi-peer-seeded-churn relay` to shuffle the
+four disconnects using a separate seeded RNG. Each source disconnects twice.
+Seed 7 selects primary, backup, backup, primary. The other session must stay
+ready while each disconnected peer reconnects on a fresh session. The final
+outage and backup recovery stay fixed. Seeds 0, 1, 2, 5, 7 and 11 cover all
+six orders with the current lockfile. The supervisor checks both `sync` and
+`relay` cases against the seed in two fresh processes. Use the original
+revision and lockfile for replay, since `StdRng` can change across versions.
+
 `multi-peer-longer-chain` starts the primary at the requested height and the backup
 one block ahead. It holds the backup connection until the primary disconnects,
 checks that the follower has not reached the backup tip, then releases the link
@@ -516,7 +525,11 @@ sequence, so two runs that both omit a checkpoint still fail.
 | Scenario | Intermediate checks |
 | --- | --- |
 | `multi-peer` | Both sources are ready, then the backup remains ready after failover. |
+| `multi-peer-longer-chain` | Only the primary is ready initially. After it disconnects, the follower still lacks the extra block. The backup becomes the sole registered peer. |
+| `multi-peer-discovery` | The follower selects the discovered backup for a Feeler probe. Before link release, each run must lack exactly the extra blocks up to the height-100 cap. The backup must be the only peer at failover. |
+| `multi-peer-discovery-retry` | The failed probe must also clear its Feeler state before primary disconnection and backup startup. |
 | `multi-peer-churn relay` | The primary and backup alternate twice. Retired sessions must leave Sync and release their downloads. Both sources go offline before the backup advances. Only the backup reconnects. |
+| `multi-peer-seeded-churn` | The four replaced sessions follow the seeded role order, with the same cleanup and final recovery checks as fixed churn. |
 | `mine-reconnect` | The follower's active tip must match the proposal block before disconnection, while offline and after reconnection. |
 
 The last checkpoint compares the verified tip, best header, outstanding

@@ -1,5 +1,8 @@
 //! Integration tests for the standalone simulation runner.
 
+#[path = "../src/churn.rs"]
+mod churn;
+
 use std::{
     io::{Read, Seek},
     path::Path,
@@ -147,6 +150,10 @@ fn standalone_runner_rejects_invalid_scenario_arguments() {
             "require height below 100",
         ),
         (
+            ["7", "100", churn::SEEDED, "sync"],
+            "require height below 100",
+        ),
+        (
             ["7", "3", "unknown-fault", "sync"],
             "unknown fault scenario",
         ),
@@ -197,6 +204,7 @@ fn run_p2p_scenarios(seed: u64) {
     run_case("12", "multi-peer", "relay");
     run_case("12", "multi-peer-hold", "relay");
     run_case("12", "multi-peer-churn", "relay");
+    run_case("12", churn::SEEDED, "relay");
     run_case("3", "multi-peer-longer-chain", "sync");
     run_case("3", "multi-peer-discovery", "sync");
     run_case("12", "multi-peer-discovery", "relay");
@@ -408,33 +416,142 @@ fn checkpoints_detect_intermediate_drift_even_when_tips_match() {
     assert!(compare_checkpoints(&["proposal tip="], missing, missing).is_err());
 }
 
+#[test]
+fn checkpoints_detect_missing_discovery_retry_even_when_both_runs_agree() {
+    let mut case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 12,
+        fault: "multi-peer-discovery-retry".into(),
+        workload: "relay".into(),
+    };
+    let log = "DST_CHECKPOINT sources-ready peers=1
+DST_CHECKPOINT discovery feeler_selected=true
+DST_CHECKPOINT probe-failed cleared=true
+DST_CHECKPOINT primary-offline missing_blocks=3
+DST_CHECKPOINT failover peers=1
+DST_CHECKPOINT complete tip=A";
+    let stages = &case.checkpoints();
+    compare_checkpoints(stages, log, log).unwrap();
+    for invalid in [
+        log.replace("DST_CHECKPOINT probe-failed cleared=true\n", ""),
+        log.replace("cleared=true", "cleared=false"),
+        log.replace("failover peers=1", "failover peers=2"),
+    ] {
+        assert!(compare_checkpoints(stages, &invalid, &invalid).is_err());
+    }
+    let drift = log.replace("missing_blocks=3", "missing_blocks=2");
+    assert!(compare_checkpoints(stages, log, &drift).is_err());
+    assert!(compare_checkpoints(stages, &drift, &drift).is_err());
+
+    for fault in ["multi-peer-discovery", "multi-peer-discovery-retry"] {
+        for (height, missing) in [(97, 3), (98, 2), (99, 1)] {
+            case.height = height;
+            case.fault = fault.into();
+            let mut expected =
+                log.replace("missing_blocks=3", &format!("missing_blocks={missing}"));
+            if fault == "multi-peer-discovery" {
+                expected = expected.replace("DST_CHECKPOINT probe-failed cleared=true\n", "");
+            }
+            compare_checkpoints(&case.checkpoints(), &expected, &expected).unwrap();
+        }
+    }
+}
+
+#[test]
+fn checkpoints_detect_wrong_seeded_churn_order() {
+    let case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 12,
+        fault: churn::SEEDED.into(),
+        workload: "relay".into(),
+    };
+    // Pin all six balanced orders so dependency changes cannot silently
+    // reinterpret saved schedules.
+    for (seed, expected) in [
+        (0, "PPBB"),
+        (1, "BPBP"),
+        (2, "BPPB"),
+        (5, "PBPB"),
+        (7, "PBBP"),
+        (11, "BBPP"),
+    ] {
+        let order: String = churn::order(Some(seed), 'P', 'B').into_iter().collect();
+        assert_eq!(order, expected, "seed {seed}");
+    }
+    // Both processes silently falling back to the old fixed case must fail.
+    let fixed = "DST_CHECKPOINT sources-ready peers=2
+DST_CHECKPOINT replaced role=primary retired_inflight=0
+DST_CHECKPOINT replaced role=backup retired_inflight=0
+DST_CHECKPOINT replaced role=primary retired_inflight=0
+DST_CHECKPOINT replaced role=backup retired_inflight=0
+DST_CHECKPOINT failover backup_ready=true
+DST_CHECKPOINT offline target_missing=true
+DST_CHECKPOINT backup-advanced tip=A
+DST_CHECKPOINT backup-restored peers=1
+DST_CHECKPOINT complete tip=A";
+    assert!(compare_checkpoints(&case.checkpoints(), fixed, fixed).is_err());
+    let original = RunnerCase {
+        fault: "multi-peer-churn".into(),
+        ..case
+    };
+    compare_checkpoints(&original.checkpoints(), fixed, fixed).unwrap();
+}
+
 impl RunnerCase {
-    fn checkpoints(&self) -> &'static [&'static str] {
+    fn checkpoints(&self) -> Vec<&'static str> {
         match self.fault.as_str() {
-            "multi-peer" => &[
+            "multi-peer" => vec![
                 "sources-ready peers=2",
                 "failover backup_ready=true",
                 "complete tip=",
             ],
-            "multi-peer-churn" if self.workload == "relay" => &[
-                "sources-ready peers=2",
-                "replaced role=primary retired_inflight=0",
-                "replaced role=backup retired_inflight=0",
-                "replaced role=primary retired_inflight=0",
-                "replaced role=backup retired_inflight=0",
-                "failover backup_ready=true",
-                "offline target_missing=true",
-                "backup-advanced tip=",
-                "backup-restored peers=1",
+            "multi-peer-longer-chain" => vec![
+                "sources-ready peers=1",
+                "primary-offline missing_blocks=1",
+                "failover peers=1",
                 "complete tip=",
             ],
-            "mine-reconnect" => &[
+            "multi-peer-discovery" | "multi-peer-discovery-retry" => {
+                let mut stages = vec!["sources-ready peers=1", "discovery feeler_selected=true"];
+                if self.fault == "multi-peer-discovery-retry" {
+                    stages.push("probe-failed cleared=true");
+                }
+                // The backup adds three blocks, capped at fixture height 100.
+                stages.push(match self.height {
+                    99 => "primary-offline missing_blocks=1",
+                    98 => "primary-offline missing_blocks=2",
+                    _ => "primary-offline missing_blocks=3",
+                });
+                stages.extend(["failover peers=1", "complete tip="]);
+                stages
+            }
+            "multi-peer-churn" if self.workload != "relay" => vec![],
+            "multi-peer-churn" | churn::SEEDED => {
+                let roles = churn::order(
+                    (self.fault == churn::SEEDED).then_some(self.seed),
+                    "replaced role=primary retired_inflight=0",
+                    "replaced role=backup retired_inflight=0",
+                );
+                let mut stages = vec!["sources-ready peers=2"];
+                stages.extend(roles);
+                stages.extend([
+                    "failover backup_ready=true",
+                    "offline target_missing=true",
+                    "backup-advanced tip=",
+                    "backup-restored peers=1",
+                    "complete tip=",
+                ]);
+                stages
+            }
+            "mine-reconnect" => vec![
                 "proposal tip=",
                 "miner-offline tip=",
                 "miner-restored tip=",
                 "complete tip=",
             ],
-            _ => &[],
+            _ => vec![],
         }
     }
 
@@ -479,13 +596,15 @@ impl RunnerCase {
     }
 
     fn check(&self, dir: &Path) {
-        let churn = self.fault == "multi-peer-churn" && self.workload == "relay";
+        let churn = matches!(self.fault.as_str(), "multi-peer-churn" | churn::SEEDED)
+            && self.workload == "relay";
         let protocol = self.fault == "none" && self.workload == "relay";
         let trace = (churn || protocol).then(|| dir.join("protocol.trace"));
-        let (first, first_log) = self.launch(dir, 1, trace.as_deref());
-        if !self.checkpoints().is_empty() {
-            let (second, second_log) = self.launch(dir, 2, None);
-            compare_checkpoints(self.checkpoints(), &first_log, &second_log)
+        let stages = self.checkpoints();
+        let (first, first_log) = self.launch(dir, 1, trace.as_deref(), !stages.is_empty());
+        if !stages.is_empty() {
+            let (second, second_log) = self.launch(dir, 2, None, true);
+            compare_checkpoints(&stages, &first_log, &second_log)
                 .unwrap_or_else(|error| panic!("{}: {error}", self.fault));
             assert_eq!(
                 first, second,
@@ -507,7 +626,13 @@ impl RunnerCase {
         }
     }
 
-    fn launch(&self, dir: &Path, attempt: u8, trace: Option<&Path>) -> (String, String) {
+    fn launch(
+        &self,
+        dir: &Path,
+        attempt: u8,
+        trace: Option<&Path>,
+        checkpoints: bool,
+    ) -> (String, String) {
         let seed = self.seed.to_string();
         let height = self.height.to_string();
         let fault = self.fault.as_str();
@@ -520,7 +645,7 @@ impl RunnerCase {
                 process.env_remove(key);
             }
         }
-        if !self.checkpoints().is_empty() {
+        if checkpoints {
             process.env("CKB_DST_RUNNER_CHECKPOINTS", "1");
         }
         if let Some(path) = trace {

@@ -34,6 +34,7 @@ ckb-types.workspace = true
 ckb-verification.workspace = true
 ckb-verification-traits.workspace = true
 jsonrpc-core.workspace = true
+rand.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }

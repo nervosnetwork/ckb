@@ -1,4 +1,5 @@
 //! Standalone multi-node CKB simulation runner.
+mod churn;
 mod soak;
 
 use std::{
@@ -1017,10 +1018,14 @@ fn record_trace(trace: &Option<ProtocolTrace>, event: String) {
     }
 }
 
+fn checkpoints_enabled() -> bool {
+    std::env::var_os("CKB_DST_RUNNER_CHECKPOINTS").is_some()
+}
+
 // Both workers expose these observations, including the worker with full
 // protocol tracing disabled. Never compare physical session IDs or timestamps.
 fn checkpoint(stage: &str, state: std::fmt::Arguments<'_>) {
-    if std::env::var_os("CKB_DST_RUNNER_CHECKPOINTS").is_some() {
+    if checkpoints_enabled() {
         eprintln!("DST_CHECKPOINT {stage} {state}");
     }
 }
@@ -1933,7 +1938,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                             let hash = transaction.as_ref().expect("mining transaction").hash();
                             ensure!(block.transactions().iter().any(|tx| tx.hash() == hash), "mined block did not commit the transaction");
                         }
-                        if std::env::var_os("CKB_DST_RUNNER_CHECKPOINTS").is_some() {
+                        if checkpoints_enabled() {
                             let inflight = shared.state().read_inflight_blocks().total_inflight_count();
                             ensure!(inflight == 0, "unexpected outstanding downloads at completion: {inflight}");
                             let best = shared.state().shared_best_header().hash();
@@ -2234,6 +2239,7 @@ fn run_scenario(
             "multi-peer",
             "multi-peer-hold",
             "multi-peer-churn",
+            churn::SEEDED,
             "multi-peer-longer-chain",
             "multi-peer-discovery",
             "multi-peer-discovery-retry",
@@ -2254,6 +2260,7 @@ fn run_scenario(
         !matches!(
             fault.as_str(),
             "multi-peer-churn"
+                | churn::SEEDED
                 | "multi-peer-longer-chain"
                 | "multi-peer-discovery"
                 | "multi-peer-discovery-retry"
@@ -2365,7 +2372,7 @@ fn run_scenario(
     }
     let deferred_count = match fault.as_str() {
         "multi-peer-discovery" | "multi-peer-discovery-retry" => (100 - height).min(3),
-        "multi-peer-longer-chain" | "multi-peer-churn" => 1,
+        "multi-peer-longer-chain" | "multi-peer-churn" | churn::SEEDED => 1,
         _ => 0,
     };
     let fixture_extra = if deferred_count > 0 {
@@ -2494,7 +2501,7 @@ fn run_scenario(
     let block_fault_observer = stopped.clone();
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
-    let churn = fault == "multi-peer-churn";
+    let churn = matches!(fault.as_str(), "multi-peer-churn" | churn::SEEDED);
     let multi_peer = churn
         || matches!(
             fault.as_str(),
@@ -3032,6 +3039,7 @@ fn run_scenario(
         let trace = protocol_trace.clone();
         let backup_scope = Arc::clone(&backup_scope);
         let hold_primary = fault == "multi-peer-hold";
+        let churn_seed = (fault == churn::SEEDED).then_some(seed);
         let release_backup = matches!(
             fault.as_str(),
             "multi-peer-longer-chain" | "multi-peer-discovery" | "multi-peer-discovery-retry"
@@ -3077,7 +3085,7 @@ fn run_scenario(
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            if !release_backup {
+            if checkpoints_enabled() {
                 let (state, _) = follower_network.lock().unwrap().clone().unwrap();
                 checkpoint(
                     "sources-ready",
@@ -3095,10 +3103,8 @@ fn run_scenario(
                     .as_ref()
                     .and_then(Weak::upgrade)
                     .expect("follower alive");
-                for (source, other) in [(&primary, &backup), (&backup, &primary)]
-                    .into_iter()
-                    .cycle()
-                    .take(4)
+                for (source, other) in
+                    churn::order(churn_seed, (&primary, &backup), (&backup, &primary))
                 {
                     let old = ready_session(&state, source).expect("source ready before churn");
                     let stable = ready_session(&state, other).expect("other source ready");
@@ -3129,6 +3135,19 @@ fn run_scenario(
                     discovered_feeler.load(Ordering::Acquire)
                 }) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                checkpoint(
+                    "discovery",
+                    format_args!(
+                        "feeler_selected={}",
+                        discovered_feeler.load(Ordering::Acquire)
+                    ),
+                );
+                if discovery_retry {
+                    checkpoint(
+                        "probe-failed",
+                        format_args!("cleared={}", discovered_failure.load(Ordering::Acquire)),
+                    );
                 }
             }
             block_primary.store(true, Ordering::Release);
@@ -3182,6 +3201,10 @@ fn run_scenario(
                         .all(|hash| shared.store().get_block(hash).is_none()),
                     "follower stored a backup-only block before the link was released"
                 );
+                checkpoint(
+                    "primary-offline",
+                    format_args!("missing_blocks={}", deferred_hashes.len()),
+                );
                 if discovery_retry {
                     start_backup.send(true)?;
                 } else {
@@ -3205,12 +3228,20 @@ fn run_scenario(
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            if !release_backup {
+            if checkpoints_enabled() {
                 let (state, _) = follower_network.lock().unwrap().clone().unwrap();
-                checkpoint(
-                    "failover",
-                    format_args!("backup_ready={}", ready_session(&state, &backup).is_some()),
-                );
+                if release_backup {
+                    // A newly registered backup may still be negotiating protocols.
+                    checkpoint(
+                        "failover",
+                        format_args!("peers={}", state.with_peer_registry(|r| r.peers().len())),
+                    );
+                } else {
+                    checkpoint(
+                        "failover",
+                        format_args!("backup_ready={}", ready_session(&state, &backup).is_some()),
+                    );
+                }
             }
             if churn {
                 // Close the last session before the extra block exists. Hold
