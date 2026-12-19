@@ -864,7 +864,21 @@ fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockVi
         .build())
 }
 
+fn fixture_builder(
+    path: std::path::PathBuf,
+    handle: ckb_async_runtime::Handle,
+    consensus: &ckb_chain_spec::consensus::Consensus,
+) -> Result<SharedBuilder> {
+    let db = ckb_app_config::DBConfig {
+        path,
+        ..Default::default()
+    };
+    SharedBuilder::new("ckb", &db.path, &db, None, handle, consensus.clone())
+        .map_err(|e| anyhow::anyhow!("fixture database initialization: {e:?}"))
+}
+
 fn fixture(
+    root: &std::path::Path,
     height: u64,
     fork: bool,
     late_fork: bool,
@@ -888,8 +902,7 @@ fn fixture(
         consensus.permanent_difficulty_in_dummy = true;
     }
     let (handle, _, _runtime) = ckb_async_runtime::new_global_runtime(Some(2));
-    let (shared, mut pack) = SharedBuilder::with_temp_db_and_handle(handle)
-        .consensus(consensus.clone())
+    let (shared, mut pack) = fixture_builder(root.join("fixture"), handle, &consensus)?
         .build()
         .map_err(|e| anyhow::anyhow!("shared initialization: {e:?}"))?;
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
@@ -906,8 +919,7 @@ fn fixture(
     }
     let follower_blocks = if fork && late_fork {
         let (fork_shared, mut fork_pack) =
-            SharedBuilder::with_temp_db_and_handle(shared.async_handle().clone())
-                .consensus(consensus.clone())
+            fixture_builder(root.join("fork"), shared.async_handle().clone(), &consensus)?
                 .build()
                 .map_err(|error| anyhow::anyhow!("fork fixture initialization: {error:?}"))?;
         let fork_chain = ChainServiceScope::new(fork_pack.take_chain_services_builder());
@@ -961,6 +973,7 @@ fn fixture(
 }
 
 fn recovery_fixture(
+    root: &std::path::Path,
     path: &std::path::Path,
 ) -> Result<(
     ckb_chain_spec::consensus::Consensus,
@@ -971,8 +984,7 @@ fn recovery_fixture(
     ensure!(!saved.is_empty(), "empty recovered chain");
     let consensus = always_success_consensus();
     let (handle, _, _runtime) = ckb_async_runtime::new_global_runtime(Some(2));
-    let (shared, mut pack) = SharedBuilder::with_temp_db_and_handle(handle)
-        .consensus(consensus.clone())
+    let (shared, mut pack) = fixture_builder(root.join("fixture"), handle, &consensus)?
         .build()
         .map_err(|error| anyhow::anyhow!("recovery fixture initialization: {error:?}"))?;
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
@@ -1306,7 +1318,7 @@ struct NodeConfig {
     light_replies: Arc<AtomicUsize>,
     filter_replies: Arc<AtomicUsize>,
     genesis_filter: Arc<Mutex<Option<packed::Bytes>>>,
-    database: Option<std::path::PathBuf>,
+    database: std::path::PathBuf,
     expected_tip: Option<packed::Byte32>,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
@@ -1420,21 +1432,12 @@ async fn node(config: NodeConfig) -> Result<()> {
         notify_timeout_millis: 800,
         notify_auth_token: None,
     };
-    let database = database.or_else(|| indexer_dir.as_ref().map(|dir| dir.path().join("chain")));
-    let db_config = database.as_ref().map(|path| ckb_app_config::DBConfig {
-        path: path.clone(),
+    let db_config = ckb_app_config::DBConfig {
+        path: database,
         ..Default::default()
-    });
-    let builder = if let Some(path) = database {
-        let db = ckb_app_config::DBConfig {
-            path: path.clone(),
-            ..Default::default()
-        };
-        SharedBuilder::new("ckb", &path, &db, None, handle, consensus)
-            .map_err(|e| anyhow::anyhow!("database initialization: {e:?}"))?
-    } else {
-        SharedBuilder::with_temp_db_and_handle(handle).consensus(consensus)
     };
+    let builder = SharedBuilder::new("ckb", &db_config.path, &db_config, None, handle, consensus)
+        .map_err(|e| anyhow::anyhow!("database initialization: {e:?}"))?;
     let (shared, mut pack) = builder
         .block_assembler_config(Some(assembler))
         .build()
@@ -1622,7 +1625,7 @@ async fn node(config: NodeConfig) -> Result<()> {
             indexer_config.rich_indexer.store = dir.path().join("rich.sqlite");
             rpc_builder = rpc_builder.enable_indexer(
                 rpc_shared.shared().clone(),
-                db_config.as_ref().expect("indexer database"),
+                &db_config,
                 &indexer_config,
             );
         }
@@ -1998,7 +2001,12 @@ fn run_restart_stage(stage: RestartStage<'_>) -> Result<()> {
         scenario,
         recovery_blocks,
     } = stage;
+    // The crash stage is killed deliberately, so its parent owns the scratch files.
+    let scratch = tempfile::tempdir()?;
     let mut command = std::process::Command::new(std::env::current_exe()?);
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        command.env(key, scratch.path());
+    }
     command
         .args([
             seed.to_string(),
@@ -2368,11 +2376,15 @@ fn run_scenario(
             "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
         ))
     };
+    // Keep scratch databases alive until all node runtimes and chain scopes
+    // have dropped. Only the follower may use a persistent restart database.
+    let scratch = tempfile::tempdir()?;
     let (consensus, mut blocks, follower_blocks) =
         if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
-            recovery_fixture(std::path::Path::new(&path))?
+            recovery_fixture(scratch.path(), std::path::Path::new(&path))?
         } else {
             fixture(
+                scratch.path(),
                 height + fixture_extra,
                 matches!(
                     fault.as_str(),
@@ -2420,7 +2432,9 @@ fn run_scenario(
         .map_or_else(|| leader_target.clone(), BlockView::hash);
     let initial_height = blocks.last().unwrap().number();
     let target_fingerprint = format!("{target:#x}");
-    let database = std::env::var_os("CKB_DST_INTERNAL_DB").map(std::path::PathBuf::from);
+    let database = std::env::var_os("CKB_DST_INTERNAL_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| scratch.path().join("follower"));
     let previous_height = std::env::var("CKB_DST_EXPECT_HEIGHT")
         .ok()
         .map(|height| height.parse::<usize>())
@@ -2626,7 +2640,7 @@ fn run_scenario(
         light_replies: Arc::clone(&light_replies),
         filter_replies: Arc::clone(&filter_replies),
         genesis_filter: Arc::clone(&genesis_filter),
-        database: None,
+        database: scratch.path().join("leader"),
         expected_tip: None,
         finished: finished.clone(),
         stopped: stopped.clone(),
@@ -2677,6 +2691,7 @@ fn run_scenario(
     let backup = if multi_peer {
         let mut backup = leader.clone();
         backup.node_key = 3;
+        backup.database = scratch.path().join("backup");
         backup.scope = Arc::clone(&backup_scope);
         backup.seed_discovery_addr = None;
         if !churn && !deferred_blocks.is_empty() {

@@ -139,6 +139,7 @@ impl Job {
         let log = path.join("worker.log");
         fs::File::create(&log).unwrap();
         let mut cmd = Command::new(env::current_exe().unwrap());
+        let _scratch = watchdog::worker_scratch(&mut cmd).unwrap();
         cmd.args(["--exact", TEST, "--nocapture", "--color", "never"])
             .env(WORKER, path)
             .env(JOURNAL, &log)

@@ -10,8 +10,10 @@ import tempfile
 def invoke(test, **settings):
     root = Path(__file__).resolve().parents[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith("CKB_DST_") or k == "CKB_DST_FAILURE_DIR"}
-    if "CKB_DST_FAILURE_DIR" in env:
-        env["CKB_DST_FAILURE_DIR"] = str(Path(env["CKB_DST_FAILURE_DIR"]).absolute())
+    # Keep journals outside the temporary database tree, including when
+    # the caller relies on the system temp directory for failure artifacts.
+    failures = Path(env.get("CKB_DST_FAILURE_DIR", tempfile.gettempdir()))
+    env["CKB_DST_FAILURE_DIR"] = str(failures.absolute())
     env.update(settings)
     if test == "standalone_runner_replays_saved_case":
         target = ["-p", "ckb-dst", "--test", "runner"]
@@ -19,11 +21,13 @@ def invoke(test, **settings):
     else:
         target = ["-p", "ckb-sync", "--lib"]
         name = f"relayer::tests::turmoil::{test}"
-    result = subprocess.run(
-        ["cargo", "test", *target, "--", "--exact", name,
-         "--nocapture", "--color", "never"],
-        cwd=root, env=env, text=True, stdout=subprocess.PIPE,
-    )
+    with tempfile.TemporaryDirectory() as scratch:
+        env.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+        result = subprocess.run(
+            ["cargo", "test", *target, "--", "--exact", name,
+             "--nocapture", "--color", "never"],
+            cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+        )
     print(result.stdout, end="")
     if result.returncode:
         raise SystemExit(result.returncode)

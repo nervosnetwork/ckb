@@ -60,7 +60,11 @@ Chain fixtures run outside Turmoil on a dedicated two-worker Tokio runtime.
 Keep its owner alive until the fixture chain and relayer have dropped. Some
 services wait for process-wide shutdown, so releasing a handle alone can leave
 tasks running across scenarios. Simulated nodes pass their current runtime to
-`SharedBuilder::with_temp_db_and_handle` to avoid starting another thread pool.
+`SharedBuilder` to avoid starting another thread pool. The standalone runner
+owns a fresh database directory for each round. Restart stages share only the
+follower database. Supervisors own worker scratch directories so they can
+remove RocksDB files after normal exit or forced termination. Replay inputs
+and failure journals live outside those scratch directories.
 Run `cargo test -p ckb-sync --lib simulated_node_cleans_up_fixture_runtime`
 to check that pending fixture tasks are cancelled at teardown.
 

@@ -84,6 +84,29 @@ fn protocol_trace_rejects_multi_process_scenarios() {
     assert!(!path.exists());
 }
 
+// The parent can still clean up if the watchdog kills the runner.
+fn runner_scratch(process: &mut Command) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        process.env(key, root.path());
+    }
+    root
+}
+
+#[test]
+fn standalone_runner_releases_temporary_databases() {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+    process.args(["7", "3", "multi-peer-churn", "sync"]);
+    let root = runner_scratch(&mut process);
+    let (status, _, stderr) = run_runner(process, "ckb-dst 7 3 multi-peer-churn sync", None);
+    assert!(status.success(), "{stderr}");
+    assert_eq!(
+        std::fs::read_dir(root.path()).unwrap().count(),
+        0,
+        "temporary data survived runner exit"
+    );
+}
+
 #[test]
 fn standalone_runner_rejects_invalid_soak_settings() {
     let dir = tempfile::tempdir().unwrap();
@@ -392,6 +415,7 @@ impl RunnerCase {
         if let Some(path) = trace {
             process.env("CKB_DST_PROTOCOL_TRACE", path);
         }
+        let _scratch = runner_scratch(&mut process);
         let (status, stdout, stderr) = run_runner(process, &command, Some((dir, attempt)));
         assert!(
             status.success(),

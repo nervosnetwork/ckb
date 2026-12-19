@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def main():
@@ -35,8 +36,10 @@ def main():
                 "relayer::tests::turmoil::explore::seeded_sync_faults",
                 "relayer::tests::turmoil::explore::seeded_relay_faults",
             ]
-            result = subprocess.run(command, cwd=root, env=env, text=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            with tempfile.TemporaryDirectory() as scratch:
+                env.update(TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+                result = subprocess.run(command, cwd=root, env=env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             print(result.stdout, flush=True)
             if result.returncode or "test result: ok. 2 passed;" not in result.stdout:
                 failed = True

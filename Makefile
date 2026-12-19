@@ -75,7 +75,7 @@ test-dst-p2p-traces: ## Compare selected events from independent seeded runs
 test-dst-p2p-integration: ## Exercise Tentacle, services and the standalone runner
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::turmoil:: -- --test-threads=1
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_SERVICE)) relayer::tests::tentacle_turmoil::
-	cargo test -p ckb-dst --test runner -- --test-threads=1 standalone_runner_exercises_p2p_scenarios protocol_trace
+	cargo test -p ckb-dst --test runner -- --test-threads=1 standalone_runner_exercises_p2p_scenarios standalone_runner_releases_temporary_databases protocol_trace
 
 test-dst-p2p-experimental: ## Check the controlled block queue model separately
 	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPERIMENT) -- --test-threads=1

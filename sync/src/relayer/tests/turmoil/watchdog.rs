@@ -63,6 +63,17 @@ fn last_progress(file: &mut std::fs::File) -> io::Result<String> {
     ))
 }
 
+// SharedBuilder caches a process-wide temporary database root. Static
+// destructors do not run at exit, and a timed-out worker may be killed.
+// Let the parent reclaim the scratch files after it has reaped the child.
+pub(super) fn worker_scratch(command: &mut Command) -> io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        command.env(key, dir.path());
+    }
+    Ok(dir)
+}
+
 // Capture output in files so a full pipe cannot block the child.
 pub(super) fn run(
     test: &str,
@@ -75,6 +86,7 @@ pub(super) fn run(
     let mut journal = worker_journal();
     let mut command = Command::new(std::env::current_exe()?);
     configure(&mut command);
+    let _scratch = worker_scratch(&mut command)?;
     let mut child = command
         .env(JOURNAL, journal.path())
         .args(["--exact", test, "--nocapture"])

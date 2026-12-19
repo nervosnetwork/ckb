@@ -16,6 +16,7 @@ FIXTURES = DRIVER.parents[1] / "sync/src/relayer/tests/fixtures"
 class ReplayCommandTest(unittest.TestCase):
     def invoke(self, cwd, *args, failure=None):
         env = os.environ.copy()
+        env.update(TMPDIR=cwd, TMP=cwd, TEMP=cwd)
         # Send unexpected failures to the CI artifact directory.
         if failure is not None or "CKB_DST_FAILURE_DIR" not in env:
             env["CKB_DST_FAILURE_DIR"] = str(Path(cwd) / "failures")
@@ -30,6 +31,11 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(failure, result.stdout)
         return result.stdout
+
+    def test_corpus_reclaims_temporary_databases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.invoke(tmp, FIXTURES / "corpus" / "sync-churn-middle-block.json")
+            self.assertEqual(list(Path(tmp).rglob("CURRENT")), [])
 
     def test_runner_failure_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:

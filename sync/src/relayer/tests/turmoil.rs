@@ -2085,6 +2085,7 @@ fn trace_child_watchdog_stops_a_hung_child() {
         use std::io::Write;
         progress(|| "watchdog progress".into());
         println!("watchdog-child-stdout");
+        eprintln!("worker-scratch={}", std::env::temp_dir().display());
         std::io::stdout().flush().unwrap();
         eprintln!("watchdog-child-ready");
         loop {
@@ -2102,6 +2103,14 @@ fn trace_child_watchdog_stops_a_hung_child() {
     assert!(error.to_string().contains("watchdog-child-ready"));
     assert!(error.to_string().contains("watchdog-child-stdout"));
     let message = error.to_string();
+    let scratch = message
+        .lines()
+        .find_map(|line| line.strip_prefix("worker-scratch="))
+        .unwrap();
+    assert!(
+        !std::path::Path::new(scratch).exists(),
+        "worker scratch leaked"
+    );
     let path = message
         .split_once("DST progress: ")
         .unwrap()
