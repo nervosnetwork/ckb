@@ -1,5 +1,6 @@
 //! Standalone multi-node CKB simulation runner.
 mod churn;
+mod growing_forks;
 mod soak;
 
 use std::{
@@ -826,7 +827,40 @@ async fn follow_new_tip(
     Ok(())
 }
 
+fn spend_reward(
+    block: &BlockView,
+    consensus: &ckb_chain_spec::consensus::Consensus,
+    capacity: usize,
+) -> Result<TransactionView> {
+    let previous = block.transactions()[0]
+        .output_pts()
+        .into_iter()
+        .next()
+        .context("relay workload needs a spendable tip cellbase; increase height")?;
+    let dep = consensus.genesis_block().transactions()[0].output_pts()[0].clone();
+    Ok(TransactionBuilder::default()
+        .input(packed::CellInput::new(previous, 0))
+        .output(
+            packed::CellOutput::new_builder()
+                .capacity(Capacity::bytes(capacity)?)
+                .build(),
+        )
+        .output_data(ckb_types::bytes::Bytes::new())
+        .cell_dep(packed::CellDep::new_builder().out_point(dep).build())
+        .build())
+}
+
 fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockView> {
+    make_candidate(shared, parent, step, &[], &[])
+}
+
+fn make_candidate(
+    shared: &Shared,
+    parent: &HeaderView,
+    step: u64,
+    proposals: &[TransactionView],
+    commits: &[TransactionView],
+) -> Result<BlockView> {
     let snapshot = shared.snapshot();
     let next = parent.number() + 1;
     let epoch = snapshot
@@ -844,14 +878,16 @@ fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockVi
             .set_outputs(vec![output])
             .build();
     }
-    let resolved = resolve_transaction(
-        cellbase.clone(),
-        &mut HashSet::new(),
-        snapshot.as_ref(),
-        snapshot.as_ref(),
-    )?;
+    let transactions: Vec<_> = std::iter::once(cellbase)
+        .chain(commits.iter().cloned())
+        .collect();
+    let mut seen = HashSet::new();
+    let resolved = transactions
+        .iter()
+        .map(|tx| resolve_transaction(tx.clone(), &mut seen, snapshot.as_ref(), snapshot.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
     let dao = DaoCalculator::new(shared.consensus(), &snapshot.borrow_as_data_loader())
-        .dao_field([&resolved].into_iter(), parent)?;
+        .dao_field(resolved.iter(), parent)?;
     let root = snapshot.chain_root_mmr(parent.number()).get_root()?;
     Ok(BlockBuilder::default()
         .parent_hash(parent.hash())
@@ -860,7 +896,13 @@ fn make_block(shared: &Shared, parent: &HeaderView, step: u64) -> Result<BlockVi
         .epoch(epoch.number_with_fraction(next))
         .compact_target(epoch.compact_target())
         .dao(dao)
-        .transaction(cellbase)
+        .set_proposals(
+            proposals
+                .iter()
+                .map(TransactionView::proposal_short_id)
+                .collect(),
+        )
+        .set_transactions(transactions)
         .extension(Some(root.calc_mmr_hash().as_bytes().into()))
         .build())
 }
@@ -884,6 +926,7 @@ fn fixture(
     fork: bool,
     late_fork: bool,
     short_epoch: bool,
+    pool_reorg: bool,
 ) -> Result<(
     ckb_chain_spec::consensus::Consensus,
     Vec<BlockView>,
@@ -908,8 +951,17 @@ fn fixture(
         .map_err(|e| anyhow::anyhow!("shared initialization: {e:?}"))?;
     let chain = ChainServiceScope::new(pack.take_chain_services_builder());
     let mut blocks = Vec::new();
+    let mut spends = None;
     for _ in 0..height {
-        let block = make_block(&shared, shared.snapshot().tip_header(), 1)?;
+        if pool_reorg && blocks.len() == growing_forks::COMMON {
+            spends = Some(growing_forks::Spends::new(&blocks, &consensus)?);
+        }
+        let block = growing_forks::candidate(
+            &shared,
+            shared.snapshot().tip_header(),
+            1,
+            spends.as_ref().map_or(&[][..], |s| &s.backup),
+        )?;
         chain
             .chain_controller()
             .blocking_process_block_with_switch(
@@ -1053,8 +1105,8 @@ async fn wait_for_reconnect(
     old: ckb_network::PeerIndex,
     stable: Option<(&ckb_network::PeerId, ckb_network::PeerIndex)>,
     trace: &Option<ProtocolTrace>,
-) -> turmoil::Result {
-    tokio::time::timeout(Duration::from_secs(15), async {
+) -> turmoil::Result<ckb_network::PeerIndex> {
+    let new = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some((other, session)) = stable {
                 assert_eq!(
@@ -1065,14 +1117,14 @@ async fn wait_for_reconnect(
             }
             if let Some(new) = ready_session(state, source).filter(|id| *id != old) {
                 record_trace(trace, format!("churn reconnected {old:?} -> {new:?}"));
-                break;
+                break new;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .with_context(|| format!("source {source:?} failed to replace {old:?}"))?;
-    Ok(())
+    Ok(new)
 }
 
 struct TracedProtocol {
@@ -1304,6 +1356,7 @@ struct NodeConfig {
     chain_ready: tokio::sync::watch::Receiver<bool>,
     dial_addrs: Vec<ckb_network::multiaddr::Multiaddr>,
     discovered_peer: Option<ckb_network::PeerId>,
+    partitioned_peer: Option<ckb_network::PeerId>,
     discovered_feeler: Arc<AtomicBool>,
     discovered_failure: Arc<AtomicBool>,
     seed_discovery_addr: Option<ckb_network::multiaddr::Multiaddr>,
@@ -1318,7 +1371,7 @@ struct NodeConfig {
     connections: Arc<AtomicUsize>,
     leader_network: NetworkHandle,
     follower_network: NetworkHandle,
-    follower_sync: SyncHandle,
+    node_sync: SyncHandle,
     time_messages: Arc<AtomicUsize>,
     light_replies: Arc<AtomicUsize>,
     filter_replies: Arc<AtomicUsize>,
@@ -1370,6 +1423,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         mut chain_ready,
         dial_addrs,
         discovered_peer,
+        partitioned_peer,
         discovered_feeler,
         discovered_failure,
         seed_discovery_addr,
@@ -1384,7 +1438,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         connections,
         leader_network,
         follower_network,
-        follower_sync,
+        node_sync,
         time_messages,
         light_replies,
         filter_replies,
@@ -1462,7 +1516,7 @@ async fn node(config: NodeConfig) -> Result<()> {
         pack.take_relay_tx_receiver(),
     ));
     if !leader {
-        *follower_sync.lock().unwrap() = Some(Arc::downgrade(&shared));
+        *node_sync.lock().unwrap() = Some(Arc::downgrade(&shared));
     }
     shared.use_simulation_clock(1_000);
     let rpc_config = RpcConfig {
@@ -1766,6 +1820,7 @@ async fn node(config: NodeConfig) -> Result<()> {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        *node_sync.lock().unwrap() = Some(Arc::downgrade(&shared));
         if node_key == 1 {
             subscription_available.store(true, Ordering::Release);
         }
@@ -1802,12 +1857,13 @@ async fn node(config: NodeConfig) -> Result<()> {
                 result?;
             }
             Some((addr, target)) = async { dial_requests.as_mut().unwrap().recv().await }, if dial_requests.is_some() => {
-                let discovered_probe = discovered_peer.as_ref().is_some_and(|peer| ckb_network::extract_peer_id(&addr).as_ref() == Some(peer))
+                let dial_peer = ckb_network::extract_peer_id(&addr);
+                let discovered_probe = discovered_peer.as_ref().is_some_and(|peer| dial_peer.as_ref() == Some(peer))
                     && state.with_peer_registry(|registry| registry.is_feeler(&addr));
                 if discovered_probe {
                     discovered_feeler.store(true, Ordering::Release);
                 }
-                if block_primary.load(Ordering::Acquire) && ckb_network::extract_peer_id(&addr).as_ref() == Some(&primary_peer) {
+                if block_primary.load(Ordering::Acquire) && dial_peer.as_ref() == Some(&primary_peer) {
                     state.simulation_dial_failed(&addr);
                     continue;
                 }
@@ -1816,6 +1872,9 @@ async fn node(config: NodeConfig) -> Result<()> {
                     continue;
                 }
                 let result = ckb_network::simulation::dial(&state, &control, addr.clone(), target).await;
+                if result.is_err() && partitioned_peer.is_some() && partitioned_peer == dial_peer {
+                    dial_failed.store(true, Ordering::Release);
+                }
                 if discovered_probe && result.is_err() {
                     ensure!(!state.with_peer_registry(|registry| registry.is_feeler(&addr)), "failed discovered probe left Feeler state behind");
                     discovered_failure.store(true, Ordering::Release);
@@ -2238,6 +2297,10 @@ fn run_scenario(
             "fork-rich-indexer",
             "multi-peer",
             "multi-peer-hold",
+            "multi-peer-fork-partition",
+            growing_forks::SCENARIO,
+            growing_forks::CONVERGENCE,
+            growing_forks::POOL_REORG,
             "multi-peer-churn",
             churn::SEEDED,
             "multi-peer-longer-chain",
@@ -2271,13 +2334,20 @@ fn run_scenario(
         fault != "multi-peer-longer-chain" || workload == "sync",
         "multi-peer-longer-chain requires the sync workload"
     );
-    ensure!(
-        !matches!(
+    let pool_reorg = fault == growing_forks::POOL_REORG;
+    ensure!(!pool_reorg || height == 17, "pool reorg requires height 17");
+    let common_height = if pool_reorg { growing_forks::COMMON } else { 2 };
+    let fork_height = common_height as u64 + 1;
+    let converge = pool_reorg || fault == growing_forks::CONVERGENCE;
+    let growing = converge || fault == growing_forks::SCENARIO;
+    ensure!(!growing || height >= 5, "growing forks require height >= 5");
+    let partition = growing || fault == "multi-peer-fork-partition";
+    let fork = fault == "multi-peer-fork-partition"
+        || matches!(
             fault.as_str(),
             "fork" | "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
-        ) || height >= 4,
-        "fork workload requires height >= 4"
-    );
+        );
+    ensure!(!fork || height >= 4, "fork workload requires height >= 4");
     ensure!(
         !matches!(
             fault.as_str(),
@@ -2386,22 +2456,20 @@ fn run_scenario(
     // Keep scratch databases alive until all node runtimes and chain scopes
     // have dropped. Only the follower may use a persistent restart database.
     let scratch = tempfile::tempdir()?;
-    let (consensus, mut blocks, follower_blocks) =
+    let (consensus, mut blocks, mut follower_blocks) =
         if let Some(path) = std::env::var_os("CKB_DST_RECOVERY_BLOCKS") {
             recovery_fixture(scratch.path(), std::path::Path::new(&path))?
         } else {
             fixture(
                 scratch.path(),
                 height + fixture_extra,
-                matches!(
-                    fault.as_str(),
-                    "fork" | "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
-                ),
+                fork,
                 matches!(
                     fault.as_str(),
                     "fork-indexer" | "fork-rich-indexer" | "fork-epoch-indexer"
                 ),
                 matches!(fault.as_str(), "mine-epoch" | "fork-epoch-indexer"),
+                pool_reorg,
             )?
         };
     if matches!(fault.as_str(), "mine-epoch" | "fork-epoch-indexer") {
@@ -2456,31 +2524,7 @@ fn run_scenario(
         })
         .transpose()?;
     let transaction = if workload == "relay" {
-        let cellbase = blocks
-            .last()
-            .unwrap()
-            .transactions()
-            .first()
-            .cloned()
-            .context("tip cellbase")?;
-        let previous = cellbase
-            .output_pts()
-            .first()
-            .cloned()
-            .context("relay workload needs a spendable tip cellbase; increase height")?;
-        let dep = consensus.genesis_block().transactions()[0].output_pts()[0].clone();
-        Some(
-            TransactionBuilder::default()
-                .input(packed::CellInput::new(previous, 0))
-                .output(
-                    packed::CellOutput::new_builder()
-                        .capacity(Capacity::bytes(500)?)
-                        .build(),
-                )
-                .output_data(ckb_types::bytes::Bytes::new())
-                .cell_dep(packed::CellDep::new_builder().out_point(dep).build())
-                .build(),
-        )
+        Some(spend_reward(blocks.last().unwrap(), &consensus, 500)?)
     } else {
         None
     };
@@ -2502,7 +2546,8 @@ fn run_scenario(
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
     let churn = matches!(fault.as_str(), "multi-peer-churn" | churn::SEEDED);
-    let multi_peer = churn
+    let multi_peer = partition
+        || churn
         || matches!(
             fault.as_str(),
             "multi-peer"
@@ -2617,7 +2662,30 @@ fn run_scenario(
         "multi-peer-discovery" | "multi-peer-discovery-retry"
     );
     let (start_backup, mut backup_starting) = tokio::sync::watch::channel(false);
-    let leader = NodeConfig {
+    // The fixture provides a reference hash and spendable reward. Neither
+    // source receives any block beyond the common ancestor in this scenario.
+    let spends = pool_reorg
+        .then(|| growing_forks::Spends::new(&blocks, &consensus))
+        .transpose()?;
+    let canonical_fork = if partition {
+        Some(
+            blocks
+                .get(common_height)
+                .context("missing reference fork block")?
+                .hash(),
+        )
+    } else {
+        None
+    };
+    let leader_target = if growing {
+        blocks.truncate(common_height);
+        let common = blocks[common_height - 1].hash();
+        known_tips.lock().unwrap().insert(common.clone());
+        common
+    } else {
+        leader_target
+    };
+    let mut leader = NodeConfig {
         probes: probes.clone(),
         consensus: consensus.clone(),
         blocks,
@@ -2628,6 +2696,7 @@ fn run_scenario(
         chain_ready: chain_ready.clone(),
         dial_addrs: vec![],
         discovered_peer: None,
+        partitioned_peer: None,
         discovered_feeler: Arc::clone(&discovered_feeler),
         discovered_failure: Arc::clone(&discovered_failure),
         seed_discovery_addr: discovery_failover.then(|| backup_addr.clone()),
@@ -2642,7 +2711,7 @@ fn run_scenario(
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         follower_network: Arc::clone(&follower_network),
-        follower_sync: Arc::clone(&follower_sync),
+        node_sync: SyncHandle::default(),
         time_messages: Arc::clone(&time_messages),
         light_replies: Arc::clone(&light_replies),
         filter_replies: Arc::clone(&filter_replies),
@@ -2698,6 +2767,7 @@ fn run_scenario(
     let backup = if multi_peer {
         let mut backup = leader.clone();
         backup.node_key = 3;
+        backup.node_sync = SyncHandle::default();
         backup.database = scratch.path().join("backup");
         backup.scope = Arc::clone(&backup_scope);
         backup.seed_discovery_addr = None;
@@ -2706,6 +2776,21 @@ fn run_scenario(
             backup.target = target.clone();
         }
         Some(backup)
+    } else {
+        None
+    };
+    let miners =
+        growing.then(|| growing_forks::Miners::new(&leader, backup.as_ref().unwrap(), spends));
+    let mut fork_tips = if let Some(canonical) = canonical_fork {
+        if !growing {
+            let short = follower_blocks.last().context("missing short fork")?.hash();
+            ensure!(short != canonical, "fixture did not diverge at height 3");
+            leader.blocks = std::mem::take(&mut follower_blocks);
+            known_tips.lock().unwrap().insert(short.clone());
+            leader.target = short;
+        }
+        leader.transaction = None;
+        Some((leader.target.clone(), canonical))
     } else {
         None
     };
@@ -2724,6 +2809,7 @@ fn run_scenario(
             vec![leader_addr]
         },
         discovered_peer: discovery_failover.then(|| backup_identity.clone()),
+        partitioned_peer: partition.then(|| backup_identity.clone()),
         discovered_feeler: Arc::clone(&discovered_feeler),
         discovered_failure: Arc::clone(&discovered_failure),
         seed_discovery_addr: None,
@@ -2738,7 +2824,7 @@ fn run_scenario(
         connections: Arc::clone(&connections),
         leader_network: Arc::clone(&leader_network),
         follower_network: Arc::clone(&follower_network),
-        follower_sync: Arc::clone(&follower_sync),
+        node_sync: Arc::clone(&follower_sync),
         time_messages,
         light_replies,
         filter_replies,
@@ -3040,10 +3126,12 @@ fn run_scenario(
         let backup_scope = Arc::clone(&backup_scope);
         let hold_primary = fault == "multi-peer-hold";
         let churn_seed = (fault == churn::SEEDED).then_some(seed);
-        let release_backup = matches!(
-            fault.as_str(),
-            "multi-peer-longer-chain" | "multi-peer-discovery" | "multi-peer-discovery-retry"
-        );
+        let partition_dial_failed = Arc::clone(&dial_failed);
+        let release_backup = partition
+            || matches!(
+                fault.as_str(),
+                "multi-peer-longer-chain" | "multi-peer-discovery" | "multi-peer-discovery-retry"
+            );
         let follower_network = Arc::clone(&follower_network);
         let leader_network = Arc::clone(&leader_network);
         let block_primary = Arc::clone(&block_primary);
@@ -3056,6 +3144,14 @@ fn run_scenario(
         let expected_tip = target;
         let deferred_hashes: Vec<_> = deferred_blocks.iter().map(BlockView::hash).collect();
         sim.client("fault", async move {
+            let follower = || {
+                follower_sync
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("follower alive")
+            };
             loop {
                 let ready = follower_network
                     .lock()
@@ -3097,12 +3193,7 @@ fn run_scenario(
             }
             if churn {
                 let (state, control) = follower_network.lock().unwrap().clone().unwrap();
-                let shared = follower_sync
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .expect("follower alive");
+                let shared = follower();
                 for (source, other) in
                     churn::order(churn_seed, (&primary, &backup), (&backup, &primary))
                 {
@@ -3150,6 +3241,38 @@ fn run_scenario(
                     );
                 }
             }
+            if let Some((short, _)) = &mut fork_tips {
+                let shared = follower();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !partition_dial_failed.load(Ordering::Acquire)
+                        || shared.active_chain().tip_header().hash() != *short
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .context("partition did not isolate the backup and sync the primary fork")?;
+                checkpoint(
+                    "partition",
+                    format_args!("backup_dial_failed=true tip={short:#x}"),
+                );
+                if let Some(miners) = &miners {
+                    *short = miners.grow(height, short, &expected_tip).await?;
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while shared.active_chain().tip_header().hash() != *short {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .context("follower did not track the growing primary fork")?;
+                    miners.check_commits(&shared).await?;
+                    checkpoint("primary-grown", format_args!("tip={short:#x}"));
+                }
+            }
+            let old_primary = converge.then(|| {
+                let (state, _) = follower_network.lock().unwrap().clone().unwrap();
+                ready_session(&state, &primary).expect("primary ready before partition failover")
+            });
             block_primary.store(true, Ordering::Release);
             let (state, control) = leader_network
                 .lock()
@@ -3184,31 +3307,36 @@ fn run_scenario(
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                let shared = follower_sync
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .expect("follower alive");
+                let shared = follower();
                 assert_ne!(
                     shared.active_chain().tip_header().hash(),
                     expected_tip,
                     "follower reached the backup tip before the link was released"
                 );
-                assert!(
-                    deferred_hashes
-                        .iter()
-                        .all(|hash| shared.store().get_block(hash).is_none()),
-                    "follower stored a backup-only block before the link was released"
-                );
-                checkpoint(
-                    "primary-offline",
-                    format_args!("missing_blocks={}", deferred_hashes.len()),
-                );
-                if discovery_retry {
-                    start_backup.send(true)?;
+                if let Some((short, canonical)) = &fork_tips {
+                    assert_eq!(shared.active_chain().tip_header().hash(), *short);
+                    assert!(
+                        shared.store().get_block(canonical).is_none(),
+                        "backup fork arrived during partition"
+                    );
+                    checkpoint("primary-offline", format_args!("backup_missing=true"));
+                    turmoil::repair("backup", "follower");
                 } else {
-                    turmoil::release("backup", "follower");
+                    assert!(
+                        deferred_hashes
+                            .iter()
+                            .all(|hash| shared.store().get_block(hash).is_none()),
+                        "follower stored a backup-only block before the link was released"
+                    );
+                    checkpoint(
+                        "primary-offline",
+                        format_args!("missing_blocks={}", deferred_hashes.len()),
+                    );
+                    if discovery_retry {
+                        start_backup.send(true)?;
+                    } else {
+                        turmoil::release("backup", "follower");
+                    }
                 }
             }
             loop {
@@ -3261,12 +3389,7 @@ fn run_scenario(
                 .context("backup session did not close")?;
                 assert!(state.with_peer_registry(|registry| registry.peers().is_empty()));
                 record_trace(&trace, "churn all sources disconnected".into());
-                let shared = follower_sync
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .expect("follower alive during churn");
+                let shared = follower();
                 let missing = shared.store().get_block(&expected_tip).is_none();
                 assert!(missing);
                 checkpoint("offline", format_args!("target_missing={missing}"));
@@ -3304,6 +3427,45 @@ fn run_scenario(
                     "backup-restored",
                     format_args!("peers={}", state.with_peer_registry(|r| r.peers().len())),
                 );
+            }
+            if let Some((short, canonical)) = &fork_tips {
+                let shared = follower();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while shared.active_chain().tip_header().hash() != expected_tip {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .context("follower did not adopt the longer fork after repair")?;
+                assert_eq!(
+                    shared.active_chain().get_block_hash(fork_height).as_ref(),
+                    Some(canonical)
+                );
+                checkpoint(
+                    "reorganized",
+                    format_args!("block{fork_height}={canonical:#x}"),
+                );
+                if let Some(old) = old_primary {
+                    let (state, _) = follower_network.lock().unwrap().clone().unwrap();
+                    let miners = miners.as_ref().expect("growing sources");
+                    miners.check_isolated(short, &shared).await?;
+                    let stable =
+                        ready_session(&state, &backup).expect("backup ready after reorganization");
+                    block_primary.store(false, Ordering::Release);
+                    let restored =
+                        wait_for_reconnect(&state, &primary, old, Some((&backup, stable)), &trace)
+                            .await?;
+                    checkpoint(
+                        "primary-restored",
+                        format_args!("peers={}", state.with_peer_registry(|r| r.peers().len())),
+                    );
+                    miners
+                        .check_convergence(&shared, &expected_tip, fork_height, canonical)
+                        .await?;
+                    assert_eq!(ready_session(&state, &primary), Some(restored));
+                    assert_eq!(ready_session(&state, &backup), Some(stable));
+                    checkpoint("converged", format_args!("nodes=3 inflight=0"));
+                }
             }
             fault_done.store(true, Ordering::Release);
             Ok(())
@@ -3475,6 +3637,8 @@ fn run_scenario(
         "multi-peer-longer-chain" | "multi-peer-discovery"
     ) {
         sim.hold("backup", "follower");
+    } else if partition {
+        sim.partition("backup", "follower");
     }
     let result = ckb_network::with_simulation_seed(seed, || {
         ckb_systemtime::with_simulation_clock(

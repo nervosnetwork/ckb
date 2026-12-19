@@ -146,6 +146,22 @@ fn standalone_runner_rejects_invalid_scenario_arguments() {
             "height must be between 1 and 100",
         ),
         (
+            ["7", "16", "multi-peer-fork-tx-pool", "sync"],
+            "pool reorg requires height 17",
+        ),
+        (
+            ["7", "4", "multi-peer-fork-convergence", "sync"],
+            "growing forks require height >= 5",
+        ),
+        (
+            ["7", "4", "multi-peer-growing-forks", "sync"],
+            "growing forks require height >= 5",
+        ),
+        (
+            ["7", "3", "multi-peer-fork-partition", "sync"],
+            "fork workload requires height >= 4",
+        ),
+        (
             ["7", "100", "multi-peer-churn", "sync"],
             "require height below 100",
         ),
@@ -206,6 +222,12 @@ fn run_p2p_scenarios(seed: u64) {
     run_case("12", "multi-peer-churn", "relay");
     run_case("12", churn::SEEDED, "relay");
     run_case("3", "multi-peer-longer-chain", "sync");
+    run_case("4", "multi-peer-fork-partition", "sync");
+    run_case("12", "multi-peer-fork-partition", "relay");
+    run_case("12", "multi-peer-growing-forks", "relay");
+    run_case("5", "multi-peer-fork-convergence", "sync");
+    run_case("12", "multi-peer-fork-convergence", "relay");
+    run_case("17", "multi-peer-fork-tx-pool", "relay");
     run_case("3", "multi-peer-discovery", "sync");
     run_case("12", "multi-peer-discovery", "relay");
     run_case("12", "multi-peer-discovery-retry", "relay");
@@ -370,13 +392,29 @@ fn compare_checkpoints(expected: &[&str], left: &str, right: &str) -> Result<(),
     let mut second = right
         .lines()
         .filter_map(|line| line.strip_prefix("DST_CHECKPOINT "));
+    let mut fork_height = 3;
     for (index, stage) in expected.iter().enumerate() {
         let a = first.next();
         let b = second.next();
         // A trailing '=' marks a value supplied by the fixture, such as a
         // block hash. Fixed fields must match exactly in both processes.
         let matches = a.is_some_and(|event| {
-            if stage.ends_with('=') {
+            if let Some(height) = stage.strip_prefix("fork-round height=") {
+                let height = if height.is_empty() {
+                    let current = fork_height;
+                    fork_height += 1;
+                    current
+                } else {
+                    height.parse().expect("fixed fork height")
+                };
+                let prefix = format!("fork-round height={height} primary=");
+                event
+                    .strip_prefix(&prefix)
+                    .and_then(|tips| tips.split_once(" backup="))
+                    .is_some_and(|(primary, backup)| {
+                        !primary.is_empty() && !backup.is_empty() && primary != backup
+                    })
+            } else if stage.ends_with('=') {
                 event
                     .strip_prefix(stage)
                     .is_some_and(|value| !value.is_empty())
@@ -459,6 +497,141 @@ DST_CHECKPOINT complete tip=A";
 }
 
 #[test]
+fn checkpoints_detect_skipped_fork_even_when_final_tips_match() {
+    let case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 4,
+        fault: "multi-peer-fork-partition".into(),
+        workload: "sync".into(),
+    };
+    let log = "DST_CHECKPOINT sources-ready peers=1
+DST_CHECKPOINT partition backup_dial_failed=true tip=A
+DST_CHECKPOINT primary-offline backup_missing=true
+DST_CHECKPOINT failover peers=1
+DST_CHECKPOINT reorganized block3=B
+DST_CHECKPOINT complete tip=C";
+    let stages = case.checkpoints();
+    compare_checkpoints(&stages, log, log).unwrap();
+    for invalid in [
+        log.replace("backup_dial_failed=true", "backup_dial_failed=false"),
+        log.replace("backup_missing=true", "backup_missing=false"),
+        log.replace("DST_CHECKPOINT reorganized block3=B\n", ""),
+    ] {
+        assert!(compare_checkpoints(&stages, &invalid, &invalid).is_err());
+    }
+    assert!(compare_checkpoints(&stages, log, &log.replace("block3=B", "block3=D")).is_err());
+}
+
+#[test]
+fn checkpoints_detect_missing_or_repeated_fork_rounds() {
+    let case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 5,
+        fault: "multi-peer-growing-forks".into(),
+        workload: "sync".into(),
+    };
+    let log = "DST_CHECKPOINT sources-ready peers=1
+DST_CHECKPOINT partition backup_dial_failed=true tip=A
+DST_CHECKPOINT fork-round height=3 primary=B backup=C
+DST_CHECKPOINT fork-round height=4 primary=D backup=E
+DST_CHECKPOINT backup-ahead tip=F
+DST_CHECKPOINT primary-grown tip=D
+DST_CHECKPOINT primary-offline backup_missing=true
+DST_CHECKPOINT failover peers=1
+DST_CHECKPOINT reorganized block3=C
+DST_CHECKPOINT complete tip=F";
+    let stages = case.checkpoints();
+    compare_checkpoints(&stages, log, log).unwrap();
+    for invalid in [
+        log.replace(
+            "DST_CHECKPOINT fork-round height=3 primary=B backup=C\n",
+            "",
+        ),
+        log.replace("height=4", "height=3"),
+        log.replace("primary=D", "primary=E"),
+    ] {
+        assert!(compare_checkpoints(&stages, &invalid, &invalid).is_err());
+    }
+    assert!(compare_checkpoints(&stages, log, &log.replace("backup=E", "backup=X")).is_err());
+}
+
+#[test]
+fn checkpoints_detect_incomplete_fork_convergence() {
+    let case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 5,
+        fault: "multi-peer-fork-convergence".into(),
+        workload: "sync".into(),
+    };
+    let log = "DST_CHECKPOINT sources-ready peers=1
+DST_CHECKPOINT partition backup_dial_failed=true tip=A
+DST_CHECKPOINT fork-round height=3 primary=B backup=C
+DST_CHECKPOINT fork-round height=4 primary=D backup=E
+DST_CHECKPOINT backup-ahead tip=F
+DST_CHECKPOINT primary-grown tip=D
+DST_CHECKPOINT primary-offline backup_missing=true
+DST_CHECKPOINT failover peers=1
+DST_CHECKPOINT reorganized block3=C
+DST_CHECKPOINT primary-isolated on_short_fork=true
+DST_CHECKPOINT primary-restored peers=2
+DST_CHECKPOINT converged nodes=3 inflight=0
+DST_CHECKPOINT complete tip=F";
+    let stages = case.checkpoints();
+    compare_checkpoints(&stages, log, log).unwrap();
+    for invalid in [
+        log.replace("on_short_fork=true", "on_short_fork=false"),
+        log.replace("primary-restored peers=2", "primary-restored peers=1"),
+        log.replace("DST_CHECKPOINT converged nodes=3 inflight=0\n", ""),
+        log.replace("nodes=3", "nodes=2"),
+        log.replace("inflight=0", "inflight=1"),
+    ] {
+        assert!(compare_checkpoints(&stages, &invalid, &invalid).is_err());
+    }
+}
+
+#[test]
+fn checkpoints_require_pool_checks_before_and_after_reconnect() {
+    let case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 17,
+        fault: "multi-peer-fork-tx-pool".into(),
+        workload: "sync".into(),
+    };
+    let log = "DST_CHECKPOINT sources-ready peers=1
+DST_CHECKPOINT partition backup_dial_failed=true tip=A
+DST_CHECKPOINT fork-round height=14 primary=B backup=C
+DST_CHECKPOINT fork-round height=15 primary=D backup=E
+DST_CHECKPOINT fork-round height=16 primary=F backup=G
+DST_CHECKPOINT backup-ahead tip=H
+DST_CHECKPOINT fork-commits primary=2 follower=2 backup=1
+DST_CHECKPOINT primary-grown tip=F
+DST_CHECKPOINT primary-offline backup_missing=true
+DST_CHECKPOINT failover peers=1
+DST_CHECKPOINT reorganized block14=C
+DST_CHECKPOINT follower-pool restored=1 conflicts=0
+DST_CHECKPOINT primary-isolated on_short_fork=true
+DST_CHECKPOINT primary-restored peers=2
+DST_CHECKPOINT pool-reorg restored=2 conflicts=0
+DST_CHECKPOINT converged nodes=3 inflight=0
+DST_CHECKPOINT complete tip=H";
+    let stages = case.checkpoints();
+    compare_checkpoints(&stages, log, log).unwrap();
+    for invalid in [
+        log.replace("height=15", "height=14"),
+        log.replace("follower=2", "follower=1"),
+        log.replace("DST_CHECKPOINT follower-pool restored=1 conflicts=0\n", ""),
+        log.replace("restored=2", "restored=1"),
+        log.replace("conflicts=0", "conflicts=1"),
+    ] {
+        assert!(compare_checkpoints(&stages, &invalid, &invalid).is_err());
+    }
+}
+
+#[test]
 fn checkpoints_detect_wrong_seeded_churn_order() {
     let case = RunnerCase {
         version: 1,
@@ -507,6 +680,55 @@ impl RunnerCase {
                 "failover backup_ready=true",
                 "complete tip=",
             ],
+            "multi-peer-fork-partition"
+            | "multi-peer-growing-forks"
+            | "multi-peer-fork-convergence"
+            | "multi-peer-fork-tx-pool" => {
+                let pool = self.fault == "multi-peer-fork-tx-pool";
+                let mut stages = vec![
+                    "sources-ready peers=1",
+                    "partition backup_dial_failed=true tip=",
+                ];
+                if pool {
+                    stages.extend([
+                        "fork-round height=14",
+                        "fork-round height=15",
+                        "fork-round height=16",
+                        "backup-ahead tip=",
+                        "fork-commits primary=2 follower=2 backup=1",
+                        "primary-grown tip=",
+                    ]);
+                } else if self.fault != "multi-peer-fork-partition" {
+                    // Bound the plan before the child validates the saved height.
+                    let rounds = self.height.min(100).saturating_sub(3) as usize;
+                    stages.extend(std::iter::repeat_n("fork-round height=", rounds));
+                    stages.extend(["backup-ahead tip=", "primary-grown tip="]);
+                }
+                stages.extend([
+                    "primary-offline backup_missing=true",
+                    "failover peers=1",
+                    if pool {
+                        "reorganized block14="
+                    } else {
+                        "reorganized block3="
+                    },
+                ]);
+                if pool {
+                    stages.push("follower-pool restored=1 conflicts=0");
+                }
+                if pool || self.fault == "multi-peer-fork-convergence" {
+                    stages.extend([
+                        "primary-isolated on_short_fork=true",
+                        "primary-restored peers=2",
+                    ]);
+                    if pool {
+                        stages.push("pool-reorg restored=2 conflicts=0");
+                    }
+                    stages.push("converged nodes=3 inflight=0");
+                }
+                stages.push("complete tip=");
+                stages
+            }
             "multi-peer-longer-chain" => vec![
                 "sources-ready peers=1",
                 "primary-offline missing_blocks=1",

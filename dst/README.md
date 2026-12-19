@@ -452,6 +452,69 @@ six orders with the current lockfile. The supervisor checks both `sync` and
 `relay` cases against the seed in two fresh processes. Use the original
 revision and lockfile for replay, since `StdRng` can change across versions.
 
+Run `cargo run -p ckb-dst -- 7 12 multi-peer-fork-partition relay` to test
+reorganization after a network partition. The follower starts at genesis.
+The primary serves a three-block fork. The backup serves a longer chain
+(height 4–100) with the same first two blocks and a different third block.
+Turmoil partitions the follower from the backup before the first dial.
+The test waits for a failed backup dial and the exact primary tip, disconnects
+the primary and suppresses redials. The follower must still be on the short
+fork and must lack the backup's third block before the link is repaired.
+
+After repair, the follower must reconnect to the backup, reach its exact tip
+and replace the active block at height 3. In the `relay` workload the backup
+also submits a transaction spending its tip cellbase. Use `sync` at height 4
+to check the smallest fork without requiring a spendable reward. The two
+branches are built before the simulation. This exercises a failed connection
+during partition and subsequent recovery, not concurrent mining or TCP
+retransmission on an established connection.
+
+Use `cargo run -p ckb-dst -- 7 12 multi-peer-growing-forks relay` to grow
+both branches during the partition. Both sources start at height 2. After
+the follower reaches that common tip and a backup dial fails, the simulation
+alternates between the primary and backup. Each builds on its live tip with
+a different timestamp increment and submits the candidate over the miner
+RPC. Both produce blocks at heights 3 through 11, then the backup adds
+block 12. The fixture supplies the expected backup hash and the reward
+spent by the relay transaction. No source imports fixture blocks above
+height 2.
+
+The follower must adopt the primary's new tip before disconnection and
+switch to the longer backup branch after repair. The primary stays offline
+from the follower. The test controls the order of submissions and does not
+model concurrent proof-of-work races. Use `sync` for heights 5 through 100
+or `relay` with a spendable tip reward. To compare both processes, run
+`cargo test -p ckb-dst --test runner standalone_runner_exercises_p2p_scenarios`.
+
+Run `cargo run -p ckb-dst -- 7 12 multi-peer-fork-convergence relay` to
+reconnect the primary after the follower reorganizes. This scenario uses
+the same alternating block submissions as `multi-peer-growing-forks`. It
+checks that the primary still has its shorter tip before allowing redial.
+The follower must establish a new primary session while keeping its backup
+session. The primary then synchronizes through the follower. There is no
+direct link between the two miners.
+
+All three nodes must agree on the backup tip and the active block at height
+3, with no outstanding block downloads. Only then can the backup submit the
+relay transaction. The `sync` workload checks convergence without a transaction.
+The relay check verifies acceptance by the follower, not propagation to every
+transaction pool.
+
+Run `cargo run -p ckb-dst -- 7 17 multi-peer-fork-tx-pool sync` to check
+transaction pools across the same two reorganizations. Height 17 is fixed.
+The miners share rewards from heights 12 and 13, propose at 14 and commit
+at 16. The primary spends both rewards in separate transactions. The backup
+spends only the second reward, with a different output, and advances to 17.
+
+Before failover, both the primary and follower pools must exclude all three
+test transactions. Before reconnecting the primary, the follower must have the first spend
+back in its pool. After convergence both the primary and follower must have
+only that spend among the three test transactions. The conflicting spend
+and the backup's committed spend must both be absent. This checks the
+observable pool contents. It does not distinguish local reinsertion from
+peer relay after reconnect. Use `relay` to also relay a separate spend of
+the height 17 reward after the pool checks.
+
 `multi-peer-longer-chain` starts the primary at the requested height and the backup
 one block ahead. It holds the backup connection until the primary disconnects,
 checks that the follower has not reached the backup tip, then releases the link
@@ -525,6 +588,10 @@ sequence, so two runs that both omit a checkpoint still fail.
 | Scenario | Intermediate checks |
 | --- | --- |
 | `multi-peer` | Both sources are ready, then the backup remains ready after failover. |
+| `multi-peer-fork-partition` | A failed backup dial and the primary fork tip precede repair. The backup must become the only registered peer and supply the replacement block at height 3. |
+| `multi-peer-growing-forks` | Each height before the backup pulls ahead must have two distinct branch hashes. Both processes must agree on the ordered rounds, the tips and the post-repair reorganization. |
+| `multi-peer-fork-convergence` | After the follower reorganizes, the isolated primary must still have its shorter tip. Both sessions must be ready and all three active chains must converge with no outstanding downloads. |
+| `multi-peer-fork-tx-pool` | Check both branches' committed transactions, then check the follower pool before reconnect and both reorganized nodes' pools after convergence. |
 | `multi-peer-longer-chain` | Only the primary is ready initially. After it disconnects, the follower still lacks the extra block. The backup becomes the sole registered peer. |
 | `multi-peer-discovery` | The follower selects the discovered backup for a Feeler probe. Before link release, each run must lack exactly the extra blocks up to the height-100 cap. The backup must be the only peer at failover. |
 | `multi-peer-discovery-retry` | The failed probe must also clear its Feeler state before primary disconnection and backup startup. |
