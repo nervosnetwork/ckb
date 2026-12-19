@@ -7,8 +7,8 @@ use ckb_store::ChainStore;
 use ckb_sync::SyncShared;
 use ckb_types::{
     core::{BlockView, HeaderView, TransactionView},
-    packed::Byte32,
-    prelude::Unpack,
+    packed::{self, Byte32},
+    prelude::*,
 };
 use std::{
     collections::HashSet,
@@ -260,6 +260,7 @@ impl Miners {
         height: u64,
         common: &Byte32,
         target: &Byte32,
+        mixed: Option<&Mixed>,
     ) -> Result<Byte32> {
         let primary = Self::source(&self.primary).await?;
         let backup = Self::source(&self.backup).await?;
@@ -271,8 +272,29 @@ impl Miners {
         }
         let mut short = common.clone();
         for number in primary.active_chain().tip_header().number() + 1..height {
-            short = self.extend(&primary, 1, number, 3).await?;
-            let other = self.extend(&backup, 3, number, 1).await?;
+            let index = number.saturating_sub(PROPOSE) as usize;
+            let delay = mixed
+                .filter(|m| m.mask & (1 << index) != 0)
+                .map(|m| m.delays[index]);
+            if delay.is_some() {
+                turmoil::hold("leader", "follower");
+            }
+            let other = if mixed.is_some_and(|m| m.reverse[index]) {
+                let other = self.extend(&backup, 3, number, 1).await?;
+                short = self.extend(&primary, 1, number, 3).await?;
+                other
+            } else {
+                short = self.extend(&primary, 1, number, 3).await?;
+                self.extend(&backup, 3, number, 1).await?
+            };
+            if let Some(ms) = delay {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                turmoil::release("leader", "follower");
+                checkpoint(
+                    "link-released",
+                    format_args!("height={number} delay_ms={ms}"),
+                );
+            }
             ensure!(
                 short != other,
                 "branches did not diverge at height {number}"
@@ -289,5 +311,164 @@ impl Miners {
         );
         checkpoint("backup-ahead", format_args!("tip={long:#x}"));
         Ok(short)
+    }
+}
+
+// Compare causal pairs per session. Independent transactions may arrive in either order.
+#[derive(Default)]
+pub(super) struct RelayEvidence {
+    announced: HashSet<(ckb_network::PeerIndex, Byte32)>,
+    delivered: HashSet<Byte32>,
+}
+
+impl RelayEvidence {
+    pub fn observe(&mut self, peer: ckb_network::PeerIndex, data: &[u8]) {
+        let Ok(message) = packed::RelayMessageReader::from_compatible_slice(data) else {
+            return;
+        };
+        match message.to_enum() {
+            packed::RelayMessageUnionReader::RelayTransactionHashes(batch) => {
+                self.announced.extend(
+                    batch
+                        .tx_hashes()
+                        .iter()
+                        .map(|hash| (peer, hash.to_entity())),
+                );
+            }
+            packed::RelayMessageUnionReader::RelayTransactions(batch) => {
+                for item in batch.transactions().iter() {
+                    let hash = item.transaction().calc_tx_hash();
+                    if self.announced.contains(&(peer, hash.clone())) {
+                        self.delivered.insert(hash);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// The mask removes optional network faults without changing the transaction
+// schedule, the two competing histories or the order of the remaining draws.
+pub(super) struct Mixed {
+    pub evidence: Arc<Mutex<RelayEvidence>>,
+    pub mask: u8,
+    pub first_tip: Byte32,
+    delays: [u64; 3],
+    reverse: [bool; 3],
+    txs: [TransactionView; 2],
+}
+
+impl Mixed {
+    pub fn new(
+        seed: u64,
+        mask: u8,
+        blocks: &[BlockView],
+        consensus: &ckb_chain_spec::consensus::Consensus,
+    ) -> Result<Self> {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(seed ^ u64::from_le_bytes(*b"ckbmixed"));
+        Ok(Self {
+            evidence: Default::default(),
+            mask,
+            first_tip: blocks[16].hash(),
+            delays: std::array::from_fn(|_| rng.gen_range(50..=500)),
+            reverse: std::array::from_fn(|_| rng.gen_bool(0.5)),
+            txs: [
+                super::spend_reward(&blocks[11], consensus, 500)?,
+                super::spend_reward(&blocks[12], consensus, 500)?,
+            ],
+        })
+    }
+
+    pub fn record(&self) {
+        checkpoint(
+            "schedule",
+            format_args!(
+                "mask={} delays={:?} backup_first={:?}",
+                self.mask, self.delays, self.reverse
+            ),
+        );
+    }
+
+    async fn submit(&self, miners: &Miners, index: usize, node: u8) -> Result<()> {
+        let tx = &self.txs[index];
+        let json: ckb_jsonrpc_types::Transaction = tx.data().into();
+        let request = serde_json::json!({"jsonrpc":"2.0","id":4,"method":"send_transaction","params":[json,"passthrough"]}).to_string();
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            call_remote_rpc(&miners.wallet, node, request),
+        )
+        .await??;
+        let hash: ckb_types::H256 = serde_json::from_value(response["result"].clone())
+            .with_context(|| format!("fork transaction rejected: {response}"))?;
+        let expected: ckb_types::H256 = tx.hash().unpack();
+        ensure!(hash == expected, "wrong fork transaction");
+        checkpoint("submitted", format_args!("node={node} tx={hash:#x}"));
+        Ok(())
+    }
+
+    pub async fn overtake(&self, miners: &Miners) -> Result<Byte32> {
+        let primary = Miners::source(&miners.primary).await?;
+        self.submit(miners, 0, 3).await?;
+        turmoil::hold("backup", "follower");
+        miners.extend(&primary, 1, 17, 3).await?;
+        miners.extend(&primary, 1, 18, 3).await
+    }
+
+    pub async fn switch_back(
+        &self,
+        miners: &Miners,
+        follower: &SyncShared,
+        tip: &Byte32,
+        target: &Byte32,
+    ) -> Result<()> {
+        self.submit(miners, 1, 1).await?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while follower.active_chain().tip_header().hash() != *tip {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("follower did not switch back to primary")?;
+        checkpoint("primary-ahead", format_args!("tip={tip:#x}"));
+        let backup = Miners::source(&miners.backup).await?;
+        miners.extend(&backup, 3, 18, 1).await?;
+        let final_tip = miners.extend(&backup, 3, 19, 1).await?;
+        ensure!(final_tip == *target, "backup left reference history");
+        turmoil::release("backup", "follower");
+        checkpoint("backup-released", format_args!("tip={target:#x}"));
+        Ok(())
+    }
+
+    pub async fn check_relay(&self, follower: &SyncShared) -> Result<()> {
+        let hashes: HashSet<_> = self.txs.iter().map(TransactionView::hash).collect();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let present = follower
+                    .shared()
+                    .tx_pool_controller()
+                    .fetch_txs_with_cycles(hashes.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("query follower: {e}"))?;
+                if present.len() == 2 {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("missing relayed transactions after repeated reorganization")??;
+        let evidence = self.evidence.lock().unwrap();
+        for tx in &self.txs {
+            ensure!(
+                evidence.delivered.contains(&tx.hash()),
+                "missing same-session announcement and payload for {:#x}",
+                tx.hash()
+            );
+            checkpoint("relay-pair", format_args!("tx={:#x}", tx.hash()));
+        }
+        checkpoint("mixed-pool", format_args!("follower=2"));
+        Ok(())
     }
 }

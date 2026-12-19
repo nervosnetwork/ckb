@@ -41,6 +41,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--runner", action="store_true",
                       help="rerun a standalone runner case and its original checks")
+    mode.add_argument("--minimize-runner", type=Path, metavar="OUTPUT",
+                      help="reduce a mixed fork or churn worker failure into a new directory")
     mode.add_argument("--reproduce-runner", action="store_true",
                       help="verify a saved runner failure and its checkpoints")
     mode.add_argument("--reproduce", action="store_true",
@@ -62,16 +64,20 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        if args.runner or args.reproduce_runner:
+        if args.runner or args.reproduce_runner or args.minimize_runner:
             if path.is_dir():
                 path = path / "runner.json"
             if not path.is_file():
                 parser.error(f"missing runner input: {path}")
             settings = {"CKB_DST_RUNNER_CASE": str(path)}
-            if args.reproduce_runner:
+            if args.reproduce_runner or args.minimize_runner:
                 if path.name != "runner.json" or not (path.parent / "failure.txt").is_file():
                     parser.error(f"missing runner failure: {path.parent}")
                 settings["CKB_DST_RUNNER_EXPECT_FAILURE"] = str(path.parent)
+            if args.minimize_runner:
+                if args.minimize_runner.exists():
+                    parser.error("output already exists")
+                settings["CKB_DST_RUNNER_MINIMIZE"] = str(args.minimize_runner.absolute())
             invoke("standalone_runner_replays_saved_case", **settings)
             return
         if args.reproduce or args.rerun or args.minimize or args.promote:

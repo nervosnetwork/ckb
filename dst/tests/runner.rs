@@ -2,6 +2,8 @@
 
 #[path = "../src/churn.rs"]
 mod churn;
+#[path = "runner/reduce.rs"]
+mod reduce;
 
 use std::{
     io::{Read, Seek},
@@ -25,6 +27,14 @@ fn standalone_runner_replays_saved_case() {
     let expected = std::env::var_os("CKB_DST_RUNNER_EXPECT_FAILURE").map(|dir| {
         runner_signature(Path::new(&dir)).expect("inconclusive: no comparable runner failure")
     });
+    if let Some(output) = std::env::var_os("CKB_DST_RUNNER_MINIMIZE") {
+        reduce::minimize(
+            &case,
+            &expected.expect("missing original runner failure"),
+            Path::new(&output),
+        );
+        return;
+    }
     case.run(expected);
 }
 
@@ -32,6 +42,13 @@ fn standalone_runner_replays_saved_case() {
 fn standalone_runner_exercises_p2p_scenarios() {
     for seed in simulation_seeds() {
         run_p2p_scenarios(seed);
+    }
+}
+
+#[test]
+fn standalone_runner_exercises_mixed_forks() {
+    for seed in simulation_seeds() {
+        run_case(seed, "19", churn::MIXED, "relay");
     }
 }
 
@@ -221,6 +238,7 @@ fn run_p2p_scenarios(seed: u64) {
     run_case("12", "multi-peer-hold", "relay");
     run_case("12", "multi-peer-churn", "relay");
     run_case("12", churn::SEEDED, "relay");
+    run_case("12", churn::LONG, "relay");
     run_case("3", "multi-peer-longer-chain", "sync");
     run_case("3", "multi-peer-lost-headers", "sync");
     run_case("4", "multi-peer-fork-partition", "sync");
@@ -300,6 +318,10 @@ fn runner_reason(failure: &str) -> Option<String> {
     }
     let assertion = failure.starts_with("missing ")
         || failure.starts_with("churn trace ")
+        || failure
+            .strip_prefix("assertion `left == right` failed: unexpected hold durations\n  left: ")
+            .and_then(|values| values.split_once("\n right: "))
+            .is_some_and(|(actual, expected)| !actual.is_empty() && !expected.is_empty())
         || failure.starts_with("assertion `left == right` failed: ")
             && failure.contains(" produced different outcome fingerprints")
         || failure.split_once(": ").is_some_and(|(fault, reason)| {
@@ -337,14 +359,14 @@ fn runner_failure_requires_comparable_evidence() {
     }
 }
 
-fn check_churn_trace(trace: &str) {
+fn check_churn_trace(trace: &str, expected: usize) {
     let (before, offline) = trace
         .split_once("churn all sources disconnected")
         .expect("churn trace missing outage");
     let count = before.matches("churn reconnected").count();
     assert!(
-        count == 4,
-        "churn trace expected 4 reconnects before outage, got {count}"
+        count == expected,
+        "churn trace expected {expected} reconnects before outage, got {count}"
     );
     let (_, recovery) = offline
         .split_once("churn backup advanced")
@@ -363,7 +385,7 @@ fn check_churn_trace(trace: &str) {
     );
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunnerCase {
     version: u8,
@@ -386,7 +408,11 @@ fn run_case(seed: u64, height: &str, fault: &str, workload: &str) {
 
 // Compare semantic transitions only. Raw diagnostics include session IDs,
 // TCP timing and interleaved callbacks that can differ between processes.
-fn compare_checkpoints(expected: &[&str], left: &str, right: &str) -> Result<(), String> {
+fn compare_checkpoints(
+    expected: &[impl AsRef<str>],
+    left: &str,
+    right: &str,
+) -> Result<(), String> {
     let mut first = left
         .lines()
         .filter_map(|line| line.strip_prefix("DST_CHECKPOINT "));
@@ -395,6 +421,7 @@ fn compare_checkpoints(expected: &[&str], left: &str, right: &str) -> Result<(),
         .filter_map(|line| line.strip_prefix("DST_CHECKPOINT "));
     let mut fork_height = 3;
     for (index, stage) in expected.iter().enumerate() {
+        let stage = stage.as_ref();
         let a = first.next();
         let b = second.next();
         // A trailing '=' marks a value supplied by the fixture, such as a
@@ -420,7 +447,7 @@ fn compare_checkpoints(expected: &[&str], left: &str, right: &str) -> Result<(),
                     .strip_prefix(stage)
                     .is_some_and(|value| !value.is_empty())
             } else {
-                event == *stage
+                event == stage
             }
         });
         if a != b || !matches {
@@ -673,8 +700,195 @@ DST_CHECKPOINT complete tip=A";
     compare_checkpoints(&original.checkpoints(), fixed, fixed).unwrap();
 }
 
+#[test]
+fn checkpoints_churn_masks_preserve_draws() {
+    for seed in [0, 7, 19, 42, u64::MAX] {
+        for base in [churn::FIXED, churn::SEEDED, churn::LONG] {
+            let all = churn::Plan::parse(base).unwrap().events(seed);
+            assert_eq!(all.len(), if base == churn::LONG { 32 } else { 4 });
+            assert_eq!(all.iter().filter(|e| e.primary).count(), all.len() / 2);
+            for mask in 0..16 {
+                let events = churn::Plan::parse(&format!("{base}-{mask}"))
+                    .unwrap()
+                    .events(seed);
+                assert!(
+                    events
+                        .iter()
+                        .eq(all.iter().filter(|e| mask & (1 << e.group) != 0))
+                );
+            }
+            for suffix in ["-16", "-00", "-1-2", "-"] {
+                assert!(churn::Plan::parse(&format!("{base}{suffix}")).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoints_reject_identical_mixed_schedule_drift() {
+    let mut case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 19,
+        fault: churn::MIXED.into(),
+        workload: "relay".into(),
+    };
+    // Pin the draws independently of the worker, including masked-out delays.
+    let log = "DST_CHECKPOINT sources-ready peers=1
+DST_CHECKPOINT partition backup_dial_failed=true tip=A
+DST_CHECKPOINT schedule mask=15 delays=[460, 373, 488] backup_first=[false, true, true]
+DST_CHECKPOINT primary-replaced height=13
+DST_CHECKPOINT link-released height=14 delay_ms=460
+DST_CHECKPOINT fork-round height=14 primary=B backup=C
+DST_CHECKPOINT link-released height=15 delay_ms=373
+DST_CHECKPOINT fork-round height=15 primary=D backup=E
+DST_CHECKPOINT link-released height=16 delay_ms=488";
+    let stages = &case.checkpoints()[..9];
+    compare_checkpoints(stages, log, log).unwrap();
+    for (from, to, index) in [
+        ("mask=15", "mask=0", 2),
+        ("[460,", "[461,", 2),
+        ("[false,", "[true,", 2),
+        ("delay_ms=460", "delay_ms=0", 4),
+        ("delay_ms=373", "delay_ms=488", 6),
+        ("delay_ms=488", "delay_ms=373", 8),
+    ] {
+        let wrong = log.replace(from, to);
+        let error = compare_checkpoints(stages, &wrong, &wrong).unwrap_err();
+        assert!(
+            error.starts_with(&format!("checkpoint {index} ")),
+            "{error}"
+        );
+    }
+
+    case.fault = format!("{}-2", churn::MIXED);
+    let reduced = log
+        .replace("mask=15", "mask=2")
+        .replace("DST_CHECKPOINT primary-replaced height=13\n", "")
+        .replace("DST_CHECKPOINT link-released height=14 delay_ms=460\n", "")
+        .replace("DST_CHECKPOINT link-released height=16 delay_ms=488", "");
+    compare_checkpoints(&case.checkpoints()[..6], &reduced, &reduced).unwrap();
+}
+
+#[test]
+fn runner_failure_recognizes_hold_duration_mismatch() {
+    let failure = "assertion `left == right` failed: unexpected hold durations\n  left: [\"0\"]\n right: [\"460\"]";
+    assert_eq!(runner_reason(failure).as_deref(), Some(failure));
+    assert!(runner_reason(&failure.replace("unexpected hold durations", "unrelated")).is_none());
+    assert!(runner_reason(failure.split_once("\n right: ").unwrap().0).is_none());
+    assert_ne!(
+        runner_reason(failure),
+        runner_reason(&failure.replace("460", "461"))
+    );
+}
+
+#[test]
+fn checkpoints_keep_seeded_replacement_in_its_original_phase() {
+    let mut phases = std::collections::BTreeSet::new();
+    for seed in 0..32 {
+        let case = RunnerCase {
+            version: 1,
+            seed,
+            height: 19,
+            fault: churn::MIXED.into(),
+            workload: "relay".into(),
+        };
+        let stages = case.checkpoints();
+        let phase = churn::replacement_height(seed, 15).unwrap();
+        phases.insert(phase);
+        let replacement = stages
+            .iter()
+            .position(|stage| stage.starts_with("primary-replaced"))
+            .unwrap();
+        if phase == 13 {
+            assert!(stages[replacement + 1].starts_with("link-released height=14 delay_ms="));
+        } else {
+            assert_eq!(stages[replacement - 1], "primary-grown tip=");
+        }
+        assert_eq!(churn::replacement_height(seed, 8), Some(phase));
+        assert_eq!(churn::replacement_height(seed, 7), None);
+    }
+    assert_eq!(phases, std::collections::BTreeSet::from([13, 16]));
+}
+
 impl RunnerCase {
-    fn checkpoints(&self) -> Vec<&'static str> {
+    fn checkpoints(&self) -> Vec<String> {
+        if let Some(plan) = churn::Plan::parse(&self.fault) {
+            if self.fault == churn::FIXED && self.workload != "relay" {
+                return vec![];
+            }
+            let mut stages = vec!["sources-ready peers=2"];
+            for event in plan.events(self.seed) {
+                if event.hold_ms > 0 {
+                    stages.push("churn-hold ms=");
+                }
+                stages.push(if event.primary {
+                    "replaced role=primary retired_inflight=0"
+                } else {
+                    "replaced role=backup retired_inflight=0"
+                });
+            }
+            stages.extend([
+                "failover backup_ready=true",
+                "offline target_missing=true",
+                "backup-advanced tip=",
+                "backup-restored peers=1",
+                "complete tip=",
+            ]);
+            return stages.into_iter().map(str::to_owned).collect();
+        }
+        if let Some(mask) = churn::mixed_mask(&self.fault) {
+            use rand::{Rng, SeedableRng, rngs::StdRng};
+
+            // Reconstruct the full schedule independently of the worker's log.
+            // Removing a fault must not shift subsequent draws.
+            let mut rng = StdRng::seed_from_u64(self.seed ^ u64::from_le_bytes(*b"ckbmixed"));
+            let delays: [u64; 3] = std::array::from_fn(|_| rng.gen_range(50..=500));
+            let backup_first: [bool; 3] = std::array::from_fn(|_| rng.gen_bool(0.5));
+            let mut stages = vec![
+                "sources-ready peers=1".into(),
+                "partition backup_dial_failed=true tip=".into(),
+                format!("schedule mask={mask} delays={delays:?} backup_first={backup_first:?}"),
+            ];
+            let replacement = churn::replacement_height(self.seed, mask);
+            if replacement == Some(13) {
+                stages.push("primary-replaced height=13".into());
+            }
+            for (index, delay) in delays.into_iter().enumerate() {
+                let height = 14 + index;
+                if mask & (1 << index) != 0 {
+                    stages.push(format!("link-released height={height} delay_ms={delay}"));
+                }
+                stages.push(format!("fork-round height={height}"));
+            }
+            stages.extend([
+                "backup-ahead tip=".to_owned(),
+                "primary-grown tip=".to_owned(),
+            ]);
+            if replacement == Some(16) {
+                stages.push("primary-replaced height=16".into());
+            }
+            stages.extend(
+                [
+                    "primary-offline backup_missing=true",
+                    "failover peers=1",
+                    "reorganized block14=",
+                    "primary-isolated on_short_fork=true",
+                    "submitted node=3 tx=",
+                    "primary-restored peers=2",
+                    "submitted node=1 tx=",
+                    "primary-ahead tip=",
+                    "backup-released tip=",
+                    "relay-pair tx=",
+                    "relay-pair tx=",
+                    "mixed-pool follower=2",
+                    "converged nodes=3 inflight=0",
+                    "complete tip=",
+                ]
+                .map(str::to_owned),
+            );
+            return stages;
+        }
         match self.fault.as_str() {
             "multi-peer" => vec![
                 "sources-ready peers=2",
@@ -756,24 +970,6 @@ impl RunnerCase {
                 stages.extend(["failover peers=1", "complete tip="]);
                 stages
             }
-            "multi-peer-churn" if self.workload != "relay" => vec![],
-            "multi-peer-churn" | churn::SEEDED => {
-                let roles = churn::order(
-                    (self.fault == churn::SEEDED).then_some(self.seed),
-                    "replaced role=primary retired_inflight=0",
-                    "replaced role=backup retired_inflight=0",
-                );
-                let mut stages = vec!["sources-ready peers=2"];
-                stages.extend(roles);
-                stages.extend([
-                    "failover backup_ready=true",
-                    "offline target_missing=true",
-                    "backup-advanced tip=",
-                    "backup-restored peers=1",
-                    "complete tip=",
-                ]);
-                stages
-            }
             "mine-reconnect" => vec![
                 "proposal tip=",
                 "miner-offline tip=",
@@ -782,6 +978,9 @@ impl RunnerCase {
             ],
             _ => vec![],
         }
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     }
 
     fn run(&self, expected: Option<RunnerSignature>) {
@@ -795,14 +994,7 @@ impl RunnerCase {
             .unwrap();
         let input = dir.path().join("runner.json");
         std::fs::write(&input, serde_json::to_vec_pretty(self).unwrap()).unwrap();
-        // Keep the parent assertions inside the same failure boundary as the
-        // worker. A successful process can still have a divergent fingerprint.
-        if let Err(error) = std::panic::catch_unwind(|| self.check(dir.path())) {
-            let reason = error
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| error.downcast_ref::<&str>().copied())
-                .unwrap_or("runner assertion failed");
+        if let Some((error, reason)) = self.failure(dir.path()) {
             if let Err(err) = std::fs::write(dir.path().join("failure.txt"), reason) {
                 panic!("cannot save runner failure in {:?}: {err}", dir.keep());
             }
@@ -824,11 +1016,23 @@ impl RunnerCase {
         assert!(expected.is_none(), "not reproduced: runner completed");
     }
 
+    fn failure(&self, dir: &Path) -> Option<(Box<dyn std::any::Any + Send>, String)> {
+        // Keep the parent assertions inside the same failure boundary as the
+        // worker. A successful process can still have a divergent fingerprint.
+        let error = std::panic::catch_unwind(|| self.check(dir)).err()?;
+        let reason = error
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| error.downcast_ref::<&str>().copied())
+            .unwrap_or("runner assertion failed");
+        let reason = reason.to_owned();
+        Some((error, reason))
+    }
+
     fn check(&self, dir: &Path) {
-        let churn = matches!(self.fault.as_str(), "multi-peer-churn" | churn::SEEDED)
-            && self.workload == "relay";
+        let churn = churn::Plan::parse(&self.fault).filter(|_| self.workload == "relay");
         let protocol = self.fault == "none" && self.workload == "relay";
-        let trace = (churn || protocol).then(|| dir.join("protocol.trace"));
+        let trace = (churn.is_some() || protocol).then(|| dir.join("protocol.trace"));
         let stages = self.checkpoints();
         let (first, first_log) = self.launch(dir, 1, trace.as_deref(), !stages.is_empty());
         if !stages.is_empty() {
@@ -847,8 +1051,19 @@ impl RunnerCase {
                 "seed={} height={} fault={} workload={}\n",
                 self.seed, self.height, self.fault, self.workload
             )));
-            if churn {
-                check_churn_trace(&trace);
+            if let Some(plan) = churn {
+                let events = plan.events(self.seed);
+                check_churn_trace(&trace, events.len());
+                let holds = first_log
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("DST_CHECKPOINT churn-hold ms="))
+                    .collect::<Vec<_>>();
+                let expected = events
+                    .iter()
+                    .filter(|e| e.hold_ms > 0)
+                    .map(|e| e.hold_ms.to_string())
+                    .collect::<Vec<_>>();
+                assert_eq!(holds, expected, "unexpected hold durations");
             } else {
                 check_protocol_trace(&trace);
             }

@@ -196,6 +196,28 @@ unexplained exits and unrecognized assertions are inconclusive. All three
 outcomes exit nonzero. Matching evidence does not establish identical callback
 order or root cause. Use the session commands below for recorded events.
 
+### Reduce a mixed fork or churn worker error
+
+Run `python3 dst/replay.py --minimize-runner OUTPUT FAILURE_DIR` with a new
+output directory. This requires the `relay` workload, recorded checkpoints
+and a comparable worker error. It first reproduces the original, then searches strict subsets
+in order of increasing fault count. For mixed forks, bits 0 through 2 enable the link holds
+at heights 14 through 16. Bit 3 enables the seeded session replacement.
+For example, `multi-peer-mixed-5` keeps the holds at 14 and 16.
+
+For `multi-peer-churn` and `multi-peer-seeded-churn`, each bit keeps one
+replacement in its original position. For `multi-peer-long-churn`, each bit
+keeps one batch of eight replacements and holds. Mask 0 still tests the
+final outage, backup advancement and recovery. For example,
+`multi-peer-long-churn-9` keeps the first and fourth batches.
+
+The reducer keeps the seed, retained peer order, delays and mandatory switches.
+It removes only the disabled fault checkpoints and updates the mask and
+command name. The worker error and all remaining checkpoints must match
+twice. Use `python3 dst/replay.py --reproduce-runner OUTPUT` to check the
+saved result. Timeouts without a worker error, parent assertions and other
+scenario families are outside this search. The input directory is preserved.
+
 ### Reproduce a failed session
 
 The parent process supervises each controlled session for 30 seconds of wall
@@ -443,6 +465,13 @@ selected checkpoints and final results with a second process using the same seed
 The four alternating disconnects and final outage are scripted. Session
 numbers and the ordering of unrelated callbacks may vary between runs.
 
+Run `cargo run -p ckb-dst -- 7 12 multi-peer-long-churn relay` for 32
+session replacements in four batches. Each batch shuffles four disconnects
+per source and holds each affected link for 100 to 1,500 virtual milliseconds
+during disconnect. This scenario uses a 20 ms simulation tick and a ten-minute
+virtual time budget. The unaffected peer must remain connected. The runner
+compares the hold durations and retired sessions before the final outage.
+
 Run `cargo run -p ckb-dst -- 7 12 multi-peer-seeded-churn relay` to shuffle the
 four disconnects using a separate seeded RNG. Each source disconnects twice.
 Seed 7 selects primary, backup, backup, primary. The other session must stay
@@ -514,6 +543,23 @@ and the backup's committed spend must both be absent. Until the checks finish, t
 `RelayTransactions` on all three nodes. This excludes reinsertion through
 ordinary transaction relay while leaving block sync and compact blocks active. Use `relay` to also relay a separate spend of
 the height 17 reward after the pool checks.
+
+Run `cargo run -p ckb-dst -- 7 19 multi-peer-mixed relay` to grow two live
+branches from height 13. The seed sets the submission order at each height
+and the delays on the primary link. The supervisor reconstructs the schedule
+from the seed and checks the mask, planned submission order and each enabled
+link delay, even when both workers report identical checkpoints. Reduced
+cases keep the original random draws. The follower replaces its primary
+session at height 13 or 16 based on the same seed. The old session must
+release its Sync state and downloads. The follower follows the primary to
+16, switches to the backup at 17, returns
+to the primary at 18, then follows the backup at 19. The test holds the
+backup link during the middle switch. Each miner submits a transaction
+spending a different common reward between switches. Before final relay,
+both transactions must reach the follower pool. The observer requires an
+announcement followed by a payload on the same session for each hash.
+It compares pairs in submission order, allowing independent deliveries
+to race. Scheduled and manual CI builds run four seeds per sweep shard.
 
 Run `cargo run -p ckb-dst -- 7 3 multi-peer-lost-headers sync` to drop the
 first nonempty SendHeaders at the follower's Sync handler. The primary has
@@ -598,6 +644,7 @@ sequence, so two runs that both omit a checkpoint still fail.
 | Scenario | Intermediate checks |
 | --- | --- |
 | `multi-peer` | Both sources are ready, then the backup remains ready after failover. |
+| `multi-peer-mixed` | Compare the fault schedule, branch hashes, three changes of branch, both Relay pairs, pool contents and final convergence. |
 | `multi-peer-lost-headers` | The first nonempty reply is discarded. Recovery must preserve the primary session and agree across both runs. |
 | `multi-peer-fork-partition` | A failed backup dial and the primary fork tip precede repair. The backup must become the only registered peer and supply the replacement block at height 3. |
 | `multi-peer-growing-forks` | Each height before the backup pulls ahead must have two distinct branch hashes. Both processes must agree on the ordered rounds, the tips and the post-repair reorganization. |
@@ -606,6 +653,7 @@ sequence, so two runs that both omit a checkpoint still fail.
 | `multi-peer-longer-chain` | Only the primary is ready initially. After it disconnects, the follower still lacks the extra block. The backup becomes the sole registered peer. |
 | `multi-peer-discovery` | The follower selects the discovered backup for a Feeler probe. Before link release, each run must lack exactly the extra blocks up to the height-100 cap. The backup must be the only peer at failover. |
 | `multi-peer-discovery-retry` | The failed probe must also clear its Feeler state before primary disconnection and backup startup. |
+| `multi-peer-long-churn` | Check every seeded hold, peer replacement, retired download count and the final backup recovery. |
 | `multi-peer-churn relay` | The primary and backup alternate twice. Retired sessions must leave Sync and release their downloads. Both sources go offline before the backup advances. Only the backup reconnects. |
 | `multi-peer-seeded-churn` | The four replaced sessions follow the seeded role order, with the same cleanup and final recovery checks as fixed churn. |
 | `mine-reconnect` | The follower's active tip must match the proposal block before disconnection, while offline and after reconnection. |
@@ -635,6 +683,12 @@ TCP RPC framing and handler. The separate `mine-http` and `mine-websocket`
 scenarios exercise the production HTTP and WebSocket routes.
 
 ### Same-process P2P soak
+
+`cargo run -p ckb-dst -- --soak-mixed 32 7` runs 32 repeated fork scenarios
+with consecutive seeds starting at 7. Each round checks the release of all
+three network and Sync handles, thread count and resident memory. The
+Make target runs the fixed workload first and the mixed workload in a
+separate process with its own baseline.
 
 Run `cargo run -p ckb-dst -- --soak 64 7` on Linux or macOS. The arguments
 are the number of rounds (at least six) and the seed (default 7). Each

@@ -1,4 +1,4 @@
-//! Repeat a fixed three-node workload without restarting the process.
+//! Repeat fixed or seeded three-node workloads without restarting the process.
 use super::{NetworkState, SyncShared};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -125,7 +125,7 @@ fn sample() -> Result<Sample> {
     anyhow::bail!("resource sampling requires Linux or macOS")
 }
 
-pub(super) fn run(rounds: usize, seed: u64) -> Result<()> {
+pub(super) fn run(rounds: usize, seed: u64, mixed: bool) -> Result<()> {
     ensure!(rounds >= 6, "soak requires at least 6 rounds");
     ensure!(
         std::env::var_os("CKB_DST_PROTOCOL_TRACE").is_none(),
@@ -135,18 +135,27 @@ pub(super) fn run(rounds: usize, seed: u64) -> Result<()> {
     let mut window = [Sample::default(); 3];
     let mut baseline = None;
     for round in 1..=rounds {
+        let (round_seed, height, fault) = if mixed {
+            (
+                seed.wrapping_add((round - 1) as u64),
+                19,
+                super::churn::MIXED,
+            )
+        } else {
+            (seed, 12, "multi-peer-churn")
+        };
         super::run_scenario(
-            seed,
-            12,
-            "multi-peer-churn".into(),
+            round_seed,
+            height,
+            fault.into(),
             "relay".into(),
             Some(probes.clone()),
         )
-        .with_context(|| format!("round {round}"))?;
+        .with_context(|| format!("round {round} seed={round_seed} fault={fault}"))?;
         std::thread::sleep(Duration::from_millis(200));
         probes
             .check_released()
-            .with_context(|| format!("round {round}"))?;
+            .with_context(|| format!("round {round} seed={round_seed} fault={fault}"))?;
         let sample = sample()?;
         ensure!(
             sample.threads > 0 && sample.rss_kib > 0,

@@ -71,6 +71,11 @@ class ReplayCommandTest(unittest.TestCase):
             saved, = (Path(tmp) / "failures").glob("runner-*")
             reason = saved / "failure.txt"
             original = reason.read_bytes()
+            output = Path(tmp) / "reduced"
+            self.invoke(tmp, "--minimize-runner", output, saved,
+                        failure="need a worker error with a recorded schedule")
+            self.assertFalse(output.exists())
+            self.invoke(tmp, "--minimize-runner", saved, saved, failure="output already exists")
             self.assertIn("Reproduced runner failure", self.invoke(tmp, "--reproduce-runner", saved))
             self.assertEqual(reason.read_bytes(), original)
             stderr = (saved / "1.stderr").read_bytes()

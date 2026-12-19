@@ -1134,10 +1134,11 @@ enum ReceiveFault {
     DropFirstHeaders(Arc<Mutex<Option<Duration>>>),
     // Isolate local re-insertion from Relay until all pool checks finish.
     PauseTransactions(Arc<AtomicBool>),
+    ObserveRelay(Arc<Mutex<growing_forks::RelayEvidence>>),
 }
 
 impl ReceiveFault {
-    fn discard(&self, data: &[u8]) -> bool {
+    fn discard(&self, peer: ckb_network::PeerIndex, data: &[u8]) -> bool {
         match self {
             Self::DropFirstHeaders(first) => {
                 if let Ok(msg) = packed::SyncMessageReader::from_compatible_slice(data)
@@ -1149,6 +1150,10 @@ impl ReceiveFault {
                     *first = turmoil::since_epoch();
                     return true;
                 }
+                false
+            }
+            Self::ObserveRelay(evidence) => {
+                evidence.lock().unwrap().observe(peer, data);
                 false
             }
             Self::PauseTransactions(done) => {
@@ -1218,7 +1223,7 @@ impl ckb_network::CKBProtocolHandler for TracedProtocol {
         if self
             .fault
             .as_ref()
-            .is_some_and(|fault| fault.discard(&data))
+            .is_some_and(|fault| fault.discard(peer, &data))
         {
             self.record(format!("dropped peer={peer:?}"));
             return;
@@ -1678,7 +1683,7 @@ async fn node(config: NodeConfig) -> Result<()> {
                 "relay",
                 Box::new(relay),
                 &protocol_trace,
-                receive_fault.filter(|f| matches!(f, ReceiveFault::PauseTransactions(_))),
+                receive_fault.filter(|f| !matches!(f, ReceiveFault::DropFirstHeaders(_))),
             ),
             Arc::clone(&state),
         ),
@@ -2300,11 +2305,11 @@ fn main() -> Result<()> {
         return verify_mined_recovery(std::path::Path::new(&marker));
     }
     let mut args = std::env::args().skip(1).peekable();
-    if args.next_if(|arg| arg == "--soak").is_some() {
+    if let Some(mode) = args.next_if(|arg| matches!(arg.as_str(), "--soak" | "--soak-mixed")) {
         let rounds = args.next().context("missing soak rounds")?.parse()?;
         let seed = args.next().as_deref().unwrap_or("7").parse()?;
         ensure!(args.next().is_none(), "usage: ckb-dst --soak rounds [seed]");
-        return soak::run(rounds, seed);
+        return soak::run(rounds, seed, mode == "--soak-mixed");
     }
     let seed: u64 = args
         .next()
@@ -2334,6 +2339,8 @@ fn run_scenario(
     workload: String,
     probes: Option<soak::Probes>,
 ) -> Result<()> {
+    let churn_plan = churn::Plan::parse(&fault);
+    let churn = churn_plan.is_some();
     ensure!(
         workload == "sync" || workload == "relay",
         "workload must be sync or relay"
@@ -2369,8 +2376,6 @@ fn run_scenario(
             growing_forks::CONVERGENCE,
             growing_forks::POOL_REORG,
             LOST_HEADERS,
-            "multi-peer-churn",
-            churn::SEEDED,
             "multi-peer-longer-chain",
             "multi-peer-discovery",
             "multi-peer-discovery-retry",
@@ -2380,7 +2385,9 @@ fn run_scenario(
             "restart",
             "crash"
         ]
-        .contains(&fault.as_str()),
+        .contains(&fault.as_str())
+            || churn
+            || churn::mixed_mask(&fault).is_some(),
         "unknown fault scenario"
     );
     ensure!(
@@ -2388,25 +2395,32 @@ fn run_scenario(
         "height must be between 1 and 100"
     );
     ensure!(
-        !matches!(
-            fault.as_str(),
-            "multi-peer-churn"
-                | churn::SEEDED
-                | "multi-peer-longer-chain"
-                | "multi-peer-discovery"
-                | "multi-peer-discovery-retry"
-        ) || height < 100,
+        !(churn
+            || matches!(
+                fault.as_str(),
+                "multi-peer-longer-chain" | "multi-peer-discovery" | "multi-peer-discovery-retry"
+            ))
+            || height < 100,
         "multi-peer longer-chain scenarios require height below 100"
     );
     ensure!(
         fault != "multi-peer-longer-chain" || workload == "sync",
         "multi-peer-longer-chain requires the sync workload"
     );
+    let mask = churn::mixed_mask(&fault);
+    ensure!(
+        mask.is_none() || (height == 19 && workload == "relay"),
+        "mixed requires height 19 and relay"
+    );
     let pool_reorg = fault == growing_forks::POOL_REORG;
     ensure!(!pool_reorg || height == 17, "pool reorg requires height 17");
-    let common_height = if pool_reorg { growing_forks::COMMON } else { 2 };
+    let common_height = if pool_reorg || mask.is_some() {
+        growing_forks::COMMON
+    } else {
+        2
+    };
     let fork_height = common_height as u64 + 1;
-    let converge = pool_reorg || fault == growing_forks::CONVERGENCE;
+    let converge = mask.is_some() || pool_reorg || fault == growing_forks::CONVERGENCE;
     let growing = converge || fault == growing_forks::SCENARIO;
     ensure!(!growing || height >= 5, "growing forks require height >= 5");
     let partition = growing || fault == "multi-peer-fork-partition";
@@ -2510,7 +2524,8 @@ fn run_scenario(
     }
     let deferred_count = match fault.as_str() {
         "multi-peer-discovery" | "multi-peer-discovery-retry" => (100 - height).min(3),
-        "multi-peer-longer-chain" | "multi-peer-churn" | churn::SEEDED => 1,
+        "multi-peer-longer-chain" => 1,
+        _ if churn => 1,
         _ => 0,
     };
     let fixture_extra = if deferred_count > 0 {
@@ -2613,7 +2628,7 @@ fn run_scenario(
     let block_fault_observer = stopped.clone();
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
-    let churn = matches!(fault.as_str(), "multi-peer-churn" | churn::SEEDED);
+
     let lost_headers = fault == LOST_HEADERS;
     ensure!(
         !lost_headers || (height == 3 && workload == "sync"),
@@ -2698,7 +2713,8 @@ fn run_scenario(
     let http_verified = Arc::new(AtomicBool::new(!http_check_mode));
     let mut builder = turmoil::Builder::new();
     // Bound the cost of simulating up to 35 minutes of header timers.
-    if lost_headers {
+    let long_churn = churn_plan.is_some_and(|plan| plan.base == churn::LONG);
+    if lost_headers || long_churn {
         builder.tick_duration(Duration::from_millis(20));
     }
     let mut sim = builder
@@ -2706,6 +2722,8 @@ fn run_scenario(
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch_ms))
         .simulation_duration(Duration::from_secs(if lost_headers {
             2100
+        } else if long_churn {
+            600
         } else if fault == "multi-peer-discovery-retry" {
             160
         } else {
@@ -2744,6 +2762,9 @@ fn run_scenario(
     let (start_backup, mut backup_starting) = tokio::sync::watch::channel(false);
     // The fixture provides a reference hash and spendable reward. Neither
     // source receives any block beyond the common ancestor in this scenario.
+    let mixed = mask
+        .map(|mask| growing_forks::Mixed::new(seed, mask, &blocks, &consensus))
+        .transpose()?;
     let spends = pool_reorg
         .then(|| growing_forks::Spends::new(&blocks, &consensus))
         .transpose()?;
@@ -2883,6 +2904,8 @@ fn run_scenario(
     let follower = NodeConfig {
         receive_fault: if lost_headers {
             Some(ReceiveFault::DropFirstHeaders(Arc::clone(&dropped)))
+        } else if let Some(m) = &mixed {
+            Some(ReceiveFault::ObserveRelay(Arc::clone(&m.evidence)))
         } else {
             leader.receive_fault.clone()
         },
@@ -3216,7 +3239,7 @@ fn run_scenario(
         let trace = protocol_trace.clone();
         let backup_scope = Arc::clone(&backup_scope);
         let hold_primary = fault == "multi-peer-hold";
-        let churn_seed = (fault == churn::SEEDED).then_some(seed);
+
         let partition_dial_failed = Arc::clone(&dial_failed);
         let release_backup = partition
             || matches!(
@@ -3232,6 +3255,9 @@ fn run_scenario(
         let primary = identity;
         let backup = backup_identity;
         let follower_sync = Arc::clone(&follower_sync);
+        let first_tip = mixed
+            .as_ref()
+            .map_or_else(|| target.clone(), |m| m.first_tip.clone());
         let expected_tip = target;
         let deferred_hashes: Vec<_> = deferred_blocks.iter().map(BlockView::hash).collect();
         sim.client("fault", async move {
@@ -3334,15 +3360,26 @@ fn run_scenario(
                 fault_done.store(true, Ordering::Release);
                 return Ok(());
             }
-            if churn {
+            if let Some(plan) = churn_plan {
                 let (state, control) = follower_network.lock().unwrap().clone().unwrap();
                 let shared = follower();
-                for (source, other) in
-                    churn::order(churn_seed, (&primary, &backup), (&backup, &primary))
-                {
+                for event in plan.events(seed) {
+                    let (source, other, host) = if event.primary {
+                        (&primary, &backup, "leader")
+                    } else {
+                        (&backup, &primary, "backup")
+                    };
                     let old = ready_session(&state, source).expect("source ready before churn");
                     let stable = ready_session(&state, other).expect("other source ready");
+                    if event.hold_ms > 0 {
+                        turmoil::hold(host, "follower");
+                    }
                     control.disconnect(old).await?;
+                    if event.hold_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(event.hold_ms)).await;
+                        turmoil::release(host, "follower");
+                        checkpoint("churn-hold", format_args!("ms={}", event.hold_ms));
+                    }
                     wait_for_reconnect(&state, source, old, Some((other, stable)), &trace).await?;
                     let role = if source == &primary {
                         "primary"
@@ -3400,7 +3437,39 @@ fn run_scenario(
                     format_args!("backup_dial_failed=true tip={short:#x}"),
                 );
                 if let Some(miners) = &miners {
-                    *short = miners.grow(height, short, &expected_tip).await?;
+                    let replace = async |height| -> turmoil::Result {
+                        let (state, control) = follower_network.lock().unwrap().clone().unwrap();
+                        let old =
+                            ready_session(&state, &primary).context("missing mixed primary")?;
+                        control.disconnect(old).await?;
+                        wait_for_reconnect(&state, &primary, old, None, &trace).await?;
+                        assert!(!shared.state().peers().state.contains_key(&old));
+                        assert_eq!(
+                            shared
+                                .state()
+                                .read_inflight_blocks()
+                                .peer_inflight_count(old),
+                            0
+                        );
+                        assert_eq!(shared.active_chain().tip_header().number(), height);
+                        checkpoint("primary-replaced", format_args!("height={height}"));
+                        Ok(())
+                    };
+                    let replacement = mask.and_then(|bits| churn::replacement_height(seed, bits));
+                    if let Some(m) = &mixed {
+                        m.record();
+                    }
+                    if replacement == Some(13) {
+                        replace(13).await?;
+                    }
+                    *short = miners
+                        .grow(
+                            if mixed.is_some() { 17 } else { height },
+                            short,
+                            &first_tip,
+                            mixed.as_ref(),
+                        )
+                        .await?;
                     tokio::time::timeout(Duration::from_secs(30), async {
                         while shared.active_chain().tip_header().hash() != *short {
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3410,6 +3479,9 @@ fn run_scenario(
                     .context("follower did not track the growing primary fork")?;
                     miners.check_commits(&shared).await?;
                     checkpoint("primary-grown", format_args!("tip={short:#x}"));
+                    if replacement == Some(16) {
+                        replace(16).await?;
+                    }
                 }
             }
             let old_primary = converge.then(|| {
@@ -3574,7 +3646,7 @@ fn run_scenario(
             if let Some((short, canonical)) = &fork_tips {
                 let shared = follower();
                 tokio::time::timeout(Duration::from_secs(30), async {
-                    while shared.active_chain().tip_header().hash() != expected_tip {
+                    while shared.active_chain().tip_header().hash() != first_tip {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })
@@ -3592,6 +3664,11 @@ fn run_scenario(
                     let (state, _) = follower_network.lock().unwrap().clone().unwrap();
                     let miners = miners.as_ref().expect("growing sources");
                     miners.check_isolated(short, &shared).await?;
+                    let overtaking = if let Some(m) = &mixed {
+                        Some(m.overtake(miners).await?)
+                    } else {
+                        None
+                    };
                     let stable =
                         ready_session(&state, &backup).expect("backup ready after reorganization");
                     block_primary.store(false, Ordering::Release);
@@ -3602,11 +3679,17 @@ fn run_scenario(
                         "primary-restored",
                         format_args!("peers={}", state.with_peer_registry(|r| r.peers().len())),
                     );
+                    if let (Some(m), Some(tip)) = (&mixed, overtaking) {
+                        m.switch_back(miners, &shared, &tip, &expected_tip).await?;
+                    }
                     miners
                         .check_convergence(&shared, &expected_tip, fork_height, canonical)
                         .await?;
                     assert_eq!(ready_session(&state, &primary), Some(restored));
                     assert_eq!(ready_session(&state, &backup), Some(stable));
+                    if let Some(m) = &mixed {
+                        m.check_relay(&shared).await?;
+                    }
                     checkpoint("converged", format_args!("nodes=3 inflight=0"));
                 }
             }
