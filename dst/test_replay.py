@@ -62,6 +62,31 @@ class ReplayCommandTest(unittest.TestCase):
             path.write_text(json.dumps(dict(case, extra=True)))
             self.invoke(tmp, "--runner", path, failure="invalid runner case")
 
+    def test_runner_failure_signature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runner.json"
+            case = dict(version=1, seed=19, height=100, fault="multi-peer-churn", workload="relay")
+            path.write_text(json.dumps(case))
+            self.invoke(tmp, "--runner", path, failure="require height below 100")
+            saved, = (Path(tmp) / "failures").glob("runner-*")
+            reason = saved / "failure.txt"
+            original = reason.read_bytes()
+            self.assertIn("Reproduced runner failure", self.invoke(tmp, "--reproduce-runner", saved))
+            self.assertEqual(reason.read_bytes(), original)
+            stderr = (saved / "1.stderr").read_bytes()
+            with (saved / "1.stderr").open("a") as log:
+                log.write("\nDST_CHECKPOINT sources-ready peers=2\n")
+            self.invoke(tmp, "--reproduce-runner", saved / "runner.json", failure="different runner failure")
+            # A different real runner error, then a successful recovery.
+            (saved / "1.stderr").write_bytes(stderr)
+            case["height"] = 3
+            (saved / "runner.json").write_text(json.dumps(case))
+            self.invoke(tmp, "--reproduce-runner", saved, failure="different runner failure")
+            case["height"] = 12
+            (saved / "runner.json").write_text(json.dumps(case))
+            self.invoke(tmp, "--reproduce-runner", saved, failure="not reproduced: runner completed")
+            self.invoke(tmp, "--reproduce-runner", tmp, failure="missing runner failure")
+
     def test_sync_download_and_failover(self):
         with tempfile.TemporaryDirectory() as tmp:
             for scenario in ("sync-block-download", "sync-block-failover"):

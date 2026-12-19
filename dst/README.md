@@ -180,9 +180,21 @@ supervisor repeats the scenario's checks, including the two launches for
 `multi-peer-churn relay`. A successful rerun exits zero. Another failure
 creates a separate directory. Inspect `failure.txt`, numbered stdout and
 stderr files and, when the scenario produced one, `protocol.trace`.
-Use the original revision when comparing results. The runner schedules
-real services and does not replay their exact callback order or verify a
-failure signature. Use the session commands below for recorded events.
+To check whether the original failure recurs, use the original revision and
+keep the saved directory intact.
+
+```sh
+python3 dst/replay.py --reproduce-runner /path/to/runner-XXXXXX
+```
+
+This command accepts a directory or its `runner.json`. It exits zero only
+when the runner error or recognized supervisor assertion, launch count and
+ordered `DST_CHECKPOINT` lines per launch match. It ignores diagnostic output
+before the runner error and the Rust backtrace. A successful scenario reports
+`not reproduced`. A different failure keeps its own directory. Timeouts,
+unexplained exits and unrecognized assertions are inconclusive. All three
+outcomes exit nonzero. Matching evidence does not establish identical callback
+order or root cause. Use the session commands below for recorded events.
 
 ### Reproduce a failed session
 

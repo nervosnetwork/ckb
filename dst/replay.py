@@ -41,6 +41,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--runner", action="store_true",
                       help="rerun a standalone runner case and its original checks")
+    mode.add_argument("--reproduce-runner", action="store_true",
+                      help="verify a saved runner failure and its checkpoints")
     mode.add_argument("--reproduce", action="store_true",
                       help="check a saved session failure in a fresh worker")
     mode.add_argument("--rerun", action="store_true",
@@ -60,12 +62,17 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        if args.runner:
+        if args.runner or args.reproduce_runner:
             if path.is_dir():
                 path = path / "runner.json"
             if not path.is_file():
                 parser.error(f"missing runner input: {path}")
-            invoke("standalone_runner_replays_saved_case", CKB_DST_RUNNER_CASE=str(path))
+            settings = {"CKB_DST_RUNNER_CASE": str(path)}
+            if args.reproduce_runner:
+                if path.name != "runner.json" or not (path.parent / "failure.txt").is_file():
+                    parser.error(f"missing runner failure: {path.parent}")
+                settings["CKB_DST_RUNNER_EXPECT_FAILURE"] = str(path.parent)
+            invoke("standalone_runner_replays_saved_case", **settings)
             return
         if args.reproduce or args.rerun or args.minimize or args.promote:
             if path.is_dir():

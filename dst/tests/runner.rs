@@ -19,7 +19,10 @@ fn standalone_runner_replays_saved_case() {
         "Replaying runner seed={} height={} fault={} workload={}",
         case.seed, case.height, case.fault, case.workload
     );
-    case.run();
+    let expected = std::env::var_os("CKB_DST_RUNNER_EXPECT_FAILURE").map(|dir| {
+        runner_signature(Path::new(&dir)).expect("inconclusive: no comparable runner failure")
+    });
+    case.run(expected);
 }
 
 #[test]
@@ -226,13 +229,107 @@ fn run_extended_scenarios(seed: u64) {
     run_case("12", "crash", "relay");
 }
 
+#[derive(Debug, PartialEq)]
+struct RunnerSignature {
+    reason: String,
+    // Keep each launch separate, even when it emitted no checkpoints.
+    attempts: Vec<Vec<String>>,
+}
+
+fn runner_signature(dir: &Path) -> Option<RunnerSignature> {
+    let failure = std::fs::read_to_string(dir.join("failure.txt")).ok()?;
+    let reason = runner_reason(&failure)?;
+    let mut attempts = Vec::new();
+    for attempt in 1..=2 {
+        let log = dir.join(format!("{attempt}.stderr"));
+        if attempt == 2 && !log.try_exists().ok()? && !dir.join("2.stdout").try_exists().ok()? {
+            break;
+        }
+        let stderr = std::fs::read_to_string(log).ok()?;
+        attempts.push(
+            stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("DST_CHECKPOINT ").map(str::to_owned))
+                .collect(),
+        );
+    }
+    Some(RunnerSignature { reason, attempts })
+}
+
+// Ignore incidental logging and machine-specific backtraces. A timeout or
+// unexplained worker exit alone cannot identify the original failure.
+fn runner_reason(failure: &str) -> Option<String> {
+    if failure.starts_with("runner failed;") {
+        let (command, stderr) = failure.split_once("`: ")?;
+        let error = stderr
+            .strip_prefix("Error: ")
+            .or_else(|| stderr.split_once("\nError: ").map(|(_, error)| error))?;
+        let detail = error.split("\nStack backtrace:").next()?.trim_end();
+        return (!detail.is_empty()).then(|| format!("{command}`: {detail}"));
+    }
+    let assertion = failure.starts_with("missing ")
+        || failure.starts_with("churn trace ")
+        || failure.starts_with("assertion `left == right` failed: ")
+            && failure.contains(" produced different outcome fingerprints")
+        || failure.split_once(": ").is_some_and(|(fault, reason)| {
+            !fault.contains(char::is_whitespace)
+                && (reason.starts_with("checkpoint ") || reason == "unexpected trailing checkpoint")
+        });
+    assertion.then(|| failure.to_owned())
+}
+
+#[test]
+fn runner_failure_requires_comparable_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let failure = root.join("failure.txt");
+    let prefix = "runner failed; rerun with `cmd`: ";
+    std::fs::write(root.join("1.stderr"), "DST_CHECKPOINT ready\n").unwrap();
+    std::fs::write(&failure, format!("{prefix}Error: lost block")).unwrap();
+    let first = runner_signature(root).unwrap();
+    std::fs::write(
+        &failure,
+        format!("{prefix}noise\nError: lost block\n\nStack backtrace:\n0: test"),
+    )
+    .unwrap();
+    assert_eq!(runner_signature(root).unwrap(), first);
+    std::fs::write(&failure, format!("{prefix}Error: lost headers")).unwrap();
+    assert_ne!(runner_signature(root).unwrap(), first);
+    std::fs::write(&failure, format!("{prefix}Error: lost block")).unwrap();
+    std::fs::write(root.join("2.stdout"), "").unwrap();
+    assert!(runner_signature(root).is_none());
+    std::fs::write(root.join("2.stderr"), "").unwrap();
+    assert_ne!(runner_signature(root).unwrap(), first);
+    for message in ["runner timed out; rerun", prefix, "runner assertion failed"] {
+        std::fs::write(&failure, message).unwrap();
+        assert!(runner_signature(root).is_none());
+    }
+}
+
 fn check_churn_trace(trace: &str) {
-    let (before, offline) = trace.split_once("churn all sources disconnected").unwrap();
-    assert_eq!(before.matches("churn reconnected").count(), 4);
-    let (_, recovery) = offline.split_once("churn backup advanced").unwrap();
-    assert_eq!(recovery.matches("churn reconnected").count(), 1);
-    let (_, synced) = recovery.split_once("node=2 tip-synchronized").unwrap();
-    assert!(synced.contains("node=3 rpc=send_transaction dispatch"));
+    let (before, offline) = trace
+        .split_once("churn all sources disconnected")
+        .expect("churn trace missing outage");
+    let count = before.matches("churn reconnected").count();
+    assert!(
+        count == 4,
+        "churn trace expected 4 reconnects before outage, got {count}"
+    );
+    let (_, recovery) = offline
+        .split_once("churn backup advanced")
+        .expect("churn trace missing backup advance");
+    let count = recovery.matches("churn reconnected").count();
+    assert!(
+        count == 1,
+        "churn trace expected 1 reconnect after advance, got {count}"
+    );
+    let (_, synced) = recovery
+        .split_once("node=2 tip-synchronized")
+        .expect("churn trace missing synchronization");
+    assert!(
+        synced.contains("node=3 rpc=send_transaction dispatch"),
+        "churn trace missing transaction dispatch"
+    );
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -253,7 +350,7 @@ fn run_case(seed: u64, height: &str, fault: &str, workload: &str) {
         fault: fault.into(),
         workload: workload.into(),
     }
-    .run();
+    .run(None);
 }
 
 // Compare semantic transitions only. Raw diagnostics include session IDs,
@@ -341,7 +438,7 @@ impl RunnerCase {
         }
     }
 
-    fn run(&self) {
+    fn run(&self, expected: Option<RunnerSignature>) {
         let root = std::env::var_os("CKB_DST_FAILURE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -355,16 +452,30 @@ impl RunnerCase {
         // Keep the parent assertions inside the same failure boundary as the
         // worker. A successful process can still have a divergent fingerprint.
         if let Err(error) = std::panic::catch_unwind(|| self.check(dir.path())) {
-            let path = dir.keep();
             let reason = error
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| error.downcast_ref::<&str>().copied())
                 .unwrap_or("runner assertion failed");
-            let _ = std::fs::write(path.join("failure.txt"), reason);
+            if let Err(err) = std::fs::write(dir.path().join("failure.txt"), reason) {
+                panic!("cannot save runner failure in {:?}: {err}", dir.keep());
+            }
+            let observed = expected.as_ref().and_then(|_| runner_signature(dir.path()));
+            if let Some(signature) = &observed
+                && expected.as_ref() == Some(signature)
+            {
+                eprintln!("Reproduced runner failure: {}", signature.reason);
+                return;
+            }
+            let _ = dir.keep();
             eprintln!("Runner failure: python3 dst/replay.py --runner {:?}", input);
+            if let Some(expected) = expected {
+                let observed = observed.expect("inconclusive: no comparable runner failure");
+                panic!("different runner failure: expected {expected:?}, observed {observed:?}");
+            }
             std::panic::resume_unwind(error);
         }
+        assert!(expected.is_none(), "not reproduced: runner completed");
     }
 
     fn check(&self, dir: &Path) {
