@@ -41,6 +41,10 @@ test-dst-p2p: ## Run all P2P simulation layers sequentially
 test-dst-p2p-explore: ## Generate seeded Sync and Relay faults and check recovery
 	cargo test -p ckb-sync --lib $(DST_SYNC)$(DST_EXPLORE) -- --test-threads=1 $(foreach t,$(DST_CORPUS),--skip $(DST_SYNC)$(t))
 
+.PHONY: test-dst-p2p-load
+test-dst-p2p-load: ## Compare fresh runner processes while four scenarios run concurrently
+	cargo test --locked -p ckb-dst --test runner -- --exact standalone_runner_replays_under_load --ignored --nocapture
+
 .PHONY: test-dst-p2p-soak
 test-dst-p2p-soak: ## Check resource growth across fixed and mixed three-node simulations in one process
 	cargo run -p ckb-dst -- --soak 64 7

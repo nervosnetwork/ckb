@@ -52,6 +52,37 @@ fn standalone_runner_exercises_mixed_forks() {
     }
 }
 
+// Keep host contention out of the default serial regression suite. Each
+// scenario still uses its normal two processes, watchdog and failure bundle.
+#[test]
+#[ignore = "run with make test-dst-p2p-load"]
+fn standalone_runner_replays_under_load() {
+    for seed in simulation_seeds() {
+        let cases = [
+            ("12", "multi-peer-line"),
+            ("12", churn::LONG),
+            ("19", churn::MIXED),
+            ("17", "multi-peer-fork-tx-pool"),
+        ];
+        // If spawning a thread fails under load, unwinding releases the gate
+        // instead of leaving the other workers waiting for a missing participant.
+        let start = std::sync::Mutex::new(());
+        eprintln!("load seed={seed} concurrent scenarios={}", cases.len());
+        std::thread::scope(|scope| {
+            let gate = start.lock().unwrap();
+            for (height, fault) in cases {
+                let start = &start;
+                scope.spawn(move || {
+                    drop(start.lock().unwrap());
+                    run_case(seed, height, fault, "relay");
+                    eprintln!("load seed={seed} replayed {fault}");
+                });
+            }
+            drop(gate);
+        });
+    }
+}
+
 #[test]
 fn standalone_runner_exercises_extended_scenarios() {
     for seed in simulation_seeds() {
@@ -153,6 +184,10 @@ fn standalone_runner_rejects_invalid_soak_settings() {
 #[test]
 fn standalone_runner_rejects_invalid_scenario_arguments() {
     for (args, expected_error) in [
+        (
+            ["7", "12", "multi-peer-line", "sync"],
+            "multi-peer-line requires relay",
+        ),
         (["not-a-seed", "3", "none", "sync"], "seed must be a u64"),
         (
             ["7", "0", "none", "sync"],
@@ -235,6 +270,7 @@ fn run_p2p_scenarios(seed: u64) {
     run_case("12", "hold-block", "relay");
     run_case("12", "fork", "relay");
     run_case("12", "multi-peer", "relay");
+    run_case("12", "multi-peer-line", "relay");
     run_case("12", "multi-peer-hold", "relay");
     run_case("12", "multi-peer-churn", "relay");
     run_case("12", churn::SEEDED, "relay");
@@ -315,6 +351,13 @@ fn runner_reason(failure: &str) -> Option<String> {
             .or_else(|| stderr.split_once("\nError: ").map(|(_, error)| error))?;
         let detail = error.split("\nStack backtrace:").next()?.trim_end();
         return (!detail.is_empty()).then(|| format!("{command}`: {detail}"));
+    }
+    // Preserve the original signature for older artifacts. Both complete
+    // checkpoint streams are compared separately, including extra events.
+    if let Some((fault, _)) = failure.split_once(": unexpected trailing checkpoint at index ")
+        && !fault.contains(char::is_whitespace)
+    {
+        return Some(format!("{fault}: unexpected trailing checkpoint"));
     }
     let assertion = failure.starts_with("missing ")
         || failure.starts_with("churn trace ")
@@ -456,8 +499,13 @@ fn compare_checkpoints(
             ));
         }
     }
-    if first.next().is_some() || second.next().is_some() {
-        return Err("unexpected trailing checkpoint".into());
+    let a = first.next();
+    let b = second.next();
+    if a.is_some() || b.is_some() {
+        return Err(format!(
+            "unexpected trailing checkpoint at index {}, first={a:?}, second={b:?}",
+            expected.len()
+        ));
     }
     Ok(())
 }
@@ -521,6 +569,95 @@ DST_CHECKPOINT complete tip=A";
             }
             compare_checkpoints(&case.checkpoints(), &expected, &expected).unwrap();
         }
+    }
+}
+
+#[test]
+fn checkpoints_locate_first_line_divergence_across_processes() {
+    let case = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 12,
+        fault: "multi-peer-line".into(),
+        workload: "relay".into(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let stages = case.checkpoints();
+    let (_, first) = case.launch(dir.path(), 1, None, true);
+    let (_, second) = case.launch(dir.path(), 2, None, true);
+    compare_checkpoints(&stages, &first, &second).unwrap();
+
+    // Perturb both hops after capture. Only the first divergence should be reported.
+    let drift = second.replace(
+        "message=SendBlock digest=",
+        "message=SendBlock digest=changed-",
+    );
+    let error = compare_checkpoints(&stages, &first, &drift).unwrap_err();
+    assert!(error.starts_with("checkpoint 3 expected "), "{error}");
+    assert!(
+        error.contains("node=3 message=SendBlock digest=changed-"),
+        "{error}"
+    );
+    assert!(!error.contains("node=2"), "{error}");
+    let reason = format!("{}: {error}", case.fault);
+    std::fs::write(dir.path().join("2.stderr"), drift).unwrap();
+    std::fs::write(dir.path().join("failure.txt"), &reason).unwrap();
+    let saved = runner_signature(dir.path()).unwrap();
+    assert_eq!(saved.reason, reason);
+    assert_ne!(saved.attempts[0][3], saved.attempts[1][3]);
+
+    let extra = format!("{second}\nDST_CHECKPOINT duplicate\n");
+    let error = compare_checkpoints(&stages, &first, &extra).unwrap_err();
+    assert_eq!(
+        error,
+        r#"unexpected trailing checkpoint at index 16, first=None, second=Some("duplicate")"#
+    );
+    assert_eq!(
+        runner_reason(&format!("{}: {error}", case.fault)),
+        runner_reason("multi-peer-line: unexpected trailing checkpoint")
+    );
+}
+
+#[test]
+fn checkpoints_detect_skipped_or_reordered_line_messages() {
+    let stages = RunnerCase {
+        version: 1,
+        seed: 7,
+        height: 12,
+        fault: "multi-peer-line".into(),
+        workload: "relay".into(),
+    }
+    .checkpoints();
+    let log = stages
+        .iter()
+        .map(|stage| {
+            format!(
+                "DST_CHECKPOINT {stage}{}\n",
+                if stage.ends_with('=') { "tip" } else { "" }
+            )
+        })
+        .collect::<String>();
+    compare_checkpoints(&stages, &log, &log).unwrap();
+    let request = "DST_CHECKPOINT line node=3 message=GetRelayTransactions\n";
+    let payload = "DST_CHECKPOINT line node=2 message=RelayTransactions digest=tip\n";
+    assert!(
+        compare_checkpoints(
+            &stages,
+            &log,
+            &log.replacen("digest=tip", "digest=other", 1)
+        )
+        .is_err()
+    );
+    for invalid in [
+        log.replace(request, ""),
+        log.replace("node=3 message=GetBlocks", "node=1 message=GetBlocks"),
+        log.replace(
+            &format!("{request}{payload}"),
+            &format!("{payload}{request}"),
+        ),
+        log.replace(payload, &payload.repeat(2)),
+    ] {
+        assert!(compare_checkpoints(&stages, &invalid, &invalid).is_err());
     }
 }
 
@@ -890,6 +1027,24 @@ impl RunnerCase {
             return stages;
         }
         match self.fault.as_str() {
+            "multi-peer-line" => vec![
+                "line node=1 message=GetHeaders",
+                "line node=3 message=SendHeaders",
+                "line node=1 message=GetBlocks",
+                "line node=3 message=SendBlock digest=",
+                "bridge-ready tip=",
+                "line node=3 message=GetHeaders",
+                "line node=2 message=SendHeaders",
+                "line node=3 message=GetBlocks",
+                "line node=2 message=SendBlock digest=",
+                "line node=3 message=RelayTransactionHashes",
+                "line node=1 message=GetRelayTransactions",
+                "line node=3 message=RelayTransactions digest=",
+                "line node=2 message=RelayTransactionHashes",
+                "line node=3 message=GetRelayTransactions",
+                "line node=2 message=RelayTransactions digest=",
+                "complete tip=",
+            ],
             "multi-peer" => vec![
                 "sources-ready peers=2",
                 "failover backup_ready=true",

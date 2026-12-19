@@ -449,6 +449,16 @@ blocks after primary disconnection. `multi-peer-hold` also holds the primary lin
 while the connection is removed, then releases it before requiring failover and
 transaction relay to complete.
 
+Run `cargo run -p ckb-dst -- 7 12 multi-peer-line relay` to sync through
+a bridge. The source and follower are partitioned throughout. The bridge
+starts at genesis and drains its downloads before the follower starts.
+Once both have synced, the source submits a transaction. On each hop the
+runner checks the first GetHeaders, headers and block exchange for the tip,
+then the announcement, request and response for that transaction. Replay
+compares these 14 handler-entry events in order, including full message
+digests for SendBlock and RelayTransactions. Other blocks, repeated locator
+probes and transport timing are outside this comparison.
+
 Run `cargo run -p ckb-dst -- 7 12 multi-peer-churn relay` for three Tentacle
 nodes over Turmoil TCP. The follower disconnects the primary and backup in
 turn, twice each. Each redial must negotiate Identify, Sync and Relay on a
@@ -654,6 +664,7 @@ sequence, so two runs that both omit a checkpoint still fail.
 | `multi-peer-discovery` | The follower selects the discovered backup for a Feeler probe. Before link release, each run must lack exactly the extra blocks up to the height-100 cap. The backup must be the only peer at failover. |
 | `multi-peer-discovery-retry` | The failed probe must also clear its Feeler state before primary disconnection and backup startup. |
 | `multi-peer-long-churn` | Check every seeded hold, peer replacement, retired download count and the final backup recovery. |
+| `multi-peer-line relay` | Both Sync and Relay must reach the follower via the bridge with stable sessions on each hop. |
 | `multi-peer-churn relay` | The primary and backup alternate twice. Retired sessions must leave Sync and release their downloads. Both sources go offline before the backup advances. Only the backup reconnects. |
 | `multi-peer-seeded-churn` | The four replaced sessions follow the seeded role order, with the same cleanup and final recovery checks as fixed churn. |
 | `mine-reconnect` | The follower's active tip must match the proposal block before disconnection, while offline and after reconnection. |
@@ -739,6 +750,24 @@ CKB_DST_RELAY_CASE=/tmp/relay-example/original.json cargo test -p ckb-sync --lib
 
 This replays input events with the same recovery rule. It does not compare
 every output byte or guarantee a globally minimal reproducer.
+
+### Concurrent replay under load
+
+Run `CKB_DST_SEEDS=0,7,19,42 make test-dst-p2p-load` to start four scenarios
+together for each seed. Two-hop relay, long churn, mixed forks and transaction-pool recovery
+each run twice in fresh processes. Each pair must agree on its required
+checkpoints and final result. Workers use independent scratch databases and
+retain the usual 50-second wall-clock deadline per process. This tests replay
+under host contention without requiring identical interleaving across nodes.
+The load test runs separately from the default serial suite. If both
+workers succeed but their checkpoints differ, `failure.txt` identifies the
+first mismatch by zero-based index, expected stage and both observed values.
+Compare `1.stderr` and `2.stderr` for the surrounding events.
+
+Scheduled and manual sweep jobs run two load seeds per shard. If a case
+fails, keep the artifact and repeat the load command with its seed. A single
+`--runner` replay does not recreate concurrent load. A timeout alone does
+not establish a protocol failure.
 
 ### Continuous checks
 

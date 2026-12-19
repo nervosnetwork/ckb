@@ -1,6 +1,7 @@
 //! Standalone multi-node CKB simulation runner.
 mod churn;
 mod growing_forks;
+mod line;
 mod soak;
 
 use std::{
@@ -1131,6 +1132,7 @@ const LOST_HEADERS: &str = "multi-peer-lost-headers";
 
 #[derive(Clone)]
 enum ReceiveFault {
+    Line(Arc<Mutex<line::Route>>),
     DropFirstHeaders(Arc<Mutex<Option<Duration>>>),
     // Isolate local re-insertion from Relay until all pool checks finish.
     PauseTransactions(Arc<AtomicBool>),
@@ -1140,6 +1142,7 @@ enum ReceiveFault {
 impl ReceiveFault {
     fn discard(&self, peer: ckb_network::PeerIndex, data: &[u8]) -> bool {
         match self {
+            Self::Line(_) => false,
             Self::DropFirstHeaders(first) => {
                 if let Ok(msg) = packed::SyncMessageReader::from_compatible_slice(data)
                     && let packed::SyncMessageUnionReader::SendHeaders(reply) = msg.to_enum()
@@ -1220,6 +1223,13 @@ impl ckb_network::CKBProtocolHandler for TracedProtocol {
         peer: ckb_network::PeerIndex,
         data: ckb_network::bytes::Bytes,
     ) {
+        if let Some(ReceiveFault::Line(route)) = &self.fault {
+            let outbound = context.get_peer(peer).expect("line session").is_outbound();
+            route
+                .lock()
+                .unwrap()
+                .observe(self.node, outbound, peer, self.protocol, &data);
+        }
         if self
             .fault
             .as_ref()
@@ -1670,9 +1680,9 @@ async fn node(config: NodeConfig) -> Result<()> {
                 "sync",
                 Box::new(sync),
                 &protocol_trace,
-                receive_fault
-                    .clone()
-                    .filter(|f| matches!(f, ReceiveFault::DropFirstHeaders(_))),
+                receive_fault.clone().filter(|f| {
+                    matches!(f, ReceiveFault::DropFirstHeaders(_) | ReceiveFault::Line(_))
+                }),
             ),
             Arc::clone(&state),
         ),
@@ -2376,6 +2386,7 @@ fn run_scenario(
             growing_forks::CONVERGENCE,
             growing_forks::POOL_REORG,
             LOST_HEADERS,
+            line::SCENARIO,
             "multi-peer-longer-chain",
             "multi-peer-discovery",
             "multi-peer-discovery-retry",
@@ -2629,6 +2640,18 @@ fn run_scenario(
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
 
+    let line = fault == line::SCENARIO;
+    let route = if line {
+        let tx = transaction
+            .as_ref()
+            .context("multi-peer-line requires relay")?;
+        Some(Arc::new(Mutex::new(line::Route::new(
+            target.clone(),
+            tx.hash(),
+        ))))
+    } else {
+        None
+    };
     let lost_headers = fault == LOST_HEADERS;
     ensure!(
         !lost_headers || (height == 3 && workload == "sync"),
@@ -2741,7 +2764,7 @@ fn run_scenario(
     let backup_identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([3; 32])
         .map_err(|e| anyhow::anyhow!("backup identity: {e}"))?
         .peer_id();
-    let rpc_expected_peer = if multi_peer {
+    let rpc_expected_peer = if multi_peer || line {
         &backup_identity
     } else {
         &identity
@@ -2866,10 +2889,17 @@ fn run_scenario(
         reject_future: fault == "mine-future",
         protocol_trace: protocol_trace.clone(),
     };
-    let backup = if multi_peer {
+    if let Some(route) = &route {
+        leader.receive_fault = Some(ReceiveFault::Line(Arc::clone(route)));
+    }
+    let backup = if multi_peer || line {
         let mut backup = leader.clone();
         backup.node_key = 3;
-        if lost_headers {
+        if line {
+            backup.transaction = None;
+            backup.dial_addrs = vec![leader_addr.clone()];
+        }
+        if lost_headers || line {
             backup.blocks.clear();
             backup.target = consensus.genesis_hash();
             known_tips.lock().unwrap().insert(backup.target.clone());
@@ -2917,7 +2947,9 @@ fn run_scenario(
         transaction,
         ready,
         chain_ready,
-        dial_addrs: if backup.is_some() && !discovery_failover {
+        dial_addrs: if line {
+            vec![backup_addr]
+        } else if backup.is_some() && !discovery_failover {
             vec![leader_addr, backup_addr]
         } else {
             vec![leader_addr]
@@ -3841,6 +3873,12 @@ fn run_scenario(
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
         Ok(())
     });
+    let bridge = line.then(|| {
+        (
+            Arc::clone(&backup.as_ref().unwrap().node_sync),
+            follower.target.clone(),
+        )
+    });
     if let Some(backup) = backup {
         sim.client("backup", async move {
             if discovery_retry {
@@ -3853,6 +3891,9 @@ fn run_scenario(
         });
     }
     sim.client("follower", async move {
+        if let Some((handle, tip)) = bridge {
+            line::wait_for_bridge(&handle, &tip).await?;
+        }
         node(follower)
             .await
             .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
@@ -3863,6 +3904,8 @@ fn run_scenario(
         "multi-peer-longer-chain" | "multi-peer-discovery"
     ) {
         sim.hold("backup", "follower");
+    } else if line {
+        sim.partition("leader", "follower");
     } else if partition {
         sim.partition("backup", "follower");
     }
@@ -3885,6 +3928,9 @@ fn run_scenario(
     }
     result.map_err(|e| anyhow::anyhow!("simulation failed: {e}"))?;
     ensure!(*observer.borrow(), "follower did not reach the target tip");
+    if let Some(route) = route {
+        route.lock().unwrap().verify()?;
+    }
     if fault == "dial-failure" {
         ensure!(
             dial_failed.load(Ordering::Acquire),
