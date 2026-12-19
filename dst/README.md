@@ -294,6 +294,8 @@ Other targets exercise separate parts of the simulation.
   is 30 seconds. See [timeout diagnosis](../sync/src/relayer/tests/turmoil.md#trace-worker-timeouts).
 - `make test-dst-p2p-explore` generates new Sync and Relay schedules.
 - `make test-dst-p2p-integration` exercises real services and Tentacle.
+- `make test-dst-p2p-soak` repeats the three-node churn scenario 64 times
+  in one process. This optional local check runs separately from the suite.
 - `make test-dst-p2p-experimental` isolates the controlled block queue.
 
 New Sync simulation tests default to the fast group unless classified in
@@ -510,6 +512,25 @@ After synchronization a separate simulated client queries the follower's
 checks the synchronized tip, deployment tip and connected peer list. It uses the production
 TCP RPC framing and handler. The separate `mine-http` and `mine-websocket`
 scenarios exercise the production HTTP and WebSocket routes.
+
+### Same-process P2P soak
+
+Run `cargo run -p ckb-dst -- --soak 64 7` on Linux or macOS. The arguments
+are the number of rounds (at least six) and the seed (default 7). Each
+round runs `multi-peer-churn relay` at height 12 with the same seed, then
+drops the simulation and chain services. Reusing the process exposes
+accumulated resources that process exit would otherwise reclaim.
+
+After a 200 ms settling interval, the runner allows up to two seconds for
+all three nodes to release their strong references to `SyncShared` and
+`NetworkState`. It reports the process thread count and current resident
+memory in KiB using Linux `/proc/self/status` or macOS `ps`. From round six
+onward it compares the median of the latest three samples with the median
+of the first three. Growth above two threads or 64 MiB fails the run.
+These budgets flag sustained changes for investigation. Allocator caches
+and host memory pressure affect RSS, and smaller leaks can escape detection.
+These measurements use wall time outside Turmoil and are not replay events.
+Unset `CKB_DST_PROTOCOL_TRACE` before running to avoid reusing a trace path.
 
 ### Seeded Relay exploration
 

@@ -1,4 +1,6 @@
 //! Standalone multi-node CKB simulation runner.
+mod soak;
+
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
@@ -1267,6 +1269,7 @@ impl ckb_network::CKBProtocolHandler for LightClientProbe {
 
 #[derive(Clone)]
 struct NodeConfig {
+    probes: Option<soak::Probes>,
     consensus: ckb_chain_spec::consensus::Consensus,
     blocks: Vec<BlockView>,
     target: packed::Byte32,
@@ -1332,6 +1335,7 @@ struct NodeConfig {
 
 async fn node(config: NodeConfig) -> Result<()> {
     let NodeConfig {
+        probes,
         consensus,
         blocks,
         target,
@@ -1506,6 +1510,9 @@ async fn node(config: NodeConfig) -> Result<()> {
         NetworkState::from_config(network_config)
             .map_err(|e| anyhow::anyhow!("network initialization: {e:?}"))?,
     );
+    if let Some(probes) = probes {
+        probes.watch(node_key, &shared, &state);
+    }
     let mut dial_requests =
         (!dial_addrs.is_empty()).then(|| ckb_network::simulation::dial_requests(&state));
     let light: Box<dyn ckb_network::CKBProtocolHandler + Send> = if leader {
@@ -2136,7 +2143,13 @@ fn main() -> Result<()> {
     if let Some(marker) = std::env::var_os("CKB_DST_VERIFY_MINED") {
         return verify_mined_recovery(std::path::Path::new(&marker));
     }
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "--soak").is_some() {
+        let rounds = args.next().context("missing soak rounds")?.parse()?;
+        let seed = args.next().as_deref().unwrap_or("7").parse()?;
+        ensure!(args.next().is_none(), "usage: ckb-dst --soak rounds [seed]");
+        return soak::run(rounds, seed);
+    }
     let seed: u64 = args
         .next()
         .as_deref()
@@ -2151,6 +2164,20 @@ fn main() -> Result<()> {
         .context("height must be a u64")?;
     let fault = args.next().unwrap_or_else(|| "none".to_owned());
     let workload = args.next().unwrap_or_else(|| "sync".to_owned());
+    ensure!(
+        args.next().is_none(),
+        "usage: ckb-dst [seed] [height] [scenario] [sync|relay]"
+    );
+    run_scenario(seed, height, fault, workload, None)
+}
+
+fn run_scenario(
+    seed: u64,
+    height: u64,
+    fault: String,
+    workload: String,
+    probes: Option<soak::Probes>,
+) -> Result<()> {
     ensure!(
         workload == "sync" || workload == "relay",
         "workload must be sync or relay"
@@ -2252,10 +2279,6 @@ fn main() -> Result<()> {
     ensure!(
         !matches!(fault.as_str(), "mine-epoch" | "fork-epoch-indexer") || height >= 22,
         "epoch scenarios require height at least 22"
-    );
-    ensure!(
-        args.next().is_none(),
-        "usage: ckb-dst [seed] [height] [scenario] [sync|relay]"
     );
     ensure!(
         std::env::var_os("CKB_DST_PROTOCOL_TRACE").is_none()
@@ -2557,6 +2580,7 @@ fn main() -> Result<()> {
     );
     let (start_backup, mut backup_starting) = tokio::sync::watch::channel(false);
     let leader = NodeConfig {
+        probes: probes.clone(),
         consensus: consensus.clone(),
         blocks,
         target: leader_target,
@@ -2647,6 +2671,7 @@ fn main() -> Result<()> {
         None
     };
     let follower = NodeConfig {
+        probes,
         consensus,
         blocks: follower_blocks,
         target: target.clone(),

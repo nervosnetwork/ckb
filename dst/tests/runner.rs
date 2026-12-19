@@ -85,6 +85,26 @@ fn protocol_trace_rejects_multi_process_scenarios() {
 }
 
 #[test]
+fn standalone_runner_rejects_invalid_soak_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("previous.trace");
+    std::fs::write(&trace, "previous").unwrap();
+    for (rounds, reason) in [
+        ("5", "soak requires at least 6 rounds"),
+        ("6", "soak would overwrite the protocol trace"),
+    ] {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_ckb-dst"));
+        process
+            .args(["--soak", rounds])
+            .env("CKB_DST_PROTOCOL_TRACE", &trace);
+        let (status, _, stderr) = run_runner(process, "ckb-dst --soak", None);
+        assert!(!status.success());
+        assert!(stderr.contains(reason), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&trace).unwrap(), "previous");
+    }
+}
+
+#[test]
 fn standalone_runner_rejects_invalid_scenario_arguments() {
     for (args, expected_error) in [
         (["not-a-seed", "3", "none", "sync"], "seed must be a u64"),
