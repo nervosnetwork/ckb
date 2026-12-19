@@ -233,7 +233,91 @@ fn run_case(seed: u64, height: &str, fault: &str, workload: &str) {
     .run();
 }
 
+// Compare semantic transitions only. Raw diagnostics include session IDs,
+// TCP timing and interleaved callbacks that can differ between processes.
+fn compare_checkpoints(expected: &[&str], left: &str, right: &str) -> Result<(), String> {
+    let mut first = left
+        .lines()
+        .filter_map(|line| line.strip_prefix("DST_CHECKPOINT "));
+    let mut second = right
+        .lines()
+        .filter_map(|line| line.strip_prefix("DST_CHECKPOINT "));
+    for (index, stage) in expected.iter().enumerate() {
+        let a = first.next();
+        let b = second.next();
+        // A trailing '=' marks a value supplied by the fixture, such as a
+        // block hash. Fixed fields must match exactly in both processes.
+        let matches = a.is_some_and(|event| {
+            if stage.ends_with('=') {
+                event
+                    .strip_prefix(stage)
+                    .is_some_and(|value| !value.is_empty())
+            } else {
+                event == *stage
+            }
+        });
+        if a != b || !matches {
+            return Err(format!(
+                "checkpoint {index} expected {stage:?}, first={a:?}, second={b:?}"
+            ));
+        }
+    }
+    if first.next().is_some() || second.next().is_some() {
+        return Err("unexpected trailing checkpoint".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoints_detect_intermediate_drift_even_when_tips_match() {
+    let stages = ["proposal tip=", "complete tip="];
+    let log = "DST_CHECKPOINT proposal tip=A\nDST_CHECKPOINT complete tip=B";
+    compare_checkpoints(&stages, log, &format!("noise\n{log}")).unwrap();
+    for other in [
+        log.replace("tip=A", "tip=C"),
+        log.replace("proposal", "complete"),
+        format!("{log}\nDST_CHECKPOINT complete tip=B"),
+        "DST_CHECKPOINT complete tip=B".into(),
+    ] {
+        assert!(compare_checkpoints(&stages, log, &other).is_err());
+    }
+    assert!(compare_checkpoints(&stages, "", "").is_err());
+    let wrong = "DST_CHECKPOINT sources-ready peers=20";
+    assert!(compare_checkpoints(&["sources-ready peers=2"], wrong, wrong).is_err());
+    let missing = "DST_CHECKPOINT proposal tip=";
+    assert!(compare_checkpoints(&["proposal tip="], missing, missing).is_err());
+}
+
 impl RunnerCase {
+    fn checkpoints(&self) -> &'static [&'static str] {
+        match self.fault.as_str() {
+            "multi-peer" => &[
+                "sources-ready peers=2",
+                "failover backup_ready=true",
+                "complete tip=",
+            ],
+            "multi-peer-churn" if self.workload == "relay" => &[
+                "sources-ready peers=2",
+                "replaced role=primary retired_inflight=0",
+                "replaced role=backup retired_inflight=0",
+                "replaced role=primary retired_inflight=0",
+                "replaced role=backup retired_inflight=0",
+                "failover backup_ready=true",
+                "offline target_missing=true",
+                "backup-advanced tip=",
+                "backup-restored peers=1",
+                "complete tip=",
+            ],
+            "mine-reconnect" => &[
+                "proposal tip=",
+                "miner-offline tip=",
+                "miner-restored tip=",
+                "complete tip=",
+            ],
+            _ => &[],
+        }
+    }
+
     fn run(&self) {
         let root = std::env::var_os("CKB_DST_FAILURE_DIR")
             .map(std::path::PathBuf::from)
@@ -264,9 +348,11 @@ impl RunnerCase {
         let churn = self.fault == "multi-peer-churn" && self.workload == "relay";
         let protocol = self.fault == "none" && self.workload == "relay";
         let trace = (churn || protocol).then(|| dir.join("protocol.trace"));
-        let first = self.launch(dir, 1, trace.as_deref());
-        if churn || matches!(self.fault.as_str(), "multi-peer" | "mine-reconnect") {
-            let second = self.launch(dir, 2, None);
+        let (first, first_log) = self.launch(dir, 1, trace.as_deref());
+        if !self.checkpoints().is_empty() {
+            let (second, second_log) = self.launch(dir, 2, None);
+            compare_checkpoints(self.checkpoints(), &first_log, &second_log)
+                .unwrap_or_else(|error| panic!("{}: {error}", self.fault));
             assert_eq!(
                 first, second,
                 "{} produced different outcome fingerprints",
@@ -287,7 +373,7 @@ impl RunnerCase {
         }
     }
 
-    fn launch(&self, dir: &Path, attempt: u8, trace: Option<&Path>) -> String {
+    fn launch(&self, dir: &Path, attempt: u8, trace: Option<&Path>) -> (String, String) {
         let seed = self.seed.to_string();
         let height = self.height.to_string();
         let fault = self.fault.as_str();
@@ -299,6 +385,9 @@ impl RunnerCase {
             if key.to_string_lossy().starts_with("CKB_DST_") {
                 process.env_remove(key);
             }
+        }
+        if !self.checkpoints().is_empty() {
+            process.env("CKB_DST_RUNNER_CHECKPOINTS", "1");
         }
         if let Some(path) = trace {
             process.env("CKB_DST_PROTOCOL_TRACE", path);
@@ -315,7 +404,7 @@ impl RunnerCase {
             stdout.contains(&marker),
             "runner output missing success marker; rerun with `{command}`: {stdout}"
         );
-        stdout
+        (stdout, stderr)
     }
 }
 

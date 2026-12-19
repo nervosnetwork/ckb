@@ -1005,6 +1005,14 @@ fn record_trace(trace: &Option<ProtocolTrace>, event: String) {
     }
 }
 
+// Both workers expose these observations, including the worker with full
+// protocol tracing disabled. Never compare physical session IDs or timestamps.
+fn checkpoint(stage: &str, state: std::fmt::Arguments<'_>) {
+    if std::env::var_os("CKB_DST_RUNNER_CHECKPOINTS").is_some() {
+        eprintln!("DST_CHECKPOINT {stage} {state}");
+    }
+}
+
 fn sync_relay_ready(peer: &ckb_network::Peer) -> bool {
     peer.identify_info.is_some()
         && peer
@@ -1921,6 +1929,15 @@ async fn node(config: NodeConfig) -> Result<()> {
                             let block = shared.store().get_block(&tip).context("mined block missing from follower store")?;
                             let hash = transaction.as_ref().expect("mining transaction").hash();
                             ensure!(block.transactions().iter().any(|tx| tx.hash() == hash), "mined block did not commit the transaction");
+                        }
+                        if std::env::var_os("CKB_DST_RUNNER_CHECKPOINTS").is_some() {
+                            let inflight = shared.state().read_inflight_blocks().total_inflight_count();
+                            ensure!(inflight == 0, "unexpected outstanding downloads at completion: {inflight}");
+                            let best = shared.state().shared_best_header().hash();
+                            let in_pool = transaction.is_some() && accepted;
+                            checkpoint("complete", format_args!(
+                                "tip={tip:#x} best={best:#x} inflight={inflight} in_pool={in_pool}"
+                            ));
                         }
                         tokio::time::timeout(Duration::from_secs(10), serve_simulated_rpc(Arc::clone(&rpc), Arc::clone(&rpc_ready), Arc::clone(&rpc_verified))).await??;
                         if let Some(marker) = std::env::var_os("CKB_DST_INTERNAL_CRASH_MARKER") {
@@ -3045,8 +3062,24 @@ fn run_scenario(
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            if !release_backup {
+                let (state, _) = follower_network.lock().unwrap().clone().unwrap();
+                checkpoint(
+                    "sources-ready",
+                    format_args!(
+                        "peers={}",
+                        state.with_peer_registry(|registry| registry.peers().len())
+                    ),
+                );
+            }
             if churn {
                 let (state, control) = follower_network.lock().unwrap().clone().unwrap();
+                let shared = follower_sync
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("follower alive");
                 for (source, other) in [(&primary, &backup), (&backup, &primary)]
                     .into_iter()
                     .cycle()
@@ -3056,6 +3089,22 @@ fn run_scenario(
                     let stable = ready_session(&state, other).expect("other source ready");
                     control.disconnect(old).await?;
                     wait_for_reconnect(&state, source, old, Some((other, stable)), &trace).await?;
+                    let role = if source == &primary {
+                        "primary"
+                    } else {
+                        "backup"
+                    };
+                    let sync = shared.state();
+                    let remaining = sync.read_inflight_blocks().peer_inflight_count(old);
+                    assert!(
+                        !sync.peers().state.contains_key(&old),
+                        "retired {role} still in Sync"
+                    );
+                    assert_eq!(remaining, 0, "retired {role} still owns downloads");
+                    checkpoint(
+                        "replaced",
+                        format_args!("role={role} retired_inflight={remaining}"),
+                    );
                 }
             }
             if discovery_failover {
@@ -3141,6 +3190,13 @@ fn run_scenario(
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            if !release_backup {
+                let (state, _) = follower_network.lock().unwrap().clone().unwrap();
+                checkpoint(
+                    "failover",
+                    format_args!("backup_ready={}", ready_session(&state, &backup).is_some()),
+                );
+            }
             if churn {
                 // Close the last session before the extra block exists. Hold
                 // redial traffic until the backup has verified the new tip.
@@ -3165,7 +3221,9 @@ fn run_scenario(
                     .as_ref()
                     .and_then(Weak::upgrade)
                     .expect("follower alive during churn");
-                assert!(shared.store().get_block(&expected_tip).is_none());
+                let missing = shared.store().get_block(&expected_tip).is_none();
+                assert!(missing);
+                checkpoint("offline", format_args!("target_missing={missing}"));
                 drop(shared);
                 let controller = backup_scope
                     .lock()
@@ -3192,15 +3250,21 @@ fn run_scenario(
                     .context("backup verification timed out")?;
                 let inserted = verified.context("backup dropped verification result")??;
                 assert!(inserted, "backup already had the extra block");
+                checkpoint("backup-advanced", format_args!("tip={expected_tip:#x}"));
                 record_trace(&trace, "churn backup advanced".into());
                 turmoil::release("backup", "follower");
                 wait_for_reconnect(&state, &backup, old, None, &trace).await?;
+                checkpoint(
+                    "backup-restored",
+                    format_args!("peers={}", state.with_peer_registry(|r| r.peers().len())),
+                );
             }
             fault_done.store(true, Ordering::Release);
             Ok(())
         });
     }
     if fault == "mine-reconnect" {
+        let follower_sync = Arc::clone(&follower_sync);
         let produced = Arc::clone(&mined_tip);
         let observed = Arc::clone(&mined_observed);
         let gate = Arc::clone(&mine_gate);
@@ -3209,13 +3273,29 @@ fn run_scenario(
         let follower = Arc::clone(&follower_network);
         let connections = Arc::clone(&connections);
         sim.client("mining-fault", async move {
-            loop {
+            let proposal = loop {
                 let candidate = produced.lock().unwrap().clone();
-                if candidate.is_some() && candidate == *observed.lock().unwrap() {
-                    break;
+                if let Some(hash) = candidate
+                    && observed.lock().unwrap().as_ref() == Some(&hash)
+                {
+                    break hash;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            };
+            let shared = follower_sync
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("follower alive at proposal");
+            // Read the active tip again at each boundary. The last observed
+            // proposal alone cannot establish that the follower stayed there.
+            let check_proposal = |stage| {
+                let tip = shared.active_chain().tip_header().hash();
+                assert_eq!(tip, proposal, "follower moved while mining was paused");
+                checkpoint(stage, format_args!("tip={tip:#x}"));
+            };
+            check_proposal("proposal");
             blocked.store(true, Ordering::Release);
             let (state, control) = leader
                 .lock()
@@ -3235,10 +3315,12 @@ fn run_scenario(
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            check_proposal("miner-offline");
             blocked.store(false, Ordering::Release);
             while connections.load(Ordering::Acquire) < 4 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            check_proposal("miner-restored");
             gate.store(true, Ordering::Release);
             Ok(())
         });

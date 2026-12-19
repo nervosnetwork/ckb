@@ -422,8 +422,8 @@ fixture block. After release, the follower must reconnect, reach that exact
 tip and, for `relay`, accept a transaction. The `sync` workload omits the
 transaction. Use a starting height below 100.
 
-The runner test checks the churn milestones in a protocol trace and compares
-the final tip and transaction with a second process using the same seed.
+The runner test checks the first process's full protocol trace and compares
+selected checkpoints and final results with a second process using the same seed.
 The four alternating disconnects and final outage are scripted. Session
 numbers and the ordering of unrelated callbacks may vary between runs.
 
@@ -493,9 +493,23 @@ HolePunching protocol. A separate network test checks protocol negotiation and
 registration over Turmoil; NAT traversal uses real sockets and randomness and is
 not covered. DNS seeding currently returns immediately in CKB because its
 verification key is empty; the runner does not simulate DNS resolution.
-Successful runs print the expected tip and transaction hashes; the process test
-compares these outcome fingerprints across two runs of the same multi-peer seed.
-This does not compare event order or establish full trace replay.
+The standalone supervisor compares both the final output and an ordered
+sequence of checkpoints in two fresh processes. Each scenario has a required
+sequence, so two runs that both omit a checkpoint still fail.
+
+| Scenario | Intermediate checks |
+| --- | --- |
+| `multi-peer` | Both sources are ready, then the backup remains ready after failover. |
+| `multi-peer-churn relay` | The primary and backup alternate twice. Retired sessions must leave Sync and release their downloads. Both sources go offline before the backup advances. Only the backup reconnects. |
+| `mine-reconnect` | The follower's active tip must match the proposal block before disconnection, while offline and after reconnection. |
+
+The last checkpoint compares the verified tip, best header, outstanding
+block count and transaction pool membership. Downloads must be clear.
+The second churn process keeps full tracing disabled. Both processes emit
+`DST_CHECKPOINT` lines in their numbered stderr files, retained on failure.
+The comparison excludes session IDs, timestamps and unrelated callbacks.
+Use `python3 dst/replay.py --runner /path/to/runner-XXXXXX` to repeat both
+processes and their checks.
 
 The source starts the real block-filter builder before receiving new blocks;
 the runner waits for the tip filter and checks a scripted genesis-filter query
