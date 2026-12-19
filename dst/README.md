@@ -384,6 +384,23 @@ failover; this scenario does not prove that the backup supplied the remaining
 blocks after primary disconnection. `multi-peer-hold` also holds the primary link
 while the connection is removed, then releases it before requiring failover and
 transaction relay to complete.
+
+Run `cargo run -p ckb-dst -- 7 12 multi-peer-churn relay` for three Tentacle
+nodes over Turmoil TCP. The follower disconnects the primary and backup in
+turn, twice each. Each redial must negotiate Identify, Sync and Relay on a
+new session for the same peer while the other session stays connected.
+The runner then suppresses primary redials, disconnects the last source
+and checks that the follower has no peers and lacks the target block.
+While the backup link is held, the backup alone verifies one additional
+fixture block. After release, the follower must reconnect, reach that exact
+tip and, for `relay`, accept a transaction. The `sync` workload omits the
+transaction. Use a starting height below 100.
+
+The runner test checks the churn milestones in a protocol trace and compares
+the final tip and transaction with a second process using the same seed.
+The four alternating disconnects and final outage are scripted. Session
+numbers and the ordering of unrelated callbacks may vary between runs.
+
 `multi-peer-longer-chain` starts the primary at the requested height and the backup
 one block ahead. It holds the backup connection until the primary disconnects,
 checks that the follower has not reached the backup tip, then releases the link

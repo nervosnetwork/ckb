@@ -1,4 +1,4 @@
-//! A small standalone two-node CKB simulation runner.
+//! Standalone multi-node CKB simulation runner.
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
@@ -1001,6 +1001,51 @@ fn record_trace(trace: &Option<ProtocolTrace>, event: String) {
         let time = turmoil::since_epoch().map(|time| time.as_millis());
         trace.lock().unwrap().push(format!("{time:?} {event}"));
     }
+}
+
+fn sync_relay_ready(peer: &ckb_network::Peer) -> bool {
+    peer.identify_info.is_some()
+        && peer
+            .protocols
+            .contains_key(&SupportProtocols::Sync.protocol_id())
+        && peer
+            .protocols
+            .contains_key(&SupportProtocols::RelayV3.protocol_id())
+}
+
+fn ready_session(state: &NetworkState, id: &ckb_network::PeerId) -> Option<ckb_network::PeerIndex> {
+    state.with_peer_registry(|registry| {
+        let key = registry.get_key_by_peer_id(id)?;
+        sync_relay_ready(registry.peers().get(&key)?).then_some(key)
+    })
+}
+
+async fn wait_for_reconnect(
+    state: &NetworkState,
+    source: &ckb_network::PeerId,
+    old: ckb_network::PeerIndex,
+    stable: Option<(&ckb_network::PeerId, ckb_network::PeerIndex)>,
+    trace: &Option<ProtocolTrace>,
+) -> turmoil::Result {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some((other, session)) = stable {
+                assert_eq!(
+                    ready_session(state, other),
+                    Some(session),
+                    "other source changed during churn"
+                );
+            }
+            if let Some(new) = ready_session(state, source).filter(|id| *id != old) {
+                record_trace(trace, format!("churn reconnected {old:?} -> {new:?}"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("source {source:?} failed to replace {old:?}"))?;
+    Ok(())
 }
 
 struct TracedProtocol {
@@ -2136,6 +2181,7 @@ fn main() -> Result<()> {
             "fork-rich-indexer",
             "multi-peer",
             "multi-peer-hold",
+            "multi-peer-churn",
             "multi-peer-longer-chain",
             "multi-peer-discovery",
             "multi-peer-discovery-retry",
@@ -2155,7 +2201,10 @@ fn main() -> Result<()> {
     ensure!(
         !matches!(
             fault.as_str(),
-            "multi-peer-longer-chain" | "multi-peer-discovery" | "multi-peer-discovery-retry"
+            "multi-peer-churn"
+                | "multi-peer-longer-chain"
+                | "multi-peer-discovery"
+                | "multi-peer-discovery-retry"
         ) || height < 100,
         "multi-peer longer-chain scenarios require height below 100"
     );
@@ -2268,7 +2317,7 @@ fn main() -> Result<()> {
     }
     let deferred_count = match fault.as_str() {
         "multi-peer-discovery" | "multi-peer-discovery-retry" => (100 - height).min(3),
-        "multi-peer-longer-chain" => 1,
+        "multi-peer-longer-chain" | "multi-peer-churn" => 1,
         _ => 0,
     };
     let fixture_extra = if deferred_count > 0 {
@@ -2391,18 +2440,23 @@ fn main() -> Result<()> {
     let block_fault_observer = stopped.clone();
     let connections = Arc::new(AtomicUsize::new(0));
     let dial_failed = Arc::new(AtomicBool::new(false));
-    let fault_done = Arc::new(AtomicBool::new(!matches!(
-        fault.as_str(),
-        "hold-connected"
-            | "hold-block"
-            | "multi-peer"
-            | "multi-peer-hold"
-            | "multi-peer-longer-chain"
-            | "multi-peer-discovery"
-            | "multi-peer-discovery-retry"
-            | "reconnect"
-            | "message-reconnect"
-    )));
+    let churn = fault == "multi-peer-churn";
+    let multi_peer = churn
+        || matches!(
+            fault.as_str(),
+            "multi-peer"
+                | "multi-peer-hold"
+                | "multi-peer-longer-chain"
+                | "multi-peer-discovery"
+                | "multi-peer-discovery-retry"
+        );
+    let fault_done = Arc::new(AtomicBool::new(
+        !multi_peer
+            && !matches!(
+                fault.as_str(),
+                "hold-connected" | "hold-block" | "reconnect" | "message-reconnect"
+            ),
+    ));
     let leader_network = Arc::new(Mutex::new(None));
     let follower_network = Arc::new(Mutex::new(None));
     let block_primary = Arc::new(AtomicBool::new(false));
@@ -2483,14 +2537,7 @@ fn main() -> Result<()> {
     let backup_identity = ckb_network::secio::SecioKeyPair::secp256k1_raw_key([3; 32])
         .map_err(|e| anyhow::anyhow!("backup identity: {e}"))?
         .peer_id();
-    let rpc_expected_peer = if matches!(
-        fault.as_str(),
-        "multi-peer"
-            | "multi-peer-hold"
-            | "multi-peer-longer-chain"
-            | "multi-peer-discovery"
-            | "multi-peer-discovery-retry"
-    ) {
+    let rpc_expected_peer = if multi_peer {
         &backup_identity
     } else {
         &identity
@@ -2586,19 +2633,12 @@ fn main() -> Result<()> {
         reject_future: fault == "mine-future",
         protocol_trace: protocol_trace.clone(),
     };
-    let backup = if matches!(
-        fault.as_str(),
-        "multi-peer"
-            | "multi-peer-hold"
-            | "multi-peer-longer-chain"
-            | "multi-peer-discovery"
-            | "multi-peer-discovery-retry"
-    ) {
+    let backup = if multi_peer {
         let mut backup = leader.clone();
         backup.node_key = 3;
         backup.scope = Arc::clone(&backup_scope);
         backup.seed_discovery_addr = None;
-        if !deferred_blocks.is_empty() {
+        if !churn && !deferred_blocks.is_empty() {
             backup.blocks.extend(deferred_blocks.iter().cloned());
             backup.target = target.clone();
         }
@@ -2931,14 +2971,9 @@ fn main() -> Result<()> {
             Ok(())
         });
     }
-    if matches!(
-        fault.as_str(),
-        "multi-peer"
-            | "multi-peer-hold"
-            | "multi-peer-longer-chain"
-            | "multi-peer-discovery"
-            | "multi-peer-discovery-retry"
-    ) {
+    if multi_peer {
+        let trace = protocol_trace.clone();
+        let backup_scope = Arc::clone(&backup_scope);
         let hold_primary = fault == "multi-peer-hold";
         let release_backup = matches!(
             fault.as_str(),
@@ -2971,13 +3006,7 @@ fn main() -> Result<()> {
                                         .get_key_by_peer_id(id)
                                         .and_then(|key| registry.peers().get(&key))
                                         .is_some_and(|peer| {
-                                            peer.identify_info.is_some()
-                                                && peer.protocols.contains_key(
-                                                    &SupportProtocols::Sync.protocol_id(),
-                                                )
-                                                && peer.protocols.contains_key(
-                                                    &SupportProtocols::RelayV3.protocol_id(),
-                                                )
+                                            sync_relay_ready(peer)
                                                 && (!discovery_failover
                                                     || peer.protocols.contains_key(
                                                         &SupportProtocols::Discovery.protocol_id(),
@@ -2990,6 +3019,19 @@ fn main() -> Result<()> {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if churn {
+                let (state, control) = follower_network.lock().unwrap().clone().unwrap();
+                for (source, other) in [(&primary, &backup), (&backup, &primary)]
+                    .into_iter()
+                    .cycle()
+                    .take(4)
+                {
+                    let old = ready_session(&state, source).expect("source ready before churn");
+                    let stable = ready_session(&state, other).expect("other source ready");
+                    control.disconnect(old).await?;
+                    wait_for_reconnect(&state, source, old, Some((other, stable)), &trace).await?;
+                }
             }
             if discovery_failover {
                 while !(if discovery_retry {
@@ -3073,6 +3115,61 @@ fn main() -> Result<()> {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if churn {
+                // Close the last session before the extra block exists. Hold
+                // redial traffic until the backup has verified the new tip.
+                let (state, control) = follower_network.lock().unwrap().clone().unwrap();
+                let old = ready_session(&state, &backup).expect("backup ready after failover");
+                turmoil::hold("backup", "follower");
+                control.disconnect(old).await?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while state.with_peer_registry(|registry| {
+                        registry.get_key_by_peer_id(&backup).is_some()
+                    }) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .context("backup session did not close")?;
+                assert!(state.with_peer_registry(|registry| registry.peers().is_empty()));
+                record_trace(&trace, "churn all sources disconnected".into());
+                let shared = follower_sync
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("follower alive during churn");
+                assert!(shared.store().get_block(&expected_tip).is_none());
+                drop(shared);
+                let controller = backup_scope
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .chain_controller()
+                    .clone();
+                let block = deferred_blocks
+                    .into_iter()
+                    .next()
+                    .expect("extra backup block");
+                // The fault client and the backup have separate runtimes. Let
+                // the backup's transaction pool run while the chain verifies.
+                let (verified, result) = tokio::sync::oneshot::channel();
+                controller.asynchronous_process_remote_block(ckb_chain::RemoteBlock {
+                    block: Arc::new(block),
+                    verify_callback: Box::new(move |result| {
+                        let _ = verified.send(result);
+                    }),
+                });
+                let verified = tokio::time::timeout(Duration::from_secs(10), result)
+                    .await
+                    .context("backup verification timed out")?;
+                let inserted = verified.context("backup dropped verification result")??;
+                assert!(inserted, "backup already had the extra block");
+                record_trace(&trace, "churn backup advanced".into());
+                turmoil::release("backup", "follower");
+                wait_for_reconnect(&state, &backup, old, None, &trace).await?;
             }
             fault_done.store(true, Ordering::Release);
             Ok(())

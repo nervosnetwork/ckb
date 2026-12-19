@@ -82,6 +82,10 @@ fn standalone_runner_rejects_invalid_scenario_arguments() {
             "height must be between 1 and 100",
         ),
         (
+            ["7", "100", "multi-peer-churn", "sync"],
+            "require height below 100",
+        ),
+        (
             ["7", "3", "unknown-fault", "sync"],
             "unknown fault scenario",
         ),
@@ -136,6 +140,17 @@ fn run_p2p_scenarios(seed: u64) {
         "multi-peer produced different outcome fingerprints; rerun with `cargo run -p ckb-dst -- {seed} 12 multi-peer relay`"
     );
     run_case("12", "multi-peer-hold", "relay");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("churn.trace");
+    let churn = run_case_with_trace(seed, "12", "multi-peer-churn", "relay", Some(&path));
+    assert_eq!(churn, run_case("12", "multi-peer-churn", "relay"));
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (before, offline) = trace.split_once("churn all sources disconnected").unwrap();
+    assert_eq!(before.matches("churn reconnected").count(), 4);
+    let (_, recovery) = offline.split_once("churn backup advanced").unwrap();
+    assert_eq!(recovery.matches("churn reconnected").count(), 1);
+    let (_, synced) = recovery.split_once("node=2 tip-synchronized").unwrap();
+    assert!(synced.contains("node=3 rpc=send_transaction dispatch"));
     run_case("3", "multi-peer-longer-chain", "sync");
     run_case("3", "multi-peer-discovery", "sync");
     run_case("12", "multi-peer-discovery", "relay");
