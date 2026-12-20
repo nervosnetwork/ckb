@@ -18,6 +18,8 @@ pub(super) enum Case {
         seed: u64,
         #[serde(default, skip_serializing_if = "is_default")]
         fork: bool,
+        #[serde(default, skip_serializing_if = "is_default")]
+        partition_secs: [u64; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule: Option<failover::Schedule>,
     },
@@ -68,8 +70,15 @@ impl Case {
             Self::Interrupted {
                 seed,
                 fork,
+                partition_secs,
                 schedule,
             } => {
+                assert!(
+                    partition_secs
+                        .iter()
+                        .all(|&secs| secs <= 1800 && (secs == 0 || *fork)),
+                    "partitions require fork mode and at most 1800 seconds per stage"
+                );
                 *schedule = Some(failover::Schedule::resolve(
                     schedule.take(),
                     *seed,
@@ -82,6 +91,15 @@ impl Case {
         }
         self
     }
+}
+
+#[test]
+#[should_panic(expected = "partitions require fork mode")]
+fn rejects_partition_without_fork() {
+    let case: Case =
+        serde_json::from_str(r#"{"scenario":"interrupted","seed":7,"partition_secs":[1,0]}"#)
+            .unwrap();
+    case.resolve();
 }
 
 fn default_node_count() -> usize {
@@ -160,6 +178,7 @@ struct Failure {
 pub(super) struct Recovery {
     pub(super) path: PathBuf,
     pub(super) resume: bool,
+    pub(super) partition_secs: [u64; 2],
 }
 
 #[test]
@@ -169,7 +188,12 @@ fn trace_worker() {
     };
     match serde_json::from_str::<Case>(&input).unwrap().resolve() {
         Case::LateBackup { seed } => failover::late_backup::run(seed),
-        Case::Interrupted { seed, schedule, .. } => {
+        Case::Interrupted {
+            seed,
+            schedule,
+            partition_secs,
+            ..
+        } => {
             let path = PathBuf::from(env::var_os("CKB_DST_RECOVERY_DB").unwrap());
             let resume = match env::var("CKB_DST_RECOVERY_PHASE").unwrap().as_str() {
                 "interrupt" => false,
@@ -181,7 +205,11 @@ fn trace_worker() {
                 seed,
                 RECOVERY_ROUNDS,
                 schedule.unwrap(),
-                Some(Recovery { path, resume }),
+                Some(Recovery {
+                    path,
+                    resume,
+                    partition_secs,
+                }),
             );
         }
         Case::Continuous {
@@ -414,7 +442,12 @@ fn observe(input: &Case) -> Observation {
                 check_continuous_milestones(&milestones, rounds_per_stage, false);
             } else {
                 check_continuous_milestones(&milestones, RECOVERY_ROUNDS, true);
-                if matches!(input, Case::Interrupted { fork: true, .. }) {
+                if let Case::Interrupted {
+                    fork: true,
+                    partition_secs,
+                    ..
+                } = input
+                {
                     let switches: Vec<_> = milestones
                         .iter()
                         .filter(|line| line.contains(" replaced="))
@@ -424,6 +457,11 @@ fn observe(input: &Case) -> Observation {
                         let round = phase * RECOVERY_ROUNDS + 2;
                         assert!(line.starts_with(&format!("verified round={round} ")));
                         assert!(line.contains("synced=3 delivered=[0, 1, 2]"));
+                        let duration = line
+                            .split_whitespace()
+                            .find_map(|f| f.strip_prefix("partition_secs="))
+                            .map_or(0, |secs| secs.parse::<u64>().unwrap());
+                        assert_eq!(duration, partition_secs[phase]);
                     }
                 }
             }
@@ -516,9 +554,11 @@ fn reductions(case: Case) -> Vec<Case> {
             seed,
             fork: true,
             ref schedule,
+            ..
         } => variants.push(Case::Interrupted {
             seed,
             fork: false,
+            partition_secs: [0; 2],
             schedule: schedule
                 .as_ref()
                 .map(failover::Schedule::without_fork_and_leaves),

@@ -1055,3 +1055,15 @@ contain a mixed `original.json` that the same `CKB_DST_CORPUS` command accepts.
 Worker journals include virtual times for diagnosis. They are excluded from
 the comparison. This is input replay with selected observations, not a replay
 of Tentacle frames, encryption randomness or background thread scheduling.
+
+### Replay a multi-node partition and fork switch
+
+```sh
+CKB_DST_TRACE_TIMEOUT_SECS=180 python3 dst/replay.py --trace sync/src/relayer/tests/fixtures/traces/partitioned-forks.json
+```
+
+This six-node recording isolates the follower from both upstream sources
+for 120 virtual seconds before the worker restart and 600 seconds after it.
+To record another pair of durations, use an interrupted input with
+`"fork":true` and `"partition_secs":[900,0]`. A zero disables that stage's
+partition. Each value is bounded to 0–1800 seconds.

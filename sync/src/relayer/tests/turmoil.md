@@ -672,3 +672,19 @@ The [late-backup corpus input](fixtures/traces/late-backup.json) runs this
 characterization twice in fresh processes under `make test-dst-p2p-traces`.
 It captures the current stall. If a production change enables earlier recovery,
 replace the stall expectation with a bounded progress assertion.
+
+### Upstream partitions during competing branches
+
+The six-node `interrupted` input accepts `"partition_secs":[120,600]`
+with `"fork":true`. The entries specify virtual seconds on either side of
+the process restart. Zero leaves the links intact. Each duration is capped
+at 1,800 seconds. The default is zero in both stages.
+
+Before each partition the prior Sync connection completes its FIN exchange.
+The follower cuts both upstream links, imports its competing child and checks
+that both dials fail at the start and end of the interval. The downstream
+links stay up. The harness checks the local tip is unchanged, repairs both
+links and verifies the switch to the longer branch, block delivery and
+Relay recovery. The verified checkpoint records the isolation duration.
+Only the active protocol steps are driven. This does not model OS-level TCP
+retransmission or every production timer during the isolated interval.

@@ -13,6 +13,7 @@ use fanout::{Delivery, Fanout};
 struct Round {
     index: usize,
     interrupt: bool,
+    partition_secs: u64,
     fork: bool,
     switch_source: bool,
     primary: usize,
@@ -224,12 +225,18 @@ async fn serve_rounds(
     let mut end = Endpoint::new(&node).await;
     let listener = TcpListener::bind("0.0.0.0:2345").await?;
     for round in rounds {
+        // Both sources can build their longer branch while the follower is isolated.
+        if round.partition_secs > 0 {
+            extend_to(&node, round.height).await;
+        }
         if source != round.primary && source != round.winner() {
             continue;
         }
         let (mut socket, _) = listener.accept().await?;
         let peer = round.peer(source);
-        extend_to(&node, round.height).await;
+        if round.partition_secs == 0 {
+            extend_to(&node, round.height).await;
+        }
         assert_eq!(
             node.sync.shared().active_chain().tip_header().hash(),
             round.tip
@@ -356,6 +363,34 @@ async fn install_short_branch(node: &Node) -> Byte32 {
     hash
 }
 
+// The follower and its downstream peers stay together. Only the upstream
+// links are partitioned. No TCP session is reused across a dropped segment.
+async fn isolated_branch(node: &Node, seconds: u64) -> std::io::Result<Byte32> {
+    if seconds == 0 {
+        return Ok(install_short_branch(node).await);
+    }
+    for source in HOSTS {
+        turmoil::partition("follower", source);
+    }
+    let local = install_short_branch(node).await;
+    for probe in 0..=1 {
+        if probe == 1 {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        for source in HOSTS {
+            let err = TcpStream::connect((source, 2345))
+                .await
+                .expect_err("upstream reachable during partition");
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        }
+        assert_eq!(node.sync.shared().active_chain().tip_header().hash(), local);
+    }
+    for source in HOSTS {
+        turmoil::repair("follower", source);
+    }
+    Ok(local)
+}
+
 async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> turmoil::Result {
     let shared = Arc::clone(node.sync.shared());
     let mut updates = shared
@@ -393,7 +428,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
                     .iter()
                     .any(|a| matches!(a, Delivery::Reannounce { reconnect: true }))
             );
-            Some(install_short_branch(&node).await)
+            Some(isolated_branch(&node, round.partition_secs).await?)
         } else {
             None
         };
@@ -422,7 +457,10 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
         let mut links = Vec::new();
         for source in [round.primary, 1 - round.primary] {
             let peer = round.peer(source);
-            let mut socket = TcpStream::connect((HOSTS[source], 2345)).await?;
+            let mut socket =
+                tokio::time::timeout(STALL_WINDOW, TcpStream::connect((HOSTS[source], 2345)))
+                    .await
+                    .expect("source did not accept connection")?;
             register_session(&node.context, &end.context, peer, "3");
             node.sync
                 .connected(Arc::clone(&node.context) as _, peer, "3")
@@ -529,7 +567,12 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
                 shared.shared().snapshot().get_block_hash(round.height - 1),
                 Some(new.clone())
             );
-            format!(" replaced={old}->{new}")
+            let isolation = if round.partition_secs > 0 {
+                format!(" partition_secs={}", round.partition_secs)
+            } else {
+                String::new()
+            };
+            format!(" replaced={old}->{new}{isolation}")
         } else {
             String::new()
         };
@@ -579,6 +622,15 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
                 matches!(action, Delivery::Reannounce { reconnect: true })
             );
         }
+        // Wait for the source to observe EOF before a partition can drop
+        // the final FIN. Turmoil does not retransmit it after repair.
+        socket.shutdown().await?;
+        assert_eq!(
+            tokio::time::timeout(STALL_WINDOW, socket.read(&mut [0]))
+                .await
+                .expect("source did not close the previous session")?,
+            0
+        );
         drop(socket);
         end.relay
             .disconnected(Arc::clone(&end.protocol), peer)
@@ -627,10 +679,15 @@ fn stage(
     rounds: Vec<Round>,
     start: Byte32,
 ) {
-    let mut sim = turmoil::Builder::new()
+    let isolated: u64 = rounds.iter().map(|r| r.partition_secs).sum();
+    let mut builder = turmoil::Builder::new();
+    if isolated > 0 {
+        builder.tick_duration(Duration::from_millis(10));
+    }
+    let mut sim = builder
         .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
-        .simulation_duration(Duration::from_secs(120))
+        .simulation_duration(Duration::from_secs(120 + isolated))
         .build();
     for (i, name) in HOSTS.into_iter().enumerate() {
         sim.client(
@@ -769,6 +826,11 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
                 index,
                 interrupt: interrupt && index == rounds_per_stage,
                 fork: action.fork,
+                partition_secs: if action.fork {
+                    recovery.as_ref().unwrap().partition_secs[phase]
+                } else {
+                    0
+                },
                 switch_source: action.switch_source,
                 height,
                 tip: shared.snapshot().tip_header().hash(),
@@ -803,6 +865,7 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
 #[test]
 fn restart_with_inflight_downloads() {
     trace_case::check(trace_case::Case::Interrupted {
+        partition_secs: [0; 2],
         schedule: None,
         seed: 7,
         fork: false,
@@ -812,6 +875,7 @@ fn restart_with_inflight_downloads() {
 #[test]
 fn fork_switch_with_relay_churn_and_restart() {
     trace_case::check(trace_case::Case::Interrupted {
+        partition_secs: [0; 2],
         schedule: None,
         seed: 7,
         fork: true,
