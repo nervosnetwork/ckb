@@ -1487,6 +1487,30 @@ impl SyncState {
         }
     }
 
+    pub(crate) fn remove_relay_peer(&self, peer: PeerIndex) {
+        let mut queue = self.unknown_tx_hashes.lock();
+        let affected: Vec<_> = queue
+            .iter()
+            .filter(|(_, priority)| priority.peers.contains(&peer))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+
+        for hash in affected {
+            let mut priority = queue.remove(&hash).expect("queued under the same lock");
+            if priority.requesting_peer() == Some(peer) {
+                // Cancel the request. A replacement owns it only after the next sweep.
+                priority.requested = false;
+                // Match the retry order used by next_request_peer on timeout.
+                priority.peers.swap_remove(0);
+            } else {
+                priority.peers.retain(|candidate| *candidate != peer);
+            }
+            if !priority.peers.is_empty() {
+                queue.push(hash, priority);
+            }
+        }
+    }
+
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();

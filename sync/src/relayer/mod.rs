@@ -957,6 +957,7 @@ impl CKBProtocolHandler for Relayer {
             "RelayProtocol.disconnected peer={}",
             peer_index
         );
+        self.shared.state().remove_relay_peer(peer_index);
         // Retains all keys in the rate limiter that were used recently enough.
         self.rate_limiter.retain_recent();
     }
