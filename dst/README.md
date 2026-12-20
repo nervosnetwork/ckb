@@ -1076,3 +1076,19 @@ for 120 virtual seconds before the worker restart and 600 seconds after it.
 To record another pair of durations, use an interrupted input with
 `"fork":true` and `"partition_secs":[900,0]`. A zero disables that stage's
 partition. Each value is bounded to 0–1800 seconds.
+
+### Compare the same recordings on different hosts
+
+The Ubuntu simulation job and the macOS replay job read the same trace
+directory. Each runner compares two independent executions against each
+recording's saved checkpoints. The corpus includes a macOS recording
+(`partitioned-forks.json`, 120 and 600 seconds) and a Debian recording
+(`partition-before-restart.json`, 900 and 0 seconds). Run the same check
+from the repository root on another host with the same checkout.
+
+```sh
+CKB_DST_TRACE_TIMEOUT_SECS=180 python3 dst/replay.py --trace sync/src/relayer/tests/fixtures/traces
+```
+
+Preserve the original recording when investigating a mismatch. Regenerating
+it separately on each runner would discard the shared expected results.

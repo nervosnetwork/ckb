@@ -52,7 +52,9 @@ jobs:
           fi
           make test-dst-p2p-replay
       - name: Check protocol behavior and compare seeded traces
-        run: make test-dst-p2p-fast test-dst-p2p-traces
+        run: |
+          make test-dst-p2p-fast
+          CKB_DST_TRACE_TIMEOUT_SECS=180 make test-dst-p2p-traces
       - name: Check default Sync and Relay schedules
         run: make test-dst-p2p-explore
       - name: Check Tentacle and real services
@@ -74,6 +76,30 @@ jobs:
           path: target/dst-failures/
           retention-days: 14
 
+  # The Ubuntu simulation job already checks the same corpus via
+  # test-dst-p2p-traces. Both runners compare against checked-in checkpoints.
+  macos-replay:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CKB_DST_TRACE_TIMEOUT_SECS: '180'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Replay the shared protocol corpus on macOS
+        run: |
+          mkdir -p "$CKB_DST_FAILURE_DIR"
+          git rev-parse HEAD > "$CKB_DST_FAILURE_DIR/revision.txt"
+          rustc -Vv >> "$CKB_DST_FAILURE_DIR/revision.txt"
+          python3 dst/replay.py --trace sync/src/relayer/tests/fixtures/traces
+      - name: Preserve failed macOS replays
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: p2p-dst-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/dst-failures/
+          retention-days: 14
 
   sweep:
     if: github.event_name != 'pull_request'
