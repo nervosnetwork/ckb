@@ -22,6 +22,37 @@ pub(super) struct Action {
     pub(super) fork: bool,
 }
 
+impl Action {
+    fn clear_noise(&mut self) {
+        self.delay_ms = 0;
+        self.duplicate = false;
+        self.reverse = false;
+        for delivery in &mut self.downstream {
+            if let Delivery::Deliver {
+                delay_ms,
+                duplicate,
+            } = delivery
+            {
+                *delay_ms = 0;
+                *duplicate = false;
+            }
+        }
+    }
+
+    fn clear_loss(&mut self) {
+        if !self.fork {
+            for delivery in &mut self.downstream {
+                if !matches!(delivery, Delivery::Deliver { .. }) {
+                    *delivery = Delivery::Deliver {
+                        delay_ms: 0,
+                        duplicate: false,
+                    };
+                }
+            }
+        }
+    }
+}
+
 impl Schedule {
     pub(in crate::relayer::tests::turmoil) fn resolve(
         saved: Option<Self>,
@@ -83,6 +114,37 @@ impl Schedule {
             action.switch_source = false;
         }
         reduced
+    }
+
+    // Remove independent classes of faults first, then try individual rounds.
+    // A fork checkpoint always includes a reconnect and must keep that stimulus.
+    pub(in crate::relayer::tests::turmoil) fn simpler(&self) -> Vec<Self> {
+        let mut variants = Vec::new();
+        let mut try_edit = |edit: fn(&mut Action)| {
+            let mut plan = self.clone();
+            for action in &mut plan.rounds {
+                edit(action);
+            }
+            if plan != *self {
+                variants.push(plan);
+            }
+        };
+        try_edit(Action::clear_noise);
+        try_edit(|a| a.failover = false);
+        try_edit(|a| a.switch_source = false);
+        try_edit(Action::clear_loss);
+        for i in 0..self.rounds.len() {
+            let mut plan = self.clone();
+            let action = &mut plan.rounds[i];
+            action.clear_noise();
+            action.clear_loss();
+            action.failover = false;
+            action.switch_source = false;
+            if plan != *self && !variants.contains(&plan) {
+                variants.push(plan);
+            }
+        }
+        variants
     }
 
     pub(in crate::relayer::tests::turmoil) fn shortened(&self, n: usize) -> Self {

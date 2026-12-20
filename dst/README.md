@@ -184,10 +184,19 @@ python3 dst/replay.py --reproduce-trace reduced.json
 ```
 
 Reproduction requires both ordered observations, including timestamps.
-For repeatable panics, the reducer removes one optional input at a time or
-tries fewer reconnects. The panic text and protocol checkpoints must match.
+For repeatable panics, the reducer tries smaller fault sets or fewer
+reconnects. The panic text and protocol checkpoints must match.
 Virtual times and optional fault markers can change. The reducer reruns the
 final case twice before saving. It does not search every possible delay.
+
+For `interrupted` failures it also tries removing either partition, reducing
+a partition to one second, removing the fork and leaves together, simplifying
+delays, ordering and duplicates, and dropping optional failovers and losses.
+It tries whole groups and individual rounds. The restart boundary and round
+order stay fixed. The comparison retains work identifiers, observed request
+owners, deliveries, session IDs, reopened tips and pool counts. A different
+owner with identical panic text is rejected. This greedy reduction need not
+find the smallest possible case.
 
 After a fix, promote the input into the checked-in trace directory. Promotion
 requires two matching successful runs and refuses to overwrite a file.

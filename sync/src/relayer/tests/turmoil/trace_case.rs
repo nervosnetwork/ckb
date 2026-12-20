@@ -545,25 +545,50 @@ fn reproduce(failure: &Failure) {
     );
 }
 
-// Try removing one optional input at a time. The seed and scenario stay fixed.
+// Try smaller fault sets without changing the seed or scenario.
 fn reductions(case: Case) -> Vec<Case> {
     let mut variants = Vec::new();
     match case {
         Case::LateBackup { .. } => {}
         Case::Interrupted {
             seed,
-            fork: true,
+            fork,
+            partition_secs,
             ref schedule,
-            ..
-        } => variants.push(Case::Interrupted {
-            seed,
-            fork: false,
-            partition_secs: [0; 2],
-            schedule: schedule
-                .as_ref()
-                .map(failover::Schedule::without_fork_and_leaves),
-        }),
-        Case::Interrupted { fork: false, .. } => {}
+        } => {
+            if fork {
+                variants.push(Case::Interrupted {
+                    seed,
+                    fork: false,
+                    partition_secs: [0; 2],
+                    schedule: schedule
+                        .as_ref()
+                        .map(failover::Schedule::without_fork_and_leaves),
+                });
+            }
+            for phase in 0..2 {
+                let mut shorter = partition_secs;
+                for seconds in [0, 1] {
+                    if seconds < partition_secs[phase] {
+                        shorter[phase] = seconds;
+                        variants.push(Case::Interrupted {
+                            seed,
+                            fork,
+                            partition_secs: shorter,
+                            schedule: schedule.clone(),
+                        });
+                    }
+                }
+            }
+            if let Some(plan) = schedule {
+                variants.extend(plan.simpler().into_iter().map(|s| Case::Interrupted {
+                    seed,
+                    fork,
+                    partition_secs,
+                    schedule: Some(s),
+                }));
+            }
+        }
         Case::Continuous {
             seed,
             rounds_per_stage,
@@ -619,7 +644,7 @@ fn reductions(case: Case) -> Vec<Case> {
 }
 
 // Only optional stimuli and timestamps can change. Preserve protocol observations.
-fn checkpoints(o: &Observation) -> Vec<&str> {
+fn checkpoints(o: &Observation) -> Vec<String> {
     o.journal
         .lines()
         .map(|line| {
@@ -636,6 +661,29 @@ fn checkpoints(o: &Observation) -> Vec<&str> {
                         | "Sync disconnected first"
                         | "dropped B announcement"
                 )
+        })
+        .map(|event| {
+            // Round plans are inputs. Keep the identity of the work and all
+            // observed owners, deliveries, sessions, replacements and pool sizes.
+            if event.starts_with("round=") {
+                event
+                    .split_whitespace()
+                    .filter(|field| {
+                        ["round=", "source=", "tip=", "tx=", "fork="]
+                            .iter()
+                            .any(|key| field.starts_with(key))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else if event.starts_with("verified round=") {
+                event
+                    .split_whitespace()
+                    .filter(|field| !field.starts_with("partition_secs="))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                event.to_owned()
+            }
         })
         .collect()
 }
@@ -873,4 +921,52 @@ fn seeded_protocol_soak() {
             }
         });
     }
+}
+
+#[test]
+fn interrupted_reduction_preserves_the_failing_recovery() {
+    let original = Case::Interrupted {
+        seed: 7,
+        fork: true,
+        partition_secs: [120, 600],
+        schedule: None,
+    }
+    .resolve();
+    // A one-second partition gives the same panic on a different session.
+    // Removing the second partition altogether makes the failure disappear.
+    let evaluate = |case: Case| {
+        let Case::Interrupted {
+            partition_secs: [first, second],
+            ref schedule,
+            ..
+        } = case
+        else {
+            unreachable!()
+        };
+        let delay = serde_json::to_value(schedule).unwrap()["rounds"][0]["delay_ms"]
+            .as_u64()
+            .unwrap();
+        let owner = if second == 1 { "A" } else { "B" };
+        let observe = || Observation {
+            journal: format!(
+                "round=2 source=0 delay={delay} tip=X tx=Y\nverified round=2 owner={owner} partition_secs={first} pool=3\ninterrupted round=4 tip=X\nreopened X"
+            ),
+            panic: (second > 0).then(|| "recovery stalled".into()),
+        };
+        Failure {
+            case,
+            attempts: [observe(), observe()],
+        }
+    };
+    let reduced = reduce(evaluate(original), evaluate);
+    let Case::Interrupted {
+        partition_secs,
+        schedule: Some(plan),
+        ..
+    } = reduced.case
+    else {
+        unreachable!()
+    };
+    assert_eq!(partition_secs, [0, 600]);
+    assert!(plan.simpler().is_empty());
 }
