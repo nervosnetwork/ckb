@@ -687,6 +687,10 @@ impl Relayer {
                         self.shared.state().remove_from_known_txs(&tx_hash);
                     }
                     TxVerificationResult::UnknownParents { peer, parents } => {
+                        // Verification can finish after this peer's Relay session closes.
+                        if !connected_peers.contains(&peer) {
+                            continue;
+                        }
                         let tx_hashes: Vec<_> = {
                             let mut tx_filter = self.shared.state().tx_filter();
                             tx_filter.remove_expired();

@@ -71,3 +71,62 @@ fn relay_disconnect_releases_inflight_transactions() {
     assert_eq!(fresh.requesting_peer(), None);
     assert!(fresh.next_request_at() <= Instant::now());
 }
+
+#[test]
+fn delayed_unknown_parents_after_disconnect() {
+    use super::{Relayer, SyncShared, TxVerificationResult};
+    use ckb_network::{CKBProtocolContext, CKBProtocolHandler, PeerIndex, SupportProtocols};
+    use ckb_types::{packed::Byte32, prelude::*};
+    use std::sync::Arc;
+
+    let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db().build().unwrap();
+    let sender = pack.take_tx_pool_builder().tx_relay_sender();
+    let shared = Arc::new(SyncShared::new(
+        shared,
+        Default::default(),
+        pack.take_relay_tx_receiver(),
+    ));
+    let mut relay = Relayer::new(ckb_chain::ChainController::faux(), Arc::clone(&shared));
+    let [gone, live] = [1, 2].map(PeerIndex::from);
+    let mut context = helper::MockProtocolContext::new(SupportProtocols::RelayV3);
+    context.full_relay_peers.push(live);
+    let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::new(context);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let stale_parent = Byte32::zero();
+    let live_parent = Byte32::from_slice(&[1; 32]).unwrap();
+    rt.block_on(async {
+        relay.connected(Arc::clone(&nc), gone, "3").await;
+        relay.connected(Arc::clone(&nc), live, "3").await;
+        relay.disconnected(Arc::clone(&nc), gone).await;
+        for (peer, parent) in [(gone, stale_parent.clone()), (live, live_parent.clone())] {
+            sender
+                .send(TxVerificationResult::UnknownParents {
+                    peer,
+                    parents: [parent].into(),
+                })
+                .unwrap();
+        }
+        relay.send_bulk_of_tx_hashes(&nc).await;
+    });
+    let state = shared.state();
+    assert!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&stale_parent)
+            .is_none()
+    );
+    assert!(
+        state
+            .add_ask_for_txs(live, vec![stale_parent.clone()])
+            .is_ok()
+    );
+    let mut requests = state.pop_ask_for_txs();
+    let mut expected = vec![stale_parent, live_parent];
+    expected.sort();
+    let mut actual = requests.remove(&live).unwrap();
+    actual.sort();
+    assert_eq!(actual, expected);
+    assert!(requests.is_empty());
+}
