@@ -43,8 +43,10 @@ def main():
                       help="compare two fresh runs of a protocol trace case")
     mode.add_argument("--reproduce-trace", action="store_true",
                       help="verify both observations from a protocol trace failure")
+    mode.add_argument("--promote-trace", type=Path, metavar="OUTPUT.json",
+                      help="export a trace failure after two successful replay runs")
     mode.add_argument("--minimize-trace", type=Path, metavar="OUTPUT.json",
-                      help="reduce optional failover inputs while preserving a panic")
+                      help="reduce optional trace inputs while preserving a panic")
     mode.add_argument("--runner", action="store_true",
                       help="rerun a standalone runner case and its original checks")
     mode.add_argument("--minimize-runner", type=Path, metavar="OUTPUT",
@@ -70,14 +72,18 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        if args.trace or args.reproduce_trace or args.minimize_trace:
-            if not path.is_file():
+        if args.trace or args.reproduce_trace or args.minimize_trace or args.promote_trace:
+            if not path.is_file() and not (args.trace and path.is_dir()):
                 parser.error("expected a trace JSON file")
             settings = {"CKB_DST_TRACE_INPUT": str(path)}
-            if args.minimize_trace:
-                if args.minimize_trace.exists():
+            output = args.minimize_trace or args.promote_trace
+            if output:
+                if output.exists():
                     parser.error("output already exists")
-                settings["CKB_DST_TRACE_MINIMIZE"] = str(args.minimize_trace.absolute())
+                if args.promote_trace and output.suffix != ".json":
+                    parser.error("corpus cases must use a .json extension")
+                key = "CKB_DST_TRACE_PROMOTE" if args.promote_trace else "CKB_DST_TRACE_MINIMIZE"
+                settings[key] = str(output.absolute())
             elif args.reproduce_trace:
                 settings["CKB_DST_TRACE_REPRODUCE"] = "1"
             invoke("trace_case::replay_saved_trace", **settings)

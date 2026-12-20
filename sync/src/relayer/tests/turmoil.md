@@ -143,6 +143,14 @@ Both connection states run twice in fresh workers. Each run records virtual
 time, queue length and sorted peer/hash pairs at four request ticks, followed
 by the empty queue checkpoint. Sorting ignores iteration order within a batch.
 
+The trace corpus also cycles fresh session IDs while the result waits.
+These are modeled Sync and Relay callbacks with no identity handshake.
+The pressure variant preloads B through `add_ask_for_txs` and observes queue
+length reach the single-peer limit after Relay consumes the result. It marks
+the filler hashes known before the next request tick to keep the three
+original requests observable. The test measures occupancy at the callback
+boundary, not sustained throughput.
+
 The current branch selects A for the third hash and as a fallback for both
 of B's hashes after timeout, even when A has disconnected. B's pending request
 keeps its owner and deadline. These assertions document the current behavior
@@ -423,7 +431,10 @@ after A disconnects or a retry after the old deadline. The transaction is
 synthetic and the pool is closed, so the final marker only checks Relay
 bookkeeping. The two-node tests below cover pool verification. Seeds 7 and
 19 each run twice in fresh processes under `make test-dst-p2p-traces`.
-Seed 19 delays B's announcement by 100 virtual milliseconds. See the
+Seed 19 delays B's announcement by 100 virtual milliseconds. The randomized
+variant also varies disconnect callback order and can drop B's first
+announcement or deliver duplicates. The scripted backup sends a second
+frame whenever the generator drops the first. See the
 [trace replay commands](../../../../dst/README.md#compare-protocol-traces-across-processes)
 for reproducing and reducing a failure.
 

@@ -161,14 +161,21 @@ python3 dst/replay.py --trace failover.json
 python3 dst/replay.py --trace parents.json
 ```
 
-Each command compares two fresh workers. The failover case always loses
-the first request to A and disconnects A. Set `delay_ms` to 0–250 to delay
-delivery of B's announcement. Set `drop_backup` to true as a negative control
-that removes the only remaining announcement. The recovery assertion should
-fail. A worker panic or a difference between observations saves both journals
-and the scenario in `p2p-trace-*/failure.json` under `CKB_DST_FAILURE_DIR`
-(defaults to the system temporary directory). A watchdog timeout retains the
-worker journal and stops the run.
+Each command compares two fresh workers. The failover case loses the first
+request to A and disconnects A. Set `sync_first` to run the Sync disconnect
+callback before Relay. Set `delay_ms` to 0–250 to delay B's first announcement.
+`drop_backup` discards that announcement. With `repeat_backup`, B sends a
+second copy on the same connection. Dropping the only copy is a negative
+control that should fail recovery.
+
+For `unknown-parents`, `reconnects` adds up to eight transient sessions after
+A disconnects. Set `pressure` to fill B's queue to one below its limit before
+Relay consumes the result. All new flags default to false and counts to zero.
+
+A worker panic or different observations save both journals in
+`p2p-trace-*/failure.json` and the resolved input in the adjacent `case.json`
+under `CKB_DST_FAILURE_DIR` (default system temporary directory). A watchdog
+timeout retains the journal and stops the run.
 
 ```sh
 python3 dst/replay.py --reproduce-trace path/to/failure.json
@@ -176,15 +183,28 @@ python3 dst/replay.py --minimize-trace reduced.json path/to/failure.json
 python3 dst/replay.py --reproduce-trace reduced.json
 ```
 
-Reproduction requires the same two ordered observations, including timestamps.
-Reduction accepts only repeatable failover panics. It tries removing the delay
-and backup loss individually, preserving the panic text and ordered events
-while allowing virtual timestamps to shift. It rechecks both observations
-exactly before writing the result. The seed and primary disconnect stay fixed.
+Reproduction requires both ordered observations, including timestamps.
+For repeatable panics, the reducer removes one optional input at a time or
+tries fewer reconnects. The panic text and protocol checkpoints must match.
+Virtual times and optional fault markers can change. The reducer reruns the
+final case twice before saving. It does not search every possible delay.
 
-Run `make test-dst-p2p-trace-load` to start four cases concurrently and
-compare eight fresh processes per case against each case's first journal.
-The separate same-process soak checks resource growth over longer runs.
+After a fix, promote the input into the checked-in trace directory. Promotion
+requires two matching successful runs and refuses to overwrite a file.
+`make test-dst-p2p-traces` runs these JSON files in filename order.
+
+```sh
+corpus=sync/src/relayer/tests/fixtures/traces
+python3 dst/replay.py --promote-trace "$corpus/recovery.json" reduced.json
+python3 dst/replay.py --trace "$corpus"
+```
+
+Run `make test-dst-p2p-trace-load` to compare eight fresh processes for each
+of four concurrent fixed cases. Run `make test-dst-p2p-trace-soak` to explore
+16 consecutive seeds starting at 7. Each round runs failover and delayed
+pool callbacks concurrently in separate simulations, twice per case.
+Override `CKB_DST_TRACE_FIRST` and `CKB_DST_TRACE_ROUNDS` (1–1024) for a
+different sweep. The separate same-process soak checks resource growth.
 
 ### Recording environment
 

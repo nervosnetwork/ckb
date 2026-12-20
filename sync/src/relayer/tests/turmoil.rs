@@ -861,7 +861,7 @@ fn relay_consumes_unknown_parents_after_disconnect() {
     }
 }
 
-fn check_delayed_unknown_parents(seed: u64, disconnect: bool) {
+fn check_delayed_unknown_parents(seed: u64, disconnect: bool, reconnects: u8, pressure: bool) {
     progress(|| format!("seed={seed} UnknownParents disconnect={disconnect}"));
     use crate::relayer::TX_HASHES_TOKEN;
     use ckb_tx_pool::service::TxVerificationResult;
@@ -1007,9 +1007,46 @@ fn check_delayed_unknown_parents(seed: u64, disconnect: bool) {
             sync.disconnected(Arc::clone(&sync_context) as _, a).await;
             assert_eq!(context.full_relay_connected_peers(), [b]);
         }
+        for index in 0..reconnects {
+            let peer = PeerIndex::from(3 + usize::from(index));
+            register_session(&sync_context, &context, peer, "3");
+            sync.connected(Arc::clone(&sync_context) as _, peer, "3")
+                .await;
+            relay.connected(Arc::clone(&protocol), peer, "3").await;
+            assert!(context.full_relay_connected_peers().contains(&peer));
+            tokio::time::sleep(tick).await;
+            unregister_session(&sync_context, &context, peer);
+            relay.disconnected(Arc::clone(&protocol), peer).await;
+            sync.disconnected(Arc::clone(&sync_context) as _, peer)
+                .await;
+            assert_eq!(context.full_relay_connected_peers(), [b]);
+            assert_eq!(state.peers().state.len(), 1);
+            progress(|| format!("{} churn {peer:?}", replay_now_ns()));
+        }
         assert_eq!(state.unknown_tx_hashes().len(), 2);
+        // Leave B one registration below its limit when the delayed result arrives.
+        let mut filler = Vec::new();
+        if pressure {
+            let limit = ckb_constant::sync::MAX_UNKNOWN_TX_HASHES_SIZE_PER_PEER;
+            for i in 0..limit - 3 {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                filler.push(Byte32::from_slice(&bytes).unwrap());
+            }
+            assert!(state.add_ask_for_txs(b, filler.clone()).is_ok());
+            assert_eq!(state.unknown_tx_hashes().len(), limit - 1);
+        }
         tokio::time::sleep(tick * 2).await;
         relay.notify(Arc::clone(&protocol), TX_HASHES_TOKEN).await;
+        if pressure {
+            let size = state.unknown_tx_hashes().len();
+            progress(|| format!("{} pressure queue={size}", replay_now_ns()));
+            assert_eq!(
+                size,
+                ckb_constant::sync::MAX_UNKNOWN_TX_HASHES_SIZE_PER_PEER
+            );
+            state.mark_as_known_txs(filler.into_iter());
+        }
         {
             let queue = state.unknown_tx_hashes();
             assert_eq!(queue.len(), 3);

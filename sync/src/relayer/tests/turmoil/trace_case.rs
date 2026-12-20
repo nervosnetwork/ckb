@@ -1,7 +1,12 @@
 //! Replay protocol milestones in fresh processes, including failed runs.
 use super::{check_delayed_unknown_parents, failover, watchdog};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "scenario", rename_all = "kebab-case", deny_unknown_fields)]
@@ -10,11 +15,43 @@ pub(super) enum Case {
         seed: u64,
         delay_ms: u64,
         drop_backup: bool,
+        #[serde(default, skip_serializing_if = "is_default")]
+        repeat_backup: bool,
+        #[serde(default, skip_serializing_if = "is_default")]
+        sync_first: bool,
     },
     UnknownParents {
         seed: u64,
         disconnect: bool,
+        #[serde(default, skip_serializing_if = "is_default")]
+        pressure: bool,
+        #[serde(default, skip_serializing_if = "is_default")]
+        reconnects: u8,
     },
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn generate(seed: u64) -> [Case; 2] {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let drop_backup = rng.gen_bool(0.5);
+    [
+        Case::Failover {
+            seed,
+            delay_ms: rng.gen_range(0..=250),
+            drop_backup,
+            repeat_backup: drop_backup || rng.gen_bool(0.5),
+            sync_first: rng.gen_bool(0.5),
+        },
+        Case::UnknownParents {
+            seed,
+            disconnect: true,
+            reconnects: rng.gen_range(0..=5),
+            pressure: rng.gen_bool(0.5),
+        },
+    ]
 }
 
 pub(super) const FAILOVER: [Case; 2] = [
@@ -22,21 +59,29 @@ pub(super) const FAILOVER: [Case; 2] = [
         seed: 7,
         delay_ms: 0,
         drop_backup: false,
+        repeat_backup: false,
+        sync_first: false,
     },
     Case::Failover {
         seed: 19,
         delay_ms: 100,
         drop_backup: false,
+        repeat_backup: false,
+        sync_first: false,
     },
 ];
 pub(super) const UNKNOWN_PARENTS: [Case; 2] = [
     Case::UnknownParents {
         seed: 7,
         disconnect: false,
+        pressure: false,
+        reconnects: 0,
     },
     Case::UnknownParents {
         seed: 7,
         disconnect: true,
+        pressure: false,
+        reconnects: 0,
     },
 ];
 
@@ -64,10 +109,15 @@ fn trace_worker() {
             seed,
             delay_ms,
             drop_backup,
-        } => failover::joint_worker(seed, delay_ms, drop_backup),
-        Case::UnknownParents { seed, disconnect } => {
-            check_delayed_unknown_parents(seed, disconnect)
-        }
+            sync_first,
+            repeat_backup,
+        } => failover::joint_worker(seed, delay_ms, drop_backup, sync_first, repeat_backup),
+        Case::UnknownParents {
+            seed,
+            disconnect,
+            reconnects,
+            pressure,
+        } => check_delayed_unknown_parents(seed, disconnect, reconnects, pressure),
     }
 }
 
@@ -86,16 +136,24 @@ fn observe(case: Case) -> Observation {
                 ],
             )
         }
-        Case::UnknownParents { seed, .. } => (
+        Case::UnknownParents {
             seed,
-            &[
-                "queue=1 requests=",
-                "queue=3 requests=",
-                "queue=2 requests=",
-                "queue=0 requests=",
-                "queue drained",
-            ],
-        ),
+            disconnect,
+            reconnects,
+            ..
+        } => {
+            assert!(reconnects <= 8 && (disconnect || reconnects == 0));
+            (
+                seed,
+                &[
+                    "queue=1 requests=",
+                    "queue=3 requests=",
+                    "queue=2 requests=",
+                    "queue=0 requests=",
+                    "queue drained",
+                ],
+            )
+        }
     };
     let (output, journal) = watchdog::run(
         "relayer::tests::turmoil::trace_case::trace_worker",
@@ -164,18 +222,23 @@ fn check_pair(result: Failure) -> Observation {
             .keep()
             .join("failure.json");
         fs::write(&path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        write_new(&path.with_file_name("case.json"), &result.case);
         panic!("trace failure saved to {}: {a:?} vs {b:?}", path.display());
     }
     let [first, _] = result.attempts;
     first
 }
 
-fn reproduce(failure: &Failure) {
+fn require_failure(failure: &Failure) {
     let [a, b] = &failure.attempts;
     assert!(
         a.panic.is_some() || a != b,
         "input describes a successful run"
     );
+}
+
+fn reproduce(failure: &Failure) {
+    require_failure(failure);
     assert_eq!(
         run(failure.case).attempts,
         failure.attempts,
@@ -183,52 +246,199 @@ fn reproduce(failure: &Failure) {
     );
 }
 
-fn minimize(mut failure: Failure) -> Failure {
-    reproduce(&failure);
-    let [a, b] = &failure.attempts;
-    assert!(a == b && a.panic.is_some(), "requires a repeatable panic");
-    // Delay changes virtual timestamps. Keep the complete ordered event sequence.
-    let events = |o: &Observation| {
-        o.journal
-            .lines()
-            .map(|line| {
-                line.split_once(' ')
-                    .map_or(line, |(_, event)| event)
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-    };
-    let original = events(a);
-    for remove_delay in [true, false] {
-        let mut case = failure.case;
-        let Case::Failover {
+// Try removing one optional input at a time. The seed and scenario stay fixed.
+fn reductions(case: Case) -> Vec<Case> {
+    let mut variants = Vec::new();
+    match case {
+        Case::Failover {
+            seed,
             delay_ms,
             drop_backup,
-            ..
-        } = &mut case
-        else {
-            panic!("requires failover")
-        };
-        if remove_delay {
-            *delay_ms = 0;
-        } else {
-            *drop_backup = false;
+            repeat_backup,
+            sync_first,
+        } => {
+            let make = |delay_ms, drop_backup, repeat_backup, sync_first| Case::Failover {
+                seed,
+                delay_ms,
+                drop_backup,
+                repeat_backup,
+                sync_first,
+            };
+            variants.extend([
+                make(0, drop_backup, repeat_backup, sync_first),
+                make(delay_ms, drop_backup, repeat_backup, false),
+                make(delay_ms, false, repeat_backup, sync_first),
+                make(delay_ms, drop_backup, false, sync_first),
+            ]);
         }
-        if case == failure.case {
-            continue;
-        }
-        let next = run(case);
-        if next
-            .attempts
-            .iter()
-            .all(|o| o.panic == failure.attempts[0].panic && events(o) == original)
-            && next.attempts[0] == next.attempts[1]
-        {
-            failure = next;
+        Case::UnknownParents {
+            seed,
+            disconnect,
+            reconnects,
+            pressure,
+        } => {
+            let make = |reconnects, pressure| Case::UnknownParents {
+                seed,
+                disconnect,
+                reconnects,
+                pressure,
+            };
+            variants.push(make(reconnects, false));
+            variants.extend((0..reconnects).map(|n| make(n, pressure)));
         }
     }
+    variants.retain(|other| *other != case);
+    variants
+}
+
+// Only optional stimuli and timestamps can change. Preserve protocol observations.
+fn checkpoints(o: &Observation) -> Vec<&str> {
+    o.journal
+        .lines()
+        .map(|line| {
+            line.split_once(' ')
+                .filter(|(time, _)| time.parse::<u64>().is_ok())
+                .map_or(line, |(_, event)| event)
+        })
+        .filter(|event| {
+            !event.starts_with("churn ")
+                && !event.starts_with("pressure queue=")
+                && !matches!(
+                    *event,
+                    "B repeated announcement"
+                        | "Sync disconnected first"
+                        | "dropped B announcement"
+                )
+        })
+        .collect()
+}
+
+fn minimize(failure: Failure) -> Failure {
     reproduce(&failure);
+    let reduced = reduce(failure, run);
+    reproduce(&reduced);
+    reduced
+}
+
+fn reduce(mut failure: Failure, evaluate: impl Fn(Case) -> Failure) -> Failure {
+    let [a, b] = &failure.attempts;
+    assert!(a == b && a.panic.is_some(), "requires a repeatable panic");
+    loop {
+        let original = &failure.attempts[0];
+        let Some(next) = reductions(failure.case)
+            .into_iter()
+            .map(&evaluate)
+            .find(|candidate| {
+                let [first, second] = &candidate.attempts;
+                first == second
+                    && first.panic == original.panic
+                    && checkpoints(first) == checkpoints(original)
+            })
+        else {
+            break;
+        };
+        failure = next;
+    }
     failure
+}
+
+#[test]
+fn reduction_preserves_the_failed_request_and_connection_state() {
+    let case = |reconnects, pressure| Case::UnknownParents {
+        seed: 7,
+        disconnect: true,
+        pressure,
+        reconnects,
+    };
+    // Model a failure requiring two reconnects. Fewer sessions produce the
+    // same panic text at a different request checkpoint.
+    let evaluate = |case| {
+        let Case::UnknownParents {
+            reconnects,
+            pressure,
+            ..
+        } = case
+        else {
+            unreachable!()
+        };
+        let observation = || {
+            let mut journal = String::from("seed=7 UnknownParents disconnect=true\n");
+            for i in 0..reconnects {
+                journal.push_str(&format!("{i} churn {i}\n"));
+            }
+            if pressure {
+                journal.push_str("8 pressure queue=32767\n");
+            }
+            let target = if reconnects >= 2 { "A" } else { "B" };
+            journal.push_str(&format!("{} requests={target}", 10 + reconnects));
+            Observation {
+                journal,
+                panic: Some("request failed".into()),
+            }
+        };
+        Failure {
+            case,
+            attempts: [observation(), observation()],
+        }
+    };
+    assert_eq!(
+        reduce(evaluate(case(5, true)), evaluate).case,
+        case(2, false)
+    );
+}
+
+#[test]
+fn generated_schedules_round_trip_and_keep_a_backup_announcement() {
+    for seed in 0..64 {
+        for case in generate(seed) {
+            let saved = serde_json::to_vec(&case).unwrap();
+            assert_eq!(serde_json::from_slice::<Case>(&saved).unwrap(), case);
+            if let Case::Failover {
+                drop_backup,
+                repeat_backup,
+                ..
+            } = case
+            {
+                assert!(!drop_backup || repeat_backup);
+            }
+        }
+    }
+}
+
+fn write_new(path: &Path, value: &impl Serialize) {
+    fs::File::create_new(path)
+        .unwrap()
+        .write_all(&serde_json::to_vec_pretty(value).unwrap())
+        .unwrap();
+}
+
+fn replay_cases(path: &Path) {
+    if path.is_file() {
+        let case = serde_json::from_slice(&fs::read(path).unwrap())
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        check(case);
+        return;
+    }
+    let mut files: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "empty trace corpus");
+    for file in files {
+        assert!(file.is_file());
+        replay_cases(&file);
+    }
+}
+
+#[test]
+fn regression_traces() {
+    replay_cases(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/relayer/tests/fixtures/traces")
+            .as_path(),
+    );
 }
 
 #[test]
@@ -236,18 +446,19 @@ fn replay_saved_trace() {
     let Some(path) = env::var_os("CKB_DST_TRACE_INPUT") else {
         return;
     };
-    let data = fs::read(path).unwrap();
+    let path = Path::new(&path);
+    let failure = || serde_json::from_slice::<Failure>(&fs::read(path).unwrap()).unwrap();
     if let Some(out) = env::var_os("CKB_DST_TRACE_MINIMIZE") {
-        let result = minimize(serde_json::from_slice(&data).unwrap());
-        use std::io::Write;
-        fs::File::create_new(out)
-            .unwrap()
-            .write_all(&serde_json::to_vec_pretty(&result).unwrap())
-            .unwrap();
+        write_new(Path::new(&out), &minimize(failure()));
+    } else if let Some(out) = env::var_os("CKB_DST_TRACE_PROMOTE") {
+        let old = failure();
+        require_failure(&old);
+        check(old.case);
+        write_new(Path::new(&out), &old.case);
     } else if env::var_os("CKB_DST_TRACE_REPRODUCE").is_some() {
-        reproduce(&serde_json::from_slice(&data).unwrap());
+        reproduce(&failure());
     } else {
-        check(serde_json::from_slice(&data).unwrap());
+        replay_cases(path);
     }
 }
 
@@ -272,4 +483,22 @@ fn protocol_traces_under_load() {
             });
         }
     });
+}
+
+#[test]
+#[ignore = "repeat seeded protocol scenarios in fresh workers"]
+fn seeded_protocol_soak() {
+    let rounds = env::var("CKB_DST_TRACE_ROUNDS").map_or(16, |value| value.parse::<u64>().unwrap());
+    assert!((1..=1024).contains(&rounds));
+    let first = env::var("CKB_DST_TRACE_FIRST").map_or(7, |value| value.parse::<u64>().unwrap());
+    let last = first.checked_add(rounds - 1).expect("trace seed overflow");
+    for seed in first..=last {
+        let cases = generate(seed);
+        eprintln!("trace round {seed} {cases:?}");
+        std::thread::scope(|workers| {
+            for case in cases {
+                workers.spawn(move || check(case));
+            }
+        });
+    }
 }

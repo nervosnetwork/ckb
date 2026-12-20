@@ -36,9 +36,14 @@ class ReplayCommandTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "case.json"
             path.write_text(json.dumps(dict(scenario="failover", seed=7,
-                                            delay_ms=100, drop_backup=True)))
+                                            delay_ms=100, drop_backup=True, sync_first=True)))
             self.invoke(tmp, path, "--trace", failure="trace failure saved")
             saved, = (Path(tmp) / "failures").glob("p2p-trace-*/failure.json")
+            self.assertEqual(json.loads(saved.with_name("case.json").read_text()),
+                             json.loads(path.read_text()))
+            rejected = Path(tmp) / "still-failing.json"
+            self.invoke(tmp, saved, "--promote-trace", rejected, failure="trace failure saved")
+            self.assertFalse(rejected.exists())
             reduced = Path(tmp) / "reduced.json"
             self.invoke(tmp, saved, "--minimize-trace", reduced)
             result = json.loads(reduced.read_text())
@@ -49,6 +54,22 @@ class ReplayCommandTest(unittest.TestCase):
             result["attempts"][0]["journal"] += "changed"
             path.write_text(json.dumps(result))
             self.invoke(tmp, path, "--reproduce-trace", failure="failure changed")
+
+    def test_promote_trace_after_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A historical failure for an input that passes on the current build.
+            case = json.loads((FIXTURES / "traces/reconnect-at-capacity.json").read_text())
+            old = dict(journal="seed=19 UnknownParents disconnect=true\n", panic="old failure")
+            failure = Path(tmp) / "failure.json"
+            failure.write_text(json.dumps(dict(case=case, attempts=[old, old])))
+            corpus = Path(tmp) / "corpus"
+            corpus.mkdir()
+            output = corpus / "parents.json"
+            self.invoke(tmp, corpus, "--trace", failure="empty trace corpus")
+            self.invoke(tmp, failure, "--promote-trace", output)
+            self.assertEqual(json.loads(output.read_text()), case)
+            self.invoke(tmp, failure, "--promote-trace", output, failure="output already exists")
+            self.invoke(tmp, corpus, "--trace")
 
     def test_corpus_reclaims_temporary_databases(self):
         with tempfile.TemporaryDirectory() as tmp:

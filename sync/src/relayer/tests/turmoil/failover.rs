@@ -121,7 +121,7 @@ enum Source {
     Middle,
     Final(u64),
     RelayPrimary(tokio::sync::oneshot::Receiver<()>),
-    RelayBackup,
+    RelayBackup(bool),
 }
 
 async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
@@ -137,7 +137,7 @@ async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
     // A buffers block 2 on the wire. The middle source closes after block 2.
     let first = match role {
         Source::Primary | Source::RelayPrimary(_) => 1,
-        Source::Middle | Source::RelayBackup => 2,
+        Source::Middle | Source::RelayBackup(_) => 2,
         Source::Final(first) => first,
     };
     let hashes = (first..=SYNC_BLOCKS)
@@ -155,7 +155,7 @@ async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
     source.deliver(peer, request).await;
     // The sources script Relay messages on the same streams as real Sync replies.
     let relay = SupportProtocols::RelayV3.protocol_id();
-    if matches!(role, Source::RelayPrimary(_) | Source::RelayBackup) {
+    if matches!(role, Source::RelayPrimary(_) | Source::RelayBackup(_)) {
         let announcement = packed::RelayTransactionHashes::new_builder()
             .tx_hashes(vec![relay_tx().hash()])
             .build();
@@ -163,6 +163,9 @@ async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
             .set(announcement)
             .build();
         write_frame(&mut socket, relay, message.as_slice()).await?;
+        if matches!(role, Source::RelayBackup(true)) {
+            write_frame(&mut socket, relay, message.as_slice()).await?;
+        }
     }
     if let Source::RelayPrimary(dropped) = &mut role {
         // Keep the primary connected until C has actually dropped its request.
@@ -171,7 +174,7 @@ async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
     let limit = match role {
         Source::Primary => 2,
         Source::Middle | Source::RelayPrimary(_) => 1,
-        Source::Final(_) | Source::RelayBackup => count,
+        Source::Final(_) | Source::RelayBackup(_) => count,
     };
     source.send(peer, &mut socket, count, limit).await;
     if matches!(role, Source::Primary) {
@@ -185,7 +188,7 @@ async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
         assert_eq!(socket.read(&mut [0]).await?, 0);
         source.disconnect(new_peer).await;
     } else {
-        if matches!(role, Source::RelayBackup) {
+        if matches!(role, Source::RelayBackup(_)) {
             let (id, bytes) = read_frame(&mut socket).await?;
             assert_eq!(id, relay);
             assert_eq!(bytes, relay_request().as_slice());
@@ -198,7 +201,7 @@ async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
             let message = packed::RelayMessage::new_builder().set(reply).build();
             write_frame(&mut socket, relay, message.as_slice()).await?;
         }
-        if matches!(role, Source::Final(_) | Source::RelayBackup) {
+        if matches!(role, Source::Final(_) | Source::RelayBackup(_)) {
             assert_eq!(socket.read(&mut [0]).await?, 0);
         }
         drop(socket);
@@ -695,7 +698,13 @@ fn three_node_sync_relay_failover() {
     }
 }
 
-pub(super) fn joint_worker(seed: u64, delay_ms: u64, drop_backup: bool) {
+pub(super) fn joint_worker(
+    seed: u64,
+    delay_ms: u64,
+    drop_backup: bool,
+    sync_first: bool,
+    repeat_backup: bool,
+) {
     progress(|| format!("seed={seed} Sync and Relay failover"));
     let consensus = fixture_consensus();
     let mut sim = turmoil::Builder::new()
@@ -705,7 +714,10 @@ pub(super) fn joint_worker(seed: u64, delay_ms: u64, drop_backup: bool) {
         .build();
     let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
     sim.client("a", serve(consensus.clone(), Source::RelayPrimary(drop_rx)));
-    sim.client("b", serve(consensus.clone(), Source::RelayBackup));
+    sim.client(
+        "b",
+        serve(consensus.clone(), Source::RelayBackup(repeat_backup)),
+    );
     sim.client("c", async move {
         let mut c = Node::new(consensus, 0).await;
         let shared = Arc::clone(c.sync.shared());
@@ -773,8 +785,19 @@ pub(super) fn joint_worker(seed: u64, delay_ms: u64, drop_backup: bool) {
                 c.record("dropped B announcement");
             } else {
                 relay
-                    .received(Arc::clone(&protocol), peer, bytes.into())
+                    .received(Arc::clone(&protocol), peer, bytes.clone().into())
                     .await;
+            }
+            if peer == b && repeat_backup {
+                let (retry_id, retry) = read_frame(socket).await?;
+                assert_eq!(retry_id, id);
+                assert_eq!(retry, bytes);
+                relay
+                    .received(Arc::clone(&protocol), peer, retry.into())
+                    .await;
+                c.record("B repeated announcement");
+            }
+            if peer != b || !drop_backup || repeat_backup {
                 assert!(
                     shared
                         .state()
@@ -816,9 +839,15 @@ pub(super) fn joint_worker(seed: u64, delay_ms: u64, drop_backup: bool) {
         c.check_inflight(a, &hashes, 1);
         assert_eq!(primary.read(&mut [0]).await?, 0);
         drop(primary);
+        if sync_first {
+            c.disconnect(a).await;
+            c.record("Sync disconnected first");
+        }
         relay.disconnected(Arc::clone(&protocol), a).await;
         context.remove_peer(a);
-        c.disconnect(a).await;
+        if !sync_first {
+            c.disconnect(a).await;
+        }
         assert_eq!(
             shared.state().read_inflight_blocks().total_inflight_count(),
             0
