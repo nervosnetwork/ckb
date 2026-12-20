@@ -41,6 +41,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--trace", action="store_true",
                       help="compare two fresh runs of a protocol trace case")
+    mode.add_argument("--record-trace", type=Path, metavar="OUTPUT.json",
+                      help="save continuous or interrupted round inputs and checkpoints")
     mode.add_argument("--reproduce-trace", action="store_true",
                       help="verify both observations from a protocol trace failure")
     mode.add_argument("--promote-trace", type=Path, metavar="OUTPUT.json",
@@ -72,20 +74,22 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
-        if args.trace or args.reproduce_trace or args.minimize_trace or args.promote_trace:
+        if args.trace or args.record_trace or args.reproduce_trace or args.minimize_trace or args.promote_trace:
             if not path.is_file() and not (args.trace and path.is_dir()):
                 parser.error("expected a trace JSON file")
             settings = {"CKB_DST_TRACE_INPUT": str(path)}
             timeout = "CKB_DST_TRACE_TIMEOUT_SECS"
             if timeout in os.environ:
                 settings[timeout] = os.environ[timeout]
-            output = args.minimize_trace or args.promote_trace
+            output = args.minimize_trace or args.promote_trace or args.record_trace
             if output:
                 if output.exists():
                     parser.error("output already exists")
                 if args.promote_trace and output.suffix != ".json":
                     parser.error("corpus cases must use a .json extension")
                 key = "CKB_DST_TRACE_PROMOTE" if args.promote_trace else "CKB_DST_TRACE_MINIMIZE"
+                if args.record_trace:
+                    key = "CKB_DST_TRACE_RECORD"
                 settings[key] = str(output.absolute())
             elif args.reproduce_trace:
                 settings["CKB_DST_TRACE_REPRODUCE"] = "1"

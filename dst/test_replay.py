@@ -33,6 +33,23 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertIn(failure, result.stdout)
         return result.stdout
 
+    def test_recorded_round_inputs_and_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "case.json"
+            saved = Path(tmp) / "recording.json"
+            path.write_text(json.dumps(dict(scenario="continuous", seed=7,
+                                            rounds_per_stage=1, nodes=4)))
+            self.invoke(tmp, path, "--record-trace", saved)
+            self.invoke(tmp, path, "--record-trace", saved, failure="already exists")
+            recording = json.loads(saved.read_text())
+            schedule = recording["case"]["schedule"]
+            self.assertEqual(schedule["version"], 1)
+            self.assertEqual(len(schedule["rounds"]), 2)
+            self.invoke(tmp, saved, "--trace")
+            recording["expected"] += "unexpected"
+            saved.write_text(json.dumps(recording))
+            self.invoke(tmp, saved, "--trace", failure="recorded checkpoints changed")
+
     def test_continuous_trace_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "continuous.json"

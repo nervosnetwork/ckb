@@ -8,7 +8,7 @@ use ckb_types::packed::Byte32;
 
 mod continuous;
 mod late_backup;
-pub(super) use continuous::run_continuous;
+pub(super) use continuous::{Schedule, run_continuous};
 
 struct Node {
     sync: Synchronizer,

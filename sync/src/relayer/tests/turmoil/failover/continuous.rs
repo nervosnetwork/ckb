@@ -14,6 +14,7 @@ struct Round {
     index: usize,
     interrupt: bool,
     fork: bool,
+    switch_source: bool,
     primary: usize,
     failover: bool,
     reverse: bool,
@@ -413,8 +414,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
             } else {
                 format!(
                     "{log} downstream={:?} switch_source={} fork={short_tip:?}",
-                    round.downstream,
-                    fanout::switch_source(&round)
+                    round.downstream, round.switch_source
                 )
             }
         });
@@ -699,6 +699,7 @@ fn stage(
 fn continuous_sync_relay_recovery() {
     for seed in simulation_seeds() {
         trace_case::check(trace_case::Case::Continuous {
+            schedule: None,
             seed,
             rounds_per_stage: 4,
             nodes: 3,
@@ -706,10 +707,13 @@ fn continuous_sync_relay_recovery() {
     }
 }
 
+mod schedule;
+pub(in crate::relayer::tests::turmoil) use schedule::Schedule;
+
 pub(in crate::relayer::tests::turmoil) fn run_continuous(
     seed: u64,
     rounds_per_stage: usize,
-    nodes: usize,
+    schedule: Schedule,
     recovery: Option<trace_case::Recovery>,
 ) {
     progress(|| format!("seed={seed} continuous"));
@@ -722,8 +726,6 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
         |height| crate::tests::util::generate_blocks(shared, chain.chain_controller(), height);
     extend(base);
     let mut start = shared.snapshot().tip_header().hash();
-    let mut rng = StdRng::seed_from_u64(seed);
-    let mut faults = StdRng::seed_from_u64(seed ^ u64::from_le_bytes(*b"relayhop"));
     let scratch;
     let path = if let Some(run) = &recovery {
         run.path.clone()
@@ -733,7 +735,6 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
     };
     let resume = recovery.as_ref().is_some_and(|run| run.resume);
     let interrupt = recovery.is_some() && !resume;
-    let fork = recovery.as_ref().is_some_and(|run| run.fork);
     for phase in 0..2 {
         let mut rounds = Vec::new();
         // Interrupt during the first download of the next stage. The new
@@ -763,25 +764,22 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
                 .cycles;
             let height = base + 2 * (index as u64 + 1);
             extend(height);
+            let action = &schedule.rounds[index];
             rounds.push(Round {
                 index,
                 interrupt: interrupt && index == rounds_per_stage,
-                fork: fork && index % rounds_per_stage == 2,
+                fork: action.fork,
+                switch_source: action.switch_source,
                 height,
                 tip: shared.snapshot().tip_header().hash(),
                 tx,
                 cycles,
-                primary: rng.gen_range(0..2),
-                failover: rng.gen_bool(0.5),
-                reverse: rng.gen_bool(0.5),
-                duplicate: rng.gen_bool(0.5),
-                delay_ms: rng.gen_range(5..=200),
-                downstream: fanout::plan(
-                    &mut faults,
-                    nodes - 3,
-                    index % rounds_per_stage,
-                    rounds_per_stage,
-                ),
+                primary: action.primary,
+                failover: action.failover,
+                reverse: action.reverse,
+                duplicate: action.duplicate,
+                delay_ms: action.delay_ms,
+                downstream: action.downstream.clone(),
             });
         }
         let tip = rounds.last().unwrap().tip.clone();
@@ -805,6 +803,7 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
 #[test]
 fn restart_with_inflight_downloads() {
     trace_case::check(trace_case::Case::Interrupted {
+        schedule: None,
         seed: 7,
         fork: false,
     });
@@ -813,6 +812,7 @@ fn restart_with_inflight_downloads() {
 #[test]
 fn fork_switch_with_relay_churn_and_restart() {
     trace_case::check(trace_case::Case::Interrupted {
+        schedule: None,
         seed: 7,
         fork: true,
     });

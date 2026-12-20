@@ -239,9 +239,28 @@ Replay compares the ordered
 round inputs, verified tips, transaction hashes, request owners, downstream
 deliveries and session IDs, pool counts and reopen checkpoint. The real pool and
 chain use background work, so elapsed times and internal scheduling are
-excluded. A continuous case uses the seed and the generator in the tested
-revision. Keep that revision with the failure. Reduction can try fewer rounds
-per stage when the same failure checkpoints survive.
+excluded. A seed-only case uses the generator in the tested revision.
+For continuous failures the reducer can trim each stage while keeping its
+original prefix of actions and checking that the failure still matches.
+
+### Save a round schedule and checkpoints
+
+```sh
+python3 dst/replay.py --record-trace saved.json continuous.json
+python3 dst/replay.py --trace saved.json
+```
+
+Recording accepts a single continuous or interrupted input and writes a
+new file only after two independent runs agree. Schedule version 1 stores
+source choice, failover, block order, delays, duplicate dispatch, downstream
+delivery, reconnects, backup switches and fork placement. The worker uses
+these explicit actions even if the generator changes. Replay compares both
+new runs with each other and with the saved ordered checkpoints. Failure
+artifacts also carry the expanded schedule.
+
+The seed still drives Turmoil transport. Recordings depend on compatible
+fixture construction, protocol semantics and checkpoint formatting. Keep
+the original revision for diagnosing differences across versions.
 
 See the [protocol fixture](../sync/src/relayer/tests/turmoil.md#continuous-downloads-and-restart)
 for transport and restart boundaries.

@@ -8,19 +8,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "scenario", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Case {
     Interrupted {
         seed: u64,
         #[serde(default, skip_serializing_if = "is_default")]
         fork: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<failover::Schedule>,
     },
     Continuous {
         seed: u64,
         rounds_per_stage: usize,
         #[serde(default = "default_node_count")]
         nodes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<failover::Schedule>,
     },
     Failover {
         seed: u64,
@@ -39,6 +43,42 @@ pub(super) enum Case {
         #[serde(default, skip_serializing_if = "is_default")]
         reconnects: u8,
     },
+}
+
+impl Case {
+    fn resolve(mut self) -> Self {
+        match &mut self {
+            Self::Continuous {
+                seed,
+                rounds_per_stage,
+                nodes,
+                schedule,
+            } => {
+                *schedule = Some(failover::Schedule::resolve(
+                    schedule.take(),
+                    *seed,
+                    *rounds_per_stage,
+                    *nodes,
+                    false,
+                ));
+            }
+            Self::Interrupted {
+                seed,
+                fork,
+                schedule,
+            } => {
+                *schedule = Some(failover::Schedule::resolve(
+                    schedule.take(),
+                    *seed,
+                    RECOVERY_ROUNDS,
+                    if *fork { 6 } else { 3 },
+                    *fork,
+                ));
+            }
+            _ => {}
+        }
+        self
+    }
 }
 
 fn default_node_count() -> usize {
@@ -117,7 +157,6 @@ struct Failure {
 pub(super) struct Recovery {
     pub(super) path: PathBuf,
     pub(super) resume: bool,
-    pub(super) fork: bool,
 }
 
 #[test]
@@ -125,27 +164,28 @@ fn trace_worker() {
     let Ok(input) = env::var("CKB_DST_TRACE_WORKER") else {
         return;
     };
-    match serde_json::from_str(&input).unwrap() {
-        Case::Interrupted { seed, fork } => {
+    match serde_json::from_str::<Case>(&input).unwrap().resolve() {
+        Case::Interrupted { seed, schedule, .. } => {
             let path = PathBuf::from(env::var_os("CKB_DST_RECOVERY_DB").unwrap());
             let resume = match env::var("CKB_DST_RECOVERY_PHASE").unwrap().as_str() {
                 "interrupt" => false,
                 "resume" => true,
                 phase => panic!("invalid recovery phase {phase}"),
             };
-            let nodes = if fork { 6 } else { 3 };
+
             failover::run_continuous(
                 seed,
                 RECOVERY_ROUNDS,
-                nodes,
-                Some(Recovery { path, resume, fork }),
+                schedule.unwrap(),
+                Some(Recovery { path, resume }),
             );
         }
         Case::Continuous {
             seed,
             rounds_per_stage,
-            nodes,
-        } => failover::run_continuous(seed, rounds_per_stage, nodes, None),
+            schedule,
+            ..
+        } => failover::run_continuous(seed, rounds_per_stage, schedule.unwrap(), None),
         Case::Failover {
             seed,
             delay_ms,
@@ -236,7 +276,7 @@ fn interrupted_trace_rejects_changed_target() {
 pub(super) const INTERRUPTED: i32 = 86;
 const RECOVERY_ROUNDS: usize = 4;
 
-fn launch(case: Case, recovery: Option<(&Path, &str)>) -> (std::process::Output, String) {
+fn launch(case: &Case, recovery: Option<(&Path, &str)>) -> (std::process::Output, String) {
     let (output, journal) = watchdog::run(
         "relayer::tests::turmoil::trace_case::trace_worker",
         watchdog::trace_timeout(),
@@ -252,10 +292,7 @@ fn launch(case: Case, recovery: Option<(&Path, &str)>) -> (std::process::Output,
                     .env("CKB_DST_RECOVERY_DB", path)
                     .env("CKB_DST_RECOVERY_PHASE", phase);
             }
-            command.env(
-                "CKB_DST_TRACE_WORKER",
-                serde_json::to_string(&case).unwrap(),
-            );
+            command.env("CKB_DST_TRACE_WORKER", serde_json::to_string(case).unwrap());
         },
     )
     .unwrap_or_else(|err| panic!("{err}"));
@@ -263,8 +300,8 @@ fn launch(case: Case, recovery: Option<(&Path, &str)>) -> (std::process::Output,
     (output, journal)
 }
 
-fn observe(case: Case) -> Observation {
-    let (seed, markers): (_, &[&str]) = match case {
+fn observe(input: &Case) -> Observation {
+    let (seed, markers): (_, &[&str]) = match *input {
         Case::Interrupted { seed, .. } => (
             seed,
             &[
@@ -279,6 +316,7 @@ fn observe(case: Case) -> Observation {
             seed,
             rounds_per_stage,
             nodes,
+            ..
         } => {
             assert!((3..=10).contains(&nodes));
             assert!((1..=16).contains(&rounds_per_stage));
@@ -324,10 +362,10 @@ fn observe(case: Case) -> Observation {
             )
         }
     };
-    let (output, journal) = if matches!(case, Case::Interrupted { .. }) {
+    let (output, journal) = if matches!(input, Case::Interrupted { .. }) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chain");
-        let (first, before) = launch(case, Some((&path, "interrupt")));
+        let (first, before) = launch(input, Some((&path, "interrupt")));
         if first.status.code() == Some(INTERRUPTED) {
             assert!(
                 before
@@ -336,14 +374,14 @@ fn observe(case: Case) -> Observation {
                     .unwrap()
                     .starts_with("interrupted round=")
             );
-            let (second, after) = launch(case, Some((&path, "resume")));
+            let (second, after) = launch(input, Some((&path, "resume")));
             (second, before + &after)
         } else {
             assert!(!first.status.success(), "worker missed the interruption");
             (first, before)
         }
     } else {
-        launch(case, None)
+        launch(input, None)
     };
     assert!(
         journal.starts_with(&format!("seed={seed} ")),
@@ -351,7 +389,7 @@ fn observe(case: Case) -> Observation {
     );
     // Live pool and chain workers can finish at different virtual times.
     // Retain the raw watchdog log on failure, compare semantic milestones only.
-    let journal = if matches!(case, Case::Continuous { .. } | Case::Interrupted { .. }) {
+    let journal = if matches!(input, Case::Continuous { .. } | Case::Interrupted { .. }) {
         let milestones = journal
             .lines()
             .filter(|line| {
@@ -366,12 +404,12 @@ fn observe(case: Case) -> Observation {
         if output.status.success() {
             if let Case::Continuous {
                 rounds_per_stage, ..
-            } = case
+            } = *input
             {
                 check_continuous_milestones(&milestones, rounds_per_stage, false);
             } else {
                 check_continuous_milestones(&milestones, RECOVERY_ROUNDS, true);
-                if matches!(case, Case::Interrupted { fork: true, .. }) {
+                if matches!(input, Case::Interrupted { fork: true, .. }) {
                     let switches: Vec<_> = milestones
                         .iter()
                         .filter(|line| line.contains(" replaced="))
@@ -416,9 +454,10 @@ fn observe(case: Case) -> Observation {
 }
 
 fn run(case: Case) -> Failure {
+    let case = case.resolve();
     Failure {
+        attempts: [observe(&case), observe(&case)],
         case,
-        attempts: [observe(case), observe(case)],
     }
 }
 
@@ -457,7 +496,7 @@ fn require_failure(failure: &Failure) {
 fn reproduce(failure: &Failure) {
     require_failure(failure);
     assert_eq!(
-        run(failure.case).attempts,
+        run(failure.case.clone()).attempts,
         failure.attempts,
         "failure changed"
     );
@@ -467,16 +506,29 @@ fn reproduce(failure: &Failure) {
 fn reductions(case: Case) -> Vec<Case> {
     let mut variants = Vec::new();
     match case {
-        Case::Interrupted { seed, .. } => variants.push(Case::Interrupted { seed, fork: false }),
+        Case::Interrupted {
+            seed,
+            fork: true,
+            ref schedule,
+        } => variants.push(Case::Interrupted {
+            seed,
+            fork: false,
+            schedule: schedule
+                .as_ref()
+                .map(failover::Schedule::without_fork_and_leaves),
+        }),
+        Case::Interrupted { fork: false, .. } => {}
         Case::Continuous {
             seed,
             rounds_per_stage,
             nodes,
+            ref schedule,
         } => {
             variants.extend((1..rounds_per_stage).map(|n| Case::Continuous {
                 seed,
                 rounds_per_stage: n,
                 nodes,
+                schedule: schedule.as_ref().map(|s| s.shortened(n)),
             }));
         }
         Case::Failover {
@@ -554,7 +606,7 @@ fn reduce(mut failure: Failure, evaluate: impl Fn(Case) -> Failure) -> Failure {
     assert!(a == b && a.panic.is_some(), "requires a repeatable panic");
     loop {
         let original = &failure.attempts[0];
-        let Some(next) = reductions(failure.case)
+        let Some(next) = reductions(failure.case.clone())
             .into_iter()
             .map(&evaluate)
             .find(|candidate| {
@@ -641,11 +693,46 @@ fn write_new(path: &Path, value: &impl Serialize) {
         .unwrap();
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recording {
+    case: Case,
+    expected: String,
+}
+
+impl Recording {
+    fn replay(self) {
+        assert!(
+            matches!(
+                &self.case,
+                Case::Continuous {
+                    schedule: Some(_),
+                    ..
+                } | Case::Interrupted {
+                    schedule: Some(_),
+                    ..
+                }
+            ),
+            "recording needs an explicit schedule"
+        );
+        let actual = check_pair(run(self.case));
+        assert_eq!(
+            actual.journal, self.expected,
+            "recorded checkpoints changed"
+        );
+    }
+}
+
 fn replay_cases(path: &Path) {
     if path.is_file() {
-        let case = serde_json::from_slice(&fs::read(path).unwrap())
-            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-        check(case);
+        let bytes = fs::read(path).unwrap();
+        if let Ok(recording) = serde_json::from_slice::<Recording>(&bytes) {
+            recording.replay();
+        } else {
+            let case = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            check(case);
+        }
         return;
     }
     let mut files: Vec<_> = fs::read_dir(path)
@@ -677,12 +764,22 @@ fn replay_saved_trace() {
     };
     let path = Path::new(&path);
     let failure = || serde_json::from_slice::<Failure>(&fs::read(path).unwrap()).unwrap();
-    if let Some(out) = env::var_os("CKB_DST_TRACE_MINIMIZE") {
+    if let Some(out) = env::var_os("CKB_DST_TRACE_RECORD") {
+        let input: Case = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(
+            matches!(input, Case::Continuous { .. } | Case::Interrupted { .. }),
+            "recording supports continuous and interrupted cases"
+        );
+        let pair = run(input);
+        let case = pair.case.clone();
+        let expected = check_pair(pair).journal;
+        write_new(Path::new(&out), &Recording { case, expected });
+    } else if let Some(out) = env::var_os("CKB_DST_TRACE_MINIMIZE") {
         write_new(Path::new(&out), &minimize(failure()));
     } else if let Some(out) = env::var_os("CKB_DST_TRACE_PROMOTE") {
         let old = failure();
         require_failure(&old);
-        check(old.case);
+        check(old.case.clone());
         write_new(Path::new(&out), &old.case);
     } else if env::var_os("CKB_DST_TRACE_REPRODUCE").is_some() {
         reproduce(&failure());
@@ -701,11 +798,11 @@ fn protocol_traces_under_load() {
             let start = &barrier;
             workers.spawn(move || {
                 start.wait();
-                let mut baseline = observe(case);
+                let mut baseline = observe(&case);
                 for _ in 1..8 {
                     baseline = check_pair(Failure {
-                        case,
-                        attempts: [baseline, observe(case)],
+                        case: case.clone(),
+                        attempts: [baseline, observe(&case)],
                     });
                 }
                 eprintln!("8 matching runs for {case:?}");

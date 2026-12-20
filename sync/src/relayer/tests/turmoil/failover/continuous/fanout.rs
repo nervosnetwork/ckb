@@ -7,7 +7,8 @@ pub(super) const HOSTS: [&str; 7] = [
     "leaf0", "leaf1", "leaf2", "leaf3", "leaf4", "leaf5", "leaf6",
 ];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Delivery {
     Drop,
     Reannounce { reconnect: bool },
@@ -60,10 +61,6 @@ async fn unregister(end: &mut Endpoint, peer: PeerIndex) {
 
 type Checkpoint = (usize, Byte32, bool);
 
-pub(super) fn switch_source(round: &Round) -> bool {
-    round.downstream.len() >= 2 && round.index % 2 == 1
-}
-
 async fn serve_sync(
     node: &mut Node,
     peer: PeerIndex,
@@ -112,7 +109,7 @@ pub(super) async fn run(
         node.connect(source).await;
         node.request(source, &mut sync, SEND_GET_HEADERS_TOKEN)
             .await;
-        if index == 1 && switch_source(&round) {
+        if index == 1 && round.switch_source {
             // Both sources must advertise the extension before the first disconnect.
             let backup = PeerIndex::from(1001 + round.index * 2);
             let mut link = TcpStream::connect((HOSTS[0], 2345)).await?;
@@ -159,7 +156,7 @@ pub(super) async fn run(
         wait_pool_tip(&shared).await;
         node.disconnect(source).await;
         drop(sync);
-        if index == 0 && switch_source(&round) {
+        if index == 0 && round.switch_source {
             let (backup, _) = listener.accept().await?;
             serve_sync(
                 &mut node,
@@ -290,7 +287,7 @@ impl Fanout {
         for (index, host) in HOSTS.iter().take(self.links.len()).enumerate() {
             let peer = PeerIndex::from(1000 + round.index * HOSTS.len() + index);
             let socket = TcpStream::connect((*host, 2345)).await?;
-            serve_sync(node, peer, socket, index == 1 && switch_source(round)).await?;
+            serve_sync(node, peer, socket, index == 1 && round.switch_source).await?;
         }
         Ok(())
     }
@@ -373,6 +370,7 @@ impl Fanout {
 #[test]
 fn persistent_relay_links_recover_after_loss() {
     trace_case::check(trace_case::Case::Continuous {
+        schedule: None,
         seed: 7,
         rounds_per_stage: 4,
         nodes: 5,
@@ -382,6 +380,7 @@ fn persistent_relay_links_recover_after_loss() {
 #[test]
 fn reannouncements_recover_across_session_changes() {
     trace_case::check(trace_case::Case::Continuous {
+        schedule: None,
         seed: 7,
         rounds_per_stage: 6,
         nodes: 6,
