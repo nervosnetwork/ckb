@@ -252,11 +252,12 @@ fn record_replay_action(
 mod failover;
 mod relay_schedule;
 mod sync_schedule;
+mod trace_case;
 mod two_nodes;
 
 use relay_schedule::run_relay_with_recording;
 use sync_schedule::run_sync_schedule;
-use two_nodes::{run_seeded_two_nodes, run_two_nodes};
+use two_nodes::{RelayTiming, run_seeded_two_nodes, run_two_nodes};
 
 #[path = "explore.rs"]
 pub(super) mod explore;
@@ -855,12 +856,13 @@ fn simulated_relay_sends_batches_in_peer_order() {
 // disconnected case, leaving B's active request and the online control intact.
 #[test]
 fn relay_consumes_unknown_parents_after_disconnect() {
-    for disconnect in [false, true] {
-        check_delayed_unknown_parents(disconnect);
+    for case in trace_case::UNKNOWN_PARENTS {
+        trace_case::check(case);
     }
 }
 
-fn check_delayed_unknown_parents(disconnect: bool) {
+fn check_delayed_unknown_parents(seed: u64, disconnect: bool) {
+    progress(|| format!("seed={seed} UnknownParents disconnect={disconnect}"));
     use crate::relayer::TX_HASHES_TOKEN;
     use ckb_tx_pool::service::TxVerificationResult;
     use ckb_types::{
@@ -919,7 +921,7 @@ fn check_delayed_unknown_parents(disconnect: bool) {
         Arc::clone(&shared),
     );
     let mut sim = turmoil::Builder::new()
-        .rng_seed(7)
+        .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch))
         .simulation_duration(Duration::from_secs(65))
         .build();
@@ -966,6 +968,13 @@ fn check_delayed_unknown_parents(disconnect: bool) {
                 );
             }
             sent.sort();
+            progress(|| {
+                format!(
+                    "{} queue={} requests={sent:?}",
+                    replay_now_ns(),
+                    state.unknown_tx_hashes().len()
+                )
+            });
             sent
         };
 
@@ -1024,6 +1033,7 @@ fn check_delayed_unknown_parents(disconnect: bool) {
         assert!(requests().is_empty());
         assert!(state.unknown_tx_hashes().is_empty());
         assert!(context.take_bans().is_empty());
+        progress(|| format!("{} queue drained", replay_now_ns()));
         Ok(())
     });
     ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
@@ -1850,39 +1860,46 @@ fn two_node_seeds() -> Vec<u64> {
 #[test]
 fn two_simulated_nodes_sync_real_blocks() {
     for seed in two_node_seeds() {
-        run_two_nodes(false, false, false, false, seed);
+        run_two_nodes(false, RelayTiming::Disabled, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_retry_a_lost_block() {
     for seed in two_node_seeds() {
-        run_two_nodes(true, false, false, false, seed);
+        run_two_nodes(true, RelayTiming::Disabled, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_relay_verified_transaction() {
     for seed in two_node_seeds() {
-        run_two_nodes(false, true, false, false, seed);
+        run_two_nodes(false, RelayTiming::AfterTip, false, false, seed);
+    }
+}
+
+#[test]
+fn two_simulated_nodes_verify_transaction_during_block_download() {
+    for seed in two_node_seeds() {
+        run_two_nodes(false, RelayTiming::DuringDownload, false, false, seed);
     }
 }
 
 #[test]
 fn two_simulated_nodes_relay_after_block_loss() {
-    run_two_nodes(true, true, false, false, 7);
+    run_two_nodes(true, RelayTiming::AfterTip, false, false, 7);
 }
 
 #[test]
 fn two_simulated_nodes_resume_after_link_hold() {
     for seed in two_node_seeds() {
-        run_two_nodes(false, true, true, false, seed);
+        run_two_nodes(false, RelayTiming::AfterTip, true, false, seed);
     }
 }
 
 #[test]
 fn simulated_node_persists_synced_chain() {
-    run_two_nodes(false, true, false, true, 7);
+    run_two_nodes(false, RelayTiming::AfterTip, false, true, 7);
 }
 
 #[test]

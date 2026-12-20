@@ -139,6 +139,10 @@ runs before virtual time starts. The driver puts the result back on the channel
 and controls whether A disconnects before Relay consumes it. B stays connected,
 with one hash already requested and another announced but not yet requested.
 
+Both connection states run twice in fresh workers. Each run records virtual
+time, queue length and sorted peer/hash pairs at four request ticks, followed
+by the empty queue checkpoint. Sorting ignores iteration order within a batch.
+
 The current branch selects A for the third hash and as a fallback for both
 of B's hashes after timeout, even when A has disconnected. B's pending request
 keeps its owner and deadline. These assertions document the current behavior
@@ -363,6 +367,15 @@ not payloads or every callback or chain-thread event; it is not a replay file.
 The real chain worker remains uncontrolled, and repeated same-seed traces have
 shown tip observation and subsequent timer events at different virtual times.
 
+`two_simulated_nodes_verify_transaction_during_block_download` holds the final
+SendBlock at the follower's transport boundary. The transaction spends a cell
+from the preceding block. Once that parent is the local tip, the leader starts
+Relay. Before releasing the response the follower must find the transaction
+in its real pool and still have the block in flight from the expected peer.
+After Sync advances the tip, the pool must still return the transaction and
+the in-flight block count must be zero. This integration check uses the real
+chain service and checks ordering without comparing worker scheduling times.
+
 `cargo test -p ckb-sync --lib three_node_sync_failover` starts three Sync
 handlers with separate chain services and databases on Turmoil TCP. A and B
 each build the same three blocks. C asks both for headers and requests all
@@ -410,6 +423,9 @@ after A disconnects or a retry after the old deadline. The transaction is
 synthetic and the pool is closed, so the final marker only checks Relay
 bookkeeping. The two-node tests below cover pool verification. Seeds 7 and
 19 each run twice in fresh processes under `make test-dst-p2p-traces`.
+Seed 19 delays B's announcement by 100 virtual milliseconds. See the
+[trace replay commands](../../../../dst/README.md#compare-protocol-traces-across-processes)
+for reproducing and reducing a failure.
 
 `four_node_sync_failover` adds a third source. D asks A, B and C for headers
 and buffers C's valid reply. A and B each deliver one usable block before

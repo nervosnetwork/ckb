@@ -32,6 +32,24 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertIn(failure, result.stdout)
         return result.stdout
 
+    def test_trace_failure_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "case.json"
+            path.write_text(json.dumps(dict(scenario="failover", seed=7,
+                                            delay_ms=100, drop_backup=True)))
+            self.invoke(tmp, path, "--trace", failure="trace failure saved")
+            saved, = (Path(tmp) / "failures").glob("p2p-trace-*/failure.json")
+            reduced = Path(tmp) / "reduced.json"
+            self.invoke(tmp, saved, "--minimize-trace", reduced)
+            result = json.loads(reduced.read_text())
+            self.assertEqual(result["case"], dict(scenario="failover", seed=7,
+                                                  delay_ms=0, drop_backup=True))
+            self.assertIn("pending hash", result["attempts"][0]["panic"])
+            self.invoke(tmp, reduced, "--reproduce-trace")
+            result["attempts"][0]["journal"] += "changed"
+            path.write_text(json.dumps(result))
+            self.invoke(tmp, path, "--reproduce-trace", failure="failure changed")
+
     def test_corpus_reclaims_temporary_databases(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.invoke(tmp, FIXTURES / "corpus" / "sync-churn-middle-block.json")

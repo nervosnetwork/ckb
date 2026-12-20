@@ -149,6 +149,43 @@ milliseconds. A zero cooldown means an entry can be retried even if the LRU
 still contains it. Relay also records the queued transaction retry delay.
 Older sessions check the fields available in their format.
 
+### Compare protocol traces across processes
+
+Use a single JSON object per input file. These examples exercise a delayed
+backup announcement and a late pool result after disconnect.
+
+```sh
+echo '{"scenario":"failover","seed":19,"delay_ms":100,"drop_backup":false}' > failover.json
+echo '{"scenario":"unknown-parents","seed":7,"disconnect":true}' > parents.json
+python3 dst/replay.py --trace failover.json
+python3 dst/replay.py --trace parents.json
+```
+
+Each command compares two fresh workers. The failover case always loses
+the first request to A and disconnects A. Set `delay_ms` to 0–250 to delay
+delivery of B's announcement. Set `drop_backup` to true as a negative control
+that removes the only remaining announcement. The recovery assertion should
+fail. A worker panic or a difference between observations saves both journals
+and the scenario in `p2p-trace-*/failure.json` under `CKB_DST_FAILURE_DIR`
+(defaults to the system temporary directory). A watchdog timeout retains the
+worker journal and stops the run.
+
+```sh
+python3 dst/replay.py --reproduce-trace path/to/failure.json
+python3 dst/replay.py --minimize-trace reduced.json path/to/failure.json
+python3 dst/replay.py --reproduce-trace reduced.json
+```
+
+Reproduction requires the same two ordered observations, including timestamps.
+Reduction accepts only repeatable failover panics. It tries removing the delay
+and backup loss individually, preserving the panic text and ordered events
+while allowing virtual timestamps to shift. It rechecks both observations
+exactly before writing the result. The seed and primary disconnect stay fixed.
+
+Run `make test-dst-p2p-trace-load` to start four cases concurrently and
+compare eight fresh processes per case against each case's first journal.
+The separate same-process soak checks resource growth over longer runs.
+
 ### Recording environment
 
 New session and failure files include the Git revision and tracked-change

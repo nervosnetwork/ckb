@@ -39,6 +39,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="case file or corpus directory")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--trace", action="store_true",
+                      help="compare two fresh runs of a protocol trace case")
+    mode.add_argument("--reproduce-trace", action="store_true",
+                      help="verify both observations from a protocol trace failure")
+    mode.add_argument("--minimize-trace", type=Path, metavar="OUTPUT.json",
+                      help="reduce optional failover inputs while preserving a panic")
     mode.add_argument("--runner", action="store_true",
                       help="rerun a standalone runner case and its original checks")
     mode.add_argument("--minimize-runner", type=Path, metavar="OUTPUT",
@@ -64,6 +70,18 @@ def main():
             parser.error("replay reads its seed from the input")
         if not path.exists():
             parser.error(f"input does not exist: {path}")
+        if args.trace or args.reproduce_trace or args.minimize_trace:
+            if not path.is_file():
+                parser.error("expected a trace JSON file")
+            settings = {"CKB_DST_TRACE_INPUT": str(path)}
+            if args.minimize_trace:
+                if args.minimize_trace.exists():
+                    parser.error("output already exists")
+                settings["CKB_DST_TRACE_MINIMIZE"] = str(args.minimize_trace.absolute())
+            elif args.reproduce_trace:
+                settings["CKB_DST_TRACE_REPRODUCE"] = "1"
+            invoke("trace_case::replay_saved_trace", **settings)
+            return
         if args.runner or args.reproduce_runner or args.minimize_runner:
             if path.is_dir():
                 path = path / "runner.json"

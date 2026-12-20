@@ -690,36 +690,12 @@ fn relay_request() -> packed::RelayMessage {
 
 #[test]
 fn three_node_sync_relay_failover() {
-    const TRACE: &str = "CKB_DST_SYNC_RELAY_FAILOVER_TRACE";
-    let Some(path) = std::env::var_os(TRACE) else {
-        for seed in [7, 19] {
-            let run = || {
-                watchdog::node_trace(
-                    "failover::three_node_sync_relay_failover",
-                    seed,
-                    TRACE,
-                    "lost transaction request during block download",
-                    |_| {},
-                )
-            };
-            let first = run();
-            for event in [
-                "dropped A request",
-                "B reannounced",
-                "tip verified",
-                "B request",
-                "transaction known",
-            ] {
-                assert!(first.contains(event), "seed={seed} missing {event}");
-            }
-            assert_eq!(first, run(), "seed={seed}");
-        }
-        return;
-    };
-    let seed = std::env::var("CKB_DST_SEEDS")
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
+    for case in trace_case::FAILOVER {
+        trace_case::check(case);
+    }
+}
+
+pub(super) fn joint_worker(seed: u64, delay_ms: u64, drop_backup: bool) {
     progress(|| format!("seed={seed} Sync and Relay failover"));
     let consensus = fixture_consensus();
     let mut sim = turmoil::Builder::new()
@@ -790,18 +766,25 @@ fn three_node_sync_relay_failover() {
             };
             assert_eq!(batch.tx_hashes().len(), 1);
             assert_eq!(batch.tx_hashes().get(0).unwrap().to_entity(), hash);
-            relay
-                .received(Arc::clone(&protocol), peer, bytes.into())
-                .await;
-            assert!(
-                shared
-                    .state()
-                    .unknown_tx_hashes()
-                    .get_priority(&hash)
-                    .is_some()
-            );
-            if peer == b {
-                c.record("B reannounced");
+            if peer == b && delay_ms != 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            if peer == b && drop_backup {
+                c.record("dropped B announcement");
+            } else {
+                relay
+                    .received(Arc::clone(&protocol), peer, bytes.into())
+                    .await;
+                assert!(
+                    shared
+                        .state()
+                        .unknown_tx_hashes()
+                        .get_priority(&hash)
+                        .is_some()
+                );
+                if peer == b {
+                    c.record("B reannounced");
+                }
             }
             tokio::time::sleep(interval).await;
             relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
@@ -906,7 +889,7 @@ fn three_node_sync_relay_failover() {
         assert_eq!(c.context.sent_messages_len(), 0);
         assert!(shared.state().peers().state.is_empty());
         assert_eq!(shared.state().n_sync_started().load(Ordering::Acquire), 0);
-        std::fs::write(path, c.trace.join("\n"))?;
+
         Ok(())
     });
     ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();

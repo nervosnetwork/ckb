@@ -83,6 +83,7 @@ struct SyncNodeConfig {
     blocks: Vec<ckb_types::core::BlockView>,
     expected_tip: packed::Byte32,
     observe_tip: bool,
+    relay_at_parent: Option<packed::Byte32>,
     finished: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     scope: Arc<Mutex<Option<ckb_chain::ChainServiceScope>>>,
@@ -183,6 +184,7 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         blocks,
         expected_tip,
         observe_tip,
+        relay_at_parent,
         finished,
         mut stopped,
         scope,
@@ -309,6 +311,8 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
         .collect();
     let mut dropped_at = None;
     let mut chain_synchronized = false;
+    let mut held_tip = None;
+    let mut announced_during_download = false;
     let mut rejects = shared
         .shared()
         .notify_controller()
@@ -383,7 +387,15 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 if !session_connected { return Err(std::io::Error::other("frame arrived while disconnected")); }
                 record(&|| format!("incoming protocol={} kind={} len={} hash={:?}", id.value(), trace_message_kind(id, &bytes), bytes.len(), ckb_hash::blake2b_256(&bytes)));
                 if id == SupportProtocols::Sync.protocol_id() {
-                    sync.received(Arc::clone(&sync_protocol), peer, bytes.into()).await;
+                    // Delay only the final Sync response. Relay and timers stay live.
+                    if relay_at_parent.is_some()
+                        && let packed::SyncMessageUnionReader::SendBlock(block) = packed::SyncMessageReader::from_compatible_slice(&bytes).unwrap().to_enum()
+                        && block.block().calc_header_hash() == expected_tip {
+                        assert!(held_tip.replace(bytes).is_none(), "duplicate tip response");
+                        record(&|| "hold final block".into());
+                    } else {
+                        sync.received(Arc::clone(&sync_protocol), peer, bytes.into()).await;
+                    }
                     if controlled_blocks {
                         while let Some(remote) = shared.take_ready_controlled_block() {
                             let started = tokio::time::Instant::now();
@@ -493,10 +505,32 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 dropped_at = None;
             }
         }
+        if let Some(parent) = &relay_at_parent
+            && held_tip.is_some() && &shared.active_chain().tip_header().hash() == parent {
+            let key = (shared.active_chain().tip_header().number() + 1, expected_tip.clone()).into();
+            assert_eq!(shared.state().read_inflight_blocks().inflight_state_by_block(&key).unwrap().peer, peer);
+            if !announced_during_download {
+                chain_ready.send(true).unwrap();
+                announced_during_download = true;
+            }
+            let fetched = shared.shared().tx_pool_controller().fetch_txs_with_cycles(expected_hashes.clone()).await.unwrap();
+            if !fetched.is_empty() {
+                assert_eq!(fetched.len(), 1);
+                assert!(expected_hashes.contains(&fetched[0].0.hash()));
+                assert_eq!(&shared.active_chain().tip_header().hash(), parent);
+                record(&|| "transaction verified with tip in flight".into());
+                sync.received(Arc::clone(&sync_protocol), peer, held_tip.take().unwrap().into()).await;
+            }
+        }
         if observe_tip && shared.active_chain().tip_header().hash() == expected_tip {
             if !chain_synchronized {
                 record(&|| format!("tip {}", expected_tip));
-                chain_ready.send(true).unwrap();
+                if relay_at_parent.is_some() {
+                    assert!(announced_during_download && held_tip.is_none());
+                    assert_eq!(shared.state().read_inflight_blocks().total_inflight_count(), 0);
+                } else {
+                    chain_ready.send(true).unwrap();
+                }
                 chain_synchronized = true;
             }
             let transaction_received = if transaction.is_some() {
@@ -593,6 +627,7 @@ pub(super) fn check_invalid_protocol_cleanup() {
         let result = drive_real_sync_node(
             socket,
             SyncNodeConfig {
+                relay_at_parent: None,
                 consensus,
                 network,
                 blocks: Vec::new(),
@@ -719,6 +754,7 @@ pub(super) fn run_seeded_two_nodes(
     let leader_disconnected = Arc::new(AtomicBool::new(false));
     let follower_disconnected = Arc::new(AtomicBool::new(false));
     let config = |observe_tip, scope, disconnected| SyncNodeConfig {
+        relay_at_parent: None,
         consensus: consensus.clone(),
         network: network.clone(),
         blocks: blocks.clone(),
@@ -849,14 +885,21 @@ pub(super) fn run_seeded_two_nodes(
     trace.lock().unwrap().clone()
 }
 
+pub(super) enum RelayTiming {
+    Disabled,
+    DuringDownload,
+    AfterTip,
+}
+
 pub(super) fn run_two_nodes(
     drop_block: bool,
-    relay_tx: bool,
+    timing: RelayTiming,
     hold_link: bool,
     persist: bool,
     seed: u64,
 ) {
     use ckb_store::ChainStore;
+    let relay_tx = !matches!(timing, RelayTiming::Disabled);
     progress(|| {
         format!("seed={seed} relay={relay_tx} hold={hold_link} drop={drop_block} persist={persist}")
     });
@@ -900,6 +943,21 @@ pub(super) fn run_two_nodes(
         fixture_chain.chain_controller(),
         height,
     );
+    let transaction =
+        relay_tx.then(|| helper::new_transaction(&fixture_relayer, 0, &always_success));
+    let relay_at_parent = if matches!(timing, RelayTiming::DuringDownload) {
+        assert!(!controlled_blocks);
+        let parent = fixture_relayer.shared().active_chain().tip_header().hash();
+        crate::tests::util::generate_blocks(
+            fixture_relayer.shared().shared(),
+            fixture_chain.chain_controller(),
+            height + 1,
+        );
+        Some(parent)
+    } else {
+        None
+    };
+    let height = height + u64::from(relay_at_parent.is_some());
     let consensus = fixture_relayer.shared().consensus().clone();
     let verify_consensus = consensus.clone();
     let blocks: Vec<_> = (1..=height)
@@ -914,8 +972,6 @@ pub(super) fn run_two_nodes(
         .collect();
     let expected_tip = blocks.last().unwrap().hash();
     let verify_tip = expected_tip.clone();
-    let transaction =
-        relay_tx.then(|| helper::new_transaction(&fixture_relayer, 0, &always_success));
     let leader_transaction = transaction.clone();
     let leader_network = helper::dummy_network(fixture_relayer.shared().shared());
     let restart_network = leader_network.clone();
@@ -979,6 +1035,7 @@ pub(super) fn run_two_nodes(
         drive_real_sync_node(
             socket,
             SyncNodeConfig {
+                relay_at_parent: None,
                 consensus: leader_consensus,
                 network: leader_network,
                 blocks,
@@ -1019,6 +1076,7 @@ pub(super) fn run_two_nodes(
         drive_real_sync_node(
             socket,
             SyncNodeConfig {
+                relay_at_parent,
                 consensus,
                 network: follower_network,
                 blocks: Vec::new(),
@@ -1147,6 +1205,7 @@ fn resume_persisted_node(
     let requests = Arc::new(AtomicUsize::new(0));
     let relay_messages = Arc::new(AtomicUsize::new(0));
     let leader = SyncNodeConfig {
+        relay_at_parent: None,
         consensus: consensus.clone(),
         network: network.clone(),
         blocks,
@@ -1178,6 +1237,7 @@ fn resume_persisted_node(
         controlled_tx_pool: false,
     };
     let follower = SyncNodeConfig {
+        relay_at_parent: None,
         consensus,
         network,
         blocks: Vec::new(),

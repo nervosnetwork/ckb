@@ -24,7 +24,7 @@ DST_SYNC := relayer::tests::turmoil::
 DST_EXPLORE := explore::
 DST_CORPUS := $(addprefix $(DST_EXPLORE),replay_ corpus_)
 DST_REPLAY := replay:: $(DST_CORPUS)
-DST_TRACES := failover:: seeded_two_nodes_replay_across_processes sync_and_relay_node_replays_across_processes relay_simulation_replays_across_processes sync_simulation_replays_across_processes
+DST_TRACES := relay_consumes_unknown_parents_after_disconnect failover:: seeded_two_nodes_replay_across_processes sync_and_relay_node_replays_across_processes relay_simulation_replays_across_processes sync_simulation_replays_across_processes
 DST_SERVICE := two_node_trace_ two_simulated_nodes_ simulated_node_persists_ simulated_node_cleans_ sync_and_relay_complete_ sync_recovers_ sync_retries_lost_
 DST_EXPERIMENT := controlled_block_sync_replays_across_processes
 
@@ -44,6 +44,10 @@ test-dst-p2p-explore: ## Generate seeded Sync and Relay faults and check recover
 .PHONY: test-dst-p2p-load
 test-dst-p2p-load: ## Compare fresh runner processes while four scenarios run concurrently
 	cargo test --locked -p ckb-dst --test runner -- --exact standalone_runner_replays_under_load --ignored --nocapture
+
+.PHONY: test-dst-p2p-trace-load
+test-dst-p2p-trace-load: ## Compare four protocol traces across eight concurrent rounds
+	cargo test --locked -p ckb-sync --lib -- --exact $(DST_SYNC)trace_case::protocol_traces_under_load --ignored --nocapture
 
 .PHONY: test-dst-p2p-soak
 test-dst-p2p-soak: ## Check resource growth across fixed and mixed three-node simulations in one process
