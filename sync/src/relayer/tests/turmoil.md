@@ -595,13 +595,21 @@ The follower must announce each verified transaction to all downstream peers
 and exclude the upstream sender. All messages use Turmoil TCP. A separate
 test channel reports the per-round pool checks to the driver.
 
-Each downstream socket stays open for the entire stage. After the first round
-and before the last, the harness discards one randomly selected announcement
-per round before writing it to TCP. For other deliveries the receiver waits
-1–100 virtual milliseconds after reading the frame and sometimes dispatches
-it twice. Every pool must contain exactly its delivered subset of the stage's
-transactions. The last round verifies delivery of a new transaction on the
-same sockets. The test does not expect automatic recovery of a lost hash.
+The first and last rounds deliver every announcement. In each intermediate
+round the harness withholds one seeded leaf's announcement before writing it
+to TCP. Other deliveries wait 1–100 virtual milliseconds after reading the
+frame and may dispatch it twice. With one or two leaves the missing hash
+stays missing on a persistent link. Each pool must match its delivered subset.
+
+With three to seven leaves the selected leaf first checks that the transaction
+is absent from its pool, known filter and request queue. The harness explicitly
+resends the saved announcement bytes. Odd intermediate rounds (numbered from
+zero within each stage) use the same connection. Even ones close the link,
+run disconnect callbacks on both ends and register fresh session IDs over a
+new TCP connection. The leaf must request the original hash on its current
+session and verify the response in its pool. Other links stay open. The
+verified checkpoint lists follower-side session IDs in leaf order. This
+tests recovery given another announcement, without assuming automatic retries.
 
 Between stages the harness tears down the simulation, rebuilds both sources
 from the same deterministic chain and opens the follower's RocksDB directory

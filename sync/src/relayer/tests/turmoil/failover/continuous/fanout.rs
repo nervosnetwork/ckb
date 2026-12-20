@@ -1,4 +1,4 @@
-//! Persistent second-hop Relay links. Only verification checkpoints travel
+//! Second-hop Relay links. Only verification checkpoints travel
 //! over the harness channel. All protocol frames cross Turmoil TCP.
 use super::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -10,16 +10,23 @@ pub(super) const HOSTS: [&str; 7] = [
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Delivery {
     Drop,
+    Reannounce { reconnect: bool },
     Deliver { delay_ms: u64, duplicate: bool },
 }
 
 pub(super) fn plan(rng: &mut StdRng, count: usize, index: usize, rounds: usize) -> Vec<Delivery> {
-    // Keep the first and last deliveries so recovery uses the original socket.
+    // Keep the first and last deliveries to check progress across faults.
     let lost = (count > 0 && index > 0 && index + 1 < rounds).then(|| rng.gen_range(0..count));
     (0..count)
         .map(|i| {
             if lost == Some(i) {
-                Delivery::Drop
+                if count < 3 {
+                    Delivery::Drop
+                } else {
+                    Delivery::Reannounce {
+                        reconnect: index.is_multiple_of(2),
+                    }
+                }
             } else {
                 Delivery::Deliver {
                     delay_ms: rng.gen_range(1..=100),
@@ -46,6 +53,8 @@ async fn unregister(end: &mut Endpoint, peer: PeerIndex) {
     end.context.remove_peer(peer);
     // The harness owns session teardown on connections without Sync.
     end.relay.shared().state().disconnected(peer);
+    assert!(!end.relay.shared().state().peers().state.contains_key(&peer));
+    assert!(!end.context.connected_peers().contains(&peer));
     assert!(end.context.take_bans().is_empty());
 }
 
@@ -62,7 +71,7 @@ pub(super) async fn run(
     let mut end = Endpoint::new(&node).await;
     let listener = TcpListener::bind("0.0.0.0:2345").await?;
     let (mut socket, _) = listener.accept().await?;
-    let peer = PeerIndex::from(0);
+    let mut peer = PeerIndex::from(0);
     register(&mut end, peer).await;
     let shared = node.sync.shared();
     let mut all = HashSet::new();
@@ -73,14 +82,40 @@ pub(super) async fn run(
         assert_eq!(shared.active_chain().tip_header().hash(), round.tip);
         let hash = round.tx.hash();
         all.insert(hash.clone());
-        if let Delivery::Deliver {
-            delay_ms,
-            duplicate,
-        } = round.downstream[index]
-        {
-            end.receive_transaction(&round, peer, &mut socket, delay_ms, duplicate)
-                .await?;
-            expected.insert(hash.clone());
+        match round.downstream[index] {
+            Delivery::Drop => {}
+            Delivery::Deliver {
+                delay_ms,
+                duplicate,
+            } => {
+                end.receive_transaction(&round, peer, &mut socket, delay_ms, duplicate)
+                    .await?;
+                expected.insert(hash.clone());
+            }
+            Delivery::Reannounce { reconnect } => {
+                assert!(!shared.state().already_known_tx(&hash));
+                assert!(shared.state().unknown_tx_hashes().is_empty());
+                assert!(
+                    shared
+                        .shared()
+                        .tx_pool_controller()
+                        .fetch_txs_with_cycles(HashSet::from([hash.clone()]))
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                verified.send((round.index, hash.clone(), false))?;
+                if reconnect {
+                    assert_eq!(socket.read(&mut [0]).await?, 0);
+                    unregister(&mut end, peer).await;
+                    (socket, _) = listener.accept().await?;
+                    peer = PeerIndex::from(round.index + 1);
+                    register(&mut end, peer).await;
+                }
+                end.receive_transaction(&round, peer, &mut socket, 0, false)
+                    .await?;
+                expected.insert(hash.clone());
+            }
         }
         let pool = shared.shared().tx_pool_controller();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -115,14 +150,15 @@ pub(super) async fn run(
 
 pub(super) struct Fanout {
     verified: Vec<UnboundedReceiver<Checkpoint>>,
-    links: BTreeMap<PeerIndex, TcpStream>,
+    // Indexed by leaf, independent of changing session IDs.
+    links: Vec<(PeerIndex, TcpStream)>,
 }
 
 impl Fanout {
     pub(super) fn new(verified: Vec<UnboundedReceiver<Checkpoint>>) -> Self {
         Self {
             verified,
-            links: BTreeMap::new(),
+            links: Vec::new(),
         }
     }
 
@@ -132,9 +168,13 @@ impl Fanout {
             let peer = PeerIndex::from(100 + index);
             let socket = TcpStream::connect((*name, 2345)).await?;
             register(end, peer).await;
-            self.links.insert(peer, socket);
+            self.links.push((peer, socket));
         }
         Ok(())
+    }
+
+    pub(super) fn sessions(&self) -> impl Iterator<Item = PeerIndex> + '_ {
+        self.links.iter().map(|(peer, _)| *peer)
     }
 
     pub(super) fn check(
@@ -144,7 +184,7 @@ impl Fanout {
         sync: &HashSet<PeerIndex>,
         hash: &Byte32,
     ) {
-        let all = sync.iter().chain(self.links.keys()).copied().collect();
+        let all = sync.iter().copied().chain(self.sessions()).collect();
         check_protocol_sessions(
             node.sync.shared(),
             &node.context,
@@ -167,19 +207,47 @@ impl Fanout {
             return Ok(received);
         }
         end.announce().await;
-        let mut sent = end.context.take_sent_messages();
-        sent.sort_by_key(|(_, to, _)| *to);
+        let sent = end.context.take_sent_messages();
         assert_eq!(sent.len(), self.links.len());
-        for (index, ((peer, socket), (id, to, data))) in self.links.iter_mut().zip(sent).enumerate()
-        {
-            assert_eq!((id, to), (end.context.protocol_id(), *peer));
+        let mut announcements = BTreeMap::new();
+        for (id, to, data) in sent {
+            assert_eq!(id, end.context.protocol_id());
             assert_eq!(data.as_ref(), round.announcement().as_slice());
+            assert!(announcements.insert(to, data).is_none());
+        }
+        let id = end.context.protocol_id();
+        for (index, (peer, socket)) in self.links.iter_mut().enumerate() {
+            let data = &announcements[peer];
             if matches!(round.downstream[index], Delivery::Deliver { .. }) {
-                write_frame(socket, id, &data).await?;
+                write_frame(socket, id, data).await?;
             }
         }
         for (index, (peer, socket)) in self.links.iter_mut().enumerate() {
-            let delivered = matches!(round.downstream[index], Delivery::Deliver { .. });
+            let action = round.downstream[index];
+            if let Delivery::Reannounce { reconnect } = action {
+                assert_eq!(
+                    self.verified[index].recv().await,
+                    Some((round.index, round.tx.hash(), false))
+                );
+                let old = *peer;
+                if reconnect {
+                    socket.shutdown().await?;
+                    unregister(end, old).await;
+                    *socket = TcpStream::connect((HOSTS[index], 2345)).await?;
+                    *peer = PeerIndex::from(100 + HOSTS.len() + round.index);
+                    register(end, *peer).await;
+                }
+                // Explicitly replay the omitted frame. Relay does not promise an automatic retry.
+                write_frame(socket, id, &announcements[&old]).await?;
+                progress(|| {
+                    format!(
+                        "reannounce round={} leaf={index} session={old:?}->{peer:?} hash={:?}",
+                        round.index,
+                        round.tx.hash()
+                    )
+                });
+            }
+            let delivered = !matches!(action, Delivery::Drop);
             if delivered {
                 end.respond(*peer, socket).await?;
             }
@@ -213,19 +281,32 @@ fn persistent_relay_links_recover_after_loss() {
 }
 
 #[test]
-fn fault_plan_keeps_first_and_last_deliveries() {
+fn reannouncements_recover_across_session_changes() {
+    trace_case::check(trace_case::Case::Continuous {
+        seed: 7,
+        rounds_per_stage: 6,
+        nodes: 6,
+    });
+}
+
+#[test]
+fn fault_plan_alternates_recovery_between_clean_rounds() {
     let mut rng = StdRng::seed_from_u64(7);
     for count in 0..=HOSTS.len() {
         for index in 0..4 {
             let actions = plan(&mut rng, count, index, 4);
             assert_eq!(actions.len(), count);
-            assert_eq!(
-                actions
-                    .iter()
-                    .filter(|a| matches!(a, Delivery::Drop))
-                    .count(),
-                usize::from(count > 0 && (1..3).contains(&index))
-            );
+            let faults: Vec<_> = actions
+                .iter()
+                .filter(|a| !matches!(a, Delivery::Deliver { .. }))
+                .collect();
+            match (count, index) {
+                (0, _) | (_, 0 | 3) => assert!(faults.is_empty()),
+                (1 | 2, _) => assert!(matches!(faults.as_slice(), [Delivery::Drop])),
+                _ => assert!(
+                    matches!(faults.as_slice(), [Delivery::Reannounce { reconnect }] if *reconnect == (index == 2))
+                ),
+            }
         }
     }
 }

@@ -508,7 +508,8 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
             let leaves = if round.downstream.is_empty() {
                 String::new()
             } else {
-                format!(" delivered={received:?}")
+                let sessions: Vec<_> = downstream.sessions().collect();
+                format!(" delivered={received:?} sessions={sessions:?}")
             };
             format!(
                 "verified round={} owner={peer:?}{leaves} pool={}",
