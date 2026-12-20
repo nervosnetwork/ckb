@@ -628,3 +628,15 @@ from the same deterministic chain and opens the follower's RocksDB directory
 again. It checks the tip hash and stored block before adding another extension.
 This covers orderly chain database recovery. It makes no claim about crash
 recovery, transaction pool persistence or peer identity across sessions.
+
+### Recovery after worker exit
+
+The `interrupted` case uses an isolated process and a parent-owned database
+directory. After reading the two requested blocks and checking ownership, the
+worker records its current tip and exits with status 86 before dispatching
+either block. The parent requires both the exit status and the interruption
+checkpoint. A second worker checks the stored tip and block, retries the
+same round inputs and verifies forward progress. The trace comparison rejects
+a changed target or a different reopened tip. Only the follower chain database
+is shared across processes. This covers loss of in-memory requests at a
+protocol boundary, without simulating a torn write or a power failure.

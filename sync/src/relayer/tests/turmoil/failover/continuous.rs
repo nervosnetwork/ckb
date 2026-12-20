@@ -12,6 +12,7 @@ use fanout::{Delivery, Fanout};
 #[derive(Clone, Debug)]
 struct Round {
     index: usize,
+    interrupt: bool,
     primary: usize,
     failover: bool,
     reverse: bool,
@@ -448,6 +449,25 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
         let monitor = watch_progress(&shared, peer, round.height, updates.clone());
         let download = async {
             let frames = receive_blocks(&mut node, peer, &mut socket, &round).await?;
+            if round.interrupt {
+                // Both frames are still owned by Sync. Exit only the isolated worker,
+                // without dropping the chain services or closing RocksDB cleanly.
+                assert_eq!(
+                    shared
+                        .state()
+                        .read_inflight_blocks()
+                        .peer_inflight_count(peer),
+                    2
+                );
+                progress(|| {
+                    format!(
+                        "interrupted round={} tip={}",
+                        round.index,
+                        shared.active_chain().tip_header().hash()
+                    )
+                });
+                std::process::exit(trace_case::INTERRUPTED);
+            }
             end.receive_transaction(&round, peer, &mut socket, 0, round.duplicate)
                 .await?;
             tokio::time::sleep(Duration::from_millis(round.delay_ms)).await;
@@ -634,6 +654,7 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
     seed: u64,
     rounds_per_stage: usize,
     nodes: usize,
+    recovery: Option<(PathBuf, bool)>,
 ) {
     progress(|| format!("seed={seed} continuous"));
     let (_runtime, chain, relay, dep) = build_fixture_chain(REPLAY_EPOCH_MS);
@@ -647,10 +668,17 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
     let mut start = shared.snapshot().tip_header().hash();
     let mut rng = StdRng::seed_from_u64(seed);
     let mut faults = StdRng::seed_from_u64(seed ^ u64::from_le_bytes(*b"relayhop"));
-    let db = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let (path, interrupt, resume) = match recovery {
+        Some((path, resume)) => (path, !resume, resume),
+        None => (scratch.path().join("db"), false, false),
+    };
     for phase in 0..2 {
         let mut rounds = Vec::new();
-        for index in phase * rounds_per_stage..(phase + 1) * rounds_per_stage {
+        // Interrupt during the first download of the next stage. The new
+        // process regenerates the same inputs but only runs the second stage.
+        let end = (phase + 1) * rounds_per_stage + usize::from(interrupt);
+        for index in phase * rounds_per_stage..end {
             let started = std::time::Instant::now();
             while shared
                 .tx_pool_controller()
@@ -676,6 +704,7 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
             extend(height);
             rounds.push(Round {
                 index,
+                interrupt: interrupt && index == rounds_per_stage,
                 height,
                 tip: shared.snapshot().tip_header().hash(),
                 tx,
@@ -694,15 +723,24 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
             });
         }
         let tip = rounds.last().unwrap().tip.clone();
+        if resume && phase == 0 {
+            start = tip;
+            continue;
+        }
         stage(
             seed,
             consensus.clone(),
             network.clone(),
-            db.path().join("db"),
+            path.clone(),
             rounds,
             start,
         );
         start = tip;
     }
     progress(|| format!("complete {start}"));
+}
+
+#[test]
+fn restart_with_inflight_downloads() {
+    trace_case::check(trace_case::Case::Interrupted { seed: 7 });
 }

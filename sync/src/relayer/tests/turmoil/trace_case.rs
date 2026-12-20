@@ -11,6 +11,9 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "scenario", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Case {
+    Interrupted {
+        seed: u64,
+    },
     Continuous {
         seed: u64,
         rounds_per_stage: usize,
@@ -115,11 +118,20 @@ fn trace_worker() {
         return;
     };
     match serde_json::from_str(&input).unwrap() {
+        Case::Interrupted { seed } => {
+            let path = PathBuf::from(env::var_os("CKB_DST_RECOVERY_DB").unwrap());
+            let resume = match env::var("CKB_DST_RECOVERY_PHASE").unwrap().as_str() {
+                "interrupt" => false,
+                "resume" => true,
+                phase => panic!("invalid recovery phase {phase}"),
+            };
+            failover::run_continuous(seed, RECOVERY_ROUNDS, 3, Some((path, resume)));
+        }
         Case::Continuous {
             seed,
             rounds_per_stage,
             nodes,
-        } => failover::run_continuous(seed, rounds_per_stage, nodes),
+        } => failover::run_continuous(seed, rounds_per_stage, nodes, None),
         Case::Failover {
             seed,
             delay_ms,
@@ -136,12 +148,20 @@ fn trace_worker() {
     }
 }
 
-fn check_continuous_milestones(lines: &[&str], rounds: usize) {
-    assert_eq!(lines.len(), 4 * rounds + 3);
-    let mut events = lines.iter().skip(1);
+fn check_continuous_milestones(lines: &[&str], rounds: usize, interrupted: bool) {
+    let mut events = lines.iter().copied().skip(1);
     for index in 0..2 * rounds {
         if index == rounds {
-            assert!(events.next().unwrap().starts_with("reopened "));
+            if interrupted {
+                let attempt = events.next().unwrap();
+                let interruption = events.next().unwrap();
+                assert_eq!(events.next().unwrap(), lines[0]);
+                let tip = events.next().unwrap().strip_prefix("reopened ").unwrap();
+                assert_eq!(interruption, format!("interrupted round={index} tip={tip}"));
+                assert_eq!(Some(attempt), events.clone().next(), "retry inputs changed");
+            } else {
+                assert!(events.next().unwrap().starts_with("reopened "));
+            }
         }
         assert!(
             events
@@ -157,6 +177,7 @@ fn check_continuous_milestones(lines: &[&str], rounds: usize) {
         assert!(verified.ends_with(&format!(" pool={}", index % rounds + 1)));
     }
     assert!(events.next().unwrap().starts_with("complete "));
+    assert!(events.next().is_none());
 }
 
 #[test]
@@ -173,11 +194,68 @@ fn continuous_trace_rejects_repeated_round_after_restart() {
             "complete tip",
         ],
         1,
+        false,
     );
+}
+
+#[test]
+#[should_panic(expected = "retry inputs changed")]
+fn interrupted_trace_rejects_changed_target() {
+    check_continuous_milestones(
+        &[
+            "seed=7 continuous",
+            "round=0 tip=A",
+            "verified round=0 pool=1",
+            "round=1 tip=B",
+            "interrupted round=1 tip=A",
+            "seed=7 continuous",
+            "reopened A",
+            "round=1 tip=C",
+            "verified round=1 pool=1",
+            "complete C",
+        ],
+        1,
+        true,
+    );
+}
+
+pub(super) const INTERRUPTED: i32 = 86;
+const RECOVERY_ROUNDS: usize = 4;
+
+fn launch(case: Case, recovery: Option<(&Path, &str)>) -> (std::process::Output, String) {
+    let (output, journal) = watchdog::run(
+        "relayer::tests::turmoil::trace_case::trace_worker",
+        watchdog::trace_timeout(),
+        &format!("{case:?}"),
+        |command| {
+            if let Some((path, phase)) = recovery {
+                command
+                    .env("CKB_DST_RECOVERY_DB", path)
+                    .env("CKB_DST_RECOVERY_PHASE", phase);
+            }
+            command.env(
+                "CKB_DST_TRACE_WORKER",
+                serde_json::to_string(&case).unwrap(),
+            );
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
+    let journal = fs::read_to_string(journal.path()).unwrap();
+    (output, journal)
 }
 
 fn observe(case: Case) -> Observation {
     let (seed, markers): (_, &[&str]) = match case {
+        Case::Interrupted { seed } => (
+            seed,
+            &[
+                "verified round=0 ",
+                "interrupted round=",
+                "reopened ",
+                "verified round=",
+                "complete ",
+            ],
+        ),
         Case::Continuous {
             seed,
             rounds_per_stage,
@@ -227,41 +305,54 @@ fn observe(case: Case) -> Observation {
             )
         }
     };
-    let (output, journal) = watchdog::run(
-        "relayer::tests::turmoil::trace_case::trace_worker",
-        watchdog::trace_timeout(),
-        &format!("{case:?}"),
-        |command| {
-            command.env(
-                "CKB_DST_TRACE_WORKER",
-                serde_json::to_string(&case).unwrap(),
+    let (output, journal) = if matches!(case, Case::Interrupted { .. }) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain");
+        let (first, before) = launch(case, Some((&path, "interrupt")));
+        if first.status.code() == Some(INTERRUPTED) {
+            assert!(
+                before
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .starts_with("interrupted round=")
             );
-        },
-    )
-    .unwrap_or_else(|err| panic!("{err}"));
-    let journal = fs::read_to_string(journal.path()).unwrap();
+            let (second, after) = launch(case, Some((&path, "resume")));
+            (second, before + &after)
+        } else {
+            assert!(!first.status.success(), "worker missed the interruption");
+            (first, before)
+        }
+    } else {
+        launch(case, None)
+    };
     assert!(
         journal.starts_with(&format!("seed={seed} ")),
         "worker did not start: {output:?}"
     );
     // Live pool and chain workers can finish at different virtual times.
     // Retain the raw watchdog log on failure, compare semantic milestones only.
-    let journal = if let Case::Continuous {
-        rounds_per_stage, ..
-    } = case
-    {
+    let journal = if matches!(case, Case::Continuous { .. } | Case::Interrupted { .. }) {
         let milestones = journal
             .lines()
             .filter(|line| {
                 line.starts_with("seed=")
                     || line.starts_with("round=")
                     || line.starts_with("verified round=")
+                    || line.starts_with("interrupted ")
                     || line.starts_with("reopened ")
                     || line.starts_with("complete ")
             })
             .collect::<Vec<_>>();
         if output.status.success() {
-            check_continuous_milestones(&milestones, rounds_per_stage);
+            if let Case::Continuous {
+                rounds_per_stage, ..
+            } = case
+            {
+                check_continuous_milestones(&milestones, rounds_per_stage, false);
+            } else {
+                check_continuous_milestones(&milestones, RECOVERY_ROUNDS, true);
+            }
         }
         milestones.join("\n")
     } else {
@@ -345,6 +436,7 @@ fn reproduce(failure: &Failure) {
 fn reductions(case: Case) -> Vec<Case> {
     let mut variants = Vec::new();
     match case {
+        Case::Interrupted { .. } => {}
         Case::Continuous {
             seed,
             rounds_per_stage,

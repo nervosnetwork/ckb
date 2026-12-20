@@ -246,6 +246,19 @@ per stage when the same failure checkpoints survive.
 See the [protocol fixture](../sync/src/relayer/tests/turmoil.md#continuous-downloads-and-restart)
 for transport and restart boundaries.
 
+### Interrupted Sync download
+
+```sh
+echo '{"scenario":"interrupted","seed":7}' > interrupted.json
+python3 dst/replay.py --trace interrupted.json
+```
+
+A three-node worker completes four rounds. It exits without normal teardown
+when both responses for the next round have arrived but are still in flight
+in Sync. A fresh worker reopens the same temporary chain database, retries
+that round and completes the second group of four rounds. Replay compares
+two independent pairs of workers, each with its own database.
+
 ### Recording environment
 
 New session and failure files include the Git revision and tracked-change
