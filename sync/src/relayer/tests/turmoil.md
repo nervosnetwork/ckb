@@ -575,9 +575,11 @@ its download ownership and request both blocks from the remaining source.
 The harness checks each response against the in-flight map before optionally
 dispatching the child before the parent. This reordering occurs above TCP.
 
-The follower's real Relay handler receives scripted announcements and a
-response while both blocks are pending. The transaction spends a distinct
-cell from the previous tip. After each round the active tip and the transaction
+The winning source submits a transaction to its own pool. Its Relay handler
+announces the hash over the same TCP stream as Sync and answers the follower's
+GetRelayTransactions from the pool. The follower checks the frames and declared
+cycles and dispatches the actual bytes while both blocks are pending. The
+transaction spends a distinct cell from the previous tip. After each round the active tip and the transaction
 pool tip must agree, the pool must return every transaction from that stage,
 and the request queues and disconnected sessions must be clean. Header replies,
 primary closure and forward block progress have separate virtual deadlines.

@@ -1,5 +1,6 @@
 //! Multiple downloads and verified transactions on the same three nodes.
 use super::*;
+use crate::relayer::TX_HASHES_TOKEN;
 use crate::relayer::tests::{helper, tentacle_turmoil::simulation_seeds};
 use ckb_types::core::TransactionView;
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -32,8 +33,180 @@ impl Round {
     }
 }
 
-async fn serve_rounds(consensus: Consensus, source: usize, rounds: Vec<Round>) -> turmoil::Result {
-    let mut node = Node::new(consensus, 0).await;
+async fn pooled_node(consensus: Consensus, network: ckb_network::NetworkController) -> Node {
+    let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
+    let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db_and_handle(handle)
+        .consensus(consensus)
+        .build()
+        .unwrap();
+    let chain = ChainServiceScope::new(pack.take_chain_services_builder());
+    pack.take_tx_pool_builder().start(network);
+    let shared = Arc::new(crate::SyncShared::new(
+        shared,
+        Default::default(),
+        pack.take_relay_tx_receiver(),
+    ));
+    Node::start(shared, chain).await
+}
+
+async fn extend_to(node: &Node, height: u64) {
+    let state = node.sync.shared().shared().clone();
+    let controller = node.chain.chain_controller().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::tests::util::generate_blocks(&state, &controller, height)
+    })
+    .await
+    .unwrap();
+    wait_pool_tip(node.sync.shared()).await;
+}
+
+struct Endpoint {
+    relay: crate::Relayer,
+    context: Arc<MockProtocolContext>,
+    protocol: Arc<dyn CKBProtocolContext + Sync>,
+    ask: Duration,
+    announce: Duration,
+}
+
+impl Endpoint {
+    async fn new(node: &Node) -> Self {
+        let mut relay = crate::Relayer::new(
+            node.chain.chain_controller().clone(),
+            Arc::clone(node.sync.shared()),
+        );
+        let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        relay.init(Arc::clone(&protocol)).await;
+        let timers = context.take_notifications();
+        let interval = |token| {
+            timers
+                .iter()
+                .find_map(|(delay, t)| (*t == token).then_some(*delay))
+                .unwrap()
+        };
+        Self {
+            relay,
+            context,
+            protocol,
+            ask: interval(ASK_FOR_TXS_TOKEN),
+            announce: interval(TX_HASHES_TOKEN),
+        }
+    }
+
+    async fn announce(&mut self) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while self.context.sent_messages_len() == 0 {
+                tokio::time::sleep(self.announce).await;
+                self.relay
+                    .notify(Arc::clone(&self.protocol), TX_HASHES_TOKEN)
+                    .await;
+            }
+        })
+        .await
+        .expect("verified transaction was not announced");
+    }
+
+    async fn send_one(&self, peer: PeerIndex, socket: &mut TcpStream) -> std::io::Result<()> {
+        self.context.wait_for_sent_messages(1).await;
+        let messages = self.context.take_sent_messages();
+        assert_eq!(messages.len(), 1);
+        let (id, to, bytes) = &messages[0];
+        assert_eq!((*id, *to), (self.context.protocol_id(), peer));
+        write_frame(socket, *id, bytes).await
+    }
+
+    // Compare actual wire frames against the fixture, including declared cycles.
+    async fn receive_transaction(
+        &mut self,
+        round: &Round,
+        peer: PeerIndex,
+        socket: &mut TcpStream,
+    ) -> std::io::Result<()> {
+        let hash = round.tx.hash();
+        let announcement = packed::RelayMessage::new_builder()
+            .set(
+                packed::RelayTransactionHashes::new_builder()
+                    .tx_hashes(vec![hash.clone()])
+                    .build(),
+            )
+            .build();
+        let (id, bytes) = read_frame(socket).await?;
+        assert_eq!(id, self.context.protocol_id());
+        assert_eq!(bytes, announcement.as_slice());
+        let bytes = ckb_types::bytes::Bytes::from(bytes);
+        for _ in 0..=usize::from(round.duplicate) {
+            self.relay
+                .received(Arc::clone(&self.protocol), peer, bytes.clone())
+                .await;
+        }
+        tokio::time::sleep(self.ask).await;
+        self.relay
+            .notify(Arc::clone(&self.protocol), ASK_FOR_TXS_TOKEN)
+            .await;
+        let request = packed::RelayMessage::new_builder()
+            .set(
+                packed::GetRelayTransactions::new_builder()
+                    .tx_hashes(vec![hash.clone()])
+                    .build(),
+            )
+            .build();
+        let sent = self.context.take_sent_messages();
+        assert_eq!(
+            sent,
+            [(self.context.protocol_id(), peer, request.as_bytes())]
+        );
+        write_frame(socket, sent[0].0, &sent[0].2).await?;
+        let shared = Arc::clone(self.relay.shared());
+        assert_eq!(
+            shared
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .unwrap()
+                .requesting_peer(),
+            Some(peer)
+        );
+        let response = packed::RelayMessage::new_builder()
+            .set(
+                packed::RelayTransactions::new_builder()
+                    .transactions(vec![
+                        packed::RelayTransaction::new_builder()
+                            .transaction(round.tx.data())
+                            .cycles(round.cycles)
+                            .build(),
+                    ])
+                    .build(),
+            )
+            .build();
+        let (id, bytes) = read_frame(socket).await?;
+        assert_eq!(id, self.context.protocol_id());
+        assert_eq!(bytes, response.as_slice());
+        self.relay
+            .received(Arc::clone(&self.protocol), peer, bytes.into())
+            .await;
+        assert!(shared.state().already_known_tx(&hash));
+        assert!(shared.state().unknown_tx_hashes().is_empty());
+        Ok(())
+    }
+
+    async fn respond(&mut self, peer: PeerIndex, socket: &mut TcpStream) -> std::io::Result<()> {
+        let (id, request) = read_frame(socket).await?;
+        assert_eq!(id, self.context.protocol_id());
+        self.relay
+            .received(Arc::clone(&self.protocol), peer, request.into())
+            .await;
+        self.send_one(peer, socket).await
+    }
+}
+
+async fn serve_rounds(
+    consensus: Consensus,
+    network: ckb_network::NetworkController,
+    source: usize,
+    rounds: Vec<Round>,
+) -> turmoil::Result {
+    let mut node = pooled_node(consensus, network).await;
+    let mut end = Endpoint::new(&node).await;
     let listener = TcpListener::bind("0.0.0.0:2345").await?;
     for round in rounds {
         if source != round.primary && source != round.winner() {
@@ -41,16 +214,18 @@ async fn serve_rounds(consensus: Consensus, source: usize, rounds: Vec<Round>) -
         }
         let (mut socket, _) = listener.accept().await?;
         let peer = round.peer(source);
-        crate::tests::util::generate_blocks(
-            node.sync.shared().shared(),
-            node.chain.chain_controller(),
-            round.height,
-        );
+        extend_to(&node, round.height).await;
         assert_eq!(
             node.sync.shared().active_chain().tip_header().hash(),
             round.tip
         );
-        node.connect(peer).await;
+        register_session(&node.context, &end.context, peer, "3");
+        node.sync
+            .connected(Arc::clone(&node.context) as _, peer, "3")
+            .await;
+        end.relay
+            .connected(Arc::clone(&end.protocol), peer, "3")
+            .await;
         node.receive(peer, &mut socket).await;
         node.send(peer, &mut socket, 1, 1).await;
         node.receive(peer, &mut socket).await;
@@ -58,73 +233,22 @@ async fn serve_rounds(consensus: Consensus, source: usize, rounds: Vec<Round>) -
         let count = if source == round.winner() { 2 } else { 0 };
         node.send(peer, &mut socket, 2, count).await;
         if count > 0 {
+            let pool = node.sync.shared().shared().tx_pool_controller();
+            pool.notify_txs_async(vec![round.tx.clone()]).await.unwrap();
+            end.announce().await;
+            end.send_one(peer, &mut socket).await?;
+            end.respond(peer, &mut socket).await?;
             assert_eq!(socket.read(&mut [0]).await?, 0);
         }
         drop(socket);
+        end.relay
+            .disconnected(Arc::clone(&end.protocol), peer)
+            .await;
+        end.context.remove_peer(peer);
+        assert!(end.context.take_bans().is_empty());
         node.disconnect(peer).await;
     }
     Ok(())
-}
-
-async fn relay_transaction(
-    round: &Round,
-    relay: &mut crate::Relayer,
-    context: &Arc<MockProtocolContext>,
-    tick: Duration,
-) {
-    let peer = round.peer(round.winner());
-    let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(context) as _;
-    let hash = round.tx.hash();
-    let announcement = packed::RelayMessage::new_builder()
-        .set(
-            packed::RelayTransactionHashes::new_builder()
-                .tx_hashes(vec![hash.clone()])
-                .build(),
-        )
-        .build();
-    for _ in 0..=usize::from(round.duplicate) {
-        relay
-            .received(Arc::clone(&protocol), peer, announcement.as_bytes())
-            .await;
-    }
-    tokio::time::sleep(tick).await;
-    relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
-    let request = packed::RelayMessage::new_builder()
-        .set(
-            packed::GetRelayTransactions::new_builder()
-                .tx_hashes(vec![hash.clone()])
-                .build(),
-        )
-        .build();
-    assert_eq!(
-        context.take_sent_messages(),
-        [(context.protocol_id(), peer, request.as_bytes())]
-    );
-    let shared = Arc::clone(relay.shared());
-    assert_eq!(
-        shared
-            .state()
-            .unknown_tx_hashes()
-            .get_priority(&hash)
-            .unwrap()
-            .requesting_peer(),
-        Some(peer)
-    );
-    let response = packed::RelayMessage::new_builder()
-        .set(
-            packed::RelayTransactions::new_builder()
-                .transactions(vec![
-                    packed::RelayTransaction::new_builder()
-                        .transaction(round.tx.data())
-                        .cycles(round.cycles)
-                        .build(),
-                ])
-                .build(),
-        )
-        .build();
-    relay.received(protocol, peer, response.as_bytes()).await;
-    assert!(shared.state().already_known_tx(&hash));
-    assert!(shared.state().unknown_tx_hashes().is_empty());
 }
 
 async fn wait_pool_tip(shared: &Arc<crate::SyncShared>) {
@@ -204,15 +328,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         .notify_controller()
         .watch_new_block("continuous")
         .await;
-    let mut relay = crate::Relayer::new(node.chain.chain_controller().clone(), Arc::clone(&shared));
-    let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
-    let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
-    relay.init(Arc::clone(&protocol)).await;
-    let tick = context
-        .take_notifications()
-        .into_iter()
-        .find_map(|(d, t)| (t == ASK_FOR_TXS_TOKEN).then_some(d))
-        .unwrap();
+    let mut end = Endpoint::new(&node).await;
     wait_pool_tip(&shared).await;
     let mut rejects = shared
         .shared()
@@ -223,7 +339,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
     let mut connected = HashSet::new();
     for round in rounds {
         let hash = round.tx.hash();
-        check_session_state(&shared, &node.context, &context, &connected, &hash).unwrap();
+        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
         assert_eq!(
             shared.active_chain().tip_header().number() + 2,
             round.height
@@ -251,11 +367,13 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         for source in [round.primary, 1 - round.primary] {
             let peer = round.peer(source);
             let mut socket = TcpStream::connect((HOSTS[source], 2345)).await?;
-            register_session(&node.context, &context, peer, "3");
+            register_session(&node.context, &end.context, peer, "3");
             node.sync
                 .connected(Arc::clone(&node.context) as _, peer, "3")
                 .await;
-            relay.connected(Arc::clone(&protocol), peer, "3").await;
+            end.relay
+                .connected(Arc::clone(&end.protocol), peer, "3")
+                .await;
             connected.insert(peer);
             node.request(peer, &mut socket, SEND_GET_HEADERS_TOKEN)
                 .await;
@@ -264,7 +382,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
                 break;
             }
         }
-        check_session_state(&shared, &node.context, &context, &connected, &hash).unwrap();
+        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
         tokio::time::timeout(STALL_WINDOW, async {
             for (peer, socket) in &mut links {
                 node.receive(*peer, socket).await;
@@ -290,8 +408,10 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
                     .expect("primary remained connected")?,
                 0
             );
-            relay.disconnected(Arc::clone(&protocol), peer).await;
-            context.remove_peer(peer);
+            end.relay
+                .disconnected(Arc::clone(&end.protocol), peer)
+                .await;
+            end.context.remove_peer(peer);
             node.disconnect(peer).await;
             connected.remove(&peer);
             assert_eq!(
@@ -301,11 +421,11 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         }
         let (peer, mut socket) = links.pop().unwrap();
         assert_eq!(peer, round.peer(round.winner()));
-        check_session_state(&shared, &node.context, &context, &connected, &hash).unwrap();
+        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
         let monitor = watch_progress(&shared, peer, round.height, updates.clone());
         let download = async {
             let frames = receive_blocks(&mut node, peer, &mut socket, &round).await?;
-            relay_transaction(&round, &mut relay, &context, tick).await;
+            end.receive_transaction(&round, peer, &mut socket).await?;
             tokio::time::sleep(Duration::from_millis(round.delay_ms)).await;
             for frame in frames {
                 node.deliver(peer, frame).await;
@@ -348,13 +468,15 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         .await
         .expect("pool did not retain all transactions");
         drop(socket);
-        relay.disconnected(Arc::clone(&protocol), peer).await;
-        context.remove_peer(peer);
+        end.relay
+            .disconnected(Arc::clone(&end.protocol), peer)
+            .await;
+        end.context.remove_peer(peer);
         node.disconnect(peer).await;
         connected.remove(&peer);
-        check_session_state(&shared, &node.context, &context, &connected, &hash).unwrap();
+        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
         assert!(connected.is_empty());
-        assert_eq!(context.sent_messages_len(), 0);
+        assert_eq!(end.context.sent_messages_len(), 0);
         assert_eq!(node.context.sent_messages_len(), 0);
         progress(|| {
             format!(
@@ -381,7 +503,10 @@ fn stage(
         .simulation_duration(Duration::from_secs(120))
         .build();
     for (i, name) in HOSTS.into_iter().enumerate() {
-        sim.client(name, serve_rounds(consensus.clone(), i, rounds.clone()));
+        sim.client(
+            name,
+            serve_rounds(consensus.clone(), network.clone(), i, rounds.clone()),
+        );
     }
     sim.client("follower", async move {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
