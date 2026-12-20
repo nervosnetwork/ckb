@@ -667,3 +667,8 @@ received 69 empty replies in 2,000 simulated seconds without fetching a
 block. Extending the backup by one block restored progress to height four
 about 1.2 seconds later. The observation window is a test input. Unlike the
 lost-response case, header polling continues throughout the stall.
+
+The [late-backup corpus input](fixtures/traces/late-backup.json) runs this
+characterization twice in fresh processes under `make test-dst-p2p-traces`.
+It captures the current stall. If a production change enables earlier recovery,
+replace the stall expectation with a bounded progress assertion.

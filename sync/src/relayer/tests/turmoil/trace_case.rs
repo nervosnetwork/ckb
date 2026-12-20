@@ -11,6 +11,9 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "scenario", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Case {
+    LateBackup {
+        seed: u64,
+    },
     Interrupted {
         seed: u64,
         #[serde(default, skip_serializing_if = "is_default")]
@@ -165,6 +168,7 @@ fn trace_worker() {
         return;
     };
     match serde_json::from_str::<Case>(&input).unwrap().resolve() {
+        Case::LateBackup { seed } => failover::late_backup::run(seed),
         Case::Interrupted { seed, schedule, .. } => {
             let path = PathBuf::from(env::var_os("CKB_DST_RECOVERY_DB").unwrap());
             let resume = match env::var("CKB_DST_RECOVERY_PHASE").unwrap().as_str() {
@@ -302,6 +306,7 @@ fn launch(case: &Case, recovery: Option<(&Path, &str)>) -> (std::process::Output
 
 fn observe(input: &Case) -> Observation {
     let (seed, markers): (_, &[&str]) = match *input {
+        Case::LateBackup { seed } => (seed, &["stalled tip=0 ", "recovered tip="]),
         Case::Interrupted { seed, .. } => (
             seed,
             &[
@@ -506,6 +511,7 @@ fn reproduce(failure: &Failure) {
 fn reductions(case: Case) -> Vec<Case> {
     let mut variants = Vec::new();
     match case {
+        Case::LateBackup { .. } => {}
         Case::Interrupted {
             seed,
             fork: true,

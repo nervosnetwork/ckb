@@ -27,9 +27,14 @@ async fn exchange_headers(client: &mut Node, server: &mut Node, peer: PeerIndex)
 
 #[test]
 fn late_backup_with_matching_tip() {
+    run(7);
+}
+
+pub(in crate::relayer::tests::turmoil) fn run(seed: u64) {
+    progress(|| format!("seed={seed} late-backup"));
     let consensus = fixture_consensus();
     let mut sim = turmoil::Builder::new()
-        .rng_seed(7)
+        .rng_seed(seed)
         .tick_duration(Duration::from_millis(10))
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
         .simulation_duration(Duration::from_secs(2200))
@@ -84,7 +89,7 @@ fn late_backup_with_matching_tip() {
                 assert!(empty > 1);
                 assert_eq!(shared.active_chain().tip_header().number(), 0);
                 assert!(shared.state().peers().get_best_known_header(b).is_none());
-                eprintln!("after {elapsed:?}: {empty} empty replies");
+                progress(|| format!("stalled tip=0 empty={empty} elapsed={elapsed:?}"));
                 let source = backup.sync.shared();
                 crate::tests::util::generate_blocks(
                     source.shared(),
@@ -162,7 +167,7 @@ fn late_backup_with_matching_tip() {
             shared.state().read_inflight_blocks().total_inflight_count(),
             0
         );
-        eprintln!("caught up after {:?}", start.elapsed());
+        progress(|| format!("recovered tip={target} elapsed={:?}", start.elapsed()));
         client.disconnect(b).await;
         backup.disconnect(b).await;
         Ok(())
