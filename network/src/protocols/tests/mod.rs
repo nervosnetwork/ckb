@@ -112,6 +112,22 @@ fn net_service_start(
     required_flags: Flags,
     self_flags: Flags,
 ) -> Node {
+    net_service_with_relay(
+        name,
+        enable_discovery_push,
+        required_flags,
+        self_flags,
+        None,
+    )
+}
+
+fn net_service_with_relay(
+    name: String,
+    enable_discovery_push: bool,
+    required_flags: Flags,
+    self_flags: Flags,
+    relay: Option<Box<dyn crate::CKBProtocolHandler>>,
+) -> Node {
     let tmp_dir = tempdir().expect("create tempdir failed");
     let config = NetworkConfig {
         max_peers: 19,
@@ -214,6 +230,18 @@ fn net_service_start(
         .insert_protocol(disconnect_message_meta)
         .insert_protocol(feeler_meta);
 
+    let service_builder = if let Some(handler) = relay {
+        service_builder.insert_protocol(
+            crate::CKBProtocol::new_with_support_protocol(
+                SupportProtocols::RelayV3,
+                handler,
+                Arc::clone(&network_state),
+            )
+            .build(),
+        )
+    } else {
+        service_builder
+    };
     let mut p2p_service = service_builder
         .handshake_type(network_state.local_private_key().clone().into())
         .upnp(config.upnp)
@@ -750,4 +778,52 @@ fn test_dont_reset_peer_flags_on_disconnect() {
 
     check_flags(&node1);
     check_flags(&node2);
+}
+
+#[test]
+fn relay_disconnect_cleanup_while_inactive() {
+    use crate::{BoxedCKBProtocolContext, CKBProtocolHandler};
+    use std::sync::{atomic::Ordering, mpsc};
+
+    struct Probe(mpsc::Sender<(bool, SessionId)>);
+
+    #[crate::async_trait]
+    impl CKBProtocolHandler for Probe {
+        async fn init(&mut self, _: BoxedCKBProtocolContext) {}
+        fn notify_disconnected_when_inactive(&self) -> bool {
+            true
+        }
+        async fn connected(&mut self, _: BoxedCKBProtocolContext, peer: SessionId, _: &str) {
+            let _ = self.0.send((true, peer));
+        }
+        async fn disconnected(&mut self, _: BoxedCKBProtocolContext, peer: SessionId) {
+            let _ = self.0.send((false, peer));
+        }
+    }
+
+    let start = || {
+        let (tx, rx) = mpsc::channel();
+        let node = net_service_with_relay(
+            "/test/1".into(),
+            false,
+            Flags::COMPATIBILITY,
+            Flags::COMPATIBILITY,
+            Some(Box::new(Probe(tx))),
+        );
+        (node, rx)
+    };
+    let (local, events) = start();
+    let (remote, _) = start();
+    local.dial(
+        &remote,
+        TargetProtocol::Single(SupportProtocols::RelayV3.protocol_id()),
+    );
+    let timeout = Duration::from_secs(10);
+    let (connected, peer) = events.recv_timeout(timeout).unwrap();
+    assert!(connected);
+    local.network_state.active.store(false, Ordering::Release);
+    local.control.disconnect(peer).unwrap();
+    assert_eq!(events.recv_timeout(timeout).unwrap(), (false, peer));
+    local.control.shutdown().unwrap();
+    remote.control.shutdown().unwrap();
 }

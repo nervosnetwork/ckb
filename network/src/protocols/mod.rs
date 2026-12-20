@@ -170,6 +170,10 @@ pub trait CKBProtocolHandler: Sync + Send {
         _version: &str,
     ) {
     }
+    /// Whether disconnect cleanup must also run while network message processing is paused.
+    fn notify_disconnected_when_inactive(&self) -> bool {
+        false
+    }
     /// Called when closing protocol
     async fn disconnected(&mut self, _nc: BoxedCKBProtocolContext, _peer_index: PeerIndex) {}
     /// Called when the corresponding protocol message is received
@@ -348,7 +352,7 @@ impl ServiceProtocol for CKBHandler {
             }
         });
 
-        if !self.network_state.is_active() {
+        if !self.network_state.is_active() && !self.handler.notify_disconnected_when_inactive() {
             return;
         }
 

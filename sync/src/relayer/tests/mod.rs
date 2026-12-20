@@ -19,6 +19,7 @@ fn relay_disconnect_releases_inflight_transactions() {
     use std::{sync::Arc, time::Instant};
 
     let (_chain, mut relayer, _) = helper::build_chain(0);
+    assert!(relayer.notify_disconnected_when_inactive());
     let shared = Arc::clone(relayer.shared());
     let state = shared.state();
     let old = PeerIndex::from(1);

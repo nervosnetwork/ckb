@@ -951,6 +951,10 @@ impl CKBProtocolHandler for Relayer {
         );
     }
 
+    fn notify_disconnected_when_inactive(&self) -> bool {
+        true
+    }
+
     async fn disconnected(
         &mut self,
         _nc: Arc<dyn CKBProtocolContext + Sync>,
