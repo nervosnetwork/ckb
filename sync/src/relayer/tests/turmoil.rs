@@ -1886,6 +1886,8 @@ fn seeded_two_nodes_replay_across_processes() {
         (true, false, true, false, true),
         (true, false, true, true, true),
         (true, true, true, false, true),
+        (true, true, true, true, false),
+        (true, true, true, true, true),
     ] {
         for seed in [7, 19] {
             let first = run(seed, relay_tx, hold_link, drop_request, batch, reconnect);
@@ -1924,10 +1926,16 @@ fn seeded_two_nodes_replay_across_processes() {
                 for expected in [
                     "leader outgoing protocol=101 kind=RelayTransactionHashes count=2",
                     "follower outgoing protocol=101 kind=GetRelayTransactions count=2",
-                    "leader outgoing protocol=101 kind=RelayTransactions count=2",
-                    "follower transaction-verified",
                 ] {
                     assert!(first.contains(expected), "seed {seed}: missing {expected}");
+                }
+                if !drop_request || reconnect {
+                    assert!(
+                        first.contains(
+                            "leader outgoing protocol=101 kind=RelayTransactions count=2"
+                        )
+                    );
+                    assert!(first.contains("follower transaction-verified"));
                 }
             }
             if drop_request {
@@ -1989,6 +1997,14 @@ fn seeded_two_nodes_replay_across_processes() {
                     let injected = first
                         .find("leader fault reannounce-transaction")
                         .expect("reannouncement injected");
+                    let dropped = first
+                        .find("follower fault drop-get-relay-transactions")
+                        .unwrap();
+                    assert!(dropped < first.find("transport-disconnected").unwrap());
+                    assert!(
+                        !first[..last_connected]
+                            .contains("leader incoming protocol=101 kind=GetRelayTransactions")
+                    );
                     assert!(
                         injected < verified,
                         "transaction must be verified after reannouncement"

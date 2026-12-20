@@ -302,7 +302,12 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     let mut transaction_sent = false;
     let mut transaction_observed = false;
     let mut transaction_retained = false;
-    let mut request_expired = false;
+    let expected_hashes: std::collections::HashSet<_> = transaction
+        .iter()
+        .chain(&extra_transaction)
+        .map(|tx| tx.hash())
+        .collect();
+    let mut dropped_at = None;
     let mut chain_synchronized = false;
     let mut rejects = shared
         .shared()
@@ -447,12 +452,28 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                     let message = packed::RelayMessageReader::from_compatible_slice(&bytes).unwrap();
                     let bit = match message.to_enum() {
                         packed::RelayMessageUnionReader::RelayTransactionHashes(_) => 1,
-                        packed::RelayMessageUnionReader::GetRelayTransactions(_) => 2,
+                        packed::RelayMessageUnionReader::GetRelayTransactions(request) => {
+                            if drop_relay_request {
+                                let hashes: std::collections::HashSet<_> =
+                                    request.tx_hashes().iter().map(|h| h.to_entity()).collect();
+                                assert_eq!(request.tx_hashes().len(), expected_hashes.len());
+                                assert_eq!(hashes, expected_hashes);
+                                let pending = shared.state().unknown_tx_hashes();
+                                for hash in &hashes {
+                                    let owner = pending.get_priority(hash).and_then(|p| p.requesting_peer());
+                                    assert_eq!(owner, Some(peer), "wrong request owner for {hash}");
+                                }
+                            }
+                            2
+                        },
                         packed::RelayMessageUnionReader::RelayTransactions(_) => 4,
                         _ => 0,
                     };
                     relay_messages.fetch_or(bit, Ordering::AcqRel);
                     if drop_relay_request && bit == 2 && !dropped.swap(true, Ordering::AcqRel) {
+                        if reconnect_transport.is_none() {
+                            dropped_at = Some(turmoil::elapsed());
+                        }
                         record(&|| "fault drop-get-relay-transactions".into());
                         continue;
                     }
@@ -460,13 +481,17 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 write_frame(&mut connection.as_mut().expect("connected stream").writer, id, &bytes).await?;
             }
         }
-        if drop_relay_request && !request_expired && turmoil::elapsed() >= Duration::from_secs(32)
-            && let Some(tx) = &transaction
-            && !shared.state().already_known_tx(&tx.hash())
-            && shared.state().unknown_tx_hashes().get_priority(&tx.hash()).is_none()
-        {
-            record(&|| "transaction-request-expired".into());
-            request_expired = true;
+        if let Some(start) = dropped_at {
+            let remaining = {
+                let pending = shared.state().unknown_tx_hashes();
+                expected_hashes.iter().filter(|hash| pending.get_priority(*hash).is_some()).count()
+            };
+            if turmoil::elapsed() - start <= ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE {
+                assert_eq!(remaining, expected_hashes.len(), "request expired early");
+            } else if remaining == 0 {
+                record(&|| "transaction-request-expired".into());
+                dropped_at = None;
+            }
         }
         if observe_tip && shared.active_chain().tip_header().hash() == expected_tip {
             if !chain_synchronized {
@@ -474,12 +499,9 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
                 chain_ready.send(true).unwrap();
                 chain_synchronized = true;
             }
-            let transaction_received = if let Some(tx) = &transaction {
-                let mut expected = std::collections::HashSet::from([tx.hash()]);
-                if let Some(extra) = &extra_transaction { expected.insert(extra.hash()); }
-                let count = expected.len();
-                shared.shared().tx_pool_controller().fetch_txs_with_cycles(expected)
-                    .await.unwrap().len() == count
+            let transaction_received = if transaction.is_some() {
+                shared.shared().tx_pool_controller().fetch_txs_with_cycles(expected_hashes.clone())
+                    .await.unwrap().len() == expected_hashes.len()
             } else {
                 true
             };
@@ -501,26 +523,34 @@ async fn drive_real_sync_node(socket: TcpStream, config: SyncNodeConfig) -> std:
     }
     Ok::<(), std::io::Error>(())
     }.await;
-    if result.is_ok() && drop_relay_request && reconnect_transport.is_none() {
-        let hash = transaction.as_ref().expect("transaction to request").hash();
+    if result.is_ok() && drop_relay_request {
+        let recovered = reconnect_transport.is_some();
         let fetched = shared
             .shared()
             .tx_pool_controller()
-            .fetch_txs_with_cycles(std::collections::HashSet::from([hash.clone()]))
+            .fetch_txs_with_cycles(expected_hashes.clone())
             .await
             .expect("query follower transaction pool");
-        assert!(
-            fetched.is_empty(),
-            "transaction unexpectedly reached the follower pool"
-        );
-        assert!(!shared.state().already_known_tx(&hash));
-        assert!(
-            shared
-                .state()
-                .unknown_tx_hashes()
-                .get_priority(&hash)
-                .is_none()
-        );
+        for hash in &expected_hashes {
+            assert_eq!(
+                fetched.iter().any(|(tx, _)| &tx.hash() == hash),
+                recovered,
+                "pool state for {hash}"
+            );
+            assert_eq!(
+                shared.state().already_known_tx(hash),
+                recovered,
+                "known state for {hash}"
+            );
+            assert!(
+                shared
+                    .state()
+                    .unknown_tx_hashes()
+                    .get_priority(hash)
+                    .is_none(),
+                "still queued: {hash}"
+            );
+        }
     }
     if let Some(connection) = connection.take() {
         connection.close().await;

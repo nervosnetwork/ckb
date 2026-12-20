@@ -414,9 +414,15 @@ order remains unchanged. Fixed sorting covers one permissible ordering and does
 not test every possible production order. A batch-and-reconnect variant checks
 that both verified transactions remain in the follower's pool after reconnecting.
 A further batch variant drops the initial request and explicitly reannounces
-both hashes after reconnecting; it requires both transactions to be verified.
-A held-link
-variant checks that the leader emits its transaction announcement while the link
+both hashes after reconnecting. Two additional runs delay the original batch
+announcement and discard the whole request. Without a reconnect, both hashes
+must remain pending through the response window, then leave the queue without
+entering the known filter or pool. With a reconnect and explicit reannouncement,
+the new session must own the retry and both transactions must end up known,
+verified and absent from the request queue. The test compares the two runs of
+each scenario without requiring a particular retry delay after reconnection.
+
+A held-link variant checks that the leader emits its transaction announcement while the link
 is held, the follower receives it only after release, and relay succeeds; it also
 compares the recorded traces across processes. `hold` models delay, not packet
 loss. Another variant discards one complete `GetRelayTransactions` message at the
