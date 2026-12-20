@@ -60,6 +60,29 @@ async fn unregister(end: &mut Endpoint, peer: PeerIndex) {
 
 type Checkpoint = (usize, Byte32, bool);
 
+pub(super) fn switch_source(round: &Round) -> bool {
+    round.downstream.len() >= 2 && round.index % 2 == 1
+}
+
+async fn serve_sync(
+    node: &mut Node,
+    peer: PeerIndex,
+    mut socket: TcpStream,
+    lose: bool,
+) -> std::io::Result<()> {
+    node.connect(peer).await;
+    node.receive(peer, &mut socket).await;
+    node.send(peer, &mut socket, 1, 1).await;
+    node.receive(peer, &mut socket).await;
+    node.send(peer, &mut socket, 2, if lose { 0 } else { 2 })
+        .await;
+    if !lose {
+        assert_eq!(socket.read(&mut [0]).await?, 0);
+    }
+    node.disconnect(peer).await;
+    Ok(())
+}
+
 pub(super) async fn run(
     consensus: Consensus,
     network: ckb_network::NetworkController,
@@ -67,18 +90,85 @@ pub(super) async fn run(
     index: usize,
     verified: UnboundedSender<Checkpoint>,
 ) -> turmoil::Result {
-    let node = pooled_node(consensus, network).await;
+    let mut node = pooled_node(consensus, network).await;
     let mut end = Endpoint::new(&node).await;
     let listener = TcpListener::bind("0.0.0.0:2345").await?;
     let (mut socket, _) = listener.accept().await?;
     let mut peer = PeerIndex::from(0);
     register(&mut end, peer).await;
-    let shared = node.sync.shared();
+    let shared = Arc::clone(node.sync.shared());
+    extend_to(&node, rounds[0].height - 2).await;
+    let mut updates = shared
+        .shared()
+        .notify_controller()
+        .watch_new_block("leaf")
+        .await;
     let mut all = HashSet::new();
     let mut expected = HashSet::new();
     for round in rounds {
-        // Relay-only peers use the same canonical fixture as a chain input.
-        extend_to(&node, round.height).await;
+        // Sync uses a short-lived session separate from the persistent Relay link.
+        let (mut sync, _) = listener.accept().await?;
+        let mut source = PeerIndex::from(1000 + round.index * 2);
+        node.connect(source).await;
+        node.request(source, &mut sync, SEND_GET_HEADERS_TOKEN)
+            .await;
+        if index == 1 && switch_source(&round) {
+            // Both sources must advertise the extension before the first disconnect.
+            let backup = PeerIndex::from(1001 + round.index * 2);
+            let mut link = TcpStream::connect((HOSTS[0], 2345)).await?;
+            node.connect(backup).await;
+            node.request(backup, &mut link, SEND_GET_HEADERS_TOKEN)
+                .await;
+            node.receive(source, &mut sync).await;
+            node.receive(backup, &mut link).await;
+            node.request(source, &mut sync, NOT_IBD_BLOCK_FETCH_TOKEN)
+                .await;
+            assert_eq!(
+                shared
+                    .state()
+                    .read_inflight_blocks()
+                    .peer_inflight_count(source),
+                2
+            );
+            assert_eq!(sync.read(&mut [0]).await?, 0);
+            node.disconnect(source).await;
+            assert_eq!(
+                shared.state().read_inflight_blocks().total_inflight_count(),
+                0
+            );
+            sync = link;
+            source = backup;
+        } else {
+            node.receive(source, &mut sync).await;
+        }
+        assert_eq!(shared.state().shared_best_header().hash(), round.tip);
+        for frame in receive_blocks(&mut node, source, &mut sync, &round).await? {
+            node.deliver(source, frame).await;
+        }
+        wait_for_tip(
+            &node.context,
+            &mut updates,
+            || shared.active_chain().tip_header().hash() == round.tip,
+            Duration::from_secs(5),
+        )
+        .await?;
+        assert_eq!(
+            shared.state().read_inflight_blocks().total_inflight_count(),
+            0
+        );
+        wait_pool_tip(&shared).await;
+        node.disconnect(source).await;
+        drop(sync);
+        if index == 0 && switch_source(&round) {
+            let (backup, _) = listener.accept().await?;
+            serve_sync(
+                &mut node,
+                PeerIndex::from(1001 + round.index * 2),
+                backup,
+                false,
+            )
+            .await?;
+        }
         assert_eq!(shared.active_chain().tip_header().hash(), round.tip);
         let hash = round.tx.hash();
         all.insert(hash.clone());
@@ -194,6 +284,15 @@ impl Fanout {
             hash,
         )
         .unwrap();
+    }
+
+    pub(super) async fn serve_blocks(&self, node: &mut Node, round: &Round) -> std::io::Result<()> {
+        for (index, host) in HOSTS.iter().take(self.links.len()).enumerate() {
+            let peer = PeerIndex::from(1000 + round.index * HOSTS.len() + index);
+            let socket = TcpStream::connect((*host, 2345)).await?;
+            serve_sync(node, peer, socket, index == 1 && switch_source(round)).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn forward(

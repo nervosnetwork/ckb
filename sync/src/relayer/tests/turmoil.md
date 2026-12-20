@@ -587,10 +587,22 @@ primary closure and forward block progress have separate virtual deadlines.
 The worker watchdog bounds host-side waits.
 
 [fanout.rs](turmoil/failover/continuous/fanout.rs) adds up to seven downstream
-nodes. Each runs a real Relay handler and transaction pool with its own database.
-Their chains are advanced locally from the same fixture. They negotiate only
-Relay in the simulated context, so the harness checks the Sync and Relay peer
-sets separately and removes these sessions from shared state at teardown.
+nodes with independent databases, Sync and Relay handlers and pools. Only
+the stage prefix is built locally. Each round the follower serves headers
+and two blocks over separate short-lived Sync connections, in leaf order.
+On odd rounds the second leaf requests headers from both the follower and
+the first leaf before processing either response. The follower closes the
+second leaf's Sync connection after
+processing its block request but before sending the blocks. The leaf must
+clear both in-flight entries, obtain the blocks from the first leaf on a
+backup connection and reach the expected chain and pool tip. Relay connections
+remain independent of these Sync sessions.
+
+A backup joining only after the first source disappears can return empty
+headers when the locator already starts at its tip. In that case
+`HeadersProcess` deliberately leaves its best known header unset and
+`BlockFetcher` skips it. The failover check assumes both sources advertised
+the extension. It does not establish recovery from a late, silent backup.
 The follower must announce each verified transaction to all downstream peers
 and exclude the upstream sender. All messages use Turmoil TCP. A separate
 test channel reports the per-round pool checks to the driver.

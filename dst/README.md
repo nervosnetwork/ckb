@@ -214,8 +214,11 @@ CKB_DST_TRACE_TIMEOUT_SECS=120 python3 dst/replay.py --trace continuous.json
 ```
 
 The optional `nodes` field accepts 3–10 and defaults to 3 for older inputs.
-Three nodes run Sync and Relay. Each extra node receives transactions from
-the follower over a Relay connection that can span multiple rounds. The example
+All nodes run Sync and Relay. Each downstream node downloads the new blocks
+over a per-round Sync session and receives transactions from the follower
+over a separate Relay connection that can span multiple rounds. With at
+least five nodes, the second downstream node switches to the first as its
+backup block source on odd rounds (zero-based). The example
 allows up to 120 seconds per worker on a busy host.
 
 Each worker runs two stages with 1–16 rounds per stage. Within each stage the

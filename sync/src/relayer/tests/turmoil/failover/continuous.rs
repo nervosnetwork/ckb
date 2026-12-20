@@ -378,7 +378,11 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
             if round.downstream.is_empty() {
                 log
             } else {
-                format!("{log} downstream={:?}", round.downstream)
+                format!(
+                    "{log} downstream={:?} switch_source={}",
+                    round.downstream,
+                    fanout::switch_source(&round)
+                )
             }
         });
         // Request both locators before delivering either reply.
@@ -487,6 +491,12 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
         })
         .await
         .expect("pool did not retain all transactions");
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            downstream.serve_blocks(&mut node, &round),
+        )
+        .await
+        .expect("downstream Sync stalled")?;
         let received = tokio::time::timeout(
             Duration::from_secs(10),
             downstream.forward(&mut end, &round),
@@ -509,7 +519,10 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
                 String::new()
             } else {
                 let sessions: Vec<_> = downstream.sessions().collect();
-                format!(" delivered={received:?} sessions={sessions:?}")
+                format!(
+                    " synced={} delivered={received:?} sessions={sessions:?}",
+                    sessions.len()
+                )
             };
             format!(
                 "verified round={} owner={peer:?}{leaves} pool={}",
