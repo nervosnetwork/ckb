@@ -76,6 +76,9 @@ def main():
             if not path.is_file() and not (args.trace and path.is_dir()):
                 parser.error("expected a trace JSON file")
             settings = {"CKB_DST_TRACE_INPUT": str(path)}
+            timeout = "CKB_DST_TRACE_TIMEOUT_SECS"
+            if timeout in os.environ:
+                settings[timeout] = os.environ[timeout]
             output = args.minimize_trace or args.promote_trace
             if output:
                 if output.exists():

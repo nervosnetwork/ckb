@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 DRIVER = Path(__file__).with_name("replay.py").resolve()
@@ -31,6 +32,17 @@ class ReplayCommandTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(failure, result.stdout)
         return result.stdout
+
+    def test_continuous_trace_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "continuous.json"
+            case = dict(scenario="continuous", seed=7, rounds_per_stage=1)
+            path.write_text(json.dumps(case))
+            with patch.dict(os.environ, CKB_DST_TRACE_TIMEOUT_SECS="0"):
+                self.invoke(tmp, path, "--trace", failure="integer from 30 to 300 seconds")
+            for nodes in [2, 11]:
+                path.write_text(json.dumps(dict(case, nodes=nodes)))
+                self.invoke(tmp, path, "--trace", failure="3..=10")
 
     def test_trace_failure_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:

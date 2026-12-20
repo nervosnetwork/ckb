@@ -209,9 +209,14 @@ different sweep. The separate same-process soak checks resource growth.
 ### Continuous Sync and Relay recovery
 
 ```sh
-echo '{"scenario":"continuous","seed":42,"rounds_per_stage":16}' > continuous.json
-python3 dst/replay.py --trace continuous.json
+echo '{"scenario":"continuous","seed":42,"rounds_per_stage":16,"nodes":10}' > continuous.json
+CKB_DST_TRACE_TIMEOUT_SECS=120 python3 dst/replay.py --trace continuous.json
 ```
+
+The optional `nodes` field accepts 3–10 and defaults to 3 for older inputs.
+Three nodes run Sync and Relay. Each extra node receives transactions from
+the follower over one persistent Relay connection per stage. The example
+allows up to 120 seconds per worker on a busy host.
 
 Each worker runs two stages with 1–16 rounds per stage. Within each stage the
 same follower alternates between one and two source connections. A round
@@ -222,8 +227,9 @@ simulation starts fresh and the follower reopens its chain database. The
 second stage verifies the stored tip and continues on the same chain.
 
 `make test-dst-p2p-traces` includes four rounds per stage for seeds 7 and 19
-by default. Replay compares the ordered round inputs, verified tips, transaction
-hashes, request owners, pool counts and reopen checkpoint. The real pool and
+by default and a five-node case with seed 7. Replay compares the ordered
+round inputs, verified tips, transaction hashes, request owners, downstream
+deliveries, pool counts and reopen checkpoint. The real pool and
 chain use background work, so elapsed times and internal scheduling are
 excluded. A continuous case uses the seed and the generator in the tested
 revision. Keep that revision with the failure. Reduction can try fewer rounds

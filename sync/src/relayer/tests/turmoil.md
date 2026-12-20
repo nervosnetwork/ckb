@@ -579,11 +579,29 @@ The winning source submits a transaction to its own pool. Its Relay handler
 announces the hash over the same TCP stream as Sync and answers the follower's
 GetRelayTransactions from the pool. The follower checks the frames and declared
 cycles and dispatches the actual bytes while both blocks are pending. The
-transaction spends a distinct cell from the previous tip. After each round the active tip and the transaction
-pool tip must agree, the pool must return every transaction from that stage,
+transaction spends a distinct cell from the previous tip. After each round the
+active tip and pool tip must agree, the pool must return every transaction
+from that stage,
 and the request queues and disconnected sessions must be clean. Header replies,
 primary closure and forward block progress have separate virtual deadlines.
 The worker watchdog bounds host-side waits.
+
+[fanout.rs](turmoil/failover/continuous/fanout.rs) adds up to seven downstream
+nodes. Each runs a real Relay handler and transaction pool with its own database.
+Their chains are advanced locally from the same fixture. They negotiate only
+Relay in the simulated context, so the harness checks the Sync and Relay peer
+sets separately and removes these sessions from shared state at teardown.
+The follower must announce each verified transaction to all downstream peers
+and exclude the upstream sender. All messages use Turmoil TCP. A separate
+test channel reports the per-round pool checks to the driver.
+
+Each downstream socket stays open for the entire stage. After the first round
+and before the last, the harness discards one randomly selected announcement
+per round before writing it to TCP. For other deliveries the receiver waits
+1–100 virtual milliseconds after reading the frame and sometimes dispatches
+it twice. Every pool must contain exactly its delivered subset of the stage's
+transactions. The last round verifies delivery of a new transaction on the
+same sockets. The test does not expect automatic recovery of a lost hash.
 
 Between stages the harness tears down the simulation, rebuilds both sources
 from the same deterministic chain and opens the follower's RocksDB directory

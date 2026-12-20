@@ -494,9 +494,21 @@ fn check_session_state(
     connected: &std::collections::HashSet<PeerIndex>,
     hash: &packed::Byte32,
 ) -> Result<(), String> {
-    let mut expected: Vec<_> = connected.iter().copied().collect();
-    expected.sort();
-    for context in [sync, relay] {
+    check_protocol_sessions(shared, sync, relay, connected, connected, hash)
+}
+
+// Relay-only sessions also appear in the shared peer table, but never in Sync.
+fn check_protocol_sessions(
+    shared: &crate::SyncShared,
+    sync: &MockProtocolContext,
+    relay: &MockProtocolContext,
+    sync_peers: &std::collections::HashSet<PeerIndex>,
+    all_peers: &std::collections::HashSet<PeerIndex>,
+    hash: &packed::Byte32,
+) -> Result<(), String> {
+    for (context, peers) in [(sync, sync_peers), (relay, all_peers)] {
+        let mut expected: Vec<_> = peers.iter().copied().collect();
+        expected.sort();
         let actual = context.connected_peers();
         if actual != expected {
             return Err(format!(
@@ -511,17 +523,20 @@ fn check_session_state(
     }
     let state = shared.state();
     let peers = &state.peers().state;
-    if peers.len() != expected.len() {
+    if peers.len() != all_peers.len() {
         return Err(format!(
-            "expected {expected:?}, shared state has {} peers",
+            "expected {all_peers:?}, shared state has {} peers",
             peers.len()
         ));
     }
     let mut started = 0;
-    for peer in expected {
+    for &peer in all_peers {
         let entry = peers
             .get(&peer)
             .ok_or_else(|| format!("missing shared peer {peer:?}"))?;
+        if entry.sync_started() && !sync_peers.contains(&peer) {
+            return Err(format!("Sync started on Relay-only peer {peer:?}"));
+        }
         started += usize::from(entry.sync_started());
     }
     let counted = state.n_sync_started().load(Ordering::Acquire);

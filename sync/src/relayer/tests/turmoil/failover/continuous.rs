@@ -6,6 +6,9 @@ use ckb_types::core::TransactionView;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{collections::HashSet, path::PathBuf};
 
+mod fanout;
+use fanout::{Delivery, Fanout};
+
 #[derive(Clone, Debug)]
 struct Round {
     index: usize,
@@ -18,11 +21,22 @@ struct Round {
     tip: Byte32,
     tx: TransactionView,
     cycles: u64,
+    downstream: Vec<Delivery>,
 }
 
 const HOSTS: [&str; 2] = ["east", "west"];
 
 impl Round {
+    fn announcement(&self) -> packed::RelayMessage {
+        packed::RelayMessage::new_builder()
+            .set(
+                packed::RelayTransactionHashes::new_builder()
+                    .tx_hashes(vec![self.tx.hash()])
+                    .build(),
+            )
+            .build()
+    }
+
     fn peer(&self, source: usize) -> PeerIndex {
         // Allocate session IDs in connection order. Sync breaks ties by ID.
         PeerIndex::from(self.index * 2 + usize::from(source != self.primary))
@@ -121,20 +135,18 @@ impl Endpoint {
         round: &Round,
         peer: PeerIndex,
         socket: &mut TcpStream,
+        delay_ms: u64,
+        duplicate: bool,
     ) -> std::io::Result<()> {
         let hash = round.tx.hash();
-        let announcement = packed::RelayMessage::new_builder()
-            .set(
-                packed::RelayTransactionHashes::new_builder()
-                    .tx_hashes(vec![hash.clone()])
-                    .build(),
-            )
-            .build();
         let (id, bytes) = read_frame(socket).await?;
         assert_eq!(id, self.context.protocol_id());
-        assert_eq!(bytes, announcement.as_slice());
+        assert_eq!(bytes, round.announcement().as_slice());
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         let bytes = ckb_types::bytes::Bytes::from(bytes);
-        for _ in 0..=usize::from(round.duplicate) {
+        for _ in 0..=usize::from(duplicate) {
             self.relay
                 .received(Arc::clone(&self.protocol), peer, bytes.clone())
                 .await;
@@ -321,7 +333,7 @@ async fn receive_blocks(
     Ok(frames.into_iter().map(|(_, bytes)| bytes).collect())
 }
 
-async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
+async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> turmoil::Result {
     let shared = Arc::clone(node.sync.shared());
     let mut updates = shared
         .shared()
@@ -335,11 +347,12 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         .notify_controller()
         .subscribe_reject_transaction("continuous")
         .await;
+    downstream.connect(&mut end).await?;
     let mut expected = HashSet::new();
     let mut connected = HashSet::new();
     for round in rounds {
         let hash = round.tx.hash();
-        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
+        downstream.check(&node, &end, &connected, &hash);
         assert_eq!(
             shared.active_chain().tip_header().number() + 2,
             round.height
@@ -361,7 +374,13 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
             round.tip,
             hash
         );
-        progress(|| log);
+        progress(|| {
+            if round.downstream.is_empty() {
+                log
+            } else {
+                format!("{log} downstream={:?}", round.downstream)
+            }
+        });
         // Request both locators before delivering either reply.
         let mut links = Vec::new();
         for source in [round.primary, 1 - round.primary] {
@@ -382,7 +401,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
                 break;
             }
         }
-        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
+        downstream.check(&node, &end, &connected, &hash);
         tokio::time::timeout(STALL_WINDOW, async {
             for (peer, socket) in &mut links {
                 node.receive(*peer, socket).await;
@@ -421,11 +440,12 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         }
         let (peer, mut socket) = links.pop().unwrap();
         assert_eq!(peer, round.peer(round.winner()));
-        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
+        downstream.check(&node, &end, &connected, &hash);
         let monitor = watch_progress(&shared, peer, round.height, updates.clone());
         let download = async {
             let frames = receive_blocks(&mut node, peer, &mut socket, &round).await?;
-            end.receive_transaction(&round, peer, &mut socket).await?;
+            end.receive_transaction(&round, peer, &mut socket, 0, round.duplicate)
+                .await?;
             tokio::time::sleep(Duration::from_millis(round.delay_ms)).await;
             for frame in frames {
                 node.deliver(peer, frame).await;
@@ -467,6 +487,12 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         })
         .await
         .expect("pool did not retain all transactions");
+        let received = tokio::time::timeout(
+            Duration::from_secs(10),
+            downstream.forward(&mut end, &round),
+        )
+        .await
+        .expect("downstream stalled")?;
         drop(socket);
         end.relay
             .disconnected(Arc::clone(&end.protocol), peer)
@@ -474,18 +500,32 @@ async fn follow(mut node: Node, rounds: Vec<Round>) -> turmoil::Result {
         end.context.remove_peer(peer);
         node.disconnect(peer).await;
         connected.remove(&peer);
-        check_session_state(&shared, &node.context, &end.context, &connected, &hash).unwrap();
+        downstream.check(&node, &end, &connected, &hash);
         assert!(connected.is_empty());
         assert_eq!(end.context.sent_messages_len(), 0);
         assert_eq!(node.context.sent_messages_len(), 0);
         progress(|| {
+            let leaves = if round.downstream.is_empty() {
+                String::new()
+            } else {
+                format!(" delivered={received:?}")
+            };
             format!(
-                "verified round={} owner={peer:?} pool={}",
+                "verified round={} owner={peer:?}{leaves} pool={}",
                 round.index,
                 expected.len()
             )
         });
     }
+    downstream.close(&mut end).await;
+    check_session_state(
+        &shared,
+        &node.context,
+        &end.context,
+        &connected,
+        &Byte32::zero(),
+    )
+    .unwrap();
     Ok(())
 }
 
@@ -506,6 +546,21 @@ fn stage(
         sim.client(
             name,
             serve_rounds(consensus.clone(), network.clone(), i, rounds.clone()),
+        );
+    }
+    let mut receivers = Vec::new();
+    for index in 0..rounds[0].downstream.len() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        receivers.push(rx);
+        sim.client(
+            fanout::HOSTS[index],
+            fanout::run(
+                consensus.clone(),
+                network.clone(),
+                rounds.clone(),
+                index,
+                tx,
+            ),
         );
     }
     sim.client("follower", async move {
@@ -545,7 +600,7 @@ fn stage(
         ));
         let node = Node::start(shared, chain).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
-        follow(node, rounds).await
+        follow(node, rounds, Fanout::new(receivers)).await
     });
     ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
 }
@@ -556,11 +611,16 @@ fn continuous_sync_relay_recovery() {
         trace_case::check(trace_case::Case::Continuous {
             seed,
             rounds_per_stage: 4,
+            nodes: 3,
         });
     }
 }
 
-pub(in crate::relayer::tests::turmoil) fn run_continuous(seed: u64, rounds_per_stage: usize) {
+pub(in crate::relayer::tests::turmoil) fn run_continuous(
+    seed: u64,
+    rounds_per_stage: usize,
+    nodes: usize,
+) {
     progress(|| format!("seed={seed} continuous"));
     let (_runtime, chain, relay, dep) = build_fixture_chain(REPLAY_EPOCH_MS);
     let shared = relay.shared().shared();
@@ -572,6 +632,7 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(seed: u64, rounds_per_s
     extend(base);
     let mut start = shared.snapshot().tip_header().hash();
     let mut rng = StdRng::seed_from_u64(seed);
+    let mut faults = StdRng::seed_from_u64(seed ^ u64::from_le_bytes(*b"relayhop"));
     let db = tempfile::tempdir().unwrap();
     for phase in 0..2 {
         let mut rounds = Vec::new();
@@ -610,6 +671,12 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(seed: u64, rounds_per_s
                 reverse: rng.gen_bool(0.5),
                 duplicate: rng.gen_bool(0.5),
                 delay_ms: rng.gen_range(5..=200),
+                downstream: fanout::plan(
+                    &mut faults,
+                    nodes - 3,
+                    index % rounds_per_stage,
+                    rounds_per_stage,
+                ),
             });
         }
         let tip = rounds.last().unwrap().tip.clone();

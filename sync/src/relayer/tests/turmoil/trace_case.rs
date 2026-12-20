@@ -14,6 +14,8 @@ pub(super) enum Case {
     Continuous {
         seed: u64,
         rounds_per_stage: usize,
+        #[serde(default = "default_node_count")]
+        nodes: usize,
     },
     Failover {
         seed: u64,
@@ -32,6 +34,10 @@ pub(super) enum Case {
         #[serde(default, skip_serializing_if = "is_default")]
         reconnects: u8,
     },
+}
+
+fn default_node_count() -> usize {
+    3
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -112,7 +118,8 @@ fn trace_worker() {
         Case::Continuous {
             seed,
             rounds_per_stage,
-        } => failover::run_continuous(seed, rounds_per_stage),
+            nodes,
+        } => failover::run_continuous(seed, rounds_per_stage, nodes),
         Case::Failover {
             seed,
             delay_ms,
@@ -174,7 +181,9 @@ fn observe(case: Case) -> Observation {
         Case::Continuous {
             seed,
             rounds_per_stage,
+            nodes,
         } => {
+            assert!((3..=10).contains(&nodes));
             assert!((1..=16).contains(&rounds_per_stage));
             (
                 seed,
@@ -339,10 +348,12 @@ fn reductions(case: Case) -> Vec<Case> {
         Case::Continuous {
             seed,
             rounds_per_stage,
+            nodes,
         } => {
             variants.extend((1..rounds_per_stage).map(|n| Case::Continuous {
                 seed,
                 rounds_per_stage: n,
+                nodes,
             }));
         }
         Case::Failover {
