@@ -10,7 +10,7 @@ struct Node {
     sync: Synchronizer,
     context: Arc<MockProtocolContext>,
     trace: Vec<String>,
-    _chain: ChainServiceScope,
+    chain: ChainServiceScope,
 }
 
 impl Node {
@@ -36,7 +36,7 @@ impl Node {
             sync,
             context,
             trace: Vec::new(),
-            _chain: chain,
+            chain,
         }
     }
 
@@ -120,9 +120,11 @@ enum Source {
     Primary,
     Middle,
     Final(u64),
+    RelayPrimary(tokio::sync::oneshot::Receiver<()>),
+    RelayBackup,
 }
 
-async fn serve(consensus: Consensus, role: Source) -> turmoil::Result {
+async fn serve(consensus: Consensus, mut role: Source) -> turmoil::Result {
     let mut source = Node::new(consensus, SYNC_BLOCKS).await;
     let listener = TcpListener::bind("0.0.0.0:2345").await?;
     let (mut socket, _) = listener.accept().await?;
@@ -134,8 +136,8 @@ async fn serve(consensus: Consensus, role: Source) -> turmoil::Result {
     assert_eq!(id, source.context.protocol_id());
     // A buffers block 2 on the wire. The middle source closes after block 2.
     let first = match role {
-        Source::Primary => 1,
-        Source::Middle => 2,
+        Source::Primary | Source::RelayPrimary(_) => 1,
+        Source::Middle | Source::RelayBackup => 2,
         Source::Final(first) => first,
     };
     let hashes = (first..=SYNC_BLOCKS)
@@ -151,10 +153,25 @@ async fn serve(consensus: Consensus, role: Source) -> turmoil::Result {
         .build();
     assert_eq!(request, expected.as_slice());
     source.deliver(peer, request).await;
+    // The sources script Relay messages on the same streams as real Sync replies.
+    let relay = SupportProtocols::RelayV3.protocol_id();
+    if matches!(role, Source::RelayPrimary(_) | Source::RelayBackup) {
+        let announcement = packed::RelayTransactionHashes::new_builder()
+            .tx_hashes(vec![relay_tx().hash()])
+            .build();
+        let message = packed::RelayMessage::new_builder()
+            .set(announcement)
+            .build();
+        write_frame(&mut socket, relay, message.as_slice()).await?;
+    }
+    if let Source::RelayPrimary(dropped) = &mut role {
+        // Keep the primary connected until C has actually dropped its request.
+        dropped.await?;
+    }
     let limit = match role {
         Source::Primary => 2,
-        Source::Middle => 1,
-        Source::Final(_) => count,
+        Source::Middle | Source::RelayPrimary(_) => 1,
+        Source::Final(_) | Source::RelayBackup => count,
     };
     source.send(peer, &mut socket, count, limit).await;
     if matches!(role, Source::Primary) {
@@ -168,7 +185,20 @@ async fn serve(consensus: Consensus, role: Source) -> turmoil::Result {
         assert_eq!(socket.read(&mut [0]).await?, 0);
         source.disconnect(new_peer).await;
     } else {
-        if matches!(role, Source::Final(_)) {
+        if matches!(role, Source::RelayBackup) {
+            let (id, bytes) = read_frame(&mut socket).await?;
+            assert_eq!(id, relay);
+            assert_eq!(bytes, relay_request().as_slice());
+            let tx = packed::RelayTransaction::new_builder()
+                .transaction(relay_tx().data())
+                .build();
+            let reply = packed::RelayTransactions::new_builder()
+                .transactions(vec![tx])
+                .build();
+            let message = packed::RelayMessage::new_builder().set(reply).build();
+            write_frame(&mut socket, relay, message.as_slice()).await?;
+        }
+        if matches!(role, Source::Final(_) | Source::RelayBackup) {
             assert_eq!(socket.read(&mut [0]).await?, 0);
         }
         drop(socket);
@@ -645,4 +675,239 @@ fn run_cascade(seed: u64, scenario: Cascade) -> turmoil::Result {
         Ok(())
     });
     ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run())
+}
+
+fn relay_tx() -> ckb_types::core::TransactionView {
+    ckb_types::core::TransactionBuilder::default().build()
+}
+
+fn relay_request() -> packed::RelayMessage {
+    let request = packed::GetRelayTransactions::new_builder()
+        .tx_hashes(vec![relay_tx().hash()])
+        .build();
+    packed::RelayMessage::new_builder().set(request).build()
+}
+
+#[test]
+fn three_node_sync_relay_failover() {
+    const TRACE: &str = "CKB_DST_SYNC_RELAY_FAILOVER_TRACE";
+    let Some(path) = std::env::var_os(TRACE) else {
+        for seed in [7, 19] {
+            let run = || {
+                watchdog::node_trace(
+                    "failover::three_node_sync_relay_failover",
+                    seed,
+                    TRACE,
+                    "lost transaction request during block download",
+                    |_| {},
+                )
+            };
+            let first = run();
+            for event in [
+                "dropped A request",
+                "B reannounced",
+                "tip verified",
+                "B request",
+                "transaction known",
+            ] {
+                assert!(first.contains(event), "seed={seed} missing {event}");
+            }
+            assert_eq!(first, run(), "seed={seed}");
+        }
+        return;
+    };
+    let seed = std::env::var("CKB_DST_SEEDS")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    progress(|| format!("seed={seed} Sync and Relay failover"));
+    let consensus = fixture_consensus();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(seed)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(Duration::from_secs(40))
+        .build();
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+    sim.client("a", serve(consensus.clone(), Source::RelayPrimary(drop_rx)));
+    sim.client("b", serve(consensus.clone(), Source::RelayBackup));
+    sim.client("c", async move {
+        let mut c = Node::new(consensus, 0).await;
+        let shared = Arc::clone(c.sync.shared());
+        let mut updates = shared
+            .shared()
+            .notify_controller()
+            .watch_new_block("joint-failover")
+            .await;
+        let mut relay =
+            crate::Relayer::new(c.chain.chain_controller().clone(), Arc::clone(&shared));
+        let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        relay.init(Arc::clone(&protocol)).await;
+        let interval = context
+            .take_notifications()
+            .into_iter()
+            .find_map(|(delay, token)| (token == ASK_FOR_TXS_TOKEN).then_some(delay))
+            .unwrap();
+        let [a, b] = [0, 1].map(PeerIndex::from);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut primary = TcpStream::connect(("a", 2345)).await?;
+        let mut backup = TcpStream::connect(("b", 2345)).await?;
+        for (peer, socket) in [(a, &mut primary), (b, &mut backup)] {
+            register_session(&c.context, &context, peer, "3");
+            c.sync
+                .connected(Arc::clone(&c.context) as _, peer, "3")
+                .await;
+            relay.connected(Arc::clone(&protocol), peer, "3").await;
+            c.request(peer, socket, SEND_GET_HEADERS_TOKEN).await;
+        }
+        c.receive(a, &mut primary).await;
+        c.receive(b, &mut backup).await;
+        let best = shared.state().shared_best_header();
+        assert_eq!(best.number(), SYNC_BLOCKS);
+        let tip = best.hash();
+        let hashes = expected_hashes(&shared, &tip);
+        let hash = relay_tx().hash();
+        let owner = || {
+            shared
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .and_then(|p| p.requesting_peer())
+        };
+        // Dispatch each announcement and a Relay tick while its source owns the downloads.
+        let announce = async |c: &mut Node,
+                              relay: &mut crate::Relayer,
+                              peer,
+                              socket: &mut TcpStream,
+                              first| {
+            c.request(peer, socket, NOT_IBD_BLOCK_FETCH_TOKEN).await;
+            let (id, bytes) = read_frame(socket).await?;
+            assert_eq!(id, context.protocol_id());
+            let message = packed::RelayMessageReader::from_slice(&bytes).unwrap();
+            let packed::RelayMessageUnionReader::RelayTransactionHashes(batch) = message.to_enum()
+            else {
+                panic!("expected announcement from {peer:?}");
+            };
+            assert_eq!(batch.tx_hashes().len(), 1);
+            assert_eq!(batch.tx_hashes().get(0).unwrap().to_entity(), hash);
+            relay
+                .received(Arc::clone(&protocol), peer, bytes.into())
+                .await;
+            assert!(
+                shared
+                    .state()
+                    .unknown_tx_hashes()
+                    .get_priority(&hash)
+                    .is_some()
+            );
+            if peer == b {
+                c.record("B reannounced");
+            }
+            tokio::time::sleep(interval).await;
+            relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
+            if peer == b && context.sent_messages_len() > 0 {
+                c.record("B retry queued during download");
+            }
+            c.check_inflight(peer, &hashes, first);
+            Ok::<_, std::io::Error>(())
+        };
+        announce(&mut c, &mut relay, a, &mut primary, 0).await?;
+        assert_eq!(
+            context.take_sent_messages(),
+            vec![(context.protocol_id(), a, relay_request().as_bytes())]
+        );
+        assert_eq!(owner(), Some(a));
+        let retry_deadline = tokio::time::Instant::now()
+            + ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE
+            + interval * 2;
+        c.record("dropped A request");
+        drop_tx.send(()).unwrap();
+        c.receive(a, &mut primary).await;
+        wait_for_tip(
+            &c.context,
+            &mut updates,
+            || shared.active_chain().tip_header().hash() == hashes[0],
+            Duration::from_secs(5),
+        )
+        .await?;
+        c.check_inflight(a, &hashes, 1);
+        assert_eq!(primary.read(&mut [0]).await?, 0);
+        drop(primary);
+        relay.disconnected(Arc::clone(&protocol), a).await;
+        context.remove_peer(a);
+        c.disconnect(a).await;
+        assert_eq!(
+            shared.state().read_inflight_blocks().total_inflight_count(),
+            0
+        );
+
+        let monitor = watch_progress(&shared, b, SYNC_BLOCKS, updates.clone());
+        let download = async {
+            announce(&mut c, &mut relay, b, &mut backup, 1).await?;
+            c.receive(b, &mut backup).await;
+            c.receive(b, &mut backup).await;
+            wait_for_tip(
+                &c.context,
+                &mut updates,
+                || shared.active_chain().tip_header().hash() == tip,
+                Duration::from_secs(5),
+            )
+            .await
+        };
+        tokio::try_join!(biased; monitor, download)?;
+        c.check_inflight(b, &hashes, hashes.len());
+        c.record("tip verified");
+        assert!(!shared.state().already_known_tx(&hash));
+        // Accept a retry on the first tick or after the old response window.
+        while context.sent_messages_len() == 0 {
+            assert!(
+                shared
+                    .state()
+                    .unknown_tx_hashes()
+                    .get_priority(&hash)
+                    .is_some(),
+                "Relay removed the pending hash before requesting it from B"
+            );
+            assert!(
+                tokio::time::Instant::now() < retry_deadline,
+                "Relay retry overdue after Sync reached the tip, owner={:?}",
+                owner()
+            );
+            tokio::time::sleep(interval).await;
+            relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
+        }
+        let sent = context.take_sent_messages();
+        assert_eq!(
+            sent,
+            vec![(context.protocol_id(), b, relay_request().as_bytes())]
+        );
+        assert_eq!(owner(), Some(b));
+        c.record("B request");
+        write_frame(&mut backup, sent[0].0, &sent[0].2).await?;
+        let (id, bytes) = read_frame(&mut backup).await?;
+        assert_eq!(id, context.protocol_id());
+        relay.received(Arc::clone(&protocol), b, bytes.into()).await;
+        assert!(shared.state().already_known_tx(&hash));
+        assert!(
+            shared
+                .state()
+                .unknown_tx_hashes()
+                .get_priority(&hash)
+                .is_none()
+        );
+        assert_eq!(shared.active_chain().tip_header().hash(), tip);
+        c.record("transaction known");
+        drop(backup);
+        relay.disconnected(protocol, b).await;
+        context.remove_peer(b);
+        c.disconnect(b).await;
+        assert!(context.take_bans().is_empty());
+        assert_eq!(context.sent_messages_len(), 0);
+        assert_eq!(c.context.sent_messages_len(), 0);
+        assert!(shared.state().peers().state.is_empty());
+        assert_eq!(shared.state().n_sync_started().load(Ordering::Acquire), 0);
+        std::fs::write(path, c.trace.join("\n"))?;
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
 }

@@ -382,6 +382,22 @@ fetch callback must report height 1 with no outstanding requests. Delaying
 delivery of the last block must report height 2 with one block outstanding
 on B. These stalls are injected by the test driver.
 
+`three_node_sync_relay_failover` runs the follower's Sync and Relay handlers
+against the same state and simulated TCP streams. A and B serve blocks using
+real Sync handlers and script Relay announcements and replies. C drops its
+first GetRelayTransactions request while all three blocks are outstanding
+on A. A then sends block 1 and disconnects. B announces the same transaction
+while it owns the two remaining downloads. C drives the Relay request timer
+before delivering those blocks. Sync must reach the advertised tip within
+the fixture's progress budget even if Relay still awaits a retry.
+
+C must request the exact hash from B, accept B's response, mark the hash
+known and clear the request queue entry. The fixture permits an early retry
+after A disconnects or a retry after the old deadline. The transaction is
+synthetic and the pool is closed, so the final marker only checks Relay
+bookkeeping. The two-node tests below cover pool verification. Seeds 7 and
+19 each run twice in fresh processes under `make test-dst-p2p-traces`.
+
 `four_node_sync_failover` adds a third source. D asks A, B and C for headers
 and buffers C's valid reply. A and B each deliver one usable block before
 disconnecting. After each disconnect D must clear the remaining requests
