@@ -133,6 +133,19 @@ is versioned for this fixture and is not a stable interchange format across CKB
 versions.
 The pinned test-generated cases in `fixtures/` are replayed by the suite; they contain no live-node data.
 
+`relay_consumes_unknown_parents_after_disconnect` captures the real pool's
+`UnknownParents` result for a transaction with three missing inputs. Verification
+runs before virtual time starts. The driver puts the result back on the channel
+and controls whether A disconnects before Relay consumes it. B stays connected,
+with one hash already requested and another announced but not yet requested.
+
+The current branch selects A for the third hash and as a fallback for both
+of B's hashes after timeout, even when A has disconnected. B's pending request
+keeps its owner and deadline. These assertions document the current behavior
+for comparison with a future fix. The mock context records send attempts,
+not delivery to a closed session. Run the case with
+`cargo test --locked -p ckb-sync --lib relay_consumes_unknown_parents_after_disconnect`.
+
 `relay_ignores_late_response_from_previous_request_peer` exercises the real
 Relay handler with a simulated context and virtual time. Two modeled peers
 announce a synthetic transaction; an additional announcement from the first peer

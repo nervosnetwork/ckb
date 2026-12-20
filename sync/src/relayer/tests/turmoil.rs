@@ -851,6 +851,184 @@ fn simulated_relay_sends_batches_in_peer_order() {
     ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
 }
 
+// Characterize the current stale-peer behavior. A fix should change only the
+// disconnected case, leaving B's active request and the online control intact.
+#[test]
+fn relay_consumes_unknown_parents_after_disconnect() {
+    for disconnect in [false, true] {
+        check_delayed_unknown_parents(disconnect);
+    }
+}
+
+fn check_delayed_unknown_parents(disconnect: bool) {
+    use crate::relayer::TX_HASHES_TOKEN;
+    use ckb_tx_pool::service::TxVerificationResult;
+    use ckb_types::{
+        core::TransactionBuilder,
+        packed::{Byte32, CellInput, CellOutput, OutPoint},
+    };
+
+    let (runtime, builder) = fixture_builder();
+    let (shared, mut pack) = builder.build().unwrap();
+    let epoch = shared.snapshot().tip_header().timestamp();
+    let chain = ckb_chain::ChainServiceScope::new(pack.take_chain_services_builder());
+    let pool = pack.take_tx_pool_builder();
+    let sender = pool.tx_relay_sender();
+    let receiver = pack.take_relay_tx_receiver();
+    pool.start(super::helper::dummy_network(&shared));
+
+    let [a, b] = [1, 2].map(PeerIndex::from);
+    let [fresh, queued, active] = [1, 2, 3].map(|byte| Byte32::from_slice(&[byte; 32]).unwrap());
+    let parents = [fresh.clone(), queued.clone(), active.clone()];
+    let tx = TransactionBuilder::default()
+        .inputs(
+            parents
+                .iter()
+                .map(|hash| CellInput::new(OutPoint::new(hash.clone(), 0), 0)),
+        )
+        .output(
+            CellOutput::new_builder()
+                .capacity(50_000_000_000u64)
+                .build(),
+        )
+        .output_data(packed::Bytes::default())
+        .build();
+
+    // Wait outside virtual time for the real orphan check, then restore the
+    // exact result to the channel before driving Relay notifications.
+    runtime
+        .block_on(shared.tx_pool_controller().submit_remote_tx(tx, 0, a))
+        .unwrap();
+    let result = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("orphan verification result");
+    let TxVerificationResult::UnknownParents {
+        peer,
+        parents: missing,
+    } = &result
+    else {
+        panic!("expected UnknownParents");
+    };
+    assert_eq!(*peer, a);
+    assert_eq!(*missing, parents.into_iter().collect());
+
+    let shared = Arc::new(crate::SyncShared::new(shared, Default::default(), receiver));
+    let mut relay = crate::Relayer::new(chain.chain_controller().clone(), Arc::clone(&shared));
+    let mut sync = crate::synchronizer::Synchronizer::new(
+        chain.chain_controller().clone(),
+        Arc::clone(&shared),
+    );
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(epoch))
+        .simulation_duration(Duration::from_secs(65))
+        .build();
+    sim.client("relay", async move {
+        shared.use_simulation_clock(1000);
+        assert!(!shared.active_chain().is_initial_block_download());
+        let state = shared.state();
+        let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
+        let sync_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+        relay.init(Arc::clone(&protocol)).await;
+        for peer in [a, b] {
+            register_session(&sync_context, &context, peer, "3");
+            sync.connected(Arc::clone(&sync_context) as _, peer, "3")
+                .await;
+            relay.connected(Arc::clone(&protocol), peer, "3").await;
+        }
+
+        let announce = |hash: Byte32| {
+            packed::RelayMessage::new_builder()
+                .set(
+                    packed::RelayTransactionHashes::new_builder()
+                        .tx_hashes(vec![hash])
+                        .build(),
+                )
+                .build()
+                .as_bytes()
+        };
+        let requests = || {
+            let mut sent = Vec::new();
+            for (id, peer, bytes) in context.take_sent_messages() {
+                assert_eq!(id, context.protocol_id());
+                let message = packed::RelayMessageReader::from_slice(&bytes).unwrap();
+                let packed::RelayMessageUnionReader::GetRelayTransactions(batch) =
+                    message.to_enum()
+                else {
+                    panic!("expected GetRelayTransactions")
+                };
+                sent.extend(
+                    batch
+                        .tx_hashes()
+                        .iter()
+                        .map(|hash| (peer, hash.to_entity())),
+                );
+            }
+            sent.sort();
+            sent
+        };
+
+        let tick = context
+            .take_notifications()
+            .into_iter()
+            .find_map(|(delay, token)| (token == ASK_FOR_TXS_TOKEN).then_some(delay))
+            .unwrap();
+        // B has one in-flight request and one queued announcement when
+        // Relay processes the delayed result. Only the third hash is new.
+        relay
+            .received(Arc::clone(&protocol), b, announce(active.clone()))
+            .await;
+        tokio::time::sleep(tick).await;
+        relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
+        assert_eq!(requests(), [(b, active.clone())]);
+        let deadline = state
+            .unknown_tx_hashes()
+            .get_priority(&active)
+            .unwrap()
+            .next_request_at();
+        relay
+            .received(Arc::clone(&protocol), b, announce(queued.clone()))
+            .await;
+
+        sender.send(result).unwrap();
+        if disconnect {
+            unregister_session(&sync_context, &context, a);
+            relay.disconnected(Arc::clone(&protocol), a).await;
+            sync.disconnected(Arc::clone(&sync_context) as _, a).await;
+            assert_eq!(context.full_relay_connected_peers(), [b]);
+        }
+        assert_eq!(state.unknown_tx_hashes().len(), 2);
+        tokio::time::sleep(tick * 2).await;
+        relay.notify(Arc::clone(&protocol), TX_HASHES_TOKEN).await;
+        {
+            let queue = state.unknown_tx_hashes();
+            assert_eq!(queue.len(), 3);
+            assert_eq!(queue.get_priority(&fresh).unwrap().requesting_peer(), None);
+            assert_eq!(queue.get_priority(&queued).unwrap().requesting_peer(), None);
+            let pending = queue.get_priority(&active).unwrap();
+            assert_eq!(pending.requesting_peer(), Some(b));
+            assert_eq!(pending.next_request_at(), deadline);
+        }
+        tokio::time::sleep(tick).await;
+        relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
+        // The context captures send attempts even when A has disconnected.
+        assert_eq!(requests(), [(a, fresh), (b, queued.clone())]);
+        let retry = ckb_constant::sync::RETRY_ASK_TX_TIMEOUT_INCREASE + tick;
+        tokio::time::sleep(retry).await;
+        relay.notify(Arc::clone(&protocol), ASK_FOR_TXS_TOKEN).await;
+        assert_eq!(requests(), [(a, queued), (a, active)]);
+        assert_eq!(state.unknown_tx_hashes().len(), 2);
+        tokio::time::sleep(retry).await;
+        relay.notify(protocol, ASK_FOR_TXS_TOKEN).await;
+        assert!(requests().is_empty());
+        assert!(state.unknown_tx_hashes().is_empty());
+        assert!(context.take_bans().is_empty());
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}
+
 #[test]
 fn relay_retries_failed_send_at_virtual_timeout() {
     let (_runtime, chain, mut relayer, _) =
