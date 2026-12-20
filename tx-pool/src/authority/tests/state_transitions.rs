@@ -21,6 +21,7 @@ use ckb_types::{
         cell::{CellMeta, ResolvedTransaction},
     },
     packed::{Byte32, OutPoint, ProposalShortId},
+    prelude::*,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -433,6 +434,14 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         })
         .collect();
     assert_eq!(actual_cell_deps, cell_deps, "state oracle: cell_deps");
+    let expected_spent_deps = cell_deps
+        .keys()
+        .filter(|point| spenders.contains_key(*point))
+        .count();
+    assert_eq!(
+        state.spent_deps_count, expected_spent_deps,
+        "state oracle: spent_deps_count"
+    );
 
     let actual_children: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = state
         .children
@@ -498,16 +507,15 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
             );
         }
     }
-    let empty_excluded = HashSet::new();
     let mut expected_descendants = BTreeMap::new();
     for (&hash, owner) in &owners {
         if owner.accepted().is_some() && children.contains_key(&hash) {
-            let closure = state.descendants_unbounded(&hash, &empty_excluded).unwrap();
+            let closure = state.descendants_unbounded(&hash, None).unwrap();
             let mut total = crate::authority::membership::Aggregate::default();
             for member in closure {
                 let acc = owners.get(&member).unwrap().accepted().unwrap();
                 total = total
-                    .add(crate::authority::membership::Aggregate::one(acc))
+                    .checked_add(crate::authority::membership::Aggregate::one(acc))
                     .unwrap();
             }
             expected_descendants.insert(hash, total);
@@ -723,9 +731,10 @@ fn admission_replacement_recovery_reorg_and_clear_preserve_the_whole_population(
         assert!(reject.is_none(), "fixture admission rejected: {reject:?}");
     };
     let wake = || {
-        waiting::commit_wake(&store, &mut None)
-            .unwrap()
-            .expect("a recorded availability event has work");
+        assert!(
+            waiting::commit_wake(&store, &mut None).unwrap(),
+            "a recorded availability event has work"
+        );
     };
 
     insert(&store, entry(&store, parent.clone(), local.source));
@@ -1047,4 +1056,55 @@ fn accepted_readers_deduplicates_spender_and_multiple_cell_dep_readers() {
     let mut expected: BTreeSet<[u8; 32]> = dep_readers.iter().copied().collect();
     expected.insert(dual_key);
     assert_eq!(out[1..].iter().copied().collect::<BTreeSet<_>>(), expected);
+}
+
+#[test]
+fn spent_deps_count_stays_exact_beyond_initial_map_capacity() {
+    use crate::authority::tests::common::{accept, store};
+
+    let store = store();
+    let mut readers = Vec::new();
+    for i in 0..96u32 {
+        let dep = OutPoint::new(Byte32::new([(i as u8).wrapping_add(1); 32]), i);
+        let input = OutPoint::new(Byte32::new([0x80; 32]), i);
+        let hash = accept(
+            &store,
+            spend(60_000 + i, &[input], &[dep]),
+            100,
+            1,
+            Status::Proposed,
+        );
+        readers.push(hash);
+    }
+    assert!(
+        store.state_read().cell_deps.capacity() > 64,
+        "cell_deps capacity must exceed old 64-bucket heuristic"
+    );
+    assert_eq!(store.state_read().spent_deps_count, 0);
+    assert!(store.capture_accepted().dependencies.no_spent_deps);
+
+    // Spend one of the cell_deps -> spent_deps_count rises to 1.
+    let target_dep = OutPoint::new(Byte32::new([1u8; 32]), 0);
+    let spender = accept(
+        &store,
+        spend(60_500, &[target_dep], &[]),
+        100,
+        1,
+        Status::Proposed,
+    );
+    assert_eq!(store.state_read().spent_deps_count, 1);
+    assert!(!store.capture_accepted().dependencies.no_spent_deps);
+
+    // Remove the spender -> spent_deps_count returns to 0 and fast path resumes
+    // even though cell_deps.capacity() stays > 64.
+    delete(&store, store.point(&spender).1.unwrap()).unwrap();
+    assert_eq!(store.state_read().spent_deps_count, 0);
+    assert!(store.capture_accepted().dependencies.no_spent_deps);
+
+    // Clean up readers and confirm count stays 0.
+    for hash in readers {
+        delete(&store, store.point(&hash).1.unwrap()).unwrap();
+    }
+    assert_eq!(store.state_read().spent_deps_count, 0);
+    assert!(store.capture_accepted().dependencies.no_spent_deps);
 }

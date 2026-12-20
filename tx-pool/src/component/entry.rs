@@ -1,4 +1,4 @@
-use crate::component::sort_key::{AncestorsScoreSortKey, EvictKey};
+use crate::component::sort_key::AncestorsScoreSortKey;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
     core::{
@@ -170,8 +170,7 @@ impl TxEntry {
         &self.rtx.transaction
     }
 
-    /// Converts a Entry into a TransactionView
-    /// This consumes the Entry
+    /// Converts an entry into a `TransactionView`, consuming the entry.
     pub fn into_transaction(self) -> TransactionView {
         self.rtx.transaction.clone()
     }
@@ -181,33 +180,15 @@ impl TxEntry {
         self.transaction().proposal_short_id()
     }
 
-    /// Returns a sorted_key
+    /// Returns the ancestor-score sort key for this entry.
     pub fn as_score_key(&self) -> AncestorsScoreSortKey {
         AncestorsScoreSortKey::from(self)
-    }
-
-    /// Returns a evict_key
-    pub fn as_evict_key(&self) -> EvictKey {
-        EvictKey::from(self)
     }
 
     /// Returns fee rate
     pub fn fee_rate(&self) -> FeeRate {
         let weight = get_transaction_weight(self.size, self.cycles);
         FeeRate::calculate(self.fee, weight)
-    }
-
-    /// Reset ancestor state by remove
-    pub fn reset_statistic_state(&mut self) {
-        self.ancestors_count = 1;
-        self.ancestors_size = self.size;
-        self.ancestors_cycles = self.cycles;
-        self.ancestors_fee = self.fee;
-
-        self.descendants_count = 1;
-        self.descendants_size = self.size;
-        self.descendants_cycles = self.cycles;
-        self.descendants_fee = self.fee;
     }
 
     /// Converts entry to a `TxEntryInfo`.
@@ -259,23 +240,6 @@ impl From<&TxEntry> for AncestorsScoreSortKey {
             weight,
             ancestors_fee: entry.ancestors_fee,
             ancestors_weight,
-        }
-    }
-}
-
-impl From<&TxEntry> for EvictKey {
-    fn from(entry: &TxEntry) -> Self {
-        let weight = get_transaction_weight(entry.size, entry.cycles);
-        let descendants_weight =
-            get_transaction_weight(entry.descendants_size, entry.descendants_cycles);
-
-        let descendants_feerate = FeeRate::calculate(entry.descendants_fee, descendants_weight);
-        let feerate = FeeRate::calculate(entry.fee, weight);
-        EvictKey {
-            fee_rate: descendants_feerate.max(feerate),
-            timestamp: entry.timestamp,
-            descendants_count: entry.descendants_count,
-            id: entry.proposal_short_id(),
         }
     }
 }

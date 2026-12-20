@@ -3,30 +3,35 @@
 //! can tolerate independent leaf admissions. A stale plan retries with priority
 //! over ordinary writers and full-pool captures.
 
+mod proposals;
+mod recovery;
+
+pub(super) use crate::service::message::ClearScope;
+pub(super) use recovery::{commit_clear, commit_recover_bounded};
+
 use super::{
     jobs::environment,
-    membership::{self, Aggregate, NeighborhoodTotals},
-    model::{Accepted, Entry, Error, OutPointKey, Phase, Source, Status, hash_key, proposal_key},
+    membership,
+    model::{Entry, Error, OutPointKey, Phase, Source, Status, hash_key},
     notice::{Batch, Class, Effect},
-    state::{AuthorityState, FastHashMap, FastHashSet, OwnerEdit},
+    state::{AuthorityState, OwnerEdit},
     store::Store,
 };
-pub(super) use crate::service::message::ClearScope;
 use crate::{
     error::Reject,
     service::{BoundedTransaction, ChainReorgArgs, TxVerificationResult},
-    util::compact_packed,
+    util::{FastHashMap, FastHashSet, OutPointSet, compact_packed},
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{BlockView, TransactionView, error::OutPointError},
-    packed::{Byte32, OutPoint, ProposalShortId},
-    prelude::*,
+    packed::{OutPoint, ProposalShortId},
 };
 use ckb_verification::cache::ScriptVerificationRules;
+use proposals::{append_proposal_callbacks, proposal_status_changes};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
@@ -34,9 +39,27 @@ use std::{
 #[path = "tests/chain.rs"]
 mod tests;
 
+/// Minimum detached transaction count before spawning scoped threads to compact
+/// detached payloads off-lock (avoids thread-spawn overhead on 1-block reorgs).
 const PARALLEL_DETACHED_THRESHOLD: usize = 64;
+/// Minimum accepted owner count before scanning recovery roots in parallel.
 const PARALLEL_OWNER_SCAN_THRESHOLD: usize = 512;
+/// Upper bound on scoped helper threads per reorg pass to avoid starving I/O.
 const MAX_PARALLEL_REORG_THREADS: usize = 4;
+
+fn check_view_counter(view: u64) -> Result<(), Error> {
+    if view == u64::MAX {
+        return Err(Error::Fault("view counter"));
+    }
+    Ok(())
+}
+
+fn attached_block_views(attached_blocks: &VecDeque<BlockView>) -> Vec<Arc<BlockView>> {
+    attached_blocks
+        .iter()
+        .map(|block| Arc::new(block.clone()))
+        .collect()
+}
 
 fn current_source(entry: &Entry, previous: &Snapshot, snapshot: &Snapshot) -> Option<Source> {
     let id = entry.transaction.proposal_short_id_reader();
@@ -49,17 +72,6 @@ fn current_source(entry: &Entry, previous: &Snapshot, snapshot: &Snapshot) -> Op
     } else {
         Some(entry.source)
     }
-}
-
-fn proposal_status_changes(
-    state: &AuthorityState,
-    next_snapshot: &Snapshot,
-) -> Option<Vec<(ProposalShortId, Status, Status)>> {
-    state
-        .snapshot
-        .proposals()
-        .status_changes(next_snapshot.proposals(), state.usage.accepted.items)
-        .map(Iterator::collect)
 }
 
 #[cfg(test)]
@@ -181,17 +193,21 @@ fn compact_detached_transactions(
     })
 }
 
+struct DetachedTxs {
+    hashes: FastHashSet<[u8; 32]>,
+    transactions: Vec<Arc<TransactionView>>,
+}
+
 fn extract_detached_txs(
     detached_blocks: &VecDeque<BlockView>,
     attached: &FastHashSet<[u8; 32]>,
-) -> Result<(HashSet<Byte32>, Vec<Arc<TransactionView>>), Error> {
+) -> Result<DetachedTxs, Error> {
     let mut raw_detached = Vec::new();
-    let mut detached_transactions = HashSet::new();
+    let mut hashes = FastHashSet::default();
     for block in detached_blocks {
         for (index, tx) in block.transactions().into_iter().enumerate() {
-            if attached.contains(&hash_key(tx.hash_ref()))
-                || !detached_transactions.insert(tx.hash())
-            {
+            let key = hash_key(tx.hash_ref());
+            if attached.contains(&key) || !hashes.insert(key) {
                 continue;
             }
             if index != 0 {
@@ -199,18 +215,18 @@ fn extract_detached_txs(
             }
         }
     }
-    Ok((
-        detached_transactions,
-        compact_detached_transactions(raw_detached)?,
-    ))
+    Ok(DetachedTxs {
+        hashes,
+        transactions: compact_detached_transactions(raw_detached)?,
+    })
 }
 
 /// Canonical facts extracted off-lock from a fork transition.
 struct ChainFacts {
     attached: FastHashSet<[u8; 32]>,
-    spent: HashSet<OutPointKey>,
-    detached_headers: HashSet<Byte32>,
-    detached_transactions: HashSet<Byte32>,
+    spent: OutPointSet<OutPointKey>,
+    detached_headers: FastHashSet<[u8; 32]>,
+    detached_transactions: FastHashSet<[u8; 32]>,
     detached: Vec<Arc<TransactionView>>,
 }
 
@@ -220,7 +236,7 @@ impl ChainFacts {
         attached_blocks: &VecDeque<BlockView>,
     ) -> Result<Self, Error> {
         let mut attached = FastHashSet::default();
-        let mut spent = HashSet::new();
+        let mut spent = OutPointSet::default();
         for block in attached_blocks {
             for (index, tx) in block.transactions().iter().enumerate() {
                 attached.insert(hash_key(tx.hash_ref()));
@@ -232,9 +248,14 @@ impl ChainFacts {
                 }
             }
         }
-        let detached_headers = detached_blocks.iter().map(BlockView::hash).collect();
-        let (detached_transactions, mut detached) =
-            extract_detached_txs(detached_blocks, &attached)?;
+        let detached_headers = detached_blocks
+            .iter()
+            .map(|block| hash_key(&block.hash()))
+            .collect();
+        let DetachedTxs {
+            hashes: detached_transactions,
+            transactions: mut detached,
+        } = extract_detached_txs(detached_blocks, &attached)?;
         crate::dependency_sort::sort_by_dependencies(&mut detached, |tx| tx.as_ref())
             .map_err(|_| Error::Full("detached recovery ordering".into()))?;
         Ok(Self {
@@ -247,183 +268,6 @@ impl ChainFacts {
     }
 }
 
-/// Commit a clear against the ordered chain view, invalidating older work.
-pub(super) fn commit_clear(store: &Store, scope: ClearScope) -> Result<Option<Arc<Batch>>, Error> {
-    let _priority = store.enter_reorg_priority();
-    let (_, batch) = store.commit_reorg(|tx| {
-        if tx.state.view == u64::MAX {
-            return Err(Error::Fault("view counter"));
-        }
-        match scope {
-            ClearScope::All => tx.replace_generation(Arc::clone(&tx.state.snapshot)),
-            ClearScope::ResetTo(snapshot) => tx.replace_generation(snapshot),
-            ClearScope::Unaccepted => {
-                let next_snapshot = Arc::clone(&tx.state.snapshot);
-                let edits: Vec<OwnerEdit> = tx
-                    .state
-                    .owners
-                    .iter()
-                    .filter(|(_, entry)| entry.accepted().is_none())
-                    .map(|(hash, entry)| OwnerEdit::remove(*hash, Arc::clone(entry)))
-                    .collect();
-                tx.commit_edits(edits, Vec::new(), vec![Effect::reset()], Class::Critical)?;
-                tx.apply_lifecycle(next_snapshot, Some(&[]), &[]);
-                Ok(())
-            }
-        }
-    })?;
-    Ok(batch)
-}
-
-struct RecoveryCandidate {
-    transaction: Arc<TransactionView>,
-    source: Source,
-    detached: bool,
-    arrival: u64,
-}
-
-/// Bounded fallback when detailed reconciliation exceeds pipeline or notice limits.
-pub(super) fn commit_recover_bounded(
-    store: &Store,
-    command: &ChainReorgArgs,
-) -> Result<Option<Arc<Batch>>, Error> {
-    #[cfg(feature = "profiling")]
-    let _span =
-        tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.chain.recover").entered();
-    let snapshot = command.snapshot();
-    let Some(fork) = command.fork() else {
-        return commit_clear(store, ClearScope::ResetTo(Arc::clone(snapshot)));
-    };
-    let attached_views: Vec<Arc<BlockView>> = fork
-        .attached_blocks
-        .iter()
-        .map(|block| Arc::new(block.clone()))
-        .collect();
-    let attached: FastHashSet<[u8; 32]> = fork
-        .attached_blocks
-        .iter()
-        .flat_map(BlockView::tx_hashes)
-        .map(hash_key)
-        .collect();
-    let (_, compacted_detached) = fault_on_err(
-        store,
-        extract_detached_txs(&fork.detached_blocks, &attached),
-    )?;
-
-    // A detached body supersedes an existing owner of the same hash. Only
-    // detached transactions which survived compaction participate in recovery.
-    let mut replaced = attached;
-    replaced.extend(compacted_detached.iter().map(|tx| hash_key(tx.hash_ref())));
-    let mut priority = Some(store.enter_reorg_priority());
-    loop {
-        let state = store.open_state_read()?;
-        if state.view == u64::MAX {
-            drop(state);
-            return fault_on_err(store, Err(Error::Fault("view counter")));
-        }
-        let version = (state.view, state.mutation_epoch());
-        let mut candidates =
-            Vec::with_capacity(state.owners.len().saturating_add(compacted_detached.len()));
-        for (hash, entry) in &state.owners {
-            if replaced.contains(hash) {
-                continue;
-            }
-            let source = if entry.accepted().is_some() {
-                Source::Recovery
-            } else if let Some(source) = current_source(entry, &state.snapshot, snapshot) {
-                source
-            } else {
-                continue;
-            };
-            candidates.push(RecoveryCandidate {
-                transaction: Arc::clone(&entry.transaction),
-                source,
-                detached: false,
-                arrival: entry.arrival,
-            });
-        }
-        drop(state);
-        candidates.extend(compacted_detached.iter().enumerate().map(|(index, tx)| {
-            RecoveryCandidate {
-                transaction: Arc::clone(tx),
-                source: Source::Recovery,
-                detached: true,
-                arrival: index as u64,
-            }
-        }));
-        candidates.sort_unstable_by_key(|item| {
-            (
-                item.source.priority(),
-                item.detached,
-                item.arrival,
-                hash_key(item.transaction.hash_ref()),
-            )
-        });
-        crate::dependency_sort::sort_by_dependencies(&mut candidates, |item| {
-            item.transaction.as_ref()
-        })
-        .map_err(|_| Error::Full("recovery dependency ordering".into()))?;
-
-        let result = store.commit_reorg_releasing(&mut priority, |tx| {
-            // A writer already past the priority gate can invalidate the plan.
-            // Allocate arrivals and evaluate expiring peer bans at commit time.
-            if (tx.state.view, tx.state.mutation_epoch()) != version {
-                return Err(Error::Stale);
-            }
-            let mut entries = Vec::with_capacity(candidates.len());
-            for item in candidates {
-                let arrival = if matches!(item.source, Source::Recovery) {
-                    store.next_arrival()?
-                } else {
-                    item.arrival
-                };
-                entries.push(Entry::try_new(
-                    item.transaction,
-                    arrival,
-                    item.source,
-                    Phase::Resolve,
-                )?);
-            }
-            let mut seen_proposals = FastHashSet::default();
-            entries.retain(|entry| {
-                !entry
-                    .preaccepted_peer()
-                    .is_some_and(|peer| tx.state.is_peer_banned(peer, tx.now))
-                    && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
-            });
-            tx.limits.retain_fitting(&mut entries)?;
-
-            let mut retained: FastHashMap<[u8; 32], Arc<Entry>> =
-                FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
-            for entry in entries {
-                retained.insert(entry.hash_bytes(), entry);
-            }
-            let mut edits =
-                Vec::with_capacity(tx.state.owners.len().saturating_add(retained.len()));
-            for (hash, entry) in &tx.state.owners {
-                edits.push(OwnerEdit::new(
-                    *hash,
-                    Some(Arc::clone(entry)),
-                    retained.remove(hash),
-                ));
-            }
-            edits.extend(retained.into_iter().map(|(h, e)| OwnerEdit::insert(h, e)));
-            let mut effects = vec![Effect::reset()];
-            if !attached_views.is_empty() {
-                effects.push(Effect::blocks(attached_views.clone()));
-            }
-            tx.commit_edits(edits, Vec::new(), effects, Class::Critical)?;
-            // Recovery moves every retained owner back to Resolve.
-            tx.apply_lifecycle(Arc::clone(snapshot), Some(&[]), &attached_views);
-            Ok(())
-        });
-        match result {
-            Err(Error::Stale) => continue,
-            result => return result.map(|(_, batch)| batch),
-        }
-    }
-}
-
 fn script_rules(snapshot: &Snapshot) -> ScriptVerificationRules {
     ScriptVerificationRules::from_env(
         snapshot.consensus(),
@@ -431,7 +275,7 @@ fn script_rules(snapshot: &Snapshot) -> ScriptVerificationRules {
     )
 }
 
-fn first_spent_accepted(entry: &Entry, spent: &HashSet<OutPointKey>) -> Option<OutPoint> {
+fn first_spent_accepted(entry: &Entry, spent: &OutPointSet<OutPointKey>) -> Option<OutPoint> {
     let value = entry.accepted()?;
     value
         .transaction
@@ -461,17 +305,16 @@ fn owner_needs_recovery(entry: &Entry, facts: &ChainFacts, rules_changed: bool) 
                 .any(|cell| {
                     // Reattaching a producer preserves its outpoint, but its
                     // old block location no longer describes the live cell.
-                    cell.transaction_info
-                        .as_ref()
-                        .is_some_and(|info| facts.detached_headers.contains(&info.block_hash))
-                        || facts
-                            .detached_transactions
-                            .contains(&cell.out_point.tx_hash())
+                    cell.transaction_info.as_ref().is_some_and(|info| {
+                        facts.detached_headers.contains(&hash_key(&info.block_hash))
+                    }) || facts
+                        .detached_transactions
+                        .contains(&hash_key(&cell.out_point.tx_hash()))
                 })
             || entry
                 .transaction
                 .header_deps_iter()
-                .any(|header| facts.detached_headers.contains(&header)))
+                .any(|header| facts.detached_headers.contains(&hash_key(&header))))
 }
 
 fn collect_recovery_roots(
@@ -500,6 +343,25 @@ fn collect_recovery_roots(
     )?
     .into_iter()
     .collect())
+}
+
+fn propagate_accepted_descendants<T>(
+    state: &AuthorityState,
+    attached: &FastHashSet<[u8; 32]>,
+    mut stack: Vec<([u8; 32], T)>,
+    mut visit_child: impl FnMut([u8; 32], &T) -> Option<T>,
+) {
+    while let Some((hash, payload)) = stack.pop() {
+        if let Some(children) = state.children.get(&hash) {
+            for &child in children.iter() {
+                if !attached.contains(&child)
+                    && let Some(next_payload) = visit_child(child, &payload)
+                {
+                    stack.push((child, next_payload));
+                }
+            }
+        }
+    }
 }
 
 fn reconcile_existing_owner(
@@ -569,9 +431,7 @@ impl ReconcilePlan {
         facts: &ChainFacts,
         snapshot: &Snapshot,
     ) -> Result<(), Error> {
-        if state.view == u64::MAX {
-            return Err(Error::Fault("view counter"));
-        }
+        check_view_counter(state.view)?;
         if state.view != self.base_view {
             return Err(Error::Stale);
         }
@@ -635,31 +495,20 @@ fn collect_conflicts_and_recovery(
     }
     let mut recovery = collect_recovery_roots(state, facts, &conflicts, rules_changed)?;
 
-    let mut conflict_stack: Vec<([u8; 32], OutPoint)> =
-        conflicts.iter().map(|(h, p)| (*h, p.clone())).collect();
-    while let Some((hash, point)) = conflict_stack.pop() {
-        if let Some(children) = state.children.get(&hash) {
-            for child in children.iter() {
-                if !facts.attached.contains(child) && !conflicts.contains_key(child) {
-                    conflicts.insert(*child, point.clone());
-                    conflict_stack.push((*child, point.clone()));
-                }
-            }
+    let conflict_seeds: Vec<_> = conflicts.iter().map(|(h, p)| (*h, p.clone())).collect();
+    propagate_accepted_descendants(state, &facts.attached, conflict_seeds, |child, point| {
+        if conflicts.contains_key(&child) {
+            return None;
         }
-    }
-    let mut recovery_stack: Vec<[u8; 32]> = recovery.iter().copied().collect();
-    while let Some(hash) = recovery_stack.pop() {
-        if let Some(children) = state.children.get(&hash) {
-            for child in children.iter() {
-                if !facts.attached.contains(child)
-                    && !conflicts.contains_key(child)
-                    && recovery.insert(*child)
-                {
-                    recovery_stack.push(*child);
-                }
-            }
-        }
-    }
+        conflicts.insert(child, point.clone());
+        Some(point.clone())
+    });
+
+    let recovery_seeds: Vec<_> = recovery.iter().map(|h| (*h, ())).collect();
+    propagate_accepted_descendants(state, &facts.attached, recovery_seeds, |child, ()| {
+        (!conflicts.contains_key(&child) && recovery.insert(child)).then_some(())
+    });
+
     Ok(ReorgImpacts {
         conflicts,
         recovery,
@@ -702,14 +551,18 @@ fn build_detached_entries(
 fn collect_block_wake_keys(
     state: &AuthorityState,
     attached: &FastHashSet<[u8; 32]>,
-    attached_blocks: &VecDeque<BlockView>,
+    attached_views: &[Arc<BlockView>],
     detached_blocks: &VecDeque<BlockView>,
 ) -> Vec<OutPointKey> {
     let mut wake_keys = Vec::new();
     if state.waiters.is_empty() {
         return wake_keys;
     }
-    for block in attached_blocks.iter().chain(detached_blocks) {
+    let blocks = attached_views
+        .iter()
+        .map(Arc::as_ref)
+        .chain(detached_blocks.iter());
+    for block in blocks {
         for transaction in block.transactions() {
             let hash = hash_key(transaction.hash_ref());
             if attached.contains(&hash)
@@ -736,39 +589,24 @@ fn collect_block_wake_keys(
     wake_keys
 }
 
-/// Build the complete reconciliation edit set, localized callbacks and wake keys
-/// under a shared read guard so concurrent readers remain unblocked.
-#[expect(clippy::too_many_arguments)]
-fn plan_reconcile(
+/// Immutable inputs shared across reconciliation planning attempts for one fork cut.
+struct ReconcileContext<'a> {
+    facts: &'a ChainFacts,
+    detached_blocks: &'a VecDeque<BlockView>,
+    attached_views: &'a [Arc<BlockView>],
+    snapshot: &'a Arc<Snapshot>,
+    next_rules: &'a ScriptVerificationRules,
+    config: &'a TxPoolConfig,
+}
+
+fn collect_touched_owners(
     state: &AuthorityState,
-    store: &Store,
-    facts: &ChainFacts,
-    detached_blocks: &VecDeque<BlockView>,
-    attached_blocks: &VecDeque<BlockView>,
-    attached_views: &[Arc<BlockView>],
-    snapshot: &Arc<Snapshot>,
-    next_rules: &ScriptVerificationRules,
-    config: &TxPoolConfig,
-    detached_arrivals: &mut FastHashMap<[u8; 32], u64>,
-) -> Result<ReconcilePlan, Error> {
-    if state.view == u64::MAX {
-        return Err(Error::Fault("view counter"));
-    }
-    let proposals = proposal_status_changes(state, snapshot);
-    let rules_changed = script_rules(&state.snapshot) != *next_rules;
-    let can_tolerate_disjoint_leaves =
-        detached_blocks.is_empty() && !rules_changed && state.preaccepted_owners.is_empty();
-
-    let ReorgImpacts {
-        conflicts,
-        recovery,
-    } = collect_conflicts_and_recovery(state, facts, rules_changed)?;
-    let mut detached_entries =
-        build_detached_entries(state, store, &facts.detached, detached_arrivals)?;
-
-    // Deterministic owner-hash order for edits and public effects.
-    let mut touched: BTreeSet<[u8; 32]> = BTreeSet::new();
-    for hash in &facts.attached {
+    attached: &FastHashSet<[u8; 32]>,
+    impacts: &ReorgImpacts,
+    detached_entries: &BTreeMap<[u8; 32], Arc<Entry>>,
+) -> BTreeSet<[u8; 32]> {
+    let mut touched = BTreeSet::new();
+    for hash in attached {
         if state.owners.contains_key(hash) {
             touched.insert(*hash);
         }
@@ -776,8 +614,8 @@ fn plan_reconcile(
             touched.extend(children.iter().copied());
         }
     }
-    touched.extend(conflicts.keys().copied());
-    touched.extend(recovery.iter().copied());
+    touched.extend(impacts.conflicts.keys().copied());
+    touched.extend(impacts.recovery.iter().copied());
     touched.extend(state.preaccepted_owners.iter().copied());
     touched.extend(
         detached_entries
@@ -785,19 +623,28 @@ fn plan_reconcile(
             .filter(|h| state.owners.contains_key(*h))
             .copied(),
     );
+    touched
+}
 
-    let conflict_accepted: Vec<[u8; 32]> = conflicts
+fn reconcile_touched_owners(
+    state: &AuthorityState,
+    ctx: &ReconcileContext<'_>,
+    touched: BTreeSet<[u8; 32]>,
+    impacts: &ReorgImpacts,
+    mut detached_entries: BTreeMap<[u8; 32], Arc<Entry>>,
+) -> Result<(Vec<OwnerEdit>, Vec<Effect>), Error> {
+    let conflict_accepted: Vec<[u8; 32]> = impacts
+        .conflicts
         .keys()
         .copied()
         .filter(|h| state.owner(h).is_some_and(|e| e.accepted().is_some()))
         .collect();
     let conflict_totals = (!conflict_accepted.is_empty())
-        .then(|| state.live_totals(&conflict_accepted, config.max_ancestors_count))
+        .then(|| state.live_totals(&conflict_accepted, ctx.config.max_ancestors_count))
         .transpose()?;
 
     let mut edits = Vec::with_capacity(touched.len().saturating_add(detached_entries.len()));
     let mut effects = Vec::new();
-
     for hash in touched {
         let Some(entry) = state.owner(&hash).cloned() else {
             continue;
@@ -807,21 +654,21 @@ fn plan_reconcile(
             None => reconcile_existing_owner(
                 &hash,
                 &entry,
-                &facts.attached,
-                &conflicts,
-                &recovery,
+                &ctx.facts.attached,
+                &impacts.conflicts,
+                &impacts.recovery,
                 &state.snapshot,
-                snapshot,
+                ctx.snapshot,
             )?,
         };
-        if facts.attached.contains(&hash) {
+        if ctx.facts.attached.contains(&hash) {
             if let Some(peer) = entry.preaccepted_peer() {
                 effects.push(Effect::relay(TxVerificationResult::Ok {
                     original_peer: Some(peer),
                     tx_hash: entry.hash(),
                 }));
             }
-        } else if let Some(point) = conflicts.get(&hash) {
+        } else if let Some(point) = impacts.conflicts.get(&hash) {
             let callback = entry
                 .accepted()
                 .is_some()
@@ -846,21 +693,43 @@ fn plan_reconcile(
             edits.push(OwnerEdit::new(hash, Some(entry), next));
         }
     }
-
     for (hash, entry) in detached_entries {
         edits.push(OwnerEdit::insert(hash, entry));
     }
+    Ok((edits, effects))
+}
+
+/// Build the complete reconciliation edit set, localized callbacks and wake keys
+/// under a shared read guard so concurrent readers remain unblocked.
+fn plan_reconcile(
+    state: &AuthorityState,
+    store: &Store,
+    ctx: &ReconcileContext<'_>,
+    detached_arrivals: &mut FastHashMap<[u8; 32], u64>,
+) -> Result<ReconcilePlan, Error> {
+    check_view_counter(state.view)?;
+    let proposals = proposal_status_changes(state, ctx.snapshot);
+    let rules_changed = script_rules(&state.snapshot) != *ctx.next_rules;
+    let can_tolerate_disjoint_leaves =
+        ctx.detached_blocks.is_empty() && !rules_changed && state.preaccepted_owners.is_empty();
+
+    let impacts = collect_conflicts_and_recovery(state, ctx.facts, rules_changed)?;
+    let detached_entries =
+        build_detached_entries(state, store, &ctx.facts.detached, detached_arrivals)?;
+    let touched = collect_touched_owners(state, &ctx.facts.attached, &impacts, &detached_entries);
+    let (edits, mut effects) =
+        reconcile_touched_owners(state, ctx, touched, &impacts, detached_entries)?;
 
     append_proposal_callbacks(
         state,
         &edits,
         proposals.as_deref(),
-        snapshot,
-        config.max_ancestors_count,
+        ctx.snapshot,
+        ctx.config.max_ancestors_count,
         &mut effects,
     )?;
-    if !attached_views.is_empty() {
-        effects.push(Effect::blocks(attached_views.to_vec()));
+    if !ctx.attached_views.is_empty() {
+        effects.push(Effect::blocks(ctx.attached_views.to_vec()));
     }
 
     Ok(ReconcilePlan {
@@ -870,9 +739,9 @@ fn plan_reconcile(
         edits,
         wake_keys: collect_block_wake_keys(
             state,
-            &facts.attached,
-            attached_blocks,
-            detached_blocks,
+            &ctx.facts.attached,
+            ctx.attached_views,
+            ctx.detached_blocks,
         ),
         effects,
         proposals,
@@ -904,30 +773,23 @@ pub(super) fn commit_reconcile(
         store,
         ChainFacts::from_blocks(&fork.detached_blocks, &fork.attached_blocks),
     )?;
-    let attached_views: Vec<Arc<BlockView>> = fork
-        .attached_blocks
-        .iter()
-        .map(|block| Arc::new(block.clone()))
-        .collect();
+    let attached_views = attached_block_views(&fork.attached_blocks);
     let next_rules = script_rules(snapshot);
+    let ctx = ReconcileContext {
+        facts: &facts,
+        detached_blocks: &fork.detached_blocks,
+        attached_views: &attached_views,
+        snapshot,
+        next_rules: &next_rules,
+        config,
+    };
     let mut detached_arrivals = FastHashMap::default();
     let mut priority_guard = None;
 
     loop {
         let plan_result = {
             let state = store.open_state_read()?;
-            plan_reconcile(
-                &state,
-                store,
-                &facts,
-                &fork.detached_blocks,
-                &fork.attached_blocks,
-                &attached_views,
-                snapshot,
-                &next_rules,
-                config,
-                &mut detached_arrivals,
-            )
+            plan_reconcile(&state, store, &ctx, &mut detached_arrivals)
         };
         let plan = fault_on_err(store, plan_result)?;
         let result = store.commit_reorg_releasing(&mut priority_guard, |tx| {
@@ -950,148 +812,4 @@ pub(super) fn commit_reconcile(
             Err(error) => return Err(error),
         }
     }
-}
-
-/// Proposal callbacks describe the accepted graph after the planned edits.
-/// Reconciliation can remove accepted owners and parent edges, but cannot
-/// add an accepted edge. The live child index therefore covers every survivor.
-struct SurvivingGraph<'a> {
-    state: &'a AuthorityState,
-    edits: FastHashMap<[u8; 32], &'a OwnerEdit>,
-}
-
-impl<'a> SurvivingGraph<'a> {
-    fn new(state: &'a AuthorityState, edits: &'a [OwnerEdit]) -> Self {
-        let edits = edits
-            .iter()
-            .filter(|edit| edit.affects_accepted())
-            .map(|edit| (edit.hash, edit))
-            .collect();
-        Self { state, edits }
-    }
-
-    fn owner(&self, hash: &[u8; 32]) -> Option<(&'a Arc<Entry>, &'a Accepted)> {
-        let owner = match self.edits.get(hash) {
-            Some(edit) => edit.after.as_ref(),
-            None => self.state.owner(hash),
-        }?;
-        Some((owner, owner.accepted()?))
-    }
-
-    fn connected(&self, hash: &[u8; 32], value: &Accepted) -> bool {
-        !value.parents.is_empty()
-            || self
-                .state
-                .children
-                .get(hash)
-                .is_some_and(|children| children.iter().any(|child| self.owner(child).is_some()))
-    }
-
-    fn totals(
-        &self,
-        roots: Vec<[u8; 32]>,
-        max_ancestors: usize,
-    ) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
-        if roots.is_empty() {
-            return Ok(FastHashMap::default());
-        }
-        if self.edits.is_empty() && self.state.certifies_ancestor_limit(max_ancestors) {
-            return self.state.live_totals(&roots, max_ancestors);
-        }
-
-        // Otherwise validate every surviving member of the affected components,
-        // including owners that did not change proposal status.
-        let mut seen: FastHashSet<_> = roots.iter().copied().collect();
-        let mut stack = roots;
-        let mut component = Vec::new();
-        while let Some(hash) = stack.pop() {
-            let Some((entry, value)) = self.owner(&hash) else {
-                continue;
-            };
-            let parents = value.parents.iter().map(hash_key);
-            let children = self
-                .state
-                .children
-                .get(&hash)
-                .into_iter()
-                .flat_map(|c| c.iter().copied());
-            for neighbor in parents.chain(children) {
-                if seen.insert(neighbor) {
-                    stack.push(neighbor);
-                }
-            }
-            component.push(entry);
-        }
-        membership::aggregates(component.into_iter(), max_ancestors)
-    }
-}
-
-/// Append public Pending <-> Proposed callbacks in deterministic owner-hash order.
-fn append_proposal_callbacks(
-    state: &AuthorityState,
-    edits: &[OwnerEdit],
-    proposals: Option<&[(ProposalShortId, Status, Status)]>,
-    next_snapshot: &Snapshot,
-    max_ancestors: usize,
-    effects: &mut Vec<Effect>,
-) -> Result<(), Error> {
-    if let Some([]) = proposals {
-        return Ok(());
-    }
-    let graph = SurvivingGraph::new(state, edits);
-    let mut transitions = Vec::new();
-    let mut record = |hash: [u8; 32], before: Status, after: Status| {
-        if let Some((entry, value)) = graph.owner(&hash) {
-            let eff_before = value.status_with(|| before);
-            let eff_after = value.status_with(|| after);
-            if (eff_before == Status::Proposed) != (eff_after == Status::Proposed) {
-                transitions.push((hash, entry, value, eff_after));
-            }
-        }
-    };
-    if let Some(changes) = proposals {
-        for (id, before, after) in changes {
-            if (*before == Status::Proposed) != (*after == Status::Proposed)
-                && let Some(original) = state.proposal_owner(&id.unpack())
-            {
-                record(original.hash_bytes(), *before, *after);
-            }
-        }
-    } else {
-        let count = state.usage.accepted.items;
-        let before = state.snapshot.proposals().status_lookup(count);
-        let after = next_snapshot.proposals().status_lookup(count);
-        for (hash, original) in &state.owners {
-            if original.accepted().is_some() {
-                let id = original.transaction.proposal_short_id_reader();
-                record(*hash, before(id), after(id));
-            }
-        }
-    }
-    if transitions.is_empty() {
-        return Ok(());
-    }
-    transitions.sort_unstable_by_key(|(hash, ..)| *hash);
-
-    let connected = transitions
-        .iter()
-        .filter(|(hash, _, value, _)| graph.connected(hash, value))
-        .map(|(hash, ..)| *hash)
-        .collect();
-    let component_totals = graph.totals(connected, max_ancestors)?;
-
-    for (hash, entry, value, after_status) in transitions {
-        let totals = component_totals.get(&hash).copied().unwrap_or_else(|| {
-            let own = Aggregate::one(value);
-            NeighborhoodTotals {
-                ancestors: own,
-                descendants: own,
-            }
-        });
-        effects.push(Effect::projected(
-            membership::entry_snapshot(entry, totals)?,
-            after_status,
-        ));
-    }
-    Ok(())
 }

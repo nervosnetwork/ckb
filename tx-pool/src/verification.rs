@@ -160,6 +160,31 @@ fn map_compute_dispatch_error(error: crate::authority::service::Error) -> Reject
     }
 }
 
+/// Borrowed verification runtime resources shared across contextual checks and VM execution.
+pub(crate) struct VerifyRuntime<'a> {
+    pub(crate) cache: &'a RwLock<TxVerificationCache>,
+    pub(crate) command_rx: &'a mut watch::Receiver<ChunkCommand>,
+    pub(crate) compute: Option<&'a ComputePool>,
+    #[cfg(any(test, feature = "internal"))]
+    pub(crate) before_prepare: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl<'a> VerifyRuntime<'a> {
+    pub(crate) fn new(
+        cache: &'a RwLock<TxVerificationCache>,
+        command_rx: &'a mut watch::Receiver<ChunkCommand>,
+        compute: Option<&'a ComputePool>,
+    ) -> Self {
+        Self {
+            cache,
+            command_rx,
+            compute,
+            #[cfg(any(test, feature = "internal"))]
+            before_prepare: None,
+        }
+    }
+}
+
 /// Pool expiry and RPC metadata use the time verification starts, after waiting
 /// for the proof cache and before contextual checks or VM execution.
 #[cfg(test)]
@@ -176,13 +201,9 @@ pub(crate) async fn verify_rtx(
         snapshot,
         rtx,
         tx_env,
-        cache,
         max_cycles,
-        command_rx,
         cpu_time,
-        None,
-        #[cfg(any(test, feature = "internal"))]
-        None,
+        VerifyRuntime::new(cache, command_rx, None),
     )
     .await
     .map(|(outcome, timestamp, _)| (outcome, timestamp))
@@ -190,21 +211,17 @@ pub(crate) async fn verify_rtx(
 
 /// Pool verification returning `(outcome, start_timestamp_ms, vm_cpu_spent)`.
 ///
-/// When `compute` is supplied, both synchronous contextual/script preparation
+/// When `runtime.compute` is supplied, both synchronous contextual/script preparation
 /// (DAO check, time-relative/header checks, cell-dep data-hash loading, and
 /// script grouping) and budgeted VM slices run on the pool's dedicated
 /// `ComputePool` workers rather than blocking Tokio runtime worker threads.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_rtx_with_compute(
     snapshot: Arc<Snapshot>,
     rtx: Arc<ResolvedTransaction>,
     tx_env: Arc<TxVerifyEnv>,
-    cache: &RwLock<TxVerificationCache>,
     max_cycles: Cycle,
-    command_rx: &mut watch::Receiver<ChunkCommand>,
     cpu_time: Option<Duration>,
-    compute: Option<&ComputePool>,
-    #[cfg(any(test, feature = "internal"))] before_prepare: Option<Box<dyn FnOnce() + Send>>,
+    runtime: VerifyRuntime<'_>,
 ) -> Result<(ScriptVerificationOutcome, u64, Duration), Reject> {
     let consensus = snapshot.cloned_consensus();
     let data_loader = snapshot.as_data_loader();
@@ -213,29 +230,56 @@ pub(crate) async fn verify_rtx_with_compute(
         data_loader,
         rtx,
         tx_env,
-        cache,
         max_cycles,
-        command_rx,
         cpu_time,
-        compute,
-        #[cfg(any(test, feature = "internal"))]
-        before_prepare,
+        runtime,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+fn run_dao_preflight<DL>(
+    rtx: Arc<ResolvedTransaction>,
+    consensus: Arc<Consensus>,
+    data_loader: DL,
+    #[cfg(any(test, feature = "internal"))] before_prepare: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<(), Reject>
+where
+    DL: CellDataProvider
+        + HeaderProvider
+        + ExtensionProvider
+        + HeaderFieldsProvider
+        + EpochProvider
+        + Clone,
+{
+    #[cfg(any(test, feature = "internal"))]
+    if let Some(hook) = before_prepare {
+        hook();
+    }
+    DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
+        .verify()
+        .map_err(Reject::Verification)
+}
+
+fn finish_budgeted_run(
+    outcome: Option<ScriptVerificationOutcome>,
+    timestamp: u64,
+    budget: Duration,
+    remaining: Duration,
+) -> Result<(ScriptVerificationOutcome, u64, Duration), Reject> {
+    let spent = budget.saturating_sub(remaining);
+    crate::metrics::record_verify_cpu_budget_ratio(spent, budget);
+    let outcome = outcome.ok_or(Reject::ExcessiveVerifyTime)?;
+    Ok((outcome, timestamp, spent))
+}
+
 pub(crate) async fn verify_rtx_with_loader<DL>(
     consensus: Arc<Consensus>,
     data_loader: DL,
     rtx: Arc<ResolvedTransaction>,
     tx_env: Arc<TxVerifyEnv>,
-    cache: &RwLock<TxVerificationCache>,
     max_cycles: Cycle,
-    command_rx: &mut watch::Receiver<ChunkCommand>,
     cpu_time: Option<Duration>,
-    compute: Option<&ComputePool>,
-    #[cfg(any(test, feature = "internal"))] before_prepare: Option<Box<dyn FnOnce() + Send>>,
+    runtime: VerifyRuntime<'_>,
 ) -> Result<(ScriptVerificationOutcome, u64, Duration), Reject>
 where
     DL: CellDataProvider
@@ -248,6 +292,13 @@ where
         + Clone
         + 'static,
 {
+    let VerifyRuntime {
+        cache,
+        command_rx,
+        compute,
+        #[cfg(any(test, feature = "internal"))]
+        before_prepare,
+    } = runtime;
     let verifier = ContextualTransactionVerifier::new(
         Arc::clone(&rtx),
         Arc::clone(&consensus),
@@ -261,55 +312,44 @@ where
     let timestamp = ckb_systemtime::unix_time_as_millis();
     match cpu_time {
         None => {
-            if let Some(compute) = compute {
-                let outcome = compute
-                    .run_permitted(move || {
-                        #[cfg(any(test, feature = "internal"))]
-                        if let Some(hook) = before_prepare {
-                            hook();
-                        }
-                        DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
-                            .verify()
-                            .map_err(Reject::Verification)?;
-                        verifier
-                            .verify_scripts(max_cycles, cache_entry)
-                            .map_err(Reject::Verification)
-                    })
-                    .await
-                    .map_err(map_compute_dispatch_error)??;
-                Ok((outcome, timestamp, Duration::ZERO))
-            } else {
-                block_offload_future(async move {
+            let run = move || {
+                run_dao_preflight(
+                    rtx,
+                    consensus,
+                    data_loader,
                     #[cfg(any(test, feature = "internal"))]
-                    if let Some(hook) = before_prepare {
-                        hook();
-                    }
-                    DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
-                        .verify()
-                        .map_err(Reject::Verification)?;
-                    let outcome = verifier
-                        .verify_scripts(max_cycles, cache_entry)
-                        .map_err(Reject::Verification)?;
-                    Ok((outcome, timestamp, Duration::ZERO))
-                })
-                .await
-            }
+                    before_prepare,
+                )?;
+                verifier
+                    .verify_scripts(max_cycles, cache_entry)
+                    .map_err(Reject::Verification)
+            };
+            let outcome = if let Some(compute) = compute {
+                compute
+                    .run_permitted(run)
+                    .await
+                    .map_err(map_compute_dispatch_error)??
+            } else {
+                block_offload_future(async move { run() }).await?
+            };
+            Ok((outcome, timestamp, Duration::ZERO))
         }
         Some(budget) => {
+            let prepare = move || {
+                run_dao_preflight(
+                    rtx,
+                    consensus,
+                    data_loader,
+                    #[cfg(any(test, feature = "internal"))]
+                    before_prepare,
+                )?;
+                verifier
+                    .prepare_for_runner(max_cycles, cache_entry)
+                    .map_err(Reject::Verification)
+            };
             if let Some(compute) = compute {
                 let prepared = compute
-                    .run_permitted(move || {
-                        #[cfg(any(test, feature = "internal"))]
-                        if let Some(hook) = before_prepare {
-                            hook();
-                        }
-                        DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
-                            .verify()
-                            .map_err(Reject::Verification)?;
-                        verifier
-                            .prepare_for_runner(max_cycles, cache_entry)
-                            .map_err(Reject::Verification)
-                    })
+                    .run_permitted(prepare)
                     .await
                     .map_err(map_compute_dispatch_error)??;
                 let mut runner = execution::VmRunner {
@@ -321,32 +361,20 @@ where
                     .verify_with_runner(&mut runner)
                     .await
                     .map_err(Reject::Verification)?;
-                let spent = budget.saturating_sub(runner.remaining);
-                crate::metrics::record_verify_cpu_budget_ratio(spent, budget);
-                let outcome = outcome.ok_or(Reject::ExcessiveVerifyTime)?;
-                Ok((outcome, timestamp, spent))
+                finish_budgeted_run(outcome, timestamp, budget, runner.remaining)
             } else {
                 block_offload_future(async move {
-                    #[cfg(any(test, feature = "internal"))]
-                    if let Some(hook) = before_prepare {
-                        hook();
-                    }
-                    DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
-                        .verify()
-                        .map_err(Reject::Verification)?;
+                    let prepared = prepare()?;
                     let mut runner = execution::VmRunner {
                         command: command_rx,
                         remaining: budget,
                         compute: None,
                     };
-                    let outcome = verifier
-                        .verify_with_runner(max_cycles, cache_entry, &mut runner)
+                    let outcome = prepared
+                        .verify_with_runner(&mut runner)
                         .await
                         .map_err(Reject::Verification)?;
-                    let spent = budget.saturating_sub(runner.remaining);
-                    crate::metrics::record_verify_cpu_budget_ratio(spent, budget);
-                    let outcome = outcome.ok_or(Reject::ExcessiveVerifyTime)?;
-                    Ok((outcome, timestamp, spent))
+                    finish_budgeted_run(outcome, timestamp, budget, runner.remaining)
                 })
                 .await
             }

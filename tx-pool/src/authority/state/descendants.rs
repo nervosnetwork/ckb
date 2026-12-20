@@ -1,20 +1,22 @@
 //! Accepted transaction graph traversal and incremental O(1) descendant
 //! closure aggregate maintenance for [`AuthorityState`].
 
-use super::{AuthorityState, FastHashMap, FastHashSet, HashKeyBuildHasher, OwnerEdit};
-use crate::authority::state::ReaderSet;
+use super::{AuthorityState, OwnerEdit, ReaderSet};
 use crate::authority::{
     membership::{Aggregate, NeighborhoodTotals},
-    model::{Entry, Error, hash_key},
+    model::{Accepted, Entry, Error, hash_key},
 };
-use std::{
-    collections::{HashSet, hash_map::Entry as MapEntry},
-    sync::Arc,
-};
+use crate::util::{FastHashMap, FastHashSet, fast_hash_map};
+use std::{collections::hash_map::Entry as MapEntry, sync::Arc};
 
 pub(super) struct DescendantsUpdate {
     added: Vec<[u8; 32]>,
     recompute: FastHashSet<[u8; 32]>,
+}
+
+struct SurvivingRecompute {
+    recompute: FastHashSet<[u8; 32]>,
+    weight_changed: Vec<([u8; 32], Aggregate, Aggregate)>,
 }
 
 impl AuthorityState {
@@ -34,7 +36,7 @@ impl AuthorityState {
     pub(super) fn visit_descendants(
         &self,
         roots: impl IntoIterator<Item = [u8; 32]>,
-        excluded: Option<&HashSet<[u8; 32]>>,
+        excluded: Option<&FastHashSet<[u8; 32]>>,
         limit: usize,
         mut on_visit: impl FnMut([u8; 32]),
     ) -> Result<bool, Error> {
@@ -64,7 +66,7 @@ impl AuthorityState {
     pub(in crate::authority) fn descendants_bounded(
         &self,
         root: &[u8; 32],
-        excluded: &HashSet<[u8; 32]>,
+        excluded: &FastHashSet<[u8; 32]>,
         limit: usize,
     ) -> Result<Option<Vec<[u8; 32]>>, Error> {
         let mut order = Vec::new();
@@ -76,8 +78,8 @@ impl AuthorityState {
     pub(in crate::authority) fn descendants_unbounded(
         &self,
         root: &[u8; 32],
-        excluded: &HashSet<[u8; 32]>,
-    ) -> Result<HashSet<[u8; 32]>, Error> {
+        excluded: Option<&FastHashSet<[u8; 32]>>,
+    ) -> Result<FastHashSet<[u8; 32]>, Error> {
         self.descendants_of_roots([*root], excluded, usize::MAX)?
             .ok_or(Error::Fault("unbounded descendants"))
     }
@@ -132,31 +134,14 @@ impl AuthorityState {
     pub(in crate::authority) fn descendants_of_roots(
         &self,
         roots: impl IntoIterator<Item = [u8; 32]>,
-        excluded: &HashSet<[u8; 32]>,
+        excluded: Option<&FastHashSet<[u8; 32]>>,
         limit: usize,
-    ) -> Result<Option<HashSet<[u8; 32]>>, Error> {
-        let mut out = HashSet::new();
-        let ok = self.visit_descendants(roots, Some(excluded), limit, |h| {
+    ) -> Result<Option<FastHashSet<[u8; 32]>>, Error> {
+        let mut out = FastHashSet::default();
+        let ok = self.visit_descendants(roots, excluded, limit, |h| {
             out.insert(h);
         })?;
         Ok(ok.then_some(out))
-    }
-
-    /// Capture one accepted descendant closure starting at `hash` (root first).
-    pub(in crate::authority) fn capture_descendants(
-        &self,
-        hash: &[u8; 32],
-    ) -> Result<Vec<Arc<Entry>>, Error> {
-        if self.owners.get(hash).is_none_or(|e| e.accepted().is_none()) {
-            return Ok(Vec::new());
-        }
-        let mut owners = Vec::new();
-        self.visit_descendants([*hash], None, usize::MAX, |h| {
-            if let Some(entry) = self.owners.get(&h) {
-                owners.push(Arc::clone(entry));
-            }
-        })?;
-        Ok(owners)
     }
 
     /// Every strict ancestor is a key in `descendants`. A current rank
@@ -166,6 +151,73 @@ impl AuthorityState {
         self.descendants.len() < limit || self.pending_ranks.is_current(self.rank_generation, limit)
     }
 
+    fn ancestor_sum_with_scratch(
+        &self,
+        hash: &[u8; 32],
+        entry: &Entry,
+        limit: usize,
+        seen: &mut FastHashSet<[u8; 32]>,
+        stack: &mut Vec<[u8; 32]>,
+    ) -> Result<Aggregate, Error> {
+        let own = entry.accepted().ok_or(Error::Stale)?;
+        if own.parents.is_empty() {
+            if limit == 0 {
+                return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+            }
+            return Ok(Aggregate::one(own));
+        }
+        if let Some(sum) = self
+            .pending_ranks
+            .ancestors(self.rank_generation, limit, hash)
+        {
+            return Ok(sum);
+        }
+        if limit == 0 {
+            return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+        }
+        seen.clear();
+        stack.clear();
+        seen.insert(*hash);
+        let mut sum = Aggregate::one(own);
+        stack.extend(own.parents.iter().map(hash_key));
+        while let Some(parent) = stack.pop() {
+            if parent == *hash {
+                return Err(crate::error::Reject::Invalidated(format!(
+                    "accepted causal cycle through {:?}",
+                    entry.transaction.hash_ref()
+                ))
+                .into());
+            }
+            if !seen.insert(parent) {
+                continue;
+            }
+            if seen.len() > limit {
+                return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+            }
+            let value = self
+                .owners
+                .get(&parent)
+                .and_then(|e| e.accepted())
+                .ok_or(Error::Stale)?;
+            sum = sum.checked_add(Aggregate::one(value))?;
+            stack.extend(value.parents.iter().map(hash_key));
+        }
+        Ok(sum)
+    }
+
+    /// Inclusive ancestor aggregate for one accepted owner, reusing the warm
+    /// pending-rank index when current and within `limit`.
+    pub(in crate::authority) fn ancestor_sum(
+        &self,
+        owner: &Entry,
+        limit: usize,
+    ) -> Result<Aggregate, Error> {
+        let hash = owner.hash_bytes();
+        let mut seen = FastHashSet::default();
+        let mut stack = Vec::new();
+        self.ancestor_sum_with_scratch(&hash, owner, limit, &mut seen, &mut stack)
+    }
+
     /// Totals for selected owners in the current accepted graph. Reuse the
     /// descendant index and share traversal storage across ancestor walks.
     pub(in crate::authority) fn live_totals(
@@ -173,7 +225,7 @@ impl AuthorityState {
         hashes: &[[u8; 32]],
         max_ancestors: usize,
     ) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
-        let mut totals = FastHashMap::with_capacity_and_hasher(hashes.len(), HashKeyBuildHasher);
+        let mut totals = fast_hash_map(hashes.len());
         let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
         for hash in hashes {
@@ -181,45 +233,8 @@ impl AuthorityState {
                 .owners
                 .get(hash)
                 .ok_or(Error::Fault("removal total owner"))?;
-            let own = entry.accepted().ok_or(Error::Stale)?;
-            let ancestors = if own.parents.is_empty() {
-                if max_ancestors == 0 {
-                    return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
-                }
-                Aggregate::one(own)
-            } else {
-                seen.clear();
-                stack.clear();
-                seen.insert(*hash);
-                let mut sum = Aggregate::one(own);
-                stack.extend(own.parents.iter().map(hash_key));
-                while let Some(parent) = stack.pop() {
-                    if parent == *hash {
-                        return Err(crate::error::Reject::Invalidated(format!(
-                            "candidate would create a causal cycle through {:?}",
-                            entry.transaction.hash_ref()
-                        ))
-                        .into());
-                    }
-                    if !seen.insert(parent) {
-                        continue;
-                    }
-                    if seen.len() > max_ancestors {
-                        return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
-                    }
-                    let value = self
-                        .owners
-                        .get(&parent)
-                        .and_then(|e| e.accepted())
-                        .ok_or(Error::Stale)?;
-                    sum = sum.add(Aggregate::one(value))?;
-                    stack.extend(value.parents.iter().map(hash_key));
-                }
-                if seen.len() > max_ancestors {
-                    return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
-                }
-                sum
-            };
+            let ancestors =
+                self.ancestor_sum_with_scratch(hash, entry, max_ancestors, &mut seen, &mut stack)?;
             let descendants = self.descendant_aggregate(hash)?;
             totals.insert(
                 *hash,
@@ -248,7 +263,7 @@ impl AuthorityState {
     fn add_descendant(&mut self, ancestor: [u8; 32], own: Aggregate) -> Result<(), Error> {
         match self.descendants.entry(ancestor) {
             MapEntry::Occupied(mut slot) => {
-                *slot.get_mut() = slot.get().add(own)?;
+                *slot.get_mut() = slot.get().checked_add(own)?;
             }
             MapEntry::Vacant(slot) => {
                 let base = Aggregate::one(
@@ -257,7 +272,7 @@ impl AuthorityState {
                         .and_then(|e| e.accepted())
                         .ok_or(Error::Fault("descendant ancestor owner"))?,
                 );
-                slot.insert(base.add(own)?);
+                slot.insert(base.checked_add(own)?);
             }
         }
         Ok(())
@@ -267,41 +282,109 @@ impl AuthorityState {
         &mut self,
         edit_slice: &[OwnerEdit],
     ) -> Result<Option<DescendantsUpdate>, Error> {
-        if let [edit] = edit_slice {
-            if let (Some(old), Some(new)) = (&edit.before, &edit.after)
-                && Arc::ptr_eq(old, new)
-            {
-                return Ok(None);
+        if let [edit] = edit_slice
+            && let Some(fast) = self.prepare_single_descendants_update(edit)?
+        {
+            return Ok(fast);
+        }
+        self.prepare_batch_descendants_update(edit_slice)
+    }
+
+    /// Returns `Some(update)` when the single edit was fully handled on the
+    /// fast path, or `None` to fall back to general batch maintenance.
+    fn prepare_single_descendants_update(
+        &mut self,
+        edit: &OwnerEdit,
+    ) -> Result<Option<Option<DescendantsUpdate>>, Error> {
+        if let (Some(old), Some(new)) = (&edit.before, &edit.after)
+            && Arc::ptr_eq(old, new)
+        {
+            return Ok(Some(None));
+        }
+        match (
+            edit.before.as_deref().and_then(Entry::accepted),
+            edit.after.as_deref().and_then(Entry::accepted),
+        ) {
+            (None, None) => Ok(Some(None)),
+            (None, Some(after)) => {
+                if after.parents.is_empty() {
+                    return Ok(Some(None));
+                }
+                Ok(Some(Some(DescendantsUpdate {
+                    added: vec![edit.hash],
+                    recompute: FastHashSet::default(),
+                })))
             }
-            match (
-                edit.before.as_deref().and_then(Entry::accepted),
-                edit.after.as_deref().and_then(Entry::accepted),
-            ) {
-                (None, None) => return Ok(None),
-                (None, Some(after)) => {
-                    if after.parents.is_empty() {
-                        return Ok(None);
+            (Some(before), None) if !self.children.contains_key(&edit.hash) => {
+                if !before.parents.is_empty() {
+                    let own = Aggregate::one(before);
+                    for anc in self.strict_ancestors(&edit.hash) {
+                        self.subtract_descendant(&anc, own)?;
                     }
-                    return Ok(Some(DescendantsUpdate {
-                        added: vec![edit.hash],
-                        recompute: FastHashSet::default(),
-                    }));
                 }
-                (Some(before), None) if !self.children.contains_key(&edit.hash) => {
-                    if !before.parents.is_empty() {
-                        let own = Aggregate::one(before);
-                        for anc in self.strict_ancestors(&edit.hash) {
-                            self.subtract_descendant(&anc, own)?;
-                        }
+                self.descendants.remove(&edit.hash);
+                Ok(Some(None))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn collect_surviving_recompute_roots(
+        &self,
+        surviving_edits: &[([u8; 32], &Accepted, &Accepted)],
+        removed_accepted: &FastHashSet<[u8; 32]>,
+    ) -> Result<SurvivingRecompute, Error> {
+        let mut dirty_parent_roots = Vec::new();
+        let mut weight_changed = Vec::new();
+        for &(hash, old, new) in surviving_edits {
+            let old_own = Aggregate::one(old);
+            let new_own = Aggregate::one(new);
+            if old_own != new_own {
+                weight_changed.push((hash, old_own, new_own));
+            }
+            if old.parents != new.parents {
+                let added_parent = new.parents.iter().any(|p| !old.parents.contains(p));
+                let removed_live_ancestor = old.parents.iter().any(|p| {
+                    if new.parents.contains(p) {
+                        return false;
                     }
-                    self.descendants.remove(&edit.hash);
-                    return Ok(None);
+                    let key = hash_key(p);
+                    !removed_accepted.contains(&key)
+                        || self
+                            .strict_ancestors(&key)
+                            .iter()
+                            .any(|anc| !removed_accepted.contains(anc))
+                });
+                if added_parent || removed_live_ancestor {
+                    dirty_parent_roots.push(hash);
                 }
-                _ => {}
             }
         }
+        let mut recompute = FastHashSet::default();
+        if !dirty_parent_roots.is_empty() {
+            self.visit_descendants(
+                dirty_parent_roots,
+                Some(removed_accepted),
+                usize::MAX,
+                |hash| {
+                    recompute.insert(hash);
+                },
+            )?;
+        }
+        for &(hash, _, _) in &weight_changed {
+            recompute.insert(hash);
+        }
+        Ok(SurvivingRecompute {
+            recompute,
+            weight_changed,
+        })
+    }
 
-        let mut removed_accepted = HashSet::new();
+    fn prepare_batch_descendants_update(
+        &mut self,
+        edit_slice: &[OwnerEdit],
+    ) -> Result<Option<DescendantsUpdate>, Error> {
+        let mut removed_accepted = FastHashSet::default();
         let mut added = Vec::new();
         let mut surviving_edits = Vec::new();
         for edit in edit_slice {
@@ -330,47 +413,10 @@ impl AuthorityState {
             return Ok(None);
         }
 
-        let mut dirty_parent_roots = Vec::new();
-        let mut weight_changed = Vec::new();
-        for &(hash, old, new) in &surviving_edits {
-            let old_own = Aggregate::one(old);
-            let new_own = Aggregate::one(new);
-            if old_own != new_own {
-                weight_changed.push((hash, old_own, new_own));
-            }
-            if old.parents != new.parents {
-                let added_parent = new.parents.iter().any(|p| !old.parents.contains(p));
-                let removed_live_ancestor = old.parents.iter().any(|p| {
-                    if new.parents.contains(p) {
-                        return false;
-                    }
-                    let key = hash_key(p);
-                    !removed_accepted.contains(&key)
-                        || self
-                            .strict_ancestors(&key)
-                            .iter()
-                            .any(|anc| !removed_accepted.contains(anc))
-                });
-                if added_parent || removed_live_ancestor {
-                    dirty_parent_roots.push(hash);
-                }
-            }
-        }
-
-        let mut recompute = FastHashSet::default();
-        if !dirty_parent_roots.is_empty() {
-            self.visit_descendants(
-                dirty_parent_roots,
-                Some(&removed_accepted),
-                usize::MAX,
-                |hash| {
-                    recompute.insert(hash);
-                },
-            )?;
-        }
-        for &(hash, _, _) in &weight_changed {
-            recompute.insert(hash);
-        }
+        let SurvivingRecompute {
+            recompute,
+            weight_changed,
+        } = self.collect_surviving_recompute_roots(&surviving_edits, &removed_accepted)?;
 
         for hash in removed_accepted.iter().chain(recompute.iter()) {
             let old_acc = self
@@ -392,7 +438,7 @@ impl AuthorityState {
         }
         for (hash, old_own, new_own) in weight_changed {
             if let Some(agg) = self.descendants.get_mut(&hash) {
-                *agg = agg.checked_sub(old_own)?.add(new_own)?;
+                *agg = agg.checked_sub(old_own)?.checked_add(new_own)?;
             }
         }
 

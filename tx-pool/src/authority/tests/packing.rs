@@ -589,3 +589,85 @@ fn template_causal_eligibility_matches_every_three_vertex_dag_and_proposal_phase
         }
     }
 }
+
+#[test]
+fn cached_packed_reuses_across_pending_churn_and_invalidates_on_proposed_changes() {
+    use super::Cache;
+    use crate::authority::tests::common::{config, delete, install_snapshot, store, tx};
+
+    let authority = store();
+    let max_ancestors = config().max_ancestors_count;
+    let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
+    let mut cache = Cache::default();
+
+    let proposed_a = accept(&authority, tx(61_001), 500, 10, Status::Proposed);
+    let proposed_b = accept(&authority, tx(61_002), 300, 10, Status::Proposed);
+
+    // Cold build populates the cache.
+    let c1 = authority.capture_accepted();
+    let sel1 = cache.selection_captured(&c1, max_ancestors).unwrap();
+    assert!(
+        cache
+            .cached_packed(c1.view, c1.proposed_revision, max_ancestors, limits)
+            .is_none()
+    );
+    let (packed1, owners1) = cache
+        .pack_transactions(&sel1, &c1, max_ancestors, limits)
+        .unwrap();
+    let owners1_len = owners1.iter().count();
+    assert_eq!(
+        packed1
+            .iter()
+            .map(|e| e.transaction().hash())
+            .collect::<Vec<_>>(),
+        vec![proposed_a, proposed_b]
+    );
+
+    // Pure Pending churn (insert + remove) must NOT bump proposed_revision and MUST hit cache.
+    let pending = accept(&authority, tx(61_003), 900, 10, Status::Pending);
+    let c2 = authority.capture_accepted();
+    assert_eq!(c2.proposed_revision, c1.proposed_revision);
+    let _sel2 = cache.selection_captured(&c2, max_ancestors).unwrap();
+    let (hit_txs, hit_owners) = cache
+        .cached_packed(c2.view, c2.proposed_revision, max_ancestors, limits)
+        .expect("pure Pending insert must reuse CachedPacked");
+    assert_eq!(hit_txs.len(), packed1.len());
+    assert_eq!(hit_owners.len(), owners1_len);
+    delete(&authority, authority.point(&pending).1.unwrap()).unwrap();
+    let c3 = authority.capture_accepted();
+    assert_eq!(c3.proposed_revision, c1.proposed_revision);
+    let _sel3 = cache.selection_captured(&c3, max_ancestors).unwrap();
+    assert!(
+        cache
+            .cached_packed(c3.view, c3.proposed_revision, max_ancestors, limits)
+            .is_some(),
+        "pure Pending removal must reuse CachedPacked"
+    );
+
+    // Different limits miss cleanly without corrupting the key.
+    let tight = TemplatePackingLimits::new(100, u64::MAX);
+    assert!(
+        cache
+            .cached_packed(c3.view, c3.proposed_revision, max_ancestors, tight)
+            .is_none()
+    );
+
+    // Adding a Proposed tx bumps proposed_revision and invalidates CachedPacked.
+    let _proposed_c = accept(&authority, tx(61_004), 800, 10, Status::Proposed);
+    let c4 = authority.capture_accepted();
+    assert_ne!(c4.proposed_revision, c1.proposed_revision);
+    let _sel4 = cache.selection_captured(&c4, max_ancestors).unwrap();
+    assert!(
+        cache
+            .cached_packed(c4.view, c4.proposed_revision, max_ancestors, limits)
+            .is_none(),
+        "Proposed insertion must invalidate CachedPacked"
+    );
+
+    // Lifecycle view advance also bumps view and proposed_revision.
+    let next_snap = authority.snapshot().1;
+    install_snapshot(&authority, next_snap, Vec::new()).unwrap();
+    let c5 = authority.capture_accepted();
+    assert_ne!(c5.view, c4.view);
+    assert_ne!(c5.proposed_revision, c4.proposed_revision);
+}

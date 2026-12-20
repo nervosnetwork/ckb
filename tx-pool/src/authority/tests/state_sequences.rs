@@ -422,10 +422,7 @@ impl<'a> Sequence<'a> {
 
     fn settle_wakes(&mut self) {
         let mut pages = 0;
-        while waiting::commit_wake(&self.store, &mut None)
-            .unwrap()
-            .is_some()
-        {
+        while waiting::commit_wake(&self.store, &mut None).unwrap() {
             pages += 1;
             assert!(
                 pages <= TRANSACTIONS * 2,

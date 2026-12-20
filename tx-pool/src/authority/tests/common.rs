@@ -200,12 +200,7 @@ pub(in crate::authority) fn commit_pairs(
                 .or(after.as_ref())
                 .expect("pair must name an owner")
                 .hash_bytes();
-            OwnerEdit {
-                hash,
-                before,
-                after,
-                ancestors: None,
-            }
+            OwnerEdit::new(hash, before, after)
         })
         .collect();
     commit_edits(store, edits, Vec::new())
@@ -214,12 +209,7 @@ pub(in crate::authority) fn commit_pairs(
 pub(in crate::authority) fn insert(store: &Store, entry: Arc<Entry>) {
     commit_edits(
         store,
-        vec![OwnerEdit {
-            hash: entry.hash_bytes(),
-            before: None,
-            after: Some(entry),
-            ancestors: None,
-        }],
+        vec![OwnerEdit::insert(entry.hash_bytes(), entry)],
         Vec::new(),
     )
     .unwrap();
@@ -229,12 +219,11 @@ pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Ph
     let after = before.with_phase(phase);
     commit_edits(
         store,
-        vec![OwnerEdit {
-            hash: before.hash_bytes(),
-            before: Some(before),
-            after: Some(Arc::clone(&after)),
-            ancestors: None,
-        }],
+        vec![OwnerEdit::new(
+            before.hash_bytes(),
+            Some(before),
+            Some(Arc::clone(&after)),
+        )],
         Vec::new(),
     )
     .unwrap();
@@ -552,12 +541,7 @@ pub(in crate::authority) fn delete(
 ) -> Result<Option<Arc<Batch>>, Error> {
     commit_edits(
         store,
-        vec![OwnerEdit {
-            hash: entry.hash_bytes(),
-            before: Some(entry),
-            after: None,
-            ancestors: None,
-        }],
+        vec![OwnerEdit::remove(entry.hash_bytes(), entry)],
         Vec::new(),
     )
 }

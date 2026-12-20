@@ -19,7 +19,8 @@ use ckb_async_runtime::Handle;
 use ckb_fee_estimator::FeeEstimator;
 use ckb_types::{
     core::{TransactionBuilder, TransactionView},
-    packed::{CellDep, CellOutput},
+    packed::{CellDep, CellOutput, ProposalShortId},
+    prelude::*,
 };
 use ckb_util::parking_lot::Mutex;
 use ckb_verification::cache::init_cache;
@@ -82,11 +83,20 @@ fn a_missing_child_in_a_coherent_descendant_capture_is_a_fault() {
         1,
         Status::Pending,
     );
-    assert_eq!(store.capture_descendants(&parent).unwrap().1.len(), 2);
+    assert_eq!(
+        store
+            .state_read()
+            .descendants_unbounded(&hash_key(&parent), None)
+            .unwrap()
+            .len(),
+        2
+    );
     // Simulate a broken owner/index invariant directly in state.
     store.state_write().owners.remove(&hash_key(&child));
     assert!(matches!(
-        store.capture_descendants(&parent),
+        store
+            .state_read()
+            .descendants_unbounded(&hash_key(&parent), None),
         Err(Error::Fault("accepted descendant projection"))
     ));
 }
@@ -960,12 +970,11 @@ fn remaining_counter_exhaustion_rejects_before_any_owner_or_notice_change() {
         } else {
             store
                 .commit_with(|tx| {
-                    let edits = vec![OwnerEdit {
-                        hash: owner.hash_bytes(),
-                        before: Some(Arc::clone(&owner)),
-                        after: Some(owner.with_phase(Phase::Resolve)),
-                        ancestors: None,
-                    }];
+                    let edits = vec![OwnerEdit::new(
+                        owner.hash_bytes(),
+                        Some(Arc::clone(&owner)),
+                        Some(owner.with_phase(Phase::Resolve)),
+                    )];
                     let wake_keys = vec![key_op];
                     let effect = Effect::removed(
                         &owner,
@@ -1058,12 +1067,11 @@ fn full_query_waits_for_an_atomic_commit_and_returns_one_coherent_cut() {
             .into_iter()
             .map(|hash| {
                 let before = store.point(hash).1.unwrap();
-                OwnerEdit {
-                    hash: before.hash_bytes(),
-                    before: Some(Arc::clone(&before)),
-                    after: Some(before.with_phase(Phase::Resolve)),
-                    ancestors: None,
-                }
+                OwnerEdit::new(
+                    before.hash_bytes(),
+                    Some(Arc::clone(&before)),
+                    Some(before.with_phase(Phase::Resolve)),
+                )
             })
             .collect();
         let (entered, ready) = std::sync::mpsc::channel();
@@ -1509,7 +1517,7 @@ fn wake_completion_retires_row_and_old_pass_cannot_erase_reinserted_work() {
     insert(&store, Arc::clone(&waiter));
     let producer = accept(&store, parent.clone(), 1, 1, Status::Pending);
     let old_page = store.wake_page(&mut None).unwrap();
-    waiting::commit_wake(&store, &mut None).unwrap().unwrap();
+    assert!(waiting::commit_wake(&store, &mut None).unwrap());
     assert!(store.state_read().dirty_wakes.is_empty());
     assert!(
         !store
@@ -1540,7 +1548,7 @@ fn wake_completion_retires_row_and_old_pass_cannot_erase_reinserted_work() {
         })
         .unwrap();
     assert_eq!(store.state_read().dirty_wakes.len(), 1);
-    waiting::commit_wake(&store, &mut None).unwrap().unwrap();
+    assert!(waiting::commit_wake(&store, &mut None).unwrap());
     assert!(store.state_read().dirty_wakes.is_empty());
     assert!(matches!(
         store.point(&waiter.hash()).1.unwrap().phase,

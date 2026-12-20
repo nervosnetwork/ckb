@@ -1,0 +1,169 @@
+//! Proposal-window phase deltas and post-edit callback emission for chain reconciliation.
+
+use crate::{
+    authority::{
+        membership::{self, Aggregate, NeighborhoodTotals},
+        model::{Accepted, Entry, Error, Status, hash_key},
+        notice::Effect,
+        state::{AuthorityState, OwnerEdit},
+    },
+    util::{FastHashMap, FastHashSet},
+};
+use ckb_snapshot::Snapshot;
+use ckb_types::{packed::ProposalShortId, prelude::*};
+use std::sync::Arc;
+
+pub(super) fn proposal_status_changes(
+    state: &AuthorityState,
+    next_snapshot: &Snapshot,
+) -> Option<Vec<(ProposalShortId, Status, Status)>> {
+    state
+        .snapshot
+        .proposals()
+        .status_changes(next_snapshot.proposals(), state.usage.accepted.items)
+        .map(Iterator::collect)
+}
+
+/// Proposal callbacks describe the accepted graph after the planned edits.
+/// Reconciliation can remove accepted owners and parent edges, but cannot
+/// add an accepted edge. The live child index therefore covers every survivor.
+struct SurvivingGraph<'a> {
+    state: &'a AuthorityState,
+    edits: FastHashMap<[u8; 32], &'a OwnerEdit>,
+}
+
+impl<'a> SurvivingGraph<'a> {
+    fn new(state: &'a AuthorityState, edits: &'a [OwnerEdit]) -> Self {
+        let edits = edits
+            .iter()
+            .filter(|edit| edit.affects_accepted())
+            .map(|edit| (edit.hash, edit))
+            .collect();
+        Self { state, edits }
+    }
+
+    fn owner(&self, hash: &[u8; 32]) -> Option<(&'a Arc<Entry>, &'a Accepted)> {
+        let owner = match self.edits.get(hash) {
+            Some(edit) => edit.after.as_ref(),
+            None => self.state.owner(hash),
+        }?;
+        Some((owner, owner.accepted()?))
+    }
+
+    fn connected(&self, hash: &[u8; 32], value: &Accepted) -> bool {
+        !value.parents.is_empty()
+            || self
+                .state
+                .children
+                .get(hash)
+                .is_some_and(|children| children.iter().any(|child| self.owner(child).is_some()))
+    }
+
+    fn totals(
+        &self,
+        roots: Vec<[u8; 32]>,
+        max_ancestors: usize,
+    ) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
+        if roots.is_empty() {
+            return Ok(FastHashMap::default());
+        }
+        if self.edits.is_empty() && self.state.certifies_ancestor_limit(max_ancestors) {
+            return self.state.live_totals(&roots, max_ancestors);
+        }
+
+        // Otherwise validate every surviving member of the affected components,
+        // including owners that did not change proposal status.
+        let mut seen: FastHashSet<_> = roots.iter().copied().collect();
+        let mut stack = roots;
+        let mut component = Vec::new();
+        while let Some(hash) = stack.pop() {
+            let Some((entry, value)) = self.owner(&hash) else {
+                continue;
+            };
+            let parents = value.parents.iter().map(hash_key);
+            let children = self
+                .state
+                .children
+                .get(&hash)
+                .into_iter()
+                .flat_map(|c| c.iter().copied());
+            for neighbor in parents.chain(children) {
+                if seen.insert(neighbor) {
+                    stack.push(neighbor);
+                }
+            }
+            component.push(entry);
+        }
+        membership::aggregates(component.into_iter(), max_ancestors)
+    }
+}
+
+/// Append public Pending <-> Proposed callbacks in deterministic owner-hash order.
+pub(super) fn append_proposal_callbacks(
+    state: &AuthorityState,
+    edits: &[OwnerEdit],
+    proposals: Option<&[(ProposalShortId, Status, Status)]>,
+    next_snapshot: &Snapshot,
+    max_ancestors: usize,
+    effects: &mut Vec<Effect>,
+) -> Result<(), Error> {
+    if let Some([]) = proposals {
+        return Ok(());
+    }
+    let graph = SurvivingGraph::new(state, edits);
+    let mut transitions = Vec::new();
+    let mut record = |hash: [u8; 32], before: Status, after: Status| {
+        if let Some((entry, value)) = graph.owner(&hash) {
+            let eff_before = value.status_with(|| before);
+            let eff_after = value.status_with(|| after);
+            if (eff_before == Status::Proposed) != (eff_after == Status::Proposed) {
+                transitions.push((hash, entry, value, eff_after));
+            }
+        }
+    };
+    if let Some(changes) = proposals {
+        for (id, before, after) in changes {
+            if (*before == Status::Proposed) != (*after == Status::Proposed)
+                && let Some(original) = state.proposal_owner(&id.unpack())
+            {
+                record(original.hash_bytes(), *before, *after);
+            }
+        }
+    } else {
+        let count = state.usage.accepted.items;
+        let before = state.snapshot.proposals().status_lookup(count);
+        let after = next_snapshot.proposals().status_lookup(count);
+        for (hash, original) in &state.owners {
+            if original.accepted().is_some() {
+                let id = original.transaction.proposal_short_id_reader();
+                record(*hash, before(id), after(id));
+            }
+        }
+    }
+    if transitions.is_empty() {
+        return Ok(());
+    }
+    transitions.sort_unstable_by_key(|(hash, ..)| *hash);
+
+    let connected = transitions
+        .iter()
+        .filter(|(hash, _, value, _)| graph.connected(hash, value))
+        .map(|(hash, ..)| *hash)
+        .collect();
+    let component_totals = graph.totals(connected, max_ancestors)?;
+
+    for (hash, entry, value, after_status) in transitions {
+        let totals = component_totals.get(&hash).copied().unwrap_or_else(|| {
+            let own = Aggregate::one(value);
+            NeighborhoodTotals {
+                ancestors: own,
+                descendants: own,
+            }
+        });
+        effects.push(Effect::projected(
+            membership::entry_snapshot(entry, totals)?,
+            after_status,
+        ));
+    }
+    Ok(())
+}

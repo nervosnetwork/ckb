@@ -18,9 +18,9 @@ pub(crate) const MAX_PER_HEIGHT: usize = 10;
 /// every later chain change advances the independent chain source. Accepted
 /// insertions and explicit removals do advance this version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct CandidateUncleSourceReceipt(u64);
+struct CandidateUncleVersion(u64);
 
-impl CandidateUncleSourceReceipt {
+impl CandidateUncleVersion {
     const INITIAL: Self = Self(0);
 
     fn next(self) -> Option<Self> {
@@ -78,21 +78,21 @@ impl BoundedCandidateUncle {
 struct CandidateInsertion {
     number: BlockNumber,
     evict: Option<BlockNumber>,
-    next_version: CandidateUncleSourceReceipt,
+    next_version: CandidateUncleVersion,
 }
 
 /// Candidate uncles container
 #[derive(Clone)]
 pub struct CandidateUncles {
     map: BTreeMap<BlockNumber, HashSet<UncleBlockView>>,
-    source_version: CandidateUncleSourceReceipt,
+    source_version: CandidateUncleVersion,
 }
 
 /// Read-only uncle selection produced from one candidate-cache snapshot.
 ///
 /// Selection must not mutate the live cache: an optimistic template build may
-/// later lose its publication token. Stale candidates are pruned only by the
-/// matching successful template Apply.
+/// later fail validation at publication. Stale candidates are pruned only when
+/// `Driver::publish` validates the template source and commits.
 pub(crate) struct PreparedUncles {
     selected: Vec<UncleBlockView>,
     prune: CandidateUnclePrune,
@@ -101,18 +101,18 @@ pub(crate) struct PreparedUncles {
 /// Sealed cleanup capability produced only by uncle preparation.
 ///
 /// It pairs candidates proven stale on the preparation's chain cut with the
-/// candidate-cache source that must still match at publication.
+/// candidate-cache version that must still match at publication.
 pub(crate) struct CandidateUnclePrune {
     stale: Vec<UncleBlockView>,
-    source: CandidateUncleSourceReceipt,
+    source: CandidateUncleVersion,
 }
 
-/// Fallibly captured, read-only candidate population.  The live map remains
+/// Fallibly captured, read-only candidate population. The live map remains
 /// the sole mutation authority; template preparation needs only this bounded
-/// value sequence and its exact monotonic source receipt.
+/// value sequence and its exact monotonic source version.
 pub(crate) struct CandidateUncleSnapshot {
     candidates: Vec<UncleBlockView>,
-    source: CandidateUncleSourceReceipt,
+    source: CandidateUncleVersion,
 }
 
 impl PreparedUncles {
@@ -126,7 +126,7 @@ impl CandidateUncles {
     pub fn new() -> CandidateUncles {
         CandidateUncles {
             map: BTreeMap::new(),
-            source_version: CandidateUncleSourceReceipt::INITIAL,
+            source_version: CandidateUncleVersion::INITIAL,
         }
     }
 
@@ -334,8 +334,8 @@ impl CandidateUncles {
     }
 
     /// Exercise the complete successful-publication behavior from a
-    /// cross-crate test without exposing the internal read-only Plan or its
-    /// token-sensitive Apply primitives in production builds.
+    /// cross-crate test without exposing internal read-only preparation or
+    /// version-checked pruning primitives in production builds.
     #[cfg(feature = "internal")]
     #[doc(hidden)]
     pub fn prepare_and_commit_for_test(
@@ -384,7 +384,7 @@ impl CandidateUncleSnapshot {
             }
             let parent_hash = uncle.header().parent_hash();
             let hash = uncle.hash();
-            // we should keep candidate util next epoch
+            // Keep candidates until the next epoch.
             if uncle.compact_target() != current_epoch_ext.compact_target()
                 || uncle.epoch().number() != epoch_number
                 || snapshot.is_main_chain(&hash)

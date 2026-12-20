@@ -60,10 +60,10 @@ pub(crate) struct FittedOptionalContent {
 pub struct BlockAssembler {
     pub(crate) config: Arc<BlockAssemblerConfig>,
     pub(crate) work_id: Arc<AtomicU64>,
-    /// Bounded optional uncle cache. Preparation clones its at-most-128-entry
+    /// Bounded optional uncle cache. Preparation clones its bounded candidate
     /// snapshot under this short synchronous lock and performs chain lookups
-    /// after releasing it. Pruning occurs only inside a successful template
-    /// publication Apply.
+    /// after releasing it. Pruning occurs only during a successful template
+    /// publication.
     pub(crate) candidate_uncles: Arc<Mutex<CandidateUncles>>,
     /// Published template and its validated source, absent until first publication.
     /// Readers clone the inner `Arc` under a read lock; updaters build without
@@ -95,7 +95,7 @@ impl BlockAssembler {
             let cell_liveness_memo = Arc::new(Mutex::new(CellLivenessMemo::for_block_bytes(
                 Self::max_block_bytes(&snapshot)?,
             )));
-            Self::build_base_template(
+            Self::validate_initial_template(
                 &config,
                 &work_id,
                 snapshot,
@@ -119,18 +119,16 @@ impl BlockAssembler {
         })
     }
 
-    /// Build a fresh base template from `snapshot`.
-    ///
-    /// Construction validates an empty template before the driver starts,
-    /// preserving initialization errors and the first work-ID allocation.
-    /// Only the driver can pair a template with a source for publication.
-    pub(crate) fn build_base_template(
+    /// Validate an empty template before the driver starts, preserving
+    /// initialization errors and consuming the initial work ID. Only the driver
+    /// can pair a template with a source for publication.
+    fn validate_initial_template(
         config: &BlockAssemblerConfig,
         work_id: &AtomicU64,
         snapshot: Arc<Snapshot>,
         current_epoch: &EpochExt,
         memo: &Mutex<CellLivenessMemo>,
-    ) -> Result<BlockTemplate, AnyError> {
+    ) -> Result<(), AnyError> {
         let cellbase = Self::build_cellbase(config, &snapshot)?;
         let extension = Self::build_extension(&snapshot)?;
         let fixed_size =
@@ -146,31 +144,27 @@ impl BlockAssembler {
             &snapshot,
             current_epoch,
             cellbase,
-            Self::take_counter(work_id, "work id")?,
+            Self::next_work_id(work_id)?,
             dao,
             unix_time_as_millis(),
         )?;
         template.extension = extension;
-
-        Ok(template)
+        Ok(())
     }
 
-    pub(crate) fn take_counter(
-        counter: &AtomicU64,
-        label: &'static str,
-    ) -> Result<u64, BlockAssemblerError> {
-        counter
+    pub(crate) fn next_work_id(work_id: &AtomicU64) -> Result<u64, BlockAssemblerError> {
+        work_id
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 value.checked_add(1)
             })
-            .map_err(|_| BlockAssemblerError::CounterExhausted(label))
+            .map_err(|_| BlockAssemblerError::CounterExhausted("work id"))
     }
 
     /// Fit the sole driver's optional content. Proposal liveness has byte priority; only
     /// the selected prefix participates in uncle-conflict filtering, then the
     /// ordered compatible uncle prefix consumes the remainder. Returning
-    /// `None` means the mandatory cellbase/extension/transaction base already
-    /// exceeds the consensus byte limit.
+    /// `None` means the mandatory cellbase and extension base already exceeds
+    /// the consensus byte limit.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "Both fixed widths are positive, and each count is capped by the remaining byte budget before multiplication."
@@ -299,7 +293,7 @@ impl BlockAssembler {
         snapshot: &Snapshot,
         current_epoch: &EpochExt,
     ) -> Result<PreparedUncles, CandidateUncleMutationError> {
-        // Capture only the bounded candidate values and exact source receipt
+        // Capture only the bounded candidate values and exact source version
         // while holding the cache lock. Chain lookups and selection then run
         // on the detached snapshot without retaining mutation authority.
         let candidates = self.candidate_uncles.lock().try_snapshot()?;

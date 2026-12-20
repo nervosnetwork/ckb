@@ -7,22 +7,27 @@ use crate::authority::{
     model::{Phase, Status, hash_key},
     tests::common::{self, accept, delete, replace, spend, store},
 };
+use crate::util::{FastHashMap, FastHashSet};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::Capacity,
     packed::{Byte32, OutPoint},
     prelude::Pack,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 type Members = BTreeMap<Byte32, Arc<Entry>>;
 
-fn to_byte32_set(set: &HashSet<[u8; 32]>) -> BTreeSet<Byte32> {
+fn to_byte32_set(set: &FastHashSet<[u8; 32]>) -> BTreeSet<Byte32> {
     set.iter().map(Byte32::from).collect()
 }
 
-fn to_key_set(set: &BTreeSet<Byte32>) -> HashSet<[u8; 32]> {
+fn to_key_set(set: &BTreeSet<Byte32>) -> FastHashSet<[u8; 32]> {
     set.iter().map(hash_key).collect()
+}
+
+fn fast_key_set<const N: usize>(items: [[u8; 32]; N]) -> FastHashSet<[u8; 32]> {
+    items.into_iter().collect()
 }
 
 fn ranked_member(store: &Store, nonce: u32, fee: u64, parents: &[Byte32]) -> Arc<Entry> {
@@ -97,7 +102,7 @@ fn reference_trim(
                 }
             }
             let total = family.iter().fold(Aggregate::default(), |acc, member| {
-                acc.add(Aggregate::one(remaining[member].accepted().unwrap()))
+                acc.checked_add(Aggregate::one(remaining[member].accepted().unwrap()))
                     .unwrap()
             });
             let value = accepted(entry)?;
@@ -178,17 +183,17 @@ fn select_victims_evicts_shared_family_and_skips_proposed_root() {
     );
     let _independent = accept(&pool, common::tx(10634), 10_000, 1, Status::Pending);
     let candidate = ranked_member(&store(), 10635, 100_000, &[]);
-    let candidate_ancestors = HashSet::from([candidate.hash_bytes()]);
+    let candidate_ancestors = fast_key_set([candidate.hash_bytes()]);
     let snapshot = pool.snapshot().1;
 
-    let empty_late = HashMap::new();
-    let mut removed = HashSet::new();
+    let empty_late = FastHashMap::default();
+    let mut removed = FastHashSet::default();
     eviction::select_victims(
         &pool.state_read(),
         &candidate,
         &candidate_ancestors,
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 4,
@@ -208,13 +213,13 @@ fn select_victims_evicts_shared_family_and_skips_proposed_root() {
     accepted.forced_status = Some(Status::Proposed);
     replace(&pool, old, Phase::Accepted(accepted));
 
-    let mut removed = HashSet::new();
+    let mut removed = FastHashSet::default();
     eviction::select_victims(
         &pool.state_read(),
         &candidate,
         &candidate_ancestors,
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 4,
@@ -263,9 +268,9 @@ fn eviction_accounts_for_replacements_and_exhausted_proposal_statuses() {
         let start = eviction::select_victims(
             &pool.state_read(),
             &candidate,
-            &HashSet::from([candidate.hash_bytes()]),
-            &HashMap::new(),
-            &HashSet::new(),
+            &fast_key_set([candidate.hash_bytes()]),
+            &FastHashMap::default(),
+            &FastHashSet::default(),
             &mut removed,
             Amount {
                 items: count,
@@ -360,14 +365,14 @@ fn select_victims_matches_reference_oracle_for_leaf_with_shared_ancestor() {
                     items: count,
                     ..Amount::default()
                 };
-                let empty_late = HashMap::new();
+                let empty_late = FastHashMap::default();
                 let mut actual_removed = to_key_set(&replaced);
                 let actual = eviction::select_victims(
                     &pool.state_read(),
                     &candidate,
                     &ancestors_keys,
                     &empty_late,
-                    &HashSet::new(),
+                    &FastHashSet::default(),
                     &mut actual_removed,
                     excess,
                 );
@@ -421,14 +426,14 @@ fn replacement_victims_share_the_capacity_mutation_limit() {
         accept(&pool, common::tx(nonce), fee, 1, Status::Pending);
     }
     let candidate = ranked_member(&store(), 11_202, 100_000, &[]);
-    let empty_late = HashMap::new();
+    let empty_late = FastHashMap::default();
     let mut removed = to_key_set(&replaced);
     let result = eviction::select_victims(
         &pool.state_read(),
         &candidate,
-        &HashSet::from([candidate.hash_bytes()]),
+        &fast_key_set([candidate.hash_bytes()]),
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 2,
@@ -482,14 +487,14 @@ fn trim_batch_updates_shared_ancestor_before_the_next_round() {
     let (pool, [_a, b, c, _d, e], candidate) = rank_fixture();
     // First remove b+c: their average rate is 5, below a's 27.5.
     // Then a's remaining average rises to 50, so e (45) must be selected next.
-    let empty_late = HashMap::new();
-    let mut removed = HashSet::new();
+    let empty_late = FastHashMap::default();
+    let mut removed = FastHashSet::default();
     eviction::select_victims(
         &pool.state_read(),
         &candidate,
-        &HashSet::from([candidate.hash_bytes()]),
+        &fast_key_set([candidate.hash_bytes()]),
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 3,
@@ -507,14 +512,14 @@ fn trimming_continues_until_every_excess_coordinate_is_released() {
     // leave more to release. The next eligible owner is e.
     let bc_serialized = pool.point(&b).1.unwrap().charge().serialized
         + pool.point(&c).1.unwrap().charge().serialized;
-    let empty_late = HashMap::new();
-    let mut removed = HashSet::new();
+    let empty_late = FastHashMap::default();
+    let mut removed = FastHashSet::default();
     eviction::select_victims(
         &pool.state_read(),
         &candidate,
-        &HashSet::from([candidate.hash_bytes()]),
+        &fast_key_set([candidate.hash_bytes()]),
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 1,
@@ -529,14 +534,14 @@ fn trimming_continues_until_every_excess_coordinate_is_released() {
 #[test]
 fn trim_protected_rejection_leaves_live_state_untouched() {
     let (pool, _hashes, candidate) = rank_fixture();
-    let empty_late = HashMap::new();
-    let mut removed = HashSet::new();
+    let empty_late = FastHashMap::default();
+    let mut removed = FastHashSet::default();
     let result = eviction::select_victims(
         &pool.state_read(),
         &candidate,
-        &HashSet::from([candidate.hash_bytes()]),
+        &fast_key_set([candidate.hash_bytes()]),
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 6,
@@ -555,14 +560,14 @@ fn trim_singleton_round_still_updates_its_surviving_ancestor() {
     let _d = ranked_member(&pool, 10612, 100, &[a.hash()]);
     let e = ranked_member(&pool, 10613, 45, &[]);
     let candidate = ranked_member(&store(), 10614, 1000, &[]);
-    let empty_late = HashMap::new();
-    let mut removed = HashSet::new();
+    let empty_late = FastHashMap::default();
+    let mut removed = FastHashSet::default();
     eviction::select_victims(
         &pool.state_read(),
         &candidate,
-        &HashSet::from([candidate.hash_bytes()]),
+        &fast_key_set([candidate.hash_bytes()]),
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 2,
@@ -587,20 +592,20 @@ fn skipped_overlimit_root_is_never_reselected_after_descendant_eviction() {
     let b = ranked_member(&pool, 10701, 1, &[a.hash()]);
     let c = ranked_member(&pool, 10702, 2, &[b.hash()]);
     let candidate = ranked_member(&store(), 10703, 1000, &[]);
-    let mut removed: HashSet<[u8; 32]> = (0..MAX_POOL_MUTATION_CANDIDATES - 1)
+    let mut removed: FastHashSet<[u8; 32]> = (0..MAX_POOL_MUTATION_CANDIDATES - 1)
         .map(|i| {
             let mut key = [0xee; 32];
             key[..8].copy_from_slice(&(i as u64).to_le_bytes());
             key
         })
         .collect();
-    let empty_late = HashMap::new();
+    let empty_late = FastHashMap::default();
     eviction::select_victims(
         &pool.state_read(),
         &candidate,
-        &HashSet::from([candidate.hash_bytes()]),
+        &fast_key_set([candidate.hash_bytes()]),
         &empty_late,
-        &HashSet::new(),
+        &FastHashSet::default(),
         &mut removed,
         Amount {
             items: 1,
@@ -621,14 +626,14 @@ fn late_parent_eviction_accounts_for_late_descendants_and_matches_reference() {
     // Existing pool entry that reads candidate's output (late child) with high fee:
     // its high fee lifts candidate's effective eviction rank above `low_singleton`.
     let late_child = ranked_member(&pool, 10802, 50_000, &[candidate.hash()]);
-    let late_descendants = HashSet::from([late_child.hash_bytes()]);
+    let late_descendants = fast_key_set([late_child.hash_bytes()]);
 
-    let empty_late = HashMap::new();
-    let mut removed = HashSet::new();
+    let empty_late = FastHashMap::default();
+    let mut removed = FastHashSet::default();
     eviction::select_victims(
         &pool.state_read(),
         &candidate,
-        &HashSet::from([candidate.hash_bytes()]),
+        &fast_key_set([candidate.hash_bytes()]),
         &empty_late,
         &late_descendants,
         &mut removed,
@@ -766,9 +771,9 @@ fn protected_ancestor_eviction_matches_reference_with_diamonds_and_fanout() {
     // whose virtual descendant aggregate includes all 36 live descendants plus
     // `candidate` (and shrinks as `join` / leaves are evicted).
     let candidate = ranked_member(&store(), 11200, 50_000, &[root.hash()]);
-    let protected = HashSet::from([root.hash_bytes()]);
-    let late_descendants = HashSet::new();
-    let empty_late = HashMap::new();
+    let protected = fast_key_set([root.hash_bytes()]);
+    let late_descendants = FastHashSet::default();
+    let empty_late = FastHashMap::default();
     let excess = Amount {
         items: 4,
         ..Amount::default()
@@ -800,7 +805,7 @@ fn protected_ancestor_eviction_matches_reference_with_diamonds_and_fanout() {
         1
     );
 
-    let mut actual_removed = HashSet::new();
+    let mut actual_removed = FastHashSet::default();
     eviction::select_victims(
         &state,
         &candidate,

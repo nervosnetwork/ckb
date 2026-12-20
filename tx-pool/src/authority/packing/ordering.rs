@@ -1,15 +1,75 @@
 //! Proposal eligibility follows causal parents. A cell reader precedes its
 //! spender only in an execution order containing both transactions.
 
-use super::{Links, PackingError, Selection, Status, package_order_key};
-use crate::authority::model::OutPointKey;
+use super::{Accepted, Links, PackingError, Selection, Status, package_order_key};
+use crate::authority::model::{OutPointKey, hash_key};
+use crate::util::{fast_hash_map, out_point_map};
 use ckb_types::core::TransactionView;
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
+/// Maximum single-drop cycle-breaking rounds before falling back to retaining
+/// only the earliest selected root of each remaining cyclic component.
 const MAX_CONDITIONAL_CYCLE_ROUNDS: usize = 64;
+
+/// A multi-parent join or late producer can turn individually valid optional
+/// readers and spenders into mandatory ancestors of one transaction. Reject
+/// admission whenever the union of causal and read-before-spend edges
+/// restricted to `members` contains a cycle.
+pub(in crate::authority) fn executable(members: &[&Accepted]) -> Result<bool, PackingError> {
+    let mut edges = conditional_edges(members.iter().copied().enumerate())?;
+    if edges.is_empty() {
+        return Ok(true);
+    }
+    let mut indices = fast_hash_map(members.len());
+    for (index, owner) in members.iter().enumerate() {
+        indices.insert(hash_key(owner.transaction.transaction.hash_ref()), index);
+    }
+    for (index, member) in members.iter().enumerate() {
+        for parent in &member.parents {
+            let parent = *indices
+                .get(&hash_key(parent))
+                .ok_or(PackingError::Projection)?;
+            edges.push((parent, index));
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let graph = Links::from_edges(members.len(), &edges)?;
+    Ok(topological_active_order(&vec![true; members.len()], &graph, |_| true, |i| i)?.complete)
+}
+
+fn conditional_edges<'a>(
+    members: impl Iterator<Item = (usize, &'a Accepted)> + Clone,
+) -> Result<Vec<(usize, usize)>, PackingError> {
+    let inputs = members.clone().try_fold(0usize, |count, (_, entry)| {
+        count
+            .checked_add(entry.transaction.resolved_inputs.len())
+            .ok_or(PackingError::Arithmetic)
+    })?;
+    let mut spenders = out_point_map(inputs);
+    for (index, entry) in members.clone() {
+        // Accepted resolution preserves every input's outpoint and order.
+        for input in &entry.transaction.resolved_inputs {
+            if spenders
+                .insert(OutPointKey::from_out_point(&input.out_point), index)
+                .is_some()
+            {
+                return Err(PackingError::Projection);
+            }
+        }
+    }
+    let mut edges = Vec::new();
+    for (reader, entry) in members {
+        for dependency in entry.dependencies() {
+            if let Some(&spender) = spenders.get(&OutPointKey::from_out_point(dependency))
+                && spender != reader
+            {
+                edges.push((reader, spender));
+            }
+        }
+    }
+    Ok(edges)
+}
 
 pub(super) struct CausalOrder {
     positions: Vec<usize>,
@@ -106,39 +166,12 @@ impl Selection<'_> {
         if self.no_spent_deps {
             return Ok(Vec::new());
         }
-        let input_count = self
-            .candidates
-            .iter()
-            .try_fold(0usize, |count, candidate| {
-                count
-                    .checked_add(candidate.accepted.transaction.resolved_inputs.len())
-                    .ok_or(PackingError::Arithmetic)
-            })?;
-        let mut spenders = HashMap::with_capacity(input_count);
-        for (index, candidate) in self.candidates.iter().enumerate() {
-            // Accepted resolution preserves every input's outpoint and order.
-            for input in &candidate.accepted.transaction.resolved_inputs {
-                if spenders
-                    .insert(OutPointKey::from_out_point(&input.out_point), index)
-                    .is_some()
-                {
-                    return Err(PackingError::Projection);
-                }
-            }
-        }
-        let mut edges = Vec::new();
-        for (reader, candidate) in self.candidates.iter().enumerate() {
-            for dependency in candidate.accepted.dependencies() {
-                if let Some(spender) = spenders
-                    .get(&OutPointKey::from_out_point(dependency))
-                    .copied()
-                    && spender != reader
-                {
-                    edges.push((reader, spender));
-                }
-            }
-        }
-        Ok(edges)
+        conditional_edges(
+            self.candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| (index, candidate.accepted)),
+        )
     }
 
     fn execution_graph(&self, mut edges: Vec<(usize, usize)>) -> Result<Links, PackingError> {
@@ -156,16 +189,17 @@ impl Selection<'_> {
         clippy::indexing_slicing,
         reason = "The packing run and the reader index use this selection's candidate indices."
     )]
-    pub(super) fn order_selected(
+    pub(super) fn order_selected_with_indices(
         &self,
         selected: Vec<usize>,
         edges: Vec<(usize, usize)>,
-    ) -> Result<Vec<crate::TxEntry>, PackingError> {
+    ) -> Result<(Vec<crate::TxEntry>, Vec<usize>), PackingError> {
         let project = |indices: Vec<usize>| {
-            indices
-                .into_iter()
-                .map(|index| self.candidates[index].accepted.projection())
-                .collect()
+            let entries = indices
+                .iter()
+                .map(|&index| self.candidates[index].accepted.projection())
+                .collect();
+            (entries, indices)
         };
         if edges.is_empty() || selected.len() < 2 {
             return Ok(project(selected));
@@ -181,6 +215,8 @@ impl Selection<'_> {
         }
         let mut active: Vec<_> = positions.iter().map(|&pos| pos != usize::MAX).collect();
         let graph = self.execution_graph(edges)?;
+        // Up to `MAX_CONDITIONAL_CYCLE_ROUNDS` single-drop passes, plus 1 bulk
+        // root-retaining fallback pass and 1 final acyclic verification pass.
         for round in 1..=MAX_CONDITIONAL_CYCLE_ROUNDS + 2 {
             let ordered = topological_active_order(
                 &active,
@@ -336,8 +372,7 @@ fn strongly_connected_active(
     if active.len() != children.len() {
         return Err(PackingError::Projection);
     }
-    let mut visited = Vec::with_capacity(active.len());
-    visited.resize(active.len(), false);
+    let mut visited = vec![false; active.len()];
     let mut finish = Vec::with_capacity(active.len());
     let stack_capacity = active
         .len()
@@ -384,7 +419,6 @@ fn strongly_connected_active(
         stack.push((start, false));
         let mut component = Vec::new();
         while let Some((index, _)) = stack.pop() {
-            component.reserve(1);
             component.push(index);
             for parent in parents[index].iter().rev() {
                 let seen = &mut visited[*parent];

@@ -5,7 +5,8 @@ use super::{
     membership::{self, Aggregate, NeighborhoodTotals},
     model::{Entry, Error, OutPointKey, Phase, Status, hash_key},
     packing::Selection,
-    ranks::{Priority, RankedPriorities},
+    ranks::{self, RankedPriorities},
+    state::AuthorityState,
     store::{Captured, Store},
 };
 use crate::{component::sort_key::AncestorsScoreSortKey, util::compact_packed};
@@ -16,7 +17,7 @@ use ckb_store::ChainStore;
 use ckb_types::{
     bytes::Bytes,
     core::{
-        Capacity, Cycle, FeeRate, TransactionView,
+        Cycle, FeeRate, TransactionView,
         cell::{CellMeta, CellProvider, CellStatus},
         tx_pool::{
             PoolTxDetailInfo, TRANSACTION_SIZE_LIMIT, TransactionWithStatus, TxEntryInfo,
@@ -74,7 +75,7 @@ impl InputSnapshotCache {
                 entry
                     .transaction
                     .input_pts_iter()
-                    .map(|point| crate::util::compact_packed(&point)),
+                    .map(|point| compact_packed(&point)),
             );
         }
         let value = crate::TxPoolInputSnapshot {
@@ -129,56 +130,19 @@ pub(super) fn transaction(
     hash: &Byte32,
     config: &TxPoolConfig,
 ) -> Result<Option<TransactionWithStatus>, Error> {
-    let (snapshot, entry) = store.point(hash);
+    let need_replace_fee = config.min_rbf_rate > config.min_fee_rate;
+    let PointWithDescendants {
+        snapshot,
+        entry,
+        descendants,
+    } = store.point_with_descendants(hash, need_replace_fee)?;
     let Some(entry) = entry else { return Ok(None) };
-    if entry
-        .accepted()
-        .is_some_and(|value| value.status(&snapshot) != Status::Proposed)
-        && config.min_rbf_rate > config.min_fee_rate
-    {
-        return transaction_with_replacement_fee(store, hash, config);
-    }
-    Ok(live_transaction(&entry, &snapshot))
-}
-
-fn transaction_with_replacement_fee(
-    store: &Store,
-    hash: &Byte32,
-    config: &TxPoolConfig,
-) -> Result<Option<TransactionWithStatus>, Error> {
-    // A chain update can return the point-read target to resolution. Only
-    // owners still accepted in this cut can supply public status and fee.
-    if let Some((snapshot, entry)) = store.capture_leaf(hash) {
-        return transaction_from_descendants(&snapshot, entry.as_slice(), config);
-    }
-    // Both the complete capture and its aggregation can grow with the pool.
-    crate::util::block_offload(|| {
-        let (snapshot, owners) = store.capture_descendants(hash)?;
-        transaction_from_descendants(&snapshot, &owners, config)
-    })
-}
-
-fn transaction_from_descendants(
-    snapshot: &Snapshot,
-    owners: &[Arc<Entry>],
-    config: &TxPoolConfig,
-) -> Result<Option<TransactionWithStatus>, Error> {
-    let Some(entry) = owners.first() else {
+    let Some(mut result) = live_transaction(&entry, &snapshot) else {
         return Ok(None);
     };
-    let Some(mut result) = live_transaction(entry, snapshot) else {
-        return Ok(None);
-    };
-    if let Some(value) = entry.accepted()
-        && value.status(snapshot) != Status::Proposed
-    {
-        let increment = config.min_rbf_rate.fee(value.size as u64);
-        // These owners belong to one accepted cut, so their count, bytes and
-        // cycles also fit the accepted account while we sum their fees.
-        let descendants = owners.iter().try_fold(Aggregate::default(), |sum, entry| {
-            let value = entry.accepted().ok_or(Error::Stale)?;
-            sum.add(Aggregate::one(value))
-        })?;
+    if let (Some(value), Some(descendants)) = (entry.accepted(), descendants) {
+        let weight = get_transaction_weight(value.size, value.scripts.cycles());
+        let increment = config.min_rbf_rate.fee(weight);
         result.min_replace_fee = descendants.fee().safe_add(increment).ok();
     }
     Ok(Some(result))
@@ -282,22 +246,8 @@ pub(super) fn detail(
     store.ranked_detail(hash, config.max_ancestors_count)
 }
 
-pub(super) fn score(
-    value: &super::model::Accepted,
-    ancestors: membership::Aggregate,
-) -> Result<AncestorsScoreSortKey, Error> {
-    Ok(AncestorsScoreSortKey {
-        fee: value.fee,
-        weight: get_transaction_weight(value.size, value.scripts.cycles()),
-        ancestors_fee: Capacity::shannons(
-            u64::try_from(ancestors.fee).map_err(|_| Error::Full("query fee".into()))?,
-        ),
-        ancestors_weight: get_transaction_weight(ancestors.bytes, ancestors.cycles),
-    })
-}
-
 pub(super) fn live_cell(store: &Store, point: &OutPoint, with_data: bool) -> CellStatus {
-    let (snapshot, overlay) = store.live_cell(point, with_data);
+    let (snapshot, overlay) = store.pool_live_cell(point, with_data);
     if let Some(cell) = overlay {
         return cell;
     }
@@ -412,6 +362,7 @@ pub(super) struct Summary {
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) accepted: Amount,
     pub(super) waiting: usize,
+    #[cfg(test)]
     pub(super) gap: usize,
     pub(super) proposed: usize,
     pub(super) queued: usize,
@@ -425,15 +376,40 @@ struct DetailStats {
     proposed_count: usize,
     descendants_count: usize,
     ancestors_count: usize,
-    target: Priority,
+    hash: [u8; 32],
+    arrival: u64,
+    score: AncestorsScoreSortKey,
 }
 
 impl DetailStats {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Inclusive ancestor aggregates always include the queried transaction itself."
+    )]
+    fn capture(state: &AuthorityState, owner: &Entry, ancestors: Aggregate) -> Result<Self, Error> {
+        let value = owner.accepted().ok_or(Error::Stale)?;
+        let key = owner.hash_bytes();
+        let descendants_count = state.descendant_count(&key)?;
+        let status = value.status(&state.snapshot);
+        let proposed_count = state.proposed_count;
+        Ok(Self {
+            timestamp: value.timestamp,
+            status,
+            pending_count: state.usage.accepted.items.saturating_sub(proposed_count),
+            proposed_count,
+            descendants_count,
+            ancestors_count: ancestors.count - 1,
+            hash: key,
+            arrival: owner.arrival,
+            score: ranks::score(value, ancestors)?,
+        })
+    }
+
     fn into_info(self, ranks: &RankedPriorities) -> PoolTxDetailInfo {
         let rank_in_pending = if self.status == Status::Proposed {
             0
         } else {
-            ranks.ahead(&self.target).saturating_add(1)
+            ranks.rank(self.hash, self.arrival, &self.score)
         };
         PoolTxDetailInfo {
             timestamp: self.timestamp,
@@ -448,9 +424,15 @@ impl DetailStats {
             proposed_count: self.proposed_count,
             descendants_count: self.descendants_count,
             ancestors_count: self.ancestors_count,
-            score_sortkey: self.target.score.into(),
+            score_sortkey: self.score.into(),
         }
     }
+}
+
+pub(super) struct PointWithDescendants {
+    pub(super) snapshot: Arc<Snapshot>,
+    pub(super) entry: Option<Arc<Entry>>,
+    pub(super) descendants: Option<Aggregate>,
 }
 
 impl Store {
@@ -503,7 +485,7 @@ impl Store {
         (Arc::clone(&state.snapshot), live, committed)
     }
 
-    pub(super) fn live_cell(
+    pub(super) fn pool_live_cell(
         &self,
         point: &OutPoint,
         with_data: bool,
@@ -546,22 +528,38 @@ impl Store {
         )
     }
 
-    pub(super) fn capture_leaf(
+    /// Capture one owner, its paired chain snapshot, and—when RBF is active and
+    /// the owner is non-proposed accepted—its live O(1) descendant aggregate
+    /// under a single read lock.
+    pub(super) fn point_with_descendants(
         &self,
         hash: &Byte32,
-    ) -> Option<(Arc<Snapshot>, Option<Arc<Entry>>)> {
+        need_descendants: bool,
+    ) -> Result<PointWithDescendants, Error> {
+        let key = hash_key(hash);
         let state = self.state_read();
-        let leaf = state.is_leaf_accepted(&hash_key(hash))?;
-        Some((Arc::clone(&state.snapshot), leaf))
-    }
-
-    pub(super) fn capture_descendants(
-        &self,
-        hash: &Byte32,
-    ) -> Result<(Arc<Snapshot>, Vec<Arc<Entry>>), Error> {
-        let state = self.state_read();
-        let owners = state.capture_descendants(&hash_key(hash))?;
-        Ok((Arc::clone(&state.snapshot), owners))
+        let snapshot = Arc::clone(&state.snapshot);
+        let Some(entry) = state.owners.get(&key).cloned() else {
+            return Ok(PointWithDescendants {
+                snapshot,
+                entry: None,
+                descendants: None,
+            });
+        };
+        let descendants = if need_descendants
+            && entry
+                .accepted()
+                .is_some_and(|value| value.status(&snapshot) != Status::Proposed)
+        {
+            Some(state.descendant_aggregate(&key)?)
+        } else {
+            None
+        };
+        Ok(PointWithDescendants {
+            snapshot,
+            entry: Some(entry),
+            descendants,
+        })
     }
 
     pub(super) fn capture_summary(&self) -> Summary {
@@ -570,6 +568,7 @@ impl Store {
             snapshot: Arc::clone(&state.snapshot),
             accepted: state.usage.accepted,
             waiting: state.waiting_owners.len(),
+            #[cfg(test)]
             gap: state.gap_count,
             proposed: state.proposed_count,
             queued: self.queued_len(),
@@ -577,58 +576,42 @@ impl Store {
         }
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Counts and closures are bounded by the accepted population."
-    )]
     pub(super) fn ranked_detail(
         &self,
         hash: &Byte32,
         limit: usize,
     ) -> Result<PoolTxDetailInfo, Error> {
         let key = hash_key(hash);
+        // Never park the runtime worker or walk the graph inline.
+        if let Some(state) = self.try_state_read() {
+            let Some(owner) = state.owners.get(&key).filter(|e| e.accepted().is_some()) else {
+                return Ok(PoolTxDetailInfo::with_unknown());
+            };
+            if state.pending_ranks.fits_inline()
+                && let Some(sum) = state
+                    .pending_ranks
+                    .ancestors(state.rank_generation, limit, &key)
+            {
+                return Ok(
+                    DetailStats::capture(&state, owner, sum)?.into_info(&state.pending_ranks)
+                );
+            }
+        }
+        crate::util::block_offload(|| self.load_detail(&key, limit))
+    }
+
+    fn load_detail(&self, key: &[u8; 32], limit: usize) -> Result<PoolTxDetailInfo, Error> {
         let (view, accepted_revision, generation, snapshot, owners, stats) = {
             let state = self.state_read();
-            let Some(owner) = state.owners.get(&key) else {
+            let Some(owner) = state.owners.get(key).filter(|e| e.accepted().is_some()) else {
                 return Ok(PoolTxDetailInfo::with_unknown());
             };
-            let Some(value) = owner.accepted() else {
-                return Ok(PoolTxDetailInfo::with_unknown());
-            };
-            let descendants_count = state.descendant_count(&key)?;
-            let status = value.status(&state.snapshot);
-            let ancestors = if value.parents.is_empty() {
-                if limit == 0 {
-                    return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
-                }
-                Aggregate::one(value)
-            } else {
-                let mut ancestors = Aggregate::default();
-                membership::walk_ancestors(
-                    owner,
-                    limit,
-                    |parent| state.owners.get(&hash_key(parent)).map(Arc::as_ref),
-                    |entry| {
-                        ancestors = ancestors.add(Aggregate::one(entry))?;
-                        Ok(())
-                    },
-                )?;
-                ancestors
-            };
-            let proposed_count = state.proposed_count;
-            let stats = DetailStats {
-                timestamp: value.timestamp,
-                status,
-                pending_count: state.usage.accepted.items.saturating_sub(proposed_count),
-                proposed_count,
-                descendants_count,
-                ancestors_count: ancestors.count - 1,
-                target: state.priority_for(owner, ancestors)?,
-            };
+            let ancestors = state.ancestor_sum(owner, limit)?;
+            let stats = DetailStats::capture(&state, owner, ancestors)?;
             // Proposed has no pending position. Preserve the whole-pool
             // ancestor check even for a caller with a stricter limit.
             if state.pending_ranks.is_current(state.rank_generation, limit)
-                || (status == Status::Proposed && state.certifies_ancestor_limit(limit))
+                || (stats.status == Status::Proposed && state.certifies_ancestor_limit(limit))
             {
                 return Ok(stats.into_info(&state.pending_ranks));
             }
@@ -647,7 +630,8 @@ impl Store {
                 stats,
             )
         };
-        let ranks = RankedPriorities::rebuild(&owners, &snapshot, generation, limit)?;
+        let ranks =
+            RankedPriorities::rebuild(&owners, &snapshot, generation, limit, stats.pending_count)?;
         let info = stats.into_info(&ranks);
         self.install_pending_ranks(view, accepted_revision, generation, ranks);
         Ok(info)

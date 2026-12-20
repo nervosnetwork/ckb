@@ -1,6 +1,6 @@
 use super::*;
 use crate::authority::service::{Error, Pool, VerificationControl};
-use crate::service::{ChainControl, DEFAULT_CHANNEL_SIZE, RemoteTxBatchOutcome, RequestGate};
+use crate::service::{ChainControl, ORDINARY_REQUEST_CAPACITY, RemoteTxBatchOutcome, RequestGate};
 use crate::test_support::genesis_snapshot;
 use ckb_app_config::TxPoolConfig;
 use ckb_async_runtime::new_background_runtime;
@@ -156,17 +156,17 @@ async fn local_submission_preserves_error_layers_and_survives_caller_drop() {
     assert!(dropped_request.as_mut().now_or_never().is_none());
     assert_eq!(
         controller.gate.ordinary_available(),
-        DEFAULT_CHANNEL_SIZE - 1
+        ORDINARY_REQUEST_CAPACITY - 1
     );
     drop(dropped_request);
     assert_eq!(
         controller.gate.ordinary_available(),
-        DEFAULT_CHANNEL_SIZE - 1,
+        ORDINARY_REQUEST_CAPACITY - 1,
         "dropping the reply future must not cancel the admitted submission"
     );
     controller.continue_chunk_process().unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while controller.gate.ordinary_available() != DEFAULT_CHANNEL_SIZE {
+        while controller.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY {
             tokio::task::yield_now().await;
         }
     })
@@ -256,13 +256,10 @@ async fn operational_and_closed_pool_failures_reach_callers_without_faulting_whi
 
     // Direct settlement of a Fault escalates to pool.fault(), gate.close(), and signal.cancel().
     let (controller, pool, _chain, _sink, _drain) = test_controller(4, 4);
-    let err = settle_error::<(), Error>(
-        &pool,
-        &controller.gate,
-        &controller.signal,
-        Err(Error::Fault("fixture integrity")),
-    )
-    .unwrap_err();
+    let err = controller
+        .direct_guard()
+        .settle_error::<(), Error>(&pool, Err(Error::Fault("fixture integrity")))
+        .unwrap_err();
     assert!(matches!(
         err.downcast_ref::<Error>(),
         Some(Error::Fault("fixture integrity"))
@@ -667,7 +664,7 @@ fn asynchronous_notification_and_remote_calls_fail_fast_when_full_or_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_batch_larger_than_the_controller_capacity_uses_one_gate_slot() {
-    const BATCH_LEN: usize = DEFAULT_CHANNEL_SIZE + 1;
+    const BATCH_LEN: usize = ORDINARY_REQUEST_CAPACITY + 1;
     let (mut controller, pool, _chain, _sink, _drain) = test_controller(1, 1);
     // Keep the gate pre-start so we can observe the single admitted slot
     // deterministically before opening it for the service-owned batch task.
@@ -768,13 +765,13 @@ fn remote_batch_result_reports_only_its_exact_committed_prefix() {
 #[test]
 fn local_competing_progress_keeps_the_public_typed_error_discriminator() {
     let (controller, pool, _chain, _sink, _drain) = test_controller(1, 1);
-    let err = settle_error::<(), crate::service::LocalRemovalCompetingProgress>(
-        &pool,
-        &controller.gate,
-        &controller.signal,
-        Err(crate::service::LocalRemovalCompetingProgress),
-    )
-    .unwrap_err();
+    let err = controller
+        .direct_guard()
+        .settle_error::<(), crate::service::LocalRemovalCompetingProgress>(
+            &pool,
+            Err(crate::service::LocalRemovalCompetingProgress),
+        )
+        .unwrap_err();
     assert!(
         err.downcast_ref::<crate::service::LocalRemovalCompetingProgress>()
             .is_some()

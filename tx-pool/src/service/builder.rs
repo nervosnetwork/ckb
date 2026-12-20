@@ -11,7 +11,7 @@ use crate::{
     persisted::PreparedReplay,
     service::{
         AdministrationGate, CHAIN_CONTROL_CHANNEL_SIZE, ChainControl, ChainReorgPayloadLimit,
-        DEFAULT_CHANNEL_SIZE, READ_CHANNEL_SIZE, RequestGate, TxPoolController,
+        ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY, RequestGate, TxPoolController,
         TxVerificationResultReceiver,
     },
 };
@@ -27,7 +27,7 @@ use futures_util::FutureExt;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{RwLock, mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -131,7 +131,7 @@ impl TxPoolServiceBuilder {
     ) -> Result<(Self, TxPoolController, TxVerificationResultReceiver), AnyError> {
         let (chain_control_sender, chain_receiver) = mpsc::channel(CHAIN_CONTROL_CHANNEL_SIZE);
         let signal_receiver = new_tokio_exit_rx().child_token();
-        let gate = RequestGate::new(DEFAULT_CHANNEL_SIZE, READ_CHANNEL_SIZE);
+        let gate = RequestGate::new(ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY);
         let candidate_uncle_payload_limit =
             BoundedCandidateUncle::payload_limit(snapshot.consensus().max_block_bytes())
                 .ok_or_else(|| {
@@ -272,22 +272,8 @@ impl TxPoolServiceBuilder {
             publisher_exit: None,
             completed: false,
         };
-        let config = Arc::clone(&pool.config);
-        let persisted = match tokio::task::spawn_blocking(move || {
-            crate::persisted::load_persistence_snapshot(&config)
-                .and_then(crate::persisted::PersistenceSnapshot::prepare_replay)
-        })
-        .await
-        {
-            Ok(Ok(snapshot)) => snapshot,
-            Ok(Err(error)) => {
-                error!("failed to prepare tx-pool persistence: {error}");
-                PreparedReplay::default()
-            }
-            Err(error) => {
-                error!("persistence loader failed to join: {error}");
-                return;
-            }
+        let Some(persisted) = load_persisted_replay(Arc::clone(&pool.config)).await else {
+            return;
         };
         let endpoints = Endpoints::new(
             network,
@@ -300,107 +286,162 @@ impl TxPoolServiceBuilder {
             pool.start_background(&handle, endpoints, chain_receiver, &signal);
         generation.publisher_exit = Some(exited);
         let mut publisher = Some(publisher);
-        let mut startup_complete = false;
-        {
-            // Completion releases replay immediately; leaving this scope on
-            // cancellation also drops its remaining payloads before draining.
-            let replay = pool.replay(persisted).fuse();
-            tokio::pin!(replay);
-            // Nested replay callbacks execute directly against `Pool` via the
-            // reserved read lane. External requests wait until `gate.open()`.
-            loop {
-                tokio::select! {
-                    result = &mut replay, if !startup_complete => {
-                        match result {
-                            Ok((loaded, rejected)) => {
-                                info!("Persistent tx-pool data loaded: {loaded} accepted, {rejected} rejected");
-                                startup_complete = true;
-                                if signal.is_cancelled() || pool.is_faulted() {
-                                    break;
-                                }
-                                gate.open();
-                            }
-                            Err(error) => {
-                                error!("tx-pool persistence replay failed: {error}");
-                                pool.fault();
-                                break;
-                            }
-                        }
-                    },
-                    _ = signal.cancelled() => break,
-                    result = publisher_wait(&mut publisher) => {
-                        error!("tx-pool publisher exited before drain: {result:?}");
-                        pool.fault();
-                        break;
-                    },
-                    result = background.join_next() => {
-                        if !startup_complete || !pool.is_stopped() {
-                            crate::metrics::record_failure(crate::metrics::FailureBoundary::WorkerExit);
-                            error!("tx-pool background task exited: {result:?}");
-                            pool.fault();
-                        } else if !matches!(result, Some(Ok(Ok(())))) {
-                            pool.fault();
-                        }
-                        break;
-                    },
-                }
-            }
-        }
+        let startup_complete = serve_until_shutdown(
+            &pool,
+            &gate,
+            &signal,
+            persisted,
+            &mut background,
+            &mut publisher,
+        )
+        .await;
         gate.close();
         signal.cancel();
         pool.stop();
         let timeout = Duration::from_secs(PIPELINE_SHUTDOWN_TIMEOUT_SECONDS);
-        let drain = async {
-            let drained = gate.wait_drained().fuse();
-            tokio::pin!(drained);
-            let mut requests_drained = false;
-            while !requests_drained || !background.is_empty() {
-                tokio::select! {
-                    _ = &mut drained, if !requests_drained => {
-                        requests_drained = true;
-                    }
-                    result = background.join_next(), if !background.is_empty() => {
-                        if !matches!(result, Some(Ok(Ok(())))) {
-                            error!("tx-pool task failed while joining: {result:?}");
-                            pool.fault();
-                        }
-                    }
-                }
-            }
-        };
-        if tokio::time::timeout(timeout, drain).await.is_err() {
-            pool.fault();
-            background.abort_all();
-            while background.join_next().await.is_some() {}
-        }
-        pool.close_outbox();
-        if publisher.is_some() {
-            match tokio::time::timeout(timeout, publisher_wait(&mut publisher)).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(result) => {
-                    error!("tx-pool publisher failed while draining: {result:?}");
-                    pool.fault();
-                }
-                Err(_) => {
-                    pool.fault();
-                    if let Some(publisher) = &publisher {
-                        publisher.abort();
-                    }
-                    let _ = publisher_wait(&mut publisher).await;
-                }
-            }
-        }
-        if startup_complete && pool.persistence_eligible() {
-            if let Err(error) = pool.save().await {
-                error!("failed to save tx-pool: {error}");
-            }
-        } else {
-            warn!(
-                "TxPool did not reach a complete state and publication boundary; skipping persistence"
-            );
-        }
+        drain_workers(&pool, &gate, &mut background, timeout).await;
+        drain_publisher_and_save(&pool, &mut publisher, startup_complete, timeout).await;
         info!("TxPool service exited");
         generation.completed = true;
+    }
+}
+
+async fn load_persisted_replay(config: Arc<TxPoolConfig>) -> Option<PreparedReplay> {
+    match tokio::task::spawn_blocking(move || {
+        crate::persisted::load_persistence_snapshot(&config)
+            .and_then(crate::persisted::PersistenceSnapshot::prepare_replay)
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => Some(snapshot),
+        Ok(Err(error)) => {
+            error!("failed to prepare tx-pool persistence: {error}");
+            Some(PreparedReplay::default())
+        }
+        Err(error) => {
+            error!("persistence loader failed to join: {error}");
+            None
+        }
+    }
+}
+
+async fn serve_until_shutdown(
+    pool: &Pool,
+    gate: &RequestGate,
+    signal: &CancellationToken,
+    persisted: PreparedReplay,
+    background: &mut JoinSet<Result<(), Error>>,
+    publisher: &mut Option<JoinHandle<Result<(), Error>>>,
+) -> bool {
+    let mut startup_complete = false;
+    // Completion releases replay immediately; leaving this scope on
+    // cancellation also drops its remaining payloads before draining.
+    let replay = pool.replay(persisted).fuse();
+    tokio::pin!(replay);
+    // Nested replay callbacks execute directly against `Pool` via the
+    // reserved read lane. External requests wait until `gate.open()`.
+    loop {
+        tokio::select! {
+            result = &mut replay, if !startup_complete => {
+                match result {
+                    Ok((loaded, rejected)) => {
+                        info!("Persistent tx-pool data loaded: {loaded} accepted, {rejected} rejected");
+                        startup_complete = true;
+                        if signal.is_cancelled() || pool.is_faulted() {
+                            break;
+                        }
+                        gate.open();
+                    }
+                    Err(error) => {
+                        error!("tx-pool persistence replay failed: {error}");
+                        pool.fault();
+                        break;
+                    }
+                }
+            },
+            _ = signal.cancelled() => break,
+            result = publisher_wait(publisher) => {
+                error!("tx-pool publisher exited before drain: {result:?}");
+                pool.fault();
+                break;
+            },
+            result = background.join_next() => {
+                if !startup_complete || !pool.is_stopped() {
+                    crate::metrics::record_failure(crate::metrics::FailureBoundary::WorkerExit);
+                    error!("tx-pool background task exited: {result:?}");
+                    pool.fault();
+                } else if !matches!(result, Some(Ok(Ok(())))) {
+                    pool.fault();
+                }
+                break;
+            },
+        }
+    }
+    startup_complete
+}
+
+async fn drain_workers(
+    pool: &Pool,
+    gate: &RequestGate,
+    background: &mut JoinSet<Result<(), Error>>,
+    timeout: Duration,
+) {
+    let drain = async {
+        let drained = gate.wait_drained().fuse();
+        tokio::pin!(drained);
+        let mut requests_drained = false;
+        while !requests_drained || !background.is_empty() {
+            tokio::select! {
+                _ = &mut drained, if !requests_drained => {
+                    requests_drained = true;
+                }
+                result = background.join_next(), if !background.is_empty() => {
+                    if !matches!(result, Some(Ok(Ok(())))) {
+                        error!("tx-pool task failed while joining: {result:?}");
+                        pool.fault();
+                    }
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(timeout, drain).await.is_err() {
+        pool.fault();
+        background.abort_all();
+        while background.join_next().await.is_some() {}
+    }
+}
+
+async fn drain_publisher_and_save(
+    pool: &Pool,
+    publisher: &mut Option<JoinHandle<Result<(), Error>>>,
+    startup_complete: bool,
+    timeout: Duration,
+) {
+    pool.close_outbox();
+    if publisher.is_some() {
+        match tokio::time::timeout(timeout, publisher_wait(publisher)).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(result) => {
+                error!("tx-pool publisher failed while draining: {result:?}");
+                pool.fault();
+            }
+            Err(_) => {
+                pool.fault();
+                if let Some(handle) = publisher.as_ref() {
+                    handle.abort();
+                }
+                let _ = publisher_wait(publisher).await;
+            }
+        }
+    }
+    if startup_complete && pool.persistence_eligible() {
+        if let Err(error) = pool.save().await {
+            error!("failed to save tx-pool: {error}");
+        }
+    } else {
+        warn!(
+            "TxPool did not reach a complete state and publication boundary; skipping persistence"
+        );
     }
 }
 

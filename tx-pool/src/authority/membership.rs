@@ -4,89 +4,41 @@
 //! RBF, producer ancestry, late parents, unified capacity eviction, optional
 //! replacement history, effects and mutation then settle in one atomic write cut.
 
+mod graph;
+mod validation;
+
+pub(super) use graph::{
+    Aggregate, NeighborhoodTotals, aggregates, entry_snapshot, removal_order, visit_ancestors,
+};
+
 use super::{
     budget::{Amount, Limits, compute_accepted_base_amount},
     eviction::{self, EvictionKey},
     ingress,
     jobs::Verified,
-    model::{Accepted, Entry, Error, OutPointKey, Phase, RecoveryTriggers, Source, hash_key},
+    model::{
+        Accepted, Entry, Error, OutPointKey, Phase, RecoveryTriggers, Source, Status, hash_key,
+    },
     notice::{Batch, Class, Effect},
     residency,
-    state::{AuthorityState, EditBatch, FastHashMap, OwnerEdit},
+    state::{AuthorityState, EditBatch, OwnerEdit},
     store::Store,
 };
 use crate::{
-    component::entry::TxEntrySnapshot, constants::MAX_POOL_MUTATION_CANDIDATES, error::Reject,
-    util::compact_packed,
+    component::entry::TxEntrySnapshot,
+    constants::MAX_POOL_MUTATION_CANDIDATES,
+    error::Reject,
+    util::{FastHashMap, FastHashSet, OutPointSet, compact_packed, fast_hash_map},
 };
 use ckb_app_config::TxPoolConfig;
-use ckb_snapshot::Snapshot;
-use ckb_types::{
-    core::{Capacity, cell::ResolvedTransaction, error::OutPointError},
-    packed::{Byte32, OutPoint},
-};
+use ckb_types::{core::cell::ResolvedTransaction, packed::Byte32};
 use ckb_verification::transaction_depends_on_time;
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
+use graph::{accepted, causal_cycle, overflow, state_ancestors, walk_ancestor_keys};
+use std::{collections::BTreeSet, sync::Arc};
+use validation::{
+    RbfConflicts, enforce_post_verify_min_fee_rate, rbf, validate_backing, validate_family_budget,
+    validate_order, validate_read_before_spend_backing,
 };
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Aggregate {
-    pub(super) count: usize,
-    pub(super) bytes: usize,
-    pub(super) cycles: u64,
-    pub(super) fee: u128,
-}
-
-/// Both neighborhoods include the accepted owner itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct NeighborhoodTotals {
-    pub(super) ancestors: Aggregate,
-    pub(super) descendants: Aggregate,
-}
-
-fn overflow() -> Error {
-    Reject::Full("accepted pool aggregate capacity overflow".into()).into()
-}
-
-impl Aggregate {
-    pub(super) fn one(entry: &Accepted) -> Self {
-        Self {
-            count: 1,
-            bytes: entry.size,
-            cycles: entry.scripts.cycles(),
-            fee: u128::from(entry.fee.as_u64()),
-        }
-    }
-
-    pub(super) fn add(self, rhs: Self) -> Result<Self, Error> {
-        Ok(Self {
-            count: self.count.checked_add(rhs.count).ok_or_else(overflow)?,
-            bytes: self.bytes.checked_add(rhs.bytes).ok_or_else(overflow)?,
-            cycles: self.cycles.checked_add(rhs.cycles).ok_or_else(overflow)?,
-            fee: self.fee.checked_add(rhs.fee).ok_or_else(overflow)?,
-        })
-    }
-
-    pub(super) fn checked_sub(self, rhs: Self) -> Result<Self, Error> {
-        let underflow = || Error::Fault("descendant aggregate underflow");
-        Ok(Self {
-            count: self.count.checked_sub(rhs.count).ok_or_else(underflow)?,
-            bytes: self.bytes.checked_sub(rhs.bytes).ok_or_else(underflow)?,
-            cycles: self.cycles.checked_sub(rhs.cycles).ok_or_else(underflow)?,
-            fee: self.fee.checked_sub(rhs.fee).ok_or_else(underflow)?,
-        })
-    }
-
-    pub(super) fn fee(self) -> Capacity {
-        Capacity::shannons(self.fee.min(u128::from(u64::MAX)) as u64)
-    }
-}
-
-fn accepted(entry: &Entry) -> Result<&Accepted, Error> {
-    entry.accepted().ok_or(Error::Stale)
-}
 
 fn component_limit() -> Error {
     Reject::Full(format!(
@@ -103,398 +55,31 @@ fn updated_usage(usage: Amount, released: Amount, added: Amount) -> Result<Amoun
         .ok_or_else(overflow)
 }
 
-fn causal_cycle(hash: &Byte32) -> Error {
-    Reject::Invalidated(format!(
-        "candidate would create a causal cycle through {hash:?}"
-    ))
-    .into()
-}
-
-/// Walk one complete ancestry against either a captured map or `AuthorityState`.
-pub(super) fn walk_ancestors<'a>(
-    root: &'a Entry,
-    limit: usize,
-    lookup: impl Fn(&Byte32) -> Option<&'a Entry>,
-    mut visit: impl FnMut(&Accepted) -> Result<(), Error>,
-) -> Result<BTreeSet<Byte32>, Error> {
-    let hash = root.transaction.hash_ref();
-    let mut seen = BTreeSet::from([hash.clone()]);
-    let root = accepted(root)?;
-    visit(root)?;
-    let mut stack: Vec<_> = root.parents.iter().collect();
-    while let Some(parent) = stack.pop() {
-        if parent == hash {
-            return Err(causal_cycle(hash));
-        }
-        if !seen.insert(parent.clone()) {
-            continue;
-        }
-        if seen.len() > limit {
-            return Err(Reject::ExceededMaximumAncestorsCount.into());
-        }
-        let value = accepted(lookup(parent).ok_or(Error::Stale)?)?;
-        visit(value)?;
-        stack.extend(&value.parents);
-    }
-    if seen.len() > limit {
-        return Err(Reject::ExceededMaximumAncestorsCount.into());
-    }
-    Ok(seen)
-}
-
-/// Visit each owner with its distinct ancestors, including itself.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "Positions, traversal marks and totals use ordinals from the same entry slice."
-)]
-pub(super) fn visit_ancestors(
-    entries: &[&Entry],
-    max_ancestors: usize,
-    mut visit: impl FnMut(usize, &[usize], Aggregate) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mut traversal = None;
-    let mut ancestors = Vec::new();
-    let mut stack = Vec::new();
-    for (root, entry) in entries.iter().enumerate() {
-        let hash = entry.transaction.hash_ref();
-        let own = accepted(entry)?;
-        if own.parents.is_empty() {
-            if max_ancestors == 0 {
-                return Err(Reject::ExceededMaximumAncestorsCount.into());
-            }
-            visit(root, std::slice::from_ref(&root), Aggregate::one(own))?;
-            continue;
-        }
-        let (positions, seen) = traversal.get_or_insert_with(|| {
-            let positions: FastHashMap<_, _> = entries
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| (entry.transaction.hash_ref(), index))
-                .collect();
-            (positions, vec![usize::MAX; entries.len()])
-        });
-        seen[root] = root;
-        ancestors.clear();
-        ancestors.push(root);
-        stack.extend(own.parents.iter());
-        while let Some(parent) = stack.pop() {
-            if parent == hash {
-                return Err(causal_cycle(hash));
-            }
-            let index = positions.get(parent).copied();
-            if index.is_some_and(|index| seen[index] == root) {
-                continue;
-            }
-            if ancestors.len() >= max_ancestors {
-                return Err(Reject::ExceededMaximumAncestorsCount.into());
-            }
-            let index = index.ok_or(Error::Stale)?;
-            seen[index] = root;
-            ancestors.push(index);
-            stack.extend(accepted(entries[index])?.parents.iter());
-        }
-        if ancestors.len() > max_ancestors {
-            return Err(Reject::ExceededMaximumAncestorsCount.into());
-        }
-        let sum = ancestors
-            .iter()
-            .try_fold(Aggregate::default(), |sum, index| {
-                sum.add(Aggregate::one(accepted(entries[*index])?))
-            })?;
-        visit(root, &ancestors, sum)?;
-    }
-    Ok(())
-}
-
-/// Both neighborhoods, keyed for callers that look up members after evaluation.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "The visitor supplies ordinals from entries."
-)]
-pub(super) fn aggregates<'a>(
-    members: impl Iterator<Item = &'a Arc<Entry>>,
-    max_ancestors: usize,
-) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
-    let entries: Vec<_> = members.map(Arc::as_ref).collect();
-    let mut totals = vec![NeighborhoodTotals::default(); entries.len()];
-    visit_ancestors(&entries, max_ancestors, |root, ancestors, sum| {
-        totals[root].ancestors = sum;
-        let own = Aggregate::one(accepted(entries[root])?);
-        for &index in ancestors {
-            totals[index].descendants = totals[index].descendants.add(own)?;
-        }
-        Ok(())
-    })?;
-    Ok(entries
-        .into_iter()
-        .map(Entry::hash_bytes)
-        .zip(totals)
-        .collect())
-}
-
-pub(super) fn entry_snapshot(
-    entry: &Entry,
-    totals: NeighborhoodTotals,
-) -> Result<TxEntrySnapshot, Error> {
-    let accepted = accepted(entry)?;
-    let NeighborhoodTotals {
-        ancestors,
-        descendants,
-    } = totals;
-    let ancestors_fee = u64::try_from(ancestors.fee)
-        .map(Capacity::shannons)
-        .map_err(|_| overflow())?;
-    Ok(TxEntrySnapshot {
-        transaction: entry.transaction.as_ref().clone(),
-        cycles: accepted.scripts.cycles(),
-        size: accepted.size,
-        fee: accepted.fee,
-        ancestors_size: ancestors.bytes,
-        ancestors_fee,
-        ancestors_cycles: ancestors.cycles,
-        ancestors_count: ancestors.count,
-        descendants_fee: descendants.fee(),
-        descendants_size: descendants.bytes,
-        descendants_cycles: descendants.cycles,
-        descendants_count: descendants.count,
-        timestamp: accepted.timestamp,
-    })
-}
-
-fn walk_ancestor_keys<'a>(
-    roots: impl IntoIterator<Item = [u8; 32]>,
-    excluded: &HashSet<[u8; 32]>,
-    limit: usize,
-    parents_of: impl Fn(&[u8; 32]) -> Result<&'a BTreeSet<Byte32>, Error>,
-) -> Result<HashSet<[u8; 32]>, Error> {
-    let mut result = HashSet::new();
-    let mut stack: Vec<[u8; 32]> = roots.into_iter().collect();
-    while let Some(hash) = stack.pop() {
-        if excluded.contains(&hash) || !result.insert(hash) {
-            continue;
-        }
-        if result.len() > limit {
-            return Err(Reject::ExceededMaximumAncestorsCount.into());
-        }
-        for parent in parents_of(&hash)? {
-            stack.push(hash_key(parent));
-        }
-    }
-    Ok(result)
-}
-
-fn state_ancestors(
-    state: &AuthorityState,
-    roots: impl IntoIterator<Item = [u8; 32]>,
-    excluded: &HashSet<[u8; 32]>,
-    limit: usize,
-) -> Result<HashSet<[u8; 32]>, Error> {
-    walk_ancestor_keys(roots, excluded, limit, |hash| {
-        Ok(&accepted(state.owner(hash).ok_or(Error::Stale)?)?.parents)
-    })
-}
-
-fn rbf(
-    state: &AuthorityState,
-    candidate: &Entry,
-    verified: &Verified,
-    config: &TxPoolConfig,
-) -> Result<HashSet<[u8; 32]>, Error> {
-    let mut direct = HashSet::new();
-    let mut conflict_point = None;
-    for point in candidate.transaction.input_pts_iter() {
-        if let Some(hash) = state.spenders.get(&OutPointKey::from_out_point(&point)) {
-            direct.insert(*hash);
-            conflict_point.get_or_insert(point);
-        }
-    }
-    if direct.is_empty() {
-        return Ok(HashSet::new());
-    }
-    if config.min_rbf_rate <= config.min_fee_rate {
-        return Err(
-            Reject::Resolve(OutPointError::Dead(conflict_point.ok_or(Error::Stale)?)).into(),
-        );
-    }
-    let mut victim_inputs = HashSet::new();
-    for hash in &direct {
-        victim_inputs.extend(
-            state
-                .owner(hash)
-                .ok_or(Error::Stale)?
-                .transaction
-                .input_pts_iter(),
-        );
-    }
-    for point in candidate.transaction.input_pts_iter() {
-        if verified.resolved().pool_cells.contains(&point) && !victim_inputs.contains(&point) {
-            return Err(Reject::RBFRejected("new Tx contains unconfirmed inputs".into()).into());
-        }
-    }
-    let empty = HashSet::new();
-    let Some(removed) =
-        state.descendants_of_roots(direct.iter().copied(), &empty, MAX_POOL_MUTATION_CANDIDATES)?
-    else {
-        return Err(Reject::RBFRejected(format!(
-            "Tx conflict with too many txs, conflict txs count: {}, expect <= {} (count is a lower bound)",
-            MAX_POOL_MUTATION_CANDIDATES.saturating_add(1),
-            MAX_POOL_MUTATION_CANDIDATES
-        ))
-        .into());
-    };
-    let descendants: HashSet<[u8; 32]> = removed.difference(&direct).copied().collect();
-    let mut producers = HashSet::new();
-    for point in candidate.transaction.input_pts_iter() {
-        let producer = hash_key(&point.tx_hash());
-        if descendants.contains(&producer) {
-            return Err(Reject::RBFRejected(
-                "new Tx contains inputs in descendants of to be replaced Tx".into(),
-            )
-            .into());
-        }
-        if state
-            .owner(&producer)
-            .is_some_and(|e| e.accepted().is_some())
-        {
-            producers.insert(producer);
-        }
-    }
-    let ancestor_limit = producers
-        .len()
-        .checked_mul(config.max_ancestors_count)
-        .ok_or_else(overflow)?;
-    if !state_ancestors(state, producers, &empty, ancestor_limit)?.is_disjoint(&descendants) {
-        return Err(Reject::RBFRejected(
-            "Tx ancestors have common with conflict Tx descendants".into(),
-        )
-        .into());
-    }
-    for point in verified.resolved().transaction.related_dep_out_points() {
-        if removed.contains(&hash_key(&point.tx_hash())) {
-            return Err(
-                Reject::RBFRejected("new Tx contains cell deps from conflicts".into()).into(),
-            );
-        }
-    }
-    let fee_error = || {
-        Error::Rejected(Reject::RBFRejected(
-            "calculate_min_replace_fee failed".into(),
-        ))
-    };
-    let total = removed.iter().try_fold(Capacity::zero(), |sum, hash| {
-        sum.safe_add(accepted(state.owner(hash).ok_or(Error::Stale)?)?.fee)
-            .map_err(|_| fee_error())
-    })?;
-    let required = total
-        .safe_add(
-            config
-                .min_rbf_rate
-                .fee(candidate.transaction.data().serialized_size_in_block() as u64),
-        )
-        .map_err(|_| fee_error())?;
-    if verified.resolved().fee < required {
-        return Err(Reject::RBFRejected(format!(
-            "Tx's current fee is {}, expect it to >= {required} to replace old txs",
-            verified.resolved().fee
-        ))
-        .into());
-    }
-    Ok(removed)
-}
-
-fn validate_backing(verified: &Verified, removed: &HashSet<[u8; 32]>) -> Result<(), Error> {
-    let resolved = verified.resolved();
-    if resolved.premises.has_spent()
-        && let Some((point, _)) = resolved
-            .premises
-            .spenders
-            .iter()
-            .find(|(_, spender)| spender.is_some_and(|s| !removed.contains(&s)))
-    {
-        return Err(Reject::Resolve(OutPointError::Dead(point.to_out_point())).into());
-    }
-    if !removed.is_empty() {
-        for point in &resolved.pool_cells {
-            if removed.contains(&hash_key(&point.tx_hash())) {
-                return Err(Reject::Resolve(OutPointError::Dead(point.clone())).into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Descendant-before-parent topological order over `removed`, breaking ties by
-/// smallest full hash so removal callbacks remain deterministic.
-pub(super) fn removal_order(
-    state: &AuthorityState,
-    removed: &HashSet<[u8; 32]>,
-) -> Result<Vec<[u8; 32]>, Error> {
-    if removed.len() <= 1 {
-        return Ok(removed.iter().copied().collect());
-    }
-    let mut counts: FastHashMap<[u8; 32], usize> =
-        FastHashMap::with_capacity_and_hasher(removed.len(), Default::default());
-    for hash in removed {
-        counts.insert(*hash, 0);
-    }
-    for hash in removed {
-        let entry = state.owner(hash).ok_or(Error::Stale)?;
-        for parent in &accepted(entry)?.parents {
-            if let Some(count) = counts.get_mut(&hash_key(parent)) {
-                *count = count.checked_add(1).ok_or_else(overflow)?;
-            }
-        }
-    }
-    let mut leaves: BTreeSet<[u8; 32]> = counts
-        .iter()
-        .filter(|(_, count)| **count == 0)
-        .map(|(hash, _)| *hash)
-        .collect();
-    let mut order = Vec::with_capacity(removed.len());
-    while let Some(hash) = leaves.pop_first() {
-        let entry = state.owner(&hash).ok_or(Error::Stale)?;
-        for parent in &accepted(entry)?.parents {
-            let parent_key = hash_key(parent);
-            if let Some(count) = counts.get_mut(&parent_key) {
-                *count = count.checked_sub(1).ok_or_else(overflow)?;
-                if *count == 0 {
-                    leaves.insert(parent_key);
-                }
-            }
-        }
-        order.push(hash);
-    }
-    if order.len() != removed.len() {
-        return Err(Error::Fault("accepted parent cycle"));
-    }
-    Ok(order)
-}
-
 fn build_history_entry(
-    state: &AuthorityState,
     old: &Entry,
-    candidate_inputs: &HashSet<OutPointKey>,
-    removed: &HashSet<[u8; 32]>,
+    shared_inputs: &OutPointSet<OutPointKey>,
+    removed: &FastHashSet<[u8; 32]>,
 ) -> Result<Option<Arc<Entry>>, Error> {
     let accepted = accepted(old)?;
+    let producer_lost = |cell: &ckb_types::core::cell::CellMeta| {
+        cell.transaction_info.is_none() && removed.contains(&hash_key(&cell.out_point.tx_hash()))
+    };
     let mut keys = BTreeSet::new();
+    for cell in &accepted.transaction.resolved_inputs {
+        let key = OutPointKey::from_out_point(&cell.out_point);
+        if shared_inputs.contains(&key) || producer_lost(cell) {
+            keys.insert(compact_packed(&cell.out_point));
+        }
+    }
+    // Under symmetric read-before-spend, a surviving spender does not block a
+    // pure cell_dep/dep_group reader; only losing the dependency's pool producer does.
     for cell in accepted
         .transaction
-        .resolved_inputs
+        .resolved_cell_deps
         .iter()
-        .chain(&accepted.transaction.resolved_cell_deps)
         .chain(&accepted.transaction.resolved_dep_groups)
     {
-        let key = OutPointKey::from_out_point(&cell.out_point);
-        let spent_by_survivor = state
-            .spenders
-            .get(&key)
-            .is_some_and(|spender| !removed.contains(spender));
-        if candidate_inputs.contains(&key)
-            || spent_by_survivor
-            || (cell.transaction_info.is_none()
-                && removed.contains(&hash_key(&cell.out_point.tx_hash())))
-        {
+        if producer_lost(cell) {
             keys.insert(compact_packed(&cell.out_point));
         }
     }
@@ -532,51 +117,62 @@ impl Admission {
     fn is_submission(self) -> bool {
         matches!(self, Self::Commit | Self::CommitInline)
     }
+
+    fn enforces_min_fee_rate(self) -> bool {
+        #[cfg(any(test, feature = "internal"))]
+        if self == Self::Plug {
+            return false;
+        }
+        let _ = self;
+        true
+    }
+}
+
+/// Precomputed off-lock admission context moved by value into preview or commit
+/// so single-owner commits avoid cloning `accepted_rtx` or `compact_hash` under
+/// `state.write()`.
+struct AdmissionInput<'a> {
+    candidate: &'a Arc<Entry>,
+    verified: &'a Verified,
+    accepted_rtx: Arc<ResolvedTransaction>,
+    base_charge: Amount,
+    context_sensitive: bool,
+    compact_hash: Option<Byte32>,
+    config: &'a TxPoolConfig,
+    admission: Admission,
 }
 
 struct PreparedAdmission {
     first_pending: Option<EvictionKey>,
     admitted: Arc<Entry>,
-    candidate_ancestors: HashSet<[u8; 32]>,
-    replaced: HashSet<[u8; 32]>,
-    removed: HashSet<[u8; 32]>,
-    late_entries: HashMap<[u8; 32], Arc<Entry>>,
-    late_descendants: HashSet<[u8; 32]>,
+    candidate_ancestors: FastHashSet<[u8; 32]>,
+    conflicts: RbfConflicts,
+    removed: FastHashSet<[u8; 32]>,
+    late_entries: FastHashMap<[u8; 32], Arc<Entry>>,
+    late_descendants: FastHashSet<[u8; 32]>,
 }
 
 /// Late descendants share the mutation budget with victims. Removing a
 /// late descendant never releases a slot during the same admission.
 pub(super) fn affected_count(
-    removed: &HashSet<[u8; 32]>,
-    late_descendants: &HashSet<[u8; 32]>,
+    removed: &FastHashSet<[u8; 32]>,
+    late_descendants: &FastHashSet<[u8; 32]>,
 ) -> usize {
     removed
         .len()
         .saturating_add(late_descendants.difference(removed).count())
 }
 
-/// Evaluate RBF, backing, ancestry, late parents and capacity eviction directly
-/// against `state` under the single-writer lock.
-#[expect(clippy::too_many_arguments)]
-fn evaluate_admission(
+/// Discover surviving accepted pool parents from `resolved.pool_cells`.
+/// Independent on-chain transactions (`pool_cells.is_empty()`) skip `state.owners`.
+fn collect_pool_parents(
     state: &AuthorityState,
-    limits: &super::budget::Limits,
-    candidate: &Arc<Entry>,
     verified: &Verified,
-    accepted_rtx: Arc<ckb_types::core::cell::ResolvedTransaction>,
-    base_charge: Amount,
-    context_sensitive: bool,
-    config: &TxPoolConfig,
-) -> Result<PreparedAdmission, Error> {
-    let candidate_hash = candidate.hash_bytes();
-    let candidate_hash_b32 = candidate.hash();
-    let replaced = rbf(state, candidate, verified, config)?;
-    let mut removed = replaced.clone();
-    validate_backing(verified, &removed)?;
-
+    removed: &FastHashSet<[u8; 32]>,
+) -> (BTreeSet<Byte32>, Vec<[u8; 32]>) {
     let mut parents = BTreeSet::new();
     let mut parent_keys = Vec::new();
-    let mut consider_parent = |point: &OutPoint| {
+    for point in &verified.resolved().pool_cells {
         let producer = *OutPointKey::from_out_point(point).tx_hash();
         if !removed.contains(&producer)
             && state
@@ -586,25 +182,25 @@ fn evaluate_admission(
         {
             parent_keys.push(producer);
         }
-    };
-    for cell in &verified.resolved().transaction.resolved_inputs {
-        consider_parent(&cell.out_point);
     }
-    for point in verified.resolved().transaction.related_dep_out_points() {
-        consider_parent(point);
-    }
-    let candidate_ancestors = if parent_keys.is_empty() {
-        HashSet::new()
-    } else {
-        state_ancestors(
-            state,
-            parent_keys,
-            &removed,
-            config.max_ancestors_count.saturating_sub(1),
-        )?
-    };
+    (parents, parent_keys)
+}
 
-    let mut late = HashSet::new();
+struct LateReaders {
+    direct: FastHashSet<[u8; 32]>,
+    descendants: FastHashSet<[u8; 32]>,
+}
+
+/// Collect already-accepted readers of `candidate`'s outputs (out-of-order late
+/// parent arrival) and their surviving descendant closure, rejecting causal cycles.
+fn collect_late_descendants(
+    state: &AuthorityState,
+    candidate: &Entry,
+    candidate_ancestors: &FastHashSet<[u8; 32]>,
+    removed: &FastHashSet<[u8; 32]>,
+) -> Result<LateReaders, Error> {
+    let candidate_hash = candidate.hash_bytes();
+    let mut direct = FastHashSet::default();
     let mut readers_buf = Vec::new();
     for idx in 0..candidate.transaction.outputs().len() {
         readers_buf.clear();
@@ -612,72 +208,85 @@ fn evaluate_admission(
             &OutPointKey::from_parts(candidate_hash, idx as u32),
             &mut readers_buf,
         );
-        late.extend(readers_buf.iter().copied().filter(|r| !removed.contains(r)));
+        direct.extend(readers_buf.iter().copied().filter(|r| !removed.contains(r)));
     }
-    let late_descendants = if late.is_empty() {
-        HashSet::new()
-    } else {
-        let Some(descendants) = state.descendants_of_roots(
-            late.iter().copied(),
-            &removed,
-            MAX_POOL_MUTATION_CANDIDATES.saturating_sub(removed.len()),
-        )?
-        else {
-            return Err(component_limit());
-        };
-        if descendants.contains(&candidate_hash) {
-            return Err(causal_cycle(&candidate_hash_b32));
-        }
-        if let Some(cycle) = descendants.intersection(&candidate_ancestors).next() {
-            return Err(causal_cycle(&Byte32::from(cycle)));
-        }
-        descendants
+    if direct.is_empty() {
+        return Ok(LateReaders {
+            direct,
+            descendants: FastHashSet::default(),
+        });
+    }
+    let Some(descendants) = state.descendants_of_roots(
+        direct.iter().copied(),
+        Some(removed),
+        MAX_POOL_MUTATION_CANDIDATES.saturating_sub(removed.len()),
+    )?
+    else {
+        return Err(component_limit());
     };
-
-    let admitted = candidate.try_with_accepted(
-        Accepted {
-            transaction: accepted_rtx,
-            scripts: verified.scripts(),
-            fee: verified.resolved().fee,
-            size: verified.serialized_size(),
-            timestamp: verified.timestamp(),
-            parents,
-            context_sensitive,
-            #[cfg(any(test, feature = "internal"))]
-            forced_status: verified.forced_status(),
-        },
-        base_charge,
-    )?;
-    if candidate_ancestors.len().saturating_add(1) > config.max_ancestors_count {
-        return Err(Reject::ExceededMaximumAncestorsCount.into());
+    if descendants.contains(&candidate_hash) {
+        return Err(causal_cycle(&candidate.hash()));
     }
-
-    let mut late_entries = HashMap::with_capacity(late.len());
-    if !late.is_empty() {
-        for hash in &late {
-            let old = state.owner(hash).ok_or(Error::Stale)?;
-            let mut updated = accepted(old)?.clone();
-            updated.parents.insert(compact_packed(&candidate_hash_b32));
-            late_entries.insert(*hash, old.try_with_phase(Phase::Accepted(updated))?);
-        }
-        let mut ordered_late: Vec<[u8; 32]> = late_descendants.iter().copied().collect();
-        ordered_late.sort_unstable();
-        for hash in ordered_late {
-            walk_ancestor_keys([hash], &removed, config.max_ancestors_count, |current| {
-                let entry = if *current == candidate_hash {
-                    admitted.as_ref()
-                } else if let Some(updated) = late_entries.get(current) {
-                    updated.as_ref()
-                } else {
-                    state.owner(current).ok_or(Error::Stale)?.as_ref()
-                };
-                Ok(&accepted(entry)?.parents)
-            })?;
-        }
+    if let Some(cycle) = descendants.intersection(candidate_ancestors).next() {
+        return Err(causal_cycle(&Byte32::from(cycle)));
     }
+    Ok(LateReaders {
+        direct,
+        descendants,
+    })
+}
 
+/// Link `admitted` as a parent of each direct late reader and validate ancestor
+/// count and causal/read-before-spend executability for every affected descendant.
+fn link_late_readers(
+    state: &AuthorityState,
+    admitted: &Arc<Entry>,
+    late: &LateReaders,
+    removed: &FastHashSet<[u8; 32]>,
+    max_ancestors: usize,
+) -> Result<FastHashMap<[u8; 32], Arc<Entry>>, Error> {
+    let mut late_entries = fast_hash_map(late.direct.len());
+    if late.direct.is_empty() {
+        return Ok(late_entries);
+    }
+    let candidate_hash = admitted.hash_bytes();
+    let candidate_hash_b32 = compact_packed(&admitted.hash());
+    for hash in &late.direct {
+        let old = state.owner(hash).ok_or(Error::Stale)?;
+        let mut updated = accepted(old)?.clone();
+        updated.parents.insert(candidate_hash_b32.clone());
+        late_entries.insert(*hash, old.try_with_phase(Phase::Accepted(updated))?);
+    }
+    let mut ordered_late: Vec<[u8; 32]> = late.descendants.iter().copied().collect();
+    ordered_late.sort_unstable();
+    let projected = |current: &[u8; 32]| {
+        if *current == candidate_hash {
+            return accepted(admitted);
+        }
+        let owner = late_entries
+            .get(current)
+            .or_else(|| state.owner(current))
+            .ok_or(Error::Stale)?;
+        accepted(owner)
+    };
+    for hash in ordered_late {
+        let family = walk_ancestor_keys([hash], Some(removed), max_ancestors, |key| {
+            Ok(&projected(key)?.parents)
+        })?;
+        validate_order(&family, projected)?;
+    }
+    Ok(late_entries)
+}
+
+fn compute_capacity_delta(
+    state: &AuthorityState,
+    candidate_hash: [u8; 32],
+    admitted: &Entry,
+    late_entries: &FastHashMap<[u8; 32], Arc<Entry>>,
+    removed: &FastHashSet<[u8; 32]>,
+) -> Result<(Amount, Amount), Error> {
     let mut released = Amount::default();
-    for hash in &removed {
+    for hash in removed {
         released = released
             .checked_add(state.owner(hash).ok_or(Error::Stale)?.charge())
             .ok_or_else(overflow)?;
@@ -690,13 +299,83 @@ fn evaluate_admission(
         released = released.checked_add(prev.charge()).ok_or_else(overflow)?;
     }
     let mut added = admitted.charge();
-    for (hash, updated) in &late_entries {
+    for (hash, updated) in late_entries {
         released = released
             .checked_add(state.owner(hash).ok_or(Error::Stale)?.charge())
             .ok_or_else(overflow)?;
         added = added.checked_add(updated.charge()).ok_or_else(overflow)?;
     }
+    Ok((released, added))
+}
 
+/// Evaluate fee floor, RBF, backing, ancestry, symmetric read-before-spend,
+/// late parents, capacity eviction and family budget directly against `state`.
+fn evaluate_admission(
+    state: &AuthorityState,
+    limits: &Limits,
+    input: AdmissionInput<'_>,
+) -> Result<PreparedAdmission, Error> {
+    if input.admission.enforces_min_fee_rate() {
+        enforce_post_verify_min_fee_rate(input.verified, input.config)?;
+    }
+    let candidate_hash = input.candidate.hash_bytes();
+    let conflicts = rbf(state, input.candidate, input.verified, input.config)?;
+    let mut removed = conflicts.victims.clone();
+    validate_backing(state, input.verified, &removed)?;
+
+    let (parents, parent_keys) = collect_pool_parents(state, input.verified, &removed);
+    let candidate_ancestors = if parent_keys.is_empty() {
+        FastHashSet::default()
+    } else {
+        state_ancestors(
+            state,
+            parent_keys,
+            Some(&removed),
+            input.config.max_ancestors_count.saturating_sub(1),
+        )?
+    };
+    if candidate_ancestors.len().saturating_add(1) > input.config.max_ancestors_count {
+        return Err(Reject::ExceededMaximumAncestorsCount.into());
+    }
+    let late = collect_late_descendants(state, input.candidate, &candidate_ancestors, &removed)?;
+    validate_read_before_spend_backing(
+        state,
+        candidate_hash,
+        input.verified,
+        &candidate_ancestors,
+        &late.descendants,
+        &removed,
+    )?;
+    if parents.len() > 1 && state.spent_deps_count != 0 {
+        validate_order(&candidate_ancestors, |hash| {
+            accepted(state.owner(hash).ok_or(Error::Stale)?)
+        })?;
+    }
+
+    let admitted = input.candidate.try_with_accepted(
+        Accepted {
+            transaction: input.accepted_rtx,
+            scripts: input.verified.scripts(),
+            fee: input.verified.resolved().fee,
+            size: input.verified.serialized_size(),
+            timestamp: input.verified.timestamp(),
+            parents,
+            context_sensitive: input.context_sensitive,
+            #[cfg(any(test, feature = "internal"))]
+            forced_status: input.verified.forced_status(),
+        },
+        input.base_charge,
+    )?;
+
+    let late_entries = link_late_readers(
+        state,
+        &admitted,
+        &late,
+        &removed,
+        input.config.max_ancestors_count,
+    )?;
+    let (released, added) =
+        compute_capacity_delta(state, candidate_hash, &admitted, &late_entries, &removed)?;
     let excess =
         updated_usage(state.usage.accepted, released, added)?.positive_difference(limits.accepted);
     let mut first_pending = None;
@@ -706,21 +385,22 @@ fn evaluate_admission(
             &admitted,
             &candidate_ancestors,
             &late_entries,
-            &late_descendants,
+            &late.descendants,
             &mut removed,
             excess,
         )?;
-        validate_backing(verified, &removed)?;
+        validate_backing(state, input.verified, &removed)?;
     }
+    validate_family_budget(state, &candidate_ancestors, &late.descendants, &removed)?;
 
     Ok(PreparedAdmission {
         first_pending,
         admitted,
         candidate_ancestors,
-        replaced,
+        conflicts,
         removed,
         late_entries,
-        late_descendants,
+        late_descendants: late.descendants,
     })
 }
 
@@ -730,7 +410,7 @@ fn sum_owners<'a>(
     mut hashes: impl Iterator<Item = &'a [u8; 32]>,
 ) -> Result<Aggregate, Error> {
     hashes.try_fold(initial, |sum, hash| {
-        sum.add(Aggregate::one(accepted(
+        sum.checked_add(Aggregate::one(accepted(
             state.owner(hash).ok_or(Error::Stale)?,
         )?))
     })
@@ -742,26 +422,9 @@ fn single_owner_totals(
     entry: &Entry,
     max_ancestors: usize,
 ) -> Result<NeighborhoodTotals, Error> {
-    let own = accepted(entry)?;
-    let ancestors = if own.parents.is_empty() {
-        Aggregate::one(own)
-    } else {
-        let mut ancestors = Aggregate::default();
-        walk_ancestors(
-            entry,
-            max_ancestors,
-            |parent| state.owner(&hash_key(parent)).map(Arc::as_ref),
-            |value| {
-                ancestors = ancestors.add(Aggregate::one(value))?;
-                Ok(())
-            },
-        )?;
-        ancestors
-    };
-    let descendants = state.descendant_aggregate(hash)?;
     Ok(NeighborhoodTotals {
-        ancestors,
-        descendants,
+        ancestors: state.ancestor_sum(entry, max_ancestors)?,
+        descendants: state.descendant_aggregate(hash)?,
     })
 }
 
@@ -779,18 +442,51 @@ fn removal_snapshot(
     entry_snapshot(old, totals)
 }
 
+fn build_removal_edits(
+    state: &AuthorityState,
+    order: &[[u8; 32]],
+    max_ancestors: usize,
+    extra_edit_capacity: usize,
+    mut reason_for: impl FnMut(&[u8; 32], &Entry) -> Result<Option<Reject>, Error>,
+) -> Result<(Vec<OwnerEdit>, Vec<Effect>), Error> {
+    let mut emit_effects = false;
+    let mut reasons = Vec::with_capacity(order.len());
+    for hash in order {
+        let old = state.owner(hash).ok_or(Error::Stale)?;
+        let reason = reason_for(hash, old)?;
+        emit_effects |= reason.is_some();
+        reasons.push(reason);
+    }
+    let removed_totals = (emit_effects && order.len() > 1)
+        .then(|| state.live_totals(order, max_ancestors))
+        .transpose()?;
+    let mut effects = if emit_effects {
+        Vec::with_capacity(order.len().saturating_add(1))
+    } else {
+        Vec::new()
+    };
+    let mut edits = Vec::with_capacity(order.len().saturating_add(extra_edit_capacity));
+    for (hash, reason) in order.iter().zip(reasons) {
+        let old = state.owner(hash).cloned().ok_or(Error::Stale)?;
+        if let Some(reason) = reason {
+            let snap = removal_snapshot(state, hash, &old, removed_totals.as_ref(), max_ancestors)?;
+            effects.push(Effect::removed(&old, reason, Some(snap))?);
+        }
+        edits.push(OwnerEdit::remove(*hash, old));
+    }
+    Ok((edits, effects))
+}
+
 fn accepted_effect(
     admitted: &Entry,
-    compact_hash: Byte32,
+    compact_hash: Option<Byte32>,
     ancestors: Aggregate,
     descendants: Aggregate,
-    snapshot: &Snapshot,
-    admission: Admission,
+    status: Status,
 ) -> Result<Option<Effect>, Error> {
-    if !admission.is_submission() {
+    let Some(compact_hash) = compact_hash else {
         return Ok(None);
-    }
-    let status = accepted(admitted)?.status(snapshot);
+    };
     let entry_snap = entry_snapshot(
         admitted,
         NeighborhoodTotals {
@@ -818,17 +514,11 @@ fn retain_replacement_history(
     if victims.is_empty() {
         return Ok(());
     }
-    let inputs = prepared
-        .admitted
-        .transaction
-        .input_pts_iter()
-        .map(|point| OutPointKey::from_out_point(&point))
-        .collect();
     let mut added = Amount::default();
     let mut records = Vec::with_capacity(victims.len());
     for edit in victims.iter() {
         let old = edit.before.as_deref().ok_or(Error::Stale)?;
-        let record = build_history_entry(state, old, &inputs, &prepared.removed)?;
+        let record = build_history_entry(old, &prepared.conflicts.inputs, &prepared.removed)?;
         if let Some(entry) = &record {
             let Some(next) = added.checked_add(entry.charge()) else {
                 return Ok(());
@@ -843,7 +533,7 @@ fn retain_replacement_history(
 
     // Pure capacity evictions may use spare history space. Only conflicting
     // replacements can retire older records and their wake registrations.
-    let remaining = if prepared.replaced.is_empty() {
+    let remaining = if prepared.conflicts.victims.is_empty() {
         0
     } else {
         MAX_POOL_MUTATION_CANDIDATES.saturating_sub(affected_count(
@@ -890,40 +580,23 @@ fn plan_multi_edit_admission(
     admission: Admission,
 ) -> Result<PlannedAdmission, Error> {
     let order = removal_order(state, &prepared.removed)?;
-    let removed_totals = (admission.is_submission() && order.len() > 1)
-        .then(|| state.live_totals(&order, config.max_ancestors_count))
-        .transpose()?;
-    let mut effects = if admission.is_submission() {
-        Vec::with_capacity(order.len().saturating_add(1))
-    } else {
-        Vec::new()
-    };
-    let mut edits = Vec::with_capacity(
-        order
-            .len()
-            .saturating_add(prepared.late_entries.len())
-            .saturating_add(1),
-    );
-
-    for hash in &order {
-        let old = state.owner(hash).cloned().ok_or(Error::Stale)?;
-        if admission.is_submission() {
-            let old_snapshot = removal_snapshot(
-                state,
-                hash,
-                &old,
-                removed_totals.as_ref(),
-                config.max_ancestors_count,
-            )?;
-            let reason = if prepared.replaced.contains(hash) {
+    let (mut edits, mut effects) = build_removal_edits(
+        state,
+        &order,
+        config.max_ancestors_count,
+        prepared.late_entries.len().saturating_add(1),
+        |hash, old| {
+            if !admission.is_submission() {
+                return Ok(None);
+            }
+            let reason = if prepared.conflicts.victims.contains(hash) {
                 Reject::RBFRejected(format!("replaced by tx {}", prepared.admitted.hash()))
             } else {
-                eviction::capacity_rejection(accepted(&old)?)
+                eviction::capacity_rejection(accepted(old)?)
             };
-            effects.push(Effect::removed(&old, reason, Some(old_snapshot))?);
-        }
-        edits.push(OwnerEdit::remove(*hash, old));
-    }
+            Ok(Some(reason))
+        },
+    )?;
     if admission.is_submission() {
         retain_replacement_history(state, limits, &prepared, &candidate_edit, &mut edits)?;
     }
@@ -944,22 +617,14 @@ fn plan_multi_edit_admission(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_admission_transition(
     state: &AuthorityState,
     limits: &Limits,
-    candidate: &Arc<Entry>,
     before: Option<Arc<Entry>>,
-    verified: &Verified,
-    accepted_rtx: Arc<ResolvedTransaction>,
-    base_charge: Amount,
-    context_sensitive: bool,
-    compact_hash: Byte32,
-    config: &TxPoolConfig,
-    admission: Admission,
+    mut input: AdmissionInput<'_>,
 ) -> Result<PlannedAdmission, Error> {
-    let resolved = verified.resolved();
-    let candidate_hash = candidate.hash_bytes();
+    let resolved = input.verified.resolved();
+    let candidate_hash = input.candidate.hash_bytes();
     state.validate_premises(resolved.view, &resolved.premises)?;
     let matches_before = match (&before, state.owner(&candidate_hash)) {
         (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
@@ -969,16 +634,10 @@ fn plan_admission_transition(
     if !matches_before {
         return Err(Error::Stale);
     }
-    let prepared = match evaluate_admission(
-        state,
-        limits,
-        candidate,
-        verified,
-        accepted_rtx,
-        base_charge,
-        context_sensitive,
-        config,
-    ) {
+    let compact_hash = input.compact_hash.take();
+    let config = input.config;
+    let admission = input.admission;
+    let prepared = match evaluate_admission(state, limits, input) {
         Ok(prepared) => prepared,
         Err(Error::Rejected(reject)) => return Ok(PlannedAdmission::Rejected(reject)),
         Err(error) => return Err(error),
@@ -991,7 +650,9 @@ fn plan_admission_transition(
         )));
     }
 
-    let own = Aggregate::one(accepted(&prepared.admitted)?);
+    let admitted_accepted = accepted(&prepared.admitted)?;
+    let admitted_status = admitted_accepted.status(&state.snapshot);
+    let own = Aggregate::one(admitted_accepted);
     let ancestors_agg = sum_owners(state, own, prepared.candidate_ancestors.iter())?;
     let descendants_agg = sum_owners(
         state,
@@ -1006,15 +667,15 @@ fn plan_admission_transition(
         compact_hash,
         ancestors_agg,
         descendants_agg,
-        &state.snapshot,
-        admission,
+        admitted_status,
     )?;
-    let candidate_edit = OwnerEdit {
-        hash: candidate_hash,
+    let candidate_edit = OwnerEdit::admit(
+        candidate_hash,
         before,
-        after: Some(Arc::clone(&prepared.admitted)),
-        ancestors: Some(ancestors_agg),
-    };
+        Arc::clone(&prepared.admitted),
+        ancestors_agg,
+        admitted_status,
+    );
 
     if prepared.removed.is_empty() && prepared.late_entries.is_empty() {
         return Ok(PlannedAdmission::Accepted(
@@ -1067,28 +728,25 @@ pub(super) fn commit_admission(
     )?;
     let context_sensitive = transaction_depends_on_time(&resolved.transaction);
     let candidate_hash_b32 = candidate.hash();
-    let compact_hash = compact_packed(&candidate_hash_b32);
-
-    let plan = |state: &AuthorityState, limits: &Limits, before| {
-        plan_admission_transition(
-            state,
-            limits,
-            candidate,
-            before,
-            verified,
-            accepted_rtx,
-            base_charge,
-            context_sensitive,
-            compact_hash,
-            config,
-            admission,
-        )
+    let compact_hash = admission
+        .is_submission()
+        .then(|| compact_packed(&candidate_hash_b32));
+    let input = AdmissionInput {
+        candidate,
+        verified,
+        accepted_rtx,
+        base_charge,
+        context_sensitive,
+        compact_hash,
+        config,
+        admission,
     };
+
     if admission == Admission::Preview {
         let reject = store.preview_with(|state, limits, now| {
             #[cfg(test)]
             store.run_preview_observer(&candidate_hash_b32);
-            match plan(state, limits, before)? {
+            match plan_admission_transition(state, limits, before, input)? {
                 PlannedAdmission::Rejected(reject) => Ok(Some(reject)),
                 PlannedAdmission::Accepted(edits, _) => {
                     state.preflight_edits(edits.as_slice(), limits, now, &[])?;
@@ -1104,7 +762,7 @@ pub(super) fn commit_admission(
             .as_ref()
             .filter(|entry| Arc::ptr_eq(entry, candidate))
             .cloned();
-        match plan(tx.state, tx.limits, before)? {
+        match plan_admission_transition(tx.state, tx.limits, before, input)? {
             PlannedAdmission::Rejected(reject) => {
                 if admission.is_submission() {
                     ingress::commit_rejection_locked(
@@ -1118,7 +776,7 @@ pub(super) fn commit_admission(
                 Ok(Some(reject))
             }
             PlannedAdmission::Accepted(edits, effects) => {
-                tx.commit_batch(edits, Vec::new(), effects, ingress::class(candidate.source))?;
+                tx.commit_batch(edits, Vec::new(), effects, candidate.source.notice_class())?;
                 Ok(None)
             }
         }
@@ -1169,31 +827,15 @@ pub(super) fn commit_removal(
                 Class::Trusted,
             );
         }
-        let empty = HashSet::new();
-        let removed = tx.state.descendants_unbounded(&root_hash, &empty)?;
+        let removed = tx.state.descendants_unbounded(&root_hash, None)?;
         let mut order = removal_order(tx.state, &removed)?;
         if reason.is_some() {
             order.truncate(MAX_POOL_MUTATION_CANDIDATES);
         }
-        let removed_totals = (reason.is_some() && order.len() > 1)
-            .then(|| tx.state.live_totals(&order, config.max_ancestors_count))
-            .transpose()?;
-        let mut effects = Vec::new();
-        let mut edits = Vec::with_capacity(order.len());
-        for hash in &order {
-            let old = tx.state.owner(hash).cloned().ok_or(Error::Stale)?;
-            if let Some(reason) = &reason {
-                let snap = removal_snapshot(
-                    tx.state,
-                    hash,
-                    &old,
-                    removed_totals.as_ref(),
-                    config.max_ancestors_count,
-                )?;
-                effects.push(Effect::removed(&old, reason.clone(), Some(snap))?);
-            }
-            edits.push(OwnerEdit::remove(*hash, old));
-        }
+        let (edits, effects) =
+            build_removal_edits(tx.state, &order, config.max_ancestors_count, 0, |_, _| {
+                Ok(reason.clone())
+            })?;
         tx.commit_edits(edits, Vec::new(), effects, Class::Trusted)
     })?;
     Ok(batch)

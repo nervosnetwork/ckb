@@ -277,38 +277,46 @@ impl Spec for RbfTooManyDescendants {
 
         node0.mine_until_out_bootstrap_period();
 
-        // build txs chain
-        let tx0 = node0.new_transaction_spend_tip_cellbase();
-        let tx0_temp = tx0.clone();
-        let mut txs = vec![tx0];
-        let max_count = 101;
-        while txs.len() <= max_count {
-            let parent = txs.last().unwrap();
-            let child = parent
-                .as_advanced_builder()
-                .set_inputs(vec![{
-                    CellInput::new_builder()
-                        .previous_output(OutPoint::new(parent.hash(), 0))
-                        .build()
-                }])
-                .set_outputs(vec![parent.output(0).unwrap()])
-                .build();
-            txs.push(child);
-        }
-        assert_eq!(txs.len(), max_count + 1);
-        // send tx chain
-        for tx in txs[..=max_count - 1].iter() {
+        // Build two independent 51-tx causal chains (each within the 100-tx
+        // removable-family cap; 102 total conflicts > MAX_POOL_MUTATION_CANDIDATES = 100).
+        let tx0_a = node0.new_transaction_spend_tip_cellbase();
+        node0.mine(1);
+        let tx0_b = node0.new_transaction_spend_tip_cellbase();
+        let build_chain = |root: TransactionView, len: usize| {
+            let mut chain = vec![root];
+            while chain.len() < len {
+                let parent = chain.last().unwrap();
+                let child = parent
+                    .as_advanced_builder()
+                    .set_inputs(vec![{
+                        CellInput::new_builder()
+                            .previous_output(OutPoint::new(parent.hash(), 0))
+                            .build()
+                    }])
+                    .set_outputs(vec![parent.output(0).unwrap()])
+                    .build();
+                chain.push(child);
+            }
+            chain
+        };
+        let chain_a = build_chain(tx0_a.clone(), 51);
+        let chain_b = build_chain(tx0_b.clone(), 51);
+        for tx in chain_a.iter().chain(chain_b.iter()) {
             let ret = node0.rpc_client().send_transaction_result(tx.data().into());
             assert!(ret.is_ok());
         }
 
-        // Set tx2 fee to a higher value
+        // Single replacement conflicting with both roots triggers RBF Rule #5 (> 100 evicted txs).
         let output2 = CellOutputBuilder::default()
             .capacity(capacity_bytes!(70))
             .build();
 
-        let tx2 = tx0_temp
+        let tx2 = tx0_a
             .as_advanced_builder()
+            .set_inputs(vec![
+                tx0_a.inputs().get(0).unwrap(),
+                tx0_b.inputs().get(0).unwrap(),
+            ])
             .set_outputs(vec![output2])
             .build();
 

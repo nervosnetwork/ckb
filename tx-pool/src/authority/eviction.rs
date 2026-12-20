@@ -7,13 +7,16 @@ use super::{
     budget::Amount,
     membership::{Aggregate, affected_count},
     model::{Accepted, Entry, Error, Status},
-    state::{AuthorityState, FastHashMap, FastHashSet},
+    state::AuthorityState,
 };
-use crate::{constants::MAX_POOL_MUTATION_CANDIDATES, error::Reject};
+use crate::{
+    constants::MAX_POOL_MUTATION_CANDIDATES,
+    error::Reject,
+    util::{FastHashMap, FastHashSet, fast_hash_map},
+};
 use ckb_types::core::{FeeRate, tx_pool::get_transaction_weight};
 #[cfg(test)]
 use ckb_types::{packed::Byte32, prelude::Unpack};
-use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 
@@ -105,15 +108,13 @@ struct RemainingStatuses {
 
 impl RemainingStatuses {
     fn new(state: &AuthorityState) -> Result<Self, Error> {
-        let gap = state.gap_count;
         let pending = state
-            .usage
-            .accepted
-            .items
-            .checked_sub(gap)
-            .and_then(|n| n.checked_sub(state.proposed_count))
+            .pending_count()
             .ok_or(Error::Fault("inconsistent proposal counts"))?;
-        Ok(Self { pending, gap })
+        Ok(Self {
+            pending,
+            gap: state.gap_count,
+        })
     }
 
     fn minimum(&self) -> Status {
@@ -153,6 +154,386 @@ pub(super) fn capacity_rejection(value: &Accepted) -> Reject {
     Reject::Full(format!("the fee_rate for this transaction is: {rate}"))
 }
 
+enum SelectedVictim {
+    Leaf([u8; 32]),
+    Family(Vec<[u8; 32]>),
+}
+
+/// Stack-local planner holding virtual eviction state across rounds of one
+/// admission without allocating persistent indexes.
+struct EvictionPlanner<'a> {
+    state: &'a AuthorityState,
+    candidate_hash: [u8; 32],
+    candidate_accepted: &'a Accepted,
+    candidate_status: Status,
+    candidate_bound: EvictionRank,
+    candidate_own: Aggregate,
+    candidate_rank: EvictionRank,
+    late_entries: &'a FastHashMap<[u8; 32], Arc<Entry>>,
+    late_descendants: &'a FastHashSet<[u8; 32]>,
+    removed: &'a mut FastHashSet<[u8; 32]>,
+    excess: Amount,
+    remaining: RemainingStatuses,
+    all_pending: bool,
+    seek_pending: bool,
+    first_pending: Option<&'a EvictionKey>,
+    first_possible: Option<&'a EvictionKey>,
+    /// Roots whose closure cannot fit in `MAX_POOL_MUTATION_CANDIDATES` stay
+    /// unaffordable across later rounds: evicting a descendant moves it into
+    /// `removed`, so `|removed ∪ late_descendants ∪ closure|` never shrinks.
+    skipped: FastHashSet<[u8; 32]>,
+    /// Strict ancestors of any removed owner whose cached descendant aggregate
+    /// must be recomputed from surviving members.
+    affected: FastHashSet<[u8; 32]>,
+    /// Exact virtual descendant aggregates for every protected ancestor in O(1)
+    /// per eviction round without walking unbounded descendant subtrees.
+    protected_totals: FastHashMap<[u8; 32], Aggregate>,
+    base_touched: usize,
+}
+
+impl<'a> EvictionPlanner<'a> {
+    fn new(
+        state: &'a AuthorityState,
+        candidate: &'a Entry,
+        candidate_ancestors: &FastHashSet<[u8; 32]>,
+        late_entries: &'a FastHashMap<[u8; 32], Arc<Entry>>,
+        late_descendants: &'a FastHashSet<[u8; 32]>,
+        removed: &'a mut FastHashSet<[u8; 32]>,
+        excess: Amount,
+    ) -> Result<Self, Error> {
+        let snapshot = state.snapshot.as_ref();
+        let candidate_hash = candidate.hash_bytes();
+        let candidate_accepted = candidate.accepted().ok_or(Error::Stale)?;
+        let candidate_status = candidate_accepted.status(snapshot);
+        let remaining = RemainingStatuses::new(state)?;
+        // Replacements can only raise the minimum. Reject before building families.
+        if candidate_status < remaining.minimum() {
+            return Err(capacity_rejection(candidate_accepted).into());
+        }
+        let candidate_bound =
+            EvictionKey::new(candidate_accepted, candidate.arrival, candidate_hash)
+                .at_status(candidate_status);
+        let candidate_own = Aggregate::one(candidate_accepted);
+        let all_pending = state.gap_count == 0 && state.proposed_count == 0;
+        let seek_pending = !all_pending && candidate_status == Status::Pending;
+        let first_possible = if seek_pending {
+            state.pending_eviction_start.as_ref()
+        } else {
+            None
+        };
+        let base_touched = affected_count(removed, late_descendants);
+
+        let mut protected_totals = fast_hash_map(candidate_ancestors.len());
+        for &anc in candidate_ancestors {
+            if anc != candidate_hash {
+                let total = state
+                    .descendant_aggregate(&anc)?
+                    .checked_add(candidate_own)?;
+                protected_totals.insert(anc, total);
+            }
+        }
+
+        let mut planner = Self {
+            state,
+            candidate_hash,
+            candidate_accepted,
+            candidate_status,
+            candidate_bound,
+            candidate_own,
+            candidate_rank: candidate_bound,
+            late_entries,
+            late_descendants,
+            removed,
+            excess,
+            remaining,
+            all_pending,
+            seek_pending,
+            first_pending: None,
+            first_possible,
+            skipped: FastHashSet::default(),
+            affected: FastHashSet::default(),
+            protected_totals,
+            base_touched,
+        };
+        planner.candidate_rank = planner.compute_candidate_rank()?;
+        planner.account_initial_removals_and_late_descendants()?;
+        Ok(planner)
+    }
+
+    fn reject(&self) -> Error {
+        capacity_rejection(self.candidate_accepted).into()
+    }
+
+    fn add_owner(&self, total: Aggregate, hash: &[u8; 32]) -> Result<Aggregate, Error> {
+        let entry = self.state.owners.get(hash).ok_or(Error::Stale)?;
+        total.checked_add(Aggregate::one(entry.accepted().ok_or(Error::Stale)?))
+    }
+
+    fn compute_candidate_rank(&self) -> Result<EvictionRank, Error> {
+        let total = self
+            .late_descendants
+            .iter()
+            .filter(|hash| !self.removed.contains(*hash))
+            .try_fold(self.candidate_own, |sum, hash| self.add_owner(sum, hash))?;
+        Ok(self.candidate_bound.with_descendants(total))
+    }
+
+    fn invalidate_ancestors(
+        &mut self,
+        hash: &[u8; 32],
+        own: Aggregate,
+        subtract_protected: bool,
+    ) -> Result<(), Error> {
+        for ancestor in self.state.strict_ancestors(hash) {
+            if let Some(total) = self.protected_totals.get_mut(&ancestor) {
+                if subtract_protected {
+                    *total = total.checked_sub(own)?;
+                }
+            } else {
+                self.affected.insert(ancestor);
+            }
+        }
+        Ok(())
+    }
+
+    fn account_initial_removals_and_late_descendants(&mut self) -> Result<(), Error> {
+        // RBF victims and any prior owner of this hash are absent from both
+        // the proposal counts and the protected ancestors' virtual families.
+        let snapshot = self.state.snapshot.as_ref();
+        if !self.all_pending || !self.protected_totals.is_empty() || !self.removed.is_empty() {
+            let previous = (!self.removed.contains(&self.candidate_hash)
+                && self
+                    .state
+                    .owner(&self.candidate_hash)
+                    .and_then(|entry| entry.accepted())
+                    .is_some())
+            .then_some(self.candidate_hash);
+            if previous.is_some() || !self.removed.is_empty() {
+                let initial: Vec<[u8; 32]> = previous
+                    .into_iter()
+                    .chain(self.removed.iter().copied())
+                    .collect();
+                for hash in initial {
+                    let Some(old) = self.state.owner(&hash).and_then(|entry| entry.accepted())
+                    else {
+                        continue;
+                    };
+                    if !self.all_pending {
+                        self.remaining.remove(old.status(snapshot))?;
+                    }
+                    self.invalidate_ancestors(&hash, Aggregate::one(old), true)?;
+                }
+            }
+        }
+        if !self.protected_totals.is_empty() {
+            for desc in self.late_descendants {
+                if self.removed.contains(desc) || *desc == self.candidate_hash {
+                    continue;
+                }
+                let desc_own = Aggregate::one(
+                    self.state
+                        .owners
+                        .get(desc)
+                        .ok_or(Error::Stale)?
+                        .accepted()
+                        .ok_or(Error::Stale)?,
+                );
+                let old_anc = self.state.strict_ancestors(desc);
+                for (&anc, total) in &mut self.protected_totals {
+                    if anc != *desc && !old_anc.contains(&anc) {
+                        *total = total.checked_add(desc_own)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_excluded(&self, hash: &[u8; 32]) -> bool {
+        *hash == self.candidate_hash || self.removed.contains(hash) || self.skipped.contains(hash)
+    }
+
+    fn find_next_victim(&mut self) -> Result<Option<SelectedVictim>, Error> {
+        let min_status = self.remaining.minimum();
+        if self.candidate_status < min_status {
+            return Err(self.reject());
+        }
+        let mut winner = self.candidate_rank;
+        let mut selected: Option<SelectedVictim> = None;
+        let remaining_budget = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(self.removed.len());
+
+        let start = self.first_possible.take().map_or(Unbounded, Included);
+        for key in self.state.eviction_bounds.range((start, Unbounded)) {
+            let lower = key.at_status(min_status);
+            if lower >= winner {
+                break;
+            }
+            // An excluded owner can still define the next admission's start.
+            let learn_start = self.seek_pending && self.first_pending.is_none();
+            if !learn_start && self.is_excluded(&key.hash) {
+                continue;
+            }
+            let bound = if self.all_pending || min_status == Status::Proposed {
+                lower
+            } else {
+                key.in_view(self.state)?
+            };
+            if bound.status > self.candidate_status {
+                continue;
+            }
+            if learn_start {
+                self.first_pending = Some(key);
+                if self.is_excluded(&key.hash) {
+                    continue;
+                }
+            }
+            // A surviving family's score can change after each removal.
+            self.first_possible.get_or_insert(key);
+            if bound >= winner {
+                continue;
+            }
+            if let Some(&total) = self.protected_totals.get(&bound.hash) {
+                let rank = bound.with_descendants(total);
+                if rank < winner {
+                    winner = rank;
+                    selected = None;
+                }
+                continue;
+            }
+
+            if !self.state.children.contains_key(&bound.hash) {
+                let extra_touched = usize::from(!self.late_descendants.contains(&bound.hash));
+                if remaining_budget == 0
+                    || self.base_touched.saturating_add(extra_touched)
+                        > MAX_POOL_MUTATION_CANDIDATES
+                {
+                    self.skipped.insert(bound.hash);
+                    continue;
+                }
+                selected = Some(SelectedVictim::Leaf(bound.hash));
+                // A leaf in the lowest remaining status attains its bound.
+                if bound.status == min_status {
+                    break;
+                }
+                winner = bound;
+                continue;
+            }
+
+            let live_agg = self.state.descendant_aggregate(&bound.hash)?;
+            if live_agg.count.saturating_sub(self.removed.len()) > remaining_budget {
+                self.skipped.insert(bound.hash);
+                continue;
+            }
+            let unchanged = !self.affected.contains(&bound.hash);
+            if unchanged {
+                if self.late_descendants.is_empty()
+                    && self.base_touched.saturating_add(live_agg.count)
+                        > MAX_POOL_MUTATION_CANDIDATES
+                {
+                    self.skipped.insert(bound.hash);
+                    continue;
+                }
+                let rank = bound.with_descendants(live_agg);
+                if rank >= winner {
+                    continue;
+                }
+            }
+
+            let Some(family) =
+                self.state
+                    .descendants_bounded(&bound.hash, self.removed, remaining_budget)?
+            else {
+                self.skipped.insert(bound.hash);
+                continue;
+            };
+            let extra_touched = if self.late_descendants.is_empty() {
+                family.len()
+            } else {
+                family
+                    .iter()
+                    .filter(|hash| !self.late_descendants.contains(*hash))
+                    .count()
+            };
+            if self.base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES {
+                self.skipped.insert(bound.hash);
+                continue;
+            }
+
+            let total = if unchanged {
+                live_agg
+            } else {
+                family
+                    .iter()
+                    .try_fold(Aggregate::default(), |sum, hash| self.add_owner(sum, hash))?
+            };
+            let rank = bound.with_descendants(total);
+            if rank < winner {
+                winner = rank;
+                selected = Some(SelectedVictim::Family(family));
+            }
+        }
+        Ok(selected)
+    }
+
+    fn retire_member(&mut self, hash: [u8; 32]) -> Result<bool, Error> {
+        // Refund the exact projected charge that fed `excess`: a late child
+        // counted its updated parent-edge charge in `evaluate_admission` and
+        // will not be installed once evicted.
+        let entry = self
+            .late_entries
+            .get(&hash)
+            .or_else(|| self.state.owners.get(&hash))
+            .ok_or(Error::Stale)?;
+        self.excess = self.excess.positive_difference(entry.charge());
+        if !self.removed.insert(hash) {
+            return Ok(false);
+        }
+        let accepted = entry.accepted().ok_or(Error::Stale)?;
+        if !self.all_pending && self.excess != Amount::default() {
+            self.remaining
+                .remove(accepted.status(self.state.snapshot.as_ref()))?;
+        }
+        let is_late = self.late_descendants.contains(&hash);
+        if !is_late {
+            self.base_touched = self.base_touched.saturating_add(1);
+        }
+        if self.excess != Amount::default() {
+            let own = Aggregate::one(accepted);
+            // A late descendant belongs to every protected family,
+            // including ancestors it did not have in the live graph.
+            if is_late {
+                for total in self.protected_totals.values_mut() {
+                    *total = total.checked_sub(own)?;
+                }
+            }
+            self.invalidate_ancestors(&hash, own, !is_late)?;
+        }
+        Ok(is_late)
+    }
+
+    fn run(mut self) -> Result<Option<EvictionKey>, Error> {
+        while self.excess != Amount::default() {
+            let Some(victim) = self.find_next_victim()? else {
+                return Err(self.reject());
+            };
+            let late_changed = match victim {
+                SelectedVictim::Leaf(hash) => self.retire_member(hash)?,
+                SelectedVictim::Family(family) => {
+                    let mut changed = false;
+                    for hash in family {
+                        changed |= self.retire_member(hash)?;
+                    }
+                    changed
+                }
+            };
+            if late_changed {
+                self.candidate_rank = self.compute_candidate_rank()?;
+            }
+        }
+        Ok(self.first_pending.copied())
+    }
+}
+
 /// Select complete victim closures directly from `AuthorityState` until every
 /// over-limit coordinate in `excess` is released.
 ///
@@ -166,296 +547,23 @@ pub(super) fn capacity_rejection(value: &Accepted) -> Reject {
 pub(super) fn select_victims(
     state: &AuthorityState,
     candidate: &Entry,
-    candidate_ancestors: &HashSet<[u8; 32]>,
-    late_entries: &HashMap<[u8; 32], Arc<Entry>>,
-    late_descendants: &HashSet<[u8; 32]>,
-    removed: &mut HashSet<[u8; 32]>,
-    mut excess: Amount,
+    candidate_ancestors: &FastHashSet<[u8; 32]>,
+    late_entries: &FastHashMap<[u8; 32], Arc<Entry>>,
+    late_descendants: &FastHashSet<[u8; 32]>,
+    removed: &mut FastHashSet<[u8; 32]>,
+    excess: Amount,
 ) -> Result<Option<EvictionKey>, Error> {
     if excess == Amount::default() {
         return Ok(None);
     }
-    let snapshot = state.snapshot.as_ref();
-    let candidate_hash = candidate.hash_bytes();
-    let candidate_accepted = candidate.accepted().ok_or(Error::Stale)?;
-    let candidate_status = candidate_accepted.status(snapshot);
-    let reject = || Error::from(capacity_rejection(candidate_accepted));
-    let mut remaining = RemainingStatuses::new(state)?;
-    // Replacements can only raise the minimum. Reject before building families.
-    if candidate_status < remaining.minimum() {
-        return Err(reject());
-    }
-    let candidate_bound = EvictionKey::new(candidate_accepted, candidate.arrival, candidate_hash)
-        .at_status(candidate_status);
-    let candidate_own = Aggregate::one(candidate_accepted);
-
-    // Roots whose closure cannot fit in MAX_POOL_MUTATION_CANDIDATES stay
-    // unaffordable across later rounds: evicting a descendant moves it into
-    // `removed`, so `|removed ∪ late_descendants ∪ closure|` never shrinks.
-    let mut skipped = HashSet::<[u8; 32]>::new();
-
-    let mut base_touched = affected_count(removed, late_descendants);
-
-    let add_owner = |total: Aggregate, hash: &[u8; 32]| -> Result<Aggregate, Error> {
-        let entry = state.owners.get(hash).ok_or(Error::Stale)?;
-        total.add(Aggregate::one(entry.accepted().ok_or(Error::Stale)?))
-    };
-
-    let compute_candidate_rank = |removed: &HashSet<[u8; 32]>| -> Result<EvictionRank, Error> {
-        let total = late_descendants
-            .iter()
-            .filter(|hash| !removed.contains(*hash))
-            .try_fold(candidate_own, add_owner)?;
-        Ok(candidate_bound.with_descendants(total))
-    };
-
-    let mut candidate_rank = compute_candidate_rank(removed)?;
-
-    // Track exact virtual descendant aggregates for every protected ancestor in
-    // O(1) per eviction round without walking unbounded descendant subtrees.
-    let mut protected_totals: FastHashMap<[u8; 32], Aggregate> =
-        FastHashMap::with_capacity_and_hasher(candidate_ancestors.len(), Default::default());
-    for &anc in candidate_ancestors {
-        if anc != candidate_hash {
-            let total = state.descendant_aggregate(&anc)?.add(candidate_own)?;
-            protected_totals.insert(anc, total);
-        }
-    }
-
-    // RBF victims and any prior owner of this hash are absent from both
-    // the proposal counts and the protected ancestors' virtual families.
-    let all_pending = state.gap_count == 0 && state.proposed_count == 0;
-    // Only a removed owner's strict ancestors lose a member of their
-    // descendant closure. Unrelated roots keep their exact cached rank.
-    let mut affected = FastHashSet::default();
-    if !all_pending || !protected_totals.is_empty() || !removed.is_empty() {
-        let previous = (!removed.contains(&candidate_hash)).then_some(&candidate_hash);
-        for hash in previous.into_iter().chain(removed.iter()) {
-            let Some(old) = state.owner(hash).and_then(|entry| entry.accepted()) else {
-                continue;
-            };
-            if !all_pending {
-                remaining.remove(old.status(snapshot))?;
-            }
-            for ancestor in state.strict_ancestors(hash) {
-                if let Some(total) = protected_totals.get_mut(&ancestor) {
-                    *total = total.checked_sub(Aggregate::one(old))?;
-                } else {
-                    affected.insert(ancestor);
-                }
-            }
-        }
-    }
-    if !protected_totals.is_empty() {
-        for desc in late_descendants {
-            if removed.contains(desc) || *desc == candidate_hash {
-                continue;
-            }
-            let desc_own = Aggregate::one(
-                state
-                    .owners
-                    .get(desc)
-                    .ok_or(Error::Stale)?
-                    .accepted()
-                    .ok_or(Error::Stale)?,
-            );
-            let old_anc = state.strict_ancestors(desc);
-            for (&anc, total) in &mut protected_totals {
-                if anc != *desc && !old_anc.contains(&anc) {
-                    *total = total.add(desc_own)?;
-                }
-            }
-        }
-    }
-
-    enum SelectedVictim {
-        Leaf([u8; 32]),
-        Family(Vec<[u8; 32]>),
-    }
-
-    let seek_pending = !all_pending && candidate_status == Status::Pending;
-    let mut first_pending = None;
-    let mut first_possible = if seek_pending {
-        state.pending_eviction_start.as_ref()
-    } else {
-        None
-    };
-    while excess != Amount::default() {
-        let min_status = remaining.minimum();
-        if candidate_status < min_status {
-            return Err(reject());
-        }
-        let mut winner = candidate_rank;
-        let mut selected: Option<SelectedVictim> = None;
-        let remaining_budget = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(removed.len());
-
-        let start = first_possible.take().map_or(Unbounded, Included);
-        for key in state.eviction_bounds.range((start, Unbounded)) {
-            let lower = key.at_status(min_status);
-            if lower >= winner {
-                break;
-            }
-            // An excluded owner can still define the next admission's start.
-            let learn_start = seek_pending && first_pending.is_none();
-            let excluded = || {
-                key.hash == candidate_hash
-                    || removed.contains(&key.hash)
-                    || skipped.contains(&key.hash)
-            };
-            if !learn_start && excluded() {
-                continue;
-            }
-            let bound = if all_pending || min_status == Status::Proposed {
-                lower
-            } else {
-                key.in_view(state)?
-            };
-            if bound.status > candidate_status {
-                continue;
-            }
-            if learn_start {
-                first_pending = Some(key);
-                if excluded() {
-                    continue;
-                }
-            }
-            // A surviving family's score can change after each removal.
-            first_possible.get_or_insert(key);
-            if bound >= winner {
-                continue;
-            }
-            if let Some(&total) = protected_totals.get(&bound.hash) {
-                let rank = bound.with_descendants(total);
-                if rank < winner {
-                    winner = rank;
-                    selected = None;
-                }
-                continue;
-            }
-
-            if !state.children.contains_key(&bound.hash) {
-                let extra_touched = usize::from(!late_descendants.contains(&bound.hash));
-                if remaining_budget == 0
-                    || base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES
-                {
-                    skipped.insert(bound.hash);
-                    continue;
-                }
-                selected = Some(SelectedVictim::Leaf(bound.hash));
-                // A leaf in the lowest remaining status attains its bound.
-                if bound.status == min_status {
-                    break;
-                }
-                winner = bound;
-                continue;
-            }
-
-            let live_agg = state.descendant_aggregate(&bound.hash)?;
-            if live_agg.count.saturating_sub(removed.len()) > remaining_budget {
-                skipped.insert(bound.hash);
-                continue;
-            }
-            let unchanged = !affected.contains(&bound.hash);
-            if unchanged {
-                if late_descendants.is_empty()
-                    && base_touched.saturating_add(live_agg.count) > MAX_POOL_MUTATION_CANDIDATES
-                {
-                    skipped.insert(bound.hash);
-                    continue;
-                }
-                let rank = bound.with_descendants(live_agg);
-                if rank >= winner {
-                    continue;
-                }
-            }
-
-            let Some(family) = state.descendants_bounded(&bound.hash, removed, remaining_budget)?
-            else {
-                skipped.insert(bound.hash);
-                continue;
-            };
-            let extra_touched = if late_descendants.is_empty() {
-                family.len()
-            } else {
-                family
-                    .iter()
-                    .filter(|hash| !late_descendants.contains(*hash))
-                    .count()
-            };
-            if base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES {
-                skipped.insert(bound.hash);
-                continue;
-            }
-
-            let total = if unchanged {
-                live_agg
-            } else {
-                family.iter().try_fold(Aggregate::default(), add_owner)?
-            };
-            let rank = bound.with_descendants(total);
-            if rank < winner {
-                winner = rank;
-                selected = Some(SelectedVictim::Family(family));
-            }
-        }
-
-        let Some(victim) = selected else {
-            return Err(reject());
-        };
-        let mut late_changed = false;
-        let mut mark_removed = |hash: [u8; 32]| -> Result<(), Error> {
-            // Refund the exact projected charge that fed `excess`: a late child
-            // counted its updated parent-edge charge in `evaluate_admission` and
-            // will not be installed once evicted.
-            let entry = late_entries
-                .get(&hash)
-                .or_else(|| state.owners.get(&hash))
-                .ok_or(Error::Stale)?;
-            excess = excess.positive_difference(entry.charge());
-            if removed.insert(hash) {
-                if !all_pending && excess != Amount::default() {
-                    remaining.remove(entry.accepted().ok_or(Error::Stale)?.status(snapshot))?;
-                }
-                let is_late = late_descendants.contains(&hash);
-                if is_late {
-                    late_changed = true;
-                } else {
-                    base_touched = base_touched.saturating_add(1);
-                }
-                if excess != Amount::default() {
-                    let own = Aggregate::one(entry.accepted().ok_or(Error::Stale)?);
-                    // A late descendant belongs to every protected family,
-                    // including ancestors it did not have in the live graph.
-                    if is_late {
-                        for total in protected_totals.values_mut() {
-                            *total = total.checked_sub(own)?;
-                        }
-                    }
-                    for ancestor in state.strict_ancestors(&hash) {
-                        if let Some(total) = protected_totals.get_mut(&ancestor) {
-                            if !is_late {
-                                *total = total.checked_sub(own)?;
-                            }
-                        } else {
-                            affected.insert(ancestor);
-                        }
-                    }
-                }
-            }
-            Ok(())
-        };
-        match victim {
-            SelectedVictim::Leaf(hash) => mark_removed(hash)?,
-            SelectedVictim::Family(family) => {
-                for hash in family {
-                    mark_removed(hash)?;
-                }
-            }
-        }
-        if late_changed {
-            candidate_rank = compute_candidate_rank(removed)?;
-        }
-    }
-
-    Ok(first_pending.copied())
+    EvictionPlanner::new(
+        state,
+        candidate,
+        candidate_ancestors,
+        late_entries,
+        late_descendants,
+        removed,
+        excess,
+    )?
+    .run()
 }

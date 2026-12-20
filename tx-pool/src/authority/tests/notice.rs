@@ -1,15 +1,25 @@
 use super::*;
-use crate::authority::model::RemoteOrigin;
-use crate::{authority::tests::common::*, network::DummyTxPoolNetwork};
-use std::future::Future;
+use crate::{
+    RecentReject,
+    authority::{
+        model::{Phase, RemoteOrigin, Source, Status},
+        relay::RelayReceiver,
+        tests::common::*,
+    },
+    callback::{CallbackEvent, Callbacks},
+    constants::MAX_TX_POOL_REJECT_DESCRIPTION_BYTES,
+    error::Reject,
+    network::DummyTxPoolNetwork,
+    service::TxVerificationResult,
+};
+use ckb_fee_estimator::FeeEstimator;
+use ckb_jsonrpc_types::PoolTransactionReject;
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
-fn fixture(
-    callbacks: Callbacks,
-) -> (
-    Arc<Outbox>,
-    Endpoints,
-    super::super::relay::AuthorityRelayReceiver,
-) {
+fn fixture(callbacks: Callbacks) -> (Arc<Outbox>, Endpoints, RelayReceiver) {
     let store = store();
     let (sink, receiver) =
         super::super::relay::production_authority_relay_mailbox(1024, 128).unwrap();

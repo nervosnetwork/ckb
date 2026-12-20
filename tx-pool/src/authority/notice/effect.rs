@@ -1,0 +1,514 @@
+//! Committed post-lock effect payloads, bounded rejection diagnostics, and
+//! shared memory-accounting constants for the ordered notice outbox.
+
+use super::super::{
+    budget::{AccountSnapshot, AccountUsage, Amount, Limits},
+    model::{Entry, Error, FullReason, Phase, Source, Status},
+    relay::unknown_parents,
+};
+use crate::{
+    callback::CallbackEvent, component::entry::TxEntrySnapshot,
+    constants::MAX_TX_POOL_REJECT_DESCRIPTION_BYTES, error::Reject, service::TxVerificationResult,
+    util::compact_packed,
+};
+use ckb_jsonrpc_types::PoolTransactionReject;
+use ckb_network::PeerIndex;
+use ckb_types::{core::BlockView, packed::Byte32, prelude::Unpack};
+use std::{mem::size_of, sync::Arc, time::Instant};
+
+/// Fixed envelope overhead charged per effect in `Effect::bytes()`.
+pub(super) const EFFECT_BASE_OVERHEAD: usize = 256;
+/// Fixed overhead charged for a `Rejection` record in `Effect::bytes()`.
+pub(super) const REJECTION_OVERHEAD: usize = 128;
+/// Fixed overhead charged for a boxed `RejectionContext` in `Effect::bytes()`.
+pub(super) const REJECTION_CONTEXT_OVERHEAD: usize = 128;
+/// Per-slot overhead charged for `UnknownParents` parent-hash entries.
+pub(super) const UNKNOWN_PARENT_OVERHEAD: usize = 128;
+/// Extra per-effect envelope margin reserved when sizing `Outbox` batch budgets.
+const EFFECT_BUDGET_SLACK: usize = 256;
+
+/// Conservative per-effect byte bound used to size `Outbox` quotas from
+/// `Limits`, derived from the same overhead constants as `Effect::bytes()`.
+pub(super) const PER_EFFECT_BUDGET_BYTES: usize = size_of::<Effect>()
+    + size_of::<TxEntrySnapshot>()
+    + EFFECT_BASE_OVERHEAD
+    + REJECTION_OVERHEAD
+    + REJECTION_CONTEXT_OVERHEAD
+    + EFFECT_BUDGET_SLACK
+    + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES * 3;
+
+/// Reserve 128 bytes of JSON wrapper slack inside `MAX_TX_POOL_REJECT_DESCRIPTION_BYTES`
+/// so bounded rejection text still encodes inside the recent-reject byte limit.
+pub(super) const MAX_DYNAMIC_REJECT_TEXT_BYTES: usize = MAX_TX_POOL_REJECT_DESCRIPTION_BYTES - 128;
+
+/// Closed domain set of committed post-lock effects.
+///
+/// Each variant carries only the payloads legal for that outcome; endpoint
+/// order is recent rejection, callback, ban, relay, chain observation.
+/// These values are fully built before commit and never consult live owners.
+#[derive(Clone)]
+pub(in crate::authority) enum Effect {
+    Accepted {
+        callback: CallbackEvent,
+        relay: TxVerificationResult,
+    },
+    Projected(CallbackEvent),
+    Relay(TxVerificationResult),
+    Blocks(Vec<Arc<BlockView>>),
+    Rejected {
+        rejection: Rejection,
+        callback: Option<CallbackEvent>,
+        relay: Option<TxVerificationResult>,
+        log_diagnostic: bool,
+    },
+    PeerBanned {
+        rejection: Rejection,
+        peer: PeerIndex,
+        deadline: Instant,
+        reason: String,
+    },
+}
+
+/// One bounded reason feeds diagnostics, metrics and optional recent storage.
+/// Transient refusals retain their reason through publication without becoming
+/// a persistent transaction status. Accepted-victim callbacks own their copy.
+#[derive(Clone)]
+pub(in crate::authority) struct Rejection {
+    pub(super) hash: Byte32,
+    pub(super) reason: Reject,
+    pub(super) class: crate::metrics::RejectionClass,
+    pub(super) recent: Option<String>,
+    context: Option<Box<RejectionContext>>,
+}
+
+/// Only refused candidates allocate this context; successful replacements do
+/// not attach it to every victim. No owner or transaction payload is retained.
+#[derive(Clone)]
+struct RejectionContext {
+    stage: &'static str,
+    source: &'static str,
+    peer: Option<PeerIndex>,
+    accounts: [Option<AccountSnapshot>; 5],
+}
+
+impl Rejection {
+    fn new(hash: &Byte32, reason: Reject) -> Self {
+        Self {
+            hash: compact_packed(hash),
+            class: crate::metrics::RejectionClass::from_reject(&reason),
+            reason: bound_reject_diagnostic(reason, MAX_DYNAMIC_REJECT_TEXT_BYTES),
+            recent: None,
+            context: None,
+        }
+    }
+
+    fn with_recent(hash: &Byte32, reason: Reject) -> Result<Self, Error> {
+        let record = reason.should_recorded();
+        let mut rejection = Self::new(hash, reason);
+        if record {
+            rejection.recent = Some(serialized_recent_reject(&rejection.reason)?);
+        }
+        Ok(rejection)
+    }
+
+    pub(super) fn log(&self) {
+        if !ckb_logger::log_enabled_target!("ckb_tx_pool::rejection", ckb_logger::Level::Debug) {
+            return;
+        }
+        let context = self.context.as_deref();
+        let hash: ckb_types::H256 = self.hash.unpack();
+        let amount = |amount: Amount| {
+            serde_json::json!({
+                "items": amount.items, "bytes": amount.bytes, "edges": amount.edges,
+                "serialized": amount.serialized, "cycles": amount.cycles,
+            })
+        };
+        let accounts = context
+            .into_iter()
+            .flat_map(|context| context.accounts.iter().flatten())
+            .map(|account| {
+                serde_json::json!({
+                    "account": account.account,
+                    "usage": amount(account.usage), "limit": amount(account.limit),
+                })
+            })
+            .collect::<Vec<_>>();
+        // The retained snapshot predates this rejection's commit. It identifies
+        // the budget and observed pressure, not the exact refusing reservation.
+        ckb_logger::debug_target!(
+            "ckb_tx_pool::rejection",
+            "{}",
+            serde_json::json!({
+                "schema": 1, "event": "committed_rejection", "hash": format!("{hash:x}"),
+                "reason": format!("{:?}", self.reason),
+                "stage": context.map(|context| context.stage).unwrap_or("policy"),
+                "source": context.map(|context| context.source),
+                "peer": context.and_then(|context| context.peer).map(|peer| peer.value()),
+                "resource_observation": "rejection_preparation",
+                "accounts": accounts,
+            })
+        );
+    }
+}
+
+impl Effect {
+    #[cfg(test)]
+    pub(in crate::authority) fn accepted(
+        entry: TxEntrySnapshot,
+        status: Status,
+        peer: Option<PeerIndex>,
+    ) -> Self {
+        let hash = compact_packed(&entry.transaction.hash());
+        Self::accepted_with_hash(entry, hash, status, peer)
+    }
+
+    pub(in crate::authority) fn accepted_with_hash(
+        entry: TxEntrySnapshot,
+        compact_hash: Byte32,
+        status: Status,
+        peer: Option<PeerIndex>,
+    ) -> Self {
+        let callback = match status {
+            Status::Proposed => CallbackEvent::Proposed(entry),
+            Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
+        };
+        Self::Accepted {
+            callback,
+            relay: TxVerificationResult::Ok {
+                original_peer: peer,
+                tx_hash: compact_hash,
+            },
+        }
+    }
+
+    pub(in crate::authority) fn projected(entry: TxEntrySnapshot, status: Status) -> Self {
+        Self::Projected(match status {
+            Status::Proposed => CallbackEvent::Proposed(entry),
+            Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
+        })
+    }
+
+    pub(in crate::authority) fn relay(result: TxVerificationResult) -> Self {
+        Self::Relay(result)
+    }
+
+    pub(in crate::authority) fn waiting(entry: &Entry) -> Option<Self> {
+        unknown_parents(entry).map(Self::Relay)
+    }
+
+    pub(in crate::authority) fn blocks(blocks: Vec<Arc<BlockView>>) -> Self {
+        Self::Blocks(blocks)
+    }
+
+    pub(in crate::authority) fn banned(
+        hash: &Byte32,
+        reject: Reject,
+        peer: PeerIndex,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        let reason = bounded_ban_reason(&reject);
+        let mut rejection = Rejection::with_recent(hash, reject)?;
+        rejection.context = Some(Box::new(RejectionContext {
+            stage: "peer_revocation",
+            source: "remote",
+            peer: Some(peer),
+            accounts: [None; 5],
+        }));
+        Ok(Self::PeerBanned {
+            rejection,
+            peer,
+            deadline,
+            reason,
+        })
+    }
+
+    pub(in crate::authority) fn callback(&self) -> Option<&CallbackEvent> {
+        match self {
+            Self::Accepted { callback, .. } | Self::Projected(callback) => Some(callback),
+            Self::Rejected { callback, .. } => callback.as_ref(),
+            Self::Relay(_) | Self::Blocks(_) | Self::PeerBanned { .. } => None,
+        }
+    }
+
+    /// Retire an existing owner. Accepted removals are eligible for relay
+    /// rejection; unaccepted removals need a remote origin. Supply a callback
+    /// snapshot if and only if the removed owner is accepted.
+    pub(in crate::authority) fn removed(
+        entry: &Entry,
+        reject: Reject,
+        accepted: Option<TxEntrySnapshot>,
+    ) -> Result<Self, Error> {
+        Self::rejected(
+            &entry.hash(),
+            reject,
+            accepted,
+            entry.accepted().is_some() || entry.source.residency_peer().is_some(),
+        )
+    }
+
+    pub(super) fn rejected(
+        hash: &Byte32,
+        reject: Reject,
+        accepted: Option<TxEntrySnapshot>,
+        relay: bool,
+    ) -> Result<Self, Error> {
+        // Preserve policy bits before detaching dynamically owned diagnostics.
+        let negative =
+            relay && reject.is_allowed_relay() && !matches!(reject, Reject::Duplicated(_));
+        let log_diagnostic = !(accepted.is_some() && matches!(reject, Reject::RBFRejected(_)));
+        let rejection = Rejection::with_recent(hash, reject)?;
+        let callback = accepted.map(|entry| CallbackEvent::Reject(entry, rejection.reason.clone()));
+        Ok(Self::Rejected {
+            rejection,
+            callback,
+            relay: negative.then(|| TxVerificationResult::Reject {
+                tx_hash: compact_packed(hash),
+            }),
+            log_diagnostic,
+        })
+    }
+
+    pub(in crate::authority) fn candidate_rejected(
+        hash: &Byte32,
+        reject: Reject,
+        source: Source,
+        before: Option<&Entry>,
+        usage: &AccountUsage,
+        limits: &Limits,
+    ) -> Result<Self, Error> {
+        Ok(
+            Self::rejected(hash, reject, None, source.residency_peer().is_some())?
+                .with_rejection_context(source, before, usage, limits),
+        )
+    }
+
+    /// Refusing ingress does not decide transaction validity or retire an owner.
+    /// Diagnose the pressure and release relay tracking without writing status.
+    pub(in crate::authority) fn capacity_refused(
+        hash: &Byte32,
+        reason: FullReason,
+        source: Source,
+        usage: &AccountUsage,
+        limits: &Limits,
+    ) -> Self {
+        Self::Rejected {
+            rejection: Rejection::new(hash, Reject::Full(reason.to_string())),
+            callback: None,
+            relay: source
+                .residency_peer()
+                .map(|_| TxVerificationResult::Reject {
+                    tx_hash: compact_packed(hash),
+                }),
+            log_diagnostic: true,
+        }
+        .with_rejection_context(source, None, usage, limits)
+    }
+
+    fn with_rejection_context(
+        mut self,
+        source: Source,
+        before: Option<&Entry>,
+        usage: &AccountUsage,
+        limits: &Limits,
+    ) -> Self {
+        let peer = source.residency_peer();
+        if let Self::Rejected { rejection, .. } = &mut self {
+            rejection.context = Some(Box::new(RejectionContext {
+                stage: match before.map(|entry| &entry.phase) {
+                    None if matches!(source, Source::Local) => "direct_submission",
+                    None => "ingress",
+                    Some(Phase::Resolve) => "resolve",
+                    Some(Phase::Verify(_)) => "verify",
+                    Some(Phase::Waiting(_)) => "waiting",
+                    Some(Phase::Accepted(_)) => "accepted",
+                    Some(Phase::Replaced(_)) => "replaced",
+                },
+                source: match source {
+                    Source::Remote { .. } => "remote",
+                    Source::Proposal { .. } => "proposal",
+                    Source::Recovery => "recovery",
+                    Source::Local => "local",
+                },
+                peer,
+                accounts: if matches!(rejection.reason, Reject::Full(_)) {
+                    usage.rejection_snapshot(limits, peer)
+                } else {
+                    [None; 5]
+                },
+            }));
+        }
+        self
+    }
+
+    fn rejection(&self) -> Option<&Rejection> {
+        match self {
+            Self::Rejected { rejection, .. } | Self::PeerBanned { rejection, .. } => {
+                Some(rejection)
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::authority) fn relay_result(&self) -> Option<&TxVerificationResult> {
+        match self {
+            Self::Accepted { relay, .. } | Self::Relay(relay) => Some(relay),
+            Self::Rejected { relay, .. } => relay.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn recent(&self) -> Option<(&Byte32, &str)> {
+        let rejection = self.rejection()?;
+        rejection
+            .recent
+            .as_deref()
+            .map(|encoded| (&rejection.hash, encoded))
+    }
+
+    pub(in crate::authority) fn reset() -> Self {
+        Self::Relay(TxVerificationResult::GenerationReset)
+    }
+
+    pub(super) fn bytes(&self) -> Option<usize> {
+        const CALLBACK_METADATA_BYTES: usize =
+            size_of::<TxEntrySnapshot>() + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES;
+        let mut bytes = size_of::<Self>().checked_add(EFFECT_BASE_OVERHEAD)?;
+        if let Some(rejection) = self.rejection() {
+            bytes = bytes.checked_add(REJECTION_OVERHEAD + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES)?;
+            if let Some(serialized) = &rejection.recent {
+                bytes = bytes.checked_add(serialized.capacity())?;
+            }
+            if rejection.context.is_some() {
+                bytes = bytes
+                    .checked_add(size_of::<RejectionContext>())?
+                    .checked_add(REJECTION_CONTEXT_OVERHEAD)?;
+            }
+        }
+        if let Some(event) = self.callback() {
+            let entry = match event {
+                CallbackEvent::Pending(e)
+                | CallbackEvent::Proposed(e)
+                | CallbackEvent::Reject(e, _) => e,
+            };
+            bytes = bytes
+                .checked_add(entry.transaction.data().total_size())?
+                .checked_add(CALLBACK_METADATA_BYTES)?;
+        }
+        if let Some(TxVerificationResult::UnknownParents { parents, .. }) = self.relay_result() {
+            bytes = bytes.checked_add(parents.capacity().checked_mul(UNKNOWN_PARENT_OVERHEAD)?)?;
+        }
+        match self {
+            Self::Blocks(blocks) => {
+                bytes = bytes
+                    .checked_add(blocks.capacity().checked_mul(size_of::<Arc<BlockView>>())?)?;
+                for block in blocks {
+                    bytes = bytes.checked_add(block.data().total_size())?;
+                }
+            }
+            Self::PeerBanned { reason, .. } => {
+                bytes = bytes.checked_add(reason.capacity())?;
+            }
+            _ => {}
+        }
+        Some(bytes)
+    }
+}
+
+fn bounded_ban_reason(reject: &Reject) -> String {
+    bounded_text(
+        format!("reject {reject}"),
+        MAX_TX_POOL_REJECT_DESCRIPTION_BYTES,
+    )
+}
+
+fn serialized_recent_reject(reject: &Reject) -> Result<String, Error> {
+    let encode = |reject| {
+        let public = PoolTransactionReject::try_from(reject)
+            .map_err(|_| Error::Fault("internal rejection cannot be recorded"))?;
+        serde_json::to_string(&public).map_err(|_| Error::Fault("recent rejection encoding"))
+    };
+    let mut encoded = encode(reject.clone())?;
+    if encoded.len() > MAX_TX_POOL_REJECT_DESCRIPTION_BYTES {
+        // A control byte can expand to six JSON bytes. Bound the description
+        // more tightly without changing the rejection's public type.
+        let bounded = bound_reject_diagnostic(reject.clone(), MAX_DYNAMIC_REJECT_TEXT_BYTES / 6);
+        encoded = encode(bounded)?;
+    }
+    if encoded.len() > MAX_TX_POOL_REJECT_DESCRIPTION_BYTES {
+        return Err(Error::Fault("recent rejection encoding bound"));
+    }
+    Ok(encoded)
+}
+
+pub(super) fn bounded_text(text: String, limit: usize) -> String {
+    let boundary = text.floor_char_boundary(text.len().min(limit));
+    if boundary == text.len() && text.capacity() <= limit {
+        text
+    } else {
+        text[..boundary].to_owned()
+    }
+}
+
+pub(super) fn bound_reject_diagnostic(reject: Reject, limit: usize) -> Reject {
+    match reject {
+        Reject::Full(message) => Reject::Full(bounded_text(message, limit)),
+        Reject::Malformed(kind, message) => {
+            let half = limit / 2;
+            Reject::Malformed(bounded_text(kind, half), bounded_text(message, half))
+        }
+        // Never retain a foreign dynamic error graph in the committed
+        // journal, even when its Display text happens to be short. Preserve
+        // the established public shape by detaching the direct inner
+        // diagnostic and letting the typed kind add its prefix exactly once.
+        // Detaching `error.to_string()` would duplicate the top-level kind;
+        // detaching `root_cause()` would instead erase any meaningful
+        // intermediate error context.
+        Reject::Verification(error) => {
+            let kind = error.kind();
+            let detached = match error.downcast_ref::<ckb_error::InternalError>() {
+                // Keep interruption distinguishable from a transaction verdict
+                // after detaching the diagnostic's owned error graph.
+                Some(internal) => {
+                    let detached = match internal.cause() {
+                        Some(cause) => internal
+                            .kind()
+                            .other(bounded_text(cause.to_string(), limit)),
+                        None => internal.kind().into(),
+                    };
+                    kind.because(detached)
+                }
+                None => match error.cause() {
+                    Some(cause) => kind.other(bounded_text(cause.to_string(), limit)),
+                    None => kind.into(),
+                },
+            };
+            Reject::Verification(detached)
+        }
+        Reject::RBFRejected(message) => Reject::RBFRejected(bounded_text(message, limit)),
+        Reject::Invalidated(message) => Reject::Invalidated(bounded_text(message, limit)),
+        Reject::Resolve(error) => {
+            use ckb_types::core::error::OutPointError;
+            Reject::Resolve(match error {
+                OutPointError::Dead(point) => OutPointError::Dead(compact_packed(&point)),
+                OutPointError::Unknown(point) => OutPointError::Unknown(compact_packed(&point)),
+                OutPointError::OutOfOrder(point) => {
+                    OutPointError::OutOfOrder(compact_packed(&point))
+                }
+                OutPointError::InvalidDepGroup(point) => {
+                    OutPointError::InvalidDepGroup(compact_packed(&point))
+                }
+                OutPointError::InvalidHeader(hash) => {
+                    OutPointError::InvalidHeader(compact_packed(&hash))
+                }
+                OutPointError::OverMaxDepExpansionLimit => OutPointError::OverMaxDepExpansionLimit,
+            })
+        }
+        fixed @ (Reject::LowFeeRate(..)
+        | Reject::ExceededMaximumAncestorsCount
+        | Reject::ExceededTransactionSizeLimit(..)
+        | Reject::Duplicated(_)
+        | Reject::DeclaredWrongCycles(..)
+        | Reject::ExcessiveVerifyTime
+        | Reject::Expiry(_)) => fixed,
+    }
+}

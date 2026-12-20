@@ -491,7 +491,7 @@ fn resolution_shares_one_detached_cell_across_input_and_dependency_roles() {
     store
         .budget
         .limits
-        .resolved_fits(&candidate.with_phase(Phase::Verify(resolved)))
+        .fits_per_job(&candidate.with_phase(Phase::Verify(resolved)))
         .unwrap();
 }
 
@@ -712,7 +712,7 @@ fn expanded_missing_dependencies_fit_the_job_envelope_or_return_capacity_without
             store
                 .budget
                 .limits
-                .resolved_fits(&candidate.with_phase(Phase::Waiting(keys)))
+                .fits_per_job(&candidate.with_phase(Phase::Waiting(keys)))
                 .unwrap();
         } else {
             assert!(matches!(result, Err(Error::Full(_))));

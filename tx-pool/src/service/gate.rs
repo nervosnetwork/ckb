@@ -87,6 +87,7 @@ impl Drop for RequestPermit {
     }
 }
 
+// Preserve the legacy `TrySendError` message wording expected by external callers and tests.
 pub(crate) fn closed_gate_error() -> AnyError {
     OtherError::new("TrySendError channel closed".to_owned()).into()
 }

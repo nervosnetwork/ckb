@@ -251,7 +251,7 @@ fn interleaved_rejections_keep_queued_acceptances_in_order() {
         tx_hash: Byte32::new([byte; 32]),
     };
     // The only acceptance can land at the very end of the production queue.
-    let slots = crate::service::DEFAULT_CHANNEL_SIZE;
+    let slots = crate::authority::service::RELAY_MAILBOX_MAX_ITEMS;
     let (sink, receiver) = production_authority_relay_mailbox(slots, slots).unwrap();
     for index in 1..slots {
         let mut hash = [0u8; 32];

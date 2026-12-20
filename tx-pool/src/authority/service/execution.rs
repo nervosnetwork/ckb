@@ -1,4 +1,4 @@
-//! Worker execution and complete job settlement for the single Pool.
+//! Worker execution and complete job settlement for the single `Pool`.
 
 use super::{membership::Admission, *};
 use crate::verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL};
@@ -152,27 +152,11 @@ impl Pool {
         cpu: &mut Option<ComputePermit>,
         operation: impl FnOnce() -> Result<T, Error> + Send + 'static,
     ) -> Result<Option<T>, Error> {
-        let outcome = match self.compute.run_permitted(operation).await {
-            Ok(outcome) => outcome,
-            Err(Error::Closed) if self.store.is_stopped() => {
-                drop(cpu.take());
-                self.requeue(job).await?;
-                return Ok(None);
-            }
-            Err(Error::Full(reason)) => {
-                drop(cpu.take());
-                if self.store.is_stopped() {
-                    self.requeue(job).await?;
-                } else {
-                    self.reject_capacity(job, reason).await?;
-                }
-                return Ok(None);
-            }
-            Err(error) => {
-                drop(cpu.take());
-                return Err(error);
-            }
-        };
+        let outcome = self
+            .compute
+            .run_permitted(operation)
+            .await
+            .and_then(|outcome| outcome);
         match outcome {
             Ok(value) => Ok(Some(value)),
             Err(Error::Stale) => {
@@ -259,6 +243,57 @@ impl Pool {
         }
     }
 
+    /// Run proactive calibration check, script verification, pressure-triggered
+    /// recalibration, permit release, and settlement for both queued and fused
+    /// verification jobs.
+    async fn verify_and_settle_job(
+        &self,
+        job: &Job,
+        resolved: Arc<super::super::model::Resolved>,
+        snapshot: Option<Arc<ckb_snapshot::Snapshot>>,
+        cpu: ComputePermit,
+        commands: &mut watch::Receiver<ChunkCommand>,
+    ) -> Result<(), Error> {
+        self.maybe_refresh_calibration(PROACTIVE_REFRESH_INTERVAL)
+            .await;
+        let runtime =
+            crate::verification::VerifyRuntime::new(&self.cache, commands, Some(&self.compute));
+        let verified = match snapshot {
+            Some(snapshot) => {
+                jobs::verify_with_snapshot(
+                    #[cfg(any(test, feature = "internal"))]
+                    &self.store,
+                    snapshot,
+                    &job.entry,
+                    Arc::clone(&resolved),
+                    &self.config,
+                    &cpu,
+                    runtime,
+                )
+                .await
+            }
+            None => {
+                jobs::verify_with_compute(
+                    &self.store,
+                    &job.entry,
+                    Arc::clone(&resolved),
+                    &self.config,
+                    &cpu,
+                    runtime,
+                )
+                .await
+            }
+        };
+        if !self.store.is_stopped()
+            && matches!(verified, Err(Error::Rejected(Reject::ExcessiveVerifyTime)))
+        {
+            self.maybe_refresh_calibration(PRESSURE_REFRESH_COOLDOWN)
+                .await;
+        }
+        drop(cpu);
+        self.settle_verification(job, &resolved, verified).await
+    }
+
     /// Fused `Resolve -> Verify -> Accept` fast path for `Verify` workers
     /// whenever `queues.verify` is empty, skipping the intermediate `Phase::Verify`
     /// write lock and queue round-trip.
@@ -289,32 +324,11 @@ impl Pool {
             drop(cpu);
             return self.requeue(job).await;
         }
-        self.maybe_refresh_calibration(PROACTIVE_REFRESH_INTERVAL)
-            .await;
         let permit = cpu
-            .as_ref()
+            .take()
             .ok_or(Error::Fault("missing compute permit for fused verify"))?;
-        let verified = jobs::verify_with_snapshot(
-            #[cfg(any(test, feature = "internal"))]
-            &self.store,
-            snapshot,
-            &job.entry,
-            Arc::clone(&resolved),
-            &self.config,
-            &self.cache,
-            commands,
-            permit,
-            Some(&self.compute),
-        )
-        .await;
-        if !self.store.is_stopped()
-            && matches!(verified, Err(Error::Rejected(Reject::ExcessiveVerifyTime)))
-        {
-            self.maybe_refresh_calibration(PRESSURE_REFRESH_COOLDOWN)
-                .await;
-        }
-        drop(cpu);
-        self.settle_verification(job, &resolved, verified).await
+        self.verify_and_settle_job(job, resolved, Some(snapshot), permit, commands)
+            .await
     }
 
     pub(super) async fn worker(
@@ -379,31 +393,8 @@ impl Pool {
             };
             if let Phase::Verify(resolved) = &job.entry.phase {
                 let resolved = Arc::clone(resolved);
-                self.maybe_refresh_calibration(PROACTIVE_REFRESH_INTERVAL)
-                    .await;
-                let verified = jobs::verify_with_compute(
-                    &self.store,
-                    &job.entry,
-                    Arc::clone(&resolved),
-                    &self.config,
-                    &self.cache,
-                    &mut commands,
-                    &cpu,
-                    Some(&self.compute),
-                )
-                .await;
-                if !self.store.is_stopped()
-                    && matches!(verified, Err(Error::Rejected(Reject::ExcessiveVerifyTime)))
-                {
-                    self.maybe_refresh_calibration(PRESSURE_REFRESH_COOLDOWN)
-                        .await;
-                }
-                drop(cpu);
-                self.settle_verification(&job, &resolved, verified).await?;
-                if self.store.is_stopped() {
-                    job.mark_handled();
-                    return Ok(());
-                }
+                self.verify_and_settle_job(&job, resolved, None, cpu, &mut commands)
+                    .await?;
             } else if primary_stage == WorkStage::Verify && !self.store.has_verify_work() {
                 self.resolve_and_verify_fused(&job, cpu, &mut commands)
                     .await?;

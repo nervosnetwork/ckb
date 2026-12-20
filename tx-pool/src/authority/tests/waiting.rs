@@ -12,9 +12,9 @@ use std::{collections::BTreeSet, sync::Arc};
 fn drain_wakes(store: &Store) -> usize {
     let mut cursor = None;
     for count in 0..100 {
-        let Some(_batch) = waiting::commit_wake(store, &mut cursor).unwrap() else {
+        if !waiting::commit_wake(store, &mut cursor).unwrap() {
             return count;
-        };
+        }
     }
     panic!("wake passes failed to terminate");
 }
@@ -80,7 +80,7 @@ fn accepted_commits_without_relevant_waiters_leave_maintenance_asleep() {
     assert!(changed.as_mut().poll(&mut context).is_pending());
     assert!(template.as_mut().poll(&mut context).is_ready());
     assert!(work.as_mut().poll(&mut context).is_pending());
-    assert!(waiting::commit_wake(&store, &mut None).unwrap().is_none());
+    assert!(!waiting::commit_wake(&store, &mut None).unwrap());
     assert!(Arc::ptr_eq(
         &store.point(&unrelated.hash()).1.unwrap(),
         &unrelated
@@ -150,7 +150,7 @@ fn producer_availability_wakes_every_page_and_does_not_spin_on_a_second_missing_
             .count(),
         70
     );
-    assert!(waiting::commit_wake(&store, &mut None).unwrap().is_none());
+    assert!(!waiting::commit_wake(&store, &mut None).unwrap());
     let mut changed = std::pin::pin!(store.changed.notified());
     assert!(changed.as_mut().poll(&mut context).is_pending());
     accept(&store, second, 1, 1, Status::Pending);
@@ -165,7 +165,7 @@ fn producer_availability_wakes_every_page_and_does_not_spin_on_a_second_missing_
             .count(),
         70
     );
-    assert!(waiting::commit_wake(&store, &mut None).unwrap().is_none());
+    assert!(!waiting::commit_wake(&store, &mut None).unwrap());
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn wake_selection_rotates_after_a_cursor_advance_before_retrying_its_key() {
     assert_eq!(page.key, first_op);
     assert_eq!(cursor, Some(first_op));
 
-    assert!(waiting::commit_wake(&store, &mut cursor).unwrap().is_some());
+    assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
     assert_eq!(cursor, Some(second_op));
     assert!(matches!(
         store.point(&second_waiter.hash()).1.unwrap().phase,
@@ -204,7 +204,7 @@ fn wake_selection_rotates_after_a_cursor_advance_before_retrying_its_key() {
         Phase::Waiting(_)
     ));
     // Wrapping back wakes the first key.
-    assert!(waiting::commit_wake(&store, &mut cursor).unwrap().is_some());
+    assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
     assert_eq!(cursor, Some(first_op));
     assert!(matches!(
         store.point(&first_waiter.hash()).1.unwrap().phase,
@@ -412,7 +412,7 @@ fn wake_cursor_excludes_a_removed_boundary_and_waiters_added_during_its_pass() {
     assert_eq!(first_hashes, expected[..32]);
     let boundary = first_hashes.last().unwrap().clone();
     let mut cursor = None;
-    waiting::commit_wake(&store, &mut cursor).unwrap().unwrap();
+    assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
 
     // Neither deleting the cursor's owner nor adding a later hash may reopen
     // an already consumed prefix or admit a waiter into an older pass.
@@ -427,7 +427,7 @@ fn wake_cursor_excludes_a_removed_boundary_and_waiters_added_during_its_pass() {
         let page = store.wake_page(&mut None).unwrap();
         let page_hashes: Vec<_> = page.entries.iter().map(|e| e.hash()).collect();
         assert_eq!(page_hashes, hashes);
-        waiting::commit_wake(&store, &mut cursor).unwrap().unwrap();
+        assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
     }
     assert!(store.wake_page(&mut None).is_none());
     assert!(matches!(
@@ -631,4 +631,52 @@ fn a_wake_page_limits_total_edges_even_with_few_owners() {
     accept(&store, parent, 1, 1, Status::Pending);
     assert_eq!(store.wake_page(&mut None).unwrap().entries.len(), 1);
     assert_eq!(drain_wakes(&store), 2);
+}
+
+#[test]
+fn waiting_cell_dep_wakes_symmetrically_even_when_pool_spender_exists() {
+    let store = store();
+    let parent = output_tx(7860);
+    let point = OutPoint::new(parent.hash(), 0);
+
+    // `dep_waiter` reads `point` ONLY as a `cell_dep` (not an input).
+    let dep_waiter = entry(
+        &store,
+        spend(7861, &[], std::slice::from_ref(&point)),
+        remote(1, 1),
+    )
+    .with_phase(Phase::Waiting(BTreeSet::from([point.clone()])));
+
+    // `input_waiter` spends `point` as an input (conflicts with `spender`).
+    let input_waiter = entry(
+        &store,
+        spend(7862, std::slice::from_ref(&point), &[]),
+        remote(1, 1),
+    )
+    .with_phase(Phase::Waiting(BTreeSet::from([point.clone()])));
+
+    insert(&store, Arc::clone(&dep_waiter));
+    insert(&store, Arc::clone(&input_waiter));
+
+    // Accept both `parent` AND an active `spender` of `point` before wakes drain.
+    accept(&store, parent, 1, 1, Status::Pending);
+    accept(
+        &store,
+        spend(7863, std::slice::from_ref(&point), &[]),
+        1,
+        1,
+        Status::Pending,
+    );
+    assert!(drain_wakes(&store) > 0);
+
+    // Pure `cell_dep` waiter wakes symmetrically to `Resolve`; input conflict stays `Waiting`.
+    assert!(matches!(
+        store.point(&dep_waiter.hash()).1.unwrap().phase,
+        Phase::Resolve
+    ));
+    assert!(matches!(
+        store.point(&input_waiter.hash()).1.unwrap().phase,
+        Phase::Waiting(_)
+    ));
+    assert!(!store.is_faulted());
 }

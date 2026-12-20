@@ -1,11 +1,9 @@
 //! One immutable causal graph compiled from the captured accepted owners.
 
 use super::{Candidate, PackageAggregate, PackingError};
-use crate::authority::{
-    model::{Error, hash_key},
-    state::{FastHashMap, HashKeyBuildHasher},
-};
+use crate::authority::model::{Error, hash_key};
 use crate::error::Reject;
+use crate::util::fast_hash_map;
 use std::ops::Index;
 
 /// Immutable adjacency with every endpoint in `0..len()`. Construction checks
@@ -193,7 +191,7 @@ impl Graph {
     )]
     pub(super) fn new(candidates: &[Candidate<'_>], max_ancestors: usize) -> Result<Self, Error> {
         let len = candidates.len();
-        let mut positions = FastHashMap::with_capacity_and_hasher(len, HashKeyBuildHasher);
+        let mut positions = fast_hash_map(len);
         let mut edge_count = 0usize;
         for (index, candidate) in candidates.iter().enumerate() {
             if positions

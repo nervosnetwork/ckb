@@ -14,6 +14,7 @@ use ckb_types::{
         cell::{CellMeta, ResolvedTransaction},
     },
     packed::{Byte32, CellDep, CellInput, OutPoint, ProposalShortId},
+    prelude::*,
 };
 use std::collections::{HashSet, VecDeque};
 
@@ -110,11 +111,7 @@ fn retained_replacement_history_survives_age_and_unrelated_chain_until_wake_or_c
             let current = store.point(&replacement.hash()).1.unwrap();
             membership::commit_removal(&store, &current, &configuration, None).unwrap();
             let mut cursor = None;
-            assert!(
-                crate::authority::waiting::commit_wake(&store, &mut cursor)
-                    .unwrap()
-                    .is_some()
-            );
+            assert!(crate::authority::waiting::commit_wake(&store, &mut cursor).unwrap());
             let recovered = store.point(&old).1.unwrap();
             assert_eq!(recovered.source, Source::Recovery);
             assert!(matches!(recovered.phase, Phase::Resolve));
@@ -816,7 +813,6 @@ fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
 #[test]
 fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
     use crate::authority::{budget::Amount, eviction};
-    use std::collections::HashMap;
 
     let scratch = store();
     let candidate = accept(&scratch, output_tx(5112), 100_000, 1, Status::Proposed);
@@ -865,16 +861,17 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
             Status::Gap => [&pending, &hash, &gap],
             Status::Proposed => [&pending, &gap, &hash],
         };
-        let mut expected = HashSet::new();
+        let mut expected = crate::util::FastHashSet::default();
         for victim in order {
             expected.insert(hash_key(victim));
-            let mut removed = HashSet::new();
+            let mut removed = crate::util::FastHashSet::default();
+            let candidate_ancestors = [candidate.hash_bytes()].into_iter().collect();
             eviction::select_victims(
                 &store.state_read(),
                 &candidate,
-                &HashSet::from([candidate.hash_bytes()]),
-                &HashMap::new(),
-                &HashSet::new(),
+                &candidate_ancestors,
+                &crate::util::FastHashMap::default(),
+                &crate::util::FastHashSet::default(),
                 &mut removed,
                 Amount {
                     items: expected.len(),
@@ -1489,18 +1486,8 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                             .status_changes(next.proposals(), tx.state.usage.accepted.items)
                             .map(Iterator::collect);
                         let edits = vec![
-                            OwnerEdit {
-                                hash: old.hash_bytes(),
-                                before: Some(Arc::clone(&old)),
-                                after: None,
-                                ancestors: None,
-                            },
-                            OwnerEdit {
-                                hash: new.hash_bytes(),
-                                before: None,
-                                after: Some(Arc::clone(&new)),
-                                ancestors: None,
-                            },
+                            OwnerEdit::remove(old.hash_bytes(), Arc::clone(&old)),
+                            OwnerEdit::insert(new.hash_bytes(), Arc::clone(&new)),
                         ];
                         tx.commit_edits(edits, Vec::new(), Vec::new(), Class::Trusted)?;
                         tx.apply_lifecycle(Arc::clone(&next), changes.as_deref(), &[]);

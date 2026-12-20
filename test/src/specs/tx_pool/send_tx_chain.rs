@@ -12,7 +12,7 @@ use ckb_types::{
 
 pub struct SendTxChain;
 
-const MAX_ANCESTORS_COUNT: usize = 1000;
+const MAX_CHAIN_COUNT: usize = 100;
 const PROPOSAL_LIMIT: usize = 1500;
 
 impl Spec for SendTxChain {
@@ -20,9 +20,9 @@ impl Spec for SendTxChain {
         let node0 = &nodes[0];
 
         node0.mine_until_out_bootstrap_period();
-        // build txs chain
+        // Build a linear chain exceeding the 100-tx single-mutation removable-family budget.
         let mut txs = vec![node0.new_transaction_spend_tip_cellbase()];
-        while txs.len() < MAX_ANCESTORS_COUNT + 1 {
+        while txs.len() < MAX_CHAIN_COUNT + 1 {
             let parent = txs.last().unwrap();
             let child = parent
                 .as_advanced_builder()
@@ -35,30 +35,29 @@ impl Spec for SendTxChain {
                 .build();
             txs.push(child);
         }
-        assert_eq!(txs.len(), MAX_ANCESTORS_COUNT + 1);
+        assert_eq!(txs.len(), MAX_CHAIN_COUNT + 1);
         // send tx chain
         info!("submit fresh txs chain to node0");
-        for tx in txs[..=MAX_ANCESTORS_COUNT - 1].iter() {
+        for tx in txs[..MAX_CHAIN_COUNT].iter() {
             let ret = node0.rpc_client().send_transaction_result(tx.data().into());
             assert!(ret.is_ok());
         }
-        // The last one will be rejected
+        // The 101st transaction in the chain exceeds the removable-family budget (100).
         let ret = node0
             .rpc_client()
-            .send_transaction_result(txs[MAX_ANCESTORS_COUNT].data().into());
+            .send_transaction_result(txs[MAX_CHAIN_COUNT].data().into());
         assert!(ret.is_err());
+        let err = ret.err().unwrap().to_string();
         assert!(
-            ret.err()
-                .unwrap()
-                .to_string()
-                .contains("Transaction exceeded maximum ancestors count limit")
+            err.contains("PoolIsFull") && err.contains("per-transition limit of 100"),
+            "unexpected rejection: {err}"
         );
 
         node0.mine(3);
 
         // build txs chain
         let mut txs = vec![node0.new_transaction_spend_tip_cellbase()];
-        while txs.len() < MAX_ANCESTORS_COUNT + 1 {
+        while txs.len() < MAX_CHAIN_COUNT + 1 {
             let parent = txs.last().unwrap();
             let child = parent
                 .as_advanced_builder()
@@ -71,7 +70,7 @@ impl Spec for SendTxChain {
                 .build();
             txs.push(child);
         }
-        assert_eq!(txs.len(), MAX_ANCESTORS_COUNT + 1);
+        assert_eq!(txs.len(), MAX_CHAIN_COUNT + 1);
 
         for chunk in txs.chunks(PROPOSAL_LIMIT) {
             let template = node0.new_block(None, None, None);
@@ -86,7 +85,7 @@ impl Spec for SendTxChain {
 
         info!("submit proposed txs chain to node0");
         // send tx chain
-        for tx in txs[..MAX_ANCESTORS_COUNT].iter() {
+        for tx in txs[..MAX_CHAIN_COUNT].iter() {
             let ret = node0.rpc_client().send_transaction_result(tx.data().into());
             assert!(ret.is_ok());
         }
@@ -94,17 +93,15 @@ impl Spec for SendTxChain {
             .rpc_client()
             .send_transaction_result(txs.last().unwrap().data().into());
         assert!(ret.is_err());
+        let err = ret.err().unwrap().to_string();
         assert!(
-            ret.err()
-                .unwrap()
-                .to_string()
-                .contains("Transaction exceeded maximum ancestors count limit")
+            err.contains("PoolIsFull") && err.contains("per-transition limit of 100"),
+            "unexpected rejection: {err}"
         );
     }
 
     fn modify_app_config(&self, config: &mut ckb_app_config::CKBAppConfig) {
         config.tx_pool.min_fee_rate = FeeRate::from_u64(0);
-        config.tx_pool.max_ancestors_count = MAX_ANCESTORS_COUNT;
     }
 }
 

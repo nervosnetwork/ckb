@@ -1,8 +1,9 @@
 //! Runtime resources, shared commit helpers and generation coordination.
-//! Worker execution and submission implementations share this single Pool.
+//! Worker execution, submission, read queries, and persistence share this single `Pool`.
+
 pub(crate) use super::model::Error;
 pub(crate) use super::notice::{Batch, Endpoints};
-pub(crate) use super::relay::{AuthorityRelaySink as RelaySink, RelayDrain};
+pub(crate) use super::relay::{RelayDrain, RelaySink};
 #[cfg(feature = "internal")]
 pub use super::store::VerifyObserverHook;
 use super::{
@@ -12,11 +13,10 @@ use super::{
     membership,
     model::{Entry, FullReason, Phase, Premises, Source},
     notice::{Class, Effect},
-    packing::Selection,
     query,
     queue::{WorkSelection, WorkStage},
     relay::production_authority_relay_mailbox,
-    store::{Captured, Store},
+    store::Store,
     template::Driver,
     waiting,
 };
@@ -24,7 +24,6 @@ use crate::{
     block_assembler::{BlockAssembler, BoundedCandidateUncle},
     component::recent_reject::RecentReject,
     error::Reject,
-    persisted::{PersistenceSnapshot, PreparedReplay, write_snapshot},
     service::{
         BoundedTransaction, ChainControl, ChainReorgArgs, LocalRemovalCompetingProgress, Request,
         TxVerificationResult, respond,
@@ -34,19 +33,13 @@ use crate::{
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_async_runtime::Handle;
-use ckb_error::AnyError;
 use ckb_fee_estimator::FeeEstimator;
 use ckb_network::PeerIndex;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
-use ckb_store::ChainStore;
 use ckb_types::{
-    core::{
-        Cycle, EstimateMode, TransactionView,
-        error::OutPointError,
-        tx_pool::{EntryCompleted, TransactionWithStatus, TxStatus},
-    },
-    packed::{Byte32, ProposalShortId},
+    core::{Cycle, TransactionView, error::OutPointError, tx_pool::EntryCompleted},
+    packed::Byte32,
 };
 use ckb_util::parking_lot::Mutex;
 use ckb_verification::cache::TxVerificationCache;
@@ -55,7 +48,6 @@ pub(crate) use compute::{ComputePool, LocalStep, LocalTask, PushErrorKind};
 #[cfg(feature = "internal")]
 use std::collections::BTreeSet;
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -68,11 +60,22 @@ use tokio_util::sync::CancellationToken;
 
 mod compute;
 mod execution;
+mod persistence;
+mod reads;
 mod submission;
 
 #[cfg(test)]
 #[path = "tests/execution.rs"]
 mod tests;
+
+/// Bounded relay notification mailbox capacity between the publisher and relayer.
+pub(in crate::authority) const RELAY_MAILBOX_MAX_ITEMS: usize = 512;
+/// Maximum concurrent heavy pool-scan reads (all-IDs, entry-info, input-snapshot, fee estimation).
+const MAX_CONCURRENT_HEAVY_READS: usize = 2;
+/// Milliseconds per hour for transaction expiry calculations.
+const MILLIS_PER_HOUR: u64 = 3_600_000;
+/// Maximum expired entries retired per one-second maintenance tick.
+const EXPIRY_PAGE_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PauseScope {
@@ -305,7 +308,7 @@ impl Pool {
         let (verification, commands, local_commands) =
             VerificationControl::channel(ChunkCommand::Resume);
         let (relay, receiver) = production_authority_relay_mailbox(
-            crate::service::DEFAULT_CHANNEL_SIZE,
+            RELAY_MAILBOX_MAX_ITEMS,
             store.budget.limits.per_job.edges,
         )
         .map_err(|_| Error::Full("relay mailbox configuration".into()))?;
@@ -333,7 +336,7 @@ impl Pool {
                 local_headroom_cpu: (plan.local_headroom > 0)
                     .then(|| Arc::new(Semaphore::new(plan.local_headroom))),
                 compute,
-                reads: Semaphore::new(2),
+                reads: Semaphore::new(MAX_CONCURRENT_HEAVY_READS),
                 input_snapshots: query::InputSnapshotCache::default(),
                 template,
                 recent,
@@ -394,78 +397,6 @@ impl Pool {
     #[cfg(test)]
     pub(crate) fn lock_state_write_for_test(&self) -> impl Drop + '_ {
         self.store.state_write()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn assert_state_invariants_for_test(&self) {
-        use super::eviction::EvictionKey;
-        use super::model::Status;
-        let state = self.store.state_read();
-        assert_eq!(
-            state.owners.len(),
-            state.proposals.len(),
-            "owners and proposals index cardinality must match"
-        );
-        let accepted_entries: Vec<&Arc<Entry>> = state
-            .owners
-            .values()
-            .filter(|entry| entry.accepted().is_some())
-            .collect();
-        assert_eq!(
-            state.usage.accepted.items,
-            accepted_entries.len(),
-            "accepted usage item count must match accepted owners"
-        );
-        assert_eq!(
-            state.eviction_bounds.len(),
-            accepted_entries.len(),
-            "eviction_bounds must track every accepted owner"
-        );
-        let mut expected_gap = 0usize;
-        let mut expected_proposed = 0usize;
-        for entry in &accepted_entries {
-            let accepted = entry.accepted().unwrap();
-            let bound = EvictionKey::new(accepted, entry.arrival, entry.hash_bytes());
-            assert!(
-                state.eviction_bounds.contains(&bound),
-                "eviction_bounds missing accepted owner"
-            );
-            let status = accepted.status(&state.snapshot);
-            expected_gap += usize::from(status == Status::Gap);
-            expected_proposed += usize::from(status == Status::Proposed);
-        }
-        assert_eq!(state.gap_count, expected_gap, "gap_count mismatch");
-        assert_eq!(
-            state.proposed_count, expected_proposed,
-            "proposed_count mismatch"
-        );
-        let recomputed = membership::aggregates(
-            accepted_entries.into_iter(),
-            self.config.max_ancestors_count,
-        )
-        .expect("accepted graph must be acyclic and within ancestor limit");
-        for (hash, totals) in &recomputed {
-            let live = state
-                .descendant_aggregate(hash)
-                .expect("live descendant aggregate exists");
-            assert_eq!(
-                live, totals.descendants,
-                "incremental descendant aggregate diverged from exact recomputation"
-            );
-            assert_eq!(
-                state.descendants.contains_key(hash),
-                totals.descendants.count > 1,
-                "leaves must be omitted from descendants map"
-            );
-        }
-        assert_eq!(
-            state.descendants.len(),
-            recomputed
-                .values()
-                .filter(|t| t.descendants.count > 1)
-                .count(),
-            "descendants map must contain no stale entries"
-        );
     }
 
     pub(crate) fn open(&self) -> Result<(), Error> {
@@ -579,6 +510,9 @@ impl Pool {
         self.compute_with(&self.local_commands).await
     }
 
+    /// Non-blocking compute/memory acquisition for read-only `test_accept`
+    /// previews. Deliberately draws only from `self.cpu` (never from
+    /// `local_headroom_cpu`, which is reserved for committed local RPCs).
     fn try_direct_capacity(&self) -> Result<(ComputePermit, ActivePermit), Error> {
         self.open()?;
         let cpu = Arc::clone(&self.cpu)
@@ -590,6 +524,8 @@ impl Pool {
         Ok((cpu, memory))
     }
 
+    /// Non-blocking compute/memory acquisition for committed local fast-path
+    /// RPCs; may draw from `local_headroom_cpu` when `self.cpu` is saturated.
     fn try_fast_direct_capacity(&self) -> Result<(ComputePermit, ActivePermit), FastCapacityError> {
         self.open().map_err(FastCapacityError::Other)?;
         match self.channel_ready(&self.local_commands) {
@@ -774,6 +710,56 @@ impl Pool {
         }
     }
 
+    async fn expire_and_publish_metrics(&self) -> Result<(), Error> {
+        self.store.publish_entry_metrics();
+        self.store.publish_budget_metrics();
+        self.store.outbox.publish_metrics();
+        let age = u64::from(self.config.expiry_hours)
+            .checked_mul(MILLIS_PER_HOUR)
+            .ok_or(Error::Fault("expiry configuration"))?;
+        let before = ckb_systemtime::unix_time_as_millis().saturating_sub(age);
+        for entry in self.store.expired(Instant::now(), before, EXPIRY_PAGE_SIZE) {
+            let result = self
+                .commit_attempt(|| {
+                    if let Some(value) = entry.accepted() {
+                        membership::commit_removal(
+                            &self.store,
+                            &entry,
+                            &self.config,
+                            Some(Reject::Expiry(value.timestamp)),
+                        )
+                    } else {
+                        let hash = entry.hash_bytes();
+                        let (_, batch) = self.store.commit_with(|tx| {
+                            if !tx
+                                .state
+                                .owner(&hash)
+                                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                            {
+                                return Err(Error::Stale);
+                            }
+                            tx.commit_single(
+                                hash,
+                                Some(Arc::clone(&entry)),
+                                None,
+                                vec![Effect::relay(TxVerificationResult::Reject {
+                                    tx_hash: entry.hash(),
+                                })],
+                                Class::Remote,
+                            )
+                        })?;
+                        Ok(batch)
+                    }
+                })
+                .await;
+            match result {
+                Ok(_) | Err(Error::Stale) | Err(Error::Full(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     async fn maintain(self: Arc<Self>) -> Result<(), Error> {
         let mut expiry = tokio::time::interval(Duration::from_secs(1));
         expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -789,8 +775,8 @@ impl Pool {
                 return Ok(());
             }
             let wake_result = match waiting::commit_wake(&self.store, &mut wake_cursor) {
-                Ok(Some(_)) | Err(Error::Stale) => Ok(true),
-                Ok(None) => Ok(false),
+                Ok(progressed) => Ok(progressed),
+                Err(Error::Stale) => Ok(true),
                 Err(Error::Full(reason)) => Err(reason),
                 Err(error) => return Err(error),
             };
@@ -798,50 +784,7 @@ impl Pool {
                 biased;
                 _ = self.stopped.cancelled() => return Ok(()),
                 _ = expiry.tick() => {
-                    self.store.publish_entry_metrics();
-                    self.store.publish_budget_metrics();
-                    self.store.outbox.publish_metrics();
-                    let age = u64::from(self.config.expiry_hours)
-                        .checked_mul(3_600_000)
-                        .ok_or(Error::Fault("expiry configuration"))?;
-                    let before = ckb_systemtime::unix_time_as_millis().saturating_sub(age);
-                    for entry in self.store.expired(Instant::now(), before, 32) {
-                        let result = self.commit_attempt(|| {
-                            if let Some(value) = entry.accepted() {
-                                membership::commit_removal(
-                                    &self.store,
-                                    &entry,
-                                    &self.config,
-                                    Some(Reject::Expiry(value.timestamp)),
-                                )
-                            } else {
-                                let hash = entry.hash_bytes();
-                                let (_, batch) = self.store.commit_with(|tx| {
-                                    if !tx
-                                        .state
-                                        .owner(&hash)
-                                        .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                                    {
-                                        return Err(Error::Stale);
-                                    }
-                                    tx.commit_single(
-                                        hash,
-                                        Some(Arc::clone(&entry)),
-                                        None,
-                                        vec![Effect::relay(TxVerificationResult::Reject {
-                                            tx_hash: entry.hash(),
-                                        })],
-                                        Class::Remote,
-                                    )
-                                })?;
-                                Ok(batch)
-                            }
-                        }).await;
-                        match result {
-                            Ok(_) | Err(Error::Stale) | Err(Error::Full(_)) => {},
-                            Err(error) => return Err(error),
-                        }
-                    }
+                    self.expire_and_publish_metrics().await?;
                     tokio::task::yield_now().await;
                 },
                 _ = tokio::task::yield_now(), if wake_result == Ok(true) => {},
@@ -850,388 +793,4 @@ impl Pool {
             }
         }
     }
-
-    async fn read_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Error> {
-        let _permit = tokio::select! {
-            permit = self.reads.acquire() => permit.map_err(|_| Error::Closed)?,
-            _ = self.stopped.cancelled() => return Err(Error::Closed)
-        };
-        self.open()?;
-        Ok(_permit)
-    }
-
-    #[cfg(any(test, feature = "internal"))]
-    async fn read<T>(&self, query: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-        let _permit = self.read_permit().await?;
-        block_offload(query)
-    }
-
-    /// Run a bounded read query inline when a read slot is immediately free,
-    /// falling back to waiting on `self.reads` without duplicating sync/async paths.
-    fn read_blocking<T>(
-        &self,
-        handle: &Handle,
-        query: impl FnOnce() -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let _permit = match self.reads.try_acquire() {
-            Ok(permit) => {
-                self.open()?;
-                permit
-            }
-            Err(_) => block_offload(|| handle.block_on(self.read_permit()))?,
-        };
-        block_offload(query)
-    }
-
-    pub(crate) fn pool_info_sync(&self) -> Result<ckb_types::core::tx_pool::TxPoolInfo, Error> {
-        self.open()?;
-        query::summary(&self.store, &self.config)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn pool_info(&self) -> Result<ckb_types::core::tx_pool::TxPoolInfo, Error> {
-        self.read(|| query::summary(&self.store, &self.config))
-            .await
-    }
-
-    pub(crate) fn pool_ids_blocking(
-        &self,
-        handle: &Handle,
-    ) -> Result<ckb_types::core::tx_pool::TxPoolIds, Error> {
-        self.read_blocking(handle, || Ok(query::ids(&self.store)))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn pool_ids(&self) -> Result<ckb_types::core::tx_pool::TxPoolIds, Error> {
-        self.read(|| Ok(query::ids(&self.store))).await
-    }
-
-    pub(crate) fn input_snapshot_blocking(
-        &self,
-        handle: &Handle,
-    ) -> Result<crate::TxPoolInputSnapshot, Error> {
-        self.read_blocking(handle, || self.input_snapshots.capture(&self.store))
-    }
-
-    pub(crate) fn entry_info_blocking(
-        &self,
-        handle: &Handle,
-    ) -> Result<ckb_types::core::tx_pool::TxPoolEntryInfo, Error> {
-        self.read_blocking(handle, || query::entry_info(&self.store, &self.config))
-    }
-
-    pub(crate) fn detail_blocking(
-        &self,
-        handle: &Handle,
-        hash: &Byte32,
-    ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
-        self.read_blocking(handle, || query::detail(&self.store, hash, &self.config))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn detail(
-        &self,
-        hash: &Byte32,
-    ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
-        self.read(|| query::detail(&self.store, hash, &self.config))
-            .await
-    }
-
-    pub(crate) fn live_cell(
-        &self,
-        point: &ckb_types::packed::OutPoint,
-        with_data: bool,
-    ) -> Result<ckb_types::core::cell::CellStatus, AnyError> {
-        self.open()?;
-        Ok(block_offload(|| {
-            query::live_cell(&self.store, point, with_data)
-        }))
-    }
-
-    pub(crate) fn fresh_proposals(
-        &self,
-        ids: Vec<ProposalShortId>,
-    ) -> Result<Vec<ProposalShortId>, Error> {
-        self.open()?;
-        Ok(self.store.filter_fresh_proposals(ids))
-    }
-
-    pub(crate) fn compact_transactions(
-        &self,
-        ids: &[ProposalShortId],
-    ) -> Result<std::collections::HashMap<ProposalShortId, TransactionView>, Error> {
-        self.open()?;
-        Ok(block_offload(|| {
-            query::compact_transactions(&self.store, ids)
-        }))
-    }
-
-    pub(crate) fn accepted_with_cycles(
-        &self,
-        ids: &[Byte32],
-    ) -> Result<query::AcceptedTransactionsWithCycles, Error> {
-        self.open()?;
-        Ok(query::accepted_with_cycles(&self.store, ids))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_template_response_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        if let Some(template) = &self.template {
-            template.set_build_response_hook(hook);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn current_block_template(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<ckb_jsonrpc_types::BlockTemplate>, Error> {
-        self.template
-            .as_ref()
-            .ok_or(Error::Full("block assembler disabled".into()))?
-            .current(deadline)
-    }
-
-    pub(crate) async fn block_template(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<ckb_jsonrpc_types::BlockTemplate, Error> {
-        self.template
-            .as_ref()
-            .ok_or(Error::Full("block assembler disabled".into()))?
-            .read(deadline)
-            .await
-    }
-
-    pub(crate) fn uncle(&self, uncle: BoundedCandidateUncle) {
-        if let Some(template) = &self.template {
-            template.uncle(uncle);
-        }
-    }
-
-    fn recent_reject(&self, hash: &Byte32) -> Result<Option<String>, AnyError> {
-        if let Some(reject) = self.store.outbox.pending_reject(hash) {
-            return Ok(Some(reject));
-        }
-        self.recent
-            .as_ref()
-            .map(|recent| recent.get(hash))
-            .transpose()
-            .map(Option::flatten)
-    }
-
-    pub(crate) fn transaction_status(
-        &self,
-        hash: &Byte32,
-    ) -> Result<(TxStatus, Option<Cycle>), AnyError> {
-        self.open()?;
-        if let Some(result) = query::transaction_status(&self.store, hash) {
-            return Ok(result);
-        }
-        Ok(self
-            .recent_reject(hash)?
-            .map_or((TxStatus::Unknown, None), |reason| {
-                (TxStatus::Rejected(reason), None)
-            }))
-    }
-
-    fn finish_transaction_lookup(
-        &self,
-        hash: &Byte32,
-        found: Option<TransactionWithStatus>,
-    ) -> Result<TransactionWithStatus, AnyError> {
-        if let Some(result) = found {
-            return Ok(result);
-        }
-        Ok(self.recent_reject(hash)?.map_or_else(
-            TransactionWithStatus::with_unknown,
-            TransactionWithStatus::with_rejected,
-        ))
-    }
-
-    pub(crate) fn transaction_blocking(
-        &self,
-        handle: &Handle,
-        hash: &Byte32,
-    ) -> Result<TransactionWithStatus, AnyError> {
-        let found = self.read_blocking(handle, || {
-            query::transaction(&self.store, hash, &self.config)
-        })?;
-        self.finish_transaction_lookup(hash, found)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn transaction(
-        &self,
-        hash: &Byte32,
-    ) -> Result<TransactionWithStatus, AnyError> {
-        let found = {
-            let _permit = self.read_permit().await?;
-            query::transaction(&self.store, hash, &self.config)?
-        };
-        self.finish_transaction_lookup(hash, found)
-    }
-
-    pub(crate) fn recent_count(&self) -> Option<u64> {
-        self.recent
-            .as_ref()
-            .map(|recent| recent.get_estimate_total_keys_num())
-    }
-
-    pub(crate) fn estimate_fee_blocking(
-        &self,
-        handle: &Handle,
-        mode: EstimateMode,
-        fallback: bool,
-    ) -> Result<ckb_types::core::FeeRate, AnyError> {
-        let estimated = self.read_blocking(handle, || {
-            Ok(self
-                .estimator
-                .estimate_fee_rate_with_samples(mode, || query::fee_samples(&self.store)))
-        })?;
-        match estimated {
-            Ok(rate) => Ok(rate),
-            Err(error) if !fallback => Err(error.into()),
-            Err(_) => {
-                let target = FeeEstimator::target_blocks_for_estimate_mode(mode);
-                Ok(self.read_blocking(handle, || {
-                    query::estimate_fee(&self.store, &self.config, target)
-                })?)
-            }
-        }
-    }
-
-    pub(crate) async fn save(&self) -> Result<(), AnyError> {
-        let save_guard = Arc::clone(&self.save_gate).lock_owned().await;
-        if self.store.is_faulted() {
-            return Err(Error::Fault("persistence generation").into());
-        }
-        let captured = block_offload(|| self.store.capture_all());
-        if self.store.is_faulted() {
-            return Err(Error::Fault("persistence generation").into());
-        }
-        let base = self.config.persisted_data.clone();
-        let max_ancestors = self.config.max_ancestors_count;
-        tokio::task::spawn_blocking(move || {
-            let _save_guard = save_guard;
-            let saved = persistence_snapshot(captured, max_ancestors)?;
-            write_snapshot(&base, saved)
-        })
-        .await??;
-        Ok(())
-    }
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Loaded and rejected counts partition the bounded input vector."
-    )]
-    pub(crate) async fn replay(
-        &self,
-        transactions: PreparedReplay,
-    ) -> Result<(usize, usize), AnyError> {
-        let mut loaded = 0;
-        let mut rejected = 0;
-        for transaction in transactions {
-            let transaction = match BoundedTransaction::try_new(transaction) {
-                Ok(transaction) => transaction,
-                Err(_) => {
-                    rejected += 1;
-                    continue;
-                }
-            };
-            match self.submit_local(transaction).await? {
-                Ok(_) => loaded += 1,
-                Err(_) => rejected += 1,
-            }
-        }
-        Ok((loaded, rejected))
-    }
-
-    #[cfg(feature = "internal")]
-    pub(crate) async fn package_transactions(
-        &self,
-        bytes: Option<u64>,
-    ) -> Result<Vec<crate::TxEntry>, Error> {
-        self.read(|| {
-            let Captured {
-                snapshot, owners, ..
-            } = self.store.capture_accepted();
-            let selection = Selection::new(&owners, &snapshot, self.config.max_ancestors_count)?;
-            selection
-                .for_block()
-                .map_err(Error::from)?
-                .pack_transactions(super::packing::TemplatePackingLimits::new(
-                    bytes.unwrap_or_else(|| snapshot.consensus().max_block_bytes()) as usize,
-                    snapshot.consensus().max_block_cycles(),
-                ))
-                .map_err(Error::from)
-        })
-        .await
-    }
-}
-
-/// Both partitions come from one cut. Drop the owners and chain snapshot
-/// before writing the file. The live pool keeps its history across reorgs.
-fn persistence_snapshot(
-    captured: Captured,
-    max_ancestors: usize,
-) -> Result<PersistenceSnapshot, Error> {
-    let Captured {
-        owners, snapshot, ..
-    } = captured;
-    let accepted = Selection::new(&owners, &snapshot, max_ancestors)?.replay_transactions()?;
-    let recovery = recovery_transactions(owners, &snapshot);
-    Ok(PersistenceSnapshot { accepted, recovery })
-}
-
-/// A confirmed spend invalidates optional history and anything that needs
-/// its unavailable outputs. Active recovery is always replayed.
-fn recovery_transactions(mut owners: Vec<Arc<Entry>>, snapshot: &Snapshot) -> Vec<TransactionView> {
-    owners.retain(|entry| entry.source == Source::Recovery && entry.accepted().is_none());
-
-    // Raw transaction order cannot express expanded dep-group members.
-    // Index their consumers alongside direct inputs and dependencies.
-    let history = owners.iter().filter_map(|entry| match &entry.phase {
-        Phase::Replaced(triggers) => Some((entry.transaction.as_ref(), triggers.keys())),
-        _ => None,
-    });
-    let mut dependents: HashMap<_, Vec<_>> = history
-        .clone()
-        .map(|(tx, _)| (tx.hash_ref(), Vec::new()))
-        .collect();
-    let mut lost = Vec::new();
-    for (tx, keys) in history {
-        let declared = tx
-            .input_pts_iter()
-            .chain(tx.cell_deps_iter().map(|dep| dep.out_point()))
-            .filter(|point| !keys.contains(point));
-        for point in keys.iter().cloned().chain(declared) {
-            if snapshot.have_cell(&point) {
-                continue;
-            }
-            let producer = point.tx_hash();
-            if snapshot.transaction_exists(&producer) {
-                lost.push(tx.hash_ref());
-                break;
-            }
-            // An unknown producer may still arrive after restart.
-            if let Some(children) = dependents.get_mut(&producer) {
-                children.push(tx.hash_ref());
-            }
-        }
-    }
-
-    // Removing each producer once also bounds propagation through shared descendants.
-    while let Some(hash) = lost.pop() {
-        if let Some(children) = dependents.remove(hash) {
-            lost.extend(children);
-        }
-    }
-    owners
-        .iter()
-        .filter(|entry| {
-            entry.preaccepted() || dependents.contains_key(entry.transaction.hash_ref())
-        })
-        .map(|entry| entry.transaction.as_ref().clone())
-        .collect()
 }

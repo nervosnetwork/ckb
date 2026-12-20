@@ -132,7 +132,7 @@ async fn stopping_joins_a_request_waiting_for_verification_resume() {
             .await
     });
     within(async {
-        while controller.gate.ordinary_available() == crate::service::DEFAULT_CHANNEL_SIZE {
+        while controller.gate.ordinary_available() == crate::service::ORDINARY_REQUEST_CAPACITY {
             tokio::task::yield_now().await;
         }
     })
@@ -338,7 +338,7 @@ async fn chain_failure_during_builder_replay_releases_request_and_preserves_pers
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopped_mid_batch() {
     use crate::authority::service::Error;
-    use crate::service::DEFAULT_CHANNEL_SIZE;
+    use crate::service::ORDINARY_REQUEST_CAPACITY;
     use std::collections::BTreeSet;
 
     let make_batch = |base: u32, count: u32| -> Vec<(ckb_types::core::TransactionView, u64)> {
@@ -378,7 +378,7 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
             .expect("batch is admitted");
 
         within(async {
-            while controller.gate.ordinary_available() != DEFAULT_CHANNEL_SIZE {
+            while controller.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY {
                 tokio::task::yield_now().await;
             }
         })
@@ -411,7 +411,7 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
         drop(dropped_response);
 
         within(async {
-            while controller.gate.ordinary_available() != DEFAULT_CHANNEL_SIZE {
+            while controller.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY {
                 tokio::task::yield_now().await;
             }
         })
@@ -489,7 +489,7 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn startup_replay_callback_reads_succeed_while_external_read_slots_are_saturated() {
     use crate::authority::tests::common::{chain_store, funded_parent, funded_tx};
-    use crate::service::READ_CHANNEL_SIZE;
+    use crate::service::READ_REQUEST_CAPACITY;
     use ckb_store::attach_block_cell;
     use ckb_test_chain_utils::always_success_consensus;
     use ckb_types::packed::OutPoint;
@@ -561,8 +561,8 @@ async fn startup_replay_callback_reads_succeed_while_external_read_slots_are_sat
     }));
 
     // Saturate all external read slots with pre-start queries awaiting readiness.
-    let mut external_readers = Vec::with_capacity(READ_CHANNEL_SIZE);
-    for _ in 0..READ_CHANNEL_SIZE {
+    let mut external_readers = Vec::with_capacity(READ_REQUEST_CAPACITY);
+    for _ in 0..READ_REQUEST_CAPACITY {
         let client = controller.clone();
         external_readers.push(tokio::task::spawn_blocking(move || {
             client.get_tx_pool_info()
@@ -578,7 +578,7 @@ async fn startup_replay_callback_reads_succeed_while_external_read_slots_are_sat
     // An additional external pre-start read must fail fast (bounded waiting).
     let overflow_err = controller
         .get_tx_pool_info()
-        .expect_err("external pre-start reads stay bounded by READ_CHANNEL_SIZE");
+        .expect_err("external pre-start reads stay bounded by READ_REQUEST_CAPACITY");
     assert!(
         overflow_err.to_string().contains("no available capacity"),
         "{overflow_err}"
@@ -608,7 +608,7 @@ async fn startup_replay_callback_reads_succeed_while_external_read_slots_are_sat
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hot_block_template_respects_ordinary_capacity_drain_deadline_and_callback_isolation() {
     use crate::authority::tests::common::{template_config, template_snapshot_with_child};
-    use crate::service::{DEFAULT_CHANNEL_SIZE, READ_CHANNEL_SIZE};
+    use crate::service::{ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY};
 
     let directory = tempfile::tempdir().unwrap();
     let handle = Handle::new(tokio::runtime::Handle::current(), None);
@@ -642,7 +642,7 @@ async fn hot_block_template_respects_ordinary_capacity_drain_deadline_and_callba
     .unwrap();
 
     // 1. Saturate ordinary admission slots: hot template hit must be rejected.
-    let mut ordinary_permits = Vec::with_capacity(DEFAULT_CHANNEL_SIZE);
+    let mut ordinary_permits = Vec::with_capacity(ORDINARY_REQUEST_CAPACITY);
     while let Some(permit) = controller.gate.try_reserve_ordinary() {
         ordinary_permits.push(permit);
     }
@@ -657,7 +657,7 @@ async fn hot_block_template_respects_ordinary_capacity_drain_deadline_and_callba
 
     // 2. Even with both ordinary and external read lanes saturated, a nested
     //    callback retains its template read capability.
-    let mut read_permits = Vec::with_capacity(READ_CHANNEL_SIZE);
+    let mut read_permits = Vec::with_capacity(READ_REQUEST_CAPACITY);
     while let Some(permit) = controller.gate.try_reserve_read() {
         read_permits.push(permit);
     }
@@ -687,7 +687,7 @@ async fn hot_block_template_respects_ordinary_capacity_drain_deadline_and_callba
     assert_eq!(controller.gate.inflight(), 1);
     assert_eq!(
         controller.gate.ordinary_available(),
-        DEFAULT_CHANNEL_SIZE - 1
+        ORDINARY_REQUEST_CAPACITY - 1
     );
     drop(write_lock);
     within(hot_call).await.unwrap().unwrap().unwrap();
@@ -738,7 +738,7 @@ async fn hot_block_template_respects_ordinary_capacity_drain_deadline_and_callba
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hot_template_response_construction_enforces_deadline_and_reclaims_permit() {
     use crate::authority::tests::common::{chain_store, funded_tx, template_config};
-    use crate::service::{DEFAULT_CHANNEL_SIZE, READ_CHANNEL_SIZE};
+    use crate::service::{ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY};
     use ckb_chain_spec::consensus::ConsensusBuilder;
     use ckb_proposal_table::ProposalView;
     use ckb_test_chain_utils::{always_success_cell, always_success_consensus};
@@ -888,7 +888,7 @@ async fn hot_template_response_construction_enforces_deadline_and_reclaims_permi
     assert_eq!(controller.gate.inflight(), 1);
     assert_eq!(
         controller.gate.ordinary_available(),
-        DEFAULT_CHANNEL_SIZE - 1
+        ORDINARY_REQUEST_CAPACITY - 1
     );
 
     // 2. BEFORE releasing response construction, the caller must independently
@@ -912,15 +912,15 @@ async fn hot_template_response_construction_enforces_deadline_and_reclaims_permi
     );
     assert_eq!(
         controller.gate.ordinary_available(),
-        DEFAULT_CHANNEL_SIZE - 1,
+        ORDINARY_REQUEST_CAPACITY - 1,
         "executor must retain ordinary admission permit until late construction finishes"
     );
-    let mut ordinary_permits = Vec::with_capacity(DEFAULT_CHANNEL_SIZE - 1);
+    let mut ordinary_permits = Vec::with_capacity(ORDINARY_REQUEST_CAPACITY - 1);
     while let Some(permit) = controller.gate.try_reserve_ordinary() {
         ordinary_permits.push(permit);
     }
-    assert_eq!(ordinary_permits.len(), DEFAULT_CHANNEL_SIZE - 1);
-    let mut read_permits = Vec::with_capacity(READ_CHANNEL_SIZE);
+    assert_eq!(ordinary_permits.len(), ORDINARY_REQUEST_CAPACITY - 1);
+    let mut read_permits = Vec::with_capacity(READ_REQUEST_CAPACITY);
     while let Some(permit) = controller.gate.try_reserve_read() {
         read_permits.push(permit);
     }
@@ -953,7 +953,10 @@ async fn hot_template_response_construction_enforces_deadline_and_reclaims_permi
     })
     .await;
     assert_eq!(controller.gate.inflight(), 0);
-    assert_eq!(controller.gate.ordinary_available(), DEFAULT_CHANNEL_SIZE);
+    assert_eq!(
+        controller.gate.ordinary_available(),
+        ORDINARY_REQUEST_CAPACITY
+    );
     assert!(!pool.is_faulted());
 
     // 5. With sufficient budget, the exact same 1,500-tx hot template returns

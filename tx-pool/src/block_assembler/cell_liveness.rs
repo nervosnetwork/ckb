@@ -1,17 +1,19 @@
-//! Per-tip memoization of chain-cell liveness for block-template building,
-//! see [`CellLivenessMemo`]. Split out of `block_assembler/mod.rs`.
+//! Per-tip memoization of chain-cell liveness for block-template building;
+//! see [`CellLivenessMemo`].
 
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::cell::{CellChecker, TransactionsChecker},
     packed::{Byte32, OutPoint},
-    prelude::Entity,
 };
 use ckb_util::Mutex;
 use lru::LruCache;
 use std::collections::hash_map::RandomState;
 
 use crate::util::compact_packed;
+
+/// Default block-byte budget (1 MiB) for standalone `CellLivenessMemo::default()`.
+const DEFAULT_MEMO_BLOCK_BYTES: usize = 1 << 20;
 
 /// Per-tip memo of chain-cell liveness results, shared across block-template
 /// updates.
@@ -35,10 +37,9 @@ pub(crate) struct CellLivenessMemo {
 
 impl CellLivenessMemo {
     pub(crate) fn for_block_bytes(max_block_bytes: usize) -> Self {
-        let packed_out_point_bytes = OutPoint::default().as_slice().len().max(1);
         // Set the bound without eagerly reserving a maximum-sized hash table.
         let mut inner = LruCache::with_hasher(0, RandomState::new());
-        inner.resize(max_block_bytes.div_ceil(packed_out_point_bytes).max(1));
+        inner.resize(max_block_bytes.div_ceil(OutPoint::TOTAL_SIZE).max(1));
         Self {
             tip_hash: None,
             inner,
@@ -68,7 +69,7 @@ impl Default for CellLivenessMemo {
     fn default() -> Self {
         // Tests and standalone helpers get a useful bounded memo. Production
         // constructs it from the active consensus block-byte limit.
-        Self::for_block_bytes(1 << 20)
+        Self::for_block_bytes(DEFAULT_MEMO_BLOCK_BYTES)
     }
 }
 

@@ -38,9 +38,16 @@ fn db_available(snapshot: &Snapshot, point: &OutPoint) -> bool {
 }
 
 /// None requires a snapshot lookup, which must happen after dropping the guard.
-fn pool_available(state: &AuthorityState, point: &OutPoint) -> Option<bool> {
+///
+/// Only inputs require exclusive use; pure `cell_dep` / expanded `dep_group`
+/// references follow CKB's symmetric read-before-spend rule for both `Waiting`
+/// and `Replaced`.
+fn pool_available(state: &AuthorityState, entry: &Entry, point: &OutPoint) -> Option<bool> {
     let key = OutPointKey::from_out_point(point);
-    if state.spenders.contains_key(&key) {
+    if state.spenders.contains_key(&key)
+        && (entry.transaction.cell_deps().is_empty()
+            || entry.transaction.input_pts_iter().any(|p| p == *point))
+    {
         return Some(false);
     }
     let producer = state.owner(key.tx_hash())?;
@@ -92,16 +99,14 @@ fn has_pending_producer(state: &AuthorityState, point: &OutPoint) -> bool {
     )
 }
 
-/// Process one dirty dependency page. Returns `Ok(None)` when no dirty wake
-/// exists, or `Ok(Some(batch))` after committing transitions and advancing the page.
-pub(super) fn commit_wake(
-    store: &Store,
-    cursor: &mut Option<OutPointKey>,
-) -> Result<Option<Option<Arc<Batch>>>, Error> {
+/// Process one dirty dependency page. Returns `Ok(false)` when no dirty wake
+/// exists, or `Ok(true)` after committing transitions and advancing the page.
+pub(super) fn commit_wake(store: &Store, cursor: &mut Option<OutPointKey>) -> Result<bool, Error> {
     let Some(page) = store.wake_page(cursor) else {
-        return Ok(None);
+        return Ok(false);
     };
-    commit_page(store, page, db_available).map(Some)
+    commit_page(store, page, db_available)?;
+    Ok(true)
 }
 
 pub(super) fn commit_page(
@@ -121,16 +126,23 @@ pub(super) fn commit_page(
     let _span =
         tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.maintenance.wake").entered();
 
+    // Off-lock pre-warm: run `readiness` purely to populate `cells` via the DB
+    // lookup closure before acquiring the writer lock; the final action is
+    // recomputed atomically under `state.write()` below.
     let mut cells = HashMap::new();
     for entry in &entries {
         readiness(
             entry,
             |point| {
-                let live = pool_available(&store.state_read(), point);
+                let live = pool_available(&store.state_read(), entry, point);
                 Ok(live.unwrap_or_else(|| {
-                    *cells
-                        .entry(point.clone())
-                        .or_insert_with(|| lookup(&snapshot, point))
+                    if let Some(&cached) = cells.get(point) {
+                        cached
+                    } else {
+                        let found = lookup(&snapshot, point);
+                        cells.insert(point.clone(), found);
+                        found
+                    }
                 }))
             },
             |point| has_pending_producer(&store.state_read(), point),
@@ -166,7 +178,7 @@ pub(super) fn commit_page(
                 |point| {
                     // A concurrent change can expose a previously unvisited key.
                     // Never infer absence from a missing probe.
-                    pool_available(tx.state, point)
+                    pool_available(tx.state, original, point)
                         .or_else(|| cells.get(point).copied())
                         .ok_or(Error::Stale)
                 },

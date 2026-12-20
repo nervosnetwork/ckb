@@ -191,7 +191,7 @@ pub(crate) struct NotifyTxBatch {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum NotifyTxBatchError {
+enum RelayTxBatchError {
     TooMany { actual: usize, maximum: usize },
     TooLarge { actual: usize, maximum: usize },
     TransactionTooLarge { actual: u64, maximum: u64 },
@@ -199,7 +199,7 @@ enum NotifyTxBatchError {
     Allocation,
 }
 
-impl std::fmt::Display for NotifyTxBatchError {
+impl std::fmt::Display for RelayTxBatchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooMany { actual, maximum } => {
@@ -226,9 +226,9 @@ impl std::fmt::Display for NotifyTxBatchError {
     }
 }
 
-impl std::error::Error for NotifyTxBatchError {}
+impl std::error::Error for RelayTxBatchError {}
 
-impl From<BoundedTransactionError> for NotifyTxBatchError {
+impl From<BoundedTransactionError> for RelayTxBatchError {
     fn from(error: BoundedTransactionError) -> Self {
         match error {
             BoundedTransactionError::TooLarge { actual, maximum } => {
@@ -243,10 +243,10 @@ fn validate_relay_batch<'a>(
     mut transactions: impl ExactSizeIterator<Item = &'a TransactionView>,
     max_count: usize,
     max_bytes: usize,
-) -> Result<(), NotifyTxBatchError> {
+) -> Result<(), RelayTxBatchError> {
     let actual = transactions.len();
     if actual > max_count {
-        return Err(NotifyTxBatchError::TooMany {
+        return Err(RelayTxBatchError::TooMany {
             actual,
             maximum: max_count,
         });
@@ -254,10 +254,10 @@ fn validate_relay_batch<'a>(
     let bytes = transactions.try_fold(0usize, |total, tx| {
         total
             .checked_add(tx.data().total_size())
-            .ok_or(NotifyTxBatchError::SizeOverflow)
+            .ok_or(RelayTxBatchError::SizeOverflow)
     })?;
     if bytes > max_bytes {
-        return Err(NotifyTxBatchError::TooLarge {
+        return Err(RelayTxBatchError::TooLarge {
             actual: bytes,
             maximum: max_bytes,
         });
@@ -279,12 +279,12 @@ impl NotifyTxBatch {
         txs: Vec<TransactionView>,
         max_count: usize,
         max_bytes: usize,
-    ) -> Result<Self, NotifyTxBatchError> {
+    ) -> Result<Self, RelayTxBatchError> {
         validate_relay_batch(txs.iter(), max_count, max_bytes)?;
         let mut transactions = Vec::new();
         transactions
             .try_reserve_exact(txs.len())
-            .map_err(|_| NotifyTxBatchError::Allocation)?;
+            .map_err(|_| RelayTxBatchError::Allocation)?;
         for tx in txs {
             transactions.push(BoundedTransaction::try_new(tx)?);
         }
@@ -316,10 +316,10 @@ impl RemoteTxSubmissionBatch {
         let mut bounded = Vec::new();
         bounded
             .try_reserve_exact(submissions.len())
-            .map_err(|_| NotifyTxBatchError::Allocation)?;
+            .map_err(|_| RelayTxBatchError::Allocation)?;
         for (tx, declared_cycles) in submissions {
             bounded.push((
-                BoundedTransaction::try_new(tx).map_err(NotifyTxBatchError::from)?,
+                BoundedTransaction::try_new(tx).map_err(RelayTxBatchError::from)?,
                 declared_cycles,
             ));
         }

@@ -1,5 +1,5 @@
 use crate::error::Reject;
-use crate::util::block_offload;
+use crate::util::{FastHashSet, block_offload, fast_hash_set};
 use ckb_db::DBWithTTL;
 use ckb_error::{AnyError, OtherError};
 use ckb_logger::error;
@@ -12,7 +12,10 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const DEFAULT_SHARDS: u32 = 5;
-const STATIC_SHARD_NAMES: [&str; 5] = ["0", "1", "2", "3", "4"];
+const STATIC_SHARD_NAMES: [&str; DEFAULT_SHARDS as usize] = ["0", "1", "2", "3", "4"];
+/// Threshold above which `put_serialized_batch` switches from linear scan to a
+/// digest hash set so large invalidation batches stay O(N) under the DB read lock.
+const BATCH_HASH_DEDUP_THRESHOLD: usize = 16;
 
 fn shard_name(shard: u32) -> std::borrow::Cow<'static, str> {
     STATIC_SHARD_NAMES
@@ -44,8 +47,10 @@ pub struct RecentReject {
     /// `shrink` acquires a *write* lock (exclusive) to drop and recreate a
     /// column family.
     ///
-    /// Blocking entry points own [`block_offload`] for the whole DB operation,
-    /// including shard recovery and shrinking, on multi-threaded Tokio runtimes.
+    /// Cold DB operations (`build`, `get`, missing-shard recreation, and
+    /// `shrink`) run inside [`block_offload`] on multi-threaded Tokio runtimes;
+    /// hot-path memtable writes (`put_serialized` / `put_serialized_batch`) run
+    /// directly under the read guard when all target shards already exist.
     db: RwLock<DBWithTTL>,
 }
 
@@ -85,7 +90,7 @@ impl RecentReject {
         let shard_num = NonZeroU32::new(shard_num)
             .ok_or_else(|| OtherError::new("recent-reject shard count must be non-zero"))?;
         block_offload(|| {
-            let cf_names = (0..shard_num.get()).map(|c| c.to_string());
+            let cf_names = (0..shard_num.get()).map(shard_name);
             let db = DBWithTTL::open_cf(path, cf_names, ttl)?;
             let total_keys_num = Self::estimate_total_keys_num(&db, shard_num)?;
 
@@ -189,10 +194,16 @@ impl RecentReject {
             let db = self.db.read().map_err(|e| OtherError::new(e.to_string()))?;
             if prepared.iter().all(|(shard, _, _)| db.has_cf(shard)) {
                 let mut new_keys = 0u64;
+                let mut seen: Option<FastHashSet<&[u8]>> = (prepared.len()
+                    > BATCH_HASH_DEDUP_THRESHOLD)
+                    .then(|| fast_hash_set(prepared.len()));
                 for (index, (shard, key, _)) in prepared.iter().enumerate() {
-                    let duplicate_in_batch = prepared.get(..index).is_some_and(|prefix| {
-                        prefix.iter().any(|(_, earlier_key, _)| earlier_key == key)
-                    });
+                    let duplicate_in_batch = match &mut seen {
+                        Some(set) => !set.insert(*key),
+                        None => prepared.get(..index).is_some_and(|prefix| {
+                            prefix.iter().any(|(_, earlier_key, _)| earlier_key == key)
+                        }),
+                    };
                     if !duplicate_in_batch && db.get_pinned(shard, key)?.is_none() {
                         new_keys = new_keys.saturating_add(1);
                     }
@@ -266,7 +277,7 @@ impl RecentReject {
 
     fn estimate_total_keys_num(db: &DBWithTTL, shard_num: NonZeroU32) -> Result<u64, AnyError> {
         Self::checked_estimate_sum((0..shard_num.get()).map(|shard| {
-            let shard = shard.to_string();
+            let shard = shard_name(shard);
             if db.has_cf(&shard) {
                 db.estimate_num_keys_cf(&shard).map_err(AnyError::from)
             } else {
@@ -292,9 +303,7 @@ impl RecentReject {
 
     fn shrink(&self) -> Result<u64, AnyError> {
         let mut rng = thread_rng();
-        let shard = rng
-            .sample(Uniform::new(0, self.shard_num.get()))
-            .to_string();
+        let shard = shard_name(rng.sample(Uniform::new(0, self.shard_num.get())));
         // Exclusive write lock: blocks all concurrent put/get while we
         // drop and recreate a column family.  This is a very cold path
         // (triggered only when key count exceeds `count_limit`), so brief

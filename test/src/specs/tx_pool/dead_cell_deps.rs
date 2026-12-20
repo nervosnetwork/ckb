@@ -58,13 +58,14 @@ impl Spec for DepReadersOnlyPrecedeSpenderWithinBlock {
             .as_advanced_builder()
             .cell_dep(dependency)
             .build();
-        let error = node
-            .rpc_client()
-            .send_transaction_result(late.data().into())
-            .expect_err("readers arriving after the spender must be rejected");
-        assert!(error.to_string().contains("TransactionFailedToResolve"));
+        // Relation-3 (reader-before-spender) is symmetric at admission time: a
+        // reader arriving after a non-ancestor spender is admitted alongside it
+        // and obeys the same block-order and retirement rules.
+        node.submit_transaction(&late);
+        assert_eq!(node.get_tip_tx_pool_info().pending.value(), 8);
+        let all_readers: Vec<_> = readers.into_iter().chain(std::iter::once(late)).collect();
 
-        let proposal = node.new_block_with_blocking(|template| template.proposals.len() != 7);
+        let proposal = node.new_block_with_blocking(|template| template.proposals.len() != 8);
         node.submit_block(&proposal);
         let gap = node.new_block(None, None, None);
         assert_eq!(
@@ -79,12 +80,12 @@ impl Spec for DepReadersOnlyPrecedeSpenderWithinBlock {
         let [_, reader, spend] = transactions.as_slice() else {
             panic!("expected a cellbase, one reader and the spender");
         };
-        assert!(readers.iter().any(|tx| tx.hash() == reader.hash()));
+        assert!(all_readers.iter().any(|tx| tx.hash() == reader.hash()));
         assert_eq!(spend.hash(), spender.hash());
         node.submit_block(&block);
         node.assert_tx_pool_size(0, 0);
         assert!(is_transaction_committed(node, &spender));
-        for tx in &readers {
+        for tx in &all_readers {
             assert_eq!(
                 is_transaction_committed(node, tx),
                 tx.hash() == reader.hash()
@@ -351,19 +352,16 @@ fn run_get_block_template_case(
     node0.submit_block(&block);
     node0.mine(node0.consensus().tx_proposal_window().closest());
 
-    // An RPC reader cannot enter after its dependency has been spent in the
-    // pool. Once the spender is removed, the reader may enter normally.
+    // Relation-3 (reader-before-spender) is symmetric at admission time:
+    // regardless of arrival order, both the spender and the reader enter the
+    // pool and are ordered `[tx_c, tx_b]` when packed into the same block.
     if submit_spender_first {
         node0.submit_transaction(&tx_b);
-        let error = node0
-            .rpc_client()
-            .send_transaction_result(tx_c.data().into())
-            .expect_err("the pool-spent cell dep must be rejected");
-        assert!(error.to_string().contains("TransactionFailedToResolve"));
-        assert!(node0.rpc_client().remove_transaction(tx_b.hash()));
+        node0.submit_transaction(&tx_c);
+    } else {
+        node0.submit_transaction(&tx_c);
+        node0.submit_transaction(&tx_b);
     }
-    node0.submit_transaction(&tx_c);
-    node0.submit_transaction(&tx_b);
 
     let fee_rate = |tx: &ckb_types::core::TransactionView| {
         let score = node0

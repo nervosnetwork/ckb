@@ -2,10 +2,9 @@
 use super::super::{
     membership::{self, NeighborhoodTotals},
     model::{Accepted, Entry, Error, Phase, Source, Status, VerifiedScripts, hash_key},
-    state::FastHashMap,
 };
 use super::common::spend;
-use crate::error::Reject;
+use crate::{error::Reject, util::FastHashMap};
 use ckb_types::{
     core::{Capacity, cell::ResolvedTransaction},
     packed::{Byte32, OutPoint},
@@ -69,7 +68,7 @@ fn reference(members: &Members, max_ancestors: usize) -> FastHashMap<[u8; 32], N
     }
     let sum = |set: &BTreeSet<Byte32>| {
         set.iter().fold(Aggregate::default(), |acc, hash| {
-            acc.add(Aggregate::one(members[hash].accepted().unwrap()))
+            acc.checked_add(Aggregate::one(members[hash].accepted().unwrap()))
                 .unwrap()
         })
     };

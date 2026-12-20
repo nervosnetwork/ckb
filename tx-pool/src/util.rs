@@ -1,4 +1,13 @@
-//! Shared packed-value residency, fee arithmetic and blocking-runtime adapters.
+//! Shared packed-value residency, fast digest collections, fee arithmetic and blocking-runtime adapters.
+
+mod collections;
+
+#[cfg(test)]
+pub(crate) use collections::OutPointBuildHasher;
+pub(crate) use collections::{
+    DeadlineCache, FastHashMap, FastHashSet, OutPointMap, OutPointSet, fast_hash_map,
+    fast_hash_set, out_point_map,
+};
 
 use ckb_types::prelude::Entity;
 use ckb_types::{

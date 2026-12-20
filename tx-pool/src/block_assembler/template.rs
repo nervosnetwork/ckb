@@ -23,7 +23,7 @@ pub(crate) struct BlockTemplate {
     pub(crate) bytes_limit: u64,
     pub(crate) uncles_count_limit: u64,
 
-    // option
+    // Optional and dynamic block-body payloads populated per template build.
     pub(crate) uncles: Vec<UncleBlockView>,
     // Resolution metadata is needed only while preparing DAO and source reads.
     pub(crate) transactions: Vec<(TransactionView, Cycle)>,
@@ -121,7 +121,7 @@ impl<'a> From<&'a BlockTemplate> for JsonBlockTemplate {
     }
 }
 
-pub(crate) fn uncle_to_template(uncle: &UncleBlockView) -> UncleTemplate {
+fn uncle_to_template(uncle: &UncleBlockView) -> UncleTemplate {
     UncleTemplate {
         hash: uncle.hash().into(),
         required: false,
@@ -135,7 +135,7 @@ pub(crate) fn uncle_to_template(uncle: &UncleBlockView) -> UncleTemplate {
     }
 }
 
-pub(crate) fn cellbase_to_template(tx: &TransactionView) -> CellbaseTemplate {
+fn cellbase_to_template(tx: &TransactionView) -> CellbaseTemplate {
     CellbaseTemplate {
         hash: tx.hash().into(),
         cycles: None,

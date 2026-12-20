@@ -7,15 +7,17 @@ use super::{
     model::{
         Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Source, hash_key, proposal_key,
     },
-    notice::{Batch, Class, Effect},
-    state::{AuthorityState, FastHashSet, OwnerEdit},
+    notice::{Batch, Effect},
+    state::{AuthorityState, OwnerEdit},
     store::{Commit, Store},
 };
 use crate::{
-    error::Reject, service::TxVerificationResult, util::compact_packed,
+    error::Reject,
+    service::TxVerificationResult,
+    util::{FastHashSet, compact_packed},
     verification::non_contextual_verify,
 };
-use ckb_chain_spec::consensus::MAX_BLOCK_INTERVAL;
+use ckb_chain_spec::consensus::{Consensus, MAX_BLOCK_INTERVAL};
 use ckb_network::PeerIndex;
 use ckb_types::{
     core::{Cycle, TransactionView},
@@ -26,9 +28,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Unaccepted remote transactions expire after 100 maximum block intervals.
+const REMOTE_TX_EXPIRY_BLOCK_INTERVALS: u64 = 100;
+
 pub(super) fn remote_source(peer: PeerIndex, cycles: Cycle) -> Result<Source, Error> {
     let duration = Duration::from_secs(
-        100_u64
+        REMOTE_TX_EXPIRY_BLOCK_INTERVALS
             .checked_mul(MAX_BLOCK_INTERVAL)
             .ok_or(Error::Fault("remote duration"))?,
     );
@@ -41,12 +46,22 @@ pub(super) fn remote_source(peer: PeerIndex, cycles: Cycle) -> Result<Source, Er
     })
 }
 
-pub(super) fn class(source: Source) -> Class {
-    if matches!(source, Source::Remote { .. }) {
-        Class::Remote
-    } else {
-        Class::Trusted
+fn validate_ingress_tx(
+    consensus: &Consensus,
+    transaction: &TransactionView,
+    source: Source,
+) -> Result<(), Reject> {
+    let max_cycles = consensus.max_block_cycles();
+    if source
+        .declared_cycles()
+        .is_some_and(|cycles| cycles > max_cycles)
+    {
+        return Err(Reject::Malformed(
+            "remote declared cycles".into(),
+            format!("declared cycles exceed consensus maximum {max_cycles}"),
+        ));
     }
+    non_contextual_verify(consensus, transaction)
 }
 
 /// Maximum fresh transactions committed per single write-lock acquisition in a
@@ -111,8 +126,9 @@ impl ChunkQuota {
     }
 }
 
-/// Fast-path chunked ingress for fresh, valid transactions in a network relay
-/// or proposal batch.
+/// Fast-path chunked ingress for fresh, valid transactions in a uniform-source
+/// network relay or proposal batch (all items share one notice class and at
+/// most one remote peer).
 ///
 /// Pre-screens the fresh, unbanned prefix under one read lock, runs
 /// non-contextual consensus checks and `Entry` construction off-lock, then
@@ -124,7 +140,7 @@ pub(super) fn commit_ingress_chunk(
     let Some((_, first_source)) = items.first() else {
         return Ok(0);
     };
-    let effect_class = class(*first_source);
+    let effect_class = first_source.notice_class();
     let (snapshot, fresh_prefix) = {
         let state = store.state_read();
         let now = Instant::now();
@@ -151,14 +167,9 @@ pub(super) fn commit_ingress_chunk(
     let Some(fresh_items) = items.get(..fresh_prefix).filter(|slice| !slice.is_empty()) else {
         return Ok(0);
     };
-    let max_cycles = snapshot.consensus().max_block_cycles();
     let mut prepared = Vec::with_capacity(fresh_items.len());
     for (transaction, source) in fresh_items {
-        if source
-            .declared_cycles()
-            .is_some_and(|cycles| cycles > max_cycles)
-            || non_contextual_verify(snapshot.consensus(), transaction).is_err()
-        {
+        if validate_ingress_tx(snapshot.consensus(), transaction, *source).is_err() {
             break;
         }
         let Ok(entry) = Entry::try_new(
@@ -169,7 +180,7 @@ pub(super) fn commit_ingress_chunk(
         ) else {
             break;
         };
-        if store.budget.limits.resolved_fits(&entry).is_err() {
+        if store.budget.limits.fits_per_job(&entry).is_err() {
             break;
         }
         prepared.push((entry.hash_bytes(), entry));
@@ -204,11 +215,7 @@ pub(super) fn commit_ingress_chunk(
             edits.push(OwnerEdit::insert(hash, entry));
         }
         let count = edits.len();
-        if count == 1 {
-            if let Some(edit) = edits.into_iter().next() {
-                tx.commit_single(edit.hash, edit.before, edit.after, Vec::new(), effect_class)?;
-            }
-        } else if count > 1 {
+        if count > 0 {
             tx.commit_edits(edits, Vec::new(), Vec::new(), effect_class)?;
         }
         Ok(count)
@@ -224,38 +231,27 @@ pub(super) fn commit_ingress(
     source: Source,
 ) -> Result<Option<Arc<Batch>>, Error> {
     let (_, snapshot) = store.snapshot();
-    let max_cycles = snapshot.consensus().max_block_cycles();
-    let validity = if source
-        .declared_cycles()
-        .is_some_and(|cycles| cycles > max_cycles)
-    {
-        Err(Reject::Malformed(
-            "remote declared cycles".into(),
-            format!("declared cycles exceed consensus maximum {max_cycles}"),
-        ))
-    } else {
-        non_contextual_verify(snapshot.consensus(), &transaction)
-    };
+    let validity = validate_ingress_tx(snapshot.consensus(), &transaction, source);
     let hash = transaction.hash();
     let hash_bytes = hash_key(&hash);
-    let effect_class = class(source);
+    let effect_class = source.notice_class();
 
     let (_, batch) = store.commit_with(|tx| {
-        if let Source::Remote { origin, .. } = source
-            && (tx.state.is_peer_banned(origin.peer, tx.now)
-                || if tx.is_budget_cooled_down(hash_bytes, hash_key(&transaction.witness_hash())) {
-                    crate::metrics::record_verify_budget_cooldown_hit();
-                    true
-                } else {
-                    false
-                })
-        {
-            return tx.commit_effects(
-                vec![Effect::relay(TxVerificationResult::Reject {
-                    tx_hash: compact_packed(&hash),
-                })],
-                effect_class,
-            );
+        if let Source::Remote { origin, .. } = source {
+            let banned = tx.state.is_peer_banned(origin.peer, tx.now);
+            let cooled_down = !banned
+                && tx.is_budget_cooled_down(hash_bytes, hash_key(&transaction.witness_hash()));
+            if cooled_down {
+                crate::metrics::record_verify_budget_cooldown_hit();
+            }
+            if banned || cooled_down {
+                return tx.commit_effects(
+                    vec![Effect::relay(TxVerificationResult::Reject {
+                        tx_hash: compact_packed(&hash),
+                    })],
+                    effect_class,
+                );
+            }
         }
         if let Err(reject) = validity {
             return commit_rejection_locked(tx, None, &hash, source, reject);
@@ -300,7 +296,7 @@ pub(super) fn commit_ingress(
             None => store.next_arrival()?,
         };
         let after = Entry::try_new(transaction, arrival, next_source, phase)?;
-        tx.limits.resolved_fits(&after)?;
+        tx.limits.fits_per_job(&after)?;
         tx.commit_single(hash_bytes, current, Some(after), Vec::new(), effect_class)
     })?;
     Ok(batch)
@@ -342,7 +338,7 @@ pub(super) fn commit_resolution(
                     Some(Arc::clone(before)),
                     Some(after),
                     Vec::new(),
-                    class(before.source),
+                    before.source.notice_class(),
                 )
             }
             Resolution::Waiting(keys, premises) => {
@@ -354,7 +350,7 @@ pub(super) fn commit_resolution(
                     Some(Arc::clone(before)),
                     Some(after),
                     effects,
-                    class(before.source),
+                    before.source.notice_class(),
                 )
             }
         }
@@ -371,7 +367,7 @@ pub(super) fn commit_capacity_refusal(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let (_, batch) = store.commit_with(|tx| {
         let effect = Effect::capacity_refused(hash, reason, source, &tx.state.usage, tx.limits);
-        tx.commit_effects(vec![effect], class(source))
+        tx.commit_effects(vec![effect], source.notice_class())
     })?;
     Ok(batch)
 }
@@ -419,6 +415,51 @@ pub(super) fn commit_rejection(
     Ok(batch)
 }
 
+fn ban_malformed_peer_locked(
+    tx: &mut Commit<'_>,
+    peer: PeerIndex,
+    hash: &Byte32,
+    reject: Reject,
+    effect_class: super::notice::Class,
+) -> Result<(), Error> {
+    let peer_hashes: Vec<[u8; 32]> = tx
+        .state
+        .peer_members
+        .get(&peer)
+        .map(|members| members.iter().copied().collect())
+        .unwrap_or_default();
+    let deadline = tx
+        .now
+        .checked_add(Duration::from_secs(
+            crate::constants::MALFORMED_TX_BAN_SECONDS,
+        ))
+        .ok_or(Error::Fault("ban deadline"))?;
+    let mut effects = vec![Effect::banned(hash, reject, peer, deadline)?];
+    // An ingress failure can precede ownership. Leave a different owner's
+    // relay state intact, including an already accepted witness.
+    if tx.state.owner(&hash_key(hash)).is_none() {
+        effects.push(Effect::relay(TxVerificationResult::Reject {
+            tx_hash: compact_packed(hash),
+        }));
+    }
+    let mut edits = Vec::with_capacity(peer_hashes.len());
+    for member_hash in peer_hashes {
+        let entry = tx
+            .state
+            .owner(&member_hash)
+            .filter(|entry| entry.preaccepted_peer() == Some(peer))
+            .cloned()
+            .ok_or(Error::Fault("peer projection"))?;
+        effects.push(Effect::relay(TxVerificationResult::Reject {
+            tx_hash: Byte32::new(member_hash),
+        }));
+        edits.push(OwnerEdit::remove(member_hash, entry));
+    }
+    tx.commit_edits(edits, Vec::new(), effects, effect_class)?;
+    tx.apply_ban(peer, deadline);
+    Ok(())
+}
+
 /// Shared locked rejection helper used by ingress, resolution, worker failure
 /// and membership admission rejections.
 pub(super) fn commit_rejection_locked(
@@ -428,50 +469,14 @@ pub(super) fn commit_rejection_locked(
     source: Source,
     reject: Reject,
 ) -> Result<(), Error> {
-    let effect_class = class(source);
+    let effect_class = source.notice_class();
     if reject.is_malformed_tx()
         && let Source::Remote {
             origin,
             cycles: Some(_),
         } = source
     {
-        let peer = origin.peer;
-        let peer_hashes: Vec<[u8; 32]> = tx
-            .state
-            .peer_members
-            .get(&peer)
-            .map(|members| members.iter().copied().collect())
-            .unwrap_or_default();
-        let deadline = tx
-            .now
-            .checked_add(Duration::from_secs(
-                crate::constants::MALFORMED_TX_BAN_SECONDS,
-            ))
-            .ok_or(Error::Fault("ban deadline"))?;
-        let mut effects = vec![Effect::banned(hash, reject, peer, deadline)?];
-        // An ingress failure can precede ownership. Leave a different owner's
-        // relay state intact, including an already accepted witness.
-        if tx.state.owner(&hash_key(hash)).is_none() {
-            effects.push(Effect::relay(TxVerificationResult::Reject {
-                tx_hash: compact_packed(hash),
-            }));
-        }
-        let mut edits = Vec::with_capacity(peer_hashes.len());
-        for member_hash in peer_hashes {
-            let entry = tx
-                .state
-                .owner(&member_hash)
-                .filter(|entry| entry.preaccepted_peer() == Some(peer))
-                .cloned()
-                .ok_or(Error::Fault("peer projection"))?;
-            effects.push(Effect::relay(TxVerificationResult::Reject {
-                tx_hash: Byte32::new(member_hash),
-            }));
-            edits.push(OwnerEdit::remove(member_hash, entry));
-        }
-        tx.commit_edits(edits, Vec::new(), effects, effect_class)?;
-        tx.apply_ban(peer, deadline);
-        return Ok(());
+        return ban_malformed_peer_locked(tx, origin.peer, hash, reject, effect_class);
     }
 
     let effect = Effect::candidate_rejected(

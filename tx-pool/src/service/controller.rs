@@ -62,31 +62,14 @@ pub struct TxPoolController {
     pub(crate) signal: CancellationToken,
 }
 
-macro_rules! send_admitted_chain_control {
-    ($self:ident, $command:ident, $args:expr) => {{
-        let admission = $self
-            .administration_gate
-            .try_acquire()
-            .ok_or_else(|| -> AnyError {
-                OtherError::new("another tx-pool administration is already admitted".to_owned())
-                    .into()
-            })?;
-        $self.send_chain_control($args, |request| {
-            ChainControl::$command(AdmittedAdministration::new(admission, request))
-        })
-    }};
-}
-
-macro_rules! reject_callback_mutation {
-    ($operation:literal) => {
-        if crate::callback::in_callback() {
-            return Err(OtherError::new(format!(
-                "tx-pool callback cannot synchronously invoke mutating controller operation {}",
-                $operation
-            ))
-            .into());
-        }
-    };
+fn reject_callback_mutation(operation: &str) -> Result<(), AnyError> {
+    if crate::callback::in_callback() {
+        return Err(OtherError::new(format!(
+            "tx-pool callback cannot synchronously invoke mutating controller operation {operation}"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn ingress_allocation_error() -> AnyError {
@@ -105,59 +88,77 @@ fn bounded_direct_transaction(
     }
 }
 
-fn escalate_fault(pool: &Pool, gate: &RequestGate, signal: &CancellationToken) {
-    pool.fault();
-    gate.close();
-    signal.cancel();
-}
-
-fn fault_on_unwind(pool: &Pool, gate: &RequestGate, signal: &CancellationToken) -> AnyError {
-    crate::metrics::record_failure(crate::metrics::FailureBoundary::HandlerUnwind);
-    escalate_fault(pool, gate, signal);
-    Error::Fault("tx-pool request handler panicked").into()
-}
-
-fn settle_error<T, E: Into<AnyError>>(
-    pool: &Pool,
-    gate: &RequestGate,
-    signal: &CancellationToken,
-    result: Result<T, E>,
-) -> Result<T, AnyError> {
-    result.map_err(|error| {
-        let error: AnyError = error.into();
-        if matches!(error.downcast_ref::<Error>(), Some(Error::Fault(_))) {
-            escalate_fault(pool, gate, signal);
-        }
-        error
-    })
-}
-
-fn run_sync_guarded<T, E: Into<AnyError>>(
-    pool: &Pool,
-    gate: &RequestGate,
-    signal: &CancellationToken,
-    operation: impl FnOnce() -> Result<T, E>,
-) -> Result<T, AnyError> {
-    match std::panic::catch_unwind(AssertUnwindSafe(operation)) {
-        Ok(result) => settle_error(pool, gate, signal, result),
-        Err(_) => Err(fault_on_unwind(pool, gate, signal)),
-    }
-}
-
-async fn run_async_guarded<T, E: Into<AnyError>>(
-    pool: &Pool,
-    gate: &RequestGate,
-    signal: &CancellationToken,
-    operation: impl Future<Output = Result<T, E>>,
-) -> Result<T, AnyError> {
-    match AssertUnwindSafe(operation).catch_unwind().await {
-        Ok(result) => settle_error(pool, gate, signal, result),
-        Err(_) => Err(fault_on_unwind(pool, gate, signal)),
-    }
-}
-
 fn upgrade_pool(pool: &Weak<Pool>) -> Result<Arc<Pool>, AnyError> {
     pool.upgrade().ok_or_else(|| Error::Closed.into())
+}
+
+fn template_timeout_outcome(
+    callback: bool,
+    gate: &RequestGate,
+) -> Result<BlockTemplateResult, AnyError> {
+    if !callback && !gate.is_open() {
+        Err(OtherError::new("block template response unavailable: timed out".to_owned()).into())
+    } else {
+        Ok(Err(Error::Full("template refresh timeout".into()).into()))
+    }
+}
+
+/// Zero-clone borrowed fault/unwind guard context shared by `&TxPoolController`
+/// and owned `DirectContext`.
+#[derive(Clone, Copy)]
+struct DirectGuard<'a> {
+    gate: &'a RequestGate,
+    signal: &'a CancellationToken,
+}
+
+impl DirectGuard<'_> {
+    fn escalate_fault(self, pool: &Pool) {
+        pool.fault();
+        self.gate.close();
+        self.signal.cancel();
+    }
+
+    fn fault_on_unwind(self, pool: &Pool) -> AnyError {
+        crate::metrics::record_failure(crate::metrics::FailureBoundary::HandlerUnwind);
+        self.escalate_fault(pool);
+        Error::Fault("tx-pool request handler panicked").into()
+    }
+
+    fn settle_error<T, E: Into<AnyError>>(
+        self,
+        pool: &Pool,
+        result: Result<T, E>,
+    ) -> Result<T, AnyError> {
+        result.map_err(|error| {
+            let error: AnyError = error.into();
+            if matches!(error.downcast_ref::<Error>(), Some(Error::Fault(_))) {
+                self.escalate_fault(pool);
+            }
+            error
+        })
+    }
+
+    fn run_sync<T, E: Into<AnyError>>(
+        self,
+        pool: &Pool,
+        operation: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, AnyError> {
+        match std::panic::catch_unwind(AssertUnwindSafe(operation)) {
+            Ok(result) => self.settle_error(pool, result),
+            Err(_) => Err(self.fault_on_unwind(pool)),
+        }
+    }
+
+    async fn run_async<T, E: Into<AnyError>>(
+        self,
+        pool: &Pool,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, AnyError> {
+        match AssertUnwindSafe(operation).catch_unwind().await {
+            Ok(result) => self.settle_error(pool, result),
+            Err(_) => Err(self.fault_on_unwind(pool)),
+        }
+    }
 }
 
 /// Owned direct-execution context moved into spawned or `'static` request futures.
@@ -168,6 +169,13 @@ struct DirectContext {
 }
 
 impl DirectContext {
+    fn guard(&self) -> DirectGuard<'_> {
+        DirectGuard {
+            gate: &self.gate,
+            signal: &self.signal,
+        }
+    }
+
     fn upgrade(&self) -> Result<Arc<Pool>, AnyError> {
         upgrade_pool(&self.pool)
     }
@@ -177,7 +185,7 @@ impl DirectContext {
         pool: &Pool,
         operation: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, AnyError> {
-        run_sync_guarded(pool, &self.gate, &self.signal, operation)
+        self.guard().run_sync(pool, operation)
     }
 
     async fn run_async<T, E: Into<AnyError>>(
@@ -185,11 +193,123 @@ impl DirectContext {
         pool: &Pool,
         operation: impl Future<Output = Result<T, E>>,
     ) -> Result<T, AnyError> {
-        run_async_guarded(pool, &self.gate, &self.signal, operation).await
+        self.guard().run_async(pool, operation).await
+    }
+}
+
+enum LocalFastReply {
+    Done(Result<SubmitTxResult, AnyError>),
+    WaitPublish {
+        result: SubmitTxResult,
+        batch: Arc<Batch>,
+        permit: RequestPermit,
+    },
+}
+
+fn build_local_fast_task(
+    tx: BoundedTransaction,
+    permit: RequestPermit,
+    reply_tx: tokio::sync::oneshot::Sender<LocalFastReply>,
+    direct: DirectContext,
+    handle: Handle,
+) -> LocalTask {
+    let mut pending = Some((tx, permit, reply_tx, direct, handle));
+    Box::new(move || {
+        let Some((tx, permit, reply_tx, direct, handle)) = pending.take() else {
+            return LocalStep::Finished;
+        };
+        // A queued retry must not keep its own compute pool alive.
+        let worker_pool = match direct.upgrade() {
+            Ok(pool) => pool,
+            Err(error) => {
+                drop(permit);
+                let _ = reply_tx.send(LocalFastReply::Done(Err(error)));
+                return LocalStep::Finished;
+            }
+        };
+        match std::panic::catch_unwind(AssertUnwindSafe(|| worker_pool.try_execute_local_fast(tx)))
+        {
+            Ok(LocalFastOutcome::Done(result)) => {
+                let settled = direct.guard().settle_error(&worker_pool, result);
+                drop(permit);
+                let _ = reply_tx.send(LocalFastReply::Done(settled));
+                LocalStep::Finished
+            }
+            Ok(LocalFastOutcome::WaitPublish { result, batch }) => {
+                // Transfer `permit` back to the awaiting caller. If the caller
+                // already dropped `reply_rx` (HTTP 408), `permit` drops
+                // immediately while `batch` is already committed in `Outbox`
+                // and guaranteed to publish before shutdown.
+                let _ = reply_tx.send(LocalFastReply::WaitPublish {
+                    result,
+                    batch,
+                    permit,
+                });
+                LocalStep::Finished
+            }
+            Ok(LocalFastOutcome::RetryCapacity(tx)) => {
+                pending = Some((tx, permit, reply_tx, direct, handle));
+                LocalStep::RetryOnCapacity
+            }
+            Ok(LocalFastOutcome::FallbackAsync(tx)) => {
+                handle.spawn(async move {
+                    let _permit = permit;
+                    let res = direct
+                        .run_async(&worker_pool, async {
+                            worker_pool
+                                .submit_local(tx)
+                                .await
+                                .map(|result| result.map(|_| ()))
+                        })
+                        .await;
+                    let _ = reply_tx.send(LocalFastReply::Done(res));
+                });
+                LocalStep::Finished
+            }
+            Err(_) => {
+                let error = direct.guard().fault_on_unwind(&worker_pool);
+                drop(permit);
+                let _ = reply_tx.send(LocalFastReply::Done(Err(error)));
+                LocalStep::Finished
+            }
+        }
+    })
+}
+
+async fn fetch_block_template(
+    direct: &DirectContext,
+    deadline: tokio::time::Instant,
+    callback: bool,
+) -> Result<BlockTemplateResult, AnyError> {
+    match tokio::time::timeout_at(deadline, direct.gate.wait_ready(callback)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            return Err(OtherError::new(
+                "block template response unavailable: timed out".to_owned(),
+            )
+            .into());
+        }
+    }
+    let pool = direct.upgrade()?;
+    let result = direct.run_async(&pool, pool.block_template(deadline)).await;
+    match result {
+        Ok(_template) if tokio::time::Instant::now() >= deadline => {
+            Ok(Err(Error::Full("template refresh timeout".into()).into()))
+        }
+        Ok(template) => Ok(Ok(template)),
+        Err(error) => Ok(Err(error)),
     }
 }
 
 impl TxPoolController {
+    fn direct_guard(&self) -> DirectGuard<'_> {
+        DirectGuard {
+            gate: &self.gate,
+            signal: &self.signal,
+        }
+    }
+
     fn direct_context(&self) -> DirectContext {
         DirectContext {
             pool: Weak::clone(&self.pool),
@@ -216,9 +336,7 @@ impl TxPoolController {
         let _permit = self.gate.try_admit(AdmissionLane::for_read(callback))?;
         self.wait_ready_blocking(callback)?;
         let pool = upgrade_pool(&self.pool)?;
-        Ok(run_sync_guarded(&pool, &self.gate, &self.signal, || {
-            operation(&pool)
-        }))
+        Ok(self.direct_guard().run_sync(&pool, || operation(&pool)))
     }
 
     fn run_read_sync<T, E: Into<AnyError>>(
@@ -236,7 +354,7 @@ impl TxPoolController {
         let _permit = self.gate.try_admit(AdmissionLane::for_read(callback))?;
         self.gate.wait_ready(callback).await?;
         let pool = upgrade_pool(&self.pool)?;
-        run_sync_guarded(&pool, &self.gate, &self.signal, || operation(&pool))
+        self.direct_guard().run_sync(&pool, || operation(&pool))
     }
 
     fn run_blocking_async<T, E, F, Fut>(
@@ -279,6 +397,19 @@ impl TxPoolController {
         block_offload(|| response.recv())
             .map_err(handle_recv_error)
             .map_err(Into::into)
+    }
+
+    fn send_admitted_clear(&self, scope: ClearScope) -> Result<(), AnyError> {
+        let admission = self
+            .administration_gate
+            .try_acquire()
+            .ok_or_else(|| -> AnyError {
+                OtherError::new("another tx-pool administration is already admitted".to_owned())
+                    .into()
+            })?;
+        self.send_chain_control(scope, |request| {
+            ChainControl::Clear(AdmittedAdministration::new(admission, request))
+        })
     }
 
     /// Return whether tx-pool service is started
@@ -324,14 +455,7 @@ impl TxPoolController {
         let permit = self.gate.try_admit(AdmissionLane::for_ordinary(callback))?;
         if tokio::time::Instant::now() >= deadline {
             drop(permit);
-            return if !callback && !self.gate.is_open() {
-                Err(
-                    OtherError::new("block template response unavailable: timed out".to_owned())
-                        .into(),
-                )
-            } else {
-                Ok(Err(Error::Full("template refresh timeout".into()).into()))
-            };
+            return template_timeout_outcome(callback, &self.gate);
         }
         let direct = self.direct_context();
         let (reply_tx, reply_rx) =
@@ -343,39 +467,7 @@ impl TxPoolController {
         // (preserving shutdown drain and lane accounting) and the late response
         // is discarded when `reply_tx.send` sees the receiver closed.
         self.handle.spawn(async move {
-            let permit = permit;
-            match tokio::time::timeout_at(deadline, direct.gate.wait_ready(callback)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    drop(permit);
-                    let _ = reply_tx.send(Err(error));
-                    return;
-                }
-                Err(_) => {
-                    drop(permit);
-                    let _ = reply_tx.send(Err(OtherError::new(
-                        "block template response unavailable: timed out".to_owned(),
-                    )
-                    .into()));
-                    return;
-                }
-            }
-            let pool = match direct.upgrade() {
-                Ok(pool) => pool,
-                Err(error) => {
-                    drop(permit);
-                    let _ = reply_tx.send(Err(error));
-                    return;
-                }
-            };
-            let result = direct.run_async(&pool, pool.block_template(deadline)).await;
-            let settled = match result {
-                Ok(_template) if tokio::time::Instant::now() >= deadline => {
-                    Ok(Err(Error::Full("template refresh timeout".into()).into()))
-                }
-                Ok(template) => Ok(Ok(template)),
-                Err(error) => Ok(Err(error)),
-            };
+            let settled = fetch_block_template(&direct, deadline, callback).await;
             // Release admission/drain accounting before signalling the caller
             // so callers observing a normal completion see `inflight` reclaimed.
             drop(permit);
@@ -389,16 +481,7 @@ impl TxPoolController {
                     }
                     Ok(Ok(response)) => response,
                     Ok(Err(_)) => Err(handle_recv_error(oneshot::RecvError).into()),
-                    Err(_) => {
-                        if !callback && !self.gate.is_open() {
-                            Err(OtherError::new(
-                                "block template response unavailable: timed out".to_owned(),
-                            )
-                            .into())
-                        } else {
-                            Ok(Err(Error::Full("template refresh timeout".into()).into()))
-                        }
-                    }
+                    Err(_) => template_timeout_outcome(callback, &self.gate),
                 }
             })
         })
@@ -415,7 +498,7 @@ impl TxPoolController {
         let permit = self.gate.try_admit(AdmissionLane::Ordinary)?;
         if self.gate.is_open() {
             let pool = upgrade_pool(&self.pool)?;
-            run_sync_guarded(&pool, &self.gate, &self.signal, || {
+            self.direct_guard().run_sync(&pool, || {
                 pool.uncle(uncle);
                 Ok::<(), Error>(())
             })?;
@@ -447,7 +530,7 @@ impl TxPoolController {
         attached_blocks: VecDeque<BlockView>,
         snapshot: Arc<Snapshot>,
     ) -> Result<(), AnyError> {
-        reject_callback_mutation!("update_tx_pool_for_reorg");
+        reject_callback_mutation("update_tx_pool_for_reorg")?;
         self.send_chain_control(
             ChainReorgArgs::bounded(
                 detached_blocks,
@@ -470,6 +553,46 @@ impl TxPoolController {
         }
     }
 
+    async fn submit_local_tx_fast(
+        &self,
+        pool: Arc<Pool>,
+        tx: BoundedTransaction,
+        permit: RequestPermit,
+    ) -> Result<SubmitTxResult, AnyError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<LocalFastReply>();
+        let job = build_local_fast_task(
+            tx,
+            permit,
+            reply_tx,
+            self.direct_context(),
+            self.handle.clone(),
+        );
+        match pool.push_local_fast(job) {
+            Ok(()) => match reply_rx.await {
+                Ok(LocalFastReply::Done(result)) => result,
+                Ok(LocalFastReply::WaitPublish {
+                    result,
+                    batch,
+                    permit,
+                }) => {
+                    let _permit = permit;
+                    self.direct_guard()
+                        .settle_error(&pool, pool.wait_batch(batch).await)?;
+                    Ok(result)
+                }
+                Err(_) => Err(AnyError::from(handle_recv_error(oneshot::RecvError))),
+            },
+            Err((PushErrorKind::Closed, job)) => {
+                drop(job);
+                Err(crate::service::gate::closed_gate_error())
+            }
+            Err((PushErrorKind::WorkerSpawnFailed, job)) => {
+                drop(job);
+                Err(Error::Full("compute worker unavailable".into()).into())
+            }
+        }
+    }
+
     /// Submit a local transaction and await verification, admission and publication.
     ///
     /// Dropping this future after admission abandons only its reply, not the
@@ -478,118 +601,18 @@ impl TxPoolController {
         &self,
         tx: TransactionView,
     ) -> Result<SubmitTxResult, AnyError> {
-        enum LocalFastReply {
-            Done(Result<SubmitTxResult, AnyError>),
-            WaitPublish {
-                result: SubmitTxResult,
-                batch: Arc<Batch>,
-                permit: RequestPermit,
-            },
-        }
-        reject_callback_mutation!("submit_local_tx");
+        reject_callback_mutation("submit_local_tx")?;
         let tx = match bounded_direct_transaction(tx)? {
             Ok(tx) => tx,
             Err(reason) => return Ok(Err(reason)),
         };
         let permit = self.gate.try_admit(AdmissionLane::Ordinary)?;
-        let direct = self.direct_context();
         if self.gate.is_open()
             && let Some(pool) = self.pool.upgrade()
         {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<LocalFastReply>();
-            let handle = self.handle.clone();
-            let mut pending = Some((tx, permit, reply_tx, direct, handle));
-            let job: LocalTask = Box::new(move || {
-                let Some((tx, permit, reply_tx, direct, handle)) = pending.take() else {
-                    return LocalStep::Finished;
-                };
-                // A queued retry must not keep its own compute pool alive.
-                let worker_pool = match direct.upgrade() {
-                    Ok(pool) => pool,
-                    Err(error) => {
-                        drop(permit);
-                        let _ = reply_tx.send(LocalFastReply::Done(Err(error)));
-                        return LocalStep::Finished;
-                    }
-                };
-                match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    worker_pool.try_execute_local_fast(tx)
-                })) {
-                    Ok(LocalFastOutcome::Done(result)) => {
-                        let settled =
-                            settle_error(&worker_pool, &direct.gate, &direct.signal, result);
-                        drop(permit);
-                        let _ = reply_tx.send(LocalFastReply::Done(settled));
-                        LocalStep::Finished
-                    }
-                    Ok(LocalFastOutcome::WaitPublish { result, batch }) => {
-                        // Transfer `permit` back to the awaiting caller. If the
-                        // caller already dropped `reply_rx` (HTTP 408), `permit`
-                        // drops immediately while `batch` is already committed
-                        // in `Outbox` and guaranteed to publish before shutdown.
-                        let _ = reply_tx.send(LocalFastReply::WaitPublish {
-                            result,
-                            batch,
-                            permit,
-                        });
-                        LocalStep::Finished
-                    }
-                    Ok(LocalFastOutcome::RetryCapacity(tx)) => {
-                        pending = Some((tx, permit, reply_tx, direct, handle));
-                        LocalStep::RetryOnCapacity
-                    }
-                    Ok(LocalFastOutcome::FallbackAsync(tx)) => {
-                        handle.spawn(async move {
-                            let _permit = permit;
-                            let res = direct
-                                .run_async(&worker_pool, async {
-                                    worker_pool
-                                        .submit_local(tx)
-                                        .await
-                                        .map(|result| result.map(|_| ()))
-                                })
-                                .await;
-                            let _ = reply_tx.send(LocalFastReply::Done(res));
-                        });
-                        LocalStep::Finished
-                    }
-                    Err(_) => {
-                        let error = fault_on_unwind(&worker_pool, &direct.gate, &direct.signal);
-                        drop(permit);
-                        let _ = reply_tx.send(LocalFastReply::Done(Err(error)));
-                        LocalStep::Finished
-                    }
-                }
-            });
-            return match pool.push_local_fast(job) {
-                Ok(()) => match reply_rx.await {
-                    Ok(LocalFastReply::Done(result)) => result,
-                    Ok(LocalFastReply::WaitPublish {
-                        result,
-                        batch,
-                        permit,
-                    }) => {
-                        let _permit = permit;
-                        settle_error(
-                            &pool,
-                            &self.gate,
-                            &self.signal,
-                            pool.wait_batch(batch).await,
-                        )?;
-                        Ok(result)
-                    }
-                    Err(_) => Err(AnyError::from(handle_recv_error(oneshot::RecvError))),
-                },
-                Err((PushErrorKind::Closed, job)) => {
-                    drop(job);
-                    Err(crate::service::gate::closed_gate_error())
-                }
-                Err((PushErrorKind::WorkerSpawnFailed, job)) => {
-                    drop(job);
-                    Err(Error::Full("compute worker unavailable".into()).into())
-                }
-            };
+            return self.submit_local_tx_fast(pool, tx, permit).await;
         }
+        let direct = self.direct_context();
         let task = self.handle.spawn(async move {
             let _permit = permit;
             direct.gate.wait_ready(false).await?;
@@ -620,7 +643,7 @@ impl TxPoolController {
 
     /// Remove tx from tx-pool
     pub fn remove_local_tx(&self, tx_hash: Byte32) -> Result<bool, AnyError> {
-        reject_callback_mutation!("remove_local_tx");
+        reject_callback_mutation("remove_local_tx")?;
         self.run_blocking_async(AdmissionLane::Ordinary, false, move |pool| async move {
             pool.remove_local(&tx_hash)
                 .await
@@ -636,7 +659,7 @@ impl TxPoolController {
         declared_cycles: Cycle,
         peer: PeerIndex,
     ) -> Result<(), AnyError> {
-        reject_callback_mutation!("submit_remote_tx");
+        reject_callback_mutation("submit_remote_tx")?;
         let transaction = bounded_direct_transaction(tx)?.map_err(AnyError::from)?;
         let permit = self.gate.try_admit(AdmissionLane::Ordinary)?;
         let direct = self.direct_context();
@@ -672,7 +695,7 @@ impl TxPoolController {
         impl Future<Output = Result<RemoteTxBatchOutcome, AnyError>> + Send + 'static,
         AnyError,
     > {
-        reject_callback_mutation!("submit_remote_txs");
+        reject_callback_mutation("submit_remote_txs")?;
         #[cfg(feature = "profiling")]
         let _batch_span = tracing::trace_span!(
             target: "ckb_tx_pool_profile",
@@ -698,7 +721,7 @@ impl TxPoolController {
                     Ok(Ok(())) => Ok(RemoteTxBatchOutcome::complete(offered)),
                     Ok(Err((completed, error))) => {
                         if matches!(error, Error::Fault(_)) {
-                            escalate_fault(&pool, &direct.gate, &direct.signal);
+                            direct.guard().escalate_fault(&pool);
                         }
                         Ok(RemoteTxBatchOutcome::failed(
                             offered,
@@ -707,7 +730,7 @@ impl TxPoolController {
                         ))
                     }
                     Err(_) => {
-                        let error = fault_on_unwind(&pool, &direct.gate, &direct.signal);
+                        let error = direct.guard().fault_on_unwind(&pool);
                         Ok(RemoteTxBatchOutcome::failed(offered, 0, error))
                     }
                 }
@@ -809,22 +832,22 @@ impl TxPoolController {
 
     /// Clear all transactions and install an explicit replacement snapshot.
     pub fn clear_pool(&self, new_snapshot: Arc<Snapshot>) -> Result<(), AnyError> {
-        reject_callback_mutation!("clear_pool");
-        send_admitted_chain_control!(self, Clear, ClearScope::ResetTo(new_snapshot))
+        reject_callback_mutation("clear_pool")?;
+        self.send_admitted_clear(ClearScope::ResetTo(new_snapshot))
     }
 
     /// Clear all transactions at the tip current in the ordered control lane.
     pub fn clear_current_pool(&self) -> Result<(), AnyError> {
-        reject_callback_mutation!("clear_current_pool");
-        send_admitted_chain_control!(self, Clear, ClearScope::All)
+        reject_callback_mutation("clear_current_pool")?;
+        self.send_admitted_clear(ClearScope::All)
     }
 
     /// Clears every preaccepted transaction and retained replacement history without
     /// touching the already-accepted pool. The method name is retained for
     /// controller API compatibility.
     pub fn clear_verify_queue(&self) -> Result<(), AnyError> {
-        reject_callback_mutation!("clear_verify_queue");
-        send_admitted_chain_control!(self, Clear, ClearScope::Unaccepted)
+        reject_callback_mutation("clear_verify_queue")?;
+        self.send_admitted_clear(ClearScope::Unaccepted)
     }
 
     /// Returns information about all transactions in the pool.
@@ -850,7 +873,7 @@ impl TxPoolController {
 
     /// Saves tx pool into disk.
     pub fn save_pool(&self) -> Result<(), AnyError> {
-        reject_callback_mutation!("save_pool");
+        reject_callback_mutation("save_pool")?;
         info!("Please be patient, tx-pool are saving data into disk ...");
         self.run_blocking_async(AdmissionLane::Ordinary, false, |pool| async move {
             pool.save().await
@@ -859,7 +882,7 @@ impl TxPoolController {
 
     /// Updates IBD state.
     pub fn update_ibd_state(&self, in_ibd: bool) -> Result<(), AnyError> {
-        reject_callback_mutation!("update_ibd_state");
+        reject_callback_mutation("update_ibd_state")?;
         self.send_chain_control(in_ibd, ChainControl::UpdateIBDState)
     }
 
@@ -918,7 +941,7 @@ impl TxPoolController {
     /// Plug tx-pool entry to tx-pool, skip verification. only for test
     #[cfg(feature = "internal")]
     pub fn plug_entry(&self, entries: Vec<TxEntry>, target: PlugTarget) -> Result<(), AnyError> {
-        reject_callback_mutation!("plug_entry");
+        reject_callback_mutation("plug_entry")?;
         self.run_blocking_async(AdmissionLane::Ordinary, false, move |pool| async move {
             pool.plug(entries, target).await
         })
@@ -938,7 +961,7 @@ impl TxPoolController {
     /// Resolve a transaction through the integration-test RPC and enqueue its
     /// script verification. Success acknowledges the queue, not final validity.
     pub fn submit_local_test_tx(&self, tx: TransactionView) -> Result<SubmitTxResult, AnyError> {
-        reject_callback_mutation!("submit_local_test_tx");
+        reject_callback_mutation("submit_local_test_tx")?;
         let tx = match bounded_direct_transaction(tx)? {
             Ok(tx) => tx,
             Err(reason) => return Ok(Err(reason)),

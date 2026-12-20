@@ -62,7 +62,7 @@ fn basic_insert_and_remove() {
 #[test]
 fn candidate_uncle_source_version_exhaustion_is_typed_and_mutation_free() {
     let mut candidates = CandidateUncles::new();
-    candidates.source_version = CandidateUncleSourceReceipt(u64::MAX);
+    candidates.source_version = CandidateUncleVersion(u64::MAX);
     let block = uncle(0, 0);
 
     assert_eq!(
@@ -70,18 +70,15 @@ fn candidate_uncle_source_version_exhaustion_is_typed_and_mutation_free() {
         Err(CandidateUncleMutationError::SourceVersionExhausted)
     );
     assert!(candidates.is_empty());
-    assert_eq!(
-        candidates.source_version,
-        CandidateUncleSourceReceipt(u64::MAX)
-    );
+    assert_eq!(candidates.source_version, CandidateUncleVersion(u64::MAX));
 
-    candidates.source_version = CandidateUncleSourceReceipt(0);
+    candidates.source_version = CandidateUncleVersion(0);
     assert!(
         candidates
             .try_insert(block.clone())
             .expect("fixture source version has capacity")
     );
-    candidates.source_version = CandidateUncleSourceReceipt(u64::MAX);
+    candidates.source_version = CandidateUncleVersion(u64::MAX);
     assert_eq!(
         candidates.try_remove_by_number(&block),
         Err(CandidateUncleMutationError::SourceVersionExhausted)

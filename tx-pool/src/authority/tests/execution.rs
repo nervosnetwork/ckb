@@ -1,17 +1,99 @@
 use super::*;
 use crate::authority::chain::ClearScope;
 use crate::authority::model::RemoteOrigin;
+use crate::persisted::PersistenceSnapshot;
 use crate::{
     authority::{model::Status, state::OwnerEdit, tests::common::*},
     callback::Callbacks,
     network::DummyTxPoolNetwork,
 };
-use ckb_types::packed::OutPoint;
+use ckb_types::{core::tx_pool::TxStatus, packed::OutPoint};
 use ckb_util::Mutex;
 use ckb_verification::cache::init_cache;
 use futures_util::FutureExt;
 use std::collections::BTreeSet;
 use std::future::Future;
+
+impl Pool {
+    pub(crate) fn assert_state_invariants_for_test(&self) {
+        use super::super::eviction::EvictionKey;
+        let state = self.store.state_read();
+        assert_eq!(
+            state.owners.len(),
+            state.proposals.len(),
+            "owners and proposals index cardinality must match"
+        );
+        let accepted_entries: Vec<&Arc<Entry>> = state
+            .owners
+            .values()
+            .filter(|entry| entry.accepted().is_some())
+            .collect();
+        assert_eq!(
+            state.usage.accepted.items,
+            accepted_entries.len(),
+            "accepted usage item count must match accepted owners"
+        );
+        assert_eq!(
+            state.eviction_bounds.len(),
+            accepted_entries.len(),
+            "eviction_bounds must track every accepted owner"
+        );
+        let mut expected_gap = 0usize;
+        let mut expected_proposed = 0usize;
+        for entry in &accepted_entries {
+            let accepted = entry.accepted().unwrap();
+            let bound = EvictionKey::new(accepted, entry.arrival, entry.hash_bytes());
+            assert!(
+                state.eviction_bounds.contains(&bound),
+                "eviction_bounds missing accepted owner"
+            );
+            let status = accepted.status(&state.snapshot);
+            expected_gap += usize::from(status == Status::Gap);
+            expected_proposed += usize::from(status == Status::Proposed);
+        }
+        assert_eq!(state.gap_count, expected_gap, "gap_count mismatch");
+        assert_eq!(
+            state.proposed_count, expected_proposed,
+            "proposed_count mismatch"
+        );
+        let expected_spent_deps = state
+            .cell_deps
+            .keys()
+            .filter(|key| state.spenders.contains_key(*key))
+            .count();
+        assert_eq!(
+            state.spent_deps_count, expected_spent_deps,
+            "spent_deps_count mismatch"
+        );
+        let recomputed = membership::aggregates(
+            accepted_entries.into_iter(),
+            self.config.max_ancestors_count,
+        )
+        .expect("accepted graph must be acyclic and within ancestor limit");
+        for (hash, totals) in &recomputed {
+            let live = state
+                .descendant_aggregate(hash)
+                .expect("live descendant aggregate exists");
+            assert_eq!(
+                live, totals.descendants,
+                "incremental descendant aggregate diverged from exact recomputation"
+            );
+            assert_eq!(
+                state.descendants.contains_key(hash),
+                totals.descendants.count > 1,
+                "leaves must be omitted from descendants map"
+            );
+        }
+        assert_eq!(
+            state.descendants.len(),
+            recomputed
+                .values()
+                .filter(|t| t.descendants.count > 1)
+                .count(),
+            "descendants map must contain no stale entries"
+        );
+    }
+}
 
 #[path = "stability.rs"]
 mod stability;
@@ -593,7 +675,7 @@ async fn pause_during_compute_capacity_wait_refunds_permit_and_stop_wakes_waiter
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn suspended_transaction_handlers_leave_chain_completion_independent() {
-    use crate::service::{DEFAULT_CHANNEL_SIZE, TxPoolServiceBuilder};
+    use crate::service::{ORDINARY_REQUEST_CAPACITY, TxPoolServiceBuilder};
 
     let directory = tempfile::tempdir().unwrap();
     let configuration = TxPoolConfig {
@@ -626,7 +708,7 @@ async fn suspended_transaction_handlers_leave_chain_completion_independent() {
     let generation = builder.start_with_handle(DummyTxPoolNetwork);
     within(async {
         while !controller.service_started()
-            || controller.gate.ordinary_available() != DEFAULT_CHANNEL_SIZE - count
+            || controller.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY - count
         {
             tokio::task::yield_now().await;
         }
@@ -1455,12 +1537,11 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                         let view = pool.store.snapshot().0;
                         commit_edits(
                             &pool.store,
-                            vec![OwnerEdit {
-                                hash: next.hash_bytes(),
-                                before: current,
-                                after: Some(Arc::clone(&next)),
-                                ancestors: None,
-                            }],
+                            vec![OwnerEdit::new(
+                                next.hash_bytes(),
+                                current,
+                                Some(Arc::clone(&next)),
+                            )],
                             Vec::new(),
                         )
                         .unwrap();
@@ -1846,13 +1927,48 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
                 .accepted()
                 .is_some()
         );
+        // Symmetric read-before-spend admission: a non-ancestor `cell_dep` reader arriving AFTER
+        // a pool spender is valid (it can execute before the spender in a block,
+        // or be retired if the spender confirms first).
+        within(pool.test_accept(bounded(candidate.clone())))
+            .await
+            .unwrap()
+            .unwrap();
+        within(pool.submit_local(bounded(candidate.clone())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            pool.store
+                .point(&candidate.hash())
+                .1
+                .unwrap()
+                .accepted()
+                .is_some()
+        );
+        assert!(
+            pool.store
+                .point(&spender.hash())
+                .1
+                .unwrap()
+                .accepted()
+                .is_some()
+        );
+
+        // Strict-ancestor conflict: a descendant of `spender` (`spender ->_dep bad`)
+        // reading `spent` via cell_dep/dep_group is always consensus-invalid and MUST
+        // be rejected with `OutPointError::Dead(spent)`.
+        let bad_descendant = funded_tx(OutPoint::new(spender.hash(), 0), 19_999_998_000)
+            .as_advanced_builder()
+            .set_cell_deps(candidate.cell_deps_iter().collect())
+            .build();
         let before = pool.pool_info().await.unwrap();
         for dry_run in [true, false] {
             let result = within(async {
                 if dry_run {
-                    pool.test_accept(bounded(candidate.clone())).await
+                    pool.test_accept(bounded(bad_descendant.clone())).await
                 } else {
-                    pool.submit_local(bounded(candidate.clone())).await
+                    pool.submit_local(bounded(bad_descendant.clone())).await
                 }
             })
             .await
@@ -1860,7 +1976,7 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
             assert!(
                 matches!(result, Err(Reject::Resolve(OutPointError::Dead(point))) if point == spent)
             );
-            assert!(pool.store.point(&candidate.hash()).1.is_none());
+            assert!(pool.store.point(&bad_descendant.hash()).1.is_none());
             let after = pool.pool_info().await.unwrap();
             assert_eq!(after.pending_size, before.pending_size);
             assert_eq!(after.orphan_size, 0);
@@ -2607,12 +2723,11 @@ async fn requeue_preserves_a_concurrent_successor_or_removal() {
             *pool.store.before_commit.lock() = None;
             commit_edits(
                 &pool.store,
-                vec![OwnerEdit {
-                    hash: original.hash_bytes(),
-                    before: Some(Arc::clone(&original)),
-                    after: next.clone(),
-                    ancestors: None,
-                }],
+                vec![OwnerEdit::new(
+                    original.hash_bytes(),
+                    Some(Arc::clone(&original)),
+                    next.clone(),
+                )],
                 Vec::new(),
             )
             .unwrap();
@@ -3315,7 +3430,8 @@ async fn save_omits_chain_spent_history_without_losing_live_recovery() {
     captured
         .owners
         .sort_by_key(|entry| !Arc::ptr_eq(entry, &indirect));
-    let saved = persistence_snapshot(captured, configuration.max_ancestors_count).unwrap();
+    let saved =
+        persistence::persistence_snapshot(captured, configuration.max_ancestors_count).unwrap();
     assert_eq!(saved.recovery, expected);
 
     within(pool.save()).await.unwrap();
@@ -3810,7 +3926,10 @@ async fn local_removal_completes_the_accepted_closure_beyond_an_expiry_page() {
     let root_hash = accept(&pool.store, output_tx(7400), 1, 1, Status::Pending);
     let _root = pool.store.point(&root_hash).1.unwrap();
     let dependency = OutPoint::new(root_hash.clone(), 0);
-    for nonce in 0..crate::constants::MAX_POOL_MUTATION_CANDIDATES {
+    // 98 children + 1 late child + root = 100 (MAX_POOL_MUTATION_CANDIDATES),
+    // still spanning multiple expiry pages (page = 32) so local removal exercises
+    // complete accepted-closure cleanup.
+    for nonce in 0..(crate::constants::MAX_POOL_MUTATION_CANDIDATES - 2) {
         accept(
             &pool.store,
             spend(
@@ -4126,7 +4245,7 @@ async fn relay_overflow_rechecks_pending_hashes_against_accepted_owners() {
     let unverified = entry(&pool.store, tx(8121), Source::Local);
     insert(&pool.store, Arc::clone(&unverified));
     let receiver = crate::service::TxVerificationResultReceiver::from_authority(drain);
-    for i in 0..=crate::service::DEFAULT_CHANNEL_SIZE {
+    for i in 0..=crate::service::ORDINARY_REQUEST_CAPACITY {
         sink.publish(TxVerificationResult::Reject {
             tx_hash: tx(u32::try_from(i).unwrap()).hash(),
         });

@@ -219,7 +219,9 @@ async fn template_refreshes_only_final_transaction_proofs() {
         owners,
         ..
     } = driver.store.capture_accepted();
-    let selection = Selection::new(&owners, &snapshot, config().max_ancestors_count).unwrap();
+    let selection =
+        crate::authority::packing::Selection::new(&owners, &snapshot, config().max_ancestors_count)
+            .unwrap();
     let transactions = selection
         .for_block()
         .unwrap()
@@ -232,7 +234,7 @@ async fn template_refreshes_only_final_transaction_proofs() {
     let (_, proofs) = TemplateSource::from_content(
         view,
         driver.store.state_read().accepted_removal_revision,
-        &selection,
+        selection.candidates().iter().map(|c| c.owner()),
         &transactions,
         &[proposal.transaction.transaction.proposal_short_id()],
     )
@@ -318,7 +320,7 @@ fn template_sources_follow_final_contents_and_overlapping_proposals() {
     let (source, proofs) = TemplateSource::from_content(
         view,
         accepted_removal_revision,
-        &selection,
+        selection.candidates().iter().map(|c| c.owner()),
         &transactions,
         &[kept.proposal_short_id(), proposal.proposal_short_id()],
     )

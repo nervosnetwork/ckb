@@ -3,14 +3,17 @@
 use super::{
     budget::ActivePermit,
     model::{Entry, Error, Premises, Resolved, Source, Status, VerifiedScripts, status},
-    service::{ComputePermit, ComputePool},
+    service::ComputePermit,
     store::Store,
 };
 use crate::{
     error::Reject,
-    verification::{script_group_count, try_verify_rtx_sync, verify_rtx_with_compute},
+    verification::{
+        VerifyRuntime, script_group_count, try_verify_rtx_sync, verify_rtx_with_compute,
+    },
 };
 use ckb_app_config::TxPoolConfig;
+#[cfg(test)]
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
 #[cfg(any(test, feature = "internal"))]
@@ -18,7 +21,9 @@ use ckb_types::core::TransactionView;
 use ckb_types::packed::OutPoint;
 use ckb_verification::{TxVerifyEnv, cache::TxVerificationCache};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::RwLock;
+#[cfg(test)]
+use tokio::sync::watch;
 
 mod resolution;
 pub(super) use resolution::{prefetch_points, resolve, resolve_for_view, resolve_prefetched};
@@ -141,9 +146,9 @@ pub(super) fn environment(status: Status, snapshot: &Snapshot) -> TxVerifyEnv {
 }
 
 /// Synchronous local verification executed inside the caller's existing
-/// `block_in_place` frame, avoiding a second runtime offload and redundant
-/// `snapshot_checked` read lock. Returns `None` only if the outer cache RwLock
-/// is write-locked.
+/// compute or offloaded blocking frame, avoiding a second runtime offload and
+/// redundant `snapshot_checked` read lock. Returns `None` only if the outer
+/// cache `RwLock` is write-locked.
 pub(super) fn try_verify_local_sync(
     #[cfg(any(test, feature = "internal"))] store: &Store,
     snapshot: &Arc<Snapshot>,
@@ -187,12 +192,16 @@ pub(super) async fn verify(
     compute: &ComputePermit,
 ) -> Result<Verified, Error> {
     verify_with_compute(
-        store, entry, resolved, config, cache, commands, compute, None,
+        store,
+        entry,
+        resolved,
+        config,
+        compute,
+        VerifyRuntime::new(cache, commands, None),
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(
     feature = "profiling",
     tracing::instrument(
@@ -207,11 +216,9 @@ pub(super) async fn verify_with_compute(
     entry: &Entry,
     resolved: Arc<Resolved>,
     config: &TxPoolConfig,
-    cache: &RwLock<TxVerificationCache>,
-    commands: &mut watch::Receiver<ChunkCommand>,
     // Retain admitted CPU capacity through canonical verification and its VM child.
     compute: &ComputePermit,
-    compute_pool: Option<&ComputePool>,
+    runtime: VerifyRuntime<'_>,
 ) -> Result<Verified, Error> {
     let snapshot = store.snapshot_checked(resolved.view, &resolved.premises)?;
     verify_with_snapshot(
@@ -221,48 +228,43 @@ pub(super) async fn verify_with_compute(
         entry,
         resolved,
         config,
-        cache,
-        commands,
         compute,
-        compute_pool,
+        runtime,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_with_snapshot(
     #[cfg(any(test, feature = "internal"))] store: &Store,
     snapshot: Arc<Snapshot>,
     entry: &Entry,
     resolved: Arc<Resolved>,
     config: &TxPoolConfig,
-    cache: &RwLock<TxVerificationCache>,
-    commands: &mut watch::Receiver<ChunkCommand>,
     _compute: &ComputePermit,
-    compute_pool: Option<&ComputePool>,
+    runtime: VerifyRuntime<'_>,
 ) -> Result<Verified, Error> {
+    let cache = runtime.cache;
     #[cfg(any(test, feature = "internal"))]
-    let before_prepare = store.verify_observer_task(entry.transaction.hash_ref());
+    let mut runtime = runtime;
+    #[cfg(any(test, feature = "internal"))]
+    if runtime.before_prepare.is_none() {
+        runtime.before_prepare = store.verify_observer_task(entry.transaction.hash_ref());
+    }
     let environment = Arc::new(environment(status(&snapshot, &entry.proposal()), &snapshot));
     let max_cycles = entry
         .source
         .declared_cycles()
         .unwrap_or_else(|| snapshot.consensus().max_block_cycles());
-    let groups = script_group_count(&resolved.transaction);
     let time_limit = entry
         .source
-        .verification_time_limit_for_groups(config, groups);
+        .verification_time_limit_for_groups(config, || script_group_count(&resolved.transaction));
     let (outcome, timestamp, spent_cpu) = match verify_rtx_with_compute(
         snapshot,
         Arc::clone(&resolved.transaction),
         environment,
-        cache,
         max_cycles,
-        commands,
         time_limit,
-        compute_pool,
-        #[cfg(any(test, feature = "internal"))]
-        before_prepare,
+        runtime,
     )
     .await
     {

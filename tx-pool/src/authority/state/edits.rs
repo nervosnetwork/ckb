@@ -1,0 +1,660 @@
+//! Owner edit preflight validation and atomic index transitions for [`AuthorityState`].
+
+use super::{AuthorityState, CommitOutcome, clear_if_owner, insert_reader, remove_reader};
+use crate::{
+    authority::{
+        budget::{Account, Amount, Limits},
+        eviction::EvictionKey,
+        membership::Aggregate,
+        model::{Entry, Error, OutPointKey, Phase, Status, hash_key, proposal_key},
+        queue::{Queues, WorkStage},
+    },
+    util::{FastHashMap, OutPointMap, fast_hash_map},
+};
+use ckb_network::PeerIndex;
+use std::{sync::Arc, time::Instant};
+
+struct PeerUsageSnapshot {
+    first: Option<(PeerIndex, Amount)>,
+    extra: Vec<(PeerIndex, Amount)>,
+}
+
+impl PeerUsageSnapshot {
+    fn into_iter(self) -> impl Iterator<Item = (PeerIndex, Amount)> {
+        self.first.into_iter().chain(self.extra)
+    }
+}
+
+#[derive(Default)]
+struct EditPassState {
+    new_wait_entries: Vec<([u8; 32], Arc<Entry>)>,
+    rank_dirty: bool,
+    single_affected: Option<[u8; 32]>,
+    extra_affected: Vec<[u8; 32]>,
+}
+
+impl EditPassState {
+    fn record_affected(&mut self, hash: [u8; 32], replaced_accepted: bool) {
+        if replaced_accepted {
+            self.rank_dirty = true;
+        } else if !self.rank_dirty {
+            if self.single_affected.is_none() {
+                self.single_affected = Some(hash);
+            } else {
+                self.extra_affected.push(hash);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreservedIndexKeys {
+    deadline: bool,
+    peer: bool,
+    timestamp: bool,
+}
+
+#[derive(Clone, Copy)]
+struct IndexTransition {
+    is_new: bool,
+    removing: bool,
+    preserved: PreservedIndexKeys,
+    before_status: Option<Status>,
+    after_status: Option<Status>,
+}
+
+/// One validated owner transition passed into `AuthorityState::apply_edits`.
+pub(in crate::authority) struct OwnerEdit {
+    pub(in crate::authority) hash: [u8; 32],
+    pub(in crate::authority) before: Option<Arc<Entry>>,
+    pub(in crate::authority) after: Option<Arc<Entry>>,
+    /// Precomputed ancestor aggregate when admitting a new accepted owner.
+    pub(in crate::authority) ancestors: Option<Aggregate>,
+    /// Precomputed proposal status of `after` when known by the caller,
+    /// avoiding duplicate `ProposalView` probes inside `apply_edits`.
+    pub(in crate::authority) after_status: Option<Status>,
+}
+
+impl OwnerEdit {
+    pub(in crate::authority) fn new(
+        hash: [u8; 32],
+        before: Option<Arc<Entry>>,
+        after: Option<Arc<Entry>>,
+    ) -> Self {
+        Self {
+            hash,
+            before,
+            after,
+            ancestors: None,
+            after_status: None,
+        }
+    }
+
+    pub(in crate::authority) fn admit(
+        hash: [u8; 32],
+        before: Option<Arc<Entry>>,
+        after: Arc<Entry>,
+        ancestors: Aggregate,
+        status: Status,
+    ) -> Self {
+        Self {
+            hash,
+            before,
+            after: Some(after),
+            ancestors: Some(ancestors),
+            after_status: Some(status),
+        }
+    }
+
+    pub(in crate::authority) fn remove(hash: [u8; 32], before: Arc<Entry>) -> Self {
+        Self::new(hash, Some(before), None)
+    }
+
+    pub(in crate::authority) fn insert(hash: [u8; 32], after: Arc<Entry>) -> Self {
+        Self::new(hash, None, Some(after))
+    }
+
+    pub(in crate::authority) fn affects_accepted(&self) -> bool {
+        self.before.as_ref().is_some_and(|e| e.accepted().is_some())
+            || self.after.as_ref().is_some_and(|e| e.accepted().is_some())
+    }
+}
+
+/// Stack-first batch of owner edits so common single-owner commits allocate
+/// zero `Vec<OwnerEdit>` heap memory.
+pub(in crate::authority) enum EditBatch {
+    One(OwnerEdit),
+    Many {
+        edits: Vec<OwnerEdit>,
+        /// Earliest pending key observed before the batch's removals.
+        first_pending: Option<EvictionKey>,
+    },
+}
+
+impl EditBatch {
+    pub(in crate::authority) fn as_slice(&self) -> &[OwnerEdit] {
+        match self {
+            Self::One(edit) => std::slice::from_ref(edit),
+            Self::Many { edits, .. } => edits,
+        }
+    }
+
+    pub(in crate::authority) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl AuthorityState {
+    /// Check all recoverable preflight conditions BEFORE reserving outbox
+    /// notices or mutating live state.
+    pub(in crate::authority) fn preflight_edits(
+        &self,
+        edits: &[OwnerEdit],
+        limits: &Limits,
+        now: Instant,
+        wake_keys: &[OutPointKey],
+    ) -> Result<(), Error> {
+        let mut accepted_edits = 0u64;
+        let mut removed_accepted = 0u64;
+        let mut new_owners = 0usize;
+        let mut new_accepted = 0usize;
+        for edit in edits {
+            if edit.affects_accepted() {
+                accepted_edits = accepted_edits.saturating_add(1);
+            }
+            if edit.before.as_ref().is_some_and(|e| e.accepted().is_some()) {
+                removed_accepted = removed_accepted.saturating_add(1);
+            }
+            if let Some(after) = &edit.after {
+                new_owners = new_owners.saturating_add(1);
+                if after.accepted().is_some() {
+                    new_accepted = new_accepted.saturating_add(1);
+                }
+            }
+        }
+        self.accepted_revision
+            .checked_add(accepted_edits)
+            .ok_or(Error::Fault("accepted revision"))?;
+        self.accepted_removal_revision
+            .checked_add(removed_accepted)
+            .ok_or(Error::Fault("accepted removal revision"))?;
+        if new_owners > 0 {
+            self.preflight_owner_conflicts(edits, new_owners, new_accepted, now)?;
+        }
+        if let [edit] = edits {
+            self.usage
+                .check_single(edit.before.as_deref(), edit.after.as_deref(), limits)?;
+        } else {
+            self.usage.check_delta(
+                edits.iter().filter_map(|edit| edit.before.as_deref()),
+                edits.iter().filter_map(|edit| edit.after.as_deref()),
+                limits,
+            )?;
+        }
+        if !self.waiters.is_empty() {
+            self.preflight_waiters(edits, wake_keys)?;
+        }
+        Ok(())
+    }
+
+    fn preflight_owner_conflicts(
+        &self,
+        edits: &[OwnerEdit],
+        new_owners: usize,
+        new_accepted: usize,
+        now: Instant,
+    ) -> Result<(), Error> {
+        let multi = edits.len() > 1;
+        let mut changes: Option<FastHashMap<[u8; 32], &OwnerEdit>> = None;
+        let mut edit_for = |hash: &[u8; 32]| -> Option<&OwnerEdit> {
+            changes
+                .get_or_insert_with(|| {
+                    let mut map = fast_hash_map(edits.len());
+                    for edit in edits {
+                        map.insert(edit.hash, edit);
+                    }
+                    map
+                })
+                .get(hash)
+                .copied()
+        };
+        let mut new_proposals = if new_owners > 1 {
+            fast_hash_map(new_owners)
+        } else {
+            FastHashMap::default()
+        };
+        let mut new_spenders = OutPointMap::default();
+        for edit in edits {
+            let Some(after) = &edit.after else {
+                continue;
+            };
+            let proposal = proposal_key(&edit.hash);
+            let existing_proposal_conflict = self
+                .proposals
+                .get(&proposal)
+                .filter(|other| **other != edit.hash)
+                .is_some_and(|other| {
+                    !multi || edit_for(other).is_none_or(|other_edit| other_edit.after.is_some())
+                });
+            let batch_proposal_conflict = new_owners > 1
+                && new_proposals
+                    .insert(proposal, edit.hash)
+                    .is_some_and(|prev| prev != edit.hash);
+            if existing_proposal_conflict || batch_proposal_conflict {
+                return Err(Error::Full("proposal short-ID collision".into()));
+            }
+            if after
+                .preaccepted_peer()
+                .is_some_and(|peer| self.is_peer_banned(peer, now))
+            {
+                return Err(Error::Full("peer is banned".into()));
+            }
+            if let Some(accepted) = after.accepted() {
+                for cell in &accepted.transaction.resolved_inputs {
+                    let key = OutPointKey::from_out_point(&cell.out_point);
+                    let existing_spender_conflict = self
+                        .spenders
+                        .get(&key)
+                        .filter(|other| **other != edit.hash)
+                        .is_some_and(|other| {
+                            !multi
+                                || edit_for(other).is_none_or(|other_edit| {
+                                    other_edit
+                                        .before
+                                        .as_ref()
+                                        .is_none_or(|e| e.accepted().is_none())
+                                })
+                        });
+                    let batch_spender_conflict = new_accepted > 1
+                        && new_spenders
+                            .insert(key, edit.hash)
+                            .is_some_and(|prev| prev != edit.hash);
+                    if existing_spender_conflict || batch_spender_conflict {
+                        return Err(Error::Fault("multiple accepted spenders"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn before_peer_usage(&self, edits: &[OwnerEdit]) -> PeerUsageSnapshot {
+        let mut first: Option<(PeerIndex, Amount)> = None;
+        let mut extra: Vec<(PeerIndex, Amount)> = Vec::new();
+        for peer in edits
+            .iter()
+            .filter_map(|e| e.before.as_deref().and_then(Entry::preaccepted_peer))
+        {
+            match first {
+                None => first = Some((peer, self.usage.get(Account::Peer(peer)))),
+                Some((first_peer, _))
+                    if first_peer != peer && !extra.iter().any(|(p, _)| *p == peer) =>
+                {
+                    extra.push((peer, self.usage.get(Account::Peer(peer))));
+                }
+                _ => {}
+            }
+        }
+        PeerUsageSnapshot { first, extra }
+    }
+
+    /// Apply preflighted edits in three passes so wakeups see the final graph.
+    /// 1. For each edit detach its old owner, install its replacement and update indexes.
+    /// 2. Register new `Waiting`/`Replaced` rows against the final `spenders` table.
+    /// 3. Fire dependency wakes when waiters exist.
+    pub(in crate::authority) fn apply_edits(
+        &mut self,
+        edits: EditBatch,
+        mut extra_wake_keys: Vec<OutPointKey>,
+        queues: &Queues,
+        outcome: &mut CommitOutcome,
+    ) -> Result<(), Error> {
+        let edit_slice = edits.as_slice();
+        let before_fixed = self.usage.fixed_snapshot();
+        let before_peers = self.before_peer_usage(edit_slice);
+        let had_waiters = !self.waiters.is_empty();
+        self.collect_derived_wake_keys(edit_slice, had_waiters, &mut extra_wake_keys)?;
+
+        let descendants_update = self.prepare_descendants_update(edit_slice)?;
+        // Unrelated history may outlive many blocks. Only a matching wake
+        // key couples an otherwise independent insert to the waiter index.
+        let pure_leaf_insert = if extra_wake_keys.is_empty() {
+            match edit_slice {
+                [edit]
+                    if edit.before.is_none()
+                        && edit
+                            .after
+                            .as_ref()
+                            .and_then(|e| e.accepted())
+                            .is_some_and(|v| v.parents.is_empty()) =>
+                {
+                    Some(edit.hash)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let mut pass = EditPassState::default();
+
+        let (one, many) = match edits {
+            EditBatch::One(edit) => (Some(edit), Vec::new().into_iter()),
+            EditBatch::Many {
+                edits,
+                first_pending,
+            } => {
+                // Remember the pre-edit boundary first. Attaching a cheaper
+                // pending owner below will move it back in the same commit.
+                if let Some(start) = first_pending {
+                    self.pending_eviction_start = Some(start);
+                }
+                (None, edits.into_iter())
+            }
+        };
+        for edit in one.into_iter().chain(many) {
+            self.apply_one_edit(edit, queues, &mut pass, outcome)?;
+        }
+
+        if let Some(update) = descendants_update {
+            self.finish_descendants_update(update)?;
+        }
+
+        if pass.rank_dirty
+            || pass
+                .single_affected
+                .into_iter()
+                .chain(pass.extra_affected)
+                .any(|hash| self.children.contains_key(&hash))
+        {
+            self.rank_generation = self.rank_generation.saturating_add(1);
+            self.pending_ranks.invalidate();
+        }
+
+        if !pass.new_wait_entries.is_empty() || (had_waiters && !extra_wake_keys.is_empty()) {
+            self.register_and_fire_waiters(
+                had_waiters,
+                pass.new_wait_entries,
+                extra_wake_keys,
+                outcome,
+            )?;
+        }
+
+        if self
+            .usage
+            .has_returned_capacity_since(before_fixed, before_peers.into_iter())
+        {
+            outcome.maintenance_ready = true;
+        }
+        self.record_mutation(pure_leaf_insert);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Preflight validated revision bounds and exact owner membership bounds phase counts."
+    )]
+    fn apply_one_edit(
+        &mut self,
+        edit: OwnerEdit,
+        queues: &Queues,
+        pass: &mut EditPassState,
+        outcome: &mut CommitOutcome,
+    ) -> Result<(), Error> {
+        let OwnerEdit {
+            hash,
+            before,
+            after,
+            ancestors,
+            after_status,
+        } = edit;
+        if let (Some(old), Some(new)) = (&before, &after)
+            && Arc::ptr_eq(old, new)
+        {
+            return Ok(());
+        }
+        let before_status = before
+            .as_deref()
+            .and_then(Entry::accepted)
+            .map(|accepted| accepted.status(&self.snapshot));
+        let after_status = after
+            .as_deref()
+            .and_then(Entry::accepted)
+            .map(|accepted| after_status.unwrap_or_else(|| accepted.status(&self.snapshot)));
+        let before_accepted = before_status.is_some();
+        let after_accepted = after_status.is_some();
+        let affects_accepted = before_accepted || after_accepted;
+        let affects_proposed =
+            before_status == Some(Status::Proposed) || after_status == Some(Status::Proposed);
+        if affects_accepted {
+            outcome.template_changed = true;
+            if self
+                .pending_ranks
+                .is_current(self.rank_generation, usize::MAX)
+            {
+                self.pending_ranks.update(
+                    self.rank_generation,
+                    before.as_deref().zip(before_status),
+                    after.as_deref().zip(after_status),
+                    ancestors,
+                );
+            }
+            pass.record_affected(hash, before_accepted && after_accepted);
+        }
+        if after
+            .as_ref()
+            .is_some_and(|e| WorkStage::for_phase(&e.phase).is_some())
+        {
+            outcome.work_ready = true;
+        }
+
+        let transition = IndexTransition {
+            is_new: before.is_none(),
+            removing: after.is_none(),
+            preserved: PreservedIndexKeys {
+                deadline: before.as_deref().and_then(Entry::preaccepted_deadline)
+                    == after.as_deref().and_then(Entry::preaccepted_deadline),
+                peer: before.as_deref().and_then(Entry::preaccepted_peer)
+                    == after.as_deref().and_then(Entry::preaccepted_peer),
+                timestamp: before
+                    .as_deref()
+                    .and_then(Entry::accepted)
+                    .map(|a| a.timestamp)
+                    == after
+                        .as_deref()
+                        .and_then(Entry::accepted)
+                        .map(|a| a.timestamp),
+            },
+            before_status,
+            after_status,
+        };
+        self.usage.apply_edit(before.as_deref(), after.as_deref())?;
+
+        if let Some(old) = &before {
+            self.detach_owner(hash, old, transition, queues, outcome);
+        }
+        if let Some(new) = after {
+            self.attach_owner(
+                hash,
+                new,
+                transition,
+                queues,
+                &mut pass.new_wait_entries,
+                outcome,
+            );
+        }
+        if affects_accepted {
+            self.accepted_revision += 1;
+        }
+        if affects_proposed {
+            self.proposed_revision = self.proposed_revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Preflight validated revision bounds and exact owner membership bounds phase and spent-dep counts."
+    )]
+    fn detach_owner(
+        &mut self,
+        hash: [u8; 32],
+        old: &Arc<Entry>,
+        transition: IndexTransition,
+        queues: &Queues,
+        outcome: &mut CommitOutcome,
+    ) {
+        if WorkStage::for_phase(&old.phase).is_some() {
+            queues.remove(old);
+        }
+        if old.preaccepted() {
+            self.preaccepted_owners.remove(&hash);
+        }
+        if matches!(old.phase, Phase::Waiting(_)) {
+            self.waiting_owners.remove(&hash);
+        }
+        if !transition.preserved.deadline
+            && let Some(deadline) = old.preaccepted_deadline()
+        {
+            self.deadlines.remove(&(deadline, hash));
+        }
+        if !transition.preserved.peer
+            && let Some(peer) = old.preaccepted_peer()
+            && let Some(members) = self.peer_members.get_mut(&peer)
+        {
+            members.remove(&hash);
+            if members.is_empty() {
+                self.peer_members.remove(&peer);
+            }
+        }
+        match &old.phase {
+            Phase::Accepted(accepted) => {
+                if let Some(status) = transition.before_status {
+                    self.gap_count -= usize::from(status == Status::Gap);
+                    self.proposed_count -= usize::from(status == Status::Proposed);
+                }
+                if !transition.preserved.timestamp {
+                    self.accepted_times.remove(&(accepted.timestamp, hash));
+                }
+                let key = EvictionKey::new(accepted, old.arrival, hash);
+                self.eviction_bounds.remove(&key);
+                for cell in &accepted.transaction.resolved_inputs {
+                    let key = OutPointKey::from_out_point(&cell.out_point);
+                    if clear_if_owner(&mut self.spenders, key, hash)
+                        && self.cell_deps.contains_key(&key)
+                    {
+                        self.spent_deps_count -= 1;
+                    }
+                }
+                for point in accepted.dependencies() {
+                    let key = OutPointKey::from_out_point(point);
+                    if remove_reader(&mut self.cell_deps, key, &hash)
+                        && self.spenders.contains_key(&key)
+                    {
+                        self.spent_deps_count -= 1;
+                    }
+                }
+                for parent in &accepted.parents {
+                    remove_reader(&mut self.children, hash_key(parent), &hash);
+                }
+                self.accepted_removal_revision += 1;
+            }
+            Phase::Waiting(keys) => self.remove_waiter_keys(&hash, keys),
+            Phase::Replaced(triggers) => {
+                self.history_by_arrival.remove(&(old.arrival, hash));
+                self.remove_waiter_keys(&hash, triggers.keys());
+            }
+            Phase::Resolve | Phase::Verify(_) => {}
+        }
+        if transition.removing {
+            clear_if_owner(&mut self.proposals, proposal_key(&hash), hash);
+            if let Some(retired) = self.owners.remove(&hash) {
+                outcome.retired.owners.push(retired);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Exact owner membership bounds phase and spent-dep counts."
+    )]
+    fn attach_owner(
+        &mut self,
+        hash: [u8; 32],
+        new: Arc<Entry>,
+        transition: IndexTransition,
+        queues: &Queues,
+        new_wait_entries: &mut Vec<([u8; 32], Arc<Entry>)>,
+        outcome: &mut CommitOutcome,
+    ) {
+        if new.preaccepted() {
+            self.preaccepted_owners.insert(hash);
+        }
+        if matches!(new.phase, Phase::Waiting(_)) {
+            self.waiting_owners.insert(hash);
+        }
+        if !transition.preserved.deadline
+            && let Some(deadline) = new.preaccepted_deadline()
+        {
+            self.deadlines.insert((deadline, hash));
+        }
+        if !transition.preserved.peer
+            && let Some(peer) = new.preaccepted_peer()
+        {
+            self.peer_members.entry(peer).or_default().insert(hash);
+        }
+        match &new.phase {
+            Phase::Accepted(accepted) => {
+                let status = transition.after_status;
+                if let Some(status) = status {
+                    self.gap_count += usize::from(status == Status::Gap);
+                    self.proposed_count += usize::from(status == Status::Proposed);
+                }
+                if !transition.preserved.timestamp {
+                    self.accepted_times.insert((accepted.timestamp, hash));
+                }
+                let key = EvictionKey::new(accepted, new.arrival, hash);
+                if status == Some(Status::Pending)
+                    && let Some(start) = &mut self.pending_eviction_start
+                {
+                    *start = (*start).min(key);
+                }
+                self.eviction_bounds.insert(key);
+                for cell in &accepted.transaction.resolved_inputs {
+                    let key = OutPointKey::from_out_point(&cell.out_point);
+                    let had_spender = self.spenders.insert(key, hash).is_some();
+                    if !had_spender && self.cell_deps.contains_key(&key) {
+                        self.spent_deps_count += 1;
+                    }
+                }
+                for point in accepted.dependencies() {
+                    let key = OutPointKey::from_out_point(point);
+                    if insert_reader(&mut self.cell_deps, key, hash)
+                        && self.spenders.contains_key(&key)
+                    {
+                        self.spent_deps_count += 1;
+                    }
+                }
+                for parent in &accepted.parents {
+                    insert_reader(&mut self.children, hash_key(parent), hash);
+                }
+            }
+            Phase::Waiting(_) | Phase::Replaced(_) => {
+                if matches!(new.phase, Phase::Replaced(_)) {
+                    self.history_by_arrival.insert((new.arrival, hash));
+                }
+                new_wait_entries.push((hash, Arc::clone(&new)));
+            }
+            Phase::Resolve | Phase::Verify(_) => {}
+        }
+        if transition.is_new {
+            self.proposals.insert(proposal_key(&hash), hash);
+        }
+        if WorkStage::for_phase(&new.phase).is_some() {
+            queues.insert(&new);
+        }
+        if let Some(retired) = self.owners.insert(hash, new) {
+            outcome.retired.owners.push(retired);
+        }
+    }
+}

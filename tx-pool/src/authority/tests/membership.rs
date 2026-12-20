@@ -7,7 +7,7 @@ use super::common::*;
 use crate::{callback::CallbackEvent, error::Reject};
 use ckb_app_config::TxPoolConfig;
 use ckb_types::{
-    core::{Capacity, FeeRate, tx_pool::get_transaction_weight},
+    core::{Capacity, FeeRate, error::OutPointError, tx_pool::get_transaction_weight},
     packed::{Byte32, OutPoint},
 };
 use std::collections::BTreeSet;
@@ -441,9 +441,15 @@ fn capacity_trim_preserves_candidate_ancestry_and_reports_its_late_descendants()
 
 #[test]
 fn capacity_skips_a_low_rank_family_too_large_for_one_mutation() {
+    // 1. Structural pinning prevention: a single root cannot accumulate > 100
+    //    total members (`root + 99 children = 100` succeeds; the 100th child is
+    //    proactively rejected at admission).
+    // 2. Eviction still skips a low-rank family when removing it would exceed
+    //    the remaining per-transition budget (here 1 RBF victim + 100-member
+    //    family = 101 > 100), evicting the smaller higher-rank victim instead.
     let parent = output_tx(90_100);
     let parent_point = OutPoint::new(parent.hash(), 0);
-    let children: Vec<_> = (0..101)
+    let children: Vec<_> = (0..99)
         .map(|index| {
             spend(
                 90_101 + index,
@@ -452,14 +458,19 @@ fn capacity_skips_a_low_rank_family_too_large_for_one_mutation() {
             )
         })
         .collect();
+    let pinning_child = spend(90_200, &[point(199)], std::slice::from_ref(&parent_point));
+    let rbf_input = point(200);
+    let rbf_victim = spend(90_201, std::slice::from_ref(&rbf_input), &[]);
     let victim = spend(90_202, &[point(201)], &[point(202)]);
-    let candidate = spend(90_203, &[point(203)], &[point(204)]);
+    let candidate = spend(90_203, &[rbf_input, point(203)], &[point(204)]);
     let configuration = TxPoolConfig {
+        min_rbf_rate: FeeRate::from_u64(1),
         max_tx_pool_size: parent.data().serialized_size_in_block()
             + children
                 .iter()
                 .map(|child| child.data().serialized_size_in_block())
                 .sum::<usize>()
+            + rbf_victim.data().serialized_size_in_block()
             + victim.data().serialized_size_in_block(),
         ..config()
     };
@@ -471,20 +482,35 @@ fn capacity_skips_a_low_rank_family_too_large_for_one_mutation() {
         .cloned()
         .map(|child| accept(&store, child, child_fee, 1, Status::Pending))
         .collect();
+    let pinned_entry = entry(&store, pinning_child, Source::Local);
+    let (_, pinned_reject) = commit_admission(
+        &store,
+        &pinned_entry,
+        child_fee,
+        1,
+        Status::Pending,
+        &configuration,
+    )
+    .unwrap();
+    assert!(matches!(pinned_reject, Some(Reject::Full(_))));
+
     let family_weight = get_transaction_weight(parent.data().serialized_size_in_block(), 1)
         + children
             .iter()
             .map(|child| get_transaction_weight(child.data().serialized_size_in_block(), 1))
             .sum::<u64>();
-    let family_rate = FeeRate::calculate(Capacity::shannons(1 + child_fee * 101), family_weight);
+    let family_rate = FeeRate::calculate(Capacity::shannons(1 + child_fee * 99), family_weight);
     let victim_weight = get_transaction_weight(victim.data().serialized_size_in_block(), 1);
     let victim_fee = family_rate.fee(victim_weight).as_u64() + victim_weight.div_ceil(1000) + 1;
     let victim_rate = FeeRate::calculate(Capacity::shannons(victim_fee), victim_weight);
     assert!(victim_rate > family_rate);
     let child_weight = get_transaction_weight(children[0].data().serialized_size_in_block(), 1);
     assert!(victim_rate < FeeRate::calculate(Capacity::shannons(child_fee), child_weight));
+    let rbf_victim_hash = accept(&store, rbf_victim, 10, 1, Status::Pending);
     let victim_hash = accept(&store, victim, victim_fee, 1, Status::Pending);
 
+    // Candidate replaces `rbf_victim` (1 slot used) and needs extra bytes beyond
+    // `rbf_victim`'s size, so evicting the 100-member family would hit 101 > 100.
     let candidate = entry(&store, candidate, Source::Local);
     let (_, reject) = commit_admission(
         &store,
@@ -499,6 +525,7 @@ fn capacity_skips_a_low_rank_family_too_large_for_one_mutation() {
     let accepted = hashes(&store);
     assert!(accepted.contains(&parent_hash));
     assert!(child_hashes.is_subset(&accepted));
+    assert!(!accepted.contains(&rbf_victim_hash));
     assert!(!accepted.contains(&victim_hash));
     assert!(accepted.contains(&candidate.hash()));
 }
@@ -809,26 +836,53 @@ fn admitting_a_late_producer_updates_preexisting_child_ancestry() {
 
 #[test]
 fn a_late_producer_does_not_turn_conditional_reader_order_into_causal_ancestry() {
+    // 1. A late producer `parent` that spends `input` while a causal child ALREADY
+    //    reads `input` (`parent ->_dep child` AND `child <_ord parent`) is
+    //    consensus-invalid and must be rejected with `OutPointError::Dead(input)`.
     let store = store();
     let input = point(10);
     let parent = spend(28, std::slice::from_ref(&input), &[]);
-    let child = spend(29, &[], &[OutPoint::new(parent.hash(), 0), input]);
-    let old = accept(&store, child, 1, 1, Status::Pending);
+    let invalid_child = spend(29, &[], &[OutPoint::new(parent.hash(), 0), input.clone()]);
+    let _old = accept(&store, invalid_child, 1, 1, Status::Pending);
     let candidate = entry(&store, parent, Source::Local);
     let (_, reject) =
         commit_admission(&store, &candidate, 1000, 1, Status::Pending, &config()).unwrap();
-    assert!(reject.is_none());
+    assert!(matches!(
+        reject,
+        Some(Reject::Resolve(OutPointError::Dead(dead))) if dead == input
+    ));
+
+    // 2. A non-descendant `cell_dep` `reader` reading `input` plus a valid causal
+    //    child reading only `OutPoint(parent, 0)` admits cleanly without turning
+    //    `reader` into a causal ancestor of `parent`.
+    let store2 = super::common::store();
+    let input2 = point(12);
+    let parent2 = spend(30, std::slice::from_ref(&input2), &[]);
+    let reader = spend(31, &[], &[input2]);
+    let valid_child = spend(32, &[], &[OutPoint::new(parent2.hash(), 0)]);
+    let reader_hash = accept(&store2, reader, 1, 1, Status::Pending);
+    let child_hash = accept(&store2, valid_child, 1, 1, Status::Pending);
+    let cand2 = entry(&store2, parent2, Source::Local);
+    let (_, reject2) =
+        commit_admission(&store2, &cand2, 1000, 1, Status::Pending, &config()).unwrap();
+    assert!(reject2.is_none());
     assert_eq!(
-        hashes(&store),
-        BTreeSet::from([old.clone(), candidate.hash()])
+        hashes(&store2),
+        BTreeSet::from([reader_hash, child_hash.clone(), cand2.hash()])
     );
     assert_eq!(
-        store.point(&old).1.unwrap().accepted().unwrap().parents,
-        BTreeSet::from([candidate.hash()])
+        store2
+            .point(&child_hash)
+            .1
+            .unwrap()
+            .accepted()
+            .unwrap()
+            .parents,
+        BTreeSet::from([cand2.hash()])
     );
     assert!(
-        store
-            .point(&candidate.hash())
+        store2
+            .point(&cand2.hash())
             .1
             .unwrap()
             .accepted()
@@ -888,10 +942,10 @@ fn accepted_removal_preserves_unrelated_shared_dependency_readers() {
 
 #[test]
 fn dependency_reader_fanout_does_not_consume_spender_ancestry_or_mutation_budget() {
+    // 1,200 `cell_dep` readers of a live on-chain cell `shared` have no unconfirmed
+    // causal parent and never consume the spender's ancestry or family budget.
     let store = store();
-    let parent = output_tx(9000);
-    let parent_hash = accept(&store, parent, 1, 1, Status::Pending);
-    let shared = OutPoint::new(parent_hash.clone(), 0);
+    let shared = point(90);
     for seed in 0..1200 {
         accept(
             &store,
@@ -909,15 +963,15 @@ fn dependency_reader_fanout_does_not_consume_spender_ancestry_or_mutation_budget
     };
     let (_, reject) = commit_admission(&store, &candidate, 1, 1, Status::Pending, &narrow).unwrap();
     assert!(reject.is_none());
-    assert_eq!(
+    assert!(
         store
             .point(&candidate.hash())
             .1
             .unwrap()
             .accepted()
             .unwrap()
-            .parents,
-        BTreeSet::from([parent_hash])
+            .parents
+            .is_empty()
     );
     assert_eq!(hashes(&store).len(), before.len() + 1);
     for hash in before {
@@ -1100,4 +1154,149 @@ fn capacity_churn_cannot_displace_the_only_recovery_record() {
     assert!(store.is_current(&blocked));
     assert!(store.point(&fourth).1.is_none());
     assert_eq!(store.state_read().usage.history.items, 1);
+}
+
+#[test]
+fn unexecutable_mutual_read_spend_join_is_rejected_at_admission() {
+    let store = store();
+    let cell_x = point(111);
+    let cell_y = point(112);
+    // A spends X, reads Y; B spends Y, reads X. Individually valid in the pool,
+    // but any join J spending both A and B has no valid block execution order.
+    let tx_a = spend(
+        91_001,
+        std::slice::from_ref(&cell_x),
+        std::slice::from_ref(&cell_y),
+    );
+    let tx_b = spend(91_002, &[cell_y], &[cell_x]);
+    let hash_a = accept(&store, tx_a, 1_000, 1, Status::Pending);
+    let hash_b = accept(&store, tx_b, 1_000, 1, Status::Pending);
+
+    let tx_j = spend(
+        91_003,
+        &[
+            OutPoint::new(hash_a.clone(), 0),
+            OutPoint::new(hash_b.clone(), 0),
+        ],
+        &[],
+    );
+    let candidate = entry(&store, tx_j, Source::Local);
+    let preview =
+        preview_admission(&store, &candidate, 5_000, 1, Status::Pending, &config()).unwrap();
+    assert!(matches!(preview, Some(Reject::Invalidated(_))));
+    let (_, reject) =
+        commit_admission(&store, &candidate, 5_000, 1, Status::Pending, &config()).unwrap();
+    assert!(matches!(reject, Some(Reject::Invalidated(_))));
+    assert_eq!(hashes(&store), BTreeSet::from([hash_a, hash_b]));
+}
+
+#[test]
+fn transitive_late_producer_bridge_rejects_ancestor_read_spend_conflict() {
+    let store = store();
+    let cell_x = point(113);
+    let tx_a = spend(91_010, std::slice::from_ref(&cell_x), &[]);
+    let hash_a = accept(&store, tx_a, 1_000, 1, Status::Pending);
+
+    // B depends on A; C reads both B:0 and cell_x (already spent by A).
+    // C enters before B; when B arrives late, it bridges A -> B -> C while C <_r3 A.
+    let tx_b = spend(91_011, &[OutPoint::new(hash_a.clone(), 0)], &[]);
+    let tx_c = spend(
+        91_012,
+        &[],
+        &[OutPoint::new(tx_b.hash(), 0), cell_x.clone()],
+    );
+    let hash_c = accept(&store, tx_c, 1_000, 1, Status::Pending);
+
+    let cand_b = entry(&store, tx_b, Source::Local);
+    let preview = preview_admission(&store, &cand_b, 1_000, 1, Status::Pending, &config()).unwrap();
+    assert!(matches!(
+        preview,
+        Some(Reject::Resolve(OutPointError::Dead(dead))) if dead == cell_x
+    ));
+    let (_, reject) =
+        commit_admission(&store, &cand_b, 1_000, 1, Status::Pending, &config()).unwrap();
+    assert!(matches!(
+        reject,
+        Some(Reject::Resolve(OutPointError::Dead(dead))) if dead == cell_x
+    ));
+    assert_eq!(hashes(&store), BTreeSet::from([hash_a, hash_c]));
+}
+
+#[test]
+fn cycle_aware_pricing_governs_post_verify_min_fee_rate_and_rbf_increment() {
+    let cfg = TxPoolConfig {
+        min_fee_rate: FeeRate::from_u64(1_000),
+        min_rbf_rate: FeeRate::from_u64(2_000),
+        ..config()
+    };
+    let store = Store::new(crate::test_support::genesis_snapshot(), &cfg).unwrap();
+    let heavy_cycles = 2_000_000_000u64;
+    let input = point(114);
+    let tx_low = spend(91_020, std::slice::from_ref(&input), &[]);
+    let tx_bytes = tx_low.data().serialized_size_in_block();
+    let byte_only_fee = cfg.min_fee_rate.fee(tx_bytes as u64).as_u64();
+    let heavy_weight = get_transaction_weight(tx_bytes, heavy_cycles);
+    assert!(heavy_weight > tx_bytes as u64 * 100);
+    let min_heavy_fee = cfg.min_fee_rate.fee(heavy_weight).as_u64();
+
+    // 1. Post-verify min_fee_rate rejects byte-only fee for a 2B-cycle tx.
+    let cand_low = entry(&store, tx_low, Source::Local);
+    let (_, reject) = commit_admission(
+        &store,
+        &cand_low,
+        byte_only_fee,
+        heavy_cycles,
+        Status::Pending,
+        &cfg,
+    )
+    .unwrap();
+    assert!(matches!(reject, Some(Reject::LowFeeRate(_, _, _))));
+
+    // Admitting an initial light tx paying its min fee succeeds.
+    let tx_orig = spend(91_021, std::slice::from_ref(&input), &[]);
+    let orig_fee = cfg
+        .min_fee_rate
+        .fee(get_transaction_weight(
+            tx_orig.data().serialized_size_in_block(),
+            1,
+        ))
+        .as_u64();
+    let orig_entry = entry(&store, tx_orig, Source::Local);
+    let (_, orig_reject) =
+        commit_admission(&store, &orig_entry, orig_fee, 1, Status::Pending, &cfg).unwrap();
+    assert!(orig_reject.is_none());
+
+    // 2. Cycle-blind 2B-cycle RBF paying only byte-based increment is rejected.
+    let tx_rbf = spend(91_022, &[input], &[]);
+    let rbf_bytes = tx_rbf.data().serialized_size_in_block();
+    let rbf_byte_inc = cfg.min_rbf_rate.fee(rbf_bytes as u64).as_u64();
+    let rbf_weight = get_transaction_weight(rbf_bytes, heavy_cycles);
+    let rbf_weight_inc = cfg.min_rbf_rate.fee(rbf_weight).as_u64();
+    assert!(rbf_weight_inc > rbf_byte_inc * 100);
+    assert!(min_heavy_fee < orig_fee + rbf_weight_inc);
+
+    let cand_rbf = entry(&store, tx_rbf, Source::Local);
+    let (_, reject_rbf) = commit_admission(
+        &store,
+        &cand_rbf,
+        orig_fee + rbf_byte_inc + min_heavy_fee,
+        heavy_cycles,
+        Status::Pending,
+        &cfg,
+    )
+    .unwrap();
+    assert!(matches!(reject_rbf, Some(Reject::RBFRejected(_))));
+
+    // Paying the cycle-aware weight increment succeeds.
+    let (_, accept_rbf) = commit_admission(
+        &store,
+        &cand_rbf,
+        orig_fee + rbf_weight_inc,
+        heavy_cycles,
+        Status::Pending,
+        &cfg,
+    )
+    .unwrap();
+    assert!(accept_rbf.is_none());
+    assert_eq!(hashes(&store), BTreeSet::from([cand_rbf.hash()]));
 }

@@ -3,17 +3,17 @@ use super::{
     budget::{ActiveBudget, ActivePermit},
     model::{Entry, Error, FullReason, Phase},
 };
+use crate::util::DeadlineCache;
 use ckb_app_config::VerifyOrdering;
 use ckb_network::PeerIndex;
 use ckb_util::parking_lot::Mutex;
-use lru::LruCache;
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
     ops::Bound::{Excluded, Unbounded},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant},
 };
@@ -68,10 +68,10 @@ impl Ord for Key {
         self.source_priority
             .cmp(&other.source_priority)
             .then_with(|| match (self.fee_and_size, other.fee_and_size) {
-                (Some((a, size_a)), Some((b, size_b))) => {
-                    crate::util::fee_rate_cross_product(b, size_a)
-                        .cmp(&crate::util::fee_rate_cross_product(a, size_b))
-                        .then_with(|| b.cmp(&a))
+                (Some((fee_a, size_a)), Some((fee_b, size_b))) => {
+                    crate::util::fee_rate_cross_product(fee_b, size_a)
+                        .cmp(&crate::util::fee_rate_cross_product(fee_a, size_b))
+                        .then_with(|| fee_b.cmp(&fee_a))
                 }
                 (a, b) => a.cmp(&b),
             })
@@ -154,17 +154,14 @@ impl Lane {
                 .get(key)
                 .is_some_and(|old| std::ptr::eq(old.as_ptr(), Arc::as_ptr(entry)))
         });
-        if matches && entries.remove(key).is_some() {
+        let removed = matches && entries.remove(key).is_some();
+        if removed {
             self.len -= 1;
-            if queue.small.is_empty() && queue.large.is_empty() {
-                self.owners.remove(&owner);
-            }
-            return true;
         }
         if queue.small.is_empty() && queue.large.is_empty() {
             self.owners.remove(&owner);
         }
-        false
+        removed
     }
 }
 
@@ -173,8 +170,7 @@ pub(super) struct Queues {
     verify: Mutex<Lane>,
     total_len: AtomicUsize,
     verify_len: AtomicUsize,
-    has_paced_peers: AtomicBool,
-    paced_peers: Mutex<LruCache<PeerIndex, Instant>>,
+    paced_peers: DeadlineCache<PeerIndex>,
     order: VerifyOrdering,
     large_threshold: u64,
 }
@@ -186,8 +182,7 @@ impl Queues {
             verify: Mutex::new(Lane::default()),
             total_len: AtomicUsize::new(0),
             verify_len: AtomicUsize::new(0),
-            has_paced_peers: AtomicBool::new(false),
-            paced_peers: Mutex::new(LruCache::new(PEER_PACING_CAPACITY)),
+            paced_peers: DeadlineCache::new(PEER_PACING_CAPACITY),
             order,
             large_threshold,
         }
@@ -203,30 +198,13 @@ impl Queues {
         let Some(deadline) = Instant::now().checked_add(delay) else {
             return;
         };
-        let mut paced = self.paced_peers.lock();
-        let next = paced
-            .peek(&peer)
-            .copied()
-            .map_or(deadline, |existing| existing.max(deadline));
-        paced.put(peer, next);
-        self.has_paced_peers.store(true, AtomicOrdering::SeqCst);
+        self.paced_peers.record_max(peer, deadline);
     }
 
-    fn is_peer_paced(&self, peer: PeerIndex, now: Instant) -> bool {
-        if !self.has_paced_peers.load(AtomicOrdering::SeqCst) {
-            return false;
-        }
-        let mut paced = self.paced_peers.lock();
-        match paced.peek(&peer).copied() {
-            Some(deadline) if now < deadline => true,
-            Some(_) => {
-                paced.pop(&peer);
-                if paced.is_empty() {
-                    self.has_paced_peers.store(false, AtomicOrdering::SeqCst);
-                }
-                false
-            }
-            None => false,
+    fn decrement_len(&self, stage: WorkStage) {
+        self.total_len.fetch_sub(1, AtomicOrdering::SeqCst);
+        if stage == WorkStage::Verify {
+            self.verify_len.fetch_sub(1, AtomicOrdering::SeqCst);
         }
     }
 
@@ -252,15 +230,13 @@ impl Queues {
         let taken_len = taken_resolve.len.saturating_add(taken_verify_len);
         self.total_len.store(0, AtomicOrdering::SeqCst);
         self.verify_len.store(0, AtomicOrdering::SeqCst);
-        self.paced_peers.lock().clear();
-        self.has_paced_peers.store(false, AtomicOrdering::SeqCst);
+        self.paced_peers.clear();
         Self {
             resolve: Mutex::new(taken_resolve),
             verify: Mutex::new(taken_verify),
             total_len: AtomicUsize::new(taken_len),
             verify_len: AtomicUsize::new(taken_verify_len),
-            has_paced_peers: AtomicBool::new(false),
-            paced_peers: Mutex::new(LruCache::new(PEER_PACING_CAPACITY)),
+            paced_peers: DeadlineCache::new(PEER_PACING_CAPACITY),
             order: self.order,
             large_threshold: self.large_threshold,
         }
@@ -349,10 +325,7 @@ impl Queues {
             .lock()
             .remove(owner, size, &key, Some(entry))
         {
-            self.total_len.fetch_sub(1, AtomicOrdering::SeqCst);
-            if stage == WorkStage::Verify {
-                self.verify_len.fetch_sub(1, AtomicOrdering::SeqCst);
-            }
+            self.decrement_len(stage);
         }
     }
 
@@ -365,7 +338,7 @@ impl Queues {
         budget: &Arc<ActiveBudget>,
     ) -> Result<Option<(Arc<Entry>, ActivePermit)>, Error> {
         let mut lane = self.lane(stage).lock();
-        let pacing_active = self.has_paced_peers.load(AtomicOrdering::SeqCst);
+        let pacing_active = self.paced_peers.is_non_empty();
         let now = pacing_active.then(Instant::now);
         let passes: &[bool] = if pacing_active {
             &[true, false]
@@ -381,24 +354,24 @@ impl Queues {
                     .range((cursor.map_or(Unbounded, Excluded), Unbounded))
                     .next()
                     .or_else(|| lane.owners.first_key_value())
-                    .map(|(owner, _)| *owner);
-                let Some(owner) = next else {
+                    .map(|(owner, queue)| {
+                        let head = queue
+                            .front(selection)
+                            .map(|(size, key, entry)| (size, *key, entry.upgrade()));
+                        (*owner, head)
+                    });
+                let Some((owner, head)) = next else {
                     return Ok(None);
                 };
                 cursor = Some(owner);
                 if skip_paced
                     && let WorkOwner::Peer(peer) = owner
                     && let Some(now) = now
-                    && self.is_peer_paced(peer, now)
+                    && self.paced_peers.is_active(&peer, now)
                 {
                     continue;
                 }
-                let selected = lane
-                    .owners
-                    .get(&owner)
-                    .and_then(|queue| queue.front(selection))
-                    .map(|(size, key, entry)| (size, *key, entry.upgrade()));
-                let Some((size, key, entry)) = selected else {
+                let Some((size, key, entry)) = head else {
                     continue;
                 };
                 let selected = match entry {
@@ -412,10 +385,7 @@ impl Queues {
                     None => None,
                 };
                 if lane.remove(owner, size, &key, None) {
-                    self.total_len.fetch_sub(1, AtomicOrdering::SeqCst);
-                    if stage == WorkStage::Verify {
-                        self.verify_len.fetch_sub(1, AtomicOrdering::SeqCst);
-                    }
+                    self.decrement_len(stage);
                 }
                 if let Some(selected) = selected {
                     lane.cursor = Some(owner);

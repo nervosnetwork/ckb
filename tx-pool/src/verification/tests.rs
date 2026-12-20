@@ -566,13 +566,15 @@ async fn single_worker_script_preparation_keeps_tokio_control_task_runnable() {
                 loader,
                 rtx,
                 env,
-                &cache,
                 u64::MAX,
-                &mut commands,
                 Some(Duration::from_secs(2)),
-                Some(&compute),
-                #[cfg(any(test, feature = "internal"))]
-                None,
+                VerifyRuntime {
+                    cache: &cache,
+                    command_rx: &mut commands,
+                    compute: Some(&compute),
+                    #[cfg(any(test, feature = "internal"))]
+                    before_prepare: None,
+                },
             )
             .await
         })
@@ -770,13 +772,15 @@ async fn cached_hit_under_positive_budget_records_one_zero_ratio_sample_on_both_
         Arc::clone(&snapshot),
         Arc::clone(&rtx),
         Arc::clone(&env),
-        &cache,
         u64::MAX,
-        &mut commands,
         Some(budget),
-        Some(&compute),
-        #[cfg(any(test, feature = "internal"))]
-        None,
+        VerifyRuntime {
+            cache: &cache,
+            command_rx: &mut commands,
+            compute: Some(&compute),
+            #[cfg(any(test, feature = "internal"))]
+            before_prepare: None,
+        },
     )
     .await
     .expect("cached production path must succeed");
@@ -792,13 +796,15 @@ async fn cached_hit_under_positive_budget_records_one_zero_ratio_sample_on_both_
         snapshot,
         rtx,
         env,
-        &cache,
         u64::MAX,
-        &mut commands,
         Some(budget),
-        None,
-        #[cfg(any(test, feature = "internal"))]
-        None,
+        VerifyRuntime {
+            cache: &cache,
+            command_rx: &mut commands,
+            compute: None,
+            #[cfg(any(test, feature = "internal"))]
+            before_prepare: None,
+        },
     )
     .await
     .expect("cached fallback path must succeed");

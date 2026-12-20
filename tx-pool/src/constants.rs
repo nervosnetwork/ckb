@@ -48,9 +48,10 @@ pub(crate) const BLOCK_TEMPLATE_TIMEOUT: std::time::Duration = std::time::Durati
 pub(crate) const MAX_TX_POOL_REJECT_DESCRIPTION_BYTES: usize = 1024;
 
 /// Maximum combined population of one admission's replacement victims,
-/// late-producer descendants and capacity victims. Overlaps count once;
-/// the new candidate is not counted.
-/// Expiry also uses this page size; reorg and explicit removal use residency bounds.
+/// late-producer descendants and capacity victims, as well as the maximum
+/// surviving causal family size per ancestor root. Overlaps count once;
+/// the new candidate is not counted. Reorg and explicit removal use residency
+/// bounds, and periodic expiry uses its own bounded page size.
 pub(crate) const MAX_POOL_MUTATION_CANDIDATES: usize = 100;
 
 /// Grace period for draining handlers/workers, then the notice publisher.

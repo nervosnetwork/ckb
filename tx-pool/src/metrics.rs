@@ -42,7 +42,7 @@ impl EntryUsage {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct KernelUsage {
+pub(crate) struct PipelineResidencyUsage {
     pub(crate) total_entries: usize,
     pub(crate) total_bytes: usize,
     pub(crate) remote_entries: usize,
@@ -52,7 +52,7 @@ pub(crate) struct KernelUsage {
     pub(crate) active_work: usize,
 }
 
-impl KernelUsage {
+impl PipelineResidencyUsage {
     pub(crate) fn publish(self) {
         let Some(metrics) = ckb_metrics::handle() else {
             return;

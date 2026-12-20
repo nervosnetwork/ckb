@@ -1,0 +1,275 @@
+//! Incremental template packing caches owned by the sole template loop:
+//! - `CachedProposals`: delta-updated hash map over `ProposalView`.
+//! - `CachedGraph`: weak-identity cached causal `Graph`.
+//! - `CachedPacked`: O(1) revision-keyed block packing reuse when no `Proposed`
+//!   membership changed since the last template build.
+
+use super::{Candidate, Graph, Selection, TemplatePackingLimits};
+use crate::{
+    authority::{
+        model::{self, Error, Status},
+        store::{Captured, DependencyFacts},
+    },
+    component::entry::TxEntry,
+    util::FastHashMap,
+};
+use ckb_proposal_table::ProposalView;
+use ckb_snapshot::Snapshot;
+use ckb_types::{
+    packed::{ProposalShortId, ProposalShortIdReader},
+    prelude::{Reader, Unpack},
+};
+use std::sync::{Arc, Weak};
+
+/// Incremental hash-indexed projection of `ProposalView` owned by the sole
+/// template loop. Direct successor transitions apply only changed short IDs
+/// via `ProposalView::status_changes` without traversing the persistent tree.
+#[derive(Default)]
+struct CachedProposals {
+    view: ProposalView,
+    statuses: FastHashMap<[u8; ProposalShortId::TOTAL_SIZE], Status>,
+}
+
+impl CachedProposals {
+    fn update(&mut self, next: &ProposalView) {
+        if let Some(changes) = self.view.status_changes(next, usize::MAX) {
+            for (id, _, after) in changes {
+                let key: [u8; ProposalShortId::TOTAL_SIZE] = id.unpack();
+                if after == Status::Pending {
+                    self.statuses.remove(&key);
+                } else {
+                    self.statuses.insert(key, after);
+                }
+            }
+        } else {
+            self.statuses.clear();
+            for id in next.gap_ids() {
+                self.statuses.insert(id.unpack(), Status::Gap);
+            }
+            for id in next.proposed_ids() {
+                self.statuses.insert(id.unpack(), Status::Proposed);
+            }
+        }
+        self.view = next.clone();
+    }
+
+    fn status(&self, id: ProposalShortIdReader<'_>) -> Status {
+        if self.statuses.is_empty() {
+            return Status::Pending;
+        }
+        let mut key = [0u8; ProposalShortId::TOTAL_SIZE];
+        key.copy_from_slice(id.as_slice());
+        self.statuses.get(&key).copied().unwrap_or(Status::Pending)
+    }
+}
+
+pub(super) struct CachedGraph {
+    pub(super) graph: Arc<Graph>,
+    sources: Vec<Weak<model::Entry>>,
+    max_ancestors: usize,
+}
+
+impl CachedGraph {
+    fn matches(&self, candidates: &[Candidate<'_>], max_ancestors: usize) -> bool {
+        self.max_ancestors == max_ancestors
+            && self.sources.len() == candidates.len()
+            && self
+                .sources
+                .iter()
+                .zip(candidates)
+                .all(|(source, candidate)| source.as_ptr() == Arc::as_ptr(candidate.owner))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PackedKey {
+    view: u64,
+    proposed_revision: u64,
+    max_ancestors: usize,
+    limits: TemplatePackingLimits,
+}
+
+struct CachedPacked {
+    key: PackedKey,
+    transactions: Vec<TxEntry>,
+    owners: Vec<Weak<model::Entry>>,
+}
+
+/// Owners backing the packed transactions of one template build.
+///
+/// Cache misses borrow directly from `Selection::candidates` without allocating
+/// a cloned `Vec<Arc<Entry>>` or bumping strong refcounts; cache hits hold the
+/// upgraded weak identities retained by `CachedPacked`.
+pub(in crate::authority) enum PackedOwners<'a> {
+    Borrowed {
+        candidates: &'a [Candidate<'a>],
+        indices: Vec<usize>,
+    },
+    Upgraded(Vec<Arc<model::Entry>>),
+}
+
+impl<'a> PackedOwners<'a> {
+    pub(in crate::authority) fn iter(
+        &'a self,
+    ) -> Box<dyn Iterator<Item = &'a Arc<model::Entry>> + 'a> {
+        match self {
+            Self::Borrowed {
+                candidates,
+                indices,
+            } => Box::new(
+                indices
+                    .iter()
+                    .filter_map(|&idx| candidates.get(idx).map(Candidate::owner)),
+            ),
+            Self::Upgraded(owners) => Box::new(owners.iter()),
+        }
+    }
+}
+
+/// Optional reuse by the sole template loop. Weak source identities retain no
+/// retired transaction payload; proposal phase is recomputed for every capture.
+#[derive(Default)]
+pub(in crate::authority) struct Cache {
+    pub(super) graph: Option<CachedGraph>,
+    proposals: CachedProposals,
+    packed: Option<CachedPacked>,
+}
+
+impl Cache {
+    #[cfg(test)]
+    pub(in crate::authority) fn selection<'a>(
+        &mut self,
+        owners: &'a [Arc<model::Entry>],
+        snapshot: &Snapshot,
+        max_ancestors: usize,
+    ) -> Result<Selection<'a>, Error> {
+        self.selection_with(owners, snapshot, max_ancestors, DependencyFacts::default())
+    }
+
+    #[cfg(test)]
+    pub(in crate::authority) fn cached_packed(
+        &self,
+        view: u64,
+        proposed_revision: u64,
+        max_ancestors: usize,
+        limits: TemplatePackingLimits,
+    ) -> Option<(Vec<TxEntry>, Vec<Arc<model::Entry>>)> {
+        let key = PackedKey {
+            view,
+            proposed_revision,
+            max_ancestors,
+            limits,
+        };
+        let cached = self.packed.as_ref().filter(|entry| entry.key == key)?;
+        let owners = cached
+            .owners
+            .iter()
+            .map(Weak::upgrade)
+            .collect::<Option<Vec<_>>>()?;
+        Some((cached.transactions.clone(), owners))
+    }
+
+    /// Return packed proposed transactions and their owning entries, reusing
+    /// `CachedPacked` whenever `(view, proposed_revision, max_ancestors, limits)`
+    /// matches and every cached owner is still live.
+    pub(in crate::authority) fn pack_transactions<'a>(
+        &mut self,
+        selection: &'a Selection<'a>,
+        captured: &Captured,
+        max_ancestors: usize,
+        limits: TemplatePackingLimits,
+    ) -> Result<(Vec<TxEntry>, PackedOwners<'a>), Error> {
+        let key = PackedKey {
+            view: captured.view,
+            proposed_revision: captured.proposed_revision,
+            max_ancestors,
+            limits,
+        };
+        if let Some(cached) = self.packed.as_ref().filter(|entry| entry.key == key)
+            && let Some(owners) = cached
+                .owners
+                .iter()
+                .map(Weak::upgrade)
+                .collect::<Option<Vec<_>>>()
+        {
+            return Ok((cached.transactions.clone(), PackedOwners::Upgraded(owners)));
+        }
+        let (selected, indices) = selection
+            .for_block()
+            .and_then(|block| block.pack_transactions_with_indices(limits))?;
+        let candidates = selection.candidates();
+        let weak_owners = indices
+            .iter()
+            .filter_map(|&idx| candidates.get(idx).map(|c| Arc::downgrade(c.owner())))
+            .collect();
+        self.packed = Some(CachedPacked {
+            key,
+            transactions: selected.clone(),
+            owners: weak_owners,
+        });
+        Ok((
+            selected,
+            PackedOwners::Borrowed {
+                candidates,
+                indices,
+            },
+        ))
+    }
+
+    pub(in crate::authority) fn selection_captured<'a>(
+        &mut self,
+        captured: &'a Captured,
+        max_ancestors: usize,
+    ) -> Result<Selection<'a>, Error> {
+        if self.packed.as_ref().is_some_and(|cached| {
+            cached.key.view != captured.view
+                || cached.key.proposed_revision != captured.proposed_revision
+                || cached.key.max_ancestors != max_ancestors
+        }) {
+            self.packed = None;
+        }
+        self.selection_with(
+            &captured.owners,
+            &captured.snapshot,
+            max_ancestors,
+            captured.dependencies,
+        )
+    }
+
+    fn selection_with<'a>(
+        &mut self,
+        owners: &'a [Arc<model::Entry>],
+        snapshot: &Snapshot,
+        max_ancestors: usize,
+        dependencies: DependencyFacts,
+    ) -> Result<Selection<'a>, Error> {
+        self.proposals.update(snapshot.proposals());
+        let candidates = Candidate::capture_with(owners, |id| self.proposals.status(id));
+        let graph = match &self.graph {
+            Some(cached) if cached.matches(&candidates, max_ancestors) => Arc::clone(&cached.graph),
+            _ => {
+                // Release obsolete derivations before building their replacement.
+                self.graph = None;
+                let graph = Arc::new(if dependencies.no_pool_parents {
+                    Graph::new_independent(&candidates, max_ancestors)?
+                } else {
+                    Graph::new(&candidates, max_ancestors)?
+                });
+                self.graph = Some(CachedGraph {
+                    graph: Arc::clone(&graph),
+                    sources: candidates
+                        .iter()
+                        .map(|candidate| Arc::downgrade(candidate.owner))
+                        .collect(),
+                    max_ancestors,
+                });
+                graph
+            }
+        };
+        Ok(Selection {
+            candidates,
+            graph,
+            no_spent_deps: dependencies.no_spent_deps,
+        })
+    }
+}

@@ -46,7 +46,7 @@ impl fmt::Debug for TxPoolInputSnapshot {
 }
 
 /// The requested owner existed at the public linearization point, but another
-/// committed authority transition changed its exact removal cut before Apply.
+/// committed authority transition changed its exact removal cut before commit.
 /// Callers may retry only as a new explicit operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalRemovalCompetingProgress;
@@ -61,11 +61,11 @@ impl std::error::Error for LocalRemovalCompetingProgress {}
 
 /// Bounded controller admission capacity for ordinary operations. Backpressure
 /// begins here before entering `Pool`.
-pub(crate) const DEFAULT_CHANNEL_SIZE: usize = 512;
+pub(crate) const ORDINARY_REQUEST_CAPACITY: usize = 512;
 
 /// Reserved controller read capacity so saturated ordinary admission cannot
 /// block pure queries or nested publisher callbacks.
-pub(crate) const READ_CHANNEL_SIZE: usize = 16;
+pub(crate) const READ_REQUEST_CAPACITY: usize = 16;
 
 /// Ordered chain/generation controls are never dropped and retain at most one
 /// queued command beyond the generation-owned consumer.

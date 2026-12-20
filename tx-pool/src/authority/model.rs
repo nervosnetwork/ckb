@@ -1,6 +1,8 @@
 use super::budget::{Amount, compute_owner_amount, finish_accepted_amount};
+use super::notice::Class;
 use crate::component::entry::TxEntry;
 use crate::error::Reject;
+use crate::util::OutPointSet;
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
@@ -10,7 +12,7 @@ use ckb_types::{
 };
 use ckb_verification::cache::ScriptVerificationProof;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     fmt,
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -168,18 +170,29 @@ impl Source {
         }
     }
 
+    pub(super) fn notice_class(self) -> Class {
+        if matches!(self, Self::Remote { .. }) {
+            Class::Remote
+        } else {
+            Class::Trusted
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn verification_time_limit(
         self,
         config: &ckb_app_config::TxPoolConfig,
     ) -> Option<Duration> {
-        self.verification_time_limit_for_groups(config, 1)
+        self.verification_time_limit_for_groups(config, || 1)
     }
 
+    /// Derive the optional VM CPU-time budget, evaluating `script_groups` only
+    /// for remote transactions with declared cycles that actually scale by
+    /// script-group count.
     pub(super) fn verification_time_limit_for_groups(
         self,
         config: &ckb_app_config::TxPoolConfig,
-        script_groups: usize,
+        script_groups: impl FnOnce() -> usize,
     ) -> Option<Duration> {
         let cap = config.max_tx_verify_time();
         Some(match self {
@@ -187,7 +200,7 @@ impl Source {
             Self::Remote {
                 cycles: Some(cycles),
                 ..
-            } => crate::verification::calibration::for_workload(cycles, script_groups, cap),
+            } => crate::verification::calibration::for_workload(cycles, script_groups(), cap),
             Self::Remote { cycles: None, .. } | Self::Proposal { .. } => cap,
         })
     }
@@ -247,6 +260,7 @@ impl OutPointKey {
         u32::from_le_bytes(bytes)
     }
 
+    #[cfg(test)]
     pub(super) fn to_out_point(self) -> OutPoint {
         // `self.0` was captured directly from a validated `OutPoint::as_slice()`.
         OutPoint::new_unchecked(ckb_types::bytes::Bytes::copy_from_slice(&self.0))
@@ -603,7 +617,10 @@ impl Entry {
 
     /// Find the first cell dependency of a preaccepted owner that appears in `spent`.
     /// Declared inputs/cell-deps are checked first, followed by expanded Verify or Waiting keys.
-    pub(super) fn find_spent_preaccepted(&self, spent: &HashSet<OutPointKey>) -> Option<OutPoint> {
+    pub(super) fn find_spent_preaccepted(
+        &self,
+        spent: &OutPointSet<OutPointKey>,
+    ) -> Option<OutPoint> {
         if let Some(point) = self
             .transaction
             .input_pts_iter()
@@ -613,12 +630,12 @@ impl Entry {
             return Some(point);
         }
         match &self.phase {
+            // Declared inputs and dep-group containers were already checked
+            // above; `resolved_cell_deps` covers expanded dep-group members.
             Phase::Verify(resolved) => resolved
                 .transaction
-                .resolved_inputs
+                .resolved_cell_deps
                 .iter()
-                .chain(&resolved.transaction.resolved_cell_deps)
-                .chain(&resolved.transaction.resolved_dep_groups)
                 .map(|cell| &cell.out_point)
                 .find(|point| spent.contains(&OutPointKey::from_out_point(point)))
                 .cloned(),
@@ -634,7 +651,27 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::OutPointBuildHasher;
+    use std::collections::HashSet;
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+    #[test]
+    fn out_point_build_hasher_spreads_same_tx_indices_and_distinct_txs() {
+        let tx_hash = Byte32::new([0x5a; 32]);
+        let hasher = OutPointBuildHasher;
+        let mut hashes = HashSet::new();
+        for idx in 0..1024u32 {
+            let key = OutPointKey::from_out_point(&OutPoint::new(tx_hash.clone(), idx));
+            assert!(hashes.insert(hasher.hash_one(key)));
+        }
+        let mut prefix_hashes = HashSet::new();
+        for byte in 0..8 {
+            let mut h = [0u8; 32];
+            h[byte] = 1;
+            let key = OutPointKey::from_parts(h, 0);
+            assert!(prefix_hashes.insert(hasher.hash_one(key)));
+        }
+    }
 
     #[test]
     fn out_point_key_round_trips_and_spreads_same_tx_indices() {

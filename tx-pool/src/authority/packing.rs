@@ -1,35 +1,30 @@
 //! Causal parents determine proposal and package membership. Only the
 //! selected transactions constrain one another's execution order.
 
+mod cache;
 mod graph;
 mod ordering;
 mod run;
 mod traversal;
 
-use super::{
-    model::{self, Accepted, Error, Status},
-    state::FastHashMap,
-    store::{Captured, DependencyFacts},
-};
+pub(super) use cache::Cache;
+pub(super) use ordering::executable;
+
+use super::model::{self, Accepted, Error, Status};
 use crate::component::{
     entry::TxEntry,
     sort_key::{AncestorsScoreSortKey, TransactionPriority},
 };
-use ckb_proposal_table::ProposalView;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{Capacity, Cycle, tx_pool::get_transaction_weight},
     packed::{Byte32, ProposalShortId, ProposalShortIdReader},
-    prelude::{Reader, Unpack},
+    prelude::Reader,
 };
 use graph::{Graph, Links};
 use ordering::CausalOrder;
 use run::PackingRun;
-use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
-    sync::{Arc, Weak},
-};
+use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 use traversal::Traversal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,134 +88,6 @@ impl<'a> Candidate<'a> {
     }
 }
 
-/// Incremental hash-indexed projection of `ProposalView` owned by the sole
-/// template loop. Direct successor transitions apply only changed short IDs
-/// via `ProposalView::status_changes` without traversing the persistent tree.
-#[derive(Default)]
-struct CachedProposals {
-    view: ProposalView,
-    statuses: FastHashMap<[u8; ProposalShortId::TOTAL_SIZE], Status>,
-}
-
-impl CachedProposals {
-    fn update(&mut self, next: &ProposalView) {
-        if let Some(changes) = self.view.status_changes(next, usize::MAX) {
-            for (id, _, after) in changes {
-                let key: [u8; ProposalShortId::TOTAL_SIZE] = id.unpack();
-                if after == Status::Pending {
-                    self.statuses.remove(&key);
-                } else {
-                    self.statuses.insert(key, after);
-                }
-            }
-        } else {
-            self.statuses.clear();
-            for id in next.gap_ids() {
-                self.statuses.insert(id.unpack(), Status::Gap);
-            }
-            for id in next.proposed_ids() {
-                self.statuses.insert(id.unpack(), Status::Proposed);
-            }
-        }
-        self.view = next.clone();
-    }
-
-    fn status(&self, id: ProposalShortIdReader<'_>) -> Status {
-        if self.statuses.is_empty() {
-            return Status::Pending;
-        }
-        let mut key = [0u8; ProposalShortId::TOTAL_SIZE];
-        key.copy_from_slice(id.as_slice());
-        self.statuses.get(&key).copied().unwrap_or(Status::Pending)
-    }
-}
-
-/// Optional reuse by the sole template loop. Weak source identities retain no
-/// retired transaction payload; proposal phase is recomputed for every capture.
-#[derive(Default)]
-pub(super) struct Cache {
-    graph: Option<CachedGraph>,
-    proposals: CachedProposals,
-}
-
-struct CachedGraph {
-    graph: Arc<Graph>,
-    sources: Vec<Weak<model::Entry>>,
-    max_ancestors: usize,
-}
-impl CachedGraph {
-    fn matches(&self, candidates: &[Candidate<'_>], max_ancestors: usize) -> bool {
-        self.max_ancestors == max_ancestors
-            && self.sources.len() == candidates.len()
-            && self
-                .sources
-                .iter()
-                .zip(candidates)
-                .all(|(source, candidate)| source.as_ptr() == Arc::as_ptr(candidate.owner))
-    }
-}
-impl Cache {
-    #[cfg(test)]
-    pub(super) fn selection<'a>(
-        &mut self,
-        owners: &'a [Arc<model::Entry>],
-        snapshot: &Snapshot,
-        max_ancestors: usize,
-    ) -> Result<Selection<'a>, Error> {
-        self.selection_with(owners, snapshot, max_ancestors, DependencyFacts::default())
-    }
-
-    pub(super) fn selection_captured<'a>(
-        &mut self,
-        captured: &'a Captured,
-        max_ancestors: usize,
-    ) -> Result<Selection<'a>, Error> {
-        self.selection_with(
-            &captured.owners,
-            &captured.snapshot,
-            max_ancestors,
-            captured.dependencies,
-        )
-    }
-
-    fn selection_with<'a>(
-        &mut self,
-        owners: &'a [Arc<model::Entry>],
-        snapshot: &Snapshot,
-        max_ancestors: usize,
-        dependencies: DependencyFacts,
-    ) -> Result<Selection<'a>, Error> {
-        self.proposals.update(snapshot.proposals());
-        let candidates = Candidate::capture_with(owners, |id| self.proposals.status(id));
-        let graph = match &self.graph {
-            Some(cached) if cached.matches(&candidates, max_ancestors) => Arc::clone(&cached.graph),
-            _ => {
-                // Release obsolete derivations before building their replacement.
-                self.graph = None;
-                let graph = Arc::new(if dependencies.no_pool_parents {
-                    Graph::new_independent(&candidates, max_ancestors)?
-                } else {
-                    Graph::new(&candidates, max_ancestors)?
-                });
-                self.graph = Some(CachedGraph {
-                    graph: Arc::clone(&graph),
-                    sources: candidates
-                        .iter()
-                        .map(|candidate| Arc::downgrade(candidate.owner))
-                        .collect(),
-                    max_ancestors,
-                });
-                graph
-            }
-        };
-        Ok(Selection {
-            candidates,
-            graph,
-            no_spent_deps: dependencies.no_spent_deps,
-        })
-    }
-}
-
 /// Candidate order is the graph's node order. Construction either compiles that
 /// exact population or reuses a cache whose source identities match in order.
 pub(super) struct Selection<'a> {
@@ -276,8 +143,64 @@ impl<'a> Selection<'a> {
         })
     }
 
-    /// Check the captured input index before filtering by phase or capacity.
-    /// Reader/spender pairs are conditional and cannot affect eligibility.
+    /// Emit each Pending prerequisite before its consumer along with the
+    /// candidate indices of the emitted proposals. Every prefix remains
+    /// closed over Pending prerequisites, including after optional byte fitting.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Priority and prerequisite indices belong to this captured population."
+    )]
+    pub(super) fn proposal_short_ids_with_indices(
+        &self,
+        limit: u64,
+    ) -> (Vec<ProposalShortId>, Vec<usize>) {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        if limit == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut priority = self.priority(Some(Status::Pending));
+        let cap = limit.min(priority.len());
+        let mut proposals = Vec::with_capacity(cap);
+        let mut indices = Vec::with_capacity(cap);
+        if priority.is_empty() {
+            return (proposals, indices);
+        }
+        let mut visited = vec![false; self.candidates.len()];
+        let mut stack = Vec::new();
+        while let Some((_, Reverse(index))) = priority.pop() {
+            if visited[index] {
+                continue;
+            }
+            visited[index] = true;
+            stack.push((index, self.graph.parents[index].iter()));
+            while let Some((index, parents)) = stack.last_mut() {
+                if let Some(&parent) = parents.next() {
+                    if !visited[parent] {
+                        visited[parent] = true;
+                        stack.push((parent, self.graph.parents[parent].iter()));
+                    }
+                } else {
+                    let node = *index;
+                    let candidate = &self.candidates[node];
+                    stack.pop();
+                    // Gap and Proposed need no slot, but their Pending
+                    // prerequisites must still be visited. Marks are shared
+                    // across roots; each node and edge is traversed at most once.
+                    if candidate.status == Status::Pending {
+                        proposals.push(candidate.proposal.to_entity());
+                        indices.push(node);
+                        if proposals.len() == limit {
+                            return (proposals, indices);
+                        }
+                    }
+                }
+            }
+        }
+        (proposals, indices)
+    }
+
+    /// Derive conditional read-before-spend edges (skipped in O(1) when
+    /// `no_spent_deps` holds) and causal package order for block packing.
     pub(super) fn for_block(&self) -> Result<BlockSelection<'_, 'a>, PackingError> {
         Ok(BlockSelection {
             selection: self,
@@ -297,6 +220,8 @@ impl<'a> Selection<'a> {
     }
 }
 
+/// Upper bound on consecutive oversized package attempts before ending greedy
+/// block packing so adversarial large-tx tails cannot stall template refreshes.
 const MAX_CONSECUTIVE_PACKING_FAILURES: usize = 4_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,8 +310,8 @@ fn package_order_key<'a>(
     )
 }
 
-/// Proposals and packages share the immutable causal graph. Ordering
-/// constraints are consumed only after the block's membership is known.
+/// Prepared block-packing view over an immutable [`Selection`]. Conditional
+/// read-before-spend constraints are applied only after block membership is fixed.
 pub(super) struct BlockSelection<'selection, 'owner> {
     selection: &'selection Selection<'owner>,
     order: CausalOrder,
@@ -394,72 +319,48 @@ pub(super) struct BlockSelection<'selection, 'owner> {
 }
 
 impl BlockSelection<'_, '_> {
-    /// Emit each Pending prerequisite before its consumer. Every prefix remains
-    /// closed over Pending prerequisites, including after optional byte fitting.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Priority and prerequisite indices belong to this captured population."
-    )]
+    #[cfg(test)]
     pub(super) fn proposal_short_ids(&self, limit: u64) -> Vec<ProposalShortId> {
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        if limit == 0 {
-            return Vec::new();
-        }
-        let mut priority = self.selection.priority(Some(Status::Pending));
-        let mut proposals = Vec::with_capacity(limit.min(priority.len()));
-        if priority.is_empty() {
-            return proposals;
-        }
-        let mut visited = vec![false; self.selection.candidates.len()];
-        let mut stack = Vec::new();
-        while let Some((_, Reverse(index))) = priority.pop() {
-            if visited[index] {
-                continue;
-            }
-            visited[index] = true;
-            stack.push((index, self.selection.graph.parents[index].iter()));
-            while let Some((index, parents)) = stack.last_mut() {
-                if let Some(&parent) = parents.next() {
-                    if !visited[parent] {
-                        visited[parent] = true;
-                        stack.push((parent, self.selection.graph.parents[parent].iter()));
-                    }
-                } else {
-                    let candidate = &self.selection.candidates[*index];
-                    stack.pop();
-                    // Gap and Proposed need no slot, but their Pending
-                    // prerequisites must still be visited. Marks are shared
-                    // across roots; each node and edge is traversed at most once.
-                    if candidate.status == Status::Pending {
-                        proposals.push(candidate.proposal.to_entity());
-                        if proposals.len() == limit {
-                            return proposals;
-                        }
-                    }
-                }
-            }
-        }
-        proposals
+        self.selection.proposal_short_ids_with_indices(limit).0
     }
 
+    #[cfg(any(test, feature = "internal", feature = "packing-bench"))]
     pub(super) fn pack_transactions(
         self,
         limits: TemplatePackingLimits,
     ) -> Result<Vec<TxEntry>, PackingError> {
-        self.pack_transactions_with_failure_bound(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
+        self.pack_transactions_with_indices(limits)
+            .map(|(entries, _)| entries)
     }
 
+    pub(super) fn pack_transactions_with_indices(
+        self,
+        limits: TemplatePackingLimits,
+    ) -> Result<(Vec<TxEntry>, Vec<usize>), PackingError> {
+        self.pack_transactions_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
+    }
+
+    #[cfg(test)]
     fn pack_transactions_with_failure_bound(
         self,
         limits: TemplatePackingLimits,
         max_consecutive_failures: usize,
     ) -> Result<Vec<TxEntry>, PackingError> {
+        self.pack_transactions_bounded(limits, max_consecutive_failures)
+            .map(|(entries, _)| entries)
+    }
+
+    fn pack_transactions_bounded(
+        self,
+        limits: TemplatePackingLimits,
+        max_consecutive_failures: usize,
+    ) -> Result<(Vec<TxEntry>, Vec<usize>), PackingError> {
         let Some(run) = PackingRun::new(&self, limits)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let selected = run.pack(max_consecutive_failures)?;
         self.selection
-            .order_selected(selected, self.read_before_spend)
+            .order_selected_with_indices(selected, self.read_before_spend)
     }
 }
 

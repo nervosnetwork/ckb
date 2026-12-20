@@ -32,11 +32,11 @@
 //!
 //! Reconciliation runs off-lock block preparation and read-phase parallel
 //! planning without blocking concurrent RPC reads, then cuts over atomically
-//! through `Store::commit_reorg` (escalating via `ReorgGate` if ordinary writes
-//! race with the optimistic read phase). One publisher invokes callbacks,
-//! relay, recent-reject, and estimator endpoints strictly after the commit lock
-//! opens, while local submissions and chain transitions cooperatively assist
-//! publication. One template driver builds outside locks, pre-converts
+//! through `Store::commit_reorg_releasing` (escalating via `ReorgGate` if
+//! ordinary writes race with the optimistic read phase). One dedicated
+//! publisher thread (`TxPoolPublisher`) invokes callbacks, relay, recent-reject,
+//! and estimator endpoints strictly after the commit lock opens, while local
+//! fast-path admissions cooperatively drain callback-free prefixes inline. One template driver builds outside locks, pre-converts
 //! `JsonBlockTemplate`, and publishes after O(1) removal-revision or
 //! selected-owner validation. `TxPoolController` executes reads and mutations
 //! directly against `Weak<Pool>` under `RequestGate` backpressure and drain

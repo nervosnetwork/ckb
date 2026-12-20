@@ -1,11 +1,45 @@
 //! Retained-payload materialization and conservative resident-byte charges.
 
-use crate::component::entry::TxEntry;
+use super::model::{Entry, Error};
+use crate::{component::entry::TxEntry, util::compact_packed};
 use ckb_types::{
-    core::cell::{CellMeta, ResolvedTransaction},
+    bytes::Bytes,
+    core::cell::{CellMeta, CellMetaBuilder, ResolvedTransaction},
+    packed::{Byte32, CellOutput, OutPoint},
     prelude::Entity,
 };
 use std::sync::Arc;
+
+/// Conservative metadata overhead charged when copying a pool cell off-lock.
+const POOL_CELL_META_OVERHEAD_BYTES: usize = 256;
+
+/// Copy one accepted pool cell output/data within `byte_limit` outside any lock.
+pub(super) fn materialize_pool_cell(
+    owner: &Entry,
+    point: &OutPoint,
+    index: u32,
+    byte_limit: usize,
+) -> Result<Option<CellMeta>, Error> {
+    let Some((output, data)) = owner.transaction.output_with_data(index as usize) else {
+        return Ok(None);
+    };
+    let bytes = output
+        .total_size()
+        .checked_add(data.len())
+        .and_then(|b| b.checked_add(POOL_CELL_META_OVERHEAD_BYTES))
+        .ok_or(Error::Full("pool cell arithmetic".into()))?;
+    if bytes > byte_limit {
+        return Err(Error::Full("pool cell materialization".into()));
+    }
+    Ok(Some(
+        CellMetaBuilder::from_cell_output(
+            CellOutput::new_unchecked(Bytes::copy_from_slice(output.as_slice())),
+            Bytes::copy_from_slice(&data),
+        )
+        .out_point(compact_packed(point))
+        .build(),
+    ))
+}
 
 /// Detach cell views supplied by the test/internal verified-entry fixture.
 ///
@@ -15,9 +49,6 @@ use std::sync::Arc;
 pub(super) fn compact_fixture_resolution(
     mut resolved: ResolvedTransaction,
 ) -> Arc<ResolvedTransaction> {
-    use crate::util::compact_packed;
-    use ckb_types::{bytes::Bytes, packed::CellOutput};
-
     for cell in resolved
         .resolved_inputs
         .iter_mut()
@@ -95,9 +126,17 @@ pub(crate) fn resolved_transaction_charge_bytes(
             bytes = bytes
                 .saturating_add(cell.cell_output.as_slice().len())
                 .saturating_add(cell.out_point.as_slice().len())
-                .saturating_add(cell.transaction_info.as_ref().map_or(0, |_| 32))
+                .saturating_add(
+                    cell.transaction_info
+                        .as_ref()
+                        .map_or(0, |_| Byte32::TOTAL_SIZE),
+                )
                 .saturating_add(cell.mem_cell_data.as_ref().map_or(0, |data| data.len()))
-                .saturating_add(cell.mem_cell_data_hash.as_ref().map_or(0, |_| 32));
+                .saturating_add(
+                    cell.mem_cell_data_hash
+                        .as_ref()
+                        .map_or(0, |_| Byte32::TOTAL_SIZE),
+                );
         }
     }
     bytes
@@ -109,7 +148,7 @@ pub(crate) fn resolved_transaction_charge_bytes(
 // measurements. Keeping them explicit makes admission independent of the
 // current collection representation and charges compact dep-group references
 // for their expanded retained footprint.
-const ACCEPTED_ENTRY_INDEX_BASE_CHARGE: usize = 1_024;
+pub(super) const ACCEPTED_ENTRY_INDEX_BASE_CHARGE: usize = 1_024;
 const ACCEPTED_INPUT_INDEX_CHARGE: usize = 256;
 const ACCEPTED_DEP_INDEX_CHARGE: usize = 384;
 const ACCEPTED_HEADER_INDEX_CHARGE: usize = 128;

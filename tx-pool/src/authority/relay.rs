@@ -1,7 +1,7 @@
 //! Bounded handoff from committed tx-pool effects to the relayer projection.
 //!
 //! Relay state is derived and must never become an authority progress engine.
-//! The sole effect publisher therefore performs one nonblocking mailbox Apply;
+//! The sole effect publisher therefore performs one nonblocking mailbox publish;
 //! a slow or absent relayer cannot retain an effect lease, compute capability,
 //! authority guard, or shutdown edge.
 
@@ -69,6 +69,7 @@ fn next_missing(store: &Store, cursor: &mut MissingCursor, maximum: usize) -> Mi
 }
 
 const MIN_RELAY_MAILBOX_ITEMS: usize = 2;
+/// Conservative per-slot hash-table metadata overhead charged for `HashSet<Byte32>` capacity.
 const RELAY_PARENT_SLOT_OVERHEAD: usize = size_of::<u64>() + (2 * size_of::<usize>());
 
 /// Initial publication and reset reconstruction project the same waiting fact.
@@ -258,12 +259,12 @@ struct RelayMailboxInner {
 /// Keeping this capability non-cloneable makes multiple relay publishers
 /// unrepresentable even though the bounded mailbox storage is shared with its
 /// receiver.
-pub(crate) struct AuthorityRelaySink {
+pub(crate) struct RelaySink {
     inner: Arc<RelayMailboxInner>,
 }
 
 /// Sole drain half transferred to the relayer projection during assembly.
-pub(super) struct AuthorityRelayReceiver {
+pub(super) struct RelayReceiver {
     inner: Arc<RelayMailboxInner>,
 }
 
@@ -271,7 +272,7 @@ pub(super) fn authority_relay_mailbox(
     max_items: usize,
     max_bytes: usize,
     max_parents: usize,
-) -> Result<(AuthorityRelaySink, AuthorityRelayReceiver), RelayMailboxConfigError> {
+) -> Result<(RelaySink, RelayReceiver), RelayMailboxConfigError> {
     if max_items < MIN_RELAY_MAILBOX_ITEMS {
         return Err(RelayMailboxConfigError::ItemLimit);
     }
@@ -301,10 +302,10 @@ pub(super) fn authority_relay_mailbox(
     });
     crate::metrics::relay_queue(0, max_items);
     Ok((
-        AuthorityRelaySink {
+        RelaySink {
             inner: Arc::clone(&inner),
         },
-        AuthorityRelayReceiver { inner },
+        RelayReceiver { inner },
     ))
 }
 
@@ -317,7 +318,7 @@ pub(super) fn authority_relay_mailbox(
 pub(super) fn production_authority_relay_mailbox(
     max_items: usize,
     max_parents: usize,
-) -> Result<(AuthorityRelaySink, AuthorityRelayReceiver), RelayMailboxConfigError> {
+) -> Result<(RelaySink, RelayReceiver), RelayMailboxConfigError> {
     let max_bytes = relay_result_bytes(&TxVerificationResult::GenerationReset)
         .and_then(|reset| {
             relay_parent_frontier_bytes(max_parents)
@@ -345,7 +346,7 @@ fn relay_parent_frontier_bytes(max_parents: usize) -> Result<usize, RelayMailbox
         .ok_or(RelayMailboxConfigError::ByteLimit)
 }
 
-impl AuthorityRelaySink {
+impl RelaySink {
     /// Publish one committed relay result without waiting for a consumer.
     ///
     /// Recover dropped parent hints from live waiters. Lost ordered outcomes
@@ -385,7 +386,7 @@ impl AuthorityRelaySink {
     }
 }
 
-impl AuthorityRelayReceiver {
+impl RelayReceiver {
     pub(super) async fn wait_for_drain(&self) {
         if !self.inner.state.lock().rebuild_missing {
             self.inner.drain_signal.notified().await;
@@ -420,7 +421,7 @@ impl AuthorityRelayReceiver {
 }
 
 #[cfg(test)]
-impl AuthorityRelayReceiver {
+impl RelayReceiver {
     pub(in crate::authority) fn observation(&self) -> (usize, usize) {
         let state = self.inner.state.lock();
         (state.queue.len(), state.bytes)
@@ -431,7 +432,7 @@ impl AuthorityRelayReceiver {
     }
 }
 
-impl Drop for AuthorityRelayReceiver {
+impl Drop for RelayReceiver {
     fn drop(&mut self) {
         self.inner.receiver_alive.store(false, Ordering::SeqCst);
         let mut state = self.inner.state.lock();
@@ -445,7 +446,7 @@ impl Drop for AuthorityRelayReceiver {
 /// levels in bounded pages only when the mailbox has drained; no relay task or
 /// extra transaction ownership is required.
 pub(crate) struct RelayDrain {
-    receiver: AuthorityRelayReceiver,
+    receiver: RelayReceiver,
     store: Weak<Store>,
     cursor: Mutex<Option<MissingCursor>>,
 }
@@ -453,7 +454,7 @@ const REBUILD_PAGES_PER_RECEIVE: usize = 4;
 const REBUILD_PAGE_SIZE: usize = 64;
 
 impl RelayDrain {
-    pub(super) fn new(receiver: AuthorityRelayReceiver, store: &Arc<Store>) -> Self {
+    pub(super) fn new(receiver: RelayReceiver, store: &Arc<Store>) -> Self {
         Self {
             receiver,
             store: Arc::downgrade(store),

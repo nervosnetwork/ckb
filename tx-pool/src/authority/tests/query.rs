@@ -2,12 +2,17 @@ use super::*;
 use crate::authority::chain::ClearScope;
 use crate::authority::store::Captured;
 use crate::authority::{
-    model::{Phase, RecoveryTriggers, Source},
+    model::{Phase, RecoveryTriggers, Source, hash_key},
     queue::{WorkSelection, WorkStage},
+    ranks,
     state::OwnerEdit,
     tests::common::*,
 };
-use ckb_types::{bytes::Bytes, core::TransactionBuilder, packed::CellOutput};
+use ckb_types::{
+    bytes::Bytes,
+    core::{Capacity, TransactionBuilder},
+    packed::CellOutput,
+};
 use std::{collections::BTreeSet, sync::Arc};
 
 fn rbf_config() -> TxPoolConfig {
@@ -715,11 +720,7 @@ fn replacement_fee_recapture_hides_a_target_returned_to_resolution() {
     replace(&store, old, Phase::Resolve);
     // The accepted point observation is stale after the target returns to
     // resolution. Retaining its payload does not retain a public acceptance.
-    assert!(
-        transaction_with_replacement_fee(&store, &hash, &rbf_config())
-            .unwrap()
-            .is_none()
-    );
+    assert!(transaction(&store, &hash, &rbf_config()).unwrap().is_none());
     assert!(transaction_status(&store, &hash).is_none());
     assert_eq!(summary(&store, &config()).unwrap().verify_queue_size, 1);
 }
@@ -731,8 +732,9 @@ fn replacement_fee_walks_only_target_descendants_and_counts_shared_fanout_once()
     let hash = accept(&store, parent.clone(), 10, 1, Status::Pending);
     let point = OutPoint::new(hash.clone(), 0);
     let mut readers = Vec::new();
-    // A query must include more descendants than an ordinary mutation may remove.
-    for nonce in 0..=crate::constants::MAX_POOL_MUTATION_CANDIDATES {
+    // 1 parent + 98 direct readers + 1 shared diamond grandchild = 100
+    // (the full single-mutation removable family budget).
+    for nonce in 0..(crate::constants::MAX_POOL_MUTATION_CANDIDATES - 2) {
         let reader = spend(6100 + nonce as u32, &[], std::slice::from_ref(&point));
         accept(&store, reader.clone(), 1, 1, Status::Pending);
         readers.push(reader);
@@ -753,13 +755,22 @@ fn replacement_fee_walks_only_target_descendants_and_counts_shared_fanout_once()
         max_ancestors_count: 1,
         ..rbf_config()
     };
-    let (_, captured) = store.capture_descendants(&hash).unwrap();
-    assert_eq!(captured.len(), readers.len() + 2);
-    assert_eq!(captured.first().unwrap().hash(), hash);
-    assert!(
-        captured
-            .iter()
-            .all(|entry| entry.hash() != output_tx(6301).hash())
+    let PointWithDescendants {
+        entry: owner,
+        descendants,
+        ..
+    } = store.point_with_descendants(&hash, true).unwrap();
+    assert_eq!(owner.unwrap().hash(), hash);
+    let descendants = descendants.unwrap();
+    assert_eq!(descendants.count, readers.len() + 2);
+    assert_eq!(descendants.fee, 10 + readers.len() as u128 + 7);
+    assert_eq!(
+        store
+            .state_read()
+            .descendant_aggregate(&hash_key(&output_tx(6301).hash()))
+            .unwrap()
+            .count,
+        1
     );
     let found = transaction(&store, &hash, &configuration).unwrap().unwrap();
     assert_eq!(
@@ -807,12 +818,7 @@ fn detail_rank_preserves_ordering_equivalence_arrival_hash_and_status() {
         .unwrap();
         commit_edits(
             &store,
-            vec![OwnerEdit {
-                hash: old.hash_bytes(),
-                before: Some(old),
-                after: Some(after),
-                ancestors: None,
-            }],
+            vec![OwnerEdit::new(old.hash_bytes(), Some(old), Some(after))],
             Vec::new(),
         )
         .unwrap();
@@ -826,9 +832,9 @@ fn detail_rank_preserves_ordering_equivalence_arrival_hash_and_status() {
     let keys: Vec<_> = children
         .iter()
         .map(|hash| {
-            score(
+            ranks::score(
                 members[hash].accepted().unwrap(),
-                totals[&crate::authority::model::hash_key(hash)].ancestors,
+                totals[&hash_key(hash)].ancestors,
             )
             .unwrap()
         })
@@ -851,12 +857,7 @@ fn detail_rank_preserves_ordering_equivalence_arrival_hash_and_status() {
         .unwrap();
         commit_edits(
             &store,
-            vec![OwnerEdit {
-                hash: old.hash_bytes(),
-                before: Some(old),
-                after: Some(after),
-                ancestors: None,
-            }],
+            vec![OwnerEdit::new(old.hash_bytes(), Some(old), Some(after))],
             Vec::new(),
         )
         .unwrap();

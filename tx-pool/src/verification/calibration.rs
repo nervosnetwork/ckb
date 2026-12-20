@@ -23,6 +23,8 @@ use std::{
 };
 
 const SAMPLE_CYCLES: u64 = 5_000_000;
+/// Log an info update when a trusted recalibration shifts VM throughput by at least 20% (1/5).
+const SIGNIFICANT_CALIBRATION_SHIFT_DIVISOR: u64 = 5;
 /// Periodic trusted recalibration cadence so nodes adapt if host CPU frequency
 /// shifts (e.g. cloud burst credits or heterogeneous P/E-core migration).
 pub(crate) const PROACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
@@ -283,7 +285,8 @@ impl CalibrationStore {
             crate::metrics::record_verify_calibration_cycles_per_ms(next.cycles_per_ms);
             if let Some(prev) = previous {
                 let delta = prev.cycles_per_ms.abs_diff(next.cycles_per_ms);
-                if delta.saturating_mul(5) >= prev.cycles_per_ms {
+                if delta.saturating_mul(SIGNIFICANT_CALIBRATION_SHIFT_DIVISOR) >= prev.cycles_per_ms
+                {
                     ckb_logger::info!(
                         "Network VM CPU calibration refreshed: {} -> {} cycles/ms, minimum {} ms",
                         prev.cycles_per_ms,

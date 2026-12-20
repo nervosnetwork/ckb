@@ -97,7 +97,7 @@ impl Callbacks {
         self.proposed = Some(callback);
     }
 
-    /// Register a new abandon callback
+    /// Register a new reject callback
     pub fn register_reject(&mut self, callback: RejectCallback) {
         self.reject = Some(callback);
     }

@@ -16,7 +16,12 @@ use std::{
 pub(crate) const VERSION: u32 = 2;
 const LEGACY_VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"CKBTPV2\0";
+/// Fixed container-overhead allowance (1 MiB) added to the persistence read bound
+/// so small pools can still load v2 framing and vector headers.
 const PERSISTENCE_READ_ALLOWANCE: usize = 1024 * 1024;
+/// Multiplier covering both accepted and recovery partitions plus Molecule framing
+/// overhead when deriving the maximum persisted file size from residency ceilings.
+const PERSISTENCE_READ_FACTOR: usize = 2;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PersistenceSnapshot {
@@ -66,6 +71,10 @@ fn versioned_path(base: &Path, version: u32) -> PathBuf {
     let mut path = base.to_path_buf();
     path.set_extension(format!("v{version}"));
     path
+}
+
+fn temp_path(path: &Path, version: u32) -> PathBuf {
+    path.with_extension(format!("v{version}.tmp"))
 }
 
 fn broken(path: &Path, detail: impl std::fmt::Display) -> AnyError {
@@ -135,7 +144,7 @@ fn persistence_read_bound(config: &TxPoolConfig) -> Result<usize, AnyError> {
     config
         .max_tx_pool_size
         .checked_add(residency.pipeline)
-        .and_then(|bytes| bytes.checked_mul(2))
+        .and_then(|bytes| bytes.checked_mul(PERSISTENCE_READ_FACTOR))
         .and_then(|bytes| bytes.checked_add(PERSISTENCE_READ_ALLOWANCE))
         .ok_or_else(|| OtherError::new("tx-pool persistence read bound overflow").into())
 }
@@ -180,7 +189,7 @@ pub(crate) fn write_snapshot(base: &Path, snapshot: PersistenceSnapshot) -> Resu
         .map_err(|_| OtherError::new("accepted persistence vector is too large".to_owned()))?;
 
     let path = versioned_path(base, VERSION);
-    let tmp = path.with_extension(format!("v{VERSION}.tmp"));
+    let tmp = temp_path(&path, VERSION);
     let write_result = (|| -> Result<(), AnyError> {
         let file = OpenOptions::new()
             .create(true)
@@ -247,8 +256,8 @@ pub(crate) fn load_persistence_snapshot(
     let v2 = versioned_path(&config.persisted_data, VERSION);
     let v1 = versioned_path(&config.persisted_data, LEGACY_VERSION);
     let max_bytes = persistence_read_bound(config)?;
-    let v2_tmp = v2.with_extension(format!("v{VERSION}.tmp"));
-    let v1_tmp = v1.with_extension(format!("v{LEGACY_VERSION}.tmp"));
+    let v2_tmp = temp_path(&v2, VERSION);
+    let v1_tmp = temp_path(&v1, LEGACY_VERSION);
     let _ = std::fs::remove_file(v2_tmp);
     let _ = std::fs::remove_file(v1_tmp);
     if v2.exists() {

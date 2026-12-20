@@ -1,6 +1,6 @@
 use super::{
     BoundedIdentifierSequenceError, BoundedProposalIds, BoundedTransaction,
-    BoundedTransactionError, BoundedTransactionHashes, NotifyTxBatch, NotifyTxBatchError,
+    BoundedTransactionError, BoundedTransactionHashes, NotifyTxBatch, RelayTxBatchError,
     RemoteTxSubmissionBatch,
 };
 use ckb_types::{
@@ -173,7 +173,7 @@ fn notify_tx_batch_rejects_count_before_dispatch() {
         .expect_err("two transactions exceed the fixture count bound");
     assert_eq!(
         error,
-        NotifyTxBatchError::TooMany {
+        RelayTxBatchError::TooMany {
             actual: 2,
             maximum: 1,
         }
@@ -187,7 +187,7 @@ fn notify_tx_batch_rejects_bytes_before_dispatch() {
         .expect_err("a non-empty transaction exceeds the fixture byte bound");
     assert!(matches!(
         error,
-        NotifyTxBatchError::TooLarge {
+        RelayTxBatchError::TooLarge {
             actual: 1..,
             maximum: 0,
         }
@@ -204,7 +204,7 @@ fn notify_tx_batch_rejects_an_individually_oversized_transaction() {
         .expect_err("the batch byte sum cannot hide an invalid transaction");
     assert!(matches!(
         error,
-        NotifyTxBatchError::TransactionTooLarge {
+        RelayTxBatchError::TransactionTooLarge {
             actual: observed,
             maximum: TRANSACTION_SIZE_LIMIT,
         } if observed == actual
@@ -222,21 +222,21 @@ fn relay_batches_preserve_count_then_total_bytes_then_transaction_error_priority
     let cases = [
         (
             vec![oversized.clone(); MAX_RELAY_TXS_NUM_PER_BATCH + 1],
-            NotifyTxBatchError::TooMany {
+            RelayTxBatchError::TooMany {
                 actual: MAX_RELAY_TXS_NUM_PER_BATCH + 1,
                 maximum: MAX_RELAY_TXS_NUM_PER_BATCH,
             },
         ),
         (
             vec![oversized.clone(); 4],
-            NotifyTxBatchError::TooLarge {
+            RelayTxBatchError::TooLarge {
                 actual: 4 * bytes,
                 maximum: MAX_RELAY_TXS_BYTES_PER_BATCH,
             },
         ),
         (
             vec![oversized.clone()],
-            NotifyTxBatchError::TransactionTooLarge {
+            RelayTxBatchError::TransactionTooLarge {
                 actual: oversized.data().serialized_size_in_block() as u64,
                 maximum: TRANSACTION_SIZE_LIMIT,
             },
@@ -247,9 +247,9 @@ fn relay_batches_preserve_count_then_total_bytes_then_transaction_error_priority
         let notified = NotifyTxBatch::try_new(transactions).unwrap_err();
         let remote = RemoteTxSubmissionBatch::try_new(submissions, 7.into()).unwrap_err();
         assert_eq!(
-            notified.downcast_ref::<NotifyTxBatchError>(),
+            notified.downcast_ref::<RelayTxBatchError>(),
             Some(&expected)
         );
-        assert_eq!(remote.downcast_ref::<NotifyTxBatchError>(), Some(&expected));
+        assert_eq!(remote.downcast_ref::<RelayTxBatchError>(), Some(&expected));
     }
 }

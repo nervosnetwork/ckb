@@ -1,7 +1,10 @@
 use super::utils::get_pool_entries;
 use crate::{
     Node, Spec,
-    util::{cell::gen_spendable, transaction::always_success_transaction},
+    util::{
+        cell::gen_spendable, check::is_transaction_committed,
+        transaction::always_success_transaction,
+    },
 };
 use ckb_jsonrpc_types::Status;
 use ckb_logger::info;
@@ -90,10 +93,11 @@ impl Spec for TxPoolLimitAncestorCount {
         let initial_inputs = gen_spendable(node0, 3100);
         let input_a = &initial_inputs[0];
 
-        // Commit transaction root
+        // Commit transaction root on-chain so its output is a live confirmed cell.
         let tx_a = {
             let tx_a = always_success_transaction(node0, input_a);
             node0.submit_transaction(&tx_a);
+            node0.mine_until_bool(|| is_transaction_committed(node0, &tx_a));
             tx_a
         };
 
@@ -102,9 +106,9 @@ impl Spec for TxPoolLimitAncestorCount {
             .out_point(OutPoint::new(tx_a.hash(), 0))
             .build();
 
-        // Create 2,000 transactions that read tx_a's output as a cell dep. A
-        // reader is not a causal ancestor of a later spender, so this fanout
-        // must not consume the spender's ancestor budget.
+        // Create 2,000 transactions that read confirmed tx_a's output as a cell dep.
+        // Relation-3 conditional readers are not causal ancestors of a later spender,
+        // so this fanout must never consume the spender's ancestor or family budget.
         let mut cell_ref_txs = vec![];
         for i in 1..=2000 {
             let cur = always_success_transaction(node0, initial_inputs.get(i).unwrap());
@@ -116,13 +120,13 @@ impl Spec for TxPoolLimitAncestorCount {
             cell_ref_txs.push(cur.clone());
         }
 
-        // Create a new transaction that consumes the shared cell dep.
+        // Create a new transaction that consumes the shared confirmed cell dep.
         let input = CellMetaBuilder::from_cell_output(tx_a.output(0).unwrap(), Default::default())
             .out_point(OutPoint::new(tx_a.hash(), 0))
             .build();
         let last = always_success_transaction(node0, &input);
 
-        // The spender has one genuine causal parent (tx_a). The 2,000 readers
+        // The spender has zero unconfirmed causal ancestors. The 2,000 readers
         // coexist and are ordered before the spender only if selected into
         // the same block template.
         let before = node0.get_tip_tx_pool_info();
@@ -156,8 +160,9 @@ impl Spec for TxPoolLimitAncestorCount {
         };
 
         let mut prev = tx_c;
-        // Create transaction chain
-        for i in 0..1000 {
+        // Create an unconfirmed causal chain up to the single-mutation removable
+        // family budget (100 txs including tx_c).
+        for i in 0..100 {
             let input =
                 CellMetaBuilder::from_cell_output(prev.output(0).unwrap(), Default::default())
                     .out_point(OutPoint::new(prev.hash(), 0))
@@ -167,12 +172,15 @@ impl Spec for TxPoolLimitAncestorCount {
                 .rpc_client()
                 .send_transaction_result(cur.data().into());
             prev = cur.clone();
-            if i >= 999 {
+            if i >= 99 {
                 assert!(res.is_err());
                 let msg = res.err().unwrap().to_string();
-                assert!(msg.contains("PoolRejectedTransactionByMaxAncestorsCountLimit"));
+                assert!(msg.contains("PoolIsFull"), "unexpected rejection: {msg}");
             } else {
-                assert!(res.is_ok());
+                assert!(
+                    res.is_ok(),
+                    "tx #{i} should fit within removable family: {res:?}"
+                );
             }
         }
     }

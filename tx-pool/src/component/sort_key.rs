@@ -1,11 +1,8 @@
 use crate::util::fee_rate_cross_product;
-use ckb_types::core::{
-    Capacity, FeeRate, tx_pool::AncestorsScoreSortKey as CoreAncestorsScoreSortKey,
-};
-use ckb_types::packed::ProposalShortId;
+use ckb_types::core::{Capacity, tx_pool::AncestorsScoreSortKey as CoreAncestorsScoreSortKey};
 use std::cmp::Ordering;
 
-/// A struct to use as a sorted key
+/// Full transaction and ancestor scores exposed by the pool.
 #[derive(Eq, PartialEq, Clone, Debug)]
 pub struct AncestorsScoreSortKey {
     pub fee: Capacity,
@@ -15,7 +12,7 @@ pub struct AncestorsScoreSortKey {
 }
 
 impl AncestorsScoreSortKey {
-    /// compare tx fee rate with ancestors fee rate and return the min one
+    /// Return the lower of the two fee rates without rounding.
     pub(crate) fn min_fee_and_weight(&self) -> (Capacity, u64) {
         // Avoid division a_fee/a_weight > b_fee/b_weight.
         let tx_weight = fee_rate_cross_product(self.fee.as_u64(), self.ancestors_weight);
@@ -25,6 +22,15 @@ impl AncestorsScoreSortKey {
             (self.fee, self.weight)
         } else {
             (self.ancestors_fee, self.ancestors_weight)
+        }
+    }
+
+    pub(crate) fn rank(&self) -> AncestorRank {
+        let (fee, weight) = self.min_fee_and_weight();
+        AncestorRank {
+            fee: fee.as_u64(),
+            weight,
+            ancestors_weight: self.ancestors_weight,
         }
     }
 }
@@ -37,17 +43,44 @@ impl PartialOrd for AncestorsScoreSortKey {
 
 impl Ord for AncestorsScoreSortKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        // avoid division a_fee/a_weight > b_fee/b_weight
-        let (fee, weight) = self.min_fee_and_weight();
-        let (other_fee, other_weight) = other.min_fee_and_weight();
-        let self_weight = fee_rate_cross_product(fee.as_u64(), other_weight);
-        let other_weight = fee_rate_cross_product(other_fee.as_u64(), weight);
-        if self_weight == other_weight {
-            // if fee rate weight is same, then compare with ancestor weight
-            self.ancestors_weight.cmp(&other.ancestors_weight)
-        } else {
-            self_weight.cmp(&other_weight)
+        self.rank().cmp(&other.rank())
+    }
+}
+
+/// Compact sort key retaining only the limiting fee rate and ancestor weight
+/// tie-breaker so repeated rank-index comparisons take 2 `u128` multiplies
+/// instead of 6.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AncestorRank {
+    fee: u64,
+    weight: u64,
+    ancestors_weight: u64,
+}
+
+impl AncestorRank {
+    /// Construct directly for a parentless leaf (`ancestors == own`) without
+    /// redundant fee-rate cross-product comparisons.
+    #[inline]
+    pub(crate) fn from_leaf(fee: Capacity, weight: u64) -> Self {
+        Self {
+            fee: fee.as_u64(),
+            weight,
+            ancestors_weight: weight,
         }
+    }
+}
+
+impl PartialOrd for AncestorRank {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AncestorRank {
+    fn cmp(&self, other: &Self) -> Ordering {
+        fee_rate_cross_product(self.fee, other.weight)
+            .cmp(&fee_rate_cross_product(other.fee, self.weight))
+            .then_with(|| self.ancestors_weight.cmp(&other.ancestors_weight))
     }
 }
 
@@ -77,13 +110,13 @@ impl std::fmt::Display for AncestorsScoreSortKey {
 
 /// Higher priority wins: ancestor score, then earlier arrival and smaller hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TransactionPriority<H> {
-    pub(crate) score: AncestorsScoreSortKey,
+pub(crate) struct TransactionPriority<H, S = AncestorsScoreSortKey> {
+    pub(crate) score: S,
     pub(crate) arrival: u64,
     pub(crate) hash: H,
 }
 
-impl<H: Ord> Ord for TransactionPriority<H> {
+impl<H: Ord, S: Ord> Ord for TransactionPriority<H, S> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.score
             .cmp(&other.score)
@@ -92,40 +125,8 @@ impl<H: Ord> Ord for TransactionPriority<H> {
     }
 }
 
-impl<H: Ord> PartialOrd for TransactionPriority<H> {
+impl<H: Ord, S: Ord> PartialOrd for TransactionPriority<H, S> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-/// Eviction picks the *smallest* key: the lowest fee rate first, then the
-/// fewest descendants (cheap to evict), then the *oldest* timestamp.
-#[derive(Eq, PartialEq, Clone, Debug)]
-pub struct EvictKey {
-    pub fee_rate: FeeRate,
-    pub timestamp: u64,
-    pub descendants_count: usize,
-    pub id: ProposalShortId,
-}
-
-impl PartialOrd for EvictKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for EvictKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        if self.fee_rate == other.fee_rate {
-            if self.descendants_count == other.descendants_count {
-                self.timestamp
-                    .cmp(&other.timestamp)
-                    .then_with(|| self.id.cmp(&other.id))
-            } else {
-                self.descendants_count.cmp(&other.descendants_count)
-            }
-        } else {
-            self.fee_rate.cmp(&other.fee_rate)
-        }
     }
 }
