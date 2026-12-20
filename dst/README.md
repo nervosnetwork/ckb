@@ -874,6 +874,13 @@ The Linux CI step has a 20-minute timeout. Each round prints `threads` and
 `rss_kib` in the workflow log. On failure, download `soak.log` and
 `revision.txt` from the `p2p-dst-*` artifact (retained for 14 days).
 
+Run `make test-dst-p2p-fanout-soak` in a dedicated process on Linux or
+macOS for a ten-node check. Seeds 7 through 14 each run two four-round
+stages with the follower database reopened between stages. After each seed,
+all 20 SyncShared weak probes must observe release within five seconds.
+After another 200 ms the open descriptor count may exceed the first sample
+by at most two. This complements the three-node RSS and thread checks.
+
 ### Seeded Relay exploration
 
 Run `CKB_DST_SEEDS=0,1,2,3 make test-dst-p2p-explore` to exercise a single
@@ -1092,3 +1099,45 @@ CKB_DST_TRACE_TIMEOUT_SECS=180 python3 dst/replay.py --trace sync/src/relayer/te
 
 Preserve the original recording when investigating a mismatch. Regenerating
 it separately on each runner would discard the shared expected results.
+
+### Explore six-node schedules with protocol feedback
+
+```sh
+python3 dst/guided.py target/guided-7 --seed 7 --count 8
+```
+
+Use a new directory for each campaign (1–100 schedules). The first input
+comes from the partitioned fork fixture. The seed controls mutation choices,
+while the simulation seed stays fixed. Each successful step saves the input,
+a recording checked across two runs, and a coverage report with its parent.
+Replay a step with `python3 dst/replay.py --trace target/guided-7/001/recording.json`.
+
+The driver counts transitions between verified checkpoints using the request
+owner, delivered leaves, session changes and branch replacements. Restart
+starts a new sequence. Low-frequency transitions get priority, with a penalty
+for repeated selections. The driver changes the corresponding round's
+failover, delivery, timing and source selection while preserving required
+fork reconnects. These counts measure selected protocol outcomes only.
+
+The campaign stops with a nonzero exit on failure. Matching panics trigger
+automatic reduction and reproduction. Keep the entire artifact directory,
+including the original failure and the reduced `pending.json`. Divergence,
+timeouts and unsuccessful reductions remain diagnostic artifacts.
+
+After a fix, recheck pending cases and export only those passing twice:
+
+```sh
+python3 dst/guided.py target/guided-7 --promote sync/src/relayer/tests/fixtures/traces
+```
+
+The command replays existing matching entries and refuses conflicting files.
+Review new fixtures before committing them. Pending evidence stays intact.
+
+### Deferred P2 work — compare protocol behavior across Git revisions
+
+Replay the same saved schedule and fault timings on a base commit and a
+candidate commit. Check repeatability within each revision first, then
+report the first differing protocol checkpoint and both commit IDs. For
+example, after a lost Headers reply, compare when each revision retries
+GetHeaders even if both nodes eventually reach the same tip. Reviewers can
+use the difference to verify a fix or spot a regression.

@@ -7,6 +7,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{collections::HashSet, path::PathBuf};
 
 mod fanout;
+mod soak;
 use fanout::{Delivery, Fanout};
 
 #[derive(Clone, Debug)]
@@ -64,6 +65,7 @@ async fn pooled_node(consensus: Consensus, network: ckb_network::NetworkControll
         Default::default(),
         pack.take_relay_tx_receiver(),
     ));
+    soak::watch(&shared);
     Node::start(shared, chain).await
 }
 
@@ -745,6 +747,7 @@ fn stage(
             Default::default(),
             pack.take_relay_tx_receiver(),
         ));
+        soak::watch(&shared);
         let node = Node::start(shared, chain).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         follow(node, rounds, Fanout::new(receivers)).await

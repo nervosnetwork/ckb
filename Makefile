@@ -53,6 +53,10 @@ test-dst-p2p-trace-load: ## Compare four protocol traces across eight concurrent
 test-dst-p2p-trace-soak: ## Explore seeded failover and delayed Relay callbacks across processes
 	cargo test --locked -p ckb-sync --lib -- --exact $(DST_SYNC)trace_case::seeded_protocol_soak --ignored --nocapture
 
+.PHONY: test-dst-p2p-fanout-soak
+test-dst-p2p-fanout-soak: ## Check ten-node teardown across eight seeds in one process
+	cargo test --locked -p ckb-sync --lib -- --exact $(DST_SYNC)failover::continuous::soak::ten_node_teardown --ignored --nocapture
+
 .PHONY: test-dst-p2p-soak
 test-dst-p2p-soak: ## Check resource growth across fixed and mixed three-node simulations in one process
 	cargo run -p ckb-dst -- --soak 64 7
@@ -81,6 +85,7 @@ test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
 test-dst-p2p-replay: ## Replay recorded sessions and the regression corpus
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_REPLAY))
 	python3 dst/test_replay.py
+	python3 dst/test_guided.py
 
 test-dst-p2p-traces: ## Compare selected events from independent seeded runs
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_TRACES))
