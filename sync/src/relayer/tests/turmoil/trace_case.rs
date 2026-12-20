@@ -327,7 +327,26 @@ fn launch(case: &Case, recovery: Option<(&Path, &str)>) -> (std::process::Output
             command.env("CKB_DST_TRACE_WORKER", serde_json::to_string(case).unwrap());
         },
     )
-    .unwrap_or_else(|err| panic!("{err}"));
+    .unwrap_or_else(|err| {
+        if err.kind() == std::io::ErrorKind::TimedOut
+            && let Some(dir) = env::var_os("CKB_DST_FAILURE_DIR")
+        {
+            let phase = recovery.map_or("single", |(_, phase)| phase);
+            let message = err.to_string();
+            let event = message
+                .split_once("last event: ")
+                .and_then(|(_, tail)| tail.lines().next())
+                .unwrap_or("unknown");
+            let checkpoint = event
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = fs::File::create_new(PathBuf::from(dir).join("timeout.txt"))
+                .and_then(|mut file| writeln!(file, "{phase} {checkpoint}"));
+        }
+        panic!("{err}")
+    });
     let journal = fs::read_to_string(journal.path()).unwrap();
     (output, journal)
 }
@@ -799,13 +818,15 @@ impl Recording {
         assert!(
             matches!(
                 &self.case,
-                Case::Continuous {
-                    schedule: Some(_),
-                    ..
-                } | Case::Interrupted {
-                    schedule: Some(_),
-                    ..
-                }
+                Case::LateBackup { .. }
+                    | Case::Continuous {
+                        schedule: Some(_),
+                        ..
+                    }
+                    | Case::Interrupted {
+                        schedule: Some(_),
+                        ..
+                    }
             ),
             "recording needs an explicit schedule"
         );
@@ -861,8 +882,11 @@ fn replay_saved_trace() {
     if let Some(out) = env::var_os("CKB_DST_TRACE_RECORD") {
         let input: Case = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert!(
-            matches!(input, Case::Continuous { .. } | Case::Interrupted { .. }),
-            "recording supports continuous and interrupted cases"
+            matches!(
+                input,
+                Case::Continuous { .. } | Case::Interrupted { .. } | Case::LateBackup { .. }
+            ),
+            "recording supports continuous, interrupted and late-backup cases"
         );
         let pair = run(input);
         let case = pair.case.clone();

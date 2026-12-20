@@ -879,7 +879,13 @@ macOS for a ten-node check. Seeds 7 through 14 each run two four-round
 stages with the follower database reopened between stages. After each seed,
 all 20 SyncShared weak probes must observe release within five seconds.
 After another 200 ms the open descriptor count may exceed the first sample
-by at most two. This complements the three-node RSS and thread checks.
+by at most two. No database LOCK file may remain open. Linux uses procfs
+and macOS uses ps and lsof. Starting at sample six, compare three-sample
+medians against the first three samples. An increase above two threads
+fails immediately. RSS must exceed the baseline by more than 64 MiB in
+all three trailing windows to fail. This tolerates short allocator spikes
+and can miss smaller leaks. Scheduled Linux CI runs this check separately
+from the three-node workload.
 
 ### Seeded Relay exploration
 
@@ -1108,7 +1114,10 @@ python3 dst/guided.py target/guided-7 --seed 7 --count 8
 
 Use a new directory for each campaign (1–100 schedules). The first input
 comes from the partitioned fork fixture. The seed controls mutation choices,
-while the simulation seed stays fixed. Each successful step saves the input,
+while the simulation seed stays fixed in the default interrupted mode.
+Use `--mode continuous` for two stages with a clean database reopen,
+no competing fork and the supplied seed for both simulation and mutation.
+Scheduled CI runs both modes on separate shards. Each successful step saves the input,
 a recording checked across two runs, and a coverage report with its parent.
 Replay a step with `python3 dst/replay.py --trace target/guided-7/001/recording.json`.
 
@@ -1123,6 +1132,21 @@ The campaign stops with a nonzero exit on failure. Matching panics trigger
 automatic reduction and reproduction. Keep the entire artifact directory,
 including the original failure and the reduced `pending.json`. Divergence,
 timeouts and unsuccessful reductions remain diagnostic artifacts.
+For divergences and timeouts with a known checkpoint, the driver tries
+removing timing, duplicate delivery, reversal, source switching and failover
+one class at a time. It requires two matching failures for the original,
+each accepted reduction and the final input. A smaller `diagnostic.json`
+is for investigation only. A timeout under load alone cannot establish a
+protocol fault.
+
+After all schedules pass, the driver records one additional late-backup
+scenario to check GetHeaders retries and eventual recovery. The campaign
+writes `report.json`. Run `python3 dst/report.py target/guided-7` to rebuild
+it or pass a parent directory to combine campaigns. Reports count observed
+edges and verified outcomes, including inflight cleanup, transaction queue
+drain and peer replacement. Counts refer to checkpoints, not code coverage.
+Failure groups share a scenario and diagnostic signature. They can include
+different root causes. The original evidence stays in each case directory.
 
 After a fix, recheck pending cases and export only those passing twice:
 

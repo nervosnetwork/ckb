@@ -86,6 +86,7 @@ test-dst-p2p-replay: ## Replay recorded sessions and the regression corpus
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_REPLAY))
 	python3 dst/test_replay.py
 	python3 dst/test_guided.py
+	python3 dst/test_triage.py
 
 test-dst-p2p-traces: ## Compare selected events from independent seeded runs
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_TRACES))

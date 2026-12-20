@@ -68,6 +68,11 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           make test-dst-p2p-soak 2>&1 | tee "$CKB_DST_FAILURE_DIR/soak.log"
+      - name: Check ten-node resource retention
+        if: github.event_name == 'schedule'
+        timeout-minutes: 20
+        shell: bash
+        run: make test-dst-p2p-fanout-soak 2>&1 | tee "$CKB_DST_FAILURE_DIR/fanout.log"
       - name: Preserve session failures, schedules, worker journals and soak log
         if: failure()
         uses: actions/upload-artifact@v6
@@ -104,7 +109,7 @@ jobs:
   sweep:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -136,6 +141,13 @@ jobs:
         run: |
           first=$(((GITHUB_RUN_NUMBER - 1) * 128 + SHARD * 32 + 4))
           CKB_DST_SEEDS="$first,$((first+1))" make test-dst-p2p-load
+      - name: Explore protocol transitions
+        if: github.event_name == 'schedule'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          modes=(interrupted continuous interrupted continuous)
+          python3 dst/guided.py "$CKB_DST_FAILURE_DIR/guided" --mode "${modes[SHARD]}" --count 8 --seed "$((GITHUB_RUN_NUMBER * 4 + SHARD))"
       - name: Save sweep results and any failing inputs
         if: always()
         uses: actions/upload-artifact@v6

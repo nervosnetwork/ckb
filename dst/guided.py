@@ -12,6 +12,9 @@ import re
 import subprocess
 import sys
 
+import report as campaign_report
+import triage
+
 DRIVER = Path(__file__).with_name("replay.py").resolve()
 BASE = DRIVER.parents[1] / "sync/src/relayer/tests/fixtures/traces/partitioned-forks.json"
 CHECKPOINT = re.compile(
@@ -109,21 +112,34 @@ def promote(root, corpus):
     return int(failed)
 
 
-def explore(root, seed, count):
+def explore(root, seed, count, mode="interrupted"):
     rng = random.Random(seed)
     hits = Counter()
     selected = Counter()
     parents = {}
     case = json.loads(BASE.read_text())["case"]
+    if mode == "continuous":
+        case = dict(scenario=mode, nodes=6, rounds_per_stage=4,
+                    seed=seed, schedule=case["schedule"])
+        for action in case["schedule"]["rounds"]:
+            action["fork"] = False
+    seen = set()
     origin = None
     for step in range(count):
+        while json.dumps(case, sort_keys=True) in seen:
+            case["schedule"]["rounds"][origin["round"]]["delay_ms"] = rng.randrange(201)
+        seen.add(json.dumps(case, sort_keys=True))
         folder = root / f"{step:03}"
         folder.mkdir(parents=True)
         source = folder / "case.json"
         source.write_text(json.dumps(case, indent=2))
         recording = folder / "recording.json"
         if replay(folder, "--record-trace", recording, source):
-            archive(folder)
+            key = triage.classify(folder)
+            if key and key[0] in ("timeout", "divergence"):
+                triage.reduce_unstable(folder, key, replay)
+            else:
+                archive(folder)
             return 1
         edges = transitions(json.loads(recording.read_text())["expected"])
         for index, edge in enumerate(edges):
@@ -151,13 +167,25 @@ def main():
     parser.add_argument("--count", type=int, default=8)
     parser.add_argument("--promote", type=Path, metavar="CORPUS",
                         help="recheck pending reductions and export passing inputs")
+    parser.add_argument("--mode", choices=["continuous", "interrupted"], default="interrupted")
     args = parser.parse_args()
     if args.promote:
         return promote(args.output.resolve(), args.promote.resolve())
     if not 1 <= args.count <= 100:
         parser.error("count must be between 1 and 100")
+    if not 0 <= args.seed < 2**64:
+        parser.error("expected a u64 seed")
     args.output.mkdir(parents=True)
-    return explore(args.output.resolve(), args.seed, args.count)
+    root = args.output.resolve()
+    status = explore(root, args.seed, args.count, args.mode)
+    if not status:
+        folder = root / "late-backup"
+        folder.mkdir()
+        source = folder / "case.json"
+        source.write_text(json.dumps(dict(scenario="late-backup", seed=args.seed)))
+        status = replay(folder, "--record-trace", folder / "recording.json", source)
+    campaign_report.summarize(root)
+    return status
 
 
 if __name__ == "__main__":
