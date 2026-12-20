@@ -206,6 +206,32 @@ pool callbacks concurrently in separate simulations, twice per case.
 Override `CKB_DST_TRACE_FIRST` and `CKB_DST_TRACE_ROUNDS` (1–1024) for a
 different sweep. The separate same-process soak checks resource growth.
 
+### Continuous Sync and Relay recovery
+
+```sh
+echo '{"scenario":"continuous","seed":42,"rounds_per_stage":16}' > continuous.json
+python3 dst/replay.py --trace continuous.json
+```
+
+Each worker runs two stages with 1–16 rounds per stage. Within each stage the
+same follower alternates between one and two source connections. A round
+downloads two blocks, relays a distinct transaction and checks all transactions
+from that stage against the live pool. The seed selects sources, response loss,
+block delivery order, delay and duplicate announcements. Between stages the
+simulation starts fresh and the follower reopens its chain database. The
+second stage verifies the stored tip and continues on the same chain.
+
+`make test-dst-p2p-traces` includes four rounds per stage for seeds 7 and 19
+by default. Replay compares the ordered round inputs, verified tips, transaction
+hashes, request owners, pool counts and reopen checkpoint. The real pool and
+chain use background work, so elapsed times and internal scheduling are
+excluded. A continuous case uses the seed and the generator in the tested
+revision. Keep that revision with the failure. Reduction can try fewer rounds
+per stage when the same failure checkpoints survive.
+
+See the [protocol fixture](../sync/src/relayer/tests/turmoil.md#continuous-downloads-and-restart)
+for transport and restart boundaries.
+
 ### Recording environment
 
 New session and failure files include the Git revision and tracked-change

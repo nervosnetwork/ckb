@@ -563,3 +563,28 @@ The seeded trace comparisons cover the listed scenarios and recorded events only
 Further integration needs a controlled clock and network adapter at the actual
 protocol boundary, broader block download and failure/recovery coverage, and
 an audit of real threads and I/O before claiming whole-node replay.
+
+### Continuous downloads and restart
+
+[continuous.rs](turmoil/failover/continuous.rs) drives three Sync handlers over
+Turmoil TCP. Each stage keeps the same stores, chain services and follower pool
+across rounds. Connections get new session IDs in connection order. In a
+two-source round both sources advertise the same two-block extension. The
+first processes GetBlocks, discards both responses and closes. Sync must release
+its download ownership and request both blocks from the remaining source.
+The harness checks each response against the in-flight map before optionally
+dispatching the child before the parent. This reordering occurs above TCP.
+
+The follower's real Relay handler receives scripted announcements and a
+response while both blocks are pending. The transaction spends a distinct
+cell from the previous tip. After each round the active tip and the transaction
+pool tip must agree, the pool must return every transaction from that stage,
+and the request queues and disconnected sessions must be clean. Header replies,
+primary closure and forward block progress have separate virtual deadlines.
+The worker watchdog bounds host-side waits.
+
+Between stages the harness tears down the simulation, rebuilds both sources
+from the same deterministic chain and opens the follower's RocksDB directory
+again. It checks the tip hash and stored block before adding another extension.
+This covers orderly chain database recovery. It makes no claim about crash
+recovery, transaction pool persistence or peer identity across sessions.

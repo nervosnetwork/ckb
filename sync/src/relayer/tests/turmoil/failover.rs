@@ -6,6 +6,9 @@ use ckb_chain_spec::consensus::Consensus;
 use ckb_store::ChainStore;
 use ckb_types::packed::Byte32;
 
+mod continuous;
+pub(super) use continuous::run_continuous;
+
 struct Node {
     sync: Synchronizer,
     context: Arc<MockProtocolContext>,
@@ -27,6 +30,10 @@ impl Node {
             Default::default(),
             pack.take_relay_tx_receiver(),
         ));
+        Self::start(shared, chain).await
+    }
+
+    async fn start(shared: Arc<crate::SyncShared>, chain: ChainServiceScope) -> Self {
         shared.use_simulation_clock(1_000);
         let mut sync = Synchronizer::new(chain.chain_controller().clone(), shared);
         sync.inline_blocking_for_simulation();
