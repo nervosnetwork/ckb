@@ -485,6 +485,31 @@ fn compare_checkpoints(
                     .is_some_and(|(primary, backup)| {
                         !primary.is_empty() && !backup.is_empty() && primary != backup
                     })
+            } else if stage == "complete tip=" {
+                let Some((tip, rest)) = event
+                    .strip_prefix(stage)
+                    .and_then(|s| s.split_once(" best="))
+                else {
+                    return false;
+                };
+                let Some((best, pool)) = rest.split_once(" inflight=0 in_pool=") else {
+                    return false;
+                };
+                [tip, best]
+                    .iter()
+                    .all(|hash| !hash.is_empty() && !hash.contains(char::is_whitespace))
+                    && matches!(pool, "true" | "false")
+            } else if stage == "header-recovery stable=true churn=" {
+                // The tenth reconnect runs on tick 600, after sampling the stall.
+                event
+                    .strip_prefix(stage)
+                    .and_then(|state| state.split_once(" stalled_600s="))
+                    .is_some_and(|(count, stalled)| {
+                        matches!(
+                            (count.parse::<u8>(), stalled),
+                            (Ok(0..=10), "false") | (Ok(10), "true")
+                        )
+                    })
             } else if stage.ends_with('=') {
                 event
                     .strip_prefix(stage)
@@ -511,15 +536,58 @@ fn compare_checkpoints(
 }
 
 #[test]
+fn checkpoints_require_complete_outcome_even_when_runs_agree() {
+    let stages = ["complete tip="];
+    let log = "DST_CHECKPOINT complete tip=A best=B inflight=0 in_pool=false";
+    compare_checkpoints(&stages, log, log).unwrap();
+    for invalid in [
+        log.replace("tip=A", "tip="),
+        log.replace("best=B", "best="),
+        log.replace(" best=B", ""),
+        log.replace(" inflight=0", ""),
+        log.replace(" in_pool=false", ""),
+        log.replace("inflight=0", "inflight=1"),
+        log.replace("in_pool=false", "in_pool=unknown"),
+    ] {
+        assert!(
+            compare_checkpoints(&stages, &invalid, &invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn checkpoints_require_lost_headers_recovery_observations() {
+    let stages = ["header-recovery stable=true churn="];
+    for observation in [
+        "0 stalled_600s=false",
+        "10 stalled_600s=true",
+        "10 stalled_600s=false",
+    ] {
+        let log = format!("DST_CHECKPOINT header-recovery stable=true churn={observation}");
+        compare_checkpoints(&stages, &log, &log).unwrap();
+    }
+    for observation in [
+        "10",
+        "11 stalled_600s=false",
+        "9 stalled_600s=true",
+        "0 stalled_600s=unknown",
+    ] {
+        let log = format!("DST_CHECKPOINT header-recovery stable=true churn={observation}");
+        assert!(compare_checkpoints(&stages, &log, &log).is_err(), "{log}");
+    }
+}
+
+#[test]
 fn checkpoints_detect_intermediate_drift_even_when_tips_match() {
     let stages = ["proposal tip=", "complete tip="];
-    let log = "DST_CHECKPOINT proposal tip=A\nDST_CHECKPOINT complete tip=B";
+    let log = "DST_CHECKPOINT proposal tip=A\nDST_CHECKPOINT complete tip=B best=B inflight=0 in_pool=false";
     compare_checkpoints(&stages, log, &format!("noise\n{log}")).unwrap();
     for other in [
         log.replace("tip=A", "tip=C"),
         log.replace("proposal", "complete"),
-        format!("{log}\nDST_CHECKPOINT complete tip=B"),
-        "DST_CHECKPOINT complete tip=B".into(),
+        format!("{log}\nDST_CHECKPOINT complete tip=B best=B inflight=0 in_pool=false"),
+        "DST_CHECKPOINT complete tip=B best=B inflight=0 in_pool=false".into(),
     ] {
         assert!(compare_checkpoints(&stages, log, &other).is_err());
     }
@@ -544,7 +612,7 @@ DST_CHECKPOINT discovery feeler_selected=true
 DST_CHECKPOINT probe-failed cleared=true
 DST_CHECKPOINT primary-offline missing_blocks=3
 DST_CHECKPOINT failover peers=1
-DST_CHECKPOINT complete tip=A";
+DST_CHECKPOINT complete tip=A best=A inflight=0 in_pool=false";
     let stages = &case.checkpoints();
     compare_checkpoints(stages, log, log).unwrap();
     for invalid in [
@@ -633,7 +701,11 @@ fn checkpoints_detect_skipped_or_reordered_line_messages() {
         .map(|stage| {
             format!(
                 "DST_CHECKPOINT {stage}{}\n",
-                if stage.ends_with('=') { "tip" } else { "" }
+                match stage.as_str() {
+                    "complete tip=" => "tip best=tip inflight=0 in_pool=true",
+                    _ if stage.ends_with('=') => "tip",
+                    _ => "",
+                }
             )
         })
         .collect::<String>();
@@ -675,7 +747,7 @@ DST_CHECKPOINT partition backup_dial_failed=true tip=A
 DST_CHECKPOINT primary-offline backup_missing=true
 DST_CHECKPOINT failover peers=1
 DST_CHECKPOINT reorganized block3=B
-DST_CHECKPOINT complete tip=C";
+DST_CHECKPOINT complete tip=C best=C inflight=0 in_pool=false";
     let stages = case.checkpoints();
     compare_checkpoints(&stages, log, log).unwrap();
     for invalid in [
@@ -706,7 +778,7 @@ DST_CHECKPOINT primary-grown tip=D
 DST_CHECKPOINT primary-offline backup_missing=true
 DST_CHECKPOINT failover peers=1
 DST_CHECKPOINT reorganized block3=C
-DST_CHECKPOINT complete tip=F";
+DST_CHECKPOINT complete tip=F best=F inflight=0 in_pool=false";
     let stages = case.checkpoints();
     compare_checkpoints(&stages, log, log).unwrap();
     for invalid in [
@@ -743,7 +815,7 @@ DST_CHECKPOINT reorganized block3=C
 DST_CHECKPOINT primary-isolated on_short_fork=true
 DST_CHECKPOINT primary-restored peers=2
 DST_CHECKPOINT converged nodes=3 inflight=0
-DST_CHECKPOINT complete tip=F";
+DST_CHECKPOINT complete tip=F best=F inflight=0 in_pool=false";
     let stages = case.checkpoints();
     compare_checkpoints(&stages, log, log).unwrap();
     for invalid in [
@@ -782,7 +854,7 @@ DST_CHECKPOINT primary-isolated on_short_fork=true
 DST_CHECKPOINT primary-restored peers=2
 DST_CHECKPOINT pool-reorg restored=2 conflicts=0
 DST_CHECKPOINT converged nodes=3 inflight=0
-DST_CHECKPOINT complete tip=H";
+DST_CHECKPOINT complete tip=H best=H inflight=0 in_pool=false";
     let stages = case.checkpoints();
     compare_checkpoints(&stages, log, log).unwrap();
     for invalid in [
@@ -828,7 +900,7 @@ DST_CHECKPOINT failover backup_ready=true
 DST_CHECKPOINT offline target_missing=true
 DST_CHECKPOINT backup-advanced tip=A
 DST_CHECKPOINT backup-restored peers=1
-DST_CHECKPOINT complete tip=A";
+DST_CHECKPOINT complete tip=A best=A inflight=0 in_pool=false";
     assert!(compare_checkpoints(&case.checkpoints(), fixed, fixed).is_err());
     let original = RunnerCase {
         fault: "multi-peer-churn".into(),
