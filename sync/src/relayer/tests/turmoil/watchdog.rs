@@ -78,6 +78,7 @@ pub(super) fn worker_scratch(command: &mut Command) -> io::Result<tempfile::Temp
 pub(super) fn run(
     test: &str,
     timeout: Duration,
+    expected_exit: i32,
     scenario: &str,
     configure: impl FnOnce(&mut Command),
 ) -> io::Result<(Output, NamedTempFile)> {
@@ -111,7 +112,7 @@ pub(super) fn run(
             }
         }
     };
-    if timed_out || !status.success() {
+    if timed_out || status.code() != Some(expected_exit) {
         journal.disable_cleanup(true);
         eprintln!("DST progress: {}", journal.path().display());
     }
@@ -153,6 +154,7 @@ pub(super) fn node_trace(
     let (output, journal) = run(
         &format!("relayer::tests::turmoil::{test}"),
         trace_timeout(),
+        0,
         &context,
         |command| {
             command

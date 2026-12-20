@@ -13,6 +13,7 @@ use fanout::{Delivery, Fanout};
 struct Round {
     index: usize,
     interrupt: bool,
+    fork: bool,
     primary: usize,
     failover: bool,
     reverse: bool,
@@ -334,6 +335,26 @@ async fn receive_blocks(
     Ok(frames.into_iter().map(|(_, bytes)| bytes).collect())
 }
 
+// Give the follower a valid one-block competing branch. Its peers will
+// advertise the longer two-block branch rooted at the same parent.
+async fn install_short_branch(node: &Node) -> Byte32 {
+    let shared = node.sync.shared();
+    let parent = shared.active_chain().tip_header().hash();
+    let block = crate::tests::util::inherit_block(shared.shared(), &parent)
+        .nonce(1u128)
+        .build();
+    let hash = block.hash();
+    let controller = node.chain.chain_controller().clone();
+    tokio::task::spawn_blocking(move || {
+        controller.blocking_process_block(Arc::new(block)).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(shared.active_chain().tip_header().hash(), hash);
+    wait_pool_tip(shared).await;
+    hash
+}
+
 async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> turmoil::Result {
     let shared = Arc::clone(node.sync.shared());
     let mut updates = shared
@@ -364,6 +385,17 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
             0
         );
         assert!(!shared.state().already_known_tx(&hash));
+        let short_tip = if round.fork {
+            assert!(
+                round
+                    .downstream
+                    .iter()
+                    .any(|a| matches!(a, Delivery::Reannounce { reconnect: true }))
+            );
+            Some(install_short_branch(&node).await)
+        } else {
+            None
+        };
         let log = format!(
             "round={} source={} failover={} reverse={} duplicate={} delay={} tip={} tx={}",
             round.index,
@@ -380,7 +412,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
                 log
             } else {
                 format!(
-                    "{log} downstream={:?} switch_source={}",
+                    "{log} downstream={:?} switch_source={} fork={short_tip:?}",
                     round.downstream,
                     fanout::switch_source(&round)
                 )
@@ -488,6 +520,19 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
             0
         );
         wait_pool_tip(&shared).await;
+        let replacement = if let Some(old) = short_tip {
+            let tip = shared.active_chain().tip_header();
+            assert_eq!(tip.hash(), round.tip);
+            let new = tip.parent_hash();
+            assert_ne!(old, new);
+            assert_eq!(
+                shared.shared().snapshot().get_block_hash(round.height - 1),
+                Some(new.clone())
+            );
+            format!(" replaced={old}->{new}")
+        } else {
+            String::new()
+        };
         assert!(expected.insert(hash.clone()));
         let pool = shared.shared().tx_pool_controller();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -517,12 +562,23 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
         )
         .await
         .expect("downstream Sync stalled")?;
+        let previous: Vec<_> = downstream.sessions().collect();
         let received = tokio::time::timeout(
             Duration::from_secs(10),
             downstream.forward(&mut end, &round),
         )
         .await
         .expect("downstream stalled")?;
+        for ((old, current), action) in previous
+            .into_iter()
+            .zip(downstream.sessions())
+            .zip(&round.downstream)
+        {
+            assert_eq!(
+                old != current,
+                matches!(action, Delivery::Reannounce { reconnect: true })
+            );
+        }
         drop(socket);
         end.relay
             .disconnected(Arc::clone(&end.protocol), peer)
@@ -545,7 +601,7 @@ async fn follow(mut node: Node, rounds: Vec<Round>, mut downstream: Fanout) -> t
                 )
             };
             format!(
-                "verified round={} owner={peer:?}{leaves} pool={}",
+                "verified round={} owner={peer:?}{leaves}{replacement} pool={}",
                 round.index,
                 expected.len()
             )
@@ -654,7 +710,7 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
     seed: u64,
     rounds_per_stage: usize,
     nodes: usize,
-    recovery: Option<(PathBuf, bool)>,
+    recovery: Option<trace_case::Recovery>,
 ) {
     progress(|| format!("seed={seed} continuous"));
     let (_runtime, chain, relay, dep) = build_fixture_chain(REPLAY_EPOCH_MS);
@@ -668,11 +724,16 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
     let mut start = shared.snapshot().tip_header().hash();
     let mut rng = StdRng::seed_from_u64(seed);
     let mut faults = StdRng::seed_from_u64(seed ^ u64::from_le_bytes(*b"relayhop"));
-    let scratch = tempfile::tempdir().unwrap();
-    let (path, interrupt, resume) = match recovery {
-        Some((path, resume)) => (path, !resume, resume),
-        None => (scratch.path().join("db"), false, false),
+    let scratch;
+    let path = if let Some(run) = &recovery {
+        run.path.clone()
+    } else {
+        scratch = tempfile::tempdir().unwrap();
+        scratch.path().join("db")
     };
+    let resume = recovery.as_ref().is_some_and(|run| run.resume);
+    let interrupt = recovery.is_some() && !resume;
+    let fork = recovery.as_ref().is_some_and(|run| run.fork);
     for phase in 0..2 {
         let mut rounds = Vec::new();
         // Interrupt during the first download of the next stage. The new
@@ -705,6 +766,7 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
             rounds.push(Round {
                 index,
                 interrupt: interrupt && index == rounds_per_stage,
+                fork: fork && index % rounds_per_stage == 2,
                 height,
                 tip: shared.snapshot().tip_header().hash(),
                 tx,
@@ -742,5 +804,16 @@ pub(in crate::relayer::tests::turmoil) fn run_continuous(
 
 #[test]
 fn restart_with_inflight_downloads() {
-    trace_case::check(trace_case::Case::Interrupted { seed: 7 });
+    trace_case::check(trace_case::Case::Interrupted {
+        seed: 7,
+        fork: false,
+    });
+}
+
+#[test]
+fn fork_switch_with_relay_churn_and_restart() {
+    trace_case::check(trace_case::Case::Interrupted {
+        seed: 7,
+        fork: true,
+    });
 }

@@ -2333,6 +2333,7 @@ pub(super) fn run_trace_child(
     let (output, _) = watchdog::run(
         test_name,
         timeout,
+        0,
         &format!("{env_key}={env_value}"),
         |command| {
             command.env(env_key, env_value);

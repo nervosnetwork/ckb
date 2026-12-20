@@ -259,6 +259,19 @@ in Sync. A fresh worker reopens the same temporary chain database, retries
 that round and completes the second group of four rounds. Replay compares
 two independent pairs of workers, each with its own database.
 
+To combine this interruption with fork switches and Relay reconnects, use
+the six-node variant.
+
+```sh
+echo '{"scenario":"interrupted","seed":19,"fork":true}' > mixed.json
+python3 dst/replay.py --trace mixed.json
+```
+
+In the third round of each stage the follower accepts a local one-block
+branch and then syncs the longer branch from its peers. The same round
+withholds one downstream announcement and replays it on a new session.
+The checkpoints include the replaced block hashes and the receiving peers.
+
 ### Recording environment
 
 New session and failure files include the Git revision and tracked-change

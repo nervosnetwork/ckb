@@ -603,6 +603,7 @@ headers when the locator already starts at its tip. In that case
 `HeadersProcess` deliberately leaves its best known header unset and
 `BlockFetcher` skips it. The failover check assumes both sources advertised
 the extension. It does not establish recovery from a late, silent backup.
+
 The follower must announce each verified transaction to all downstream peers
 and exclude the upstream sender. All messages use Turmoil TCP. A separate
 test channel reports the per-round pool checks to the driver.
@@ -640,3 +641,18 @@ same round inputs and verifies forward progress. The trace comparison rejects
 a changed target or a different reopened tip. Only the follower chain database
 is shared across processes. This covers loss of in-memory requests at a
 protocol boundary, without simulating a torn write or a power failure.
+
+### Combined fork and Relay recovery
+
+With `"fork":true`, the interrupted case adds three downstream nodes. In
+rounds 2 and 6 the follower locally imports a competing child of its current
+tip with a different nonce, using the chain controller and normal verification.
+It must then fetch both blocks of the longer branch over Sync. The checkpoint
+records the displaced hash and its replacement at the same height. The chain
+index must agree with the new tip's parent and the pool must catch up.
+
+In each of these rounds, one downstream peer misses the announcement,
+changes Relay sessions and requests the transaction after explicit
+reannouncement. All three leaves must sync the blocks and verify the
+transaction. The other Relay session IDs must remain unchanged. The worker
+exit occurs between the two switches, during the round 4 download.
