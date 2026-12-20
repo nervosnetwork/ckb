@@ -39,9 +39,14 @@ off-lock observations first. Once they hold, policy decisions (`membership`,
 optimistic conflict-retry loop for in-memory relations.
 
 Indexes over locally computed transaction digests and their proposal IDs use
-`HashKeyBuildHasher`. An input or dependency may refer to any outpoint.
-`OutPointKey` owns all 36 bytes, and its maps and sets use the standard
-randomized hasher over the full key. Neither representation retains the
+`FastHashMap` / `FastHashSet` (`HashKeyBuildHasher`). Verified live/committed
+outpoints (`AuthorityState::spenders`, `AuthorityState::cell_deps`, and
+internal membership/packing lookup tables) use `OutPointMap` / `OutPointSet`
+(`OutPointBuildHasher`), which mixes the unforgeable 64-bit blake2b digest
+prefix with a bijective Fibonacci-multiplied 32-bit output index over the owned
+36-byte `OutPointKey`. Unverified or attacker-chosen wire inputs (such as
+`AuthorityState::waiters` and off-lock `Premises`) retain the standard
+randomized `HashMap` / `HashSet`. Neither representation retains the
 transaction buffer. Resolution batches initial
 inputs, cell deps and static `SYSTEM_CELL` members under a single
 `Store::observe_resolution` read lock (skipping redundant RocksDB lookups on
@@ -113,9 +118,9 @@ independently of the writer.
 flowchart LR
     S["Store.state"] --> Q["Queue lane"]
     S --> O["Outbox.state"]
-    S --> C["Budget cooldown"]
+    S --> C["Budget cooldown (DeadlineCache)"]
     Q --> A["Active budget"]
-    Q --> P["Paced peers"]
+    Q --> P["Paced peers (DeadlineCache)"]
     L["Publisher lease"] --> O
     L --> R["Callback read"] --> S
 ```
@@ -167,14 +172,27 @@ record into the bounded LRU cache keyed by proposal short ID.
 
 [Jobs](../../src/authority/jobs.rs) resolve against the chain snapshot and accepted
 overlay while recording producer/spender premises. A pool spend does not make
-chain backing dead; [membership](../../src/authority/membership.rs) decides RBF.
-Admission requires every resolved cell that was observed spent during resolution
-to have its spender retired by this replacement, and every pool-backed cell to
-retain a live producer after replacement. Earlier `cell_dep` readers may coexist
-with a later spender in the accepted pool; [packing](../../src/authority/packing.rs)
-orders a reader before the spender only if both enter the block. A reader
-does not contribute to the spender's ancestor score or proposal requirements.
+chain backing dead; [membership](../../src/authority/membership.rs) and
+[admission validation](../../src/authority/membership/validation.rs) decide RBF
+and graph feasibility.
+Admission requires every resolved cell that was observed spent as an input
+during resolution to have its spender retired by this replacement, and every
+pool-backed cell to retain a live producer after replacement. Non-ancestor
+`cell_dep` readers may coexist symmetrically with a spender in the accepted pool
+regardless of arrival order: a reader may arrive either before or after a
+spender of the same live cell, and [packing](../../src/authority/packing.rs)
+orders a reader before the spender whenever both enter a block. A reader does
+not contribute to the spender's ancestor score or proposal requirements.
 Confirmation of the spend invalidates remaining readers and their descendants.
+
+To prevent unexecutable transactions from entering the pool, admission checks
+the combined `(causal ∪ read-before-spend)` graph and rejects any candidate
+whose inclusion would form a cycle (such as a join depending on two mutually
+read-before-spend parents). Admission also enforces an anti-pinning bound on
+every surviving causal ancestor family (`MAX_POOL_MUTATION_CANDIDATES = 100`) so
+no accepted transaction can become un-evictable or un-replaceable, and prices
+post-verification `min_fee_rate` and RBF fee increments using cycle-aware
+`get_transaction_weight`.
 
 RBF counts shared descendants once, validates complete backing, and commits
 candidate plus victims atomically. Replacement victims, late-producer
@@ -216,14 +234,19 @@ family can change rank when it loses a shared descendant.
 ### Chunked pending priority ranks
 
 [RankedPriorities](../../src/authority/ranks.rs) orders pending and gap
-transactions by ancestor score, then earlier arrival and smaller hash.
-Sorted chunks target 128 entries. A hash index locates the priority to remove.
+transactions by `AncestorRank` (ancestor fee rate and weight derived from
+`Aggregate`, with a direct `AncestorRank::from_leaf` shortcut for parentless
+leaves), then earlier arrival and smaller hash. Sorted chunks target 128
+entries, and a hash index locates the priority to remove.
 
 The first `get_tx_detail` after invalidation rebuilds ranks off-lock. The
 writer installs them only if the captured view, accepted revision and rank
 generation still match. Ordinary insertions and removals maintain the index
-incrementally. The query counts higher-priority entries across chunks and
-reads the descendant count from the live aggregate.
+incrementally. `Pool::detail_blocking` executes `query::detail` inline once a
+read permit is held (without `block_in_place`): absent or unaccepted hashes
+return `PoolTxDetailInfo::with_unknown()` immediately, while accepted hits
+count higher-priority entries across chunks and read the descendant count in
+O(1) from the live aggregate.
 
 A rebuild visits **all** accepted owners, including Proposed. The `longest`
 field bounds their ancestor counts while the index is current. Removing an

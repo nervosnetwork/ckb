@@ -11,9 +11,9 @@ the linked implementation and architecture pages remain authoritative.
 
 | Invariant | Producer and enforcement | Regression evidence | Consequence of violating it |
 |---|---|---|---|
-| A decision retains its original off-lock premises and evaluates policy on live state | [Resolution](../src/authority/jobs/resolution.rs) records view, owner and spender observations in [Premises](../src/authority/model.rs); `Store::commit_with` validates premises under `state.write()` before [membership](../src/authority/membership.rs) and [chain](../src/authority/chain.rs) read live relations | [Contracts](../src/authority/tests/contracts.rs): original owner, missing spender and late-reader cases; [chain](../src/authority/tests/chain.rs): indexed/direct conflict order and complete Waiting dependencies | Stale work can act on a successor or miss a new dependent |
+| A decision retains its original off-lock premises and evaluates policy on live state | [Resolution](../src/authority/jobs/resolution.rs) records view, owner and spender observations in [Premises](../src/authority/model.rs); `Store::commit_with` in [commit](../src/authority/store/commit.rs) validates premises under `state.write()` before [membership](../src/authority/membership.rs), [admission validation](../src/authority/membership/validation.rs) and [chain](../src/authority/chain.rs) read live relations | [Contracts](../src/authority/tests/contracts.rs): original owner, missing spender and late-reader cases; [chain](../src/authority/tests/chain.rs): indexed/direct conflict order and complete Waiting dependencies | Stale work can act on a successor or miss a new dependent |
 | Locks follow a strict two-level hierarchy | [Store](../src/authority/store.rs) holds `state: RwLock<AuthorityState>` above leaf bookkeeping mutexes (`queues`, `outbox.state`, `budget.active`, `budget_cooldown`); no lock spans `.await`, I/O, VM execution or payload drops | [Concurrency](../src/authority/tests/concurrency.rs): concurrent commits, read/write coherence and payload retirement | Deadlock, stale read or blocking under authority locks |
-| Owners, projections, inline budgets and notice obligations commit together | [AuthorityState::preflight_edits](../src/authority/state.rs) validates quotas, uniqueness and bounds before `outbox.commit` and `apply_edits`. Retired payloads drop after guard release | [Concurrency](../src/authority/tests/concurrency.rs): preflight refusal, single-pass history omission and payload retirement; [state transitions](../src/authority/tests/state_transitions.rs): full-index oracle | Partial membership, inconsistent indexes or a destructor under authority locks |
+| Owners, projections, inline budgets and notice obligations commit together | [AuthorityState::preflight_edits](../src/authority/state/edits.rs) validates quotas, uniqueness and bounds before `outbox.commit` and `apply_edits`. Retired payloads drop after guard release | [Concurrency](../src/authority/tests/concurrency.rs): preflight refusal, single-pass history omission and payload retirement; [state transitions](../src/authority/tests/state_transitions.rs): full-index oracle | Partial membership, inconsistent indexes or a destructor under authority locks |
 | Admission counts each affected existing owner once against the shared bound | [Membership](../src/authority/membership.rs) budgets the union of replacement families, capacity-trim families and late-producer descendants | [Membership](../src/authority/tests/membership.rs): exact 100, refusing 101 and overlapping families | Unbounded mutation work or incorrect capacity refusal |
 | Cancellation releases the capability it owns without erasing committed effects | [Job and active permit](../src/authority/jobs.rs), [budget](../src/authority/budget.rs) and [outbox](../src/authority/notice.rs) own separate lifetimes; activation follows guard release | [Execution](../src/authority/tests/execution.rs) and [notice](../src/authority/tests/notice.rs): pause/stop refund, cancelled waiters and publisher failure | Leaked capacity, missing publication or a blocked caller |
 | Authority verification holds admitted compute capacity and preserves runtime progress | [ComputePermit](../src/authority/service.rs) owns the slot; [verification](../src/authority/jobs.rs) borrows it across computation | [Execution](../src/authority/tests/execution.rs): full one/two/four-worker capacity, pause, stop and refund; [runtime adapter](../src/tests/util.rs): synchronous work across pending polls | Bypassing concurrency or pause admission; starving controls; releasing active memory before settlement |
@@ -27,7 +27,7 @@ the linked implementation and architecture pages remain authoritative.
 | Chain success acknowledges reconciliation and required publication | [Builder](../src/service/builder.rs) transfers the sole chain receiver to its consumer; [controller](../src/service/controller.rs) waits for its reply independently of RPC readiness | [Lifecycle](../src/service/tests/lifecycle.rs): real builder startup, abandonment, stop and structural chain failure during replay; [lifecycle contract](architecture/EXECUTION.md) | Lost startup transitions or a success response ahead of required effects |
 | Proposal counts describe the final owner population in the paired view | [ProposalView](../../util/proposal-table/src/lib.rs) bounds phase scans; [chain](../src/authority/chain.rs) derives ordered callbacks; [AuthorityState::apply_lifecycle](../src/authority/state.rs) advances counts after owner edits by short-ID lookup in the final owner table | [Proposal table](../../util/proposal-table/src/tests.rs): phase transitions, scan boundaries and shared tree branches; [chain](../src/authority/tests/chain.rs): sparse fallback, callback order and proposal-id owner handoffs | Wrong pending/proposed counts, duplicated callbacks or work proportional to unrelated canonical history |
 | Every detailed chain command passed its logical fork limit | [ChainReorgArgs](../src/service/message.rs) privately bounds serialized block bytes and view slots, excluding cached hashes/shared backing; an empty detailed fork remains distinct from generation replacement | [Controller](../src/service/tests/controller.rs): charge overflow, exact fallback snapshot and empty delta | An unbounded fork population or accidental clearing on an empty update |
-| A published template still describes its captured sources | [Driver](../src/authority/template.rs) validates lifecycle and selected owners; [CandidateUncles](../src/block_assembler/candidate_uncles.rs) validates the cleanup plan's own receipt; [BlockTemplate](../src/block_assembler/template.rs) owns its time lower bound | [Template driver](../src/authority/tests/template_driver.rs): same-tip clear, owner reentry and stale uncle preparation; [assembler](../src/block_assembler/tests/mod.rs): byte and time boundaries | Stale mining content or an invalid template timestamp |
+| A published template still describes its captured sources | [Driver](../src/authority/template.rs) validates lifecycle and selected owners; [CandidateUncles](../src/block_assembler/candidate_uncles.rs) validates the cleanup plan's `CandidateUncleVersion`; [BlockTemplate](../src/block_assembler/template.rs) owns its time lower bound | [Template driver](../src/authority/tests/template_driver.rs): same-tip clear, owner reentry and stale uncle preparation; [assembler](../src/block_assembler/tests/mod.rs): byte and time boundaries | Stale mining content or an invalid template timestamp |
 | Chain detachment rechecks the canonical time conditions applicable to accepted work | [Canonical time verification](../../verification/src/transaction_verifier.rs) shares candidate selection with `transaction_depends_on_time`; [membership](../src/authority/membership.rs) retains that result and [chain](../src/authority/chain.rs) recovers affected descendants | [Canonical transactions](../../verification/src/tests/transaction_verifier.rs): since forms, maturity roles and error order; [chain](../src/authority/tests/chain.rs): admission-derived sensitivity and descendant recovery | A transaction can remain accepted after its time condition becomes invalid, or unrelated work is needlessly requeued |
 
 For a replacement-policy change, begin in [membership](../src/authority/membership.rs)
@@ -37,31 +37,32 @@ the late-reader, stale-rejection and shared mutation-budget cases to challenge
 the changed rule.
 
 For a change to proposal callbacks, start at `SurvivingGraph` in
-[chain.rs](../src/authority/chain.rs). A rejection describes the old graph.
+[chain/proposals.rs](../src/authority/chain/proposals.rs). A rejection describes the old graph.
 A promotion describes the graph left by this block. Check both rank-cache
 states, the ancestor limit and the case where a parent commits in the same
 block. For concurrent arrivals, [chain tests](../src/authority/tests/chain.rs)
 cover a full insertion log and one entry beyond its capacity.
 
-For a new `AuthorityState` projection, start with `apply_edits`,
+For a new `AuthorityState` projection, start with `apply_edits` in
+[state/edits.rs](../src/authority/state/edits.rs), plus
 `replace_generation` and `apply_lifecycle` in [state.rs](../src/authority/state.rs).
 Extend the independent `assert_state` oracle in
 [state transitions](../src/authority/tests/state_transitions.rs), including
 clear and lifecycle changes. If it retains more memory, check `compute_owner_amount`
-in [budget](../src/authority/budget.rs) and `accepted_transaction_charge_bytes`
+in [budget/charges.rs](../src/authority/budget/charges.rs) and `accepted_transaction_charge_bytes`
 in [residency](../src/authority/residency.rs).
 
 For a new owner phase, follow its retained facts through
 [`Entry`](../src/authority/model.rs),
-[`AuthorityState::apply_edits`](../src/authority/state.rs),
+[`AuthorityState::apply_edits`](../src/authority/state/edits.rs),
 [`WorkStage::for_phase`](../src/authority/queue.rs),
-[`compute_owner_amount`](../src/authority/budget.rs) and
-[notice construction](../src/authority/notice.rs). Extend the
+[`compute_owner_amount`](../src/authority/budget/charges.rs) and
+[notice effects](../src/authority/notice/effect.rs). Extend the
 independent state-transition oracle for their combined result, including clear.
 
 For a template optional-content change, start with `fit_optional_content`:
 selected proposals consume bytes before compatible uncles, and only selected proposals
-participate in conflict filtering. `TemplateSource::from_content` owns invalidation
+participate in conflict filtering. `TemplateSource::from_owners_and_proposals` owns invalidation
 premises for the final DAO-filtered transactions and selected proposals.
 Preserve the dependency-first proposal prefix in `BlockSelection`: it
 includes Pending causal ancestors and crosses Gap/Proposed prerequisites.
@@ -111,7 +112,7 @@ share validation, but legacy ancestor normalization has its own compatibility fl
 | `max_tx_verify_workers` | `max(3 × CPU cores / 4, 1)` | Worker population; [`ConcurrencyPlan`](../src/authority/budget.rs) derives shared compute permits, trusted local headroom (reserving 3 non-compute cores) and `active_jobs` (`W + 2` baseline, `W + 3` only when the second local permit is granted) together from `(N, W)` |
 | `verify_ordering` | `fee_rate` | `arrival_time` or `fee_rate`; selection order, not completion order |
 | `max_tx_verify_cycles` | `TWO_IN_TWO_OUT_CYCLES × 20` | Remote small/large scheduling boundary, not a VM limit |
-| `min_fee_rate` / `min_rbf_rate` | 1,000 / 1,500 | Shannons per kilobyte; admission and replacement policy |
+| `min_fee_rate` / `min_rbf_rate` | 1,000 / 1,500 | Shannons per kilobyte; pre-verification floor by serialized size, post-verification admission and RBF increments by cycle-aware `get_transaction_weight` |
 | `max_ancestors_count` | 1,000 | Ancestor limit; legacy parsing floors smaller values to 1,000 |
 | `expiry_hours` | 12 | Ordinary transaction expiration; replacement history has separate lifetime rules |
 | `keep_rejected_tx_hashes_days` / `keep_rejected_tx_hashes_count` | 7 / 10,000,000 | Recent-rejection retention |
@@ -135,7 +136,7 @@ An explicit `max_tx_verify_workers = 0` starts no background verification worker
 and emits a warning. Network and test submissions remain queued; synchronous
 local submission, chain control and templates still run.
 
-`Limits::new` rejects unusable envelopes, zero ancestors and arithmetic overflow.
+`Limits::with_runtime_workers` rejects unusable envelopes, zero ancestors and arithmetic overflow.
 Construction requires a multi-thread Tokio runtime. Increasing workers divides
 the active byte/edge envelope among more jobs and can make a previously viable configuration invalid.
 Check the full calculation in [budget.rs](../src/authority/budget.rs) before tuning.
@@ -279,7 +280,7 @@ classification. A local resource refusal must not revoke a peer cohort.
 
 Update [RPC errors](../../rpc/src/error.rs),
 [public serialization](../../util/jsonrpc-types/src/pool.rs),
-[metrics](../src/metrics.rs) and [notice diagnostics](../src/authority/notice.rs)
+[metrics](../src/metrics.rs) and [notice effects](../src/authority/notice/effect.rs)
 as their exhaustive matches require. Policy is captured before diagnostic
 strings are bounded. Recent records answer status queries; they do not gate
 admission. Terminal capacity rejection, including eviction, remains queryable;

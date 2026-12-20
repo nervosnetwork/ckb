@@ -66,11 +66,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or subscriber channel is full, instead of retaining a send task for up to the
   configured timeout. `notify_tx_timeout` remains accepted and is ignored.
   `ckb_notify_transaction_dropped{boundary,reason}` counts omitted handoffs.
-- Maintain unified `EvictionBounds`, lazy chunked `RankedPriorities`, and
-  reusable compiled template packing graphs. Only causal dependencies require
-  inclusion. A cell-dep reader precedes the spender when both are selected.
-  If the spender confirms first, remaining readers and their descendants
-  leave the pool.
+- Maintain unified `AuthorityState::eviction_bounds`, compact chunked `RankedPriorities`
+  (with an inline non-blocking `get_tx_detail` fast path), O(1) single-read-lock
+  `get_transaction` replacement-fee lookup from live descendant aggregates (no
+  `block_in_place` or descendant DFS), lazy `script_group_count` evaluation for
+  network CPU budgets, O(1) `spent_deps_count`, revision-keyed `CachedPacked`
+  template packing reuse with O(K) `TemplateSource` assembly, and reusable
+  compiled template packing graphs. Only causal dependencies require inclusion;
+  every surviving causal family is bounded to the single-mutation removable limit
+  (`MAX_POOL_MUTATION_CANDIDATES = 100`) to prevent pinning. Non-ancestor
+  cell-dep readers are admitted symmetrically regardless of arrival order,
+  unexecutable `(causal ∪ read-before-spend)` joins are rejected at admission,
+  and post-verification `min_fee_rate` and RBF increments are priced by
+  cycle-aware `get_transaction_weight`. A cell-dep reader precedes the spender
+  when both are selected; if the spender confirms first, remaining readers and
+  their descendants leave the pool.
 - Honor `update_interval_millis` for miner deliveries and cap same-tip
   template batching at 100 ms. Zero disables miner deliveries and keeps the
   100 ms background batching window. Explicit requests bypass that window.
@@ -110,7 +120,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later batch blocks in a callback.
 - Bind shared script proofs to the resolved cell origins visible through header
   dependencies, seal `PreparedScriptVerification` inside `ckb-verification`, and
-  record zero `cpu_budget_ratio` on cached proof hits.
+  record zero `ckb_tx_pool_verify_cpu_budget_ratio` on cached proof hits.
+- Eliminate the lock-ordering race when clearing `Queues::paced_peers` by
+  unifying bounded TTL cooldown caches under `DeadlineCache`.
 - Distinguish corruption inside coherent graph captures from retryable concurrent
   changes; structural faults wake blocked consumers and stop the generation.
 - Skip pool publication when a chain-only import/replay has no pool consumer,

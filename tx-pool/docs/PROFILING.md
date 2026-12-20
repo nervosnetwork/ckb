@@ -144,7 +144,8 @@ into one execution timeline.
 | Inclusive CPU weight | Includes child stacks; rows overlap |
 | Top 100 hotspots | Truncated table; weights need not sum to all attributed CPU |
 | Missing CPU delta/stack | Missing observation, not zero work; inspect coverage fields |
-| `authority.apply` | Single-writer `Store::commit_with` / `commit_reorg`: `ReorgGate` wait, premise validation, live policy evaluation, preflight, outbox reservation, atomic mutation and post-lock activation/cleanup |
+| `authority.apply` | Single-writer `Store::commit_with` / `commit_reorg_releasing` (`store/commit.rs`): `ReorgGate` wait, premise validation, live policy evaluation, preflight, outbox reservation, atomic mutation and post-lock activation/cleanup |
+| `membership.admission` | Live-state admission policy evaluation inside `membership::commit_admission` (RBF conflict closure, cycle/pinning validation, cycle-aware fee checks and capacity eviction) |
 | `authority.preview` / `authority.capture` | Read-only admission preview (`test_accept_tx`) and read-lock owner capture |
 | `ingress.remote_batch` | Direct controller admission of one bounded remote transaction batch |
 | `stage.resolve` / `stage.verify` | Entered resolution and verifier-driver scopes; VM slices dispatched onto `ComputePool` (`TxPoolCpu-*`) execute outside the async driver scope |

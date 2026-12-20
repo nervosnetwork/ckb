@@ -23,7 +23,7 @@ flowchart TB
 | Concept | Responsibility |
 |---|---|
 | `Premises` | Retains the original off-lock observations (chain view, owner `Weak<Entry>` identities, input spenders) checked inside `commit_with` before mutating live state |
-| `AuthorityState` | Single authoritative in-memory store holding owners, `FastHashMap` digest indexes, dependency/child/spender/waiter/peer/eviction indexes, inline account usage, `RankedPriorities` and the paired chain snapshot |
+| `AuthorityState` | Single authoritative in-memory store holding owners, `FastHashMap` digest indexes, `OutPointMap` spender/cell-dep indexes with exact O(1) `spent_deps_count`, child/waiter/peer/eviction indexes, inline account usage, compact `RankedPriorities`, `proposed_revision` and the paired chain snapshot |
 | `Store::commit_with` and `ReorgGate` | Serialize preflight, notice reservation and mutation. A stale chain plan gets priority on retry. After unlock the store activates the batch, wakes waiters and releases displaced owners. |
 | `Outbox` & `TxPoolPublisher` | Publishes committed batches in order. The publisher runs callbacks, database writes, bans and block updates. Only callback-free in-memory effects may run inline under the same lease. |
 | Direct `TxPoolController` & `RequestGate` | Executes reads and mutations directly against `Weak<Pool>` under bounded ordinary, external-read and isolated callback-read semaphores plus a shutdown drain barrier—spawning admitted remote batches onto the service runtime and keeping one ordered `ChainControl` lane for chain/admin transitions |
@@ -51,8 +51,8 @@ is ordered, but never executes while `AuthorityState` is locked.
 flowchart TB
     S["Store.state: RwLock&lt;AuthorityState&gt;"] --> E["Immutable Entry<br/>Transaction · Arrival · Source · Phase"]
     S --> V["Paired chain view<br/>Snapshot + view counter + committed cache"]
-    E -.-> I["Inline derived indexes<br/>Spenders · CellDeps · Children · Waiters · EvictionBounds · RankedPriorities"]
-    S --> Q["Leaf bookkeeping mutexes<br/>Queues · ActiveBudget · Outbox · TimeBudgetCooldown"]
+    E -.-> I["Inline derived indexes<br/>Spenders · CellDeps · Children · Descendants · Waiters · EvictionBounds · RankedPriorities"]
+    S --> Q["Leaf bookkeeping mutexes<br/>Queues · ActiveBudget · Outbox · DeadlineCache"]
 ```
 
 The owner is the retained transaction fact; indexes locate and classify it.
@@ -82,14 +82,14 @@ Consensus and VM truth remain in the canonical verification crates.
 | Change or review target | Entry point |
 |---|---|
 | Direct request controller, admission gate and chain-control boundary | [controller](../src/service/controller.rs), [gate](../src/service/gate.rs), [message](../src/service/message.rs) |
-| Active jobs, dedicated compute pool, scoped pause control and direct requests | [Pool](../src/authority/service.rs), [compute](../src/authority/service/compute.rs), [execution](../src/authority/service/execution.rs), [submission](../src/authority/service/submission.rs) |
-| Policy decisions | [ingress](../src/authority/ingress.rs), [membership](../src/authority/membership.rs), [eviction](../src/authority/eviction.rs), [chain](../src/authority/chain.rs) |
-| Single-writer state, descendants, waiters, preflight, atomic apply and store boundary | [state](../src/authority/state.rs), [descendants](../src/authority/state/descendants.rs), [waiters](../src/authority/state/waiters.rs), [Store](../src/authority/store.rs), [ranks](../src/authority/ranks.rs), [budget](../src/authority/budget.rs) |
+| Active jobs, dedicated compute pool, scoped pause control, reads and persistence | [Pool](../src/authority/service.rs), [compute](../src/authority/service/compute.rs), [execution](../src/authority/service/execution.rs), [submission](../src/authority/service/submission.rs), [reads](../src/authority/service/reads.rs), [persistence](../src/authority/service/persistence.rs) |
+| Policy decisions | [ingress](../src/authority/ingress.rs), [membership](../src/authority/membership.rs), [graph aggregates](../src/authority/membership/graph.rs), [admission validation](../src/authority/membership/validation.rs), [eviction](../src/authority/eviction.rs), [chain](../src/authority/chain.rs), [chain recovery](../src/authority/chain/recovery.rs), [chain proposals](../src/authority/chain/proposals.rs) |
+| Single-writer state, edits, descendants, waiters, commit boundary and budgets | [state](../src/authority/state.rs), [edits](../src/authority/state/edits.rs), [descendants](../src/authority/state/descendants.rs), [waiters](../src/authority/state/waiters.rs), [Store](../src/authority/store.rs), [commit](../src/authority/store/commit.rs), [ranks](../src/authority/ranks.rs), [budget](../src/authority/budget.rs), [charges](../src/authority/budget/charges.rs), [usage](../src/authority/budget/usage.rs), [active budget](../src/authority/budget/active.rs), [collections](../src/util/collections.rs) |
 | Low-cardinality operational metrics | [metrics](../src/metrics.rs), [workspace metrics](../../util/metrics/src/lib.rs) |
 | Retained representation and runnable work | [model](../src/authority/model.rs), [residency](../src/authority/residency.rs), [queues](../src/authority/queue.rs), [waiting](../src/authority/waiting.rs) |
 | Resolution, canonical checks and sharded proof cache | [jobs](../src/authority/jobs.rs), [bounded resolution provider](../src/authority/jobs/resolution.rs), [verification](../src/verification.rs), [cache](../../verification/src/cache.rs) |
-| Committed effects and relay reconstruction | [notice](../src/authority/notice.rs), [relay](../src/authority/relay.rs) |
-| Queries and mining output | [query](../src/authority/query.rs), [template](../src/authority/template.rs), [packing](../src/authority/packing.rs), [compiled causal graph](../src/authority/packing/graph.rs), [packing run](../src/authority/packing/run.rs), [conditional ordering](../src/authority/packing/ordering.rs), [block assembler](../src/block_assembler/mod.rs) |
+| Committed effects, endpoints and relay reconstruction | [notice](../src/authority/notice.rs), [effects](../src/authority/notice/effect.rs), [endpoints](../src/authority/notice/endpoints.rs), [relay](../src/authority/relay.rs) |
+| Queries and mining output | [query](../src/authority/query.rs), [template](../src/authority/template.rs), [packing](../src/authority/packing.rs), [packing cache](../src/authority/packing/cache.rs), [compiled causal graph](../src/authority/packing/graph.rs), [packing run](../src/authority/packing/run.rs), [conditional ordering](../src/authority/packing/ordering.rs), [block assembler](../src/block_assembler/mod.rs) |
 | Startup, shutdown and disk format | [builder](../src/service/builder.rs), [persistence](../src/persisted.rs) |
 
 ## Read the details
