@@ -420,6 +420,7 @@ fn test_get_locator_response() {
 
 #[derive(Clone)]
 struct DummyNetworkContext {
+    sent: Option<std::sync::mpsc::Sender<(PeerIndex, Bytes)>>,
     pub peers: HashMap<PeerIndex, Peer>,
     pub disconnected: Arc<Mutex<HashSet<PeerIndex>>>,
 }
@@ -482,9 +483,12 @@ impl CKBProtocolContext for DummyNetworkContext {
     async fn async_send_message(
         &self,
         _proto_id: ProtocolId,
-        _peer_index: PeerIndex,
-        _data: Bytes,
+        peer_index: PeerIndex,
+        data: Bytes,
     ) -> Result<(), ckb_network::Error> {
+        if let Some(sent) = &self.sent {
+            sent.send((peer_index, data)).unwrap();
+        }
         Ok(())
     }
     async fn async_send_message_to(
@@ -616,6 +620,7 @@ fn mock_network_context(peer_num: usize) -> DummyNetworkContext {
         peers.insert(peer.into(), mock_peer_info());
     }
     DummyNetworkContext {
+        sent: None,
         peers,
         disconnected: Arc::new(Mutex::new(HashSet::default())),
     }
@@ -1329,3 +1334,152 @@ fn test_internal_db_error() {
 
     assert!(is_internal_db_error(&status.err().unwrap()));
 }
+
+#[test]
+fn late_backup_with_matching_tip() {
+    check_late_backup(BackupChain::MatchingTip);
+}
+
+#[test]
+fn late_backup_with_matching_tip_and_older_peer_header() {
+    check_late_backup(BackupChain::OlderHeaderRecord);
+}
+
+#[test]
+fn late_backup_with_a_sibling_tip() {
+    check_late_backup(BackupChain::SiblingTip);
+}
+
+enum BackupChain {
+    MatchingTip,
+    OlderHeaderRecord,
+    SiblingTip,
+}
+
+fn check_late_backup(backup_chain: BackupChain) {
+    use crate::synchronizer::{NOT_IBD_BLOCK_FETCH_TOKEN, SEND_GET_HEADERS_TOKEN};
+    use ckb_network::CKBProtocolHandler;
+    let genesis = Consensus::default()
+        .genesis_block()
+        .as_advanced_builder()
+        .timestamp(unix_time_as_millis().saturating_sub(1_000))
+        .build();
+    let consensus = ConsensusBuilder::default().genesis_block(genesis).build();
+    let (_follower_service, follower_store, mut follower) = start_chain(Some(consensus.clone()));
+    let (primary_service, primary_store, primary) = start_chain(Some(consensus.clone()));
+    let (backup_service, backup_store, backup) = start_chain(Some(consensus));
+    for height in 1..=3 {
+        insert_block(
+            primary_service.chain_controller(),
+            &primary_store,
+            height.into(),
+            height,
+        );
+        insert_block(
+            backup_service.chain_controller(),
+            &backup_store,
+            if height == 3 && matches!(backup_chain, BackupChain::SiblingTip) {
+                42
+            } else {
+                height.into()
+            },
+            height,
+        );
+    }
+    assert_eq!(
+        primary_store.snapshot().tip_hash() == backup_store.snapshot().tip_hash(),
+        !matches!(backup_chain, BackupChain::SiblingTip)
+    );
+
+    let (sender, requests) = std::sync::mpsc::channel();
+    let mut context = mock_network_context(2);
+    context.sent = Some(sender);
+    context.peers.get_mut(&1.into()).unwrap().session_type = SessionType::Inbound;
+    let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::new(context);
+    let [a, b] = [0, 1].map(PeerIndex::from);
+    let exchange = |follower: &mut Synchronizer, source: &Synchronizer, peer| {
+        follower_store
+            .async_handle()
+            .block_on(follower.notify(Arc::clone(&nc), SEND_GET_HEADERS_TOKEN));
+        let (destination, bytes) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(destination, peer);
+        let message = packed::SyncMessage::from_slice(&bytes).unwrap();
+        let packed::SyncMessageUnion::GetHeaders(request) = message.to_enum() else {
+            panic!("expected GetHeaders")
+        };
+        assert_eq!(
+            GetHeadersProcess::new(request.as_reader(), source, peer, &nc).execute(),
+            Status::ok()
+        );
+        let (destination, bytes) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(destination, peer);
+        let message = packed::SyncMessage::from_slice(&bytes).unwrap();
+        let packed::SyncMessageUnion::SendHeaders(reply) = message.to_enum() else {
+            panic!("expected SendHeaders")
+        };
+        assert_eq!(
+            HeadersProcess::new(reply.as_reader(), follower, peer, &nc).execute(),
+            Status::ok()
+        );
+        reply.headers().len()
+    };
+    let request_blocks = |follower: &mut Synchronizer, peer| {
+        follower_store
+            .async_handle()
+            .block_on(follower.notify(Arc::clone(&nc), NOT_IBD_BLOCK_FETCH_TOKEN));
+        let (destination, bytes) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(destination, peer);
+        let message = packed::SyncMessage::from_slice(&bytes).unwrap();
+        let packed::SyncMessageUnion::GetBlocks(request) = message.to_enum() else {
+            panic!("expected GetBlocks")
+        };
+        request.block_hashes().into_iter().collect::<Vec<_>>()
+    };
+    let hashes = |end| {
+        (1..=end)
+            .map(|n| backup_store.store().get_block_hash(n).unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    follower.on_connected(nc.as_ref(), a);
+    assert_eq!(exchange(&mut follower, &primary, a), 3);
+    assert_eq!(
+        request_blocks(&mut follower, a),
+        (1..=3)
+            .map(|n| primary_store.store().get_block_hash(n).unwrap())
+            .collect::<Vec<_>>()
+    );
+    follower.shared.state().disconnected(a);
+    follower.on_connected(nc.as_ref(), b);
+    if matches!(backup_chain, BackupChain::OlderHeaderRecord) {
+        // The peer previously advertised an ancestor, before learning the rest of the chain.
+        let ancestor = follower
+            .shared
+            .get_header_index_view(&hashes(1)[0], false)
+            .unwrap();
+        follower
+            .peers()
+            .may_set_best_known_header(b, ancestor.as_header_index());
+    } else {
+        assert!(follower.peers().get_best_known_header(b).is_none());
+    }
+    assert_eq!(follower_store.snapshot().tip_number(), 0);
+    assert_eq!(exchange(&mut follower, &backup, b), 1);
+    let requested = request_blocks(&mut follower, b);
+    assert_eq!(requested, hashes(3));
+    for hash in requested {
+        let block = backup_store.store().get_block(&hash).unwrap();
+        let reply = SendBlockBuilder::default().block(block.data()).build();
+        assert_eq!(
+            BlockProcess::new(reply.as_reader(), &follower, b, Arc::clone(&nc)).blocking_execute(),
+            Status::ok()
+        );
+    }
+    assert_eq!(
+        follower_store.snapshot().tip_hash(),
+        backup_store.snapshot().tip_hash()
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod loopback_failover;
