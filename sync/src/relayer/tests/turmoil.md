@@ -656,3 +656,14 @@ changes Relay sessions and requests the transaction after explicit
 reannouncement. All three leaves must sync the blocks and verify the
 transaction. The other Relay session IDs must remain unchanged. The worker
 exit occurs between the two switches, during the round 4 download.
+
+### Late backup at the same tip
+
+`late_backup_with_matching_tip` forwards actual Sync handler messages directly
+on a shared virtual clock. The primary disappears after the follower learns
+three headers and requests the blocks. The inbound backup joins later and
+answers every locator with an empty header list. With seed 7 the follower
+received 69 empty replies in 2,000 simulated seconds without fetching a
+block. Extending the backup by one block restored progress to height four
+about 1.2 seconds later. The observation window is a test input. Unlike the
+lost-response case, header polling continues throughout the stall.

@@ -7,6 +7,7 @@ use ckb_store::ChainStore;
 use ckb_types::packed::Byte32;
 
 mod continuous;
+mod late_backup;
 pub(super) use continuous::run_continuous;
 
 struct Node {
