@@ -996,7 +996,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.json");
-    let reject = || Job::Replay(read_session(&path)).reject();
+    let reject = |expected: &[&str]| Job::Replay(read_session(&path)).reject(expected);
     let mut seeds = std::collections::BTreeSet::from([7_u64, 19]);
     if let Ok(extra) = std::env::var("CKB_DST_REPLAY_EXTRA_SEEDS") {
         for value in extra.split(',') {
@@ -1127,14 +1127,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                     .expect("recorded incoming message");
                 *peer = 0;
                 std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-                let output = reject();
-                assert!(
-                    !output.status.success(),
-                    "input from disconnected peer must fail replay"
-                );
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("invalid replay action order")
-                );
+                reject(&["invalid replay action order"]);
             }
             if scenario == "failed-send-retry" {
                 let failed = original
@@ -1165,15 +1158,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 case.actions
                     .insert(marked_known, ReplayAction::FailNextSend { at_ns });
                 std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-                let output = reject();
-                assert!(
-                    !output.status.success(),
-                    "unconsumed failure must fail replay"
-                );
-                assert!(
-                    String::from_utf8_lossy(&output.stderr)
-                        .contains("incomplete or unexpected state")
-                );
+                reject(&["incomplete or unexpected state"]);
                 let mut case = original.clone();
                 let bytes = case
                     .actions
@@ -1185,15 +1170,7 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                     .unwrap();
                 bytes[0] ^= 1;
                 std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-                let output = reject();
-                assert!(
-                    !output.status.success(),
-                    "altered failed send must fail replay"
-                );
-                assert!(
-                    String::from_utf8_lossy(&output.stderr)
-                        .contains("failed send differs from recording")
-                );
+                reject(&["failed send differs from recording"]);
             }
             let mut case = original.clone();
             let (index, at, peer, bytes) = case
@@ -1211,12 +1188,13 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 .expect("recorded outgoing message");
             bytes[0] ^= 1;
             std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-            let output = reject();
-            assert!(!output.status.success(), "altered output must fail replay");
-            let diagnostic = String::from_utf8_lossy(&output.stderr);
-            assert!(diagnostic.contains(&format!("scenario={scenario} seed={seed} action {index} at {at:?}: outgoing message differs from recording"))
-                && diagnostic.contains(&format!("peer={peer},"))
-                && diagnostic.contains("first differing byte 0"), "{diagnostic}");
+            reject(&[
+                &format!(
+                    "scenario={scenario} seed={seed} action {index} at {at:?}: outgoing message differs from recording"
+                ),
+                &format!("peer={peer},"),
+                "first differing byte 0",
+            ]);
             let mut case = original.clone();
             let token = case
                 .actions
@@ -1228,22 +1206,13 @@ fn recorded_sync_relay_session_replays_in_new_process() {
                 .expect("recorded timer");
             *token ^= 1;
             std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-            let output = reject();
-            assert!(!output.status.success(), "altered timer must fail replay");
-            assert!(String::from_utf8_lossy(&output.stderr).contains("differs from next due"));
+            reject(&["differs from next due"]);
 
             let mut case = original;
             case.actions
                 .retain(|action| !matches!(action, ReplayAction::Connected { .. }));
             std::fs::write(&path, serde_json::to_vec(&case).unwrap()).unwrap();
-            let output = reject();
-            assert!(
-                !output.status.success(),
-                "missing connection must fail replay"
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("invalid replay action order")
-            );
+            reject(&["invalid replay action order"]);
         }
     }
 }

@@ -402,7 +402,10 @@ The parent process supervises each controlled session for 30 seconds of wall
 time. A worker panic, unsuccessful exit or timeout leaves a unique
 `session-*/` directory under `CKB_DST_FAILURE_DIR` (default system temp).
 CI uploads this directory on failure. The parent prints its path. Successful
-workers clean up their temporary files.
+workers clean up their temporary files. Negative replay tests also keep
+the session directory if the worker exits without the expected panic
+diagnostic. Check `status.txt` for the exit status even if `stderr.log`
+is empty.
 
 ```sh
 cargo run --locked -p ckb-dst -- replay /path/to/session-XXXXXX/failure.json --reproduce
@@ -1217,6 +1220,12 @@ edges and verified outcomes, including inflight cleanup, transaction queue
 drain, block request ownership, delivery order and peer replacement.
 Counts refer to completed checkpoints. Interrupted partial rounds are
 excluded from the block delivery counts.
+The report checks block order against the journal before counting a round.
+New campaigns record the planned step count in `campaign.json` before
+launching workers. Missing numbered steps and missing final checks appear
+in `incomplete` and prevent trend comparisons. For older campaigns the
+report can detect gaps up to the last observed step, but cannot infer
+missing trailing steps. Rebuild older reports before comparing them.
 Failure groups share a scenario and diagnostic signature. They can include
 different root causes. The original evidence stays in each case directory.
 

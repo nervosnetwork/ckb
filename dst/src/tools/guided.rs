@@ -16,6 +16,7 @@ use std::{
 
 const BASE: &str =
     include_str!("../../../sync/src/relayer/tests/fixtures/traces/partitioned-forks.json");
+pub(super) const EXTRA_CASES: [&str; 2] = ["late-backup", "protocol-checks"];
 
 pub(super) fn command() -> Command {
     Command::new("explore")
@@ -183,6 +184,8 @@ pub(super) fn run(args: &ArgMatches) -> Result<()> {
     let binary = worker::executable(false)?;
     fs::create_dir_all(root.parent().context("missing output parent")?)?;
     fs::create_dir(&root)?;
+    // Record the plan before the first worker starts, including steps never reached.
+    write(root.join("campaign.json"), &json!({"count": count}))?;
     let record = |dir: &Path, case: &Value| -> Result<Value> {
         fs::create_dir(dir)?;
         let input = dir.join("case.json");
@@ -197,7 +200,7 @@ pub(super) fn run(args: &ArgMatches) -> Result<()> {
         read(saved)
     };
     let result = explore(&root, seed, count, first, record).and_then(|()| {
-        for scenario in ["late-backup", "protocol-checks"] {
+        for scenario in EXTRA_CASES {
             record(
                 &root.join(scenario),
                 &json!({"scenario":scenario,"seed":seed}),

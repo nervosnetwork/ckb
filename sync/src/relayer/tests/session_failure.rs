@@ -109,6 +109,7 @@ impl Run {
     fn save(self, job: Job) -> PathBuf {
         let reason = self.reason();
         let dir = self.dir.keep();
+        fs::write(dir.join("status.txt"), self.output.status.to_string()).unwrap();
         let failure = Failure {
             version: 1,
             environment: Some(Environment::current().clone()),
@@ -187,32 +188,51 @@ impl Job {
         }
     }
 
-    fn supervised(self, expect_rejection: bool) -> Run {
+    fn supervised(self, expected: &[&str]) -> Run {
         let root = env::var_os("CKB_DST_FAILURE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(env::temp_dir);
         let run = self.run(&root, None);
-        if run.timed_out || (!expect_rejection && !run.output.status.success()) {
-            let reason = run.reason();
-            let path = run.save(self);
-            panic!(
-                "session failed: {reason:?}\nReproduce with cargo run --locked -p ckb-dst -- replay '{}' --reproduce\n{}",
-                path.display(),
-                fs::read_to_string(path.with_file_name("stderr.log")).unwrap_or_default()
+        self.finish(run, expected)
+    }
+
+    fn finish(self, run: Run, expected: &[&str]) -> Run {
+        let status = run.output.status;
+        if status.success() && !run.timed_out {
+            assert!(
+                expected.is_empty(),
+                "replay unexpectedly succeeded, expected {expected:?}"
             );
+            return run;
         }
-        run
+        let reason = run.reason();
+        let diagnostic = String::from_utf8_lossy(&run.output.stderr);
+        // A failed assertion is expected only when it reports the specific replay mismatch.
+        if !expected.is_empty()
+            && status.code() == Some(101)
+            && matches!(reason, Reason::Panic { .. })
+            && expected.iter().all(|part| diagnostic.contains(part))
+        {
+            return run;
+        }
+        let path = run.save(self);
+        panic!(
+            "session failed: {reason:?} ({status}), expected {expected:?}\nReproduce with cargo run --locked -p ckb-dst -- replay '{}' --reproduce\n{}",
+            path.display(),
+            fs::read_to_string(path.with_file_name("stderr.log")).unwrap_or_default()
+        );
     }
 
     pub(super) fn check(self, destination: Option<&Path>) {
-        let run = self.supervised(false);
+        let run = self.supervised(&[]);
         if let Some(path) = destination {
             fs::copy(run.dir.path().join("session.json"), path).unwrap();
         }
     }
 
-    pub(super) fn reject(self) -> Output {
-        self.supervised(true).output
+    pub(super) fn reject(self, expected: &[&str]) {
+        assert!(!expected.is_empty());
+        self.supervised(expected);
     }
 }
 
@@ -409,6 +429,7 @@ pub(super) fn dispatch() -> bool {
 // Only the watchdog test opts into these probes. A saved job cannot arm one.
 pub(in crate::relayer::tests::turmoil) fn probe_after_record() {
     match env::var("CKB_DST_SESSION_PROBE").as_deref() {
+        Ok("exit") => std::process::exit(23),
         Ok("panic") => panic!("session probe after recording"),
         Ok("hang") => {
             let dir = PathBuf::from(env::var_os(WORKER).unwrap());
@@ -427,6 +448,31 @@ pub(in crate::relayer::tests::turmoil) fn probe_after_record() {
         }
         _ => {}
     }
+}
+
+#[test]
+fn unexpected_exit_during_rejection_keeps_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let job = Job::Record {
+        seed: 7,
+        scenario: "disconnect-before-announcement".into(),
+    };
+    let run = job.run(root.path(), Some("exit"));
+    assert_eq!(run.output.status.code(), Some(23));
+    assert!(run.output.stderr.is_empty());
+    let dir = run.dir.path().to_owned();
+    let result = std::panic::catch_unwind(|| job.finish(run, &["invalid replay action order"]));
+    assert!(result.is_err());
+    let failure: Failure =
+        serde_json::from_slice(&fs::read(dir.join("failure.json")).unwrap()).unwrap();
+    assert_eq!(failure.reason, Reason::WorkerExit);
+    assert_eq!(failure.actions.len(), 1);
+    assert!(
+        fs::read_to_string(dir.join("status.txt"))
+            .unwrap()
+            .contains("23")
+    );
+    assert!(dir.join("stderr.log").exists());
 }
 
 #[test]

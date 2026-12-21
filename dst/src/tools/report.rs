@@ -1,5 +1,5 @@
 //! Count only completed rounds. The partial download before restart has no verified marker.
-use super::{read, triage, write};
+use super::{guided::EXTRA_CASES, read, triage, write};
 use anyhow::{Context, Result, ensure};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use regex::Regex;
@@ -40,11 +40,39 @@ pub(super) fn transitions(saved: &Value) -> Result<Vec<String>> {
     let mut previous = "start".to_owned();
     let mut sessions = None;
     let mut edges = Vec::new();
+    let mut started = false;
     for line in saved["expected"]
         .as_str()
         .context("missing checkpoints")?
         .lines()
     {
+        if let Some(round) = line.strip_prefix("round=") {
+            let mut fields = round.split_whitespace();
+            let index = fields
+                .next()
+                .context("missing round index")?
+                .parse::<usize>()?;
+            let reverse = fields
+                .find_map(|s| s.strip_prefix("reverse="))
+                .context("missing journal block order")?
+                .parse::<bool>()?;
+            ensure!(
+                !started && index == edges.len(),
+                "unexpected round start: {line}"
+            );
+            ensure!(
+                saved["case"]["schedule"]["rounds"][index]["reverse"] == reverse,
+                "block order differs from journal in round {index}"
+            );
+            started = true;
+            continue;
+        }
+        if line.starts_with("interrupted round=") {
+            // The retry has its own round marker after the database reopens.
+            ensure!(started, "missing interrupted round start");
+            started = false;
+            continue;
+        }
         if line.starts_with("reopened ") {
             previous = "restart".into();
             sessions = None;
@@ -53,6 +81,8 @@ pub(super) fn transitions(saved: &Value) -> Result<Vec<String>> {
             continue;
         }
         let parts = CHECK.captures(line).context("invalid checkpoint")?;
+        ensure!(started, "missing round start");
+        started = false;
         ensure!(
             parts[1].parse::<usize>()? == edges.len(),
             "unexpected checkpoint: {line}"
@@ -82,7 +112,7 @@ pub(super) fn transitions(saved: &Value) -> Result<Vec<String>> {
         previous = state;
     }
     ensure!(
-        edges.len() == 8,
+        edges.len() == 8 && !started,
         "expected two stages of four verified rounds"
     );
     Ok(edges)
@@ -92,12 +122,28 @@ type Counts = BTreeMap<String, u64>;
 
 pub(super) fn summarize(root: &Path) -> Result<Value> {
     let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
-    let mut incomplete = Vec::new();
+    let mut incomplete = BTreeSet::new();
+    let mut campaigns = BTreeMap::<PathBuf, usize>::new();
     let mut edges = Counts::new();
     let mut checks = Counts::new();
     let mut recordings = 0;
     for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
         let entry = entry?;
+        if entry.file_name() == "campaign.json" && entry.file_type().is_file() {
+            let count = read(entry.path())?["count"]
+                .as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .context("invalid campaign step count")?;
+            let parent = entry.path().parent().unwrap().strip_prefix(root)?;
+            campaigns.insert(parent.to_owned(), count as usize);
+            for scenario in EXTRA_CASES {
+                let label = parent.join(scenario);
+                if !root.join(&label).join("case.json").is_file() {
+                    incomplete.insert(label);
+                }
+            }
+            continue;
+        }
         if entry.file_name() != "case.json" || !entry.file_type().is_file() {
             continue;
         }
@@ -109,6 +155,16 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
             continue;
         }
         let relative = folder.strip_prefix(root)?;
+        // Older campaigns have no manifest. The largest index still exposes gaps.
+        if let Some(name) = relative.file_name().and_then(|n| n.to_str())
+            && name.len() == 3
+            && name.bytes().all(|b| b.is_ascii_digit())
+        {
+            let count = campaigns
+                .entry(relative.parent().unwrap().to_owned())
+                .or_default();
+            *count = (*count).max(name.parse::<usize>()? + 1);
+        }
         let label = if relative.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -119,7 +175,7 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
         }
         let file = folder.join("recording.json");
         if !file.exists() {
-            incomplete.push(label.to_owned());
+            incomplete.insert(label.to_owned());
             continue;
         }
         let saved = read(&file)?;
@@ -195,36 +251,60 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
             }
         }
     }
-    let result = json!({"recordings":recordings,"distinct_edges":edges.len(),"edges":edges,"verified":checks,"failure_groups":groups,"incomplete":incomplete});
+    for (parent, count) in campaigns {
+        for i in 0..count {
+            let label = parent.join(format!("{i:03}"));
+            if !root.join(&label).join("case.json").is_file() {
+                incomplete.insert(label);
+            }
+        }
+    }
+    let result = json!({
+        "recordings": recordings, "distinct_edges": edges.len(), "edges": edges,
+        "verified": checks, "failure_groups": groups, "incomplete": incomplete,
+    });
     write(root.join("report.json"), &result)?;
     Ok(result)
 }
 
 fn trend(paths: &[&PathBuf], baseline: Option<&PathBuf>) -> Result<Value> {
+    let complete = |report: &Value| {
+        report
+            .get("incomplete")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            && report
+                .get("failure_groups")
+                .is_none_or(|v| v.as_object().is_some_and(|g| g.is_empty()))
+    };
     let mut history = Vec::new();
     let mut seen = BTreeSet::new();
     for path in paths {
         let mut report = read(path)?;
         let counts: Counts = serde_json::from_value(report["edges"].take())?;
         ensure!(
-            !counts.is_empty()
-                && report["failure_groups"] == json!({})
-                && (report.get("incomplete").is_none() || report["incomplete"] == json!([])),
+            !counts.is_empty() && report.get("failure_groups").is_some() && complete(&report),
             "expected a successful campaign in {}",
             path.display()
         );
         seen.extend(counts.keys().cloned());
         history.push(counts);
     }
-    let reference: BTreeSet<_> = match baseline {
-        Some(path) => read(path)?["edges"]
-            .as_object()
-            .context("missing baseline edges")?
-            .keys()
-            .cloned()
-            .collect(),
-        None => BTreeSet::new(),
-    };
+    let mut reference = BTreeSet::new();
+    if let Some(path) = baseline {
+        let report = read(path)?;
+        ensure!(
+            complete(&report),
+            "incomplete or failed baseline in {}",
+            path.display()
+        );
+        reference.extend(
+            report["edges"]
+                .as_object()
+                .context("missing baseline edges")?
+                .keys()
+                .cloned(),
+        );
+    }
     let last = history.last().context("empty history")?;
     let lost = seen
         .iter()
@@ -259,6 +339,57 @@ pub(super) fn run(args: &ArgMatches) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_step_blocks_trends() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dir = root.join("001");
+        std::fs::create_dir(&dir)?;
+        let saved: Value = serde_json::from_str(include_str!(
+            "../../../sync/src/relayer/tests/fixtures/traces/partitioned-forks.json"
+        ))?;
+        write(dir.join("case.json"), &saved["case"])?;
+        write(dir.join("recording.json"), &saved)?;
+        write(
+            dir.join("coverage.json"),
+            &json!({"transitions": transitions(&saved)?}),
+        )?;
+        let legacy = summarize(root)?;
+        assert_eq!(legacy["incomplete"], json!(["000"]));
+        write(root.join("campaign.json"), &json!({"count":3}))?;
+        let report = summarize(root)?;
+        assert_eq!(
+            report["incomplete"],
+            json!(["000", "002", "late-backup", "protocol-checks"])
+        );
+        let path = root.join("report.json");
+        assert!(trend(&[&path, &path], None).is_err());
+        let other = root.join("other.json");
+        write(&other, &json!({"edges":{"x":1},"failure_groups":{}}))?;
+        assert!(trend(&[&other, &other], Some(&path)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_block_order_drift_after_restart() -> Result<()> {
+        let mut saved: Value = serde_json::from_str(include_str!(
+            "../../../sync/src/relayer/tests/fixtures/traces/partitioned-forks.json"
+        ))?;
+        transitions(&saved)?;
+        let journal = saved["expected"].as_str().unwrap();
+        let mut changed = saved.clone();
+        changed["expected"] = json!(journal.replacen(
+            "round=4 source=1 failover=false reverse=false",
+            "round=4 source=1 failover=false reverse=true",
+            1
+        ));
+        assert!(transitions(&changed).is_err());
+        saved["case"]["schedule"]["rounds"][4]["reverse"] = json!(true);
+        assert!(transitions(&saved).is_err());
+        Ok(())
+    }
+
     #[test]
     fn require_all_protocol_checkpoints() -> Result<()> {
         let tmp = tempfile::tempdir()?;
