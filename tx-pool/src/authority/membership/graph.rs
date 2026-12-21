@@ -11,7 +11,7 @@ use crate::{
     util::{FastHashMap, FastHashSet, fast_hash_map},
 };
 use ckb_types::{core::Capacity, packed::Byte32};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, ops::Deref, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::authority) struct Aggregate {
@@ -81,8 +81,8 @@ impl Aggregate {
     clippy::indexing_slicing,
     reason = "Positions, traversal marks and totals use ordinals from the same entry slice."
 )]
-pub(in crate::authority) fn visit_ancestors(
-    entries: &[&Entry],
+pub(in crate::authority) fn visit_ancestors<T: Deref<Target = Entry>>(
+    entries: &[T],
     max_ancestors: usize,
     mut visit: impl FnMut(usize, &[usize], Aggregate) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -90,6 +90,7 @@ pub(in crate::authority) fn visit_ancestors(
     let mut ancestors = Vec::new();
     let mut stack: Vec<&[u8; 32]> = Vec::new();
     for (root, entry) in entries.iter().enumerate() {
+        let entry: &Entry = entry;
         let hash = entry.hash_bytes();
         let own = accepted(entry)?;
         if own.parents.is_empty() {
@@ -116,6 +117,7 @@ pub(in crate::authority) fn visit_ancestors(
         seen[root] = root;
         ancestors.clear();
         ancestors.push(root);
+        let mut sum = Aggregate::one(own);
         stack.extend(own.parents.iter());
         while let Some(parent) = stack.pop() {
             if *parent == hash {
@@ -129,35 +131,33 @@ pub(in crate::authority) fn visit_ancestors(
                 return Err(Reject::ExceededMaximumAncestorsCount.into());
             }
             let index = index.ok_or(Error::Stale)?;
+            let parent_acc = accepted(&entries[index])?;
+            sum = sum
+                .checked_add(Aggregate::one(parent_acc))
+                .ok_or_else(overflow)?;
             seen[index] = root;
             ancestors.push(index);
-            stack.extend(accepted(entries[index])?.parents.iter());
+            stack.extend(parent_acc.parents.iter());
         }
-        let sum = ancestors
-            .iter()
-            .try_fold(Aggregate::default(), |sum, index| {
-                sum.checked_add(Aggregate::one(accepted(entries[*index])?))
-                    .ok_or_else(overflow)
-            })?;
         visit(root, &ancestors, sum)?;
     }
     Ok(())
 }
 
-/// Both neighborhoods, keyed for callers that look up members after evaluation.
+/// Both neighborhoods aligned by ordinal with `entries`, avoiding a full-pool
+/// hash map when callers iterate members in slice order.
 #[expect(
     clippy::indexing_slicing,
     reason = "The visitor supplies ordinals from entries."
 )]
-pub(in crate::authority) fn aggregates<'a>(
-    members: impl Iterator<Item = &'a Arc<Entry>>,
+pub(in crate::authority) fn aggregates_slice<T: Deref<Target = Entry>>(
+    entries: &[T],
     max_ancestors: usize,
-) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
-    let entries: Vec<_> = members.map(Arc::as_ref).collect();
+) -> Result<Vec<NeighborhoodTotals>, Error> {
     let mut totals = vec![NeighborhoodTotals::default(); entries.len()];
-    visit_ancestors(&entries, max_ancestors, |root, ancestors, sum| {
+    visit_ancestors(entries, max_ancestors, |root, ancestors, sum| {
         totals[root].ancestors = sum;
-        let own = Aggregate::one(accepted(entries[root])?);
+        let own = Aggregate::one(accepted(&entries[root])?);
         for &index in ancestors {
             totals[index].descendants = totals[index]
                 .descendants
@@ -166,6 +166,16 @@ pub(in crate::authority) fn aggregates<'a>(
         }
         Ok(())
     })?;
+    Ok(totals)
+}
+
+/// Both neighborhoods, keyed for callers that look up members after evaluation.
+pub(in crate::authority) fn aggregates<'a>(
+    members: impl Iterator<Item = &'a Arc<Entry>>,
+    max_ancestors: usize,
+) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
+    let entries: Vec<&Entry> = members.map(Arc::as_ref).collect();
+    let totals = aggregates_slice(&entries, max_ancestors)?;
     Ok(entries
         .into_iter()
         .map(Entry::hash_bytes)

@@ -254,6 +254,12 @@ pub(crate) fn out_point_map<K, V>(capacity: usize) -> OutPointMap<K, V> {
     OutPointMap::with_capacity_and_hasher(capacity, OutPointBuildHasher::default())
 }
 
+/// Allocate an [`OutPointSet`] with pre-reserved `capacity`.
+#[inline]
+pub(crate) fn out_point_set<K>(capacity: usize) -> OutPointSet<K> {
+    OutPointSet::with_capacity_and_hasher(capacity, OutPointBuildHasher::default())
+}
+
 /// Bounded, non-persistent TTL cache with a lock-free expiry horizon fast path.
 ///
 /// `max_deadline_nanos` stores `0` when empty or `1 + deadline_nanos_since_origin`

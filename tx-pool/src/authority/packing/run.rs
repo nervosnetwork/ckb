@@ -347,6 +347,13 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         while let Some((index, aggregate)) = self.next_candidate()? {
             let remaining = budget.remaining()?;
             budget.check_projected(aggregate)?;
+            if !aggregate.fits(remaining) {
+                self.finish_candidate(index, CandidatePackingState::Failed)?;
+                if budget.record_failure()? {
+                    break;
+                }
+                continue;
+            }
             let Some(actual) = self.collect_package(index, remaining)? else {
                 self.finish_candidate(index, CandidatePackingState::Failed)?;
                 self.package.clear();
@@ -355,6 +362,10 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 }
                 continue;
             };
+            debug_assert_eq!(
+                actual, aggregate,
+                "collected package aggregate must match maintained residual aggregate"
+            );
             // Finish the entire package before visiting its remaining consumers.
             for position in (0..self.package.len()).rev() {
                 self.finish_candidate(self.package[position], CandidatePackingState::Selected)?;

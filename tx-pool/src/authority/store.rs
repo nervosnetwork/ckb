@@ -20,7 +20,7 @@ use super::{
     state::{AuthorityState, WAKE_PAGE},
     template::TemplateSource,
 };
-use crate::util::{DeadlineCache, OutPointMap, out_point_map};
+use crate::util::{DeadlineCache, FastHashMap};
 use ckb_app_config::TxPoolConfig;
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
@@ -51,23 +51,26 @@ mod tests;
 mod transition_tests;
 
 /// Single-lock batched read observation for transaction resolution.
+///
+/// Only accepted pool producers actually found in `state.owners` are stored in
+/// `pool_owners`, so normal on-chain transactions allocate zero prefetch maps.
 pub(super) struct ResolutionObservation {
     pub(super) view: u64,
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) before: Option<Arc<Entry>>,
-    pub(super) prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
+    pub(super) pool_owners: FastHashMap<[u8; 32], Arc<Entry>>,
 }
 
-fn observe_point(
-    state: &AuthorityState,
+fn observe_point<'a>(
+    state: &'a AuthorityState,
     key: OutPointKey,
     premises: &mut Premises,
-) -> Result<Option<Arc<Entry>>, Error> {
+) -> Result<Option<&'a Arc<Entry>>, Error> {
     premises.observe_spender_key(key, state.spenders.get(&key).copied())?;
     let tx_hash = *key.tx_hash();
     let owner = state.owners.get(&tx_hash);
     premises.observe_owner_key(tx_hash, owner)?;
-    Ok(owner.filter(|entry| entry.accepted().is_some()).cloned())
+    Ok(owner.filter(|entry| entry.accepted().is_some()))
 }
 
 /// Coherent snapshot of owners without retaining any authority lock.
@@ -75,6 +78,8 @@ pub(super) struct Captured {
     pub(super) view: u64,
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) owners: Vec<Arc<Entry>>,
+    pub(super) accepted_count: usize,
+    pub(super) proposed_count: usize,
     pub(super) accepted_revision: u64,
     pub(super) accepted_detach_revision: u64,
     pub(super) proposed_revision: u64,
@@ -408,7 +413,7 @@ impl Store {
         points: &[OutPointKey],
         premises: &mut Premises,
     ) -> Result<ResolutionObservation, Error> {
-        let mut prefetched = out_point_map(points.len());
+        let mut pool_owners = FastHashMap::default();
         premises.reserve(points.len());
         let state = self.state.read();
         let view = state.view;
@@ -416,15 +421,18 @@ impl Store {
         let before = own_hash.and_then(|hash| state.owners.get(&hash_key(hash)).cloned());
         if before.as_ref().is_none_or(|e| e.accepted().is_none()) {
             for &key in points {
-                let owner = observe_point(&state, key, premises)?;
-                prefetched.insert(key, owner);
+                if let Some(owner) = observe_point(&state, key, premises)? {
+                    pool_owners
+                        .entry(*key.tx_hash())
+                        .or_insert_with(|| Arc::clone(owner));
+                }
             }
         }
         Ok(ResolutionObservation {
             view,
             snapshot,
             before,
-            prefetched,
+            pool_owners,
         })
     }
 
@@ -433,7 +441,7 @@ impl Store {
         key: OutPointKey,
         premises: &mut Premises,
     ) -> Result<Option<Arc<Entry>>, Error> {
-        observe_point(&self.state.read(), key, premises)
+        Ok(observe_point(&self.state.read(), key, premises)?.cloned())
     }
 
     /// Observe spender/producer under one short read lock, then copy detached payload off-lock.
@@ -553,6 +561,8 @@ impl Store {
             view: state.view,
             snapshot: Arc::clone(&state.snapshot),
             owners,
+            accepted_count: state.usage.accepted.items,
+            proposed_count: state.proposed_count,
             accepted_revision: state.accepted_revision,
             accepted_detach_revision: state.accepted_detach_revision,
             proposed_revision: state.proposed_revision,
@@ -570,10 +580,15 @@ impl Store {
         self.reorg.wait_if_pending();
         let retired = {
             let mut state = self.state.write();
-            (state.view == view
+            if state.view == view
                 && state.accepted_revision == accepted_revision
-                && state.rank_generation == generation)
-                .then(|| std::mem::replace(&mut state.unproposed_ranks, ranks))
+                && state.rank_generation == generation
+            {
+                std::mem::replace(&mut state.unproposed_ranks, ranks)
+            } else {
+                // Move stale ranks out so deallocation happens strictly off-lock.
+                ranks
+            }
         };
         drop(retired);
     }

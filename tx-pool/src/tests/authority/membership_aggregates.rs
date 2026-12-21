@@ -431,3 +431,299 @@ fn accepted_to_accepted_multi_edit_marks_ranks_dirty_and_matches_rebuild() {
     assert_eq!(after.pending_count, 1);
     assert_eq!(after.rank_in_pending, 1);
 }
+
+#[test]
+fn ancestor_closed_batch_removal_skips_walks_and_matches_oracle_across_topologies() {
+    use super::super::state::OwnerEdit;
+    use super::common::{accept, commit_edits, config, output_tx, store};
+    use std::sync::atomic::Ordering;
+
+    let cfg = config();
+    let pool = store();
+
+    let reset_walks = || {
+        pool.state_read()
+            .strict_ancestor_walks
+            .swap(0, Ordering::SeqCst)
+    };
+    let check_oracle = |label: &str| {
+        let state = pool.state_read();
+        let accepted_entries: Vec<&Arc<Entry>> = state
+            .owners
+            .values()
+            .filter(|e| e.accepted().is_some())
+            .collect();
+        let expected =
+            membership::aggregates(accepted_entries.iter().copied(), cfg.max_ancestors_count)
+                .unwrap();
+        for entry in accepted_entries {
+            let hash = entry.hash_bytes();
+            let actual = state.descendant_aggregate_for(&hash, entry.accepted().unwrap());
+            assert_eq!(actual, expected[&hash].descendants, "{label}");
+        }
+    };
+    let strip_parents = |hash: &Byte32, dropped: &[[u8; 32]]| {
+        let old = pool.point(hash).1.unwrap();
+        let mut updated = old.accepted().unwrap().clone();
+        updated.parents.retain(|p| !dropped.contains(p));
+        let new = old.with_phase(Phase::Accepted(updated));
+        OwnerEdit::new(hash_key(hash), Some(old), Some(new))
+    };
+
+    // 1. 25-node linear chain.
+    let mut chain = Vec::with_capacity(25);
+    chain.push(accept(&pool, output_tx(9_500), 1_000, 10, Status::Pending));
+    for i in 1..25u32 {
+        let prev = chain.last().unwrap().clone();
+        chain.push(accept(
+            &pool,
+            spend(9_500 + i, &[OutPoint::new(prev, 0)], &[]),
+            1_000 + u64::from(i),
+            10 + u64::from(i),
+            Status::Pending,
+        ));
+    }
+
+    // 2. Diamond DAG: r -> {l, m} -> j.
+    let r = accept(&pool, output_tx(9_600), 1_000, 10, Status::Pending);
+    let l = accept(
+        &pool,
+        spend(9_601, &[OutPoint::new(r.clone(), 0)], &[]),
+        2_000,
+        20,
+        Status::Pending,
+    );
+    let m = accept(
+        &pool,
+        spend(9_602, &[], &[OutPoint::new(r.clone(), 0)]),
+        3_000,
+        30,
+        Status::Pending,
+    );
+    let j = accept(
+        &pool,
+        spend(
+            9_603,
+            &[OutPoint::new(l.clone(), 0), OutPoint::new(m.clone(), 0)],
+            &[],
+        ),
+        4_000,
+        40,
+        Status::Pending,
+    );
+
+    // 3. Shared-ancestor sub-DAG: s1, s2 -> mid -> leaf.
+    let s1 = accept(&pool, output_tx(9_700), 1_000, 10, Status::Pending);
+    let s2 = accept(&pool, output_tx(9_701), 1_000, 10, Status::Pending);
+    let mid = accept(
+        &pool,
+        spend(
+            9_702,
+            &[OutPoint::new(s1.clone(), 0), OutPoint::new(s2.clone(), 0)],
+            &[],
+        ),
+        2_000,
+        20,
+        Status::Pending,
+    );
+    let leaf = accept(
+        &pool,
+        spend(9_703, &[OutPoint::new(mid.clone(), 0)], &[]),
+        3_000,
+        30,
+        Status::Pending,
+    );
+
+    // Ancestor-closed confirmation prefix of the chain (c[0..15]) must do 0 walks.
+    let _ = reset_walks();
+    let mut edits: Vec<OwnerEdit> = chain[..15]
+        .iter()
+        .map(|h| OwnerEdit::remove(hash_key(h), pool.point(h).1.unwrap()))
+        .collect();
+    edits.push(strip_parents(&chain[15], &[hash_key(&chain[14])]));
+    commit_edits(&pool, edits, Vec::new()).unwrap();
+    assert_eq!(
+        reset_walks(),
+        0,
+        "ancestor-closed chain confirmation must skip ancestor walks"
+    );
+    check_oracle("after ancestor-closed chain prefix");
+
+    // Ancestor-closed diamond removal {r, l} with surviving children m, j updated -> 0 walks.
+    let _ = reset_walks();
+    let edits = vec![
+        OwnerEdit::remove(hash_key(&r), pool.point(&r).1.unwrap()),
+        OwnerEdit::remove(hash_key(&l), pool.point(&l).1.unwrap()),
+        strip_parents(&m, &[hash_key(&r)]),
+        strip_parents(&j, &[hash_key(&l)]),
+    ];
+    commit_edits(&pool, edits, Vec::new()).unwrap();
+    assert_eq!(
+        reset_walks(),
+        0,
+        "ancestor-closed diamond prefix must skip ancestor walks"
+    );
+    check_oracle("after ancestor-closed diamond prefix");
+
+    // Non-closed removal {mid, leaf} while s1 & s2 survive MUST walk surviving ancestors.
+    let _ = reset_walks();
+    let edits = vec![
+        OwnerEdit::remove(hash_key(&mid), pool.point(&mid).1.unwrap()),
+        OwnerEdit::remove(hash_key(&leaf), pool.point(&leaf).1.unwrap()),
+    ];
+    commit_edits(&pool, edits, Vec::new()).unwrap();
+    assert!(
+        reset_walks() > 0,
+        "non-closed removal must walk surviving ancestors"
+    );
+    check_oracle("after non-closed shared-ancestor removal");
+
+    // Remaining chain full ancestor-closed removal -> 0 walks.
+    let _ = reset_walks();
+    let edits: Vec<OwnerEdit> = chain[15..]
+        .iter()
+        .map(|h| OwnerEdit::remove(hash_key(h), pool.point(h).1.unwrap()))
+        .collect();
+    commit_edits(&pool, edits, Vec::new()).unwrap();
+    assert_eq!(
+        reset_walks(),
+        0,
+        "full remaining chain removal must skip ancestor walks"
+    );
+    check_oracle("after remaining chain removal");
+}
+
+#[test]
+fn multi_edit_admission_reuses_precomputed_ancestors_on_eviction_and_rbf() {
+    use super::common::{commit_admission, config, entry, store_with_config};
+    use ckb_types::{
+        bytes::Bytes,
+        core::TransactionBuilder,
+        packed::{CellInput, CellOutput},
+        prelude::*,
+    };
+    use std::sync::atomic::Ordering;
+
+    let parent_tx = TransactionBuilder::default()
+        .version(9_800u32)
+        .output(CellOutput::default())
+        .output_data(Bytes::new().pack())
+        .output(CellOutput::default())
+        .output_data(Bytes::new().pack())
+        .build();
+    let victim_tx = TransactionBuilder::default()
+        .version(9_801u32)
+        .input(CellInput::new(OutPoint::new(Byte32::new([0x44; 32]), 0), 0))
+        .output(CellOutput::default())
+        .output_data(Bytes::new().pack())
+        .build();
+    let evict_child_tx = spend(9_802, &[OutPoint::new(parent_tx.hash(), 0)], &[]);
+    let rbf_victim_tx = TransactionBuilder::default()
+        .version(9_803u32)
+        .input(CellInput::new(OutPoint::new(Byte32::new([0x55; 32]), 0), 0))
+        .output(CellOutput::default())
+        .output_data(Bytes::new().pack())
+        .build();
+    let rbf_child_tx = spend(
+        9_804,
+        &[OutPoint::new(Byte32::new([0x55; 32]), 0)],
+        &[OutPoint::new(parent_tx.hash(), 1)],
+    );
+
+    let parent_sz = parent_tx.data().serialized_size_in_block();
+    let victim_sz = victim_tx.data().serialized_size_in_block();
+    let rbf_victim_sz = rbf_victim_tx.data().serialized_size_in_block();
+    let evict_child_sz = evict_child_tx.data().serialized_size_in_block();
+    let rbf_child_sz = rbf_child_tx.data().serialized_size_in_block();
+    // Fit parent + victim + rbf_victim (and parent + evict_child + rbf_child),
+    // but NOT parent + victim + rbf_victim + evict_child so evict_child must evict victim.
+    let max_size =
+        (parent_sz + victim_sz + rbf_victim_sz).max(parent_sz + evict_child_sz + rbf_child_sz);
+    assert!(max_size < parent_sz + victim_sz + rbf_victim_sz + evict_child_sz);
+
+    let cfg = ckb_app_config::TxPoolConfig {
+        max_tx_pool_size: max_size,
+        min_fee_rate: ckb_types::core::FeeRate::from_u64(0),
+        min_rbf_rate: ckb_types::core::FeeRate::from_u64(1_000),
+        ..config()
+    };
+    let pool = store_with_config(&cfg);
+
+    let reset_walks = || {
+        pool.state_read()
+            .strict_ancestor_walks
+            .swap(0, Ordering::SeqCst)
+    };
+    let check_oracle = |label: &str| {
+        let state = pool.state_read();
+        let accepted_entries: Vec<&Arc<Entry>> = state
+            .owners
+            .values()
+            .filter(|e| e.accepted().is_some())
+            .collect();
+        let expected =
+            membership::aggregates(accepted_entries.iter().copied(), cfg.max_ancestors_count)
+                .unwrap();
+        for entry in accepted_entries {
+            let hash = entry.hash_bytes();
+            let actual = state.descendant_aggregate_for(&hash, entry.accepted().unwrap());
+            assert_eq!(actual, expected[&hash].descendants, "{label}");
+        }
+    };
+
+    for (t, fee, status) in [
+        (parent_tx.clone(), 20_000, Status::Proposed),
+        (victim_tx.clone(), 100, Status::Pending),
+        (rbf_victim_tx.clone(), 10_000, Status::Pending),
+    ] {
+        let cand = entry(&pool, t, Source::Local);
+        assert!(
+            commit_admission(&pool, &cand, fee, 10, status, &cfg)
+                .unwrap()
+                .1
+                .is_none()
+        );
+    }
+
+    // 1. Full-pool eviction (EditBatch::Many: remove parentless victim + insert child of parent).
+    let _ = reset_walks();
+    let evict_cand = entry(&pool, evict_child_tx.clone(), Source::Local);
+    let (_, reject) =
+        commit_admission(&pool, &evict_cand, 50_000, 10, Status::Pending, &cfg).unwrap();
+    assert!(reject.is_none());
+    assert!(
+        pool.point(&victim_tx.hash())
+            .1
+            .is_none_or(|e| e.accepted().is_none()),
+        "victim must be evicted from accepted membership"
+    );
+    assert_eq!(
+        reset_walks(),
+        0,
+        "full-pool eviction EditBatch::Many must reuse precomputed candidate ancestors"
+    );
+    check_oracle("after full-pool eviction");
+
+    // 2. RBF replacement (EditBatch::Many: replace parentless rbf_victim + insert child of parent).
+    let _ = reset_walks();
+    let rbf_cand = entry(&pool, rbf_child_tx.clone(), Source::Local);
+    let (_, reject) =
+        commit_admission(&pool, &rbf_cand, 100_000, 10, Status::Pending, &cfg).unwrap();
+    assert!(reject.is_none());
+    assert!(
+        pool.point(&rbf_victim_tx.hash())
+            .1
+            .is_none_or(|e| e.accepted().is_none())
+    );
+    assert_eq!(
+        reset_walks(),
+        0,
+        "RBF EditBatch::Many must reuse precomputed candidate ancestors"
+    );
+    assert_eq!(
+        pool.state_read()
+            .descendant_count_for(&hash_key(&parent_tx.hash())),
+        2
+    );
+    check_oracle("after RBF with pooled ancestor");
+}

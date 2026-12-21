@@ -312,8 +312,8 @@ fn cached_packed_reuses_across_pending_churn_and_invalidates_on_proposed_changes
             .cached_packed(c1.view, c1.proposed_revision, max_ancestors, limits)
             .is_none()
     );
-    let (packed1, owners1) = cache
-        .pack_transactions(&sel1, &c1, max_ancestors, limits)
+    let (packed1, _, owners1) = cache
+        .pack_transactions(&sel1, &c1, max_ancestors, limits, [0u8; 32])
         .unwrap();
     let packed1_len = packed1.len();
     let owners1_len = owners1.iter().count();
@@ -470,21 +470,21 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
         let sel = warm_cache
             .selection_captured(&captured, max_ancestors)
             .unwrap();
-        let (initial, _) = warm_cache
-            .pack_transactions(&sel, &captured, max_ancestors, big)
+        let (initial, _, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, big, [0u8; 32])
             .unwrap();
         assert_eq!(initial.len(), expect_initial_len, "groups={groups} initial");
         assert_eq!(initial[0].transaction().hash(), high_hash);
 
-        let (warm, _) = warm_cache
-            .pack_transactions(&sel, &captured, max_ancestors, small)
+        let (warm, _, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, small, [0u8; 32])
             .unwrap();
         let mut cold_cache = Cache::default();
         let cold_sel = cold_cache
             .selection_captured(&captured, max_ancestors)
             .unwrap();
-        let (cold, _) = cold_cache
-            .pack_transactions(&cold_sel, &captured, max_ancestors, small)
+        let (cold, _, _) = cold_cache
+            .pack_transactions(&cold_sel, &captured, max_ancestors, small, [0u8; 32])
             .unwrap();
 
         assert_eq!(
@@ -525,8 +525,8 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
         let sel = warm_cache
             .selection_captured(&captured, max_ancestors)
             .unwrap();
-        let (initial, _) = warm_cache
-            .pack_transactions(&sel, &captured, max_ancestors, big)
+        let (initial, _, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, big, [0u8; 32])
             .unwrap();
         // `>` check triggers break on the 4,001st consecutive failure.
         assert_eq!(
@@ -534,15 +534,15 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
             if medium_count > 4_000 { 1 } else { 2 },
             "medium_count={medium_count} initial"
         );
-        let (warm, _) = warm_cache
-            .pack_transactions(&sel, &captured, max_ancestors, small)
+        let (warm, _, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, small, [0u8; 32])
             .unwrap();
         let mut cold_cache = Cache::default();
         let cold_sel = cold_cache
             .selection_captured(&captured, max_ancestors)
             .unwrap();
-        let (cold, _) = cold_cache
-            .pack_transactions(&cold_sel, &captured, max_ancestors, small)
+        let (cold, _, _) = cold_cache
+            .pack_transactions(&cold_sel, &captured, max_ancestors, small, [0u8; 32])
             .unwrap();
         assert_eq!(
             cold.len(),
@@ -727,14 +727,14 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
 
             let captured = authority.capture_accepted();
             let warm_sel = cache.selection_captured(&captured, max_ancestors).unwrap();
-            let (warm, _) = cache
-                .pack_transactions(&warm_sel, &captured, max_ancestors, limits)
+            let (warm, _, _) = cache
+                .pack_transactions(&warm_sel, &captured, max_ancestors, limits, [0u8; 32])
                 .unwrap();
 
             let mut fresh = Cache::default();
             let fresh_sel = fresh.selection_captured(&captured, max_ancestors).unwrap();
-            let (cold, _) = fresh
-                .pack_transactions(&fresh_sel, &captured, max_ancestors, limits)
+            let (cold, _, _) = fresh
+                .pack_transactions(&fresh_sel, &captured, max_ancestors, limits, [0u8; 32])
                 .unwrap();
 
             let warm_hashes: Vec<_> = warm.iter().map(|e| e.transaction().hash()).collect();
@@ -758,4 +758,75 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
             );
         }
     }
+}
+
+#[test]
+fn cached_packed_validated_dao_tracks_cellbase_and_resets_on_invalidation() {
+    use super::Cache;
+    use crate::authority::tests::common::{config, delete, install_snapshot, store, tx};
+
+    let authority = store();
+    let max_ancestors = config().max_ancestors_count;
+    let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
+    let mut cache = Cache::default();
+
+    let p1 = accept(&authority, tx(62_001), 500, 10, Status::Proposed);
+    let cb_a = [0x11; 32];
+    let cb_b = [0x22; 32];
+    let dao_a = Byte32::new([0xaa; 32]);
+    let dao_b = Byte32::new([0xbb; 32]);
+
+    // Cold pack starts with no cached DAO; recording enables warm hit for matching cellbase.
+    let c1 = authority.capture_accepted();
+    let sel1 = cache.selection_captured(&c1, max_ancestors).unwrap();
+    let (_, dao, _) = cache
+        .pack_transactions(&sel1, &c1, max_ancestors, limits, cb_a)
+        .unwrap();
+    assert!(dao.is_none());
+    cache.record_validated_dao(&c1, max_ancestors, cb_a, dao_a.clone());
+
+    let (_, hit_a, _) = cache
+        .pack_transactions(&sel1, &c1, max_ancestors, limits, cb_a)
+        .unwrap();
+    assert_eq!(hit_a, Some(dao_a));
+
+    // Different cellbase hash misses DAO while still reusing packed transactions.
+    let (_, miss_b, _) = cache
+        .pack_transactions(&sel1, &c1, max_ancestors, limits, cb_b)
+        .unwrap();
+    assert!(miss_b.is_none());
+    cache.record_validated_dao(&c1, max_ancestors, cb_b, dao_b.clone());
+
+    // Pure Pending churn preserves both CachedPacked and ValidatedDao.
+    let pending = accept(&authority, tx(62_002), 800, 10, Status::Pending);
+    let c2 = authority.capture_accepted();
+    let sel2 = cache.selection_captured(&c2, max_ancestors).unwrap();
+    let (_, hit_b, _) = cache
+        .pack_transactions(&sel2, &c2, max_ancestors, limits, cb_b)
+        .unwrap();
+    assert_eq!(hit_b, Some(dao_b));
+    delete(&authority, authority.point(&pending).1.unwrap()).unwrap();
+
+    // Removing and re-adding Proposed tx invalidates CachedPacked and clears ValidatedDao.
+    let old = authority.point(&p1).1.unwrap();
+    let body = old.transaction.as_ref().clone();
+    delete(&authority, old).unwrap();
+    accept(&authority, body, 500, 10, Status::Proposed);
+    let c3 = authority.capture_accepted();
+    let sel3 = cache.selection_captured(&c3, max_ancestors).unwrap();
+    let (_, after_readd, _) = cache
+        .pack_transactions(&sel3, &c3, max_ancestors, limits, cb_b)
+        .unwrap();
+    assert!(after_readd.is_none());
+    cache.record_validated_dao(&c3, max_ancestors, cb_b, Byte32::new([0xcc; 32]));
+
+    // Advancing chain view invalidates ValidatedDao.
+    let next_snap = authority.snapshot().1;
+    install_snapshot(&authority, next_snap, Vec::new()).unwrap();
+    let c4 = authority.capture_accepted();
+    let sel4 = cache.selection_captured(&c4, max_ancestors).unwrap();
+    let (_, after_view, _) = cache
+        .pack_transactions(&sel4, &c4, max_ancestors, limits, cb_b)
+        .unwrap();
+    assert!(after_view.is_none());
 }

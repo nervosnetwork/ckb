@@ -1058,3 +1058,119 @@ fn cold_detail_runs_ancestor_sum_once_and_hot_pending_skips_recomputation() {
         "parent-free certified Proposed query must finish inline with zero ancestor_sum calls"
     );
 }
+
+#[test]
+fn entry_info_matches_aggregates_map_across_mixed_phases_and_dag() {
+    let cfg = config();
+    let store = store();
+    // Build an independent tx, a diamond DAG, and mixed Pending/Gap/Proposed/Waiting/Replaced phases.
+    let indep = accept(&store, output_tx(9_500), 1_000, 10, Status::Proposed);
+    let r = accept(&store, output_tx(9_501), 2_000, 20, Status::Proposed);
+    let l = accept(
+        &store,
+        spend(9_502, &[OutPoint::new(r.clone(), 0)], &[]),
+        3_000,
+        30,
+        Status::Gap,
+    );
+    let m = accept(
+        &store,
+        spend(9_503, &[], &[OutPoint::new(r.clone(), 0)]),
+        4_000,
+        40,
+        Status::Pending,
+    );
+    let j = accept(
+        &store,
+        spend(
+            9_504,
+            &[OutPoint::new(l.clone(), 0), OutPoint::new(m.clone(), 0)],
+            &[],
+        ),
+        5_000,
+        50,
+        Status::Pending,
+    );
+
+    let check_against_map = |label: &str| {
+        let info = entry_info(&store, &cfg).unwrap();
+        let captured = store.capture_all();
+        let accepted: Vec<_> = captured
+            .owners
+            .iter()
+            .filter(|e| e.accepted().is_some())
+            .collect();
+        let expected_totals =
+            membership::aggregates(accepted.iter().copied(), cfg.max_ancestors_count).unwrap();
+        assert_eq!(
+            info.pending.len() + info.proposed.len(),
+            accepted.len(),
+            "{label}"
+        );
+        for owner in accepted {
+            let hash = owner.hash();
+            let val = owner.accepted().unwrap();
+            let actual = info
+                .proposed
+                .get(&hash)
+                .or_else(|| info.pending.get(&hash))
+                .expect("accepted owner must appear in entry_info");
+            let totals = expected_totals[&hash_key(&hash)];
+            assert_eq!(actual.cycles, val.scripts.cycles(), "{label}");
+            assert_eq!(actual.size, val.size as u64, "{label}");
+            assert_eq!(actual.fee, val.fee, "{label}");
+            assert_eq!(
+                actual.ancestors_size, totals.ancestors.bytes as u64,
+                "{label}"
+            );
+            assert_eq!(actual.ancestors_cycles, totals.ancestors.cycles, "{label}");
+            assert_eq!(
+                actual.ancestors_count, totals.ancestors.count as u64,
+                "{label}"
+            );
+            assert_eq!(
+                actual.descendants_size, totals.descendants.bytes as u64,
+                "{label}"
+            );
+            assert_eq!(
+                actual.descendants_cycles, totals.descendants.cycles,
+                "{label}"
+            );
+        }
+        info
+    };
+
+    // Case 1: owners.len() == accepted_count (direct slice path).
+    let info_all_accepted = check_against_map("all accepted");
+    assert_eq!(info_all_accepted.proposed.len(), 2);
+    assert_eq!(info_all_accepted.pending.len(), 3);
+    assert!(info_all_accepted.proposed.contains_key(&indep));
+    assert!(info_all_accepted.pending.contains_key(&j));
+
+    // Case 2: owners.len() > accepted_count (filtered slice path with Waiting & Replaced).
+    let waiting = entry(&store, output_tx(9_510), Source::Local);
+    insert(&store, Arc::clone(&waiting));
+    let _ = replace(&store, waiting, Phase::Waiting(BTreeSet::new()));
+    let replaced = entry(&store, output_tx(9_511), Source::Local);
+    let replaced_hash = replaced.hash();
+    insert(&store, Arc::clone(&replaced));
+    let _ = replace(
+        &store,
+        replaced,
+        Phase::Replaced(RecoveryTriggers::RetryInputs(BTreeSet::new())),
+    );
+    let info_mixed = check_against_map("mixed phases");
+    assert_eq!(info_mixed.conflicted, vec![replaced_hash]);
+
+    // Case 3: max_ancestors_count == 0 rejects non-empty pool.
+    let zero_cfg = ckb_app_config::TxPoolConfig {
+        max_ancestors_count: 0,
+        ..cfg
+    };
+    assert!(matches!(
+        entry_info(&store, &zero_cfg),
+        Err(Error::Rejected(
+            crate::error::Reject::ExceededMaximumAncestorsCount
+        ))
+    ));
+}

@@ -8,7 +8,8 @@ mod graph;
 mod validation;
 
 pub(super) use graph::{
-    Aggregate, NeighborhoodTotals, aggregates, entry_snapshot, removal_order, visit_ancestors,
+    Aggregate, NeighborhoodTotals, aggregates, aggregates_slice, entry_snapshot, removal_order,
+    visit_ancestors,
 };
 
 use super::{
@@ -585,6 +586,14 @@ fn plan_multi_edit_admission(
     if admission.is_submission() {
         retain_replacement_history(state, limits, &prepared, &candidate_edit, &mut edits)?;
     }
+    let precomputed_ancestors = (prepared.late_entries.is_empty()
+        && candidate_edit.is_simple_accepted_add()
+        && !prepared.candidate_ancestors.is_empty()
+        && prepared
+            .candidate_ancestors
+            .iter()
+            .all(|anc| !prepared.removed.contains(anc)))
+    .then_some((candidate_edit.hash, prepared.candidate_ancestors));
     for (hash, after) in prepared.late_entries {
         if !prepared.removed.contains(&hash) {
             let old = state.owner(&hash).cloned().ok_or(Error::Stale)?;
@@ -597,6 +606,7 @@ fn plan_multi_edit_admission(
         EditBatch::Many {
             edits,
             first_pending: prepared.first_pending,
+            precomputed_ancestors,
         },
         effects,
     ))

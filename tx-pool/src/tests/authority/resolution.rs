@@ -81,7 +81,8 @@ fn repeated_materialization_shares_one_precharged_detached_cell() {
     let mut provider = Provider {
         store: &store,
         snapshot: &snapshot,
-        prefetched: OutPointMap::default(),
+        prefetched_points: &[],
+        pool_owners: None,
         observed: RefCell::new(Observed::default()),
         max_bytes: 100_000,
         max_edges: 4,
@@ -124,6 +125,8 @@ fn chain_cell_upgrade_preserves_lazy_cache_until_its_data_fits() {
     assert!(
         provider.observed.borrow().cells[&OutPointKey::from_out_point(&point)]
             .0
+            .as_ref()
+            .unwrap()
             .mem_cell_data
             .is_none()
     );
@@ -210,7 +213,12 @@ fn chain_materialization_detaches_input_and_cached_payload_backing() {
     let key = OutPointKey::from_out_point(&point);
     assert!(observed.cells.contains_key(&key));
     assert_eq!(
-        observed.cells[&key].0.out_point.as_slice(),
+        observed.cells[&key]
+            .0
+            .as_ref()
+            .unwrap()
+            .out_point
+            .as_slice(),
         cell.out_point.as_slice()
     );
     store
@@ -261,6 +269,8 @@ fn chain_cell_upgrade_rejects_a_late_pool_producer() {
         CellStatus::live_cell(
             observed.cells[&OutPointKey::from_out_point(&point)]
                 .0
+                .as_ref()
+                .unwrap()
                 .clone()
         ),
         lazy
@@ -392,7 +402,8 @@ fn materialization_keeps_current_spender_in_original_reads() {
     let provider = Provider {
         store: &store,
         snapshot: &snapshot,
-        prefetched: OutPointMap::default(),
+        prefetched_points: &[],
+        pool_owners: None,
         observed: RefCell::new(Observed::default()),
         max_bytes: 100_000,
         max_edges: 4,
@@ -476,4 +487,68 @@ fn missing_frontier_cannot_hide_materialization_capacity_behind_a_header_error()
         provider.finish_missing(&transaction),
         Err(Error::Full(_))
     ));
+}
+
+#[test]
+fn observe_resolution_dedupes_pool_owners_and_skips_system_cell_meta_clone() {
+    use ckb_types::{core::TransactionBuilder, packed::CellOutput, prelude::*};
+
+    let store = store();
+    // 1. On-chain/absent outpoints leave `pool_owners` empty (zero map allocation).
+    let absent_tx = spend(1920, &[OutPoint::new(tx(1921).hash(), 0)], &[]);
+    let absent_points = prefetch_points(&absent_tx, store.budget.limits.per_job.edges);
+    let mut premises = Premises::default();
+    let obs = store
+        .observe_resolution(None, &absent_points, &mut premises)
+        .unwrap();
+    assert!(obs.pool_owners.is_empty());
+
+    // 2. Two inputs from the same pooled parent deduplicate into one `pool_owners` entry.
+    let parent = TransactionBuilder::default()
+        .version(1922u32)
+        .output(CellOutput::default())
+        .output_data(Bytes::new().pack())
+        .output(CellOutput::default())
+        .output_data(Bytes::new().pack())
+        .build();
+    let parent_hash = accept(&store, parent, 100, 10, Status::Pending);
+    let child = spend(
+        1923,
+        &[
+            OutPoint::new(parent_hash.clone(), 0),
+            OutPoint::new(parent_hash.clone(), 1),
+        ],
+        &[],
+    );
+    let child_points = prefetch_points(&child, store.budget.limits.per_job.edges);
+    let mut child_premises = Premises::default();
+    let child_obs = store
+        .observe_resolution(None, &child_points, &mut child_premises)
+        .unwrap();
+    assert_eq!(child_obs.pool_owners.len(), 1);
+    assert!(
+        child_obs
+            .pool_owners
+            .contains_key(&crate::authority::model::hash_key(&parent_hash))
+    );
+
+    // 3. `observe_cached_cell` charges bytes and tracks premises without cloning `CellMeta`.
+    let (_, snapshot) = store.snapshot();
+    let provider = Provider::new(&store, &snapshot);
+    let sys_point = OutPoint::new(tx(1924).hash(), 0);
+    let sys_cell = CellMeta {
+        out_point: sys_point.clone(),
+        ..CellMeta::default()
+    };
+    provider.observe_cached_cell(&sys_cell).unwrap();
+    let observed = provider.observed.into_inner();
+    let key = OutPointKey::from_out_point(&sys_point);
+    assert!(
+        observed
+            .cells
+            .get(&key)
+            .is_some_and(|(cell, bytes)| cell.is_none() && *bytes > 0),
+        "SYSTEM_CELL observation must charge bytes without storing a cloned CellMeta"
+    );
+    assert!(observed.premises.spenders.contains_key(&key));
 }

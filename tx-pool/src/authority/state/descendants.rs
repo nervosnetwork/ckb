@@ -6,7 +6,11 @@ use crate::authority::{
     membership::{Aggregate, NeighborhoodTotals},
     model::{Accepted, Entry, Error},
 };
-use crate::util::{FastHashMap, FastHashSet, fast_hash_map};
+#[cfg(test)]
+use crate::util::FastHashMap;
+use crate::util::FastHashSet;
+#[cfg(test)]
+use crate::util::fast_hash_map;
 use std::collections::hash_map::Entry as MapEntry;
 
 pub(super) enum DescendantsUpdate {
@@ -291,6 +295,7 @@ impl AuthorityState {
 
     /// Totals for selected owners in the current accepted graph. Reuse the
     /// descendant index and share traversal storage across ancestor walks.
+    #[cfg(test)]
     pub(in crate::authority) fn live_totals(
         &self,
         hashes: &[[u8; 32]],
@@ -355,22 +360,22 @@ impl AuthorityState {
     pub(super) fn prepare_descendants_update(
         &mut self,
         edit_slice: &[OwnerEdit],
-        precomputed_ancestors: Option<FastHashSet<[u8; 32]>>,
+        mut precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     ) -> Result<Option<DescendantsUpdate>, Error> {
         if let [edit] = edit_slice {
-            match self.prepare_single_descendants_update(edit, precomputed_ancestors)? {
+            match self.prepare_single_descendants_update(edit, &mut precomputed_ancestors)? {
                 SingleDescendantsResult::Done => return Ok(None),
                 SingleDescendantsResult::Finish(update) => return Ok(Some(update)),
                 SingleDescendantsResult::FallbackBatch => {}
             }
         }
-        self.prepare_batch_descendants_update(edit_slice)
+        self.prepare_batch_descendants_update(edit_slice, precomputed_ancestors)
     }
 
     fn prepare_single_descendants_update(
         &mut self,
         edit: &OwnerEdit,
-        precomputed_ancestors: Option<FastHashSet<[u8; 32]>>,
+        precomputed_ancestors: &mut Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     ) -> Result<SingleDescendantsResult, Error> {
         if edit.is_noop() {
             return Ok(SingleDescendantsResult::Done);
@@ -381,7 +386,9 @@ impl AuthorityState {
                 if after.parents.is_empty() {
                     return Ok(SingleDescendantsResult::Done);
                 }
-                if let Some(ancestors) = precomputed_ancestors {
+                if let Some((_, ancestors)) =
+                    precomputed_ancestors.take_if(|(hash, _)| *hash == edit.hash)
+                {
                     debug_assert!(
                         !ancestors.is_empty() && !ancestors.contains(&edit.hash),
                         "precomputed admission ancestors must be non-empty strict ancestors"
@@ -413,10 +420,34 @@ impl AuthorityState {
         }
     }
 
+    /// Verify every owner in `removed` is currently accepted and report whether
+    /// `removed` is ancestor-closed (no removed owner has a parent outside
+    /// `removed`). By DAG induction, an ancestor-closed removal has zero
+    /// surviving ancestors, eliminating all O(|R|^2) ancestor walks on block
+    /// confirmation.
+    fn removed_is_ancestor_closed(&self, removed: &FastHashSet<[u8; 32]>) -> Result<bool, Error> {
+        let mut closed = true;
+        for hash in removed {
+            let old_acc = self
+                .owners
+                .get(hash)
+                .and_then(|e| e.accepted())
+                .ok_or(Error::Fault("descendant old owner"))?;
+            if closed
+                && !old_acc.parents.is_empty()
+                && old_acc.parents.iter().any(|p| !removed.contains(p))
+            {
+                closed = false;
+            }
+        }
+        Ok(closed)
+    }
+
     fn collect_surviving_recompute_roots(
         &self,
         surviving_edits: &[([u8; 32], &Accepted, &Accepted)],
         removed_accepted: &FastHashSet<[u8; 32]>,
+        removed_ancestor_closed: bool,
     ) -> Result<SurvivingRecompute, Error> {
         let mut dirty_parent_roots = Vec::new();
         let mut weight_changed = Vec::new();
@@ -436,6 +467,9 @@ impl AuthorityState {
                     }
                     if !removed_accepted.contains(p) {
                         return true;
+                    }
+                    if removed_ancestor_closed {
+                        return false;
                     }
                     self.strict_ancestors_into(p, &mut anc_scratch, &mut stack_scratch);
                     anc_scratch
@@ -465,6 +499,7 @@ impl AuthorityState {
     fn prepare_batch_descendants_update(
         &mut self,
         edit_slice: &[OwnerEdit],
+        precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     ) -> Result<Option<DescendantsUpdate>, Error> {
         let mut removed_accepted = FastHashSet::default();
         let mut added = Vec::new();
@@ -478,8 +513,10 @@ impl AuthorityState {
                 (Some(_), None) => {
                     removed_accepted.insert(edit.hash);
                 }
-                (None, Some(_)) => {
-                    added.push(edit.hash);
+                (None, Some(after)) => {
+                    if !after.parents.is_empty() {
+                        added.push(edit.hash);
+                    }
                 }
                 (Some(old), Some(new)) => {
                     surviving_edits.push((edit.hash, old, new));
@@ -490,14 +527,23 @@ impl AuthorityState {
             return Ok(None);
         }
 
+        let removed_ancestor_closed = self.removed_is_ancestor_closed(&removed_accepted)?;
         let SurvivingRecompute {
             recompute,
             weight_changed,
-        } = self.collect_surviving_recompute_roots(&surviving_edits, &removed_accepted)?;
+        } = self.collect_surviving_recompute_roots(
+            &surviving_edits,
+            &removed_accepted,
+            removed_ancestor_closed,
+        )?;
 
         let mut anc_scratch = FastHashSet::default();
         let mut stack_scratch = Vec::new();
-        for hash in removed_accepted.iter().chain(recompute.iter()) {
+        let removed_to_walk = (!removed_ancestor_closed)
+            .then_some(removed_accepted.iter())
+            .into_iter()
+            .flatten();
+        for hash in removed_to_walk.chain(recompute.iter()) {
             let old_acc = self
                 .owners
                 .get(hash)
@@ -513,8 +559,10 @@ impl AuthorityState {
                 }
             }
         }
-        for hash in &removed_accepted {
-            self.descendants.remove(hash);
+        if !self.descendants.is_empty() {
+            for hash in &removed_accepted {
+                self.descendants.remove(hash);
+            }
         }
         for (hash, old_own, new_own) in weight_changed {
             if let Some(agg) = self.descendants.get_mut(&hash) {
@@ -527,10 +575,28 @@ impl AuthorityState {
         }
 
         if added.is_empty() && recompute.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(DescendantsUpdate::Recompute { added, recompute }))
+            return Ok(None);
         }
+        if let Some((pre_hash, ancestors)) = precomputed_ancestors
+            && recompute.is_empty()
+            && added.as_slice() == [pre_hash]
+            && let Some(after) = edit_slice
+                .iter()
+                .find(|edit| edit.hash == pre_hash)
+                .and_then(OwnerEdit::after_accepted)
+        {
+            debug_assert!(
+                !ancestors.is_empty()
+                    && !ancestors.contains(&pre_hash)
+                    && ancestors.iter().all(|a| !removed_accepted.contains(a)),
+                "precomputed batch admission ancestors must be live strict ancestors"
+            );
+            return Ok(Some(DescendantsUpdate::PrecomputedAdd {
+                own: Aggregate::one(after),
+                ancestors,
+            }));
+        }
+        Ok(Some(DescendantsUpdate::Recompute { added, recompute }))
     }
 
     pub(super) fn finish_descendants_update(

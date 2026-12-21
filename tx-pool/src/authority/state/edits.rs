@@ -159,6 +159,9 @@ pub(in crate::authority) enum EditBatch {
         edits: Vec<OwnerEdit>,
         /// Earliest pending key observed before the batch's removals.
         first_pending: Option<EvictionKey>,
+        /// Precomputed strict live ancestors for the batch's single newly
+        /// admitted candidate when its post-edit ancestor closure is unchanged.
+        precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     },
 }
 
@@ -179,6 +182,29 @@ impl EditBatch {
         Self::One {
             edit,
             precomputed_ancestors,
+        }
+    }
+
+    pub(in crate::authority) fn many(edits: Vec<OwnerEdit>) -> Self {
+        Self::Many {
+            edits,
+            first_pending: None,
+            precomputed_ancestors: None,
+        }
+    }
+
+    fn take_precomputed_ancestors(&mut self) -> Option<([u8; 32], FastHashSet<[u8; 32]>)> {
+        match self {
+            Self::One {
+                edit,
+                precomputed_ancestors,
+            } => precomputed_ancestors
+                .take()
+                .map(|ancestors| (edit.hash, ancestors)),
+            Self::Many {
+                precomputed_ancestors,
+                ..
+            } => precomputed_ancestors.take(),
         }
     }
 
@@ -369,13 +395,7 @@ impl AuthorityState {
         queues: &Queues,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
-        let precomputed_ancestors = match &mut edits {
-            EditBatch::One {
-                precomputed_ancestors,
-                ..
-            } => precomputed_ancestors.take(),
-            EditBatch::Many { .. } => None,
-        };
+        let precomputed_ancestors = edits.take_precomputed_ancestors();
         let edit_slice = edits.as_slice();
         let before_fixed = self.usage.fixed_snapshot();
         let before_peers = self.before_peer_usage(edit_slice);
@@ -407,6 +427,7 @@ impl AuthorityState {
             EditBatch::Many {
                 edits,
                 first_pending,
+                ..
             } => {
                 // Remember the pre-edit boundary first. Attaching a cheaper
                 // pending owner below will move it back in the same commit.
@@ -425,14 +446,16 @@ impl AuthorityState {
         }
 
         if pass.rank_dirty
-            || pass
-                .single_affected
-                .into_iter()
-                .chain(pass.extra_affected)
-                .any(|hash| self.children.contains_key(&hash))
+            || (!self.children.is_empty()
+                && pass
+                    .single_affected
+                    .into_iter()
+                    .chain(pass.extra_affected)
+                    .any(|hash| self.children.contains_key(&hash)))
         {
             self.rank_generation = self.rank_generation.saturating_add(1);
-            self.unproposed_ranks.invalidate();
+            self.unproposed_ranks
+                .invalidate_into(&mut outcome.retired.ranks);
         }
 
         if !pass.new_wait_entries.is_empty() || (had_waiters && !extra_wake_keys.is_empty()) {
@@ -496,6 +519,7 @@ impl AuthorityState {
                     before.as_deref().zip(before_status),
                     after.as_deref().zip(after_status),
                     ancestors,
+                    &mut outcome.retired.ranks,
                 );
             }
         }

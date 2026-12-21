@@ -61,7 +61,7 @@ impl<'a> SurvivingGraph<'a> {
                 .is_some_and(|children| children.iter().any(|child| self.owner(child).is_some()))
     }
 
-    fn totals(
+    fn component_totals(
         &self,
         roots: Vec<[u8; 32]>,
         max_ancestors: usize,
@@ -69,11 +69,7 @@ impl<'a> SurvivingGraph<'a> {
         if roots.is_empty() {
             return Ok(FastHashMap::default());
         }
-        if self.edits.is_empty() && self.state.certifies_ancestor_limit(max_ancestors) {
-            return self.state.live_totals(&roots, max_ancestors);
-        }
-
-        // Otherwise validate every surviving member of the affected components,
+        // Validate every surviving member of the affected components,
         // including owners that did not change proposal status.
         let mut seen: FastHashSet<_> = roots.iter().copied().collect();
         let mut stack = roots;
@@ -151,21 +147,48 @@ pub(super) fn append_proposal_callbacks(
     };
     transitions.sort_unstable_by_key(|(hash, ..)| *hash);
 
+    let single_totals = |value: &Accepted| {
+        let own = Aggregate::one(value);
+        NeighborhoodTotals {
+            ancestors: own,
+            descendants: own,
+        }
+    };
+    if graph.edits.is_empty() && state.certifies_ancestor_limit(max_ancestors) {
+        let mut anc_seen = FastHashSet::default();
+        let mut anc_stack = Vec::new();
+        for (hash, entry, value, after_status) in transitions {
+            let totals = if graph.connected(&hash, value) {
+                state.live_total_with_scratch(
+                    &hash,
+                    entry,
+                    max_ancestors,
+                    &mut anc_seen,
+                    &mut anc_stack,
+                )?
+            } else {
+                single_totals(value)
+            };
+            effects.push(Effect::projected(
+                membership::entry_snapshot(entry, totals)?,
+                after_status,
+            ));
+        }
+        return Ok(());
+    }
+
     let connected = transitions
         .iter()
         .filter(|(hash, _, value, _)| graph.connected(hash, value))
         .map(|(hash, ..)| *hash)
         .collect();
-    let component_totals = graph.totals(connected, max_ancestors)?;
+    let component_totals = graph.component_totals(connected, max_ancestors)?;
 
     for (hash, entry, value, after_status) in transitions {
-        let totals = component_totals.get(&hash).copied().unwrap_or_else(|| {
-            let own = Aggregate::one(value);
-            NeighborhoodTotals {
-                ancestors: own,
-                descendants: own,
-            }
-        });
+        let totals = component_totals
+            .get(&hash)
+            .copied()
+            .unwrap_or_else(|| single_totals(value));
         effects.push(Effect::projected(
             membership::entry_snapshot(entry, totals)?,
             after_status,

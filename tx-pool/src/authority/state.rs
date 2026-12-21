@@ -143,6 +143,7 @@ pub(super) struct Retired {
     pub(super) state: Option<Box<AuthorityState>>,
     pub(super) queues: Option<RetiredQueues>,
     pub(super) snapshot: Option<Arc<Snapshot>>,
+    pub(super) ranks: Option<RankedPriorities>,
 }
 
 /// Summary of post-lock notifications required after a committed mutation.
@@ -419,9 +420,11 @@ impl AuthorityState {
                     .is_current(self.rank_generation, usize::MAX)
                 {
                     if before == Status::Proposed {
-                        self.unproposed_ranks.invalidate();
+                        self.unproposed_ranks
+                            .invalidate_into(&mut outcome.retired.ranks);
                     } else if after == Status::Proposed {
-                        self.unproposed_ranks.remove(owner);
+                        self.unproposed_ranks
+                            .remove(owner, &mut outcome.retired.ranks);
                     }
                 }
             }
@@ -435,7 +438,8 @@ impl AuthorityState {
                     self.proposed_count += usize::from(status == Status::Proposed);
                 }
             }
-            self.unproposed_ranks.invalidate();
+            self.unproposed_ranks
+                .invalidate_into(&mut outcome.retired.ranks);
         }
         outcome.retired.snapshot = Some(std::mem::replace(&mut self.snapshot, next_snapshot));
         self.view += 1;

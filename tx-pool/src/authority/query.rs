@@ -173,12 +173,16 @@ pub(super) fn summary(store: &Store, config: &TxPoolConfig) -> Result<TxPoolInfo
 
 pub(super) fn ids(store: &Store) -> TxPoolIds {
     let Captured {
-        snapshot, owners, ..
+        snapshot,
+        owners,
+        accepted_count,
+        proposed_count,
+        ..
     } = store.capture_accepted();
     let status_lookup = snapshot.proposals().status_lookup(owners.len());
     let mut result = TxPoolIds {
-        pending: Vec::with_capacity(owners.len()),
-        proposed: Vec::new(),
+        pending: Vec::with_capacity(accepted_count.saturating_sub(proposed_count)),
+        proposed: Vec::with_capacity(proposed_count),
     };
     for entry in owners {
         let proposed = entry.accepted().is_some_and(|value| {
@@ -200,28 +204,37 @@ pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
     let Captured {
         snapshot,
         owners,
+        accepted_count,
+        proposed_count,
         dependencies,
         ..
     } = store.capture_all();
-    if dependencies.no_pool_parents
-        && config.max_ancestors_count == 0
-        && owners.iter().any(|owner| owner.accepted().is_some())
-    {
+    if dependencies.no_pool_parents && config.max_ancestors_count == 0 && accepted_count > 0 {
         return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
     }
     let totals = if dependencies.no_pool_parents {
         None
+    } else if owners.len() == accepted_count {
+        Some(membership::aggregates_slice(
+            &owners,
+            config.max_ancestors_count,
+        )?)
     } else {
-        let accepted = owners.iter().filter(|owner| owner.accepted().is_some());
-        Some(membership::aggregates(
-            accepted,
+        let accepted: Vec<&Entry> = owners
+            .iter()
+            .filter(|owner| owner.accepted().is_some())
+            .map(Arc::as_ref)
+            .collect();
+        Some(membership::aggregates_slice(
+            &accepted,
             config.max_ancestors_count,
         )?)
     };
-    let status_lookup = snapshot.proposals().status_lookup(owners.len());
+    let mut totals_iter = totals.map(IntoIterator::into_iter);
+    let status_lookup = snapshot.proposals().status_lookup(accepted_count);
     let mut result = TxPoolEntryInfo {
-        pending: HashMap::with_capacity(owners.len()),
-        proposed: HashMap::new(),
+        pending: HashMap::with_capacity(accepted_count.saturating_sub(proposed_count)),
+        proposed: HashMap::with_capacity(proposed_count),
         conflicted: Vec::new(),
     };
     for entry in owners {
@@ -235,8 +248,8 @@ pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
         let NeighborhoodTotals {
             ancestors,
             descendants,
-        } = match &totals {
-            Some(map) => *map.get(&hash_key(&hash)).ok_or(Error::Stale)?,
+        } = match &mut totals_iter {
+            Some(iter) => iter.next().ok_or(Error::Stale)?,
             None => {
                 let own = Aggregate::one(value);
                 NeighborhoodTotals {
@@ -522,7 +535,7 @@ pub(super) struct AcceptedPoint {
 enum DetailLookup {
     Ready(PoolTxDetailInfo),
     NeedsOffload,
-    NeedsRebuild,
+    NeedsRebuild(Option<DetailMeta>),
 }
 
 pub(super) struct CompactLookup {
@@ -640,7 +653,8 @@ impl Store {
         // Proposed has no pending position, but still enforces the whole-pool
         // ancestor check when the caller supplies an uncertified stricter limit.
         if !(is_current || (status == Status::Proposed && state.certifies_ancestor_limit(limit))) {
-            return Ok(DetailLookup::NeedsRebuild);
+            let meta = allow_walk.then(|| DetailMeta::capture(state, owner, value, status));
+            return Ok(DetailLookup::NeedsRebuild(meta));
         }
         let ancestors = if allow_walk {
             state.ancestor_sum(owner, limit)?
@@ -680,7 +694,7 @@ impl Store {
         if let Some(state) = self.try_state_read() {
             match Self::lookup_detail_under_read(&state, &key, limit, false)? {
                 DetailLookup::Ready(info) => return Ok(Some(info)),
-                DetailLookup::NeedsRebuild => return Ok(None),
+                DetailLookup::NeedsRebuild(_) => return Ok(None),
                 DetailLookup::NeedsOffload => {}
             }
         }
@@ -688,7 +702,7 @@ impl Store {
             let state = self.state_read();
             match Self::lookup_detail_under_read(&state, &key, limit, true)? {
                 DetailLookup::Ready(info) => Ok(Some(info)),
-                DetailLookup::NeedsRebuild | DetailLookup::NeedsOffload => Ok(None),
+                DetailLookup::NeedsRebuild(_) | DetailLookup::NeedsOffload => Ok(None),
             }
         })
     }
@@ -708,15 +722,13 @@ impl Store {
         let key = hash_key(hash);
         let (view, accepted_revision, generation, snapshot, owners, meta) = {
             let state = self.state_read();
-            if let DetailLookup::Ready(info) =
-                Self::lookup_detail_under_read(&state, &key, limit, true)?
-            {
-                return Ok(info);
-            }
-            let owner = state.owners.get(&key).ok_or(Error::Stale)?;
-            let value = owner.accepted().ok_or(Error::Stale)?;
-            let status = value.status(&owner.transaction, &state.snapshot);
-            let meta = DetailMeta::capture(&state, owner, value, status);
+            let meta = match Self::lookup_detail_under_read(&state, &key, limit, true)? {
+                DetailLookup::Ready(info) => return Ok(info),
+                DetailLookup::NeedsRebuild(Some(meta)) => meta,
+                DetailLookup::NeedsRebuild(None) | DetailLookup::NeedsOffload => {
+                    return Err(Error::Fault("detail rebuild lookup"));
+                }
+            };
             let owners = state.collect_owners(true);
             (
                 state.view,

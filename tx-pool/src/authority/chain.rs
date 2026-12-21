@@ -21,7 +21,7 @@ use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
     service::{BoundedTransaction, ChainReorgArgs},
-    util::{FastHashMap, FastHashSet, OutPointSet, compact_packed},
+    util::{FastHashMap, FastHashSet, OutPointSet, compact_packed, fast_hash_set, out_point_set},
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;
@@ -237,8 +237,12 @@ impl ChainFacts {
         attached_blocks: &VecDeque<BlockView>,
         snapshot: &Snapshot,
     ) -> Result<Self, Error> {
-        let mut attached = FastHashSet::default();
-        let mut spent = OutPointSet::default();
+        let tx_count: usize = attached_blocks
+            .iter()
+            .map(|block| block.transactions().len())
+            .sum();
+        let mut attached = fast_hash_set(tx_count);
+        let mut spent = out_point_set(tx_count);
         for block in attached_blocks {
             for (index, tx) in block.transactions_iter().enumerate() {
                 attached.insert(hash_key(tx.hash_ref()));
@@ -626,16 +630,8 @@ fn reconcile_touched_owners(
     impacts: &ReorgImpacts,
     mut detached_entries: BTreeMap<[u8; 32], Arc<Entry>>,
 ) -> Result<(Vec<OwnerEdit>, Vec<Effect>), Error> {
-    let conflict_accepted: Vec<[u8; 32]> = impacts
-        .conflicts
-        .keys()
-        .copied()
-        .filter(|h| state.owner(h).is_some_and(|e| e.accepted().is_some()))
-        .collect();
-    let conflict_totals = (!conflict_accepted.is_empty())
-        .then(|| state.live_totals(&conflict_accepted, ctx.config.max_ancestors_count))
-        .transpose()?;
-
+    let mut anc_seen = FastHashSet::default();
+    let mut anc_stack = Vec::new();
     let mut edits = Vec::with_capacity(touched.len().saturating_add(detached_entries.len()));
     let mut effects = Vec::new();
     let mut demoted_accepted = Vec::new();
@@ -668,11 +664,14 @@ fn reconcile_touched_owners(
                 .accepted()
                 .is_some()
                 .then(|| {
-                    let totals = conflict_totals
-                        .as_ref()
-                        .and_then(|map| map.get(&hash))
-                        .ok_or(Error::Stale)?;
-                    membership::entry_snapshot(&entry, *totals)
+                    let totals = state.live_total_with_scratch(
+                        &hash,
+                        &entry,
+                        ctx.config.max_ancestors_count,
+                        &mut anc_seen,
+                        &mut anc_stack,
+                    )?;
+                    membership::entry_snapshot(&entry, totals)
                 })
                 .transpose()?;
             effects.push(Effect::removed(

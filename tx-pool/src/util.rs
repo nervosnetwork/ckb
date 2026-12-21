@@ -4,7 +4,7 @@ mod collections;
 
 pub(crate) use collections::{
     DeadlineCache, FastHashMap, FastHashSet, OutPointBuildHasher, OutPointKey, OutPointMap,
-    OutPointSet, fast_hash_map, fast_hash_set, out_point_map,
+    OutPointSet, fast_hash_map, fast_hash_set, out_point_map, out_point_set,
 };
 
 use ckb_types::prelude::Entity;

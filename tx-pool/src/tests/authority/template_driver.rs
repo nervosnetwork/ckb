@@ -1170,3 +1170,42 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
         "removing a retained block owner must invalidate the template source"
     );
 }
+
+#[tokio::test]
+async fn template_reuses_validated_dao_across_pending_churn_and_recomputes_on_proposed_change() {
+    use ckb_types::{packed::ProposalShortId, prelude::Unpack};
+
+    let driver = canonical_fixture();
+    let mut cache = Cache::default();
+
+    let (resolved, _) = accept_canonical_child(&driver, 7_600).await;
+    let proposed_hash = resolved.transaction.transaction.hash();
+
+    // First build validates DAO via calc_dao and records ValidatedDao in `cache`.
+    // `accept_canonical_child` admits both parent and child as Proposed.
+    let first = driver.prepare(&mut cache).unwrap().current;
+    assert_eq!(first.json.transactions.len(), 2);
+    assert_eq!(first.json.transactions[1].hash, proposed_hash.unpack());
+
+    // Pure Pending churn hits CachedPacked + ValidatedDao and matches a fresh cold build.
+    let pending_hash = accept(&driver.store, output_tx(7_601), 1_000, 10, Status::Pending);
+    let warm = driver.prepare(&mut cache).unwrap().current;
+    let cold = driver.prepare(&mut Cache::default()).unwrap().current;
+    assert_eq!(warm.json.dao, first.json.dao);
+    assert_eq!(warm.json.dao, cold.json.dao);
+    assert_eq!(warm.json.transactions.len(), cold.json.transactions.len());
+    assert_eq!(warm.json.proposals, cold.json.proposals);
+    assert!(
+        warm.json
+            .proposals
+            .contains(&ProposalShortId::from_tx_hash(&pending_hash).into())
+    );
+    assert!(u64::from(warm.json.work_id) > u64::from(first.json.work_id));
+
+    // Removing the Proposed child invalidates ValidatedDao and matches a fresh cold build.
+    delete(&driver.store, driver.store.point(&proposed_hash).1.unwrap()).unwrap();
+    let after_remove = driver.prepare(&mut cache).unwrap().current;
+    let fresh_after_remove = driver.prepare(&mut Cache::default()).unwrap().current;
+    assert_eq!(after_remove.json.transactions.len(), 1);
+    assert_eq!(after_remove.json.dao, fresh_after_remove.json.dao);
+}

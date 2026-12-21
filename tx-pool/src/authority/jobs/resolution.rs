@@ -6,13 +6,13 @@ use super::super::{
     budget::{compute_resolved_amount, compute_unresolved_amount},
     model::{Entry, Error, OutPointKey, Premises, Resolved},
     residency::materialize_pool_cell,
-    store::Store,
+    store::{ResolutionObservation, Store},
     waiting::pending_producer,
 };
 use super::Resolution;
 use crate::{
     error::Reject,
-    util::{OutPointMap, compact_packed},
+    util::{FastHashMap, OutPointMap, compact_packed},
     verification::check_tx_fee_with_min_fee_rate,
 };
 use ckb_app_config::TxPoolConfig;
@@ -41,8 +41,9 @@ use std::{
 const MATERIALIZATION_COPY_FACTOR: usize = 4;
 const CELL_METADATA_BYTES: usize = size_of::<CellMeta>() * MATERIALIZATION_COPY_FACTOR + 256;
 
-/// Collect the initial outpoints to batch-observe under a single `state.read()`,
-/// including static `SYSTEM_CELL` dep-group members, bounded by `max_edges`.
+/// Collect the sorted, deduplicated initial outpoints to batch-observe under a
+/// single `state.read()`, including static `SYSTEM_CELL` dep-group members,
+/// bounded by `max_edges`.
 pub(in crate::authority) fn prefetch_points(
     tx: &TransactionView,
     max_edges: usize,
@@ -57,13 +58,13 @@ pub(in crate::authority) fn prefetch_points(
     let system = SYSTEM_CELL.get();
     for point in tx.input_pts_iter() {
         if points.len() >= cap {
-            return points;
+            break;
         }
         points.push(OutPointKey::from_out_point(&point));
     }
-    for dep in tx.cell_deps_iter() {
+    'deps: for dep in tx.cell_deps_iter() {
         if points.len() >= cap {
-            return points;
+            break;
         }
         if let Some(cached) = system.and_then(|map| map.get(&dep)) {
             match cached {
@@ -74,7 +75,7 @@ pub(in crate::authority) fn prefetch_points(
                     points.push(OutPointKey::from_out_point(&group.out_point));
                     for member in members {
                         if points.len() >= cap {
-                            return points;
+                            break 'deps;
                         }
                         points.push(OutPointKey::from_out_point(&member.out_point));
                     }
@@ -84,6 +85,8 @@ pub(in crate::authority) fn prefetch_points(
             points.push(OutPointKey::from_out_point(&dep.out_point()));
         }
     }
+    points.sort_unstable();
+    points.dedup();
     points
 }
 
@@ -107,15 +110,7 @@ fn resolve_inner(
     if expected_view.is_some_and(|v| obs.view != v) {
         return Err(Error::Stale);
     }
-    let resolution = resolve_prefetched(
-        store,
-        entry,
-        config,
-        obs.view,
-        &obs.snapshot,
-        premises,
-        obs.prefetched,
-    )?;
+    let resolution = resolve_prefetched(store, entry, config, &obs, premises, &points)?;
     Ok((obs.snapshot, resolution))
 }
 
@@ -174,13 +169,18 @@ pub(in crate::authority) fn resolve_prefetched(
     store: &Store,
     entry: &Entry,
     config: &TxPoolConfig,
-    view: u64,
-    snapshot: &Snapshot,
+    obs: &ResolutionObservation,
     premises: Premises,
-    prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
+    prefetched_points: &[OutPointKey],
 ) -> Result<Resolution, Error> {
     store.budget.limits.fits_per_job(entry)?;
-    let provider = Provider::with_prefetched(store, snapshot, premises, prefetched);
+    let provider = Provider::with_prefetched(
+        store,
+        &obs.snapshot,
+        premises,
+        prefetched_points,
+        Some(&obs.pool_owners),
+    );
     let result = provider.resolve_transaction(&entry.transaction)?;
     match result {
         Ok(resolved) => {
@@ -192,7 +192,7 @@ pub(in crate::authority) fn resolve_prefetched(
             // before the complete resolved-owner budget check below.
             let transaction = Arc::new(resolved);
             let fee = match check_tx_fee_with_min_fee_rate(
-                snapshot,
+                &obs.snapshot,
                 &transaction,
                 entry.transaction.data().serialized_size_in_block(),
                 config.min_fee_rate,
@@ -205,7 +205,7 @@ pub(in crate::authority) fn resolve_prefetched(
             let resolved = Arc::new(Resolved {
                 transaction,
                 fee,
-                view,
+                view: obs.view,
                 premises: observed.premises,
                 pool_cells: observed.pool,
             });
@@ -222,7 +222,9 @@ pub(in crate::authority) fn resolve_prefetched(
 #[derive(Default)]
 struct Observed {
     premises: Premises,
-    cells: OutPointMap<OutPointKey, (CellMeta, usize)>,
+    /// `Some(cell)` for cells materialized via `CellProvider::cell`, or `None`
+    /// for post-resolution `SYSTEM_CELL` accounting (avoiding dead `CellMeta` clones).
+    cells: OutPointMap<OutPointKey, (Option<CellMeta>, usize)>,
     pool: BTreeSet<OutPoint>,
     bytes: usize,
     error: Option<Error>,
@@ -231,7 +233,8 @@ struct Observed {
 struct Provider<'a> {
     store: &'a Store,
     snapshot: &'a Snapshot,
-    prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
+    prefetched_points: &'a [OutPointKey],
+    pool_owners: Option<&'a FastHashMap<[u8; 32], Arc<Entry>>>,
     observed: RefCell<Observed>,
     max_bytes: usize,
     max_edges: usize,
@@ -240,19 +243,21 @@ struct Provider<'a> {
 impl<'a> Provider<'a> {
     #[cfg(test)]
     fn new(store: &'a Store, snapshot: &'a Snapshot) -> Self {
-        Self::with_prefetched(store, snapshot, Premises::default(), OutPointMap::default())
+        Self::with_prefetched(store, snapshot, Premises::default(), &[], None)
     }
 
     fn with_prefetched(
         store: &'a Store,
         snapshot: &'a Snapshot,
         premises: Premises,
-        prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
+        prefetched_points: &'a [OutPointKey],
+        pool_owners: Option<&'a FastHashMap<[u8; 32], Arc<Entry>>>,
     ) -> Self {
         Self {
             store,
             snapshot,
-            prefetched,
+            prefetched_points,
+            pool_owners,
             observed: RefCell::new(Observed {
                 premises,
                 ..Observed::default()
@@ -262,8 +267,12 @@ impl<'a> Provider<'a> {
         }
     }
 
+    fn is_prefetched(&self, key: OutPointKey) -> bool {
+        self.prefetched_points.binary_search(&key).is_ok()
+    }
+
     /// Observe and charge a cell supplied directly by the `SYSTEM_CELL` cache
-    /// without re-reading RocksDB (`snapshot.get_cell`).
+    /// without re-reading RocksDB (`snapshot.get_cell`) or cloning `CellMeta`.
     fn observe_cached_cell(&self, cell: &CellMeta) -> Result<(), Error> {
         let state = &mut *self.observed.borrow_mut();
         if let Some(error) = &state.error {
@@ -278,13 +287,15 @@ impl<'a> Provider<'a> {
         }
         let owner_has_output =
             |owner: &Entry| (key.index() as usize) < owner.transaction.outputs().len();
-        let in_pool = match self.prefetched.get(&key) {
-            Some(owner) => owner.as_deref().is_some_and(owner_has_output),
-            None => self
-                .store
+        let in_pool = if self.is_prefetched(key) {
+            self.pool_owners
+                .and_then(|owners| owners.get(key.tx_hash()))
+                .is_some_and(|owner| owner_has_output(owner))
+        } else {
+            self.store
                 .observe_point_premises(key, &mut state.premises)?
                 .as_deref()
-                .is_some_and(owner_has_output),
+                .is_some_and(owner_has_output)
         };
         let bytes = cell_charge_bytes(cell.cell_output.total_size(), 0)?;
         let next = state
@@ -298,7 +309,7 @@ impl<'a> Provider<'a> {
         if in_pool {
             state.pool.insert(compact_packed(&cell.out_point));
         }
-        state.cells.insert(key, (cell.clone(), bytes));
+        state.cells.insert(key, (None, bytes));
         Ok(())
     }
 
@@ -354,12 +365,17 @@ impl<'a> Provider<'a> {
     ) -> Result<Option<(CellMeta, bool)>, Error> {
         // Reuse the single-lock prefetched observation when available; fall back
         // to a per-point lookup only for dynamically expanded dep groups.
-        let pool_cell = match self.prefetched.get(&key) {
-            Some(Some(owner)) => materialize_pool_cell(owner, point, key.index(), payload_limit)?,
-            Some(None) => None,
-            None => self
-                .store
-                .resolve_pool_cell(point, payload_limit, premises)?,
+        let pool_cell = if self.is_prefetched(key) {
+            match self
+                .pool_owners
+                .and_then(|owners| owners.get(key.tx_hash()))
+            {
+                Some(owner) => materialize_pool_cell(owner, point, key.index(), payload_limit)?,
+                None => None,
+            }
+        } else {
+            self.store
+                .resolve_pool_cell(point, payload_limit, premises)?
         };
         if let Some(cell) = pool_cell {
             return Ok(Some((cell, true)));
@@ -409,7 +425,7 @@ impl<'a> Provider<'a> {
         if state.cells.len() >= self.max_edges && cached.is_none() {
             return Err(Error::Full("resolved dependency count".into()));
         }
-        if let Some((cell, _)) = cached
+        if let Some((Some(cell), _)) = cached
             && (!eager || cell.mem_cell_data.is_some())
         {
             return Ok(CellStatus::live_cell(cell.clone()));
@@ -418,7 +434,7 @@ impl<'a> Provider<'a> {
         // and dep-group occurrences; retaining its result must not copy each
         // occurrence again.
         let old_bytes = cached.map_or(0, |(_, bytes)| *bytes);
-        let cached_meta = cached.map(|(cell, _)| cell.clone());
+        let cached_meta = cached.and_then(|(cell, _)| cell.clone());
         let remaining = self
             .max_bytes
             .checked_sub(state.bytes)
@@ -461,7 +477,7 @@ impl<'a> Provider<'a> {
         }
         state
             .cells
-            .insert(key, (cell.clone(), bytes.max(old_bytes)));
+            .insert(key, (Some(cell.clone()), bytes.max(old_bytes)));
         Ok(CellStatus::live_cell(cell))
     }
 

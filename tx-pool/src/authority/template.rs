@@ -8,7 +8,8 @@ use super::{
 };
 use crate::{
     block_assembler::{
-        BlockAssembler, BlockTemplate, CandidateUnclePrune, CurrentTemplate, FittedOptionalContent,
+        BlockAssembler, BlockTemplate, CandidateUnclePrune, CheckedEntries, CurrentTemplate,
+        FittedOptionalContent,
     },
     component::entry::TxEntry,
     error::BlockAssemblerError,
@@ -21,7 +22,7 @@ use ckb_store::ChainStore;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
     core::{EpochExt, TransactionView},
-    packed::Bytes as PackedBytes,
+    packed::{Byte32, Bytes as PackedBytes},
 };
 use ckb_verification::cache::{ScriptVerificationProof, TxVerificationCache};
 use std::{
@@ -121,6 +122,7 @@ struct MandatoryParts {
 struct TemplatePayload<'t> {
     mandatory: MandatoryParts,
     selected: &'t [TxEntry],
+    cached_dao: Option<Byte32>,
     optional: FittedOptionalContent,
     prune: CandidateUnclePrune,
 }
@@ -378,25 +380,36 @@ impl Driver {
                 .ok_or(BlockAssemblerError::Overflow)?,
             snapshot.consensus().max_block_cycles(),
         );
-        let (selected, packed_owners) =
-            packing.pack_transactions(&selection, &captured, self.max_ancestors, limits)?;
+        let cellbase_hash = hash_key(&mandatory.cellbase.witness_hash());
+        let (selected, cached_dao, packed_owners) = packing.pack_transactions(
+            &selection,
+            &captured,
+            self.max_ancestors,
+            limits,
+            cellbase_hash,
+        )?;
         let candidates = selection.candidates();
         let proposal_owners = proposal_indices
             .iter()
             .take(optional.proposals.len())
             .filter_map(|&idx| candidates.get(idx).map(|c| c.owner()));
-        self.assemble_template(
+        let (prepared, validated_dao) = self.assemble_template(
             &captured,
             &epoch,
             TemplatePayload {
                 mandatory,
                 selected,
+                cached_dao,
                 optional,
                 prune,
             },
             proposal_owners,
             packed_owners.iter(),
-        )
+        )?;
+        if let Some(dao) = validated_dao {
+            packing.record_validated_dao(&captured, self.max_ancestors, cellbase_hash, dao);
+        }
+        Ok(prepared)
     }
 
     fn assemble_template<'s>(
@@ -406,22 +419,32 @@ impl Driver {
         payload: TemplatePayload<'_>,
         proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
         packed_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-    ) -> Result<PreparedTemplate, BuildError> {
+    ) -> Result<(PreparedTemplate, Option<Byte32>), BuildError> {
         let TemplatePayload {
             mandatory,
             selected,
+            cached_dao,
             optional,
             prune,
         } = payload;
         let snapshot = &captured.snapshot;
-        // Compute DAO only for the final selected contents.
-        let (dao, transactions) = BlockAssembler::calc_dao(
-            snapshot,
-            epoch,
-            mandatory.cellbase.clone(),
-            selected,
-            &self.assembler.cell_liveness_memo,
-        )?;
+        // Compute DAO only when not already validated for this exact
+        // `(view, proposed_revision, cellbase, selected)` cut.
+        let (dao, transactions, record_dao) = match cached_dao {
+            Some(dao) => (dao, CheckedEntries::All(selected), None),
+            None => {
+                let (dao, transactions) = BlockAssembler::calc_dao(
+                    snapshot,
+                    epoch,
+                    mandatory.cellbase.clone(),
+                    selected,
+                    &self.assembler.cell_liveness_memo,
+                )?;
+                let record_dao =
+                    matches!(transactions, CheckedEntries::All(_)).then(|| dao.clone());
+                (dao, transactions, record_dao)
+            }
+        };
         let (source, proofs) = TemplateSource::from_selected(
             captured.view,
             captured.accepted_detach_revision,
@@ -439,18 +462,21 @@ impl Driver {
             dao,
             unix_time_as_millis(),
         )?;
-        Ok(PreparedTemplate {
-            current: Arc::new(CurrentTemplate::build(
-                template,
-                mandatory.extension,
-                transactions.iter(),
-                &optional.proposals,
-                &optional.uncles,
-                source,
-            )),
-            prune,
-            proofs,
-        })
+        Ok((
+            PreparedTemplate {
+                current: Arc::new(CurrentTemplate::build(
+                    template,
+                    mandatory.extension,
+                    transactions.iter(),
+                    &optional.proposals,
+                    &optional.uncles,
+                    source,
+                )),
+                prune,
+                proofs,
+            },
+            record_dao,
+        ))
     }
 
     fn rebuild(&self, packing: &mut Cache) -> Result<(), BuildError> {

@@ -641,10 +641,7 @@ fn live_eviction_ranks(
         .collect();
     let config = crate::authority::tests::common::config();
     state.apply_edits(
-        EditBatch::Many {
-            edits,
-            first_pending: None,
-        },
+        EditBatch::many(edits),
         Vec::new(),
         &Queues::new(config.verify_ordering, config.max_tx_verify_cycles),
         &mut CommitOutcome::default(),
@@ -1121,6 +1118,8 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
     let captured = Captured {
         view: 7,
         snapshot: Arc::clone(&snapshot),
+        accepted_count: owners.len(),
+        proposed_count: owners.len(),
         owners,
         accepted_revision: 1,
         accepted_detach_revision: 1,
@@ -1139,8 +1138,8 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
 
     // Pack only the top two transactions (third does not fit).
     let two_limit = TemplatePackingLimits::new(sizes[0] + sizes[1] + 50, 1_000);
-    let (packed_two, _) = cache
-        .pack_transactions(&selection, &captured, 100, two_limit)
+    let (packed_two, _, _) = cache
+        .pack_transactions(&selection, &captured, 100, two_limit, [0u8; 32])
         .unwrap();
     assert_eq!(packed_two.len(), 2);
 
@@ -1161,8 +1160,8 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
 
     // After packing ALL eligible Proposed txs (`AllEligiblePacked`), any limit
     // that still fits `(used_bytes, used_cycles)` hits the cache.
-    let (packed_all, _) = cache
-        .pack_transactions(&selection, &captured, 100, expanded)
+    let (packed_all, _, _) = cache
+        .pack_transactions(&selection, &captured, 100, expanded, [0u8; 32])
         .unwrap();
     assert_eq!(packed_all.len(), 3);
     assert!(

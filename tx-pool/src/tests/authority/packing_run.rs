@@ -169,3 +169,88 @@ fn retired_child_counts_match_fresh_reachability_in_every_four_node_dag() {
         }
     }
 }
+
+#[test]
+fn residual_aggregate_guard_matches_reference_packing_across_five_node_dags() {
+    fn pack_reference(
+        selection: &Selection<'_>,
+        order: &CausalOrder,
+        limits: TemplatePackingLimits,
+        max_failures: usize,
+    ) -> PackOutcome {
+        let Some(mut run) = PackingRun::new(selection, order, limits).unwrap() else {
+            return PackOutcome {
+                selected: Vec::new(),
+                completeness: PackingCompleteness::ExactLimitsOnly,
+            };
+        };
+        let eligible_count = run.order.eligible.len();
+        let mut selected = Vec::with_capacity(eligible_count);
+        let mut budget = PackingBudget::new(run.limits, run.minimum_bytes, max_failures);
+        while let Some((index, aggregate)) = run.next_candidate().unwrap() {
+            let remaining = budget.remaining().unwrap();
+            budget.check_projected(aggregate).unwrap();
+            let Some(actual) = run.collect_package(index, remaining).unwrap() else {
+                run.finish_candidate(index, CandidatePackingState::Failed)
+                    .unwrap();
+                run.package.clear();
+                if budget.record_failure().unwrap() {
+                    break;
+                }
+                continue;
+            };
+            for position in (0..run.package.len()).rev() {
+                run.finish_candidate(run.package[position], CandidatePackingState::Selected)
+                    .unwrap();
+            }
+            selected.extend_from_slice(&run.package);
+            budget.record_selected(actual).unwrap();
+            if budget.is_full_for_minimum() {
+                break;
+            }
+            run.reprice_descendants().unwrap();
+        }
+        PackOutcome {
+            completeness: budget.completeness(selected.len(), eligible_count),
+            selected,
+        }
+    }
+
+    let snapshot = crate::test_support::genesis_snapshot();
+    // Exhaustive over all 2^10 = 1,024 five-node DAGs across tight byte, cycle, and failure bounds.
+    for mask in 0..(1 << 10) {
+        let parents = dag(5, mask);
+        let owners = fixture(&parents, |index, _| {
+            (
+                [500, 10_000, 1_500, 50_000, 2_500][index],
+                [10, 40, 25, 15, 35][index],
+                index as u64,
+            )
+        });
+        let selection = Selection::new(&owners, &snapshot, 5).unwrap();
+        let order = selection.causal_order(selection.dag().unwrap()).unwrap();
+        let tx_size = owners[0].accepted().unwrap().size;
+        for (limits, max_failures) in [
+            (TemplatePackingLimits::new(tx_size * 2 + 10, 80), 4_000),
+            (TemplatePackingLimits::new(tx_size * 3 + 10, 65), 1),
+            (TemplatePackingLimits::new(usize::MAX, u64::MAX), 4_000),
+        ] {
+            let actual = PackingRun::new(&selection, &order, limits).unwrap().map_or(
+                PackOutcome {
+                    selected: Vec::new(),
+                    completeness: PackingCompleteness::ExactLimitsOnly,
+                },
+                |run| run.pack(max_failures).unwrap(),
+            );
+            let expected = pack_reference(&selection, &order, limits, max_failures);
+            assert_eq!(
+                actual.selected, expected.selected,
+                "mask={mask} limits={limits:?}"
+            );
+            assert_eq!(
+                actual.completeness, expected.completeness,
+                "mask={mask} limits={limits:?}"
+            );
+        }
+    }
+}

@@ -92,32 +92,26 @@ fn prepare_local_with(
             reject_premises.observe_owner(hash, obs.before.as_ref())?;
             Err((reject, reject_premises))
         }
-        Ok(()) => match jobs::resolve_prefetched(
-            store,
-            &candidate,
-            config,
-            obs.view,
-            &obs.snapshot,
-            premises,
-            obs.prefetched,
-        )? {
-            Resolution::Ready(resolved) => {
-                resolved.premises.check_owner(hash, obs.before.as_ref())?;
-                Ok(resolved)
+        Ok(()) => {
+            match jobs::resolve_prefetched(store, &candidate, config, &obs, premises, &points)? {
+                Resolution::Ready(resolved) => {
+                    resolved.premises.check_owner(hash, obs.before.as_ref())?;
+                    Ok(resolved)
+                }
+                Resolution::Waiting(keys, mut premises) => {
+                    premises.observe_owner(hash, obs.before.as_ref())?;
+                    let point = keys
+                        .into_iter()
+                        .next()
+                        .ok_or(Error::Fault("missing cell condition"))?;
+                    Err((Reject::Resolve(OutPointError::Unknown(point)), premises))
+                }
+                Resolution::Rejected(reject, mut premises) => {
+                    premises.observe_owner(hash, obs.before.as_ref())?;
+                    Err((reject, premises))
+                }
             }
-            Resolution::Waiting(keys, mut premises) => {
-                premises.observe_owner(hash, obs.before.as_ref())?;
-                let point = keys
-                    .into_iter()
-                    .next()
-                    .ok_or(Error::Fault("missing cell condition"))?;
-                Err((Reject::Resolve(OutPointError::Unknown(point)), premises))
-            }
-            Resolution::Rejected(reject, mut premises) => {
-                premises.observe_owner(hash, obs.before.as_ref())?;
-                Err((reject, premises))
-            }
-        },
+        }
     };
     Ok((
         LocalContext {
@@ -722,7 +716,7 @@ impl Pool {
                 let pool_cells: BTreeSet<_> = cell_points
                     .iter()
                     .zip(&point_keys)
-                    .filter(|(_, key)| obs.prefetched.get(key).is_some_and(Option::is_some))
+                    .filter(|(_, key)| obs.pool_owners.contains_key(key.tx_hash()))
                     .map(|(point, _)| point.clone())
                     .collect();
                 let verified = jobs::fixture(

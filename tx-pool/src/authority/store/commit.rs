@@ -126,15 +126,7 @@ impl Commit<'_> {
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        self.commit_batch(
-            EditBatch::Many {
-                edits,
-                first_pending: None,
-            },
-            wake_keys,
-            effects,
-            class,
-        )
+        self.commit_batch(EditBatch::many(edits), wake_keys, effects, class)
     }
 
     pub(in crate::authority) fn commit_single(
