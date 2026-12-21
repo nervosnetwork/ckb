@@ -62,46 +62,28 @@ impl Links {
         })
     }
 
-    /// Reverse the active subgraph directly into compact adjacency. Incoming
-    /// rows are already sorted because source indices are visited in order.
-    pub(super) fn reversed(&self, active: &[bool]) -> Result<Self, PackingError> {
-        let len = self.len();
-        if active.len() != len {
-            return Err(PackingError::Projection);
-        }
-        Ok(self.reverse_where(|index| active.get(index).copied().unwrap_or(false)))
-    }
-
+    /// Transpose all edges into compact adjacency. Incoming rows stay sorted
+    /// because source indices are visited in ascending order.
     #[expect(
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,
         reason = "Links validates endpoints. Counts and cursors are bounded by the existing edge array; offsets have len + 1 elements."
     )]
-    fn reverse_where(&self, active: impl Fn(usize) -> bool) -> Self {
+    pub(super) fn reversed(&self) -> Self {
         let len = self.len();
         let mut offsets = vec![0usize; len + 1];
-        for (parent, children) in self.iter().enumerate() {
-            if active(parent) {
-                for &child in children {
-                    if active(child) {
-                        offsets[child + 1] += 1;
-                    }
-                }
-            }
+        for &child in &self.edges {
+            offsets[child + 1] += 1;
         }
         for index in 0..len {
             offsets[index + 1] += offsets[index];
         }
         let mut cursors = offsets[..len].to_vec();
-        let mut edges = vec![0; offsets[len]];
+        let mut edges = vec![0; self.edges.len()];
         for (parent, children) in self.iter().enumerate() {
-            if active(parent) {
-                for &child in children {
-                    if active(child) {
-                        edges[cursors[child]] = parent;
-                        cursors[child] += 1;
-                    }
-                }
+            for &child in children {
+                edges[cursors[child]] = parent;
+                cursors[child] += 1;
             }
         }
         Self { offsets, edges }
@@ -199,7 +181,7 @@ impl Graph {
         // Parent rows retain accepted.parents' hash order. Transposition visits
         // children by candidate index, matching the original child row order.
         let parents = Links { offsets, edges };
-        let children = parents.reverse_where(|_| true);
+        let children = parents.reversed();
         Ok((parents, children, indegree))
     }
 
@@ -268,7 +250,9 @@ fn ancestor_totals(
     let mut totals = vec![PackageAggregate::default(); len];
     let mut marks = vec![usize::MAX; len];
     let mut cached: Option<usize> = None;
-    let mut stack = Vec::with_capacity(limit.min(len));
+    // Per-node reverse parent cursor preserves exact DFS evaluation order
+    // (and count-vs-arithmetic error priority) while bounding stack depth to O(V).
+    let mut stack: Vec<std::slice::Iter<'_, usize>> = Vec::with_capacity(limit.min(len));
     // Every nonempty DAG starts with a root, so zero cannot admit its first
     // member. With a positive limit, singleton seeds fit the count bound.
     if limit == 0 && !topological.is_empty() {
@@ -305,14 +289,21 @@ fn ancestor_totals(
                         None => (PackageAggregate::one(&candidates[index]), index),
                     };
                 marks[index] = generation;
-                stack.extend(&parents[index]);
-                while let Some(parent) = stack.pop() {
+                stack.clear();
+                stack.push(parents[index].iter());
+                while let Some(iter) = stack.last_mut() {
+                    let Some(&parent) = iter.next_back() else {
+                        stack.pop();
+                        continue;
+                    };
                     if marks[parent] == generation {
                         continue;
                     }
                     total = include(total, parent)?;
                     marks[parent] = generation;
-                    stack.extend(&parents[parent]);
+                    if !parents[parent].is_empty() {
+                        stack.push(parents[parent].iter());
+                    }
                 }
                 cached = Some(index);
                 total

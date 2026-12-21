@@ -1040,7 +1040,8 @@ async fn mixed_load_releases_resources_and_restores_progress() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "long-lived mixed service workload with RSS and latency observations"]
 async fn extended_mixed_load_stability() {
-    let rounds =
-        std::env::var("TX_POOL_STABILITY_ROUNDS").map_or(4_096, |value| value.parse().unwrap());
+    let default_rounds = if cfg!(debug_assertions) { 128 } else { 4_096 };
+    let rounds = std::env::var("TX_POOL_STABILITY_ROUNDS")
+        .map_or(default_rounds, |value| value.parse().unwrap());
     mixed_load(rounds, true).await;
 }

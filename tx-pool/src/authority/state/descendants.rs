@@ -439,9 +439,9 @@ impl AuthorityState {
 
     /// Verify every owner in `removed` is currently accepted and report whether
     /// `removed` is ancestor-closed (no removed owner has a parent outside
-    /// `removed`). By DAG induction, an ancestor-closed removal has zero
-    /// surviving ancestors, eliminating all O(|R|^2) ancestor walks on block
-    /// confirmation.
+    /// `removed`). By DAG induction, an ancestor-closed removal has no
+    /// surviving ancestors, so its descendant index entries can be dropped
+    /// directly without ancestor walks.
     fn removed_is_ancestor_closed(&self, removed: &FastHashSet<[u8; 32]>) -> Result<bool, Error> {
         let mut closed = true;
         for hash in removed {
@@ -545,14 +545,34 @@ impl AuthorityState {
                 }
             }
         }
-        let invalidates_ranks = !surviving_edits.is_empty()
-            || missing_ancestors
+        // Incremental rank updates remain exact when every surviving Accepted ->
+        // Accepted edit ends as an isolated leaf (no remaining parents, no
+        // surviving children, no concurrent parented inserts) and every
+        // surviving direct child of a removed owner is covered by such an edit.
+        let has_surviving_child = |hash: &[u8; 32]| {
+            self.children
+                .get(hash)
+                .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
+        };
+        let mut isolated_surviving_edits = FastHashSet::default();
+        let mut surviving_invalidates_ranks = !surviving_edits.is_empty() && !added.is_empty();
+        for &(hash, _, new) in &surviving_edits {
+            if new.parents.is_empty() && !has_surviving_child(&hash) {
+                isolated_surviving_edits.insert(hash);
+            } else {
+                surviving_invalidates_ranks = true;
+            }
+        }
+        let invalidates_ranks = missing_ancestors
             || added_with_child
+            || surviving_invalidates_ranks
             || (!self.children.is_empty()
                 && removed_accepted.iter().any(|hash| {
-                    self.children
-                        .get(hash)
-                        .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
+                    self.children.get(hash).is_some_and(|cs| {
+                        cs.iter().any(|c| {
+                            !removed_accepted.contains(c) && !isolated_surviving_edits.contains(c)
+                        })
+                    })
                 }));
         if removed_accepted.is_empty() && added.is_empty() && surviving_edits.is_empty() {
             return Ok(PreparedGraphUpdate {

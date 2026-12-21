@@ -1204,3 +1204,118 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
             .is_none()
     );
 }
+
+#[test]
+fn cursor_ancestor_totals_preserve_original_dfs_error_priority() {
+    // Reference pop-stack evaluator matching the original `stack.extend`/`pop`
+    // order so any divergence in count-limit vs arithmetic-overflow precedence
+    // across shared-ancestor multi-parent merges is caught directly.
+    fn reference_error_kind(
+        candidates: &[Candidate<'_>],
+        parents: &Links,
+        topological: &[usize],
+        limit: usize,
+    ) -> Result<Vec<PackageAggregate>, u8> {
+        let len = candidates.len();
+        let mut totals = vec![PackageAggregate::default(); len];
+        let mut marks = vec![usize::MAX; len];
+        let mut cached: Option<usize> = None;
+        let mut stack = Vec::new();
+        if limit == 0 && !topological.is_empty() {
+            return Err(1);
+        }
+        let include = |total: PackageAggregate, index: usize| -> Result<PackageAggregate, u8> {
+            if total.entries >= limit {
+                return Err(1);
+            }
+            total
+                .checked_add(PackageAggregate::one(&candidates[index]))
+                .ok_or(2)
+        };
+        for &index in topological {
+            totals[index] = match parents[index] {
+                [] => {
+                    marks[index] = index;
+                    cached = Some(index);
+                    PackageAggregate::one(&candidates[index])
+                }
+                [parent] => {
+                    let total = include(totals[parent], index)?;
+                    if cached == Some(parent) {
+                        marks[index] = marks[parent];
+                        cached = Some(index);
+                    }
+                    total
+                }
+                _ => {
+                    let (mut total, generation) =
+                        match cached.filter(|tip| parents[index].contains(tip)) {
+                            Some(tip) => (include(totals[tip], index)?, marks[tip]),
+                            None => (PackageAggregate::one(&candidates[index]), index),
+                        };
+                    marks[index] = generation;
+                    stack.clear();
+                    stack.extend(&parents[index]);
+                    while let Some(parent) = stack.pop() {
+                        if marks[parent] == generation {
+                            continue;
+                        }
+                        total = include(total, parent)?;
+                        marks[parent] = generation;
+                        stack.extend(&parents[parent]);
+                    }
+                    cached = Some(index);
+                    total
+                }
+            };
+        }
+        Ok(totals)
+    }
+
+    // 5-node shared-ancestor DAGs where one ancestor has extreme cycles
+    // (`u64::MAX - 5`) and another branch pushes entry count past `limit = 3`,
+    // creating genuine races between `ExceededMaximumAncestorsCount` and
+    // `PackingError::Arithmetic`.
+    let extreme_cycles = [
+        [1, u64::MAX - 5, 10, 1, 1],
+        [u64::MAX - 5, 1, 10, 1, 1],
+        [10, 1, u64::MAX - 5, 1, 1],
+        [1, 10, 1, u64::MAX - 5, 1],
+    ];
+    let mut saw_limit_err = 0usize;
+    let mut saw_arith_err = 0usize;
+    for mask in [
+        0b11_1111_1111usize,
+        0b10_1101_0111,
+        0b11_0110_1011,
+        0b11_1001_1101,
+    ] {
+        let parents = dag(5, mask);
+        for cycles in extreme_cycles {
+            let owners = fixture(&parents, |index, _| (100, cycles[index], index as u64));
+            let candidates = Candidate::capture_with(&owners, |_| Status::Proposed);
+            let (parent_links, _, topological) = Graph::build_topology(&candidates).unwrap();
+            for limit in [2, 3, 4, 5] {
+                let actual = match graph::Graph::new(&candidates, limit) {
+                    Ok(g) => Ok(g.ancestors),
+                    Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount)) => {
+                        saw_limit_err += 1;
+                        Err(1u8)
+                    }
+                    Err(Error::Full(_)) => {
+                        saw_arith_err += 1;
+                        Err(2u8)
+                    }
+                    Err(other) => panic!("unexpected error: {other:?}"),
+                };
+                let expected =
+                    reference_error_kind(&candidates, &parent_links, &topological, limit);
+                assert_eq!(
+                    actual, expected,
+                    "mask={mask:#b} cycles={cycles:?} limit={limit}"
+                );
+            }
+        }
+    }
+    assert!(saw_limit_err > 0 && saw_arith_err > 0);
+}

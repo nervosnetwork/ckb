@@ -760,7 +760,8 @@ captured entries, including Gap and Pending. Merged ancestors are deduplicated
 with reusable traversal scratch rather than a retained closure per entry.
 
 Repeated package and descendant walks use a borrowed traversal pass. Starting
-the pass advances its checked epoch; `visit` owns the per-pass deduplication.
+the pass advances its checked epoch; `push` marks each index on first discovery
+before queueing it, keeping the DFS stack strictly `O(V)`.
 Each algorithm retains its own adjacency, filtering and aggregation rules.
 
 Candidate phases come from the current `ProposalView`, with Proposed taking
@@ -814,8 +815,8 @@ checking and conditional reader-before-spender ordering by caller responsibility
 - **Persistence replay (`replay_transactions`):** orders all accepted bodies
   across every proposal phase, deriving conditional reader-before-spender pairs
   and checking for duplicate inputs across the full accepted population via
-  `read_before_spend()`, and likewise skips that scan in O(1) when
-  `no_spent_deps` holds (relying on `AuthorityState`'s disjoint-input
+  `conditional_edges` in `replay_order`, and likewise skips that scan in O(1)
+  when `no_spent_deps` holds (relying on `AuthorityState`'s disjoint-input
   invariant).
 
 A spender can enter the block without a reader. When both are selected,

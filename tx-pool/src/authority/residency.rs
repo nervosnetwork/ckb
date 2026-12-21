@@ -42,10 +42,9 @@ impl CompactDep {
 
 /// Compact post-verification resolution owned by an accepted entry.
 ///
-/// Avoids duplicating `Entry.transaction` and replaces ~192-byte empty
-/// `CellMeta` dependency shells with inline 70-byte [`CompactDep`] records.
-/// Full [`ResolvedTransaction`] values are reconstructed on demand only for
-/// the bounded subset of transactions packed into a block template.
+/// Retains resolved inputs alongside compact [`CompactDep`] records without
+/// duplicating `Entry.transaction`. Full [`ResolvedTransaction`] values are
+/// reconstructed on demand only for transactions packed into a block template.
 #[derive(Clone, Debug)]
 pub(super) struct AcceptedResolution {
     pub(super) inputs: Box<[CellMeta]>,

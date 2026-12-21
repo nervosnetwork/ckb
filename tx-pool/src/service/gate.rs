@@ -1,9 +1,8 @@
 //! Bounded request admission, startup readiness synchronization, and graceful
 //! shutdown drain barrier for direct `Pool` execution.
 //!
-//! Replaces the legacy `Message` enum, dual `mpsc` queues, `Mutex<Receiver>`,
-//! and native `RequestWorker` OS threads while preserving fail-fast backpressure,
-//! callback read isolation, pre-start waiting, and graceful shutdown drain.
+//! Enforces fail-fast backpressure, callback read isolation, pre-start waiting,
+//! and graceful shutdown draining across every `TxPoolController` clone.
 
 use ckb_error::{AnyError, OtherError};
 use std::sync::{

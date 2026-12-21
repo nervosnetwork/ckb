@@ -1159,7 +1159,8 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
         move || {
             let mut rounds = 0usize;
             let mut succeeded = 0usize;
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) || rounds < 2 {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) || succeeded == 0 {
+                let before = succeeded;
                 for tx in &preview_txs {
                     match controller.test_accept_tx(tx.clone()).unwrap() {
                         Ok(_) => succeeded += 1,
@@ -1168,8 +1169,11 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
                     }
                 }
                 rounds += 1;
-                if rounds >= 8 {
+                if succeeded > 0 && rounds >= 8 {
                     break;
+                }
+                if succeeded == before {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
             assert!(

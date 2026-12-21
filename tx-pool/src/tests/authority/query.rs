@@ -1075,18 +1075,14 @@ fn entry_info_matches_aggregates_map_across_mixed_phases_and_dag() {
     );
     let m = accept(
         &store,
-        spend(9_503, &[], &[OutPoint::new(r.clone(), 0)]),
+        spend(9_503, &[], &[OutPoint::new(r, 0)]),
         4_000,
         40,
         Status::Pending,
     );
     let j = accept(
         &store,
-        spend(
-            9_504,
-            &[OutPoint::new(l.clone(), 0), OutPoint::new(m.clone(), 0)],
-            &[],
-        ),
+        spend(9_504, &[OutPoint::new(l, 0), OutPoint::new(m, 0)], &[]),
         5_000,
         50,
         Status::Pending,

@@ -185,9 +185,9 @@ impl PackingBudget {
     }
 }
 
-/// Fast greedy packing for parent-free populations (`no_pool_parents == true`
-/// or DAGs with zero causal edges): skips `CausalOrder`, `states`,
-/// `live_children`, `Traversal`, `adjustments`, and `BTreeSet`.
+/// Fast greedy packing for parent-free populations (`no_pool_parents` or zero
+/// causal edges), using a single priority heap without DAG traversal or
+/// descendant repricing.
 pub(super) fn pack_independent(
     selection: &Selection<'_>,
     limits: TemplatePackingLimits,
@@ -405,12 +405,11 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
             };
         }
         let mut pass = self.traversal.begin()?;
-        pass.stack.push(index);
+        if self.states[index] != CandidatePackingState::Selected {
+            pass.push(index);
+        }
         let mut aggregate = PackageAggregate::default();
-        while let Some(member) = pass.stack.pop() {
-            if self.states[member] == CandidatePackingState::Selected || !pass.visit(member) {
-                continue;
-            }
+        while let Some(member) = pass.pop() {
             if self.states[member] == CandidatePackingState::Ineligible {
                 return Ok(None);
             }
@@ -421,7 +420,11 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 return Ok(None);
             }
             self.package.push(member);
-            pass.stack.extend(&self.graph.parents[member]);
+            for &parent in &self.graph.parents[member] {
+                if self.states[parent] != CandidatePackingState::Selected {
+                    pass.push(parent);
+                }
+            }
         }
         self.order.order_package(&mut self.package);
         Ok(Some(aggregate))
@@ -488,17 +491,17 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
             if self.live_children[member] == 0 {
                 continue;
             }
+            debug_assert_eq!(self.states[member], CandidatePackingState::Selected);
             let delta = PackageAggregate::one(&self.selection.candidates[member]);
             let mut pass = self.traversal.begin()?;
-            pass.stack.extend(&self.graph.children[member]);
-            while let Some(descendant) = pass.stack.pop() {
-                if (!self.states[descendant].queued() && self.live_children[descendant] == 0)
-                    || !pass.visit(descendant)
-                {
-                    continue;
-                }
+            pass.push(member);
+            while let Some(descendant) = pass.pop() {
                 if self.live_children[descendant] > 0 {
-                    pass.stack.extend(&self.graph.children[descendant]);
+                    for &child in &self.graph.children[descendant] {
+                        if self.states[child].queued() || self.live_children[child] > 0 {
+                            pass.push(child);
+                        }
+                    }
                 }
                 match self.states[descendant] {
                     CandidatePackingState::Original => {

@@ -391,19 +391,52 @@ fn descendants_of_roots_handles_overlap_exclusion_exact_bound_and_fault() {
 }
 
 #[test]
-fn accepted_to_accepted_multi_edit_marks_ranks_dirty_and_matches_rebuild() {
+fn accepted_to_accepted_rank_invalidation_preserves_isolated_leaves_and_invalidates_connected() {
+    use super::super::ranks::RankedPriorities;
     use super::super::state::OwnerEdit;
-    use super::common::{accept, commit_edits, config, output_tx, store};
+    use super::common::{accept, commit_edits, config, output_tx, spend, store};
+
+    let assert_matches_rebuild = |pool: &super::super::store::Store, target: &Byte32, limit| {
+        let actual = pool.ranked_detail(target, limit).unwrap();
+        let captured = pool.capture_accepted();
+        let (rebuilt, expected_anc) = RankedPriorities::rebuild(
+            &captured.owners,
+            &captured.snapshot,
+            0,
+            limit,
+            captured.owners.len(),
+            &hash_key(target),
+        )
+        .unwrap();
+        let owner = pool.point(target).1.unwrap();
+        let expected_score =
+            super::super::ranks::score(owner.accepted().unwrap(), expected_anc).unwrap();
+        assert_eq!(actual.ancestors_count, expected_anc.count - 1);
+        assert_eq!(actual.score_sortkey.fee, expected_score.fee);
+        assert_eq!(actual.score_sortkey.weight, expected_score.weight);
+        assert_eq!(
+            actual.score_sortkey.ancestors_fee,
+            expected_score.ancestors_fee
+        );
+        assert_eq!(
+            actual.score_sortkey.ancestors_weight,
+            expected_score.ancestors_weight
+        );
+        assert_eq!(
+            actual.rank_in_pending,
+            rebuilt.rank(hash_key(target), owner.arrival, &expected_score)
+        );
+    };
 
     let pool = store();
     let limit = config().max_ancestors_count;
+
+    // 1. Independent Accepted -> Accepted fee update + removal keeps ranks warm.
     let a = accept(&pool, output_tx(9_300), 1_000, 10, Status::Pending);
     let b = accept(&pool, output_tx(9_301), 5_000, 10, Status::Pending);
-    // Warm rank cache.
     let before = pool.ranked_detail(&a, limit).unwrap();
     assert_eq!(before.rank_in_pending, 2);
 
-    // Multi-edit batch containing an Accepted -> Accepted update alongside a removal.
     let old_a = pool.point(&a).1.unwrap();
     let old_b = pool.point(&b).1.unwrap();
     let mut updated_a = old_a.accepted().unwrap().clone();
@@ -421,15 +454,134 @@ fn accepted_to_accepted_multi_edit_marks_ranks_dirty_and_matches_rebuild() {
     {
         let state = pool.state_read();
         assert!(
+            state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "isolated Accepted -> Accepted edit must preserve warm rank cache"
+        );
+    }
+    assert_matches_rebuild(&pool, &a, limit);
+
+    // 2. Parent confirmation D -> E leaving E as an isolated leaf keeps ranks warm.
+    let d = accept(&pool, output_tx(9_310), 2_000, 10, Status::Proposed);
+    let e = accept(
+        &pool,
+        spend(9_311, &[OutPoint::new(d.clone(), 0)], &[]),
+        12_000,
+        10,
+        Status::Pending,
+    );
+    let _ = pool.ranked_detail(&e, limit).unwrap();
+    let old_d = pool.point(&d).1.unwrap();
+    let old_e = pool.point(&e).1.unwrap();
+    let mut new_e_acc = old_e.accepted().unwrap().clone();
+    new_e_acc.parents.remove(&hash_key(&d));
+    let new_e = old_e.with_phase(Phase::Accepted(new_e_acc));
+    commit_edits(
+        &pool,
+        vec![
+            OwnerEdit::remove(hash_key(&d), old_d),
+            OwnerEdit::new(hash_key(&e), Some(old_e), Some(new_e)),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
+            state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "confirming parent D of sole leaf child E must keep rank cache warm"
+        );
+    }
+    assert_matches_rebuild(&pool, &e, limit);
+    assert_matches_rebuild(&pool, &a, limit);
+
+    // 3. Parent confirmation P -> M -> F where M still has surviving child F
+    // must invalidate the rank cache because F's ancestor score changes.
+    let p = accept(&pool, output_tx(9_320), 2_000, 10, Status::Proposed);
+    let m = accept(
+        &pool,
+        spend(9_321, &[OutPoint::new(p.clone(), 0)], &[]),
+        4_000,
+        10,
+        Status::Pending,
+    );
+    let f = accept(
+        &pool,
+        spend(9_322, &[OutPoint::new(m.clone(), 0)], &[]),
+        6_000,
+        10,
+        Status::Pending,
+    );
+    let _ = pool.ranked_detail(&f, limit).unwrap();
+    let old_p = pool.point(&p).1.unwrap();
+    let old_m = pool.point(&m).1.unwrap();
+    let mut new_m_acc = old_m.accepted().unwrap().clone();
+    new_m_acc.parents.remove(&hash_key(&p));
+    let new_m = old_m.with_phase(Phase::Accepted(new_m_acc));
+    commit_edits(
+        &pool,
+        vec![
+            OwnerEdit::remove(hash_key(&p), old_p),
+            OwnerEdit::new(hash_key(&m), Some(old_m), Some(new_m)),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
             !state
                 .unproposed_ranks
                 .is_current(state.rank_generation, limit),
-            "Accepted -> Accepted edit must invalidate incremental rank cache"
+            "surviving child F beneath edited M must invalidate rank cache"
         );
     }
-    let after = pool.ranked_detail(&a, limit).unwrap();
-    assert_eq!(after.pending_count, 1);
-    assert_eq!(after.rank_in_pending, 1);
+    assert_matches_rebuild(&pool, &m, limit);
+    assert_matches_rebuild(&pool, &f, limit);
+
+    // 4. Shared-parent confirmation S1, S2 -> J where J still has parent S2
+    // must invalidate the rank cache because J is not an isolated leaf.
+    let s1 = accept(&pool, output_tx(9_330), 2_000, 10, Status::Proposed);
+    let s2 = accept(&pool, output_tx(9_331), 3_000, 10, Status::Pending);
+    let j = accept(
+        &pool,
+        spend(
+            9_332,
+            &[OutPoint::new(s1.clone(), 0), OutPoint::new(s2, 0)],
+            &[],
+        ),
+        8_000,
+        10,
+        Status::Pending,
+    );
+    let _ = pool.ranked_detail(&j, limit).unwrap();
+    let old_s1 = pool.point(&s1).1.unwrap();
+    let old_j = pool.point(&j).1.unwrap();
+    let mut new_j_acc = old_j.accepted().unwrap().clone();
+    new_j_acc.parents.remove(&hash_key(&s1));
+    let new_j = old_j.with_phase(Phase::Accepted(new_j_acc));
+    commit_edits(
+        &pool,
+        vec![
+            OwnerEdit::remove(hash_key(&s1), old_s1),
+            OwnerEdit::new(hash_key(&j), Some(old_j), Some(new_j)),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
+            !state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "partially-confirmed shared-ancestor child J must invalidate rank cache"
+        );
+    }
+    assert_matches_rebuild(&pool, &j, limit);
 }
 
 #[test]
@@ -517,11 +669,7 @@ fn ancestor_closed_batch_removal_skips_walks_and_matches_oracle_across_topologie
     let s2 = accept(&pool, output_tx(9_701), 1_000, 10, Status::Pending);
     let mid = accept(
         &pool,
-        spend(
-            9_702,
-            &[OutPoint::new(s1.clone(), 0), OutPoint::new(s2.clone(), 0)],
-            &[],
-        ),
+        spend(9_702, &[OutPoint::new(s1, 0), OutPoint::new(s2, 0)], &[]),
         2_000,
         20,
         Status::Pending,
@@ -687,7 +835,7 @@ fn multi_edit_admission_reuses_precomputed_ancestors_on_eviction_and_rbf() {
 
     // 1. Full-pool eviction (EditBatch::Many: remove parentless victim + insert child of parent).
     let _ = reset_walks();
-    let evict_cand = entry(&pool, evict_child_tx.clone(), Source::Local);
+    let evict_cand = entry(&pool, evict_child_tx, Source::Local);
     let (_, reject) =
         commit_admission(&pool, &evict_cand, 50_000, 10, Status::Pending, &cfg).unwrap();
     assert!(reject.is_none());
@@ -706,7 +854,7 @@ fn multi_edit_admission_reuses_precomputed_ancestors_on_eviction_and_rbf() {
 
     // 2. RBF replacement (EditBatch::Many: replace parentless rbf_victim + insert child of parent).
     let _ = reset_walks();
-    let rbf_cand = entry(&pool, rbf_child_tx.clone(), Source::Local);
+    let rbf_cand = entry(&pool, rbf_child_tx, Source::Local);
     let (_, reject) =
         commit_admission(&pool, &rbf_cand, 100_000, 10, Status::Pending, &cfg).unwrap();
     assert!(reject.is_none());
@@ -806,8 +954,9 @@ fn descendant_closed_eviction_preserves_warm_unproposed_ranks() {
     assert_eq!(pool.ranked_detail(&d, limit).unwrap(), detail_d);
     assert_eq!(pool.ranked_detail(&e, limit).unwrap(), detail_e);
 
-    // Confirming parent D while its child E survives detaches D from E.parents
-    // and changes E's ancestors, so unproposed_ranks must invalidate cleanly.
+    // Confirming parent D while its sole leaf child E survives detaches D from
+    // E.parents and turns E into an isolated leaf, so unproposed_ranks stays
+    // warm via incremental update and matches an independent cold rebuild.
     let old_d = pool.point(&d).1.unwrap();
     let old_e = pool.point(&e).1.unwrap();
     let mut next_e_acc = old_e.accepted().unwrap().clone();
@@ -825,13 +974,19 @@ fn descendant_closed_eviction_preserves_warm_unproposed_ranks() {
     {
         let state = pool.state_read();
         assert!(
-            !state
+            state
                 .unproposed_ranks
                 .is_current(state.rank_generation, limit),
-            "confirming parent D with surviving child E must invalidate unproposed_ranks"
+            "confirming parent D with sole leaf child E must keep unproposed_ranks warm"
         );
     }
     let detail_e_after = pool.ranked_detail(&e, limit).unwrap();
     assert_eq!(detail_e_after.pending_count, 2);
     assert_eq!(detail_e_after.rank_in_pending, 1);
+    {
+        let mut state = pool.state_write();
+        state.unproposed_ranks = super::super::ranks::RankedPriorities::invalid();
+    }
+    assert_eq!(pool.ranked_detail(&e, limit).unwrap(), detail_e_after);
+    assert_eq!(pool.ranked_detail(&a, limit).unwrap().rank_in_pending, 2);
 }

@@ -84,7 +84,8 @@ It owns candidate queues, package selection, retirement and repricing under the
 remaining block limits. [Graph](../src/authority/packing/graph.rs) checks the
 whole causal graph before computing bounded ancestor totals; causal ordering and
 conditional read-before-spend edges belong to
-[ordering](../src/authority/packing/ordering.rs) (`CausalOrder` and `read_before_spend`).
+[ordering](../src/authority/packing/ordering.rs) (`CausalOrder`, `conditional_edges`,
+`replay_order`, and `order_selected_with_indices`).
 The independent DAG and retirement oracles check these mechanics without
 reproducing their caches.
 
@@ -210,16 +211,18 @@ and 16 seeds of 512 [legal state operations](../src/tests/authority/state_sequen
 Extended runs are ignored by default. From the repository root:
 
 ```sh
-RUST_BACKTRACE=1 cargo nextest run --locked -p ckb-tx-pool --lib \
+RUST_BACKTRACE=1 cargo nextest run --release --locked -p ckb-tx-pool --lib \
   --test-threads 1 --run-ignored only --success-output final \
   -E 'test(extended_mixed_load_stability)'
 
-cargo nextest run --locked -p ckb-tx-pool --lib \
+cargo nextest run --release --locked -p ckb-tx-pool --lib \
   --test-threads 1 --run-ignored only --success-output final \
   -E 'test(extended_state_sequences)'
 ```
 
-The extended mixed workload runs 4,096 rounds in one service generation. Each
+The extended mixed workload runs 4,096 rounds in release builds (128 rounds in
+debug builds such as `make test` unless overridden by `TX_POOL_STABILITY_ROUNDS`)
+in one service generation. Each
 round combines remote pressure, replacement, dependency wakeup, attach/detach,
 recovery, same-peer retry and clear. It checks exact callback/relay outcomes,
 owned-allocation release and empty owner/index/queue/account/active/outbox

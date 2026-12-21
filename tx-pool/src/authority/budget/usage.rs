@@ -26,46 +26,70 @@ pub(in crate::authority) struct AccountUsage {
     pub(in crate::authority) peers: HashMap<PeerIndex, Amount>,
 }
 
+#[derive(Clone, Copy)]
+enum DeltaKind {
+    Released,
+    Acquired,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AccountDelta {
+    released: Amount,
+    acquired: Amount,
+}
+
+impl AccountDelta {
+    fn single(amount: Amount, kind: DeltaKind) -> Self {
+        match kind {
+            DeltaKind::Released => Self {
+                released: amount,
+                acquired: Amount::default(),
+            },
+            DeltaKind::Acquired => Self {
+                released: Amount::default(),
+                acquired: amount,
+            },
+        }
+    }
+
+    fn add(&mut self, amount: Amount, kind: DeltaKind) -> Result<(), Error> {
+        let target = match kind {
+            DeltaKind::Released => &mut self.released,
+            DeltaKind::Acquired => &mut self.acquired,
+        };
+        *target = target
+            .checked_add(amount)
+            .ok_or(Error::Full("quota arithmetic".into()))?;
+        Ok(())
+    }
+
+    fn is_nonzero(self) -> bool {
+        self.released != Amount::default() || self.acquired != Amount::default()
+    }
+}
+
 enum PeerDeltas {
     None,
-    One(PeerIndex, Amount, Amount),
-    Many(FastHashMap<PeerIndex, (Amount, Amount)>),
+    One(PeerIndex, AccountDelta),
+    Many(FastHashMap<PeerIndex, AccountDelta>),
 }
 
 impl PeerDeltas {
-    fn add(&mut self, peer: PeerIndex, amount: Amount, is_after: bool) -> Result<(), Error> {
-        let initial = if is_after {
-            (Amount::default(), amount)
-        } else {
-            (amount, Amount::default())
-        };
+    fn add(&mut self, peer: PeerIndex, amount: Amount, kind: DeltaKind) -> Result<(), Error> {
         match self {
             Self::None => {
-                *self = Self::One(peer, initial.0, initial.1);
+                *self = Self::One(peer, AccountDelta::single(amount, kind));
                 Ok(())
             }
-            Self::One(first, old, new) if *first == peer => {
-                let target = if is_after { new } else { old };
-                *target = target
-                    .checked_add(amount)
-                    .ok_or(Error::Full("quota arithmetic".into()))?;
-                Ok(())
-            }
-            Self::One(first, old, new) => {
+            Self::One(first, delta) if *first == peer => delta.add(amount, kind),
+            Self::One(first, first_delta) => {
                 let mut map = fast_hash_map(4);
-                map.insert(*first, (*old, *new));
-                map.insert(peer, initial);
+                map.insert(*first, *first_delta);
+                map.insert(peer, AccountDelta::single(amount, kind));
                 *self = Self::Many(map);
                 Ok(())
             }
-            Self::Many(map) => {
-                let (old, new) = map.entry(peer).or_default();
-                let target = if is_after { new } else { old };
-                *target = target
-                    .checked_add(amount)
-                    .ok_or(Error::Full("quota arithmetic".into()))?;
-                Ok(())
-            }
+            Self::Many(map) => map.entry(peer).or_default().add(amount, kind),
         }
     }
 }
@@ -76,9 +100,8 @@ enum PeerTransitions {
     Many(Vec<(PeerIndex, Amount)>),
 }
 
-/// Verified net account balances produced once during preflight and applied
-/// infallibly during commit, eliminating duplicate per-edit accounting and
-/// pre/post capacity snapshots.
+/// Verified net account balances produced during preflight and applied
+/// infallibly during commit.
 pub(in crate::authority) struct UsageTransition {
     next_fixed: [Amount; 4],
     peers: PeerTransitions,
@@ -124,14 +147,13 @@ impl AccountUsage {
     fn project_account(
         current: Amount,
         account: Account,
-        old: Amount,
-        new: Amount,
+        delta: AccountDelta,
         limits: &Limits,
     ) -> Result<(Amount, bool), Error> {
         let next = current
-            .checked_sub(old)
+            .checked_sub(delta.released)
             .ok_or(Error::Fault("quota counter"))?
-            .checked_add(new)
+            .checked_add(delta.acquired)
             .filter(|amount| amount.fits(limits.for_account(account)))
             .ok_or_else(|| Error::Full(account.full_reason()))?;
         Ok((next, current.positive_difference(next) != Amount::default()))
@@ -156,24 +178,17 @@ impl AccountUsage {
             Account::History,
         ];
         let mut next_fixed = [self.accepted, self.pipeline, self.remote, self.history];
-        let mut fixed = [(Amount::default(), Amount::default()); 4];
+        let mut fixed = [AccountDelta::default(); 4];
         let mut peer_deltas = PeerDeltas::None;
-        let mut accumulate = |entry: &Entry, is_after: bool| -> Result<(), Error> {
+        let mut accumulate = |entry: &Entry, kind: DeltaKind| -> Result<(), Error> {
             for (account, amount) in owner_accounts(entry).into_iter().flatten() {
-                let slot = match account {
-                    Account::Accepted => &mut fixed[0],
-                    Account::Pipeline => &mut fixed[1],
-                    Account::Remote => &mut fixed[2],
-                    Account::History => &mut fixed[3],
-                    Account::Peer(peer) => {
-                        peer_deltas.add(peer, amount, is_after)?;
-                        continue;
-                    }
-                };
-                let target = if is_after { &mut slot.1 } else { &mut slot.0 };
-                *target = target
-                    .checked_add(amount)
-                    .ok_or(Error::Full("quota arithmetic".into()))?;
+                match account {
+                    Account::Accepted => fixed[0].add(amount, kind)?,
+                    Account::Pipeline => fixed[1].add(amount, kind)?,
+                    Account::Remote => fixed[2].add(amount, kind)?,
+                    Account::History => fixed[3].add(amount, kind)?,
+                    Account::Peer(peer) => peer_deltas.add(peer, amount, kind)?,
+                }
             }
             Ok(())
         };
@@ -182,29 +197,29 @@ impl AccountUsage {
                 continue;
             }
             if let Some(before) = edit.before.as_deref() {
-                accumulate(before, false)?;
+                accumulate(before, DeltaKind::Released)?;
             }
             if let Some(after) = edit.after.as_deref() {
-                accumulate(after, true)?;
+                accumulate(after, DeltaKind::Acquired)?;
             }
         }
         let mut returned_capacity = false;
-        for (slot, (account, (old, new))) in next_fixed
+        for (slot, (account, delta)) in next_fixed
             .iter_mut()
             .zip(FIXED_ACCOUNTS.into_iter().zip(fixed))
         {
-            if old != Amount::default() || new != Amount::default() {
-                let (next, returned) = Self::project_account(*slot, account, old, new, limits)?;
+            if delta.is_nonzero() {
+                let (next, returned) = Self::project_account(*slot, account, delta, limits)?;
                 *slot = next;
                 returned_capacity |= returned;
             }
         }
         let peers = match peer_deltas {
             PeerDeltas::None => PeerTransitions::None,
-            PeerDeltas::One(peer, old, new) => {
+            PeerDeltas::One(peer, delta) => {
                 let current = self.get(Account::Peer(peer));
                 let (next, returned) =
-                    Self::project_account(current, Account::Peer(peer), old, new, limits)?;
+                    Self::project_account(current, Account::Peer(peer), delta, limits)?;
                 returned_capacity |= returned;
                 if next == current {
                     PeerTransitions::None
@@ -214,10 +229,10 @@ impl AccountUsage {
             }
             PeerDeltas::Many(map) => {
                 let mut transitions = Vec::with_capacity(map.len());
-                for (peer, (old, new)) in map {
+                for (peer, delta) in map {
                     let current = self.get(Account::Peer(peer));
                     let (next, returned) =
-                        Self::project_account(current, Account::Peer(peer), old, new, limits)?;
+                        Self::project_account(current, Account::Peer(peer), delta, limits)?;
                     returned_capacity |= returned;
                     if next != current {
                         transitions.push((peer, next));

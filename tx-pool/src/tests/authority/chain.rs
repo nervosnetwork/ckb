@@ -2375,7 +2375,7 @@ fn isolated_leaf_confirmation_preserves_surviving_dag_proposal_callbacks() {
     let store = store();
     // Surviving 3-tx DAG: p -> c1 -> c2 (initially Pending, then p is proposed).
     let p_tx = output_tx(47_100);
-    let p = accept(&store, p_tx.clone(), 1_000, 10, Status::Pending);
+    let p = accept(&store, p_tx, 1_000, 10, Status::Pending);
     let c1 = accept(
         &store,
         spend(47_101, &[OutPoint::new(p.clone(), 0)], &[]),

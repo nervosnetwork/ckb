@@ -144,13 +144,14 @@ pub(super) fn replay_order(
     }
     let active = vec![true; len];
     if edges.is_empty()
-        && let Some((children, _)) = dag
+        && let Some((children, indegree)) = dag
     {
-        // Pure causal DAG: one arrival-priority Kahn pass both validates
-        // acyclicity and produces the final replay order.
-        let result = topological_active_order(&active, children, |index| {
-            Reverse(candidates[index].arrival)
-        })?;
+        // Pure causal DAG: one arrival-priority Kahn pass validates acyclicity
+        // using precomputed parent counts and produces the final replay order.
+        let result =
+            TopologicalOrder::from_indegree(&active, children, None, indegree, len, |index| {
+                Reverse(candidates[index].arrival)
+            })?;
         if !result.complete {
             return Err(PackingError::CausalCycle);
         }
@@ -160,34 +161,43 @@ pub(super) fn replay_order(
             .map(|index| candidates[index].owner.transaction.as_ref().clone())
             .collect());
     }
-    // Conditional edges present: validate causal acyclicity up front and keep
-    // causal topological order as fallback if conditional edges form a cycle.
-    let causal_fallback = match dag {
-        Some((children, indegree)) => {
-            let topological = Graph::check_acyclic(children, indegree)?;
-            for (parent, next) in children.iter().enumerate() {
-                edges.extend(next.iter().map(|child| (parent, *child)));
-            }
-            Some(topological)
-        }
-        None => None,
-    };
+    // Conditional edges present: build compact adjacency only for conditional
+    // edges and compose it directly with the existing causal `Links` and
+    // indegrees. An acyclic merged pass proves the causal subgraph acyclic;
+    // only cyclic merges validate causal acyclicity for fallback ordering.
     edges.sort_unstable();
     edges.dedup();
-    let execution = Links::from_edges(len, &edges)?;
-    let result = topological_active_order(&active, &execution, |index| {
-        Reverse(candidates[index].arrival)
-    })?;
+    let conditional = Links::from_edges(len, &edges)?;
+    let result = if let Some((children, indegree)) = &dag {
+        let mut combined_indegree = indegree.clone();
+        for &(_, to) in &edges {
+            let degree = &mut combined_indegree[to];
+            *degree = degree.checked_add(1).ok_or(PackingError::Arithmetic)?;
+        }
+        TopologicalOrder::from_indegree(
+            &active,
+            children,
+            Some(&conditional),
+            combined_indegree,
+            len,
+            |index| Reverse(candidates[index].arrival),
+        )?
+    } else {
+        TopologicalOrder::from_active(&active, &conditional, |index| {
+            Reverse(candidates[index].arrival)
+        })?
+    };
     let mut ordered = result.ordered;
     if !result.complete {
         let mut remaining = active;
         for &index in &ordered {
             remaining[index] = false;
         }
-        // A conditional cycle has no complete read-before-spend order. Retain
-        // those bodies in causal order for fresh admission instead of applying
-        // the block selector's eviction policy to the persistence snapshot.
-        if let Some(topological) = causal_fallback {
+        // A conditional cycle has no complete read-before-spend order. Validate
+        // causal acyclicity now and retain unresolved bodies in causal order for
+        // fresh admission instead of applying block-selection eviction.
+        if let Some((children, indegree)) = dag {
+            let topological = Graph::check_acyclic(children, indegree)?;
             ordered.extend(topological.into_iter().filter(|index| remaining[*index]));
         } else {
             ordered.extend((0..len).filter(|index| remaining[*index]));
@@ -201,9 +211,9 @@ pub(super) fn replay_order(
 
 impl Selection<'_> {
     /// Rank `Proposed` candidates whose entire causal ancestor closure is
-    /// `Proposed`. Because `graph` is already a validated DAG, non-`Proposed`
-    /// parents simply never enter `ready` and keep every descendant's indegree
-    /// positive, eliminating separate eligibility propagation and unranked queues.
+    /// `Proposed`. Because `graph` is an acyclic causal DAG, non-`Proposed`
+    /// parents never enter `ready` and keep every descendant's indegree
+    /// positive.
     #[expect(
         clippy::indexing_slicing,
         reason = "Graph and candidate slices share checked indices."
@@ -293,30 +303,33 @@ impl Selection<'_> {
         if !edges.iter().any(|&(reader, spender)| reader > spender) {
             return Ok(project(selected));
         }
-        let dag_with_parents = self.dag().filter(|dag| !dag.parents.is_empty());
-        let local_pos = dag_with_parents.map(|dag| -> Result<_, PackingError> {
-            let mut map = fast_hash_map(count);
+        // Deduplicate conditional edges first so projected causal edges form a
+        // contiguous suffix reusable for lazy `causal_children` construction if
+        // cycle breaking is needed, allowing `local_pos` to drop immediately.
+        edges.sort_unstable();
+        edges.dedup();
+        let causal_start = edges.len();
+        if let Some(dag) = self.dag().filter(|dag| !dag.parents.is_empty()) {
+            let mut local_pos = fast_hash_map(count);
             for (pos, &index) in selected.iter().enumerate() {
-                map.insert(index, pos);
+                local_pos.insert(index, pos);
             }
             for (pos, &index) in selected.iter().enumerate() {
                 for &parent in &dag.parents[index] {
-                    let parent_pos = *map.get(&parent).ok_or(PackingError::Projection)?;
+                    let parent_pos = *local_pos.get(&parent).ok_or(PackingError::Projection)?;
                     edges.push((parent_pos, pos));
                 }
             }
-            Ok(map)
-        });
-        let local_pos = local_pos.transpose()?;
-        edges.sort_unstable();
-        edges.dedup();
+        }
         let graph = Links::from_edges(count, &edges)?;
+        let causal_edges = &edges[causal_start..];
         let mut active = vec![true; count];
+        let mut reversed_graph: Option<Links> = None;
         let mut causal_children: Option<Links> = None;
         // Up to `MAX_CONDITIONAL_CYCLE_ROUNDS` single-drop passes, plus 1 bulk
         // root-retaining fallback pass and 1 final acyclic verification pass.
         for round in 1..=MAX_CONDITIONAL_CYCLE_ROUNDS + 2 {
-            let ordered = topological_active_order(&active, &graph, Reverse)?;
+            let ordered = TopologicalOrder::from_active(&active, &graph, Reverse)?;
             if ordered.complete {
                 let indices: Vec<usize> = ordered
                     .ordered
@@ -325,27 +338,18 @@ impl Selection<'_> {
                     .collect();
                 return Ok(project(indices));
             }
-            let roots = strongly_connected_drop_roots(&active, &graph, round)?;
-            if let (Some(dag), Some(pos_map)) = (dag_with_parents, &local_pos) {
-                let children = match &causal_children {
-                    Some(children) => children,
-                    None => {
-                        let mut causal_edges = Vec::new();
-                        for (pos, &index) in selected.iter().enumerate() {
-                            for &parent in &dag.parents[index] {
-                                let parent_pos =
-                                    *pos_map.get(&parent).ok_or(PackingError::Projection)?;
-                                causal_edges.push((parent_pos, pos));
-                            }
-                        }
-                        causal_children.insert(Links::from_edges(count, &causal_edges)?)
-                    }
-                };
-                drop_package_descendants(&mut active, roots, children)?;
-            } else {
+            let parents = reversed_graph.get_or_insert_with(|| graph.reversed());
+            let roots = strongly_connected_drop_roots(&active, &graph, parents, round)?;
+            if causal_edges.is_empty() {
                 for root in roots {
                     active[root] = false;
                 }
+            } else {
+                let children = match &causal_children {
+                    Some(children) => children,
+                    None => causal_children.insert(Links::from_edges(count, causal_edges)?),
+                };
+                drop_package_descendants(&mut active, roots, children)?;
             }
         }
         Err(PackingError::Projection)
@@ -361,56 +365,78 @@ struct TopologicalOrder {
 /// returned order incomplete (`complete == false`).
 #[expect(
     clippy::indexing_slicing,
-    reason = "Links validates every endpoint; the activity mask is checked against its node count before traversal."
+    reason = "Links validates every endpoint; active and indegree lengths are checked against children.len() before traversal."
 )]
-fn topological_active_order<K: Ord>(
-    active: &[bool],
-    children: &Links,
-    priority: impl Fn(usize) -> K,
-) -> Result<TopologicalOrder, PackingError> {
-    if active.len() != children.len() {
-        return Err(PackingError::Projection);
-    }
-    let mut remaining = active.iter().filter(|is_active| **is_active).count();
-    let mut ordered = Vec::with_capacity(remaining);
-    let mut indegree = vec![0usize; active.len()];
-    for (parent, next) in children.iter().enumerate() {
-        if !active[parent] {
-            continue;
+impl TopologicalOrder {
+    fn from_active<K: Ord>(
+        active: &[bool],
+        children: &Links,
+        priority: impl Fn(usize) -> K,
+    ) -> Result<Self, PackingError> {
+        if active.len() != children.len() {
+            return Err(PackingError::Projection);
         }
-        for &child in next {
-            if !active[child] {
+        let remaining = active.iter().filter(|is_active| **is_active).count();
+        let mut indegree = vec![0usize; active.len()];
+        for (parent, next) in children.iter().enumerate() {
+            if !active[parent] {
                 continue;
             }
-            let degree = &mut indegree[child];
-            *degree = degree.checked_add(1).ok_or(PackingError::Arithmetic)?;
-        }
-    }
-    let mut ready = Vec::new();
-    for (index, is_active) in active.iter().copied().enumerate() {
-        if is_active && indegree[index] == 0 {
-            ready.push((priority(index), Reverse(index)));
-        }
-    }
-    let mut ready = BinaryHeap::from(ready);
-    while let Some((_, Reverse(index))) = ready.pop() {
-        remaining = remaining.checked_sub(1).ok_or(PackingError::Projection)?;
-        ordered.push(index);
-        for &child in &children[index] {
-            if !active[child] {
-                continue;
-            }
-            let degree = &mut indegree[child];
-            *degree = degree.checked_sub(1).ok_or(PackingError::Projection)?;
-            if *degree == 0 {
-                ready.push((priority(child), Reverse(child)));
+            for &child in next {
+                if !active[child] {
+                    continue;
+                }
+                let degree = &mut indegree[child];
+                *degree = degree.checked_add(1).ok_or(PackingError::Arithmetic)?;
             }
         }
+        Self::from_indegree(active, children, None, indegree, remaining, priority)
     }
-    Ok(TopologicalOrder {
-        ordered,
-        complete: remaining == 0,
-    })
+
+    fn from_indegree<K: Ord>(
+        active: &[bool],
+        children: &Links,
+        extra: Option<&Links>,
+        mut indegree: Vec<usize>,
+        mut remaining: usize,
+        priority: impl Fn(usize) -> K,
+    ) -> Result<Self, PackingError> {
+        if active.len() != children.len()
+            || indegree.len() != children.len()
+            || extra.is_some_and(|other| other.len() != children.len())
+        {
+            return Err(PackingError::Projection);
+        }
+        let mut ordered = Vec::with_capacity(remaining);
+        let mut ready = Vec::new();
+        for (index, is_active) in active.iter().copied().enumerate() {
+            if is_active && indegree[index] == 0 {
+                ready.push((priority(index), Reverse(index)));
+            }
+        }
+        let mut ready = BinaryHeap::from(ready);
+        while let Some((_, Reverse(index))) = ready.pop() {
+            remaining = remaining.checked_sub(1).ok_or(PackingError::Projection)?;
+            ordered.push(index);
+            let outgoing = children[index]
+                .iter()
+                .chain(extra.map_or(&[][..], |other| &other[index]).iter());
+            for &child in outgoing {
+                if !active[child] {
+                    continue;
+                }
+                let degree = &mut indegree[child];
+                *degree = degree.checked_sub(1).ok_or(PackingError::Projection)?;
+                if *degree == 0 {
+                    ready.push((priority(child), Reverse(child)));
+                }
+            }
+        }
+        Ok(Self {
+            ordered,
+            complete: remaining == 0,
+        })
+    }
 }
 
 /// Iterative Kosaraju traversal extracting cycle drop roots directly without
@@ -428,9 +454,10 @@ fn topological_active_order<K: Ord>(
 fn strongly_connected_drop_roots(
     active: &[bool],
     children: &Links,
+    parents: &Links,
     round: usize,
 ) -> Result<Vec<usize>, PackingError> {
-    if active.len() != children.len() {
+    if active.len() != children.len() || active.len() != parents.len() {
         return Err(PackingError::Projection);
     }
     let mut visited = vec![false; active.len()];
@@ -456,7 +483,6 @@ fn strongly_connected_drop_roots(
         }
     }
 
-    let parents = children.reversed(active)?;
     let keep_root_only = round > MAX_CONDITIONAL_CYCLE_ROUNDS;
 
     visited.fill(false);
@@ -480,11 +506,14 @@ fn strongly_connected_drop_roots(
             if keep_root_only {
                 component.push(index);
             }
-            for parent in parents[index].iter().rev() {
-                let seen = &mut visited[*parent];
+            for &parent in parents[index].iter().rev() {
+                if !active[parent] {
+                    continue;
+                }
+                let seen = &mut visited[parent];
                 if !*seen {
                     *seen = true;
-                    stack.push(*parent);
+                    stack.push(parent);
                 }
             }
         }

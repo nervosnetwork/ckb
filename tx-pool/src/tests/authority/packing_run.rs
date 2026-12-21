@@ -254,3 +254,73 @@ fn residual_aggregate_guard_matches_reference_packing_across_five_node_dags() {
         }
     }
 }
+
+#[test]
+fn dense_complete_dag_bounds_traversal_stack_and_matches_oracle() {
+    const N: usize = 64;
+    let parents: Vec<Vec<usize>> = (0..N).map(|index| (0..index).collect()).collect();
+    // Monotonically descending fee rates select nodes one by one from root 0
+    // upward, triggering `reprice_descendants` across all remaining edges.
+    let forward_owners = fixture(&parents, |index, size| {
+        ((N - index) as u64 * size as u64 * 100, 10, index as u64)
+    });
+    // Reversing candidate storage order puts the root at index N-1 and sink at
+    // index 0. Under pop-time deduplication, `reprice_descendants` on this
+    // reversed 64-node complete DAG peaks at 1,954 stack items; push-time
+    // deduplication keeps `peak_stack < N` (63).
+    let mut reversed_owners = forward_owners.clone();
+    reversed_owners.reverse();
+
+    let snapshot = crate::test_support::genesis_snapshot();
+    let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
+
+    for (label, owners, deepest_idx, expected_order) in [
+        ("forward", forward_owners, N - 1, (0..N).collect::<Vec<_>>()),
+        (
+            "reversed",
+            reversed_owners,
+            0,
+            (0..N).rev().collect::<Vec<_>>(),
+        ),
+    ] {
+        let selection = Selection::new(&owners, &snapshot, N).unwrap();
+        let dag = selection.dag().unwrap();
+        let order = selection.causal_order(dag).unwrap();
+
+        let mut collect_run = PackingRun::new(&selection, &order, limits)
+            .unwrap()
+            .unwrap();
+        let full = collect_run
+            .collect_package(deepest_idx, limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.entries, N, "{label}");
+        assert_eq!(collect_run.package, expected_order, "{label}");
+        assert!(
+            collect_run.traversal.peak_stack < N,
+            "{label} collect_package peak stack must be < {N}, got {}",
+            collect_run.traversal.peak_stack
+        );
+
+        let mut run = PackingRun::new(&selection, &order, limits)
+            .unwrap()
+            .unwrap();
+        let mut selected = Vec::with_capacity(N);
+        while let Some((index, aggregate)) = run.next_candidate().unwrap() {
+            let actual = run.collect_package(index, limits).unwrap().unwrap();
+            assert_eq!(actual, aggregate, "{label}");
+            for position in (0..run.package.len()).rev() {
+                run.finish_candidate(run.package[position], CandidatePackingState::Selected)
+                    .unwrap();
+            }
+            selected.extend_from_slice(&run.package);
+            run.reprice_descendants().unwrap();
+        }
+        assert_eq!(selected, expected_order, "{label}");
+        assert!(
+            run.traversal.peak_stack < N,
+            "{label} reprice_descendants peak stack must be < {N} (pop-time hits 1,954 on reversed), got {}",
+            run.traversal.peak_stack
+        );
+    }
+}
