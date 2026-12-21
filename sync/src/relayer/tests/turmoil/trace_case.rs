@@ -521,21 +521,8 @@ fn observe(input: &Case) -> Observation {
                     ..
                 } = input
                 {
-                    let switches: Vec<_> = milestones
-                        .iter()
-                        .filter(|line| line.contains(" replaced="))
-                        .collect();
-                    assert_eq!(switches.len(), 2);
-                    for (phase, line) in switches.iter().enumerate() {
-                        let round = phase * RECOVERY_ROUNDS + 2;
-                        assert!(line.starts_with(&format!("verified round={round} ")));
-                        assert!(line.contains("synced=3 delivered=[0, 1, 2]"));
-                        let duration = line
-                            .split_whitespace()
-                            .find_map(|f| f.strip_prefix("partition_secs="))
-                            .map_or(0, |secs| secs.parse::<u64>().unwrap());
-                        assert_eq!(duration, partition_secs[phase]);
-                    }
+                    milestones::check_forks(&milestones, RECOVERY_ROUNDS, *partition_secs)
+                        .unwrap_or_else(|err| panic!("{err}"));
                 }
             }
         }

@@ -1222,14 +1222,19 @@ edges and verified outcomes, including inflight cleanup, transaction queue
 drain, block request ownership, delivery order and peer replacement.
 Counts refer to completed checkpoints. Interrupted partial rounds are
 excluded from the block delivery counts.
-The report checks that each recording matches its input in `case.json`.
-It checks block order against the journal and uses the replay worker's
-round, restart and completion checks before counting verified rounds.
+The report checks each recording against `case.json` and verifies the
+journal seed and block order. It shares the replay worker's checks for
+rounds, restarts, fork switches, partition durations and completion.
+A fork with no partition duration counts as `fork`. Rebuilding a report
+from older coverage files corrects the previous `partitioned-fork` label
+for these rounds.
 New campaigns record the planned step count in `campaign.json` before
 launching workers. Missing numbered steps and missing final checks appear
 in `incomplete` and prevent trend comparisons. Steps outside the planned
 range, mismatched recordings and incomplete journals fail the report
-command. For older campaigns the
+command. Keep independent campaigns in sibling directories. A case nested
+under a planned step or backup directory would double-count coverage, so
+the report rejects it. For older campaigns without a manifest, the
 report can detect gaps up to the last observed step, but cannot infer
 missing trailing steps. Rebuild older reports before comparing them.
 Failure groups share a scenario and diagnostic signature. They can include

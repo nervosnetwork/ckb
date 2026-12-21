@@ -256,7 +256,9 @@ mod tests {
         let log = donor["expected"].as_str().unwrap();
         let (before, restart) = log.split_once("round=4 ").unwrap();
         let (_, after) = restart.split_once("reopened ").unwrap();
-        donor["expected"] = json!(format!("{before}reopened {after}"));
+        let log = format!("{before}reopened {after}");
+        let fork = regex::Regex::new(r" replaced=[^\n]+ pool=")?;
+        donor["expected"] = json!(fork.replace_all(&log, " pool="));
         let mut expected = initial(7, false, None)?;
         for i in 0..8 {
             donor["case"]["schedule"]["rounds"][i]["delay_ms"] = json!(i);

@@ -59,6 +59,19 @@ pub(super) fn transitions(saved: &Value) -> Result<Vec<String>> {
         _ => anyhow::bail!("unexpected campaign scenario"),
     };
     let pairs = milestones::verified_rounds(&lines, 4, interrupted).map_err(anyhow::Error::msg)?;
+    let durations: [u64; 2] = saved["case"]
+        .get("partition_secs")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    if interrupted && saved["case"]["fork"] == true {
+        milestones::check_forks(&lines, 4, durations).map_err(anyhow::Error::msg)?;
+    } else {
+        ensure!(
+            durations == [0, 0] && !lines.iter().any(|line| line.contains(" replaced=")),
+            "unexpected partition or fork"
+        );
+    }
     for (index, (start, line)) in pairs.into_iter().enumerate() {
         if index == 4 {
             previous = "restart".into();
@@ -89,7 +102,7 @@ pub(super) fn transitions(saved: &Value) -> Result<Vec<String>> {
         };
         let chain = if !line.contains(" replaced=") {
             "extend"
-        } else if line.contains(" partition_secs=0 ") {
+        } else if durations[index / 4] == 0 {
             "fork"
         } else {
             "partitioned-fork"
@@ -159,6 +172,13 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
     for folder in cases {
         let relative = folder.strip_prefix(root)?;
         let parent = relative.parent().unwrap_or(Path::new(""));
+        // A manifest owns its whole subtree. Only sibling legacy campaigns
+        // can infer their step count from the directory names.
+        ensure!(
+            !parent.ancestors().skip(1).any(|p| plans.contains_key(p)),
+            "nested case inside a planned campaign: {}",
+            relative.display()
+        );
         let planned = plans.get(parent);
         let input = read(folder.join("case.json"))?;
         if let Some(name) = relative.file_name().and_then(|n| n.to_str())
@@ -234,6 +254,12 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
                 add("tx pool: duplicate rejected", 1);
             }
             Some("late-backup") => {
+                let seed = saved["case"]["seed"].as_u64().context("missing seed")?;
+                ensure!(
+                    journal.lines().next() == Some(format!("seed={seed} late-backup").as_str()),
+                    "wrong late-backup journal seed in {}",
+                    file.display()
+                );
                 let empty = journal
                     .split_once("stalled tip=0 empty=")
                     .and_then(|(_, s)| s.split_whitespace().next())
@@ -250,9 +276,17 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
                     .as_array()
                     .context("missing rounds")?;
                 let verified = transitions(&saved)?;
+                let recorded: Vec<String> = serde_json::from_value(
+                    read(folder.join("coverage.json"))?["transitions"].take(),
+                )?;
+                // Older reports labeled zero-duration forks as partitioned.
+                // Accept that exact legacy sequence, but count the corrected edges.
                 ensure!(
                     rounds.len() == verified.len()
-                        && read(folder.join("coverage.json"))?["transitions"] == json!(verified),
+                        && (recorded == verified
+                            || recorded.iter().cloned().eq(verified
+                                .iter()
+                                .map(|edge| edge.replace("/fork", "/partitioned-fork")))),
                     "coverage mismatch in {}",
                     file.display()
                 );
@@ -398,6 +432,43 @@ mod tests {
                 .to_string()
                 .contains("exceeds planned count")
         );
+        let backup = root.join("backup");
+        std::fs::create_dir(&backup)?;
+        std::fs::rename(root.join("001"), backup.join("000"))?;
+        assert!(summarize(tmp.path()).is_err());
+        std::fs::rename(&backup, tmp.path().join("legacy"))?;
+        assert_eq!(summarize(tmp.path())?["recordings"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn check_partition_duration_on_both_sides_of_restart() -> Result<()> {
+        let mut saved: Value = serde_json::from_str(include_str!(
+            "../../../sync/src/relayer/tests/fixtures/traces/partition-before-restart.json"
+        ))?;
+        let journal = saved["expected"].as_str().unwrap().to_owned();
+        saved["expected"] = json!(journal.replace("partition_secs=900", "partition_secs=600"));
+        assert!(transitions(&saved).is_err());
+        saved["expected"] = json!(journal);
+        saved["case"]["partition_secs"][1] = json!(120);
+        assert!(transitions(&saved).is_err());
+        saved["case"]["partition_secs"][1] = json!(0);
+        let edges = transitions(&saved)?;
+        assert!(edges[2].ends_with("/partitioned-fork"));
+        assert!(edges[6].ends_with("/fork"));
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        write(dir.join("case.json"), &saved["case"])?;
+        write(dir.join("recording.json"), &saved)?;
+        let mut legacy = edges.clone();
+        for edge in &mut legacy[6..] {
+            *edge = edge.replace("/fork", "/partitioned-fork");
+        }
+        write(dir.join("coverage.json"), &json!({"transitions":legacy}))?;
+        assert_eq!(summarize(dir)?["edges"][&edges[6]], 1);
+        legacy.pop();
+        write(dir.join("coverage.json"), &json!({"transitions":legacy}))?;
+        assert!(summarize(dir).is_err());
         Ok(())
     }
 
@@ -525,13 +596,21 @@ mod tests {
         );
         write(&path, &saved)?;
         assert!(summarize(dir).is_err());
-        let backup = json!({"case":{"scenario":"late-backup","seed":7},"expected":"stalled tip=0 empty=69 elapsed=2000s\nrecovered tip=3"});
+        let mut backup = json!({"case":{"scenario":"late-backup","seed":7},"expected":"seed=7 late-backup\nstalled tip=0 empty=69 elapsed=2000s\nrecovered tip=3"});
         write(dir.join("case.json"), &backup["case"])?;
         write(&path, &backup)?;
         assert_eq!(
             summarize(dir)?["verified"]["GetHeaders: empty reply followed by retry"],
             69
         );
+        backup["expected"] = json!(
+            backup["expected"]
+                .as_str()
+                .unwrap()
+                .replace("seed=7", "seed=99")
+        );
+        write(&path, &backup)?;
+        assert!(summarize(dir).is_err());
         Ok(())
     }
 

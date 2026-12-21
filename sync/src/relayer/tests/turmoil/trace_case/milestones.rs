@@ -55,3 +55,33 @@ pub fn verified_rounds<'a>(
     }
     Ok(pairs)
 }
+
+// Each interrupted fork scenario switches chains in round two of both stages.
+// The worker omits the duration when a fork has no network partition.
+pub fn check_forks(lines: &[&str], rounds: usize, durations: [u64; 2]) -> Result<(), String> {
+    let mut switches = lines.iter().filter(|line| line.contains(" replaced="));
+    for (phase, expected) in durations.into_iter().enumerate() {
+        let round = phase * rounds + 2;
+        let line = switches.next().ok_or("missing fork checkpoint")?;
+        if !line.starts_with(&format!("verified round={round} "))
+            || !line.contains("synced=3 delivered=[0, 1, 2]")
+        {
+            return Err(format!("invalid fork checkpoint in round {round}"));
+        }
+        let mut fields = line
+            .split_whitespace()
+            .filter_map(|f| f.strip_prefix("partition_secs="));
+        let actual = fields
+            .next()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|_| "invalid partition duration")?;
+        if fields.next().is_some() || actual != expected {
+            return Err(format!("partition duration mismatch in round {round}"));
+        }
+    }
+    if switches.next().is_some() {
+        return Err("unexpected fork checkpoint".into());
+    }
+    Ok(())
+}
