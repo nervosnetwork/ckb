@@ -3,6 +3,7 @@ mod churn;
 mod growing_forks;
 mod line;
 mod soak;
+mod tools;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -2315,6 +2316,9 @@ fn main() -> Result<()> {
         return verify_mined_recovery(std::path::Path::new(&marker));
     }
     let mut args = std::env::args().skip(1).peekable();
+    if tools::dispatch(args.peek().map(String::as_str))? {
+        return Ok(());
+    }
     if let Some(mode) = args.next_if(|arg| matches!(arg.as_str(), "--soak" | "--soak-mixed")) {
         let rounds = args.next().context("missing soak rounds")?.parse()?;
         let seed = args.next().as_deref().unwrap_or("7").parse()?;

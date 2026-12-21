@@ -1233,7 +1233,10 @@ impl RunnerCase {
                 return;
             }
             let _ = dir.keep();
-            eprintln!("Runner failure: python3 dst/replay.py --runner {:?}", input);
+            eprintln!(
+                "Runner failure: cargo run --locked -p ckb-dst -- replay --runner {:?}",
+                input
+            );
             if let Some(expected) = expected {
                 let observed = observed.expect("inconclusive: no comparable runner failure");
                 panic!("different runner failure: expected {expected:?}, observed {observed:?}");

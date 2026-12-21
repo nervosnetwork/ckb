@@ -10,6 +10,10 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
+regex.workspace = true
+sha2.workspace = true
+walkdir.workspace = true
 axum.workspace = true
 futures.workspace = true
 ckb-app-config.workspace = true

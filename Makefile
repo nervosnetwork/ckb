@@ -63,7 +63,7 @@ test-dst-p2p-soak: ## Check resource growth across fixed and mixed three-node si
 	cargo run -p ckb-dst -- --soak-mixed 32 7
 
 test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
-	python3 dst/check_isolation.py
+	cargo run --locked -p ckb-dst -- check-isolation
 	cargo test -p ckb-dst --bin ckb-dst soak::tests
 	cargo test -p ckb-tx-pool --lib service::tests::
 	cargo test -p ckb-tx-pool --features simulation --lib service::tests::
@@ -84,9 +84,8 @@ test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
 
 test-dst-p2p-replay: ## Replay recorded sessions and the regression corpus
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_REPLAY))
-	python3 dst/test_replay.py
-	python3 dst/test_guided.py
-	python3 dst/test_triage.py
+	cargo test --locked -p ckb-dst --bin ckb-dst tools::
+	cargo test --locked -p ckb-dst --test cli -- --include-ignored --test-threads=1
 
 test-dst-p2p-traces: ## Compare selected events from independent seeded runs
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(addprefix $(DST_SYNC),$(DST_TRACES))

@@ -196,7 +196,7 @@ impl Job {
             let reason = run.reason();
             let path = run.save(self);
             panic!(
-                "session failed: {reason:?}\nReproduce with python3 dst/replay.py '{}' --reproduce\n{}",
+                "session failed: {reason:?}\nReproduce with cargo run --locked -p ckb-dst -- replay '{}' --reproduce\n{}",
                 path.display(),
                 fs::read_to_string(path.with_file_name("stderr.log")).unwrap_or_default()
             );

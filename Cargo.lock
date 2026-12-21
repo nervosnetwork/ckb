@@ -994,15 +994,19 @@ dependencies = [
  "ckb-types",
  "ckb-verification",
  "ckb-verification-traits",
+ "clap",
  "futures",
  "jsonrpc-core",
  "rand 0.8.6",
+ "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.29.0",
  "turmoil",
+ "walkdir",
 ]
 
 [[package]]

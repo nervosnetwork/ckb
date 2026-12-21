@@ -24,9 +24,32 @@ exercise both individual protocol handlers with a simulated context and real
 Tentacle services over Turmoil TCP. The former do not test Tentacle framing or
 backpressure. Seed and selected-trace checks cover the recorded outcomes only.
 
+## Rust CLI
+
+From the workspace root, run `cargo run --locked -p ckb-dst -- --help`.
+The CLI accepts `replay`, `explore`, `sweep`, `report` and `check-isolation`.
+The positional node simulation and soak commands still work.
+
+For repeated runs, build with `cargo build --locked -p ckb-dst` and call
+`target/debug/ckb-dst` directly. The simulation handlers live in test crates.
+Before a campaign, the CLI runs `cargo test --locked --no-run` once to
+resolve the appropriate test executable from Cargo's JSON output. Every
+step in that campaign reuses the executable with fresh worker processes
+and temporary databases. The CLI tests reuse one build per worker type
+through `CKB_DST_SYNC_BIN` and `CKB_DST_RUNNER_BIN`. Leave these unset in
+normal use so Cargo checks that the worker matches the current sources.
+Run `make test-dst-p2p-replay` for the CLI integration tests. They run
+serially in a dedicated test process so they can share the worker builds.
+The default workspace test run skips these expensive end-to-end cases.
+
+Existing session files, schedules, corpus cases and reports remain readable.
+Exploration uses Rust's seeded RNG. The same seed can generate different
+mutations from older campaigns. Keep the recording to replay a particular
+schedule. Keep the Git revision fixed while comparing session recordings.
+
 ## Production isolation
 
-Run `python3 dst/check_isolation.py` to check the default node and the production
+Run `cargo run --locked -p ckb-dst -- check-isolation` to check the default node and the production
 build with `with_sentry,with_dns_seeding`. The check walks normal and build
 dependencies for the host target. It rejects Turmoil, the DST runner and CKB
 simulation features. Development dependencies are intentionally excluded.
@@ -108,9 +131,9 @@ passing run does not guarantee byte-for-byte replay or cover every peer schedule
 From the repository root, choose a new filename and run:
 
 ```sh
-python3 dst/replay.py /tmp/session.json --record failed-send-retry --seed 7
-python3 dst/replay.py /tmp/session.json
-python3 dst/replay.py sync/src/relayer/tests/fixtures/corpus
+cargo run --locked -p ckb-dst -- replay /tmp/session.json --record failed-send-retry --seed 7
+cargo run --locked -p ckb-dst -- replay /tmp/session.json
+cargo run --locked -p ckb-dst -- replay sync/src/relayer/tests/fixtures/corpus
 ```
 
 The Sync/Relay scenarios are `initial-link-hold`,
@@ -161,8 +184,8 @@ backup announcement and a late pool result after disconnect.
 ```sh
 echo '{"scenario":"failover","seed":19,"delay_ms":100,"drop_backup":false}' > failover.json
 echo '{"scenario":"unknown-parents","seed":7,"disconnect":true}' > parents.json
-python3 dst/replay.py --trace failover.json
-python3 dst/replay.py --trace parents.json
+cargo run --locked -p ckb-dst -- replay --trace failover.json
+cargo run --locked -p ckb-dst -- replay --trace parents.json
 ```
 
 Each command compares two fresh workers. The failover case loses the first
@@ -182,9 +205,9 @@ under `CKB_DST_FAILURE_DIR` (default system temporary directory). A watchdog
 timeout retains the journal and stops the run.
 
 ```sh
-python3 dst/replay.py --reproduce-trace path/to/failure.json
-python3 dst/replay.py --minimize-trace reduced.json path/to/failure.json
-python3 dst/replay.py --reproduce-trace reduced.json
+cargo run --locked -p ckb-dst -- replay --reproduce-trace path/to/failure.json
+cargo run --locked -p ckb-dst -- replay --minimize-trace reduced.json path/to/failure.json
+cargo run --locked -p ckb-dst -- replay --reproduce-trace reduced.json
 ```
 
 Reproduction requires both ordered observations, including timestamps.
@@ -208,8 +231,8 @@ requires two matching successful runs and refuses to overwrite a file.
 
 ```sh
 corpus=sync/src/relayer/tests/fixtures/traces
-python3 dst/replay.py --promote-trace "$corpus/recovery.json" reduced.json
-python3 dst/replay.py --trace "$corpus"
+cargo run --locked -p ckb-dst -- replay --promote-trace "$corpus/recovery.json" reduced.json
+cargo run --locked -p ckb-dst -- replay --trace "$corpus"
 ```
 
 Run `make test-dst-p2p-trace-load` to compare eight fresh processes for each
@@ -223,7 +246,7 @@ different sweep. The separate same-process soak checks resource growth.
 
 ```sh
 echo '{"scenario":"continuous","seed":42,"rounds_per_stage":16,"nodes":10}' > continuous.json
-CKB_DST_TRACE_TIMEOUT_SECS=120 python3 dst/replay.py --trace continuous.json
+CKB_DST_TRACE_TIMEOUT_SECS=120 cargo run --locked -p ckb-dst -- replay --trace continuous.json
 ```
 
 The optional `nodes` field accepts 3–10 and defaults to 3 for older inputs.
@@ -259,8 +282,8 @@ original prefix of actions and checking that the failure still matches.
 ### Save a round schedule and checkpoints
 
 ```sh
-python3 dst/replay.py --record-trace saved.json continuous.json
-python3 dst/replay.py --trace saved.json
+cargo run --locked -p ckb-dst -- replay --record-trace saved.json continuous.json
+cargo run --locked -p ckb-dst -- replay --trace saved.json
 ```
 
 Recording accepts a single continuous or interrupted input and writes a
@@ -282,7 +305,7 @@ for transport and restart boundaries.
 
 ```sh
 echo '{"scenario":"interrupted","seed":7}' > interrupted.json
-python3 dst/replay.py --trace interrupted.json
+cargo run --locked -p ckb-dst -- replay --trace interrupted.json
 ```
 
 A three-node worker completes four rounds. It exits without normal teardown
@@ -296,7 +319,7 @@ the six-node variant.
 
 ```sh
 echo '{"scenario":"interrupted","seed":19,"fork":true}' > mixed.json
-python3 dst/replay.py --trace mixed.json
+cargo run --locked -p ckb-dst -- replay --trace mixed.json
 ```
 
 In the third round of each stage the follower accepts a local one-block
@@ -326,8 +349,8 @@ remove their own directories. Direct `cargo run` invocations do not use
 this test supervisor.
 
 ```sh
-python3 dst/replay.py --runner /path/to/runner-XXXXXX
-python3 dst/replay.py --runner /path/to/runner-XXXXXX/runner.json
+cargo run --locked -p ckb-dst -- replay --runner /path/to/runner-XXXXXX
+cargo run --locked -p ckb-dst -- replay --runner /path/to/runner-XXXXXX/runner.json
 ```
 
 Version 1 records the seed, starting height, fault and workload. The
@@ -339,7 +362,7 @@ To check whether the original failure recurs, use the original revision and
 keep the saved directory intact.
 
 ```sh
-python3 dst/replay.py --reproduce-runner /path/to/runner-XXXXXX
+cargo run --locked -p ckb-dst -- replay --reproduce-runner /path/to/runner-XXXXXX
 ```
 
 This command accepts a directory or its `runner.json`. It exits zero only
@@ -353,7 +376,7 @@ order or root cause. Use the session commands below for recorded events.
 
 ### Reduce a mixed fork or churn worker error
 
-Run `python3 dst/replay.py --minimize-runner OUTPUT FAILURE_DIR` with a new
+Run `cargo run --locked -p ckb-dst -- replay --minimize-runner OUTPUT FAILURE_DIR` with a new
 output directory. This requires the `relay` workload, recorded checkpoints
 and a comparable worker error. It first reproduces the original, then searches strict subsets
 in order of increasing fault count. For mixed forks, bits 0 through 2 enable the link holds
@@ -369,7 +392,7 @@ final outage, backup advancement and recovery. For example,
 The reducer keeps the seed, retained peer order, delays and mandatory switches.
 It removes only the disabled fault checkpoints and updates the mask and
 command name. The worker error and all remaining checkpoints must match
-twice. Use `python3 dst/replay.py --reproduce-runner OUTPUT` to check the
+twice. Use `cargo run --locked -p ckb-dst -- replay --reproduce-runner OUTPUT` to check the
 saved result. Timeouts without a worker error, parent assertions and other
 scenario families are outside this search. The input directory is preserved.
 
@@ -382,7 +405,7 @@ CI uploads this directory on failure. The parent prints its path. Successful
 workers clean up their temporary files.
 
 ```sh
-python3 dst/replay.py /path/to/session-XXXXXX/failure.json --reproduce
+cargo run --locked -p ckb-dst -- replay /path/to/session-XXXXXX/failure.json --reproduce
 ```
 
 The file contains the input, failure signature and complete journal entries
@@ -418,8 +441,8 @@ errors and failures of the supervising process are outside its scope.
 ### Minimize a session failure
 
 ```sh
-python3 dst/replay.py failure.json --minimize short.json
-python3 dst/replay.py short.json --reproduce
+cargo run --locked -p ckb-dst -- replay failure.json --minimize short.json
+cargo run --locked -p ckb-dst -- replay short.json --reproduce
 ```
 
 The reducer verifies the original, drops unexecuted trailing events when
@@ -439,7 +462,7 @@ After fixing a failure, use the original artifact and choose a descriptive
 filename under the checked-in corpus.
 
 ```sh
-python3 dst/replay.py failure.json --promote sync/src/relayer/tests/fixtures/corpus/peer-recovery.json
+cargo run --locked -p ckb-dst -- replay failure.json --promote sync/src/relayer/tests/fixtures/corpus/peer-recovery.json
 ```
 
 A failed recording is first recorded again with the original scenario and
@@ -830,7 +853,7 @@ block count and transaction pool membership. Downloads must be clear.
 The second churn process keeps full tracing disabled. Both processes emit
 `DST_CHECKPOINT` lines in their numbered stderr files, retained on failure.
 The comparison excludes session IDs, timestamps and unrelated callbacks.
-Use `python3 dst/replay.py --runner /path/to/runner-XXXXXX` to repeat both
+Use `cargo run --locked -p ckb-dst -- replay --runner /path/to/runner-XXXXXX` to repeat both
 processes and their checks.
 
 The source starts the real block-filter builder before receiving new blocks;
@@ -1013,7 +1036,7 @@ contents after release, Ping RTT and a Discovery address initially known
 only to the source. Seeds choose the two hold durations. This is a behavioral
 check and does not require identical handshake bytes or task schedules.
 
-Run `python3 dst/sweep.py --first 0 --count 128` to scan the same schedules
+Run `cargo run --locked -p ckb-dst -- sweep --first 0 --count 128` to scan the same schedules
 locally. Each eight-seed batch runs the Sync and Relay drivers serially. A
 failed test stops its own loop early, so the batch log marks that range failed
 and the sweep proceeds to the next batch. Build or runner errors stop the
@@ -1108,7 +1131,7 @@ of Tentacle frames, encryption randomness or background thread scheduling.
 ### Replay a multi-node partition and fork switch
 
 ```sh
-CKB_DST_TRACE_TIMEOUT_SECS=180 python3 dst/replay.py --trace sync/src/relayer/tests/fixtures/traces/partitioned-forks.json
+CKB_DST_TRACE_TIMEOUT_SECS=180 cargo run --locked -p ckb-dst -- replay --trace sync/src/relayer/tests/fixtures/traces/partitioned-forks.json
 ```
 
 This six-node recording isolates the follower from both upstream sources
@@ -1127,7 +1150,7 @@ recording's saved checkpoints. The corpus includes a macOS recording
 from the repository root on another host with the same checkout.
 
 ```sh
-CKB_DST_TRACE_TIMEOUT_SECS=180 python3 dst/replay.py --trace sync/src/relayer/tests/fixtures/traces
+CKB_DST_TRACE_TIMEOUT_SECS=180 cargo run --locked -p ckb-dst -- replay --trace sync/src/relayer/tests/fixtures/traces
 ```
 
 Preserve the original recording when investigating a mismatch. Regenerating
@@ -1136,7 +1159,7 @@ it separately on each runner would discard the shared expected results.
 ### Explore six-node schedules with protocol feedback
 
 ```sh
-python3 dst/guided.py target/guided-7 --seed 7 --count 8
+cargo run --locked -p ckb-dst -- explore target/guided-7 --seed 7 --count 8
 ```
 
 Use a new directory for each campaign (1–100 schedules). The first input
@@ -1152,8 +1175,8 @@ To combine scenarios, take a continuous recording with changed upstream
 faults and use it as the starting point for interrupted exploration.
 
 ```sh
-python3 dst/guided.py target/continuous-7 --mode continuous --count 2
-python3 dst/guided.py target/mixed-7 --combine target/continuous-7/001/recording.json
+cargo run --locked -p ckb-dst -- explore target/continuous-7 --mode continuous --count 2
+cargo run --locked -p ckb-dst -- explore target/mixed-7 --combine target/continuous-7/001/recording.json
 ```
 
 The driver copies primary selection, failover, block order, duplication
@@ -1163,7 +1186,7 @@ eight rounds and replays without access to the continuous recording.
 
 Scheduled CI runs both modes on separate shards. Each successful step saves the input,
 a recording checked across two runs, and a coverage report with its parent.
-Replay a step with `python3 dst/replay.py --trace target/guided-7/001/recording.json`.
+Replay a step with `cargo run --locked -p ckb-dst -- replay --trace target/guided-7/001/recording.json`.
 
 The driver counts transitions between verified checkpoints using the request
 owner, delivered leaves, session changes and branch replacements. Restart
@@ -1188,7 +1211,7 @@ After all schedules pass, the driver records two additional cases.
 `protocol-checks` checks IBD peer reassignment, orphan connection after
 the parent arrives and duplicate transaction rejection. The last two
 checks use local chain and pool services directly. The campaign
-writes `report.json`. Run `python3 dst/report.py target/guided-7` to rebuild
+writes `report.json`. Run `cargo run --locked -p ckb-dst -- report target/guided-7` to rebuild
 it or pass a parent directory to combine campaigns. Reports count observed
 edges and verified outcomes, including inflight cleanup, transaction queue
 drain, block request ownership, delivery order and peer replacement.
@@ -1200,7 +1223,7 @@ different root causes. The original evidence stays in each case directory.
 Compare reports from the same mode and campaign size, oldest first.
 
 ```sh
-python3 dst/report.py --trend target/run1/report.json target/run2/report.json --baseline target/reference/report.json
+cargo run --locked -p ckb-dst -- report --trend target/run1/report.json target/run2/report.json --baseline target/reference/report.json
 ```
 
 `counts` lists hits in input order. `lost` lists edges seen earlier and absent
@@ -1211,7 +1234,7 @@ not establish a regression.
 After a fix, recheck pending cases and export only those passing twice:
 
 ```sh
-python3 dst/guided.py target/guided-7 --promote sync/src/relayer/tests/fixtures/traces
+cargo run --locked -p ckb-dst -- explore target/guided-7 --promote sync/src/relayer/tests/fixtures/traces
 ```
 
 The command replays existing matching entries and refuses conflicting files.

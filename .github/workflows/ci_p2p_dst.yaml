@@ -97,7 +97,7 @@ jobs:
           mkdir -p "$CKB_DST_FAILURE_DIR"
           git rev-parse HEAD > "$CKB_DST_FAILURE_DIR/revision.txt"
           rustc -Vv >> "$CKB_DST_FAILURE_DIR/revision.txt"
-          python3 dst/replay.py --trace sync/src/relayer/tests/fixtures/traces
+          cargo run --locked -p ckb-dst -- replay --trace sync/src/relayer/tests/fixtures/traces
       - name: Preserve failed macOS replays
         if: failure()
         uses: actions/upload-artifact@v6
@@ -127,7 +127,7 @@ jobs:
           mkdir -p "$CKB_DST_FAILURE_DIR"
           git rev-parse HEAD > "$CKB_DST_FAILURE_DIR/revision.txt"
           rustc -Vv >> "$CKB_DST_FAILURE_DIR/revision.txt"
-          python3 dst/sweep.py --first "$first" --count 32
+          cargo run --locked -p ckb-dst -- sweep --first "$first" --count 32
       - name: Replay four three-node fork schedules per shard
         env:
           SHARD: ${{ matrix.shard }}
@@ -147,7 +147,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           modes=(interrupted continuous interrupted continuous)
-          python3 dst/guided.py "$CKB_DST_FAILURE_DIR/guided" --mode "${modes[SHARD]}" --count 8 --seed "$((GITHUB_RUN_NUMBER * 4 + SHARD))"
+          cargo run --locked -p ckb-dst -- explore "$CKB_DST_FAILURE_DIR/guided" --mode "${modes[SHARD]}" --count 8 --seed "$((GITHUB_RUN_NUMBER * 4 + SHARD))"
       - name: Save sweep results and any failing inputs
         if: always()
         uses: actions/upload-artifact@v6
