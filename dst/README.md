@@ -1217,7 +1217,12 @@ After all schedules pass, the driver records two additional cases.
 the parent arrives and duplicate transaction rejection. The last two
 checks use local chain and pool services directly. The campaign
 writes `report.json`. Run `cargo run --locked -p ckb-dst -- report target/guided-7` to rebuild
-it or pass a parent directory to combine campaigns. Reports count observed
+it or pass a parent directory to combine campaigns. A rebuild removes the
+previous `report.json` in the selected directory before scanning and publishes
+the replacement atomically. If validation fails, fix the inputs and rebuild
+before running `--trend`.
+
+Reports count observed
 edges and verified outcomes, including inflight cleanup, transaction queue
 drain, block request ownership, delivery order and peer replacement.
 Counts refer to completed checkpoints. Interrupted partial rounds are
@@ -1230,7 +1235,9 @@ from older coverage files corrects the previous `partitioned-fork` label
 for these rounds.
 New campaigns record the planned step count in `campaign.json` before
 launching workers. Missing numbered steps and missing final checks appear
-in `incomplete` and prevent trend comparisons. Steps outside the planned
+in `incomplete` and prevent trend comparisons. The scan skips symlinked
+case directories and `case.json` files. A symlinked `campaign.json` is
+rejected so the scan cannot silently drop the plan. Steps outside the planned
 range, mismatched recordings and incomplete journals fail the report
 command. Keep independent campaigns in sibling directories. A case nested
 under a planned step or backup directory would double-count coverage, so

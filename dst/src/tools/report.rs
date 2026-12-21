@@ -131,6 +131,13 @@ fn normalized(mut case: Value) -> Value {
 }
 
 pub(super) fn summarize(root: &Path) -> Result<Value> {
+    // A failed rebuild must not leave a successful report for --trend.
+    let output = root.join("report.json");
+    if let Err(err) = std::fs::remove_file(&output)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err).with_context(|| format!("invalidate {}", output.display()));
+    }
     let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
     let mut incomplete = BTreeSet::new();
     let mut plans = BTreeMap::new();
@@ -139,22 +146,21 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
     let mut checks = Counts::new();
     let mut recordings = 0;
     // Discover manifests first. Numbered folders sort before campaign.json.
-    let mut cases = Vec::new();
+    let mut cases = BTreeSet::new();
     for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
         let entry = entry?;
-        if entry.file_name() == "campaign.json" && entry.file_type().is_file() {
+        if entry.file_name() == "campaign.json" {
+            ensure!(
+                entry.file_type().is_file(),
+                "expected a regular campaign manifest in {}",
+                entry.path().display()
+            );
             let count = read(entry.path())?["count"]
                 .as_u64()
                 .filter(|n| (1..=100).contains(n))
                 .context("invalid campaign step count")?;
             let parent = entry.path().parent().unwrap().strip_prefix(root)?;
             plans.insert(parent.to_owned(), count as usize);
-            for scenario in EXTRA_CASES {
-                let label = parent.join(scenario);
-                if !root.join(&label).join("case.json").is_file() {
-                    incomplete.insert(label);
-                }
-            }
             continue;
         }
         if entry.file_name() != "case.json" || !entry.file_type().is_file() {
@@ -167,9 +173,18 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
         {
             continue;
         }
-        cases.push(folder.to_owned());
+        cases.insert(folder.to_owned());
     }
-    for folder in cases {
+    // Test membership in the walk, not Path::is_file(), which follows symlinks.
+    for parent in plans.keys() {
+        for scenario in EXTRA_CASES {
+            let label = parent.join(scenario);
+            if !cases.contains(&root.join(&label)) {
+                incomplete.insert(label);
+            }
+        }
+    }
+    for folder in &cases {
         let relative = folder.strip_prefix(root)?;
         let parent = relative.parent().unwrap_or(Path::new(""));
         // A manifest owns its whole subtree. Only sibling legacy campaigns
@@ -219,7 +234,7 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
         } else {
             relative
         };
-        if let Some(group) = triage::classify(&folder)? {
+        if let Some(group) = triage::classify(folder)? {
             groups.entry(group).or_default().push(label.to_owned());
         }
         let file = folder.join("recording.json");
@@ -322,7 +337,7 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
     for (parent, count) in campaigns.into_iter().chain(plans) {
         for i in 0..count {
             let label = parent.join(format!("{i:03}"));
-            if !root.join(&label).join("case.json").is_file() {
+            if !cases.contains(&root.join(&label)) {
                 incomplete.insert(label);
             }
         }
@@ -331,7 +346,9 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
         "recordings": recordings, "distinct_edges": edges.len(), "edges": edges,
         "verified": checks, "failure_groups": groups, "incomplete": incomplete,
     });
-    write(root.join("report.json"), &result)?;
+    let pending = tempfile::NamedTempFile::new_in(root)?;
+    write(pending.path(), &result)?;
+    pending.persist(output)?;
     Ok(result)
 }
 
@@ -407,6 +424,55 @@ pub(super) fn run(args: &ArgMatches) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn skipped_links_cannot_complete_a_campaign() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("campaign");
+        std::fs::create_dir_all(root.join("000"))?;
+        write(root.join("campaign.json"), &json!({"count":1}))?;
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other)?;
+        let case = other.join("case.json");
+        write(&case, &json!({}))?;
+        std::os::unix::fs::symlink(&case, root.join("000/case.json"))?;
+        std::os::unix::fs::symlink(&other, root.join("protocol-checks"))?;
+        assert_eq!(
+            summarize(&root)?["incomplete"],
+            json!(["000", "late-backup", "protocol-checks"])
+        );
+        let manifest = root.join("campaign.json");
+        let linked = other.join("campaign.json");
+        std::fs::rename(&manifest, &linked)?;
+        std::os::unix::fs::symlink(linked, manifest)?;
+        assert!(summarize(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rebuild_invalidates_previous_report_until_recovery() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let saved: Value = serde_json::from_str(include_str!(
+            "../../../sync/src/relayer/tests/fixtures/traces/partitioned-forks.json"
+        ))?;
+        write(root.join("case.json"), &saved["case"])?;
+        write(root.join("recording.json"), &saved)?;
+        let coverage = root.join("coverage.json");
+        let valid = json!({"transitions": transitions(&saved)?});
+        write(&coverage, &valid)?;
+        let path = root.join("report.json");
+        summarize(root)?;
+        trend(&[&path, &path], None)?;
+        write(&coverage, &json!({"transitions":[]}))?;
+        assert!(summarize(root).is_err());
+        assert!(trend(&[&path, &path], None).is_err());
+        write(&coverage, &valid)?;
+        summarize(root)?;
+        trend(&[&path, &path], None)?;
+        Ok(())
+    }
 
     #[test]
     fn reject_extra_steps_in_combined_report() -> Result<()> {
