@@ -10,7 +10,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, AtomicUsize, Ordering},
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::Notify;
 
 const STATE_STARTING: u8 = 0;
 const STATE_OPEN: u8 = 1;
@@ -51,9 +51,9 @@ impl AdmissionLane {
 pub(crate) struct RequestGate {
     state: AtomicU8,
     state_changed: Notify,
-    ordinary: Arc<Semaphore>,
-    reads: Arc<Semaphore>,
-    callback_reads: Arc<Semaphore>,
+    ordinary: AtomicUsize,
+    reads: AtomicUsize,
+    callback_reads: AtomicUsize,
     callback_read_capacity: usize,
     inflight: AtomicUsize,
     drained: Notify,
@@ -63,16 +63,18 @@ pub(crate) struct RequestGate {
 /// tracked by the shutdown drain barrier.
 pub(crate) struct RequestPermit {
     gate: Arc<RequestGate>,
-    permit: Option<OwnedSemaphorePermit>,
+    lane: AdmissionLane,
 }
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        // Release the lane semaphore permit before decrementing `inflight` so
-        // LIFO acquire/release ordering holds: any observer seeing `inflight`
+        // Release the lane slot before decrementing `inflight` so LIFO
+        // acquire/release ordering holds: any observer seeing `inflight`
         // reach zero (including `wait_drained()` and callers observing normal
-        // completion) is guaranteed to see all lane permits already reclaimed.
-        drop(self.permit.take());
+        // completion) is guaranteed to see all lane slots already reclaimed.
+        self.gate
+            .lane_counter(self.lane)
+            .fetch_add(1, Ordering::SeqCst);
         let remaining = self
             .gate
             .inflight
@@ -84,6 +86,21 @@ impl Drop for RequestPermit {
         if ckb_metrics::handle().is_some() {
             crate::metrics::record_direct_gate_usage(remaining, self.gate.callback_read_inflight());
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct LaneReservation {
+    gate: Arc<RequestGate>,
+    lane: AdmissionLane,
+}
+
+#[cfg(test)]
+impl Drop for LaneReservation {
+    fn drop(&mut self) {
+        self.gate
+            .lane_counter(self.lane)
+            .fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -101,13 +118,29 @@ impl RequestGate {
         Arc::new(Self {
             state: AtomicU8::new(STATE_STARTING),
             state_changed: Notify::new(),
-            ordinary: Arc::new(Semaphore::new(ordinary_capacity)),
-            reads: Arc::new(Semaphore::new(read_capacity)),
-            callback_reads: Arc::new(Semaphore::new(read_capacity)),
+            ordinary: AtomicUsize::new(ordinary_capacity),
+            reads: AtomicUsize::new(read_capacity),
+            callback_reads: AtomicUsize::new(read_capacity),
             callback_read_capacity: read_capacity,
             inflight: AtomicUsize::new(0),
             drained: Notify::new(),
         })
+    }
+
+    fn lane_counter(&self, lane: AdmissionLane) -> &AtomicUsize {
+        match lane {
+            AdmissionLane::Ordinary => &self.ordinary,
+            AdmissionLane::Read => &self.reads,
+            AdmissionLane::CallbackRead => &self.callback_reads,
+        }
+    }
+
+    fn try_acquire_slot(&self, lane: AdmissionLane) -> bool {
+        self.lane_counter(lane)
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |avail| {
+                avail.checked_sub(1)
+            })
+            .is_ok()
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -139,9 +172,6 @@ impl RequestGate {
     /// the drain barrier immediately if no requests are currently in flight.
     pub(crate) fn close(&self) {
         self.state.store(STATE_CLOSED, Ordering::SeqCst);
-        self.ordinary.close();
-        self.reads.close();
-        self.callback_reads.close();
         self.state_changed.notify_waiters();
         if self.inflight.load(Ordering::SeqCst) == 0 {
             self.drained.notify_waiters();
@@ -156,23 +186,20 @@ impl RequestGate {
         if self.is_closed() {
             return Err(closed_gate_error());
         }
-        let semaphore = match lane {
-            AdmissionLane::Ordinary => &self.ordinary,
-            AdmissionLane::Read => &self.reads,
-            AdmissionLane::CallbackRead => &self.callback_reads,
-        };
-        let permit = match Arc::clone(semaphore).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::Closed) => return Err(closed_gate_error()),
-            Err(TryAcquireError::NoPermits) => return Err(full_gate_error()),
-        };
+        if !self.try_acquire_slot(lane) {
+            return Err(if self.is_closed() {
+                closed_gate_error()
+            } else {
+                full_gate_error()
+            });
+        }
         let inflight = self
             .inflight
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
         let guard = RequestPermit {
             gate: Arc::clone(self),
-            permit: Some(permit),
+            lane,
         };
         if self.is_closed() {
             drop(guard);
@@ -217,12 +244,12 @@ impl RequestGate {
 
     #[cfg(test)]
     pub(crate) fn ordinary_available(&self) -> usize {
-        self.ordinary.available_permits()
+        self.ordinary.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
     pub(crate) fn read_available(&self) -> usize {
-        self.reads.available_permits()
+        self.reads.load(Ordering::SeqCst)
     }
 
     #[cfg(any(test, feature = "internal"))]
@@ -232,17 +259,25 @@ impl RequestGate {
 
     fn callback_read_inflight(&self) -> usize {
         self.callback_read_capacity
-            .saturating_sub(self.callback_reads.available_permits())
+            .saturating_sub(self.callback_reads.load(Ordering::SeqCst))
     }
 
     #[cfg(test)]
-    pub(crate) fn try_reserve_ordinary(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.ordinary).try_acquire_owned().ok()
+    pub(crate) fn try_reserve_ordinary(self: &Arc<Self>) -> Option<LaneReservation> {
+        self.try_acquire_slot(AdmissionLane::Ordinary)
+            .then(|| LaneReservation {
+                gate: Arc::clone(self),
+                lane: AdmissionLane::Ordinary,
+            })
     }
 
     #[cfg(test)]
-    pub(crate) fn try_reserve_read(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.reads).try_acquire_owned().ok()
+    pub(crate) fn try_reserve_read(self: &Arc<Self>) -> Option<LaneReservation> {
+        self.try_acquire_slot(AdmissionLane::Read)
+            .then(|| LaneReservation {
+                gate: Arc::clone(self),
+                lane: AdmissionLane::Read,
+            })
     }
 }
 

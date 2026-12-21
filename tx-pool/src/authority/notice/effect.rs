@@ -293,7 +293,7 @@ impl Effect {
         accepted: Option<TxEntrySnapshot>,
     ) -> Result<Self, Error> {
         Self::rejected(
-            &entry.hash(),
+            entry.transaction.hash_ref(),
             reject,
             accepted,
             entry.accepted().is_some() || entry.source.residency_peer().is_some(),
@@ -307,25 +307,26 @@ impl Effect {
         relay: bool,
     ) -> Result<Self, Error> {
         // Preserve policy bits before detaching dynamically owned diagnostics.
-        let relay_result = if !relay {
-            None
-        } else if reject.is_allowed_relay() && !matches!(reject, Reject::Duplicated(_)) {
-            Some(TxVerificationResult::Reject {
-                tx_hash: compact_packed(hash),
-            })
-        } else if accepted.is_some() {
-            Some(TxVerificationResult::Withdraw {
-                tx_hash: compact_packed(hash),
-            })
-        } else {
-            None
-        };
+        let allow_relay = reject.is_allowed_relay() && !matches!(reject, Reject::Duplicated(_));
         let log_diagnostic = if accepted.is_some() && matches!(reject, Reject::RBFRejected(_)) {
             DiagnosticLog::Suppress
         } else {
             DiagnosticLog::Emit
         };
         let rejection = Rejection::with_recent(hash, reject)?;
+        let relay_result = if !relay {
+            None
+        } else if allow_relay {
+            Some(TxVerificationResult::Reject {
+                tx_hash: rejection.hash.clone(),
+            })
+        } else if accepted.is_some() {
+            Some(TxVerificationResult::Withdraw {
+                tx_hash: rejection.hash.clone(),
+            })
+        } else {
+            None
+        };
         let callback = accepted.map(|entry| CallbackEvent::Reject(entry, rejection.reason.clone()));
         Ok(Self::Rejected(Box::new(RejectedEffect {
             rejection,
@@ -363,12 +364,14 @@ impl Effect {
     ) -> Self {
         let emit_relay =
             relay_policy == RelayRejectPolicy::EmitIfRemote && source.residency_peer().is_some();
+        let rejection = Rejection::new(hash, Reject::Full(reason.to_string()));
+        let relay = emit_relay.then(|| TxVerificationResult::Reject {
+            tx_hash: rejection.hash.clone(),
+        });
         Self::Rejected(Box::new(RejectedEffect {
-            rejection: Rejection::new(hash, Reject::Full(reason.to_string())),
+            rejection,
             callback: None,
-            relay: emit_relay.then(|| TxVerificationResult::Reject {
-                tx_hash: compact_packed(hash),
-            }),
+            relay,
             log_diagnostic: DiagnosticLog::Emit,
         }))
         .with_rejection_context(source, None, usage, limits)

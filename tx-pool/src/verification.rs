@@ -15,12 +15,15 @@ use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 use ckb_store::data_loader_wrapper::AsDataLoader;
+#[cfg(test)]
+use ckb_types::packed::Byte32;
 use ckb_types::{
     core::{
         Capacity, Cycle, FeeRate, ScriptHashType, TransactionView, cell::ResolvedTransaction,
         tx_pool::TRANSACTION_SIZE_LIMIT,
     },
-    packed::Byte32,
+    packed::ScriptReader,
+    prelude::Reader,
 };
 use ckb_verification::{
     CellDataProvider, ContextualTransactionVerifier, DaoScriptSizeVerifier, EpochProvider,
@@ -33,29 +36,34 @@ use tokio::sync::{RwLock, watch};
 
 /// Count distinct non-TypeID VM script groups executed for a resolved transaction.
 ///
-/// Used only to scale the local VM CPU-time startup allowance proportionally to
-/// legitimate multi-group transactions without creating VM machines upfront.
+/// Deduplicates canonical Molecule script byte slices directly (bijective with
+/// `calc_script_hash()`, avoiding per-script Blake2b hashing) while retaining
+/// standard SipHash `HashSet` resistance against attacker-controlled script args.
 pub(crate) fn script_group_count(rtx: &ResolvedTransaction) -> usize {
-    let type_id_hash: Byte32 = TYPE_ID_CODE_HASH.into();
-    let is_type_id = |script: &ckb_types::packed::Script| {
-        script.code_hash() == type_id_hash
-            && Into::<u8>::into(script.hash_type()) == Into::<u8>::into(ScriptHashType::Type)
+    let type_id_hash = TYPE_ID_CODE_HASH.as_bytes();
+    let type_hash_type: u8 = ScriptHashType::Type.into();
+    let is_type_id = |script: ScriptReader<'_>| {
+        script.code_hash().raw_data() == type_id_hash
+            && script.hash_type().as_slice() == [type_hash_type]
     };
-    let mut locks: HashSet<Byte32> = HashSet::new();
-    let mut types: HashSet<Byte32> = HashSet::new();
+    let mut locks: HashSet<&[u8]> = HashSet::new();
+    let mut types: HashSet<&[u8]> = HashSet::new();
     for input in &rtx.resolved_inputs {
-        locks.insert(input.cell_output.lock().calc_script_hash());
-        if let Some(script) = input.cell_output.type_().to_opt()
-            && !is_type_id(&script)
+        let cell = input.cell_output.as_reader();
+        locks.insert(cell.lock().as_slice());
+        if let Some(script) = cell.type_().to_opt()
+            && !is_type_id(script)
         {
-            types.insert(script.calc_script_hash());
+            types.insert(script.as_slice());
         }
     }
-    for output in rtx.transaction.outputs() {
+    let tx_data = rtx.transaction.data();
+    let outputs = tx_data.as_reader().raw().outputs();
+    for output in outputs.iter() {
         if let Some(script) = output.type_().to_opt()
-            && !is_type_id(&script)
+            && !is_type_id(script)
         {
-            types.insert(script.calc_script_hash());
+            types.insert(script.as_slice());
         }
     }
     locks.len().saturating_add(types.len()).max(1)

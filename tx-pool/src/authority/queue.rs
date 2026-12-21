@@ -139,14 +139,21 @@ pub(super) struct RetiredQueues(Lane, Lane);
 
 #[cfg(test)]
 impl RetiredQueues {
+    fn count(lane: &Lane) -> usize {
+        lane.owners
+            .values()
+            .map(|owner| owner.small.len().saturating_add(owner.large.len()))
+            .sum()
+    }
+
     pub(super) fn queued_len(&self) -> usize {
-        self.0.len.saturating_add(self.1.len)
+        Self::count(&self.0).saturating_add(Self::count(&self.1))
     }
 
     pub(super) fn lane_len(&self, stage: WorkStage) -> usize {
         match stage {
-            WorkStage::Resolve => self.0.len,
-            WorkStage::Verify => self.1.len,
+            WorkStage::Resolve => Self::count(&self.0),
+            WorkStage::Verify => Self::count(&self.1),
         }
     }
 }
@@ -162,16 +169,10 @@ struct Placement {
 struct Lane {
     owners: BTreeMap<WorkOwner, OwnerQueue>,
     cursor: Option<WorkOwner>,
-    // Exact entries across small/large maps, including uncollected stale Weak values.
-    len: usize,
 }
 
 impl Lane {
-    /// Remove an exact entry by key and settle its owner row and lane count together.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Each successful removal owns one entry already included in the lane count."
-    )]
+    /// Remove an exact entry by key and settle its owner row.
     fn remove(
         &mut self,
         owner: WorkOwner,
@@ -192,35 +193,10 @@ impl Lane {
             }
             _ => false,
         };
-        if removed {
-            self.len -= 1;
-        }
         if owner_entry.get().is_empty() {
             owner_entry.remove();
         }
         removed
-    }
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Popping the first entry of a non-empty owner map removes one counted entry."
-    )]
-    fn pop_owner_front(&mut self, owner: WorkOwner, size: SizeClass) -> bool {
-        let BTreeEntry::Occupied(mut owner_entry) = self.owners.entry(owner) else {
-            return false;
-        };
-        let popped = owner_entry
-            .get_mut()
-            .entries_mut(size)
-            .pop_first()
-            .is_some();
-        if popped {
-            self.len -= 1;
-        }
-        if owner_entry.get().is_empty() {
-            owner_entry.remove();
-        }
-        popped
     }
 }
 
@@ -333,10 +309,6 @@ impl Queues {
         })
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "The count grows only for a newly allocated map entry; live entries cannot exceed usize."
-    )]
     pub(super) fn insert(&self, entry: &Arc<Entry>) {
         let Some(Placement {
             stage,
@@ -351,11 +323,12 @@ impl Queues {
         let queue = lane.owners.entry(owner).or_default();
         let entries = queue.entries_mut(size);
         if entries.insert(key, Arc::downgrade(entry)).is_none() {
-            lane.len += 1;
-            self.total_len.fetch_add(1, AtomicOrdering::AcqRel);
+            // Publish `verify_len` before `total_len` so any caller observing
+            // non-empty work via `total_len` also sees `has_verify_work()`.
             if stage == WorkStage::Verify {
                 self.verify_len.fetch_add(1, AtomicOrdering::AcqRel);
             }
+            self.total_len.fetch_add(1, AtomicOrdering::AcqRel);
         }
     }
 
@@ -382,7 +355,13 @@ impl Queues {
         selection: WorkSelection,
         budget: &Arc<ActiveBudget>,
     ) -> Result<Option<(Arc<Entry>, ActivePermit)>, Error> {
+        if stage == WorkStage::Verify && !self.has_verify_work() {
+            return Ok(None);
+        }
         let mut lane = self.lane(stage).lock();
+        if lane.owners.is_empty() {
+            return Ok(None);
+        }
         let now = self.paced_peers.active_now();
         let passes: &[PacingPass] = if now.is_some() {
             &PACED_PASSES
@@ -410,16 +389,19 @@ impl Queues {
                 {
                     continue;
                 }
+                let BTreeEntry::Occupied(mut owner_entry) = lane.owners.entry(owner) else {
+                    continue;
+                };
+                let mut selected = None;
                 loop {
-                    let head = lane.owners.get(&owner).and_then(|queue| {
-                        queue
-                            .front(selection)
-                            .map(|(size, entry)| (size, entry.upgrade()))
-                    });
-                    let Some((size, entry)) = head else {
+                    let Some((size, entry)) = owner_entry
+                        .get()
+                        .front(selection)
+                        .map(|(size, entry)| (size, entry.upgrade()))
+                    else {
                         break;
                     };
-                    let selected = match entry {
+                    let outcome = match entry {
                         Some(entry) => match budget.active(entry.source) {
                             Ok(reservation) => Some((entry, reservation)),
                             // Total capacity blocks every peer and both work stages.
@@ -429,13 +411,25 @@ impl Queues {
                         },
                         None => None,
                     };
-                    if lane.pop_owner_front(owner, size) {
+                    if owner_entry
+                        .get_mut()
+                        .entries_mut(size)
+                        .pop_first()
+                        .is_some()
+                    {
                         self.decrement_len(stage);
                     }
-                    if let Some(selected) = selected {
-                        lane.cursor = Some(owner);
-                        return Ok(Some(selected));
+                    if outcome.is_some() {
+                        selected = outcome;
+                        break;
                     }
+                }
+                if owner_entry.get().is_empty() {
+                    owner_entry.remove();
+                }
+                if let Some(selected) = selected {
+                    lane.cursor = Some(owner);
+                    return Ok(Some(selected));
                 }
             }
         }

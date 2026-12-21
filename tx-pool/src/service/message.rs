@@ -139,7 +139,7 @@ impl BoundedProposalIds {
         if actual > maximum {
             return Err(BoundedIdentifierSequenceError::TooMany { actual, maximum });
         }
-        Ok(Self(crate::util::try_compact_proposal_ids(ids)?))
+        Ok(Self(crate::util::try_compact_fixed_packed(ids)?))
     }
 
     pub(super) fn into_vec(self) -> Vec<ProposalShortId> {
@@ -171,7 +171,7 @@ impl BoundedTransactionHashes {
         if actual > maximum {
             return Err(BoundedIdentifierSequenceError::TooMany { actual, maximum });
         }
-        let mut normalized = crate::util::try_compact_transaction_hashes(hashes)?;
+        let mut normalized = crate::util::try_compact_fixed_packed(hashes)?;
         normalized.sort_unstable();
         Ok(Self(normalized))
     }

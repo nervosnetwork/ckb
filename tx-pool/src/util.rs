@@ -16,11 +16,19 @@ use tokio::{runtime::Handle, task::block_in_place};
 
 /// Closed compile-time set of Molecule entities whose encoded length is
 /// independent of hostile input.
-pub(crate) trait FixedSizePackedEntity: Entity {}
+pub(crate) trait FixedSizePackedEntity: Entity {
+    const TOTAL_SIZE: usize;
+}
 
-impl FixedSizePackedEntity for Byte32 {}
-impl FixedSizePackedEntity for OutPoint {}
-impl FixedSizePackedEntity for ProposalShortId {}
+impl FixedSizePackedEntity for Byte32 {
+    const TOTAL_SIZE: usize = Self::TOTAL_SIZE;
+}
+impl FixedSizePackedEntity for OutPoint {
+    const TOTAL_SIZE: usize = Self::TOTAL_SIZE;
+}
+impl FixedSizePackedEntity for ProposalShortId {
+    const TOTAL_SIZE: usize = Self::TOTAL_SIZE;
+}
 
 /// Copy a packed entity into an allocation that contains only that entity.
 ///
@@ -48,11 +56,11 @@ pub(crate) enum FixedPackedSequenceError {
 /// into `O(n)` allocator calls; retaining caller entities could keep `n`
 /// unrelated envelopes alive. This is the sole fallible sequence residency
 /// mechanism for both full transaction hashes and proposal IDs.
-fn try_compact_fixed_packed<T: FixedSizePackedEntity + Default>(
+pub(crate) fn try_compact_fixed_packed<T: FixedSizePackedEntity>(
     values: impl ExactSizeIterator<Item = T>,
 ) -> Result<Vec<T>, FixedPackedSequenceError> {
     let count = values.len();
-    let item_bytes = T::default().as_slice().len();
+    let item_bytes = T::TOTAL_SIZE;
     let total_bytes = count
         .checked_mul(item_bytes)
         .ok_or(FixedPackedSequenceError::Arithmetic)?;
@@ -81,18 +89,6 @@ fn try_compact_fixed_packed<T: FixedSizePackedEntity + Default>(
         compact.push(T::new_unchecked(backing.split_to(item_bytes)));
     }
     Ok(compact)
-}
-
-pub(crate) fn try_compact_proposal_ids(
-    ids: impl ExactSizeIterator<Item = ProposalShortId>,
-) -> Result<Vec<ProposalShortId>, FixedPackedSequenceError> {
-    try_compact_fixed_packed(ids)
-}
-
-pub(crate) fn try_compact_transaction_hashes(
-    hashes: impl ExactSizeIterator<Item = Byte32>,
-) -> Result<Vec<Byte32>, FixedPackedSequenceError> {
-    try_compact_fixed_packed(hashes)
 }
 
 /// Exact cross-product term for comparing two `u64` fee/weight ratios.

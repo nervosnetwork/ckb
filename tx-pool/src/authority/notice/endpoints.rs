@@ -184,10 +184,11 @@ impl Endpoints {
                 }
             }
             if recent_count >= 2 {
-                let pairs: Vec<(&Byte32, &str)> =
-                    effects.iter().filter_map(Effect::recent).collect();
-                self.recent_writes
-                    .write(|| store.put_serialized_batch(&pairs));
+                self.recent_writes.write(|| {
+                    let pairs: Vec<(&Byte32, &str)> =
+                        effects.iter().filter_map(Effect::recent).collect();
+                    store.put_serialized_batch(&pairs)
+                });
                 recent_mode = RecentWriteMode::AlreadyBatched;
             }
         }

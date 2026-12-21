@@ -229,7 +229,7 @@ impl CandidateUncles {
 
     /// Returns true if the container contains no elements.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.map.is_empty()
     }
 
     /// Returns true if the container contains a value.

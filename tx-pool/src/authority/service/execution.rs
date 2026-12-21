@@ -57,7 +57,7 @@ impl Pool {
                     job.view,
                     &premises,
                     Some(Arc::clone(&job.entry)),
-                    &job.entry.hash(),
+                    job.entry.transaction.hash_ref(),
                     job.entry.source,
                     reject.clone(),
                 )

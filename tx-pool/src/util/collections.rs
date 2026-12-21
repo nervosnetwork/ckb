@@ -12,10 +12,7 @@
 //!   maximum-deadline horizon (`AtomicU64`) so expired entries never keep
 //!   hot callers pinned on the mutex slow path.
 
-use ckb_types::{
-    packed::{OutPoint, OutPoint as PackedOutPoint},
-    prelude::Entity,
-};
+use ckb_types::{packed::OutPoint, prelude::Entity};
 use ckb_util::parking_lot::Mutex;
 use lru::LruCache;
 use std::collections::hash_map::RandomState;
@@ -205,22 +202,22 @@ impl Hasher for OutPointHasher {
 ///
 /// Owns all bytes inline without retaining any transaction or block `Bytes` buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct OutPointKey([u8; PackedOutPoint::TOTAL_SIZE]);
+pub(crate) struct OutPointKey([u8; OutPoint::TOTAL_SIZE]);
 
 impl OutPointKey {
     #[inline]
     pub(crate) fn from_out_point(point: &OutPoint) -> Self {
         let bytes = point
             .as_slice()
-            .first_chunk::<{ PackedOutPoint::TOTAL_SIZE }>()
+            .first_chunk::<{ OutPoint::TOTAL_SIZE }>()
             .copied()
-            .unwrap_or([0u8; PackedOutPoint::TOTAL_SIZE]);
+            .unwrap_or([0u8; OutPoint::TOTAL_SIZE]);
         Self(bytes)
     }
 
     #[inline]
     pub(crate) fn from_parts(tx_hash: [u8; 32], index: u32) -> Self {
-        let mut bytes = [0u8; PackedOutPoint::TOTAL_SIZE];
+        let mut bytes = [0u8; OutPoint::TOTAL_SIZE];
         let (head, tail) = bytes.split_at_mut(32);
         head.copy_from_slice(&tx_hash);
         tail.copy_from_slice(&index.to_le_bytes());

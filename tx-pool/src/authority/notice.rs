@@ -569,6 +569,9 @@ impl Outbox {
     }
 
     pub(super) fn publish_metrics(&self) {
+        if ckb_metrics::handle().is_none() {
+            return;
+        }
         let snapshot = {
             let state = self.state.lock();
             let NoticeBudget {

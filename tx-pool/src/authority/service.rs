@@ -525,7 +525,7 @@ impl Pool {
     /// previews. Deliberately draws only from `self.cpu` (never from
     /// `local_headroom_cpu`, which is reserved for committed local RPCs).
     fn try_direct_capacity(&self) -> Result<(ComputePermit, ActivePermit), Error> {
-        self.open()?;
+        self.channel_ready(&self.local_commands)?;
         let cpu = Arc::clone(&self.cpu)
             .try_acquire_owned()
             .map_err(|_| Error::Full("active computation".into()))?;
@@ -538,7 +538,6 @@ impl Pool {
     /// Non-blocking compute/memory acquisition for committed local fast-path
     /// RPCs; may draw from `local_headroom_cpu` when `self.cpu` is saturated.
     fn try_fast_direct_capacity(&self) -> Result<(ComputePermit, ActivePermit), FastCapacityError> {
-        self.open().map_err(FastCapacityError::Other)?;
         match self.channel_ready(&self.local_commands) {
             Ok(()) => {}
             Err(Error::Full(_)) => return Err(FastCapacityError::Suspended),

@@ -637,8 +637,9 @@ async fn pause_during_compute_capacity_wait_refunds_permit_and_stop_wakes_waiter
     ));
     assert_eq!(pool.cpu.available_permits(), capacity);
 
-    // Both the suspended compute and the failed preview returned a CPU slot.
-    assert_eq!(pool.compute.capacity_epoch(), epoch.wrapping_add(2));
+    // The suspended compute returned its CPU slot; the suspended preview failed
+    // before acquiring one.
+    assert_eq!(pool.compute.capacity_epoch(), epoch.wrapping_add(1));
 
     // Resume is already published before the suspended future is polled again.
     pool.verification.resume().unwrap();

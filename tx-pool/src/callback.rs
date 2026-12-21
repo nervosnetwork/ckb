@@ -125,9 +125,8 @@ impl Callbacks {
                 }
             }
             CallbackEvent::Reject(entry, reject) => {
-                let reject = reject.clone();
                 if let Some(call) = &self.reject {
-                    call(entry, reject);
+                    call(entry, reject.clone());
                 }
             }
         }

@@ -36,7 +36,7 @@ fn inflight_zero_observes_reclaimed_lane_permits() {
                         "read lane permit must be reclaimed before inflight drops to zero"
                     ),
                     AdmissionLane::CallbackRead => assert_eq!(
-                        observer_gate.callback_reads.available_permits(),
+                        observer_gate.callback_reads.load(Ordering::SeqCst),
                         1,
                         "callback read permit must be reclaimed before inflight drops to zero"
                     ),

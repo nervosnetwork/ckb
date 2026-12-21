@@ -14,7 +14,7 @@ use ckb_types::{
 };
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, hash_map::Entry as MapEntry},
 };
 
 /// Matches `ckb_types::core::cell::MAX_DEP_EXPANSION_LIMIT` so hostile or
@@ -108,14 +108,21 @@ pub(crate) fn sort_by_dependencies_with_cell_data<T>(
     Ok(())
 }
 
+struct DependencyGraph {
+    in_degree: Vec<usize>,
+    children: Vec<Vec<usize>>,
+}
+
 /// Complete all fallible ordering work before the caller permutes its items.
 fn dependency_order<T>(
     items: &[T],
     transaction: impl Fn(&T) -> &TransactionView,
     external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
 ) -> Result<Option<Vec<usize>>, DependencySortError> {
-    let (in_degree, children) = build_dependency_graph(items, transaction, external_cell_data)?;
-    kahn_topological_order(in_degree, &children)
+    let Some(graph) = build_dependency_graph(items, transaction, external_cell_data)? else {
+        return Ok(None);
+    };
+    kahn_topological_order(graph.in_degree, &graph.children)
 }
 
 #[expect(
@@ -126,7 +133,7 @@ fn build_dependency_graph<T>(
     items: &[T],
     transaction: impl Fn(&T) -> &TransactionView,
     external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
-) -> Result<(Vec<usize>, Vec<Vec<usize>>), DependencySortError> {
+) -> Result<Option<DependencyGraph>, DependencySortError> {
     // Canonical raw hashes identify the complete output vector. Keep the last
     // cohort member for duplicate hashes, including different witnesses.
     let mut producers: HashMap<Byte32, (usize, usize)> = HashMap::new();
@@ -156,16 +163,9 @@ fn build_dependency_graph<T>(
             .map(|bytes| bytes.raw_data())
     };
 
-    let mut in_degree = Vec::new();
-    in_degree
-        .try_reserve_exact(items.len())
-        .map_err(|_| DependencySortError::Allocation("indegree"))?;
-    in_degree.resize(items.len(), 0usize);
-    let mut children: Vec<Vec<usize>> = Vec::new();
-    children
-        .try_reserve_exact(items.len())
-        .map_err(|_| DependencySortError::Allocation("child lists"))?;
-    children.resize_with(items.len(), Vec::new);
+    // Allocate adjacency buffers lazily on the first discovered edge so
+    // parent-free cohorts skip both graph buffers and Kahn's heap entirely.
+    let mut graph: Option<DependencyGraph> = None;
     let dep_group_type = DepType::DepGroup.into();
     // Memoize expanded DepGroup member producer indices so shared dep-groups
     // (such as the genesis secp256k1 dep-group referenced by every transaction)
@@ -177,7 +177,7 @@ fn build_dependency_graph<T>(
             if let Some(parent) = producer(&point)
                 && parent != index
             {
-                register_edge(&mut in_degree, &mut children, parent, index)?;
+                register_edge(&mut graph, items.len(), parent, index)?;
             }
         }
         let mut remaining_dep_slots = MAX_DEP_EXPANSION_LIMIT;
@@ -186,29 +186,30 @@ fn build_dependency_graph<T>(
             if let Some(parent) = producer(&point)
                 && parent != index
             {
-                register_edge(&mut in_degree, &mut children, parent, index)?;
+                register_edge(&mut graph, items.len(), parent, index)?;
             }
             if dep.dep_type() == dep_group_type && remaining_dep_slots > 0 {
-                let member_parents = if let Some(cached) = dep_group_cache.get(&point) {
-                    cached
-                } else {
-                    let expanded = batch_cell_data(&point)
-                        .or_else(|| external_cell_data(&point))
-                        .and_then(|data| parse_dep_group_data(&data).ok())
-                        .map(|members| {
-                            members
-                                .into_iter()
-                                .take(MAX_DEP_EXPANSION_LIMIT)
-                                .filter_map(|member| producer(&member))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    dep_group_cache.entry(point).or_insert(expanded)
+                let member_parents = match dep_group_cache.entry(point) {
+                    MapEntry::Occupied(entry) => entry.into_mut(),
+                    MapEntry::Vacant(slot) => {
+                        let expanded = batch_cell_data(slot.key())
+                            .or_else(|| external_cell_data(slot.key()))
+                            .and_then(|data| parse_dep_group_data(&data).ok())
+                            .map(|members| {
+                                members
+                                    .into_iter()
+                                    .take(MAX_DEP_EXPANSION_LIMIT)
+                                    .filter_map(|member| producer(&member))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        slot.insert(expanded)
+                    }
                 };
                 for &member_parent in member_parents.iter().take(remaining_dep_slots) {
                     remaining_dep_slots = remaining_dep_slots.saturating_sub(1);
                     if member_parent != index {
-                        register_edge(&mut in_degree, &mut children, member_parent, index)?;
+                        register_edge(&mut graph, items.len(), member_parent, index)?;
                     }
                 }
             }
@@ -216,7 +217,7 @@ fn build_dependency_graph<T>(
     }
 
     // Both lookup tables drop on return before Kahn's sort allocates its buffers.
-    Ok((in_degree, children))
+    Ok(graph)
 }
 
 #[expect(
@@ -266,16 +267,35 @@ fn kahn_topological_order(
     reason = "In-degree equals the number of pushed child edges, bounded by available memory."
 )]
 fn register_edge(
-    in_degree: &mut [usize],
-    children: &mut [Vec<usize>],
+    graph: &mut Option<DependencyGraph>,
+    len: usize,
     parent: usize,
     child: usize,
 ) -> Result<(), DependencySortError> {
-    children[parent]
+    let graph = match graph {
+        Some(graph) => graph,
+        None => {
+            let mut in_degree = Vec::new();
+            in_degree
+                .try_reserve_exact(len)
+                .map_err(|_| DependencySortError::Allocation("indegree"))?;
+            in_degree.resize(len, 0usize);
+            let mut children: Vec<Vec<usize>> = Vec::new();
+            children
+                .try_reserve_exact(len)
+                .map_err(|_| DependencySortError::Allocation("child lists"))?;
+            children.resize_with(len, Vec::new);
+            graph.insert(DependencyGraph {
+                in_degree,
+                children,
+            })
+        }
+    };
+    graph.children[parent]
         .try_reserve(1)
         .map_err(|_| DependencySortError::Allocation("child-list growth"))?;
-    children[parent].push(child);
-    in_degree[child] += 1;
+    graph.children[parent].push(child);
+    graph.in_degree[child] += 1;
     Ok(())
 }
 
