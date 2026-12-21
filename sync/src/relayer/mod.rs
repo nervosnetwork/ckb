@@ -734,8 +734,6 @@ impl Relayer {
 
     /// Send bulk of tx hashes to selected peers.
     pub async fn send_bulk_of_tx_hashes(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        const BUFFER_SIZE: usize = 42;
-
         // Verification results are committed tx-pool effects, not merely a
         // network-broadcast queue. Their Reject/GenerationReset/parent-wait
         // projections must be consumed even while IBD or with no relay peer;
@@ -750,29 +748,33 @@ impl Relayer {
         if connected_peers.is_empty() {
             return;
         }
-        let mut selected: HashMap<PeerIndex, Vec<Byte32>> = HashMap::default();
-        for (tx_hash, original_peer) in self
+        let pending = self
             .shared
             .state()
-            .take_pending_relay_txs(MAX_RELAY_TXS_NUM_PER_BATCH)
-        {
-            for target in &connected_peers {
-                if original_peer != Some(*target) {
-                    selected
-                        .entry(*target)
-                        .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE))
-                        .push(tx_hash.clone());
-                }
-            }
+            .take_pending_relay_txs(MAX_RELAY_TXS_NUM_PER_BATCH);
+        if pending.is_empty() {
+            return;
         }
-        for (peer, hashes) in selected {
+        let origins: HashSet<PeerIndex> = pending
+            .iter()
+            .filter_map(|(_, original_peer)| *original_peer)
+            .collect();
+        let (excluded_peers, full_peers): (Vec<PeerIndex>, Vec<PeerIndex>) = connected_peers
+            .into_iter()
+            .partition(|peer| origins.contains(peer));
+
+        let encode_hashes = |hashes: Vec<Byte32>| {
             let content = packed::RelayTransactionHashes::new_builder()
                 .tx_hashes(hashes)
                 .build();
-            let message = packed::RelayMessage::new_builder().set(content).build();
-
+            packed::RelayMessage::new_builder()
+                .set(content)
+                .build()
+                .as_bytes()
+        };
+        let send_to = |peer: PeerIndex, data| async move {
             if let Err(err) = nc
-                .async_filter_broadcast(TargetSession::Single(peer), message.as_bytes())
+                .async_filter_broadcast(TargetSession::Single(peer), data)
                 .await
             {
                 debug_target!(
@@ -780,6 +782,33 @@ impl Relayer {
                     "relayer send TransactionHashes error: {:?}",
                     err,
                 );
+            }
+        };
+
+        // Serialize the full batch once and share its immutable `Bytes` across
+        // all non-origin peers, keeping per-peer `TargetSession::Single` delivery
+        // and failure semantics intact; serialize filtered lists only for origin peers.
+        if excluded_peers.is_empty() {
+            let data = encode_hashes(pending.into_iter().map(|(h, _)| h).collect());
+            for peer in full_peers {
+                send_to(peer, data.clone()).await;
+            }
+            return;
+        }
+        if !full_peers.is_empty() {
+            let data = encode_hashes(pending.iter().map(|(h, _)| h.clone()).collect());
+            for peer in full_peers {
+                send_to(peer, data.clone()).await;
+            }
+        }
+        for peer in excluded_peers {
+            let hashes: Vec<Byte32> = pending
+                .iter()
+                .filter(|(_, original_peer)| *original_peer != Some(peer))
+                .map(|(tx_hash, _)| tx_hash.clone())
+                .collect();
+            if !hashes.is_empty() {
+                send_to(peer, encode_hashes(hashes)).await;
             }
         }
     }

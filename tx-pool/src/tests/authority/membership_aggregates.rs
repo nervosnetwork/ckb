@@ -727,3 +727,111 @@ fn multi_edit_admission_reuses_precomputed_ancestors_on_eviction_and_rbf() {
     );
     check_oracle("after RBF with pooled ancestor");
 }
+
+#[test]
+fn descendant_closed_eviction_preserves_warm_unproposed_ranks() {
+    use super::super::state::OwnerEdit;
+    use super::common::{accept, commit_edits, config, output_tx, spend, store};
+
+    let pool = store();
+    let limit = config().max_ancestors_count;
+
+    // Two disjoint families: A -> B -> C and D -> E.
+    let a = accept(&pool, output_tx(9_500), 1_000, 10, Status::Pending);
+    let b = accept(
+        &pool,
+        spend(9_501, &[OutPoint::new(a.clone(), 0)], &[]),
+        2_000,
+        10,
+        Status::Pending,
+    );
+    let c = accept(
+        &pool,
+        spend(9_502, &[OutPoint::new(b.clone(), 0)], &[]),
+        3_000,
+        10,
+        Status::Pending,
+    );
+    let d = accept(&pool, output_tx(9_503), 4_000, 10, Status::Pending);
+    let e = accept(
+        &pool,
+        spend(9_504, &[OutPoint::new(d.clone(), 0)], &[]),
+        5_000,
+        10,
+        Status::Pending,
+    );
+
+    // Warm rank index.
+    let before = pool.ranked_detail(&a, limit).unwrap();
+    assert_eq!(before.pending_count, 5);
+    assert!(
+        pool.state_read()
+            .unproposed_ranks
+            .is_current(pool.state_read().rank_generation, limit)
+    );
+
+    // Descendant-closed removal of {B, C} leaves A, D, E's ancestor sets unchanged:
+    // `unproposed_ranks` must remain warm via incremental removals.
+    let old_b = pool.point(&b).1.unwrap();
+    let old_c = pool.point(&c).1.unwrap();
+    commit_edits(
+        &pool,
+        vec![
+            OwnerEdit::remove(hash_key(&c), old_c),
+            OwnerEdit::remove(hash_key(&b), old_b),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
+            state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "descendant-closed removal of B -> C must keep unproposed_ranks warm"
+        );
+    }
+    let detail_a = pool.ranked_detail(&a, limit).unwrap();
+    let detail_d = pool.ranked_detail(&d, limit).unwrap();
+    let detail_e = pool.ranked_detail(&e, limit).unwrap();
+    assert_eq!(detail_a.pending_count, 3);
+    assert_eq!(detail_a.rank_in_pending, 3);
+    // Verify warm incremental ranks match an independent cold rebuild byte-for-byte.
+    {
+        let mut state = pool.state_write();
+        state.unproposed_ranks = super::super::ranks::RankedPriorities::invalid();
+    }
+    assert_eq!(pool.ranked_detail(&a, limit).unwrap(), detail_a);
+    assert_eq!(pool.ranked_detail(&d, limit).unwrap(), detail_d);
+    assert_eq!(pool.ranked_detail(&e, limit).unwrap(), detail_e);
+
+    // Confirming parent D while its child E survives detaches D from E.parents
+    // and changes E's ancestors, so unproposed_ranks must invalidate cleanly.
+    let old_d = pool.point(&d).1.unwrap();
+    let old_e = pool.point(&e).1.unwrap();
+    let mut next_e_acc = old_e.accepted().unwrap().clone();
+    assert!(next_e_acc.parents.remove(&hash_key(&d)));
+    let next_e = old_e.with_phase(Phase::Accepted(next_e_acc));
+    commit_edits(
+        &pool,
+        vec![
+            OwnerEdit::remove(hash_key(&d), old_d),
+            OwnerEdit::new(hash_key(&e), Some(old_e), Some(next_e)),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
+            !state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "confirming parent D with surviving child E must invalidate unproposed_ranks"
+        );
+    }
+    let detail_e_after = pool.ranked_detail(&e, limit).unwrap();
+    assert_eq!(detail_e_after.pending_count, 2);
+    assert_eq!(detail_e_after.rank_in_pending, 1);
+}

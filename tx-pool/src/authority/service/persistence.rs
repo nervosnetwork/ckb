@@ -3,7 +3,7 @@
 use super::{
     super::{
         model::{Entry, Phase, Source},
-        packing::Selection,
+        packing,
         store::Captured,
     },
     Error, Pool,
@@ -34,10 +34,9 @@ impl Pool {
             return Err(Error::Fault("persistence generation").into());
         }
         let base = self.config.persisted_data.clone();
-        let max_ancestors = self.config.max_ancestors_count;
         tokio::task::spawn_blocking(move || {
             let _save_guard = save_guard;
-            let saved = persistence_snapshot(captured, max_ancestors)?;
+            let saved = persistence_snapshot(captured)?;
             write_snapshot(&base, saved)
         })
         .await??;
@@ -72,18 +71,14 @@ impl Pool {
 
 /// Both partitions come from one cut. Drop the owners and chain snapshot
 /// before writing the file. The live pool keeps its history across reorgs.
-pub(super) fn persistence_snapshot(
-    captured: Captured,
-    max_ancestors: usize,
-) -> Result<PersistenceSnapshot, Error> {
+pub(super) fn persistence_snapshot(captured: Captured) -> Result<PersistenceSnapshot, Error> {
     let Captured {
         owners,
         snapshot,
         dependencies,
         ..
     } = captured;
-    let accepted = Selection::new_with_facts(&owners, None, max_ancestors, dependencies)?
-        .replay_transactions()?;
+    let accepted = packing::replay_transactions(&owners, dependencies)?;
     let recovery = recovery_transactions(owners, &snapshot);
     Ok(PersistenceSnapshot::new(accepted, recovery))
 }

@@ -206,19 +206,21 @@ impl Pool {
         if !job.current() {
             return Ok(false);
         }
-        let result = self
-            .commit_attempt(|| {
-                self.open()?;
-                membership::commit_admission(
-                    &self.store,
-                    &job.entry,
-                    Some(Arc::clone(&job.entry)),
-                    verified,
-                    &self.config,
-                    Admission::Commit,
-                )
-            })
-            .await;
+        let result = match membership::PreparedAdmissionInput::new(
+            &job.entry,
+            verified,
+            &self.config,
+            Admission::Commit,
+        ) {
+            Ok(prepared) => {
+                self.commit_attempt(|| {
+                    self.open()?;
+                    prepared.commit(&self.store, Some(Arc::clone(&job.entry)))
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
         match result {
             Ok(_) => Ok(true),
             Err(Error::Stale) => {

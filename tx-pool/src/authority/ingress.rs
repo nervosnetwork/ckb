@@ -83,12 +83,11 @@ fn is_fresh_unbanned(
     now: Instant,
     peer: Option<PeerIndex>,
     hash: [u8; 32],
-    seen_hashes: &mut FastHashSet<[u8; 32]>,
     seen_proposals: &mut FastHashSet<[u8; ProposalShortId::TOTAL_SIZE]>,
 ) -> bool {
-    is_fresh_in_state(state, now, peer, hash)
-        && seen_hashes.insert(hash)
-        && seen_proposals.insert(proposal_key(&hash))
+    // `proposal_key(&hash)` is `hash[..10]`, so tracking proposal keys already
+    // rejects both duplicate full hashes and short-ID collisions in one set.
+    is_fresh_in_state(state, now, peer, hash) && seen_proposals.insert(proposal_key(&hash))
 }
 
 struct ChunkQuota {
@@ -149,7 +148,6 @@ pub(super) fn commit_ingress_chunk(
     let (snapshot, fresh_prefix) = {
         let state = store.state_read();
         let now = Instant::now();
-        let mut seen_hashes = FastHashSet::default();
         let mut seen_proposals = FastHashSet::default();
         let count = items
             .iter()
@@ -162,7 +160,6 @@ pub(super) fn commit_ingress_chunk(
                         now,
                         source.residency_peer(),
                         hash,
-                        &mut seen_hashes,
                         &mut seen_proposals,
                     )
             })

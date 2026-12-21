@@ -26,10 +26,12 @@ pub(super) enum DescendantsUpdate {
     },
 }
 
-enum SingleDescendantsResult {
-    Done,
-    Finish(DescendantsUpdate),
-    FallbackBatch,
+/// Unified pre-commit graph impact returned by [`AuthorityState::prepare_descendants_update`]:
+/// carries both the post-edit descendant update and whether surviving members'
+/// ancestor scores in `unproposed_ranks` are invalidated by the batch.
+pub(super) struct PreparedGraphUpdate {
+    pub(super) descendants: Option<DescendantsUpdate>,
+    pub(super) invalidates_ranks: bool,
 }
 
 struct SurvivingRecompute {
@@ -361,13 +363,12 @@ impl AuthorityState {
         &mut self,
         edit_slice: &[OwnerEdit],
         mut precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
-    ) -> Result<Option<DescendantsUpdate>, Error> {
-        if let [edit] = edit_slice {
-            match self.prepare_single_descendants_update(edit, &mut precomputed_ancestors)? {
-                SingleDescendantsResult::Done => return Ok(None),
-                SingleDescendantsResult::Finish(update) => return Ok(Some(update)),
-                SingleDescendantsResult::FallbackBatch => {}
-            }
+    ) -> Result<PreparedGraphUpdate, Error> {
+        if let [edit] = edit_slice
+            && let Some(plan) =
+                self.prepare_single_descendants_update(edit, &mut precomputed_ancestors)?
+        {
+            return Ok(plan);
         }
         self.prepare_batch_descendants_update(edit_slice, precomputed_ancestors)
     }
@@ -376,16 +377,27 @@ impl AuthorityState {
         &mut self,
         edit: &OwnerEdit,
         precomputed_ancestors: &mut Option<([u8; 32], FastHashSet<[u8; 32]>)>,
-    ) -> Result<SingleDescendantsResult, Error> {
+    ) -> Result<Option<PreparedGraphUpdate>, Error> {
         if edit.is_noop() {
-            return Ok(SingleDescendantsResult::Done);
+            return Ok(Some(PreparedGraphUpdate {
+                descendants: None,
+                invalidates_ranks: false,
+            }));
         }
         match (edit.before_accepted(), edit.after_accepted()) {
-            (None, None) => Ok(SingleDescendantsResult::Done),
+            (None, None) => Ok(Some(PreparedGraphUpdate {
+                descendants: None,
+                invalidates_ranks: false,
+            })),
             (None, Some(after)) => {
+                let has_child = !self.children.is_empty() && self.children.contains_key(&edit.hash);
                 if after.parents.is_empty() {
-                    return Ok(SingleDescendantsResult::Done);
+                    return Ok(Some(PreparedGraphUpdate {
+                        descendants: None,
+                        invalidates_ranks: has_child,
+                    }));
                 }
+                let invalidates_ranks = edit.ancestors.is_none() || has_child;
                 if let Some((_, ancestors)) =
                     precomputed_ancestors.take_if(|(hash, _)| *hash == edit.hash)
                 {
@@ -393,19 +405,21 @@ impl AuthorityState {
                         !ancestors.is_empty() && !ancestors.contains(&edit.hash),
                         "precomputed admission ancestors must be non-empty strict ancestors"
                     );
-                    return Ok(SingleDescendantsResult::Finish(
-                        DescendantsUpdate::PrecomputedAdd {
+                    return Ok(Some(PreparedGraphUpdate {
+                        descendants: Some(DescendantsUpdate::PrecomputedAdd {
                             own: Aggregate::one(after),
                             ancestors,
-                        },
-                    ));
+                        }),
+                        invalidates_ranks,
+                    }));
                 }
-                Ok(SingleDescendantsResult::Finish(
-                    DescendantsUpdate::Recompute {
+                Ok(Some(PreparedGraphUpdate {
+                    descendants: Some(DescendantsUpdate::Recompute {
                         added: vec![edit.hash],
                         recompute: FastHashSet::default(),
-                    },
-                ))
+                    }),
+                    invalidates_ranks,
+                }))
             }
             (Some(before), None) if !self.children.contains_key(&edit.hash) => {
                 if !before.parents.is_empty() {
@@ -414,9 +428,12 @@ impl AuthorityState {
                         self.subtract_descendant(&anc, own)?;
                     }
                 }
-                Ok(SingleDescendantsResult::Done)
+                Ok(Some(PreparedGraphUpdate {
+                    descendants: None,
+                    invalidates_ranks: false,
+                }))
             }
-            _ => Ok(SingleDescendantsResult::FallbackBatch),
+            _ => Ok(None),
         }
     }
 
@@ -500,10 +517,12 @@ impl AuthorityState {
         &mut self,
         edit_slice: &[OwnerEdit],
         precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
-    ) -> Result<Option<DescendantsUpdate>, Error> {
+    ) -> Result<PreparedGraphUpdate, Error> {
         let mut removed_accepted = FastHashSet::default();
         let mut added = Vec::new();
         let mut surviving_edits = Vec::new();
+        let mut missing_ancestors = false;
+        let mut added_with_child = false;
         for edit in edit_slice {
             if edit.is_noop() {
                 continue;
@@ -516,15 +535,30 @@ impl AuthorityState {
                 (None, Some(after)) => {
                     if !after.parents.is_empty() {
                         added.push(edit.hash);
+                        missing_ancestors |= edit.ancestors.is_none();
                     }
+                    added_with_child |=
+                        !self.children.is_empty() && self.children.contains_key(&edit.hash);
                 }
                 (Some(old), Some(new)) => {
                     surviving_edits.push((edit.hash, old, new));
                 }
             }
         }
+        let invalidates_ranks = !surviving_edits.is_empty()
+            || missing_ancestors
+            || added_with_child
+            || (!self.children.is_empty()
+                && removed_accepted.iter().any(|hash| {
+                    self.children
+                        .get(hash)
+                        .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
+                }));
         if removed_accepted.is_empty() && added.is_empty() && surviving_edits.is_empty() {
-            return Ok(None);
+            return Ok(PreparedGraphUpdate {
+                descendants: None,
+                invalidates_ranks,
+            });
         }
 
         let removed_ancestor_closed = self.removed_is_ancestor_closed(&removed_accepted)?;
@@ -575,7 +609,10 @@ impl AuthorityState {
         }
 
         if added.is_empty() && recompute.is_empty() {
-            return Ok(None);
+            return Ok(PreparedGraphUpdate {
+                descendants: None,
+                invalidates_ranks,
+            });
         }
         if let Some((pre_hash, ancestors)) = precomputed_ancestors
             && recompute.is_empty()
@@ -591,12 +628,18 @@ impl AuthorityState {
                     && ancestors.iter().all(|a| !removed_accepted.contains(a)),
                 "precomputed batch admission ancestors must be live strict ancestors"
             );
-            return Ok(Some(DescendantsUpdate::PrecomputedAdd {
-                own: Aggregate::one(after),
-                ancestors,
-            }));
+            return Ok(PreparedGraphUpdate {
+                descendants: Some(DescendantsUpdate::PrecomputedAdd {
+                    own: Aggregate::one(after),
+                    ancestors,
+                }),
+                invalidates_ranks,
+            });
         }
-        Ok(Some(DescendantsUpdate::Recompute { added, recompute }))
+        Ok(PreparedGraphUpdate {
+            descendants: Some(DescendantsUpdate::Recompute { added, recompute }),
+            invalidates_ranks,
+        })
     }
 
     pub(super) fn finish_descendants_update(

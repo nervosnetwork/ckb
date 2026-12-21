@@ -8,7 +8,7 @@ use crate::{
     },
     component::entry::TxEntrySnapshot,
     error::Reject,
-    util::{FastHashMap, FastHashSet, fast_hash_map},
+    util::{FastHashMap, FastHashSet},
 };
 use ckb_types::{core::Capacity, packed::Byte32};
 use std::{collections::BTreeSet, ops::Deref, sync::Arc};
@@ -243,8 +243,9 @@ pub(super) fn state_ancestors(
     })
 }
 
-/// Descendant-before-parent topological order over `removed`, breaking ties by
-/// smallest full hash so removal callbacks remain deterministic.
+/// Descendant-before-parent topological order over a descendant-closed `removed`
+/// set, using `state.children` counts directly and breaking ties by smallest
+/// full hash so removal callbacks remain deterministic.
 pub(in crate::authority) fn removal_order(
     state: &AuthorityState,
     removed: &FastHashSet<[u8; 32]>,
@@ -252,25 +253,21 @@ pub(in crate::authority) fn removal_order(
     if removed.len() <= 1 {
         return Ok(removed.iter().copied().collect());
     }
-    let mut counts: FastHashMap<[u8; 32], usize> = fast_hash_map(removed.len());
-    for hash in removed {
-        counts.insert(*hash, 0);
-    }
-    for hash in removed {
-        let entry = state.owner(hash).ok_or(Error::Stale)?;
-        for parent in &accepted(entry)?.parents {
-            if let Some(count) = counts.get_mut(parent) {
-                *count = count
-                    .checked_add(1)
-                    .ok_or(Error::Fault("removal order count"))?;
-            }
+    let mut counts: FastHashMap<[u8; 32], usize> = FastHashMap::default();
+    let mut leaves = BTreeSet::new();
+    for &hash in removed {
+        let children = state.children.get(&hash);
+        debug_assert!(
+            children.is_none_or(|set| set.iter().all(|child| removed.contains(child))),
+            "removal_order requires a descendant-closed set"
+        );
+        let count = children.map_or(0, super::super::state::ReaderSet::len);
+        if count == 0 {
+            leaves.insert(hash);
+        } else {
+            counts.insert(hash, count);
         }
     }
-    let mut leaves: BTreeSet<[u8; 32]> = counts
-        .iter()
-        .filter(|(_, count)| **count == 0)
-        .map(|(hash, _)| *hash)
-        .collect();
     let mut order = Vec::with_capacity(removed.len());
     while let Some(hash) = leaves.pop_first() {
         let entry = state.owner(&hash).ok_or(Error::Stale)?;

@@ -3050,8 +3050,7 @@ async fn save_omits_chain_spent_history_without_losing_live_recovery() {
     captured
         .owners
         .sort_by_key(|entry| !Arc::ptr_eq(entry, &indirect));
-    let saved =
-        persistence::persistence_snapshot(captured, configuration.max_ancestors_count).unwrap();
+    let saved = persistence::persistence_snapshot(captured).unwrap();
     assert_eq!(saved.recovery, expected);
 
     within(pool.save()).await.unwrap();

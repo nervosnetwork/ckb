@@ -634,3 +634,63 @@ fn rbf_replacement_broadcasts_only_replacement_and_drops_victim_family() {
         assert_eq!(mock.sent_messages_len(), 1);
     });
 }
+
+#[test]
+fn send_bulk_of_tx_hashes_shares_serialized_payload_and_excludes_origins() {
+    let (_chain, relayer, always_success_out_point) = build_chain(3);
+    let tx_local = new_transaction(&relayer, 1, &always_success_out_point);
+    let tx_from_p1 = new_transaction(&relayer, 2, &always_success_out_point);
+    let tx_from_p2 = new_transaction(&relayer, 3, &always_success_out_point);
+    let h_local = tx_local.hash();
+    let h_p1 = tx_from_p1.hash();
+    let h_p2 = tx_from_p2.hash();
+
+    let p1 = PeerIndex::from(31);
+    let p2 = PeerIndex::from(32);
+    let p3 = PeerIndex::from(33);
+    let p4 = PeerIndex::from(34);
+
+    // Queue three accepted announcements directly: one local (`None`), one from `p1`, one from `p2`.
+    let state = relayer.shared.state();
+    state.record_accepted_tx(h_local.clone(), None);
+    state.record_accepted_tx(h_p1.clone(), Some(p1));
+    state.record_accepted_tx(h_p2.clone(), Some(p2));
+
+    let mock = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    mock.set_full_relay_peers(vec![p1, p2, p3, p4]);
+    let mock_handle = Arc::clone(&mock);
+    let nc: Arc<dyn ckb_network::CKBProtocolContext + Sync> = mock_handle;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let encode = |hashes: Vec<Byte32>| {
+        packed::RelayMessage::new_builder()
+            .set(
+                packed::RelayTransactionHashes::new_builder()
+                    .tx_hashes(hashes)
+                    .build(),
+            )
+            .build()
+            .as_bytes()
+    };
+
+    runtime.block_on(async {
+        relayer.send_bulk_of_tx_hashes(&nc).await;
+        let proto = SupportProtocols::RelayV3.protocol_id();
+        let full = encode(vec![h_local.clone(), h_p1.clone(), h_p2.clone()]);
+        assert!(mock.has_sent(proto, p3, full.clone()));
+        assert!(mock.has_sent(proto, p4, full));
+        assert!(mock.has_sent(proto, p1, encode(vec![h_local.clone(), h_p2.clone()])));
+        assert!(mock.has_sent(proto, p2, encode(vec![h_local.clone(), h_p1.clone()])));
+        assert_eq!(mock.sent_messages_len(), 4);
+
+        // Origin-only batch must send nothing back to the originating peer.
+        let tx_only_p1 = Byte32::new([0xee; 32]);
+        state.record_accepted_tx(tx_only_p1, Some(p1));
+        mock.set_full_relay_peers(vec![p1]);
+        relayer.send_bulk_of_tx_hashes(&nc).await;
+        assert_eq!(mock.sent_messages_len(), 4);
+    });
+}

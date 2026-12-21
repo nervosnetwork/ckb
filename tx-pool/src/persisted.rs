@@ -27,7 +27,7 @@ const PERSISTENCE_READ_FACTOR: usize = 2;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PersistenceSnapshot {
-    /// Accepted replay prefix produced by `Selection::replay_transactions`.
+    /// Accepted replay prefix produced by `packing::replay_transactions`.
     /// Preserve that order: raw bodies cannot reconstruct expanded cell-dep constraints.
     pub(crate) accepted: Vec<TransactionView>,
     pub(crate) recovery: Vec<TransactionView>,

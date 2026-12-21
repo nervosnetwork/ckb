@@ -1,9 +1,12 @@
 //! Owner edit preflight validation and atomic index transitions for [`AuthorityState`].
 
-use super::{AuthorityState, CommitOutcome, clear_if_owner, insert_reader, remove_reader};
+use super::{
+    AuthorityState, CommitOutcome, clear_if_owner, descendants::PreparedGraphUpdate, insert_reader,
+    remove_reader,
+};
 use crate::{
     authority::{
-        budget::{Account, Amount, Limits},
+        budget::{Limits, UsageTransition},
         eviction::EvictionKey,
         membership::Aggregate,
         model::{Accepted, Entry, Error, OutPointKey, Phase, Status, proposal_key},
@@ -11,41 +14,7 @@ use crate::{
     },
     util::{FastHashMap, FastHashSet, OutPointMap, fast_hash_map},
 };
-use ckb_network::PeerIndex;
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
-
-struct PeerUsageSnapshot {
-    first: Option<(PeerIndex, Amount)>,
-    extra: Vec<(PeerIndex, Amount)>,
-}
-
-impl PeerUsageSnapshot {
-    fn into_iter(self) -> impl Iterator<Item = (PeerIndex, Amount)> {
-        self.first.into_iter().chain(self.extra)
-    }
-}
-
-#[derive(Default)]
-struct EditPassState {
-    new_wait_entries: Vec<([u8; 32], Arc<Entry>)>,
-    rank_dirty: bool,
-    single_affected: Option<[u8; 32]>,
-    extra_affected: Vec<[u8; 32]>,
-}
-
-impl EditPassState {
-    fn record_affected(&mut self, hash: [u8; 32], replaced_accepted: bool) {
-        if replaced_accepted {
-            self.rank_dirty = true;
-        } else if !self.rank_dirty {
-            if self.single_affected.is_none() {
-                self.single_affected = Some(hash);
-            } else {
-                self.extra_affected.push(hash);
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct PreservedIndexKeys {
@@ -146,21 +115,18 @@ impl OwnerEdit {
     }
 }
 
-/// Stack-first batch of owner edits so common single-owner commits allocate
-/// zero `Vec<OwnerEdit>` heap memory.
+/// Stack-first batch of owner edits carrying optional eviction boundary hints
+/// and precomputed candidate ancestors. Keeping `One` and `Many` as disjoint
+/// enum variants keeps `EditBatch` compact on the single-owner fast path with
+/// zero `Vec<OwnerEdit>` heap allocation.
 pub(in crate::authority) enum EditBatch {
     One {
         edit: OwnerEdit,
-        /// Precomputed strict live ancestors for a simple single-owner
-        /// acceptance so `finish_descendants_update` skips a second ancestor DFS.
         precomputed_ancestors: Option<FastHashSet<[u8; 32]>>,
     },
     Many {
         edits: Vec<OwnerEdit>,
-        /// Earliest pending key observed before the batch's removals.
         first_pending: Option<EvictionKey>,
-        /// Precomputed strict live ancestors for the batch's single newly
-        /// admitted candidate when its post-edit ancestor closure is unchanged.
         precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     },
 }
@@ -193,6 +159,29 @@ impl EditBatch {
         }
     }
 
+    pub(in crate::authority) fn many_with_plan(
+        edits: Vec<OwnerEdit>,
+        first_pending: Option<EvictionKey>,
+        precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
+    ) -> Self {
+        Self::Many {
+            edits,
+            first_pending,
+            precomputed_ancestors,
+        }
+    }
+
+    pub(in crate::authority) fn as_slice(&self) -> &[OwnerEdit] {
+        match self {
+            Self::One { edit, .. } => std::slice::from_ref(edit),
+            Self::Many { edits, .. } => edits,
+        }
+    }
+
+    pub(in crate::authority) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
     fn take_precomputed_ancestors(&mut self) -> Option<([u8; 32], FastHashSet<[u8; 32]>)> {
         match self {
             Self::One {
@@ -207,29 +196,19 @@ impl EditBatch {
             } => precomputed_ancestors.take(),
         }
     }
-
-    pub(in crate::authority) fn as_slice(&self) -> &[OwnerEdit] {
-        match self {
-            Self::One { edit, .. } => std::slice::from_ref(edit),
-            Self::Many { edits, .. } => edits,
-        }
-    }
-
-    pub(in crate::authority) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
 }
 
 impl AuthorityState {
     /// Check all recoverable preflight conditions BEFORE reserving outbox
-    /// notices or mutating live state.
+    /// notices or mutating live state, returning the verified net account
+    /// transition for [`Self::apply_edits`].
     pub(in crate::authority) fn preflight_edits(
         &self,
         edits: &[OwnerEdit],
         limits: &Limits,
         now: Instant,
         wake_keys: &[OutPointKey],
-    ) -> Result<(), Error> {
+    ) -> Result<UsageTransition, Error> {
         let mut new_owners = 0usize;
         let mut new_accepted = 0usize;
         let mut touches_accepted = false;
@@ -272,17 +251,7 @@ impl AuthorityState {
         if new_owners > 0 {
             self.preflight_owner_conflicts(edits, new_owners, new_accepted, now)?;
         }
-        if let [edit] = edits {
-            self.usage
-                .check_single(edit.before.as_deref(), edit.after.as_deref(), limits)?;
-        } else {
-            self.usage.check_delta(
-                edits.iter().filter_map(|edit| edit.before.as_deref()),
-                edits.iter().filter_map(|edit| edit.after.as_deref()),
-                limits,
-            )?;
-        }
-        Ok(())
+        self.usage.plan_edits(edits, limits)
     }
 
     fn preflight_owner_conflicts(
@@ -364,46 +333,27 @@ impl AuthorityState {
         Ok(())
     }
 
-    fn before_peer_usage(&self, edits: &[OwnerEdit]) -> PeerUsageSnapshot {
-        let mut first: Option<(PeerIndex, Amount)> = None;
-        let mut extra: Vec<(PeerIndex, Amount)> = Vec::new();
-        for peer in edits
-            .iter()
-            .filter_map(|e| e.before.as_deref().and_then(Entry::preaccepted_peer))
-        {
-            match first {
-                None => first = Some((peer, self.usage.get(Account::Peer(peer)))),
-                Some((first_peer, _))
-                    if first_peer != peer && !extra.iter().any(|(p, _)| *p == peer) =>
-                {
-                    extra.push((peer, self.usage.get(Account::Peer(peer))));
-                }
-                _ => {}
-            }
-        }
-        PeerUsageSnapshot { first, extra }
-    }
-
     /// Apply preflighted edits in three passes so wakeups see the final graph.
     /// 1. For each edit detach its old owner, install its replacement and update indexes.
     /// 2. Register new `Waiting`/`Replaced` rows against the final `spenders` table.
     /// 3. Fire dependency wakes when waiters exist.
     pub(in crate::authority) fn apply_edits(
         &mut self,
-        mut edits: EditBatch,
+        mut batch: EditBatch,
         mut extra_wake_keys: Vec<OutPointKey>,
+        usage: UsageTransition,
         queues: &Queues,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
-        let precomputed_ancestors = edits.take_precomputed_ancestors();
-        let edit_slice = edits.as_slice();
-        let before_fixed = self.usage.fixed_snapshot();
-        let before_peers = self.before_peer_usage(edit_slice);
+        let precomputed_ancestors = batch.take_precomputed_ancestors();
+        let edit_slice = batch.as_slice();
         let had_waiters = !self.waiters.is_empty();
         self.collect_derived_wake_keys(edit_slice, had_waiters, &mut extra_wake_keys);
 
-        let descendants_update =
-            self.prepare_descendants_update(edit_slice, precomputed_ancestors)?;
+        let PreparedGraphUpdate {
+            descendants: descendants_update,
+            invalidates_ranks,
+        } = self.prepare_descendants_update(edit_slice, precomputed_ancestors)?;
         // Unrelated history may outlive many blocks. Only a matching wake
         // key couples an otherwise independent insert to the waiter index.
         let pure_leaf_insert = if extra_wake_keys.is_empty() {
@@ -420,57 +370,54 @@ impl AuthorityState {
             None
         };
 
-        let mut pass = EditPassState::default();
+        if invalidates_ranks {
+            self.rank_generation = self.rank_generation.saturating_add(1);
+            self.unproposed_ranks
+                .invalidate_into(&mut outcome.retired.ranks);
+        }
+        let skip_rank_updates = invalidates_ranks
+            || !self
+                .unproposed_ranks
+                .is_current(self.rank_generation, usize::MAX);
 
-        let (one, many) = match edits {
-            EditBatch::One { edit, .. } => (Some(edit), Vec::new().into_iter()),
+        let (first_pending, one, many) = match batch {
+            EditBatch::One { edit, .. } => (None, Some(edit), Vec::new().into_iter()),
             EditBatch::Many {
                 edits,
                 first_pending,
                 ..
-            } => {
-                // Remember the pre-edit boundary first. Attaching a cheaper
-                // pending owner below will move it back in the same commit.
-                if let Some(start) = first_pending {
-                    self.pending_eviction_start = Some(start);
-                }
-                (None, edits.into_iter())
-            }
+            } => (first_pending, None, edits.into_iter()),
         };
+        // Remember the pre-edit boundary first. Attaching a cheaper
+        // pending owner below will move it back in the same commit.
+        if let Some(start) = first_pending {
+            self.pending_eviction_start = Some(start);
+        }
+        let mut new_wait_entries = Vec::new();
         for edit in one.into_iter().chain(many) {
-            self.apply_one_edit(edit, queues, &mut pass, outcome)?;
+            self.apply_one_edit(
+                edit,
+                queues,
+                skip_rank_updates,
+                &mut new_wait_entries,
+                outcome,
+            );
         }
 
         if let Some(update) = descendants_update {
             self.finish_descendants_update(update)?;
         }
 
-        if pass.rank_dirty
-            || (!self.children.is_empty()
-                && pass
-                    .single_affected
-                    .into_iter()
-                    .chain(pass.extra_affected)
-                    .any(|hash| self.children.contains_key(&hash)))
-        {
-            self.rank_generation = self.rank_generation.saturating_add(1);
-            self.unproposed_ranks
-                .invalidate_into(&mut outcome.retired.ranks);
-        }
-
-        if !pass.new_wait_entries.is_empty() || (had_waiters && !extra_wake_keys.is_empty()) {
+        if !new_wait_entries.is_empty() || (had_waiters && !extra_wake_keys.is_empty()) {
             self.register_and_fire_waiters(
                 had_waiters,
-                pass.new_wait_entries,
+                new_wait_entries,
                 extra_wake_keys,
                 outcome,
             )?;
         }
 
-        if self
-            .usage
-            .has_returned_capacity_since(before_fixed, before_peers.into_iter())
-        {
+        if self.usage.apply_transition(usage) {
             outcome.maintenance_ready = true;
         }
         self.record_mutation(pure_leaf_insert);
@@ -481,11 +428,12 @@ impl AuthorityState {
         &mut self,
         edit: OwnerEdit,
         queues: &Queues,
-        pass: &mut EditPassState,
+        skip_rank_updates: bool,
+        new_wait_entries: &mut Vec<([u8; 32], Arc<Entry>)>,
         outcome: &mut CommitOutcome,
-    ) -> Result<(), Error> {
+    ) {
         if edit.is_noop() {
-            return Ok(());
+            return;
         }
         let same_resolved_cells = edit.keeps_resolved_cells();
         let OwnerEdit {
@@ -512,8 +460,7 @@ impl AuthorityState {
             before_status == Some(Status::Proposed) || after_status == Some(Status::Proposed);
         if affects_accepted {
             outcome.template_changed = true;
-            pass.record_affected(hash, before_accepted && after_accepted);
-            if !pass.rank_dirty {
+            if !skip_rank_updates {
                 self.unproposed_ranks.update(
                     self.rank_generation,
                     before.as_deref().zip(before_status),
@@ -575,7 +522,6 @@ impl AuthorityState {
             after_status,
             before_parents,
         };
-        self.usage.apply_edit(before.as_deref(), after.as_deref())?;
 
         if let Some(old) = &before {
             let after_parents = after
@@ -585,14 +531,7 @@ impl AuthorityState {
             self.detach_owner(hash, old, after_parents, transition, queues, outcome);
         }
         if let Some(new) = after {
-            self.attach_owner(
-                hash,
-                new,
-                transition,
-                queues,
-                &mut pass.new_wait_entries,
-                outcome,
-            );
+            self.attach_owner(hash, new, transition, queues, new_wait_entries, outcome);
         }
         if affects_accepted {
             self.accepted_revision = self.accepted_revision.wrapping_add(1);
@@ -600,7 +539,6 @@ impl AuthorityState {
         if affects_proposed {
             self.proposed_revision = self.proposed_revision.wrapping_add(1);
         }
-        Ok(())
     }
 
     #[expect(

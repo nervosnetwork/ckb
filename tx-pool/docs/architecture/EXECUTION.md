@@ -147,14 +147,16 @@ task only if thread spawn fails), batches multi-rejection writes into one
 `RecentReject` RocksDB `WriteBatch`, and parks on a `Condvar` (`wake_lock` /
 `wake_cond`) guarded by `wake_epoch` and `publisher_sleeping` (`Ordering::SeqCst`)
 with zero periodic polling sleep. For local fast-path admissions whose leading FIFO effects are purely
-non-blocking in-memory updates (relay handoff, in-memory `FeeEstimator`, and
-callbacks registered via `register_nonblocking_callbacks`),
+non-blocking in-memory updates (relay handoff and callbacks registered via
+`register_nonblocking_callbacks`, when no active `FeeEstimator` write lock is
+required),
 [`Batch::activate_nonblocking`](../../src/authority/notice.rs) flat-combines and
 drains the ready non-blocking prefix inline (up to 32 batches per round, at most
 2 rounds) under the same exclusive publisher lease using a `SeqCst` Dekker
 `publisher_contended` handshake, waking `TxPoolPublisher` only when a blocking
-head (blocking external callback, `RecentReject` DB write, peer ban, or block
-update), shutdown close, or bounded-prefix spillover needs it.
+head (blocking external callback, active `FeeEstimator` write-lock update,
+`RecentReject` DB write, peer ban, or block update), shutdown close, or
+bounded-prefix spillover needs it.
 
 An empty background queue does not contend for compute capacity. Its worker
 still observes budget notifications, including accounting faults. Queued work
@@ -570,8 +572,9 @@ The dedicated `TxPoolPublisher` OS thread owns the endpoints for the generation
 (falling back to an async task only if thread creation fails) and parks on
 `wake_lock`/`wake_cond` (`Condvar`) via `wake_epoch` + `publisher_sleeping`
 (`Ordering::SeqCst`) whenever drained or idle—there is no timed polling sleep.
-For non-blocking in-memory local fast-path batches (including non-blocking
-notification callbacks and `FeeEstimator` updates),
+For non-blocking in-memory local fast-path batches (relay handoff and
+non-blocking notification callbacks when no active `FeeEstimator` write lock is
+required),
 [`Batch::activate_nonblocking`](../../src/authority/notice.rs) flat-combines and
 drains up to 32 ready non-blocking batches per round (at most 2 rounds) inline
 under the same exclusive publisher lease without waking `TxPoolPublisher`.

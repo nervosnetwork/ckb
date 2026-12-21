@@ -45,9 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Committed effects publish strictly after lock release on a dedicated
     `TxPoolPublisher` OS thread (which owns `FeeEstimator`, relay,
     `RecentReject` batched RocksDB writes, peer bans, and blocking callbacks),
-    while non-blocking in-memory local fast-path batches (including
-    non-blocking subscriber-gated `NotifyController` fan-out and `FeeEstimator`
-    events) flat-combine inline via `Batch::activate_nonblocking`.
+    while non-blocking in-memory local fast-path batches (relay handoff and
+    non-blocking subscriber-gated `NotifyController` fan-out when no active
+    `FeeEstimator` write lock is required) flat-combine inline via
+    `Batch::activate_nonblocking`.
   - Only accepted owners supply public transaction bodies and `pending`/`proposed`
     status; other queries use the existing recent-rejection or `unknown` fallback.
 - Replace intermediate message channels and request-worker threads with direct

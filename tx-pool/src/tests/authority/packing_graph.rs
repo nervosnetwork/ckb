@@ -635,14 +635,17 @@ fn live_eviction_ranks(
         state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
     };
     let mut state = AuthorityState::new(Arc::clone(snapshot));
-    let edits = owners
+    let edits: Vec<_> = owners
         .iter()
         .map(|owner| OwnerEdit::insert(owner.hash_bytes(), Arc::clone(owner)))
         .collect();
     let config = crate::authority::tests::common::config();
+    let limits = crate::authority::budget::Limits::new(&config, snapshot.consensus())?;
+    let usage = state.usage.plan_edits(&edits, &limits)?;
     state.apply_edits(
         EditBatch::many(edits),
         Vec::new(),
+        usage,
         &Queues::new(config.verify_ordering, config.max_tx_verify_cycles),
         &mut CommitOutcome::default(),
     )?;
@@ -840,10 +843,11 @@ fn causal_evaluation_finishes_the_last_ready_branch_first() {
         &[vec![], vec![0], vec![0], vec![], vec![1, 2, 3]],
         |_, _| (1, 1, 0),
     );
-    let selection = Selection::new(&owners, &snapshot, 5).unwrap();
+    let (_, _, topological) =
+        Graph::build_topology(&Candidate::capture(&owners, &snapshot)).unwrap();
     // Root 3 precedes root 0; after 0 makes both children ready, child 2
     // precedes child 1. This order also determines cyclic replay's fallback.
-    assert_eq!(selection.dag().unwrap().topological, vec![3, 0, 2, 1, 4]);
+    assert_eq!(topological, vec![3, 0, 2, 1, 4]);
 }
 
 #[test]
@@ -1088,10 +1092,13 @@ fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
             });
         }
         let selection = Selection::new(&owners, &snapshot, 2).unwrap();
-        assert_eq!(
-            selection.replay_transactions(),
-            Err(PackingError::Projection)
-        );
+        assert!(matches!(
+            super::replay_transactions(
+                &owners,
+                crate::authority::store::DependencyFacts::default()
+            ),
+            Err(Error::Fault("template graph"))
+        ));
         if status == Status::Proposed {
             assert_eq!(
                 selection.for_block().and_then(
@@ -1139,7 +1146,7 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
     // Pack only the top two transactions (third does not fit).
     let two_limit = TemplatePackingLimits::new(sizes[0] + sizes[1] + 50, 1_000);
     let (packed_two, _, _) = cache
-        .pack_transactions(&selection, &captured, 100, two_limit, [0u8; 32])
+        .pack_transactions(&selection, &captured, 100, two_limit)
         .unwrap();
     assert_eq!(packed_two.len(), 2);
 
@@ -1161,7 +1168,7 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
     // After packing ALL eligible Proposed txs (`AllEligiblePacked`), any limit
     // that still fits `(used_bytes, used_cycles)` hits the cache.
     let (packed_all, _, _) = cache
-        .pack_transactions(&selection, &captured, 100, expanded, [0u8; 32])
+        .pack_transactions(&selection, &captured, 100, expanded)
         .unwrap();
     assert_eq!(packed_all.len(), 3);
     assert!(

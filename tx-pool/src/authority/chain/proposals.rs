@@ -32,16 +32,34 @@ pub(super) fn proposal_status_changes(
 struct SurvivingGraph<'a> {
     state: &'a AuthorityState,
     edits: FastHashMap<[u8; 32], &'a OwnerEdit>,
+    /// True when every accepted-affecting edit removes an isolated owner with
+    /// zero parents and zero children, leaving all surviving connected
+    /// components and their live descendant aggregates untouched.
+    preserves_connected_components: bool,
 }
 
 impl<'a> SurvivingGraph<'a> {
     fn new(state: &'a AuthorityState, edits: &'a [OwnerEdit]) -> Self {
-        let edits = edits
-            .iter()
-            .filter(|edit| edit.affects_accepted())
-            .map(|edit| (edit.hash, edit))
-            .collect();
-        Self { state, edits }
+        let mut preserves_connected_components = true;
+        let mut accepted_edits = FastHashMap::default();
+        for edit in edits {
+            if !edit.affects_accepted() {
+                continue;
+            }
+            if preserves_connected_components
+                && !(edit.after_accepted().is_none()
+                    && edit.before_accepted().is_some_and(|a| a.parents.is_empty())
+                    && !state.children.contains_key(&edit.hash))
+            {
+                preserves_connected_components = false;
+            }
+            accepted_edits.insert(edit.hash, edit);
+        }
+        Self {
+            state,
+            edits: accepted_edits,
+            preserves_connected_components,
+        }
     }
 
     fn owner(&self, hash: &[u8; 32]) -> Option<(&'a Arc<Entry>, &'a Accepted)> {
@@ -154,7 +172,7 @@ pub(super) fn append_proposal_callbacks(
             descendants: own,
         }
     };
-    if graph.edits.is_empty() && state.certifies_ancestor_limit(max_ancestors) {
+    if graph.preserves_connected_components && state.certifies_ancestor_limit(max_ancestors) {
         let mut anc_seen = FastHashSet::default();
         let mut anc_stack = Vec::new();
         for (hash, entry, value, after_status) in transitions {

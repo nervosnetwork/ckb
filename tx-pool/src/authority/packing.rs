@@ -7,7 +7,7 @@ mod ordering;
 mod run;
 mod traversal;
 
-pub(super) use cache::Cache;
+pub(super) use cache::{Cache, ValidatedDao};
 pub(super) use ordering::executable;
 
 use super::model::{self, Accepted, Error, Status};
@@ -19,7 +19,7 @@ use crate::component::{
 };
 use ckb_snapshot::Snapshot;
 use ckb_types::{
-    core::{Capacity, Cycle},
+    core::{Capacity, Cycle, TransactionView},
     packed::{Byte32, ProposalShortId, ProposalShortIdReader},
     prelude::Reader,
 };
@@ -95,6 +95,28 @@ enum SelectionGraph {
     /// edge/topological/ancestor arrays allocated.
     Independent,
     Dag(Arc<Graph>),
+}
+
+/// Build persistence replay order directly from accepted owners without
+/// computing miner selection ancestor aggregates.
+pub(in crate::authority) fn replay_transactions(
+    owners: &[Arc<model::Entry>],
+    dependencies: DependencyFacts,
+) -> Result<Vec<TransactionView>, Error> {
+    let candidates = Candidate::capture_with(owners, |_| Status::Pending);
+    if dependencies.no_pool_parents {
+        return Ok(ordering::replay_order(
+            &candidates,
+            None,
+            dependencies.no_spent_deps,
+        )?);
+    }
+    let (_, children, indegree) = Graph::build_links(&candidates)?;
+    Ok(ordering::replay_order(
+        &candidates,
+        Some((&children, indegree)),
+        dependencies.no_spent_deps,
+    )?)
 }
 
 /// Candidate order is the graph's node order. Construction either compiles that

@@ -107,14 +107,18 @@ impl Commit<'_> {
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        if !edits.is_empty() || !wake_keys.is_empty() {
-            self.state
-                .preflight_edits(edits.as_slice(), self.limits, self.now, &wake_keys)?;
-        }
+        let usage = if !edits.is_empty() || !wake_keys.is_empty() {
+            Some(
+                self.state
+                    .preflight_edits(edits.as_slice(), self.limits, self.now, &wake_keys)?,
+            )
+        } else {
+            None
+        };
         self.reserve_effects(effects, class)?;
-        if !edits.is_empty() || !wake_keys.is_empty() {
+        if let Some(usage) = usage {
             self.state
-                .apply_edits(edits, wake_keys, self.queues, &mut self.outcome)?;
+                .apply_edits(edits, wake_keys, usage, self.queues, &mut self.outcome)?;
         }
         Ok(())
     }

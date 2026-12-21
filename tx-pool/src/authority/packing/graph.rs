@@ -147,7 +147,6 @@ impl Index<usize> for Links {
 pub(super) struct Graph {
     pub(super) parents: Links,
     pub(super) children: Links,
-    pub(super) topological: Vec<usize>,
     pub(super) ancestors: Vec<PackageAggregate>,
 }
 
@@ -168,11 +167,9 @@ impl Graph {
         Ok(())
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Unique captured owners define every index. Parent lookup checks endpoints before constructing both edge directions."
-    )]
-    pub(super) fn new(candidates: &[Candidate<'_>], max_ancestors: usize) -> Result<Self, Error> {
+    pub(super) fn build_links(
+        candidates: &[Candidate<'_>],
+    ) -> Result<(Links, Links, Vec<usize>), Error> {
         let len = candidates.len();
         let mut positions = fast_hash_map(len);
         let mut edge_count = 0usize;
@@ -203,7 +200,14 @@ impl Graph {
         // children by candidate index, matching the original child row order.
         let parents = Links { offsets, edges };
         let children = parents.reverse_where(|_| true);
+        Ok((parents, children, indegree))
+    }
 
+    pub(super) fn check_acyclic(
+        children: &Links,
+        mut indegree: Vec<usize>,
+    ) -> Result<Vec<usize>, PackingError> {
+        let len = indegree.len();
         let mut ready: Vec<_> = indegree
             .iter()
             .enumerate()
@@ -215,25 +219,33 @@ impl Graph {
         while let Some(index) = ready.pop() {
             topological.push(index);
             for &child in &children[index] {
-                indegree[child] = indegree[child]
-                    .checked_sub(1)
-                    .ok_or(PackingError::Projection)?;
-                if indegree[child] == 0 {
+                let slot = indegree.get_mut(child).ok_or(PackingError::Projection)?;
+                *slot = slot.checked_sub(1).ok_or(PackingError::Projection)?;
+                if *slot == 0 {
                     ready.push(child);
                 }
             }
         }
         if topological.len() != len {
-            return Err(PackingError::CausalCycle.into());
+            return Err(PackingError::CausalCycle);
         }
-        // Release topology work buffers before allocating ancestor evaluation.
-        drop(ready);
-        drop(indegree);
+        Ok(topological)
+    }
+
+    pub(super) fn build_topology(
+        candidates: &[Candidate<'_>],
+    ) -> Result<(Links, Links, Vec<usize>), Error> {
+        let (parents, children, indegree) = Self::build_links(candidates)?;
+        let topological = Self::check_acyclic(&children, indegree)?;
+        Ok((parents, children, topological))
+    }
+
+    pub(super) fn new(candidates: &[Candidate<'_>], max_ancestors: usize) -> Result<Self, Error> {
+        let (parents, children, topological) = Self::build_topology(candidates)?;
         let ancestors = ancestor_totals(candidates, &parents, &topological, max_ancestors)?;
         Ok(Self {
             parents,
             children,
-            topological,
             ancestors,
         })
     }

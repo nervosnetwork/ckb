@@ -119,10 +119,10 @@ impl Admission {
     }
 }
 
-/// Precomputed off-lock admission context moved by value into preview or commit
-/// so single-owner commits avoid cloning `accepted_rtx` or `compact_hash` under
-/// `state.write()`.
-struct AdmissionInput<'a> {
+/// Immutable off-lock admission facts bound to one verified candidate and
+/// reused across outbox-full commit retries without recomputing compacted
+/// dependencies or base resource charges.
+pub(super) struct PreparedAdmissionInput<'a> {
     candidate: &'a Arc<Entry>,
     verified: &'a Verified,
     accepted_resolution: Arc<AcceptedResolution>,
@@ -131,6 +131,97 @@ struct AdmissionInput<'a> {
     compact_hash: Option<Byte32>,
     config: &'a TxPoolConfig,
     admission: Admission,
+}
+
+impl<'a> PreparedAdmissionInput<'a> {
+    pub(super) fn new(
+        candidate: &'a Arc<Entry>,
+        verified: &'a Verified,
+        config: &'a TxPoolConfig,
+        admission: Admission,
+    ) -> Result<Self, Error> {
+        let resolved = verified.resolved();
+        let accepted_resolution = AcceptedResolution::from_resolved(&resolved.transaction);
+        let base_charge = compute_accepted_base_amount(
+            &candidate.transaction,
+            &accepted_resolution,
+            verified.serialized_size(),
+            verified.cycles(),
+        )?;
+        let context_sensitive = transaction_depends_on_time(&resolved.transaction);
+        let compact_hash = admission
+            .is_submission()
+            .then(|| compact_packed(candidate.transaction.hash_ref()));
+        Ok(Self {
+            candidate,
+            verified,
+            accepted_resolution,
+            base_charge,
+            context_sensitive,
+            compact_hash,
+            config,
+            admission,
+        })
+    }
+
+    /// Commit (or preview) this prepared candidate against live pool state.
+    pub(super) fn commit(
+        &self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+    ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
+        let candidate_hash_b32 = self.candidate.hash();
+        if self.admission == Admission::Preview {
+            let reject = store.preview_with(|state, limits, now| {
+                #[cfg(test)]
+                store.run_preview_observer(&candidate_hash_b32);
+                match plan_admission_transition(state, limits, before, self)? {
+                    PlannedAdmission::Rejected(reject) => Ok(Some(reject)),
+                    PlannedAdmission::Accepted(edits, _) => {
+                        state.preflight_edits(edits.as_slice(), limits, now, &[])?;
+                        Ok(None)
+                    }
+                }
+            })?;
+            return Ok((None, reject));
+        }
+
+        let commit_op = |tx: &mut super::store::Commit<'_>| {
+            let retire = before
+                .as_ref()
+                .filter(|entry| Arc::ptr_eq(entry, self.candidate))
+                .cloned();
+            match plan_admission_transition(tx.state, tx.limits, before, self)? {
+                PlannedAdmission::Rejected(reject) => {
+                    if self.admission.is_submission() {
+                        ingress::commit_rejection_locked(
+                            tx,
+                            retire,
+                            &candidate_hash_b32,
+                            self.candidate.source,
+                            reject.clone(),
+                        )?;
+                    }
+                    Ok(Some(reject))
+                }
+                PlannedAdmission::Accepted(edits, effects) => {
+                    tx.commit_batch(
+                        edits,
+                        Vec::new(),
+                        effects,
+                        self.candidate.source.notice_class(),
+                    )?;
+                    Ok(None)
+                }
+            }
+        };
+        let (reject, batch) = if self.admission == Admission::CommitInline {
+            store.commit_with_inline_publish(commit_op)?
+        } else {
+            store.commit_with(commit_op)?
+        };
+        Ok((batch, reject))
+    }
 }
 
 struct PreparedAdmission {
@@ -170,14 +261,18 @@ fn collect_late_descendants(
     removed: &FastHashSet<[u8; 32]>,
 ) -> Result<LateReaders, Error> {
     let candidate_hash = candidate.hash_bytes();
+    let limit = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(removed.len());
     let mut direct = FastHashSet::default();
     for idx in 0..candidate.transaction.outputs().len() {
         let key = OutPointKey::from_parts(candidate_hash, idx as u32);
-        direct.extend(
-            state
-                .accepted_readers(&key)
-                .filter(|reader| !removed.contains(reader)),
-        );
+        for reader in state
+            .accepted_readers(&key)
+            .filter(|reader| !removed.contains(reader))
+        {
+            if direct.insert(reader) && direct.len() > limit {
+                return Err(component_limit());
+            }
+        }
     }
     if direct.is_empty() {
         return Ok(LateReaders {
@@ -185,11 +280,8 @@ fn collect_late_descendants(
             descendants: FastHashSet::default(),
         });
     }
-    let Some(descendants) = state.descendants_of_roots(
-        direct.iter().copied(),
-        Some(removed),
-        MAX_POOL_MUTATION_CANDIDATES.saturating_sub(removed.len()),
-    )?
+    let Some(descendants) =
+        state.descendants_of_roots(direct.iter().copied(), Some(removed), limit)?
     else {
         return Err(component_limit());
     };
@@ -289,7 +381,7 @@ fn compute_capacity_delta(
 fn evaluate_admission(
     state: &AuthorityState,
     limits: &Limits,
-    input: AdmissionInput<'_>,
+    input: &PreparedAdmissionInput<'_>,
 ) -> Result<PreparedAdmission, Error> {
     if input.admission.enforces_min_fee_rate() {
         enforce_post_verify_min_fee_rate(input.verified, input.config)?;
@@ -326,7 +418,7 @@ fn evaluate_admission(
 
     let admitted = input.candidate.try_with_accepted(
         Accepted {
-            resolution: input.accepted_resolution,
+            resolution: Arc::clone(&input.accepted_resolution),
             scripts: input.verified.scripts(),
             fee: input.verified.resolved().fee,
             size: input.verified.serialized_size(),
@@ -603,11 +695,7 @@ fn plan_multi_edit_admission(
     effects.extend(candidate_effect);
     edits.push(candidate_edit);
     Ok(PlannedAdmission::Accepted(
-        EditBatch::Many {
-            edits,
-            first_pending: prepared.first_pending,
-            precomputed_ancestors,
-        },
+        EditBatch::many_with_plan(edits, prepared.first_pending, precomputed_ancestors),
         effects,
     ))
 }
@@ -616,7 +704,7 @@ fn plan_admission_transition(
     state: &AuthorityState,
     limits: &Limits,
     before: Option<Arc<Entry>>,
-    mut input: AdmissionInput<'_>,
+    input: &PreparedAdmissionInput<'_>,
 ) -> Result<PlannedAdmission, Error> {
     let resolved = input.verified.resolved();
     let candidate_hash = input.candidate.hash_bytes();
@@ -629,7 +717,7 @@ fn plan_admission_transition(
     if !matches_before {
         return Err(Error::Stale);
     }
-    let compact_hash = input.compact_hash.take();
+    let compact_hash = input.compact_hash.clone();
     let config = input.config;
     let admission = input.admission;
     #[cfg(any(test, feature = "internal"))]
@@ -695,13 +783,11 @@ fn plan_admission_transition(
     )
 }
 
-/// Admit a verified candidate or preview the decision.
+/// Admit a verified candidate or preview the decision in one shot.
 ///
 /// Compacts resolved dependencies and precomputes the accepted base charge and
-/// compact relay hash off-lock. Dry-run previews (`test_accept_tx`) validate
-/// completely under `state.read()` without acquiring the single-writer lock;
-/// commits validate premises, evaluate RBF/ancestry/eviction, reserve outbox
-/// notices and commit atomically under `state.write()`.
+/// compact relay hash off-lock. Callers inside retry loops construct
+/// [`PreparedAdmissionInput`] once and call [`PreparedAdmissionInput::commit`].
 pub(super) fn commit_admission(
     store: &Store,
     candidate: &Arc<Entry>,
@@ -710,75 +796,7 @@ pub(super) fn commit_admission(
     config: &TxPoolConfig,
     admission: Admission,
 ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-    let resolved = verified.resolved();
-    let accepted_resolution = AcceptedResolution::from_resolved(&resolved.transaction);
-    let base_charge = compute_accepted_base_amount(
-        &candidate.transaction,
-        &accepted_resolution,
-        verified.serialized_size(),
-        verified.cycles(),
-    )?;
-    let context_sensitive = transaction_depends_on_time(&resolved.transaction);
-    let candidate_hash_b32 = candidate.hash();
-    let compact_hash = admission
-        .is_submission()
-        .then(|| compact_packed(&candidate_hash_b32));
-    let input = AdmissionInput {
-        candidate,
-        verified,
-        accepted_resolution,
-        base_charge,
-        context_sensitive,
-        compact_hash,
-        config,
-        admission,
-    };
-
-    if admission == Admission::Preview {
-        let reject = store.preview_with(|state, limits, now| {
-            #[cfg(test)]
-            store.run_preview_observer(&candidate_hash_b32);
-            match plan_admission_transition(state, limits, before, input)? {
-                PlannedAdmission::Rejected(reject) => Ok(Some(reject)),
-                PlannedAdmission::Accepted(edits, _) => {
-                    state.preflight_edits(edits.as_slice(), limits, now, &[])?;
-                    Ok(None)
-                }
-            }
-        })?;
-        return Ok((None, reject));
-    }
-
-    let commit_op = |tx: &mut super::store::Commit<'_>| {
-        let retire = before
-            .as_ref()
-            .filter(|entry| Arc::ptr_eq(entry, candidate))
-            .cloned();
-        match plan_admission_transition(tx.state, tx.limits, before, input)? {
-            PlannedAdmission::Rejected(reject) => {
-                if admission.is_submission() {
-                    ingress::commit_rejection_locked(
-                        tx,
-                        retire,
-                        &candidate_hash_b32,
-                        candidate.source,
-                        reject.clone(),
-                    )?;
-                }
-                Ok(Some(reject))
-            }
-            PlannedAdmission::Accepted(edits, effects) => {
-                tx.commit_batch(edits, Vec::new(), effects, candidate.source.notice_class())?;
-                Ok(None)
-            }
-        }
-    };
-    let (reject, batch) = if admission == Admission::CommitInline {
-        store.commit_with_inline_publish(commit_op)?
-    } else {
-        store.commit_with(commit_op)?
-    };
-    Ok((batch, reject))
+    PreparedAdmissionInput::new(candidate, verified, config, admission)?.commit(store, before)
 }
 
 /// Remove a live owner (and its accepted descendants, leaf-first) atomically.

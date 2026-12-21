@@ -114,18 +114,26 @@ impl Endpoints {
         !self.callbacks_disabled && self.callbacks.has_blocking_callback(event)
     }
 
+    fn estimator_handles_event(&self, event: &CallbackEvent) -> bool {
+        !self.estimator_disabled
+            && !matches!(
+                (&self.estimator, event),
+                (FeeEstimator::Dummy, _)
+                    | (_, CallbackEvent::Proposed(_))
+                    | (FeeEstimator::WeightUnitsFlow(_), CallbackEvent::Reject(..))
+            )
+    }
+
     pub(super) fn batch_is_nonblocking(&self, batch: &Batch) -> bool {
         batch.effects.iter().all(|effect| match effect {
             Effect::Accepted { callback, .. } | Effect::Projected(callback) => {
-                !self.blocking_callback_enabled(callback)
+                !self.blocking_callback_enabled(callback) && !self.estimator_handles_event(callback)
             }
             Effect::Relay(_) => true,
             Effect::Rejected(rejected) => {
-                rejected
-                    .callback
-                    .as_ref()
-                    .is_none_or(|event| !self.blocking_callback_enabled(event))
-                    && (self.recent.is_none() || rejected.rejection.recent.is_none())
+                rejected.callback.as_ref().is_none_or(|event| {
+                    !self.blocking_callback_enabled(event) && !self.estimator_handles_event(event)
+                }) && (self.recent.is_none() || rejected.rejection.recent.is_none())
             }
             Effect::Blocks(_) | Effect::PeerBanned(_) => false,
         })
@@ -147,15 +155,15 @@ impl Endpoints {
     }
 
     fn publish_estimator_event(&mut self, event: &CallbackEvent) {
-        if self.estimator_disabled || matches!(self.estimator, FeeEstimator::Dummy) {
+        if !self.estimator_handles_event(event) {
             return;
         }
         let ok = match event {
-            CallbackEvent::Pending(entry) => run_inline_endpoint("fee_estimator", || {
+            CallbackEvent::Pending(entry) => run_endpoint("fee_estimator", || {
                 self.estimator
                     .accept_tx(entry.transaction().hash(), entry.to_info())
             }),
-            CallbackEvent::Reject(entry, _) => run_inline_endpoint("fee_estimator", || {
+            CallbackEvent::Reject(entry, _) => run_endpoint("fee_estimator", || {
                 self.estimator.reject_tx(entry.transaction().hash_ref())
             }),
             CallbackEvent::Proposed(_) => return,

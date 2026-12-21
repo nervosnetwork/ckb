@@ -1552,39 +1552,44 @@ fn trusted_batch_bytes_fits_max_unknown_parents_on_small_pool() {
 }
 
 #[test]
-fn nonblocking_callbacks_and_fee_estimator_publish_inline_without_waking_publisher() {
+fn nonblocking_callbacks_publish_inline_while_active_fee_estimator_defers_to_publisher() {
     use std::sync::atomic::AtomicUsize;
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_pending = Arc::clone(&calls);
-    let calls_reject = Arc::clone(&calls);
-    let mut callbacks = Callbacks::new();
-    callbacks.register_nonblocking(
-        Some(Box::new(move |_| {
-            calls_pending.fetch_add(1, Ordering::SeqCst);
-        })),
-        None,
-        Some(Box::new(move |_, _| {
-            calls_reject.fetch_add(1, Ordering::SeqCst);
-        })),
-    );
+    let make_callbacks = |calls: &Arc<AtomicUsize>| {
+        let calls_pending = Arc::clone(calls);
+        let calls_proposed = Arc::clone(calls);
+        let calls_reject = Arc::clone(calls);
+        let mut callbacks = Callbacks::new();
+        callbacks.register_nonblocking(
+            Some(Box::new(move |_| {
+                calls_pending.fetch_add(1, Ordering::SeqCst);
+            })),
+            Some(Box::new(move |_| {
+                calls_proposed.fetch_add(1, Ordering::SeqCst);
+            })),
+            Some(Box::new(move |_, _| {
+                calls_reject.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        Arc::new(callbacks)
+    };
 
-    let estimator = FeeEstimator::new_confirmation_fraction();
+    // 1. Default Dummy estimator + non-blocking callbacks publishes Pending & Reject inline.
+    let calls = Arc::new(AtomicUsize::new(0));
     let pool = store();
     let (sink, receiver) =
         super::super::relay::production_authority_relay_mailbox(1024, 128).unwrap();
     let endpoints = Endpoints::new(
         Arc::new(DummyTxPoolNetwork),
         sink,
-        Arc::new(callbacks),
+        make_callbacks(&calls),
         None,
-        estimator.clone(),
+        FeeEstimator::new_dummy(),
     );
     let outbox = Arc::clone(&pool.outbox);
     *outbox.publisher.lock() = Some(endpoints);
     let epoch = outbox.wake_epoch.load(Ordering::SeqCst);
 
-    // Accepted batch with non-blocking callback + active FeeEstimator publishes inline without wakeup.
     let batch = append(&outbox, vec![callback_effect(970)]);
     batch.activate_nonblocking(&outbox);
     assert!(batch.is_published());
@@ -1592,7 +1597,6 @@ fn nonblocking_callbacks_and_fee_estimator_publish_inline_without_waking_publish
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_relayed_rejects(&receiver, &[tx(970).hash()]);
 
-    // Rejection without recent_reject DB write + non-blocking reject callback publishes inline too.
     let fixture_store = store();
     let hash = accept(&fixture_store, output_tx(971), 100, 10, Status::Pending);
     let owner = fixture_store.point(&hash).1.unwrap();
@@ -1604,7 +1608,54 @@ fn nonblocking_callbacks_and_fee_estimator_publish_inline_without_waking_publish
     assert_eq!(outbox.wake_epoch.load(Ordering::SeqCst), epoch);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    // Panic in a non-blocking callback disables callbacks without disabling FeeEstimator.
+    // 2. Active WeightUnitsFlow estimator acquires a write lock on Pending, so Pending
+    //    defers to the background publisher while Proposed & Reject stay inline.
+    let wuf_calls = Arc::new(AtomicUsize::new(0));
+    let wuf_pool = store();
+    let (wuf_sink, _) = super::super::relay::production_authority_relay_mailbox(1024, 128).unwrap();
+    *wuf_pool.outbox.publisher.lock() = Some(Endpoints::new(
+        Arc::new(DummyTxPoolNetwork),
+        wuf_sink,
+        make_callbacks(&wuf_calls),
+        None,
+        FeeEstimator::new_weight_units_flow(),
+    ));
+    let wuf_epoch = wuf_pool.outbox.wake_epoch.load(Ordering::SeqCst);
+    let wuf_rej = Effect::removed(
+        &owner,
+        Reject::RBFRejected("replaced".into()),
+        Some(super::super::membership::entry_snapshot(&owner, Default::default()).unwrap()),
+    )
+    .unwrap();
+    let batch_wuf_rej = append(&wuf_pool.outbox, vec![wuf_rej]);
+    batch_wuf_rej.activate_nonblocking(&wuf_pool.outbox);
+    assert!(batch_wuf_rej.is_published());
+    assert_eq!(wuf_pool.outbox.wake_epoch.load(Ordering::SeqCst), wuf_epoch);
+
+    let batch_wuf_pending = append(&wuf_pool.outbox, vec![callback_effect(973)]);
+    batch_wuf_pending.activate_nonblocking(&wuf_pool.outbox);
+    assert!(!batch_wuf_pending.is_published());
+    assert!(wuf_pool.outbox.wake_epoch.load(Ordering::SeqCst) > wuf_epoch);
+
+    // 3. ConfirmationFraction acquires a write lock on both Pending and Reject, so both defer.
+    let cf_calls = Arc::new(AtomicUsize::new(0));
+    let cf_pool = store();
+    let (cf_sink, _) = super::super::relay::production_authority_relay_mailbox(1024, 128).unwrap();
+    let estimator = FeeEstimator::new_confirmation_fraction();
+    *cf_pool.outbox.publisher.lock() = Some(Endpoints::new(
+        Arc::new(DummyTxPoolNetwork),
+        cf_sink,
+        make_callbacks(&cf_calls),
+        None,
+        estimator.clone(),
+    ));
+    let cf_epoch = cf_pool.outbox.wake_epoch.load(Ordering::SeqCst);
+    let batch_cf_pending = append(&cf_pool.outbox, vec![callback_effect(974)]);
+    batch_cf_pending.activate_nonblocking(&cf_pool.outbox);
+    assert!(!batch_cf_pending.is_published());
+    assert!(cf_pool.outbox.wake_epoch.load(Ordering::SeqCst) > cf_epoch);
+
+    // 4. Panic in a non-blocking callback disables callbacks without disabling FeeEstimator.
     let mut panicking = Callbacks::new();
     panicking.register_nonblocking(Some(Box::new(|_| panic!("boom"))), None, None);
     let (sink2, _receiver2) =

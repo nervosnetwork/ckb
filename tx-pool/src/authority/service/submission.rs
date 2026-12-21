@@ -441,8 +441,18 @@ impl Pool {
         let (batch, rejection) = match action {
             LocalRequest::Preview => self.admit_local(&ctx, &verified, Admission::Preview),
             LocalRequest::Commit => {
-                self.commit_attempt(|| self.admit_local(&ctx, &verified, Admission::Commit))
-                    .await
+                let prepared = membership::PreparedAdmissionInput::new(
+                    &ctx.candidate,
+                    &verified,
+                    &self.config,
+                    Admission::Commit,
+                )
+                .map_err(capacity_rejection)?;
+                self.commit_attempt(|| {
+                    self.open()?;
+                    prepared.commit(&self.store, ctx.before.clone())
+                })
+                .await
             }
         }
         .map_err(capacity_rejection)?;
@@ -733,16 +743,15 @@ impl Pool {
                     Source::Local,
                     Phase::Resolve,
                 )?;
+                let prepared = membership::PreparedAdmissionInput::new(
+                    &candidate,
+                    &verified,
+                    &self.config,
+                    Admission::Plug,
+                )?;
                 match self
                     .commit_attempt(|| {
-                        let (batch, reject) = membership::commit_admission(
-                            &self.store,
-                            &candidate,
-                            None,
-                            &verified,
-                            &self.config,
-                            Admission::Plug,
-                        )?;
+                        let (batch, reject) = prepared.commit(&self.store, None)?;
                         reject.map_or(Ok(batch), |r| Err(Error::Rejected(r)))
                     })
                     .await

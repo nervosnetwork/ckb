@@ -199,7 +199,7 @@ impl Drop for PublisherShutdownGuard {
         if !self.done {
             self.signal.cancel();
         }
-        // A submitter may still be draining a callback-free prefix; retire
+        // A submitter may still be draining a non-blocking prefix; retire
         // endpoints only after it returns the lease. On the Tokio fallback
         // task, offload a contended lock wait so runtime workers stay unblocked.
         let endpoints = match self.runtime {
@@ -261,10 +261,11 @@ impl Batch {
     /// Open publication and drain any ready non-blocking FIFO prefix inline on
     /// the calling thread when `publisher` is uncontended.
     ///
-    /// Callbacks, `recent_reject` DB writes, peer bans, and block updates stay
-    /// isolated on `TxPoolPublisher`. Under concurrent commits, newly ready
-    /// non-blocking batches flat-combine onto the active `publisher` holder and
-    /// defer behind an unready FIFO head without waking `TxPoolPublisher`.
+    /// Blocking external callbacks, `recent_reject` DB writes, peer bans, and
+    /// block updates stay isolated on `TxPoolPublisher`. Under concurrent
+    /// commits, newly ready non-blocking batches flat-combine onto the active
+    /// `publisher` holder and defer behind an unready FIFO head without waking
+    /// `TxPoolPublisher`.
     pub(super) fn activate_nonblocking(&self, outbox: &Outbox) {
         self.ready.store(true, Ordering::SeqCst);
         outbox.publish_nonblocking_or_defer();
@@ -718,6 +719,25 @@ impl Outbox {
         drop(retired);
     }
 
+    /// Publish one ready FIFO head, retire it and release its quota under
+    /// `self.state`, inspect the next scheduling decision under the same lock,
+    /// then wake completion/room waiters and drop retired payloads outside the lock.
+    fn settle_batch<T>(
+        &self,
+        endpoints: &mut Endpoints,
+        batch: &Arc<Batch>,
+        inspect_next: impl FnOnce(&State, &Endpoints) -> T,
+    ) -> Result<T, Error> {
+        // No await in a batch terminal: cancellation cannot replay a prefix.
+        endpoints.publish_batch(&batch.effects);
+        let mut state = self.state.lock();
+        let (retired, failed) = self.retire_published_head(batch, &mut state)?;
+        let next = inspect_next(&state, endpoints);
+        drop(state);
+        self.complete_published_batch(batch, retired, failed);
+        Ok(next)
+    }
+
     /// Settle a ready FIFO prefix without await. Complete each batch before
     /// running the next endpoint; displaced payloads outlive the state lock.
     /// Returns `true` if remaining batches or shutdown close need another pass.
@@ -732,21 +752,22 @@ impl Outbox {
         let mut has_more = false;
         for remaining in (0..count).rev() {
             let batch = next.take().ok_or(Error::Fault("notice FIFO head"))?;
-            // No await in a batch terminal: cancellation cannot replay a prefix.
-            endpoints.publish_batch(&batch.effects);
-            let mut state = self.state.lock();
-            let (retired, failed) = self.retire_published_head(&batch, &mut state)?;
-            if remaining > 0 {
-                next = state
-                    .queue
-                    .front()
-                    .filter(|batch| batch.ready.load(Ordering::SeqCst))
-                    .cloned();
-            } else {
-                has_more = state.closed || !state.queue.is_empty();
-            }
-            drop(state);
-            self.complete_published_batch(&batch, retired, failed);
+            let (following, more) = self.settle_batch(endpoints, &batch, |state, _| {
+                if remaining > 0 {
+                    (
+                        state
+                            .queue
+                            .front()
+                            .filter(|batch| batch.ready.load(Ordering::SeqCst))
+                            .cloned(),
+                        false,
+                    )
+                } else {
+                    (None, state.closed || !state.queue.is_empty())
+                }
+            })?;
+            next = following;
+            has_more = more;
         }
         Ok(has_more)
     }
@@ -814,28 +835,25 @@ impl Outbox {
         let mut wake_background = false;
         for drained in 1..=PUBLISH_BATCH_LIMIT {
             let batch = next;
-            endpoints.publish_batch(&batch.effects);
-            let mut state = self.state.lock();
-            let Ok((retired, failed)) = self.retire_published_head(&batch, &mut state) else {
+            let Ok((following, wake)) = self.settle_batch(endpoints, &batch, |state, endpoints| {
+                if state.closed {
+                    (None, true)
+                } else if let Some(head) = state.queue.front() {
+                    if !head.ready.load(Ordering::SeqCst) {
+                        (None, false)
+                    } else if drained < PUBLISH_BATCH_LIMIT && endpoints.batch_is_nonblocking(head)
+                    {
+                        (Some(Arc::clone(head)), false)
+                    } else {
+                        (None, true)
+                    }
+                } else {
+                    (None, false)
+                }
+            }) else {
                 return NonblockingDrain::Faulted;
             };
-            let following = if state.closed {
-                wake_background = true;
-                None
-            } else if let Some(head) = state.queue.front() {
-                if !head.ready.load(Ordering::SeqCst) {
-                    None
-                } else if drained < PUBLISH_BATCH_LIMIT && endpoints.batch_is_nonblocking(head) {
-                    Some(Arc::clone(head))
-                } else {
-                    wake_background = true;
-                    None
-                }
-            } else {
-                None
-            };
-            drop(state);
-            self.complete_published_batch(&batch, retired, failed);
+            wake_background = wake;
             if let Some(following) = following {
                 next = following;
             } else {
@@ -851,7 +869,7 @@ impl Outbox {
     }
 
     /// Borrow the exclusive publisher without blocking and drain only a leading
-    /// ready FIFO prefix whose effects require no enabled external callbacks,
+    /// ready FIFO prefix whose effects require no blocking external callbacks,
     /// no persistent `recent_reject` DB writes, no peer bans, and no block
     /// updates. Flat-combines contended non-blocking batches onto the active
     /// `publisher` holder and avoids waking `TxPoolPublisher` unless a blocking

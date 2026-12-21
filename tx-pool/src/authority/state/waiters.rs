@@ -2,10 +2,7 @@
 //! wake-pass pagination for [`AuthorityState`].
 
 use super::{AuthorityState, CommitOutcome, OwnerEdit};
-use crate::{
-    authority::model::{Entry, Error, OutPointKey, Phase},
-    util::OutPointSet,
-};
+use crate::authority::model::{Entry, Error, OutPointKey, Phase};
 use ckb_types::packed::OutPoint;
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::Entry as MapEntry},
@@ -110,19 +107,14 @@ impl AuthorityState {
         &mut self,
         mut had_waiters: bool,
         new_wait_entries: Vec<([u8; 32], Arc<Entry>)>,
-        extra_wake_keys: Vec<OutPointKey>,
+        mut extra_wake_keys: Vec<OutPointKey>,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
+        if extra_wake_keys.len() > 1 {
+            extra_wake_keys.sort_unstable();
+            extra_wake_keys.dedup();
+        }
         if !new_wait_entries.is_empty() {
-            let needs_wake_set = !extra_wake_keys.is_empty()
-                && new_wait_entries
-                    .iter()
-                    .any(|(_, entry)| matches!(entry.phase, Phase::Replaced(_)));
-            let wake_set: OutPointSet<OutPointKey> = if needs_wake_set {
-                extra_wake_keys.iter().copied().collect()
-            } else {
-                OutPointSet::default()
-            };
             for (hash, entry) in new_wait_entries {
                 match &entry.phase {
                     Phase::Waiting(keys) => {
@@ -135,7 +127,7 @@ impl AuthorityState {
                         for key in triggers.keys() {
                             let point_key = OutPointKey::from_out_point(key);
                             let spent = self.spenders.contains_key(&point_key);
-                            let deferred = wake_set.contains(&point_key)
+                            let deferred = extra_wake_keys.binary_search(&point_key).is_ok()
                                 && triggers.defer_creation_event(spent);
                             self.add_waiter(point_key, hash, deferred)?;
                             had_waiters = true;
@@ -146,9 +138,8 @@ impl AuthorityState {
             }
         }
         if had_waiters && !extra_wake_keys.is_empty() && !self.waiters.is_empty() {
-            let mut seen_wakes = OutPointSet::default();
             for key in extra_wake_keys {
-                if seen_wakes.insert(key) && self.start_wake(&key)? {
+                if self.start_wake(&key)? {
                     outcome.maintenance_ready = true;
                 }
             }

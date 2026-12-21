@@ -37,9 +37,10 @@ fn invalid_owner_release_returns_fault_and_store_fault_wakes_active_waiters() {
     assert!(changed.as_mut().poll(&mut context).is_pending());
 
     // Releasing an owner that was never charged fails with a structural fault.
-    let mut usage = AccountUsage::default();
+    let usage = AccountUsage::default();
+    let edit = crate::authority::state::OwnerEdit::remove(candidate.hash_bytes(), candidate);
     assert!(matches!(
-        usage.apply_edit(Some(&candidate), None),
+        usage.plan_edits(&[edit], &store.budget.limits),
         Err(Error::Fault("quota counter"))
     ));
     store.fault();
@@ -232,4 +233,131 @@ fn unusable_time_pipeline_and_per_job_policies_are_rejected_before_ownership() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn plan_edits_and_apply_transition_handles_local_single_peer_multi_peer_and_underflow() {
+    use super::super::{
+        budget::{Account, AccountUsage, Limits},
+        model::{Error, Phase, RemoteOrigin, Source},
+        state::OwnerEdit,
+    };
+    use ckb_network::PeerIndex;
+    use std::time::Instant;
+
+    let remote = |peer: PeerIndex| Source::Remote {
+        origin: RemoteOrigin {
+            peer,
+            deadline: Instant::now(),
+        },
+        cycles: Some(100),
+    };
+    let snapshot = crate::test_support::genesis_snapshot();
+    let cfg = config();
+    let limits = Limits::new(&cfg, snapshot.consensus()).unwrap();
+    let pool = store();
+
+    let p1 = PeerIndex::from(1);
+    let p2 = PeerIndex::from(2);
+    let p3 = PeerIndex::from(3);
+
+    let e_local = entry(&pool, output_tx(9_600), Source::Local);
+    let e_p1 = entry(&pool, output_tx(9_601), remote(p1));
+    let e_p2 = entry(&pool, output_tx(9_602), remote(p2));
+    let e_p3 = entry(&pool, output_tx(9_603), remote(p3));
+    let e_p1_small = entry(&pool, tx(9_604), remote(p1));
+
+    let mut usage = AccountUsage::default();
+
+    // 1. Local insert (0 peers): no capacity returned.
+    let t = usage
+        .plan_edits(
+            &[OwnerEdit::insert(
+                e_local.hash_bytes(),
+                Arc::clone(&e_local),
+            )],
+            &limits,
+        )
+        .unwrap();
+    assert!(!usage.apply_transition(t));
+    assert_eq!(usage.pipeline, e_local.charge());
+    assert!(usage.peers.is_empty());
+
+    // 2. Single-peer remote insert (PeerTransitions::One): zero extra peers.
+    let t = usage
+        .plan_edits(
+            &[OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1))],
+            &limits,
+        )
+        .unwrap();
+    assert!(!usage.apply_transition(t));
+    assert_eq!(usage.get(Account::Peer(p1)), e_p1.charge());
+
+    // 3. Equal-charge replacement on same peer: returned_capacity == false.
+    let e_p1_eq = entry(&pool, output_tx(9_605), remote(p1));
+    assert_eq!(e_p1_eq.charge(), e_p1.charge());
+    let t = usage
+        .plan_edits(
+            &[
+                OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
+                OwnerEdit::insert(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
+            ],
+            &limits,
+        )
+        .unwrap();
+    assert!(!usage.apply_transition(t));
+    assert_eq!(usage.get(Account::Peer(p1)), e_p1_eq.charge());
+
+    // 4. Cross-peer swap (p1 -> p2) of identical charge returns capacity on p1.
+    let t = usage
+        .plan_edits(
+            &[
+                OwnerEdit::remove(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
+                OwnerEdit::insert(e_p2.hash_bytes(), Arc::clone(&e_p2)),
+            ],
+            &limits,
+        )
+        .unwrap();
+    assert!(usage.apply_transition(t));
+    assert!(!usage.peers.contains_key(&p1));
+    assert_eq!(usage.get(Account::Peer(p2)), e_p2.charge());
+
+    // 5. Multi-peer batch (3 peers: PeerTransitions::Many) + shrinking replacement.
+    let t = usage
+        .plan_edits(
+            &[
+                OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1)),
+                OwnerEdit::insert(e_p3.hash_bytes(), Arc::clone(&e_p3)),
+            ],
+            &limits,
+        )
+        .unwrap();
+    assert!(!usage.apply_transition(t));
+    assert_eq!(usage.peers.len(), 3);
+
+    // Shrink p1 while keeping p2/p3: returns capacity.
+    let t = usage
+        .plan_edits(
+            &[
+                OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
+                OwnerEdit::insert(e_p1_small.hash_bytes(), Arc::clone(&e_p1_small)),
+            ],
+            &limits,
+        )
+        .unwrap();
+    assert!(usage.apply_transition(t));
+    assert_eq!(usage.get(Account::Peer(p1)), e_p1_small.charge());
+
+    // 6. Strict raw-deduction underflow check: even when old == new, deducting an
+    //    unaccounted entry from an empty usage must report Fault("quota counter").
+    let empty = AccountUsage::default();
+    let underflow = empty.plan_edits(
+        &[OwnerEdit::new(
+            e_local.hash_bytes(),
+            Some(Arc::clone(&e_local)),
+            Some(e_local.with_phase(Phase::Resolve)),
+        )],
+        &limits,
+    );
+    assert!(matches!(underflow, Err(Error::Fault("quota counter"))));
 }

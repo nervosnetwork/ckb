@@ -243,12 +243,13 @@ enum CandidatePackingState {
     Ineligible,
     Original,
     Modified,
+    Repricing,
     Failed,
     Selected,
 }
 impl CandidatePackingState {
     fn queued(self) -> bool {
-        matches!(self, Self::Original | Self::Modified)
+        matches!(self, Self::Original | Self::Modified | Self::Repricing)
     }
 }
 
@@ -266,7 +267,6 @@ pub(super) struct PackingRun<'selection, 'owner> {
     minimum_bytes: usize,
     traversal: Traversal,
     package: Vec<usize>,
-    adjustments: Vec<PackageAggregate>,
     changed: Vec<usize>,
 }
 
@@ -292,6 +292,11 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         let mut states = vec![CandidatePackingState::Ineligible; len];
         let mut original = Vec::with_capacity(eligible.len());
         let mut minimum_bytes = usize::MAX;
+        let mut live_children = vec![0usize; len];
+        let has_parents = !graph.parents.is_empty();
+        // `eligible` is ancestor-closed and ancestor aggregates are monotone,
+        // so the initial fitting subset is ancestor-closed as well; counting
+        // parents here produces exact `live_children` without a reverse pass.
         for &index in eligible {
             if aggregates[index].fits(limits) {
                 minimum_bytes = minimum_bytes.min(selection.candidates[index].accepted.size);
@@ -301,15 +306,7 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                     &selection.candidates[index],
                     aggregates[index],
                 ));
-            }
-        }
-        if original.is_empty() {
-            return Ok(None);
-        }
-        let mut live_children = vec![0usize; len];
-        if !graph.parents.is_empty() {
-            for &index in graph.topological.iter().rev() {
-                if states[index].queued() || live_children[index] != 0 {
+                if has_parents {
                     for &parent in &graph.parents[index] {
                         live_children[parent] = live_children[parent]
                             .checked_add(1)
@@ -317,6 +314,9 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                     }
                 }
             }
+        }
+        if original.is_empty() {
+            return Ok(None);
         }
         Ok(Some(Self {
             selection,
@@ -331,7 +331,6 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
             minimum_bytes,
             traversal: Traversal::new(len),
             package: Vec::new(),
-            adjustments: vec![PackageAggregate::default(); len],
             changed: Vec::new(),
         }))
     }
@@ -481,11 +480,12 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         Ok(())
     }
 
-    /// Subtract selected members once per live descendant, then replace each
-    /// affected queue score after all package members have been counted.
+    /// Subtract selected members directly from each live descendant's residual
+    /// aggregate, detaching any prior `modified` key on first touch and
+    /// reinserting updated keys after all package members have been applied.
     fn reprice_descendants(&mut self) -> Result<(), PackingError> {
         for &member in &self.package {
-            if self.graph.children[member].is_empty() {
+            if self.live_children[member] == 0 {
                 continue;
             }
             let delta = PackageAggregate::one(&self.selection.candidates[member]);
@@ -497,38 +497,42 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 {
                     continue;
                 }
-                pass.stack.extend(&self.graph.children[descendant]);
-                if self.states[descendant].queued() {
-                    if self.adjustments[descendant].entries == 0 {
+                if self.live_children[descendant] > 0 {
+                    pass.stack.extend(&self.graph.children[descendant]);
+                }
+                match self.states[descendant] {
+                    CandidatePackingState::Original => {
+                        self.states[descendant] = CandidatePackingState::Repricing;
                         self.changed.push(descendant);
                     }
-                    self.adjustments[descendant] = self.adjustments[descendant]
-                        .checked_add(delta)
-                        .ok_or(PackingError::Arithmetic)?;
+                    CandidatePackingState::Modified => {
+                        if !self.modified.remove(&package_order_key(
+                            descendant,
+                            &self.selection.candidates[descendant],
+                            self.aggregates[descendant],
+                        )) {
+                            return Err(PackingError::Projection);
+                        }
+                        self.states[descendant] = CandidatePackingState::Repricing;
+                        self.changed.push(descendant);
+                    }
+                    CandidatePackingState::Repricing => {}
+                    CandidatePackingState::Ineligible
+                    | CandidatePackingState::Failed
+                    | CandidatePackingState::Selected => continue,
                 }
+                let aggregates = self.aggregates.to_mut();
+                aggregates[descendant] = aggregates[descendant]
+                    .checked_sub(delta)
+                    .ok_or(PackingError::Projection)?;
             }
         }
         for descendant in self.changed.drain(..) {
-            let previous = self.aggregates[descendant];
-            if self.states[descendant] == CandidatePackingState::Modified
-                && !self.modified.remove(&package_order_key(
-                    descendant,
-                    &self.selection.candidates[descendant],
-                    previous,
-                ))
-            {
-                return Err(PackingError::Projection);
-            }
-            let remaining = previous
-                .checked_sub(self.adjustments[descendant])
-                .ok_or(PackingError::Projection)?;
-            self.adjustments[descendant] = PackageAggregate::default();
-            self.aggregates.to_mut()[descendant] = remaining;
             self.states[descendant] = CandidatePackingState::Modified;
             if !self.modified.insert(package_order_key(
                 descendant,
                 &self.selection.candidates[descendant],
-                remaining,
+                self.aggregates[descendant],
             )) {
                 return Err(PackingError::Projection);
             }

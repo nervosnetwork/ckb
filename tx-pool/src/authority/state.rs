@@ -69,6 +69,13 @@ impl ReaderSet {
         }
     }
 
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &[u8; 32]> + '_ {
         let (one, many) = match self {
             Self::One(hash) => (Some(hash), None),

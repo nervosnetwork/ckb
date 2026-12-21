@@ -537,14 +537,25 @@ impl Pool {
         }
     }
 
-    async fn compute_with(
+    async fn acquire_compute(
         &self,
         channel: &watch::Receiver<ChunkCommand>,
+        allow_headroom: bool,
     ) -> Result<ComputePermit, Error> {
+        let headroom = allow_headroom
+            .then_some(self.local_headroom_cpu.as_ref())
+            .flatten();
         loop {
-            let cpu = tokio::select! {
-                permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,
-                _ = self.stopped.cancelled() => return Err(Error::Closed),
+            let cpu = match headroom {
+                Some(headroom) => tokio::select! {
+                    permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,
+                    permit = Arc::clone(headroom).acquire_owned() => permit.map_err(|_| Error::Closed)?,
+                    _ = self.stopped.cancelled() => return Err(Error::Closed),
+                },
+                None => tokio::select! {
+                    permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,
+                    _ = self.stopped.cancelled() => return Err(Error::Closed),
+                },
             };
             let cpu = ComputePermit::new(cpu, self.compute.signal());
             match self.channel_ready(channel) {
@@ -572,33 +583,11 @@ impl Pool {
     }
 
     async fn compute_background(&self) -> Result<ComputePermit, Error> {
-        self.compute_with(&self.commands).await
+        self.acquire_compute(&self.commands, false).await
     }
 
     async fn compute_local(&self) -> Result<ComputePermit, Error> {
-        let Some(headroom) = &self.local_headroom_cpu else {
-            return self.compute_with(&self.local_commands).await;
-        };
-        loop {
-            let cpu = tokio::select! {
-                permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,
-                permit = Arc::clone(headroom).acquire_owned() => permit.map_err(|_| Error::Closed)?,
-                _ = self.stopped.cancelled() => return Err(Error::Closed),
-            };
-            let cpu = ComputePermit::new(cpu, self.compute.signal());
-            match self.channel_ready(&self.local_commands) {
-                Ok(()) => return Ok(cpu),
-                Err(Error::Full(_)) => drop(cpu),
-                Err(error) => return Err(error),
-            }
-            let mut commands = self.local_commands.clone();
-            tokio::select! {
-                ready = commands.wait_for(|command| *command != ChunkCommand::Suspend) => {
-                    ready.map_err(|_| Error::Closed)?;
-                },
-                _ = self.stopped.cancelled() => return Err(Error::Closed),
-            }
-        }
+        self.acquire_compute(&self.local_commands, true).await
     }
 
     /// Non-blocking compute/memory acquisition for read-only `test_accept`

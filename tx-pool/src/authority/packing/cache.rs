@@ -94,9 +94,19 @@ impl PackedKey {
 /// Validated block DAO field paired with the exact cellbase identity it was
 /// computed against. Recorded only when `BlockAssembler::calc_dao` retains all
 /// packed transactions (`CheckedEntries::All`).
-struct ValidatedDao {
+pub(in crate::authority) struct ValidatedDao {
     cellbase_hash: [u8; 32],
     dao: Byte32,
+}
+
+impl ValidatedDao {
+    pub(in crate::authority) fn new(cellbase_hash: [u8; 32], dao: Byte32) -> Self {
+        Self { cellbase_hash, dao }
+    }
+
+    pub(in crate::authority) fn dao_for(&self, cellbase_hash: [u8; 32]) -> Option<Byte32> {
+        (self.cellbase_hash == cellbase_hash).then(|| self.dao.clone())
+    }
 }
 
 struct CachedPacked {
@@ -131,13 +141,6 @@ impl CachedPacked {
                     .collect::<Option<Vec<_>>>()
             })
             .flatten()
-    }
-
-    fn dao_for(&self, cellbase_hash: [u8; 32]) -> Option<Byte32> {
-        self.validated_dao
-            .as_ref()
-            .filter(|validated| validated.cellbase_hash == cellbase_hash)
-            .map(|validated| validated.dao.clone())
     }
 }
 
@@ -213,27 +216,32 @@ impl Cache {
         Some((&cached.transactions, owners))
     }
 
-    /// Return packed proposed transactions, an optional validated DAO field for
-    /// `cellbase_hash` (when all cached transactions previously passed
-    /// `calc_dao` untouched), and their owning entries.
+    /// Return packed proposed transactions, a mutable slot for the entry's
+    /// validated DAO field, and their owning entries.
     pub(in crate::authority) fn pack_transactions<'cache, 'sel>(
         &'cache mut self,
         selection: &'sel Selection<'sel>,
         captured: &Captured,
         max_ancestors: usize,
         limits: TemplatePackingLimits,
-        cellbase_hash: [u8; 32],
-    ) -> Result<(&'cache [TxEntry], Option<Byte32>, PackedOwners<'sel>), Error> {
+    ) -> Result<
+        (
+            &'cache [TxEntry],
+            &'cache mut Option<ValidatedDao>,
+            PackedOwners<'sel>,
+        ),
+        Error,
+    > {
         let key = PackedKey::from_captured(captured, max_ancestors);
         if let Some(owners) = self
             .packed
             .as_ref()
             .and_then(|cached| cached.upgrade_owners(key, limits))
         {
-            let cached = self.packed.as_ref().ok_or(Error::Fault("packed cache"))?;
+            let cached = self.packed.as_mut().ok_or(Error::Fault("packed cache"))?;
             return Ok((
                 &cached.transactions,
-                cached.dao_for(cellbase_hash),
+                &mut cached.validated_dao,
                 PackedOwners::Upgraded(owners),
             ));
         }
@@ -263,29 +271,12 @@ impl Cache {
         });
         Ok((
             &cached.transactions,
-            None,
+            &mut cached.validated_dao,
             PackedOwners::Borrowed {
                 candidates,
                 indices,
             },
         ))
-    }
-
-    /// Record a validated all-pass `calc_dao` result on the active `CachedPacked`
-    /// entry so subsequent `Pending`-only or uncle refreshes reuse both packed
-    /// transactions and DAO without re-running `TransactionsChecker` or
-    /// `DaoCalculator`.
-    pub(in crate::authority) fn record_validated_dao(
-        &mut self,
-        captured: &Captured,
-        max_ancestors: usize,
-        cellbase_hash: [u8; 32],
-        dao: Byte32,
-    ) {
-        let key = PackedKey::from_captured(captured, max_ancestors);
-        if let Some(cached) = self.packed.as_mut().filter(|cached| cached.key == key) {
-            cached.validated_dao = Some(ValidatedDao { cellbase_hash, dao });
-        }
     }
 
     pub(in crate::authority) fn selection_captured<'a>(

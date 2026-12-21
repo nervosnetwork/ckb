@@ -2367,3 +2367,73 @@ fn bounded_recovery_prioritizes_accepted_and_detached_ahead_of_replaced_history(
         "expected Accepted ({winner_arrival}) < Detached ({detached_arrival}) < Replaced ({loser_arrival})"
     );
 }
+
+#[test]
+fn isolated_leaf_confirmation_preserves_surviving_dag_proposal_callbacks() {
+    use crate::callback::CallbackEvent;
+
+    let store = store();
+    // Surviving 3-tx DAG: p -> c1 -> c2 (initially Pending, then p is proposed).
+    let p_tx = output_tx(47_100);
+    let p = accept(&store, p_tx.clone(), 1_000, 10, Status::Pending);
+    let c1 = accept(
+        &store,
+        spend(47_101, &[OutPoint::new(p.clone(), 0)], &[]),
+        2_000,
+        20,
+        Status::Pending,
+    );
+    let c2 = accept(
+        &store,
+        spend(47_102, &[OutPoint::new(c1.clone(), 0)], &[]),
+        3_000,
+        30,
+        Status::Pending,
+    );
+    // Unset forced_status on p so snapshot proposal window drives its Pending -> Proposed transition.
+    let p_old = store.point(&p).1.unwrap();
+    let mut p_acc = p_old.accepted().unwrap().clone();
+    p_acc.forced_status = None;
+    let p_owner = replace(&store, p_old, Phase::Accepted(p_acc));
+
+    // Isolated leaf tx that will be confirmed on-chain in the attached block.
+    let leaf_tx = output_tx(47_103);
+    let leaf = accept(&store, leaf_tx.clone(), 500, 10, Status::Proposed);
+
+    let (_, before_snapshot) = store.snapshot();
+    let attached = BlockBuilder::default()
+        .transaction(tx(47_110))
+        .transaction(leaf_tx)
+        .build();
+    let next = snapshot(
+        &before_snapshot,
+        &attached,
+        HashSet::new(),
+        HashSet::from([p_owner.proposal()]),
+    );
+    let args = ChainReorgArgs::for_test(VecDeque::new(), [attached].into(), next);
+    let batch = commit_reconcile(&store, &args, &config())
+        .unwrap()
+        .expect("reconcile emits proposed callback for surviving DAG root");
+
+    assert!(store.point(&leaf).1.is_none());
+    let proposed: Vec<_> = batch
+        .effects()
+        .iter()
+        .filter_map(|effect| match effect.callback() {
+            Some(CallbackEvent::Proposed(entry)) => Some(entry.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0].transaction().hash(), p);
+    assert_eq!(proposed[0].ancestors_count, 1);
+    assert_eq!(proposed[0].descendants_count, 3);
+    assert_eq!(
+        store.state_read().descendant_count_for(&hash_key(&p)),
+        2,
+        "surviving DAG root keeps full strict descendant count"
+    );
+    assert_eq!(store.state_read().descendant_count_for(&hash_key(&c1)), 1);
+    assert_eq!(store.state_read().descendant_count_for(&hash_key(&c2)), 0);
+}

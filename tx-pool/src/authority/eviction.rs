@@ -447,9 +447,14 @@ impl<'a> EvictionPlanner<'a> {
             None
         };
 
+        let family_limit = if self.late_descendants.is_empty() {
+            MAX_POOL_MUTATION_CANDIDATES.saturating_sub(self.base_touched)
+        } else {
+            remaining_budget
+        };
         let Some(family) =
             self.state
-                .descendants_bounded(&bound.hash, self.removed, remaining_budget)?
+                .descendants_bounded(&bound.hash, self.removed, family_limit)?
         else {
             self.skipped.insert(bound.hash);
             return Ok(());
@@ -596,9 +601,10 @@ impl<'a> EvictionPlanner<'a> {
             let late_changed = match victim {
                 SelectedVictim::Leaf(hash) => self.retire_member(hash)?,
                 SelectedVictim::UnchangedFamily(root) => {
+                    let limit = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(self.base_touched);
                     let family = self
                         .state
-                        .descendants_bounded(&root, self.removed, MAX_POOL_MUTATION_CANDIDATES)?
+                        .descendants_bounded(&root, self.removed, limit)?
                         .ok_or(Error::Fault("unchanged eviction family"))?;
                     let mut changed = false;
                     for hash in family {
