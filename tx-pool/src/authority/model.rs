@@ -369,7 +369,7 @@ pub(super) struct Resolved {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum VerifiedScripts {
     Vm(ScriptVerificationProof),
-    #[cfg(any(test, feature = "internal", feature = "packing-bench"))]
+    #[cfg(any(test, feature = "internal"))]
     Fixture(Cycle),
 }
 
@@ -377,7 +377,7 @@ impl VerifiedScripts {
     pub(super) fn cycles(self) -> Cycle {
         match self {
             Self::Vm(proof) => proof.cycles(),
-            #[cfg(any(test, feature = "internal", feature = "packing-bench"))]
+            #[cfg(any(test, feature = "internal"))]
             Self::Fixture(cycles) => cycles,
         }
     }
@@ -385,7 +385,7 @@ impl VerifiedScripts {
     pub(super) fn proof(self) -> Option<ScriptVerificationProof> {
         match self {
             Self::Vm(proof) => Some(proof),
-            #[cfg(any(test, feature = "internal", feature = "packing-bench"))]
+            #[cfg(any(test, feature = "internal"))]
             Self::Fixture(_) => None,
         }
     }
@@ -658,7 +658,7 @@ mod tests {
     #[test]
     fn out_point_build_hasher_spreads_same_tx_indices_and_distinct_txs() {
         let tx_hash = Byte32::new([0x5a; 32]);
-        let hasher = OutPointBuildHasher;
+        let hasher = OutPointBuildHasher::default();
         let mut hashes = HashSet::new();
         for idx in 0..1024u32 {
             let key = OutPointKey::from_out_point(&OutPoint::new(tx_hash.clone(), idx));

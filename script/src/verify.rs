@@ -281,6 +281,10 @@ where
 /// Returning `None` stops verification without declaring the transaction invalid.
 /// Use [`VM_INTERRUPTED_MESSAGE`] for an external error reporting local interruption.
 /// The verifier retains Type ID validation, cycle accounting and script error attribution.
+///
+/// Implementations are part of the trusted verification execution boundary: they
+/// must actually run the supplied `scheduler` and return its genuine
+/// `TerminatedResult` rather than synthesizing results.
 #[cfg(not(target_family = "wasm"))]
 pub trait SchedulerRunner<S>: Send {
     /// Execute the scheduler within its remaining consensus cycle limit.
@@ -351,13 +355,15 @@ where
             .map_err(|error| self.map_vm_internal_error(error, max_cycles))?;
         result
             .map(|result| {
-                if result.exit_code == 0 {
-                    Ok(result.consumed_cycles)
-                } else {
+                if result.exit_code != 0 {
                     Err(ScriptError::validation_failure(
                         &group.script,
                         result.exit_code,
                     ))
+                } else if result.consumed_cycles > max_cycles {
+                    Err(ScriptError::ExceededMaximumCycles(max_cycles))
+                } else {
+                    Ok(result.consumed_cycles)
                 }
             })
             .transpose()

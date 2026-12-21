@@ -166,9 +166,13 @@ const BUDGET_COOLDOWN_TTL: Duration = Duration::from_secs(30);
 /// remote transactions that recently exhausted their VM CPU-time budget.
 type CooldownKey = ([u8; 32], [u8; 32]);
 
-/// Lock order (strictly 2 levels):
+/// Acyclic lock hierarchy:
 ///   1. `state: RwLock<AuthorityState>`
-///   2. Leaf bookkeeping mutexes (`queues`, `outbox.state`, `budget.active`, `budget_cooldown`)
+///   2. Leaf bookkeeping locks:
+///      - `queues.resolve -> queues.verify -> {queues.paced_peers, budget.active}`
+///      - `outbox.state`
+///      - `budget_cooldown`
+///      - template publication (`candidate_uncles -> current`)
 pub(super) struct Store {
     #[cfg(test)]
     pub(super) admission_attempts: AtomicU64,
@@ -516,10 +520,6 @@ impl Store {
     }
 
     fn capture(&self, accepted_only: bool) -> Captured {
-        #[cfg(feature = "profiling")]
-        let _span =
-            tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.authority.capture")
-                .entered();
         self.reorg.wait_if_pending();
         let state = self.state.read();
         let all_accepted = state.usage.accepted.items == state.owners.len();
@@ -647,12 +647,15 @@ impl Store {
         let Some((entry, permit)) = self.queues.pop(stage, selection, &self.budget)? else {
             return Ok(None);
         };
-        let state = self.state.read();
-        Ok(state
-            .owners
-            .get(&entry.hash_bytes())
-            .is_some_and(|current| Arc::ptr_eq(current, &entry))
-            .then(|| Job::new(Arc::clone(self), entry, state.view, permit)))
+        let view = {
+            let state = self.state.read();
+            state
+                .owners
+                .get(&entry.hash_bytes())
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                .then_some(state.view)
+        };
+        Ok(view.map(|view| Job::new(Arc::clone(self), entry, view, permit)))
     }
 
     pub(super) fn wake_page(&self, cursor: &mut Option<OutPointKey>) -> Option<WakePageSnapshot> {

@@ -17,7 +17,7 @@ use ckb_store::ChainStore;
 use ckb_types::{
     bytes::Bytes,
     core::{
-        Cycle, FeeRate, TransactionView,
+        Capacity, Cycle, FeeRate, TransactionView,
         cell::{CellMeta, CellProvider, CellStatus},
         tx_pool::{
             PoolTxDetailInfo, TRANSACTION_SIZE_LIMIT, TransactionWithStatus, TxEntryInfo,
@@ -143,7 +143,9 @@ pub(super) fn transaction(
     if let (Some(value), Some(descendants)) = (entry.accepted(), descendants) {
         let weight = get_transaction_weight(value.size, value.scripts.cycles());
         let increment = config.min_rbf_rate.fee(weight);
-        result.min_replace_fee = descendants.fee().safe_add(increment).ok();
+        result.min_replace_fee = u64::try_from(descendants.fee)
+            .ok()
+            .and_then(|fee| Capacity::shannons(fee).safe_add(increment).ok());
     }
     Ok(Some(result))
 }

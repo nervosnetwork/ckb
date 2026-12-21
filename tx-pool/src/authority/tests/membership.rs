@@ -1300,3 +1300,161 @@ fn cycle_aware_pricing_governs_post_verify_min_fee_rate_and_rbf_increment() {
     assert!(accept_rbf.is_none());
     assert_eq!(hashes(&store), BTreeSet::from([cand_rbf.hash()]));
 }
+
+#[test]
+fn ancestors_limit_takes_precedence_over_removable_family_cap_when_both_trigger() {
+    let store = store();
+    let mut prev = output_tx(94_000);
+    accept(&store, prev.clone(), 10_000, 100, Status::Pending);
+    for step in 1..crate::constants::MAX_POOL_MUTATION_CANDIDATES {
+        let next = spend(94_000 + step as u32, &[OutPoint::new(prev.hash(), 0)], &[]);
+        accept(&store, next.clone(), 10_000, 100, Status::Pending);
+        prev = next;
+    }
+
+    let overflow_tx = spend(94_500, &[OutPoint::new(prev.hash(), 0)], &[]);
+    let candidate = entry(&store, overflow_tx, Source::Local);
+
+    // When both `max_ancestors_count = 100` and `MAX_POOL_MUTATION_CANDIDATES = 100`
+    // are violated by tx #101, `ExceededMaximumAncestorsCount` (-1105) takes precedence.
+    let tight_ancestors = TxPoolConfig {
+        max_ancestors_count: crate::constants::MAX_POOL_MUTATION_CANDIDATES,
+        ..config()
+    };
+    let (_, reject_ancestors) = commit_admission(
+        &store,
+        &candidate,
+        10_000,
+        100,
+        Status::Pending,
+        &tight_ancestors,
+    )
+    .unwrap();
+    assert!(matches!(
+        reject_ancestors,
+        Some(Reject::ExceededMaximumAncestorsCount)
+    ));
+
+    // With default `max_ancestors_count = 1000`, tx #101 hits the 100-tx removable
+    // family cap (`Reject::Full`).
+    let wide_ancestors = TxPoolConfig {
+        max_ancestors_count: 1_000,
+        ..config()
+    };
+    let (_, reject_family) = commit_admission(
+        &store,
+        &candidate,
+        10_000,
+        100,
+        Status::Pending,
+        &wide_ancestors,
+    )
+    .unwrap();
+    assert!(matches!(reject_family, Some(Reject::Full(_))));
+}
+
+#[test]
+fn min_replace_fee_quote_matches_equal_weight_and_requires_candidate_weight_for_heavier_cycles() {
+    use crate::authority::query;
+    use ckb_types::core::{FeeRate, tx_pool::get_transaction_weight};
+
+    let store = store();
+    let shared_input = OutPoint::new(tx(95_000).hash(), 0);
+    let orig_tx = spend(95_001, std::slice::from_ref(&shared_input), &[]);
+    let orig_fee = 1_000_000u64;
+    let orig_cycles = 500u64;
+    let orig_hash = accept(
+        &store,
+        orig_tx.clone(),
+        orig_fee,
+        orig_cycles,
+        Status::Pending,
+    );
+
+    let cfg = TxPoolConfig {
+        min_fee_rate: FeeRate::from_u64(1_000),
+        min_rbf_rate: FeeRate::from_u64(1_500),
+        ..config()
+    };
+    let quoted = query::transaction(&store, &orig_hash, &cfg)
+        .unwrap()
+        .unwrap()
+        .min_replace_fee
+        .expect("min_replace_fee quote")
+        .as_u64();
+
+    // Same-weight candidate is accepted at exact quoted fee (preview == commit).
+    let equal_tx = spend(95_002, std::slice::from_ref(&shared_input), &[]);
+    assert_eq!(
+        equal_tx.data().serialized_size_in_block(),
+        orig_tx.data().serialized_size_in_block()
+    );
+    let equal_cand = entry(&store, equal_tx, Source::Local);
+    let preview_ok = preview_admission(
+        &store,
+        &equal_cand,
+        quoted,
+        orig_cycles,
+        Status::Pending,
+        &cfg,
+    )
+    .unwrap();
+    assert!(preview_ok.is_none());
+
+    // Higher-cycle candidate requires `orig_fee + min_rbf_rate.fee(heavy_weight)`.
+    let heavy_cycles = 2_000_000_000u64;
+    let heavy_tx = spend(95_003, std::slice::from_ref(&shared_input), &[]);
+    let heavy_weight =
+        get_transaction_weight(heavy_tx.data().serialized_size_in_block(), heavy_cycles);
+    let required = orig_fee + cfg.min_rbf_rate.fee(heavy_weight).as_u64();
+    assert!(required > quoted);
+
+    let heavy_cand = entry(&store, heavy_tx, Source::Local);
+    assert!(matches!(
+        preview_admission(
+            &store,
+            &heavy_cand,
+            quoted,
+            heavy_cycles,
+            Status::Pending,
+            &cfg
+        )
+        .unwrap(),
+        Some(Reject::RBFRejected(_))
+    ));
+    assert!(matches!(
+        preview_admission(
+            &store,
+            &heavy_cand,
+            required - 1,
+            heavy_cycles,
+            Status::Pending,
+            &cfg
+        )
+        .unwrap(),
+        Some(Reject::RBFRejected(_))
+    ));
+    assert!(
+        preview_admission(
+            &store,
+            &heavy_cand,
+            required,
+            heavy_cycles,
+            Status::Pending,
+            &cfg
+        )
+        .unwrap()
+        .is_none()
+    );
+    let (_, commit_res) = commit_admission(
+        &store,
+        &heavy_cand,
+        required,
+        heavy_cycles,
+        Status::Pending,
+        &cfg,
+    )
+    .unwrap();
+    assert!(commit_res.is_none());
+    assert_eq!(hashes(&store), BTreeSet::from([heavy_cand.hash()]));
+}

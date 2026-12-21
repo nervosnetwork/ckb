@@ -44,7 +44,16 @@ fn db_available(snapshot: &Snapshot, point: &OutPoint) -> bool {
 /// and `Replaced`.
 fn pool_available(state: &AuthorityState, entry: &Entry, point: &OutPoint) -> Option<bool> {
     let key = OutPointKey::from_out_point(point);
-    if state.spenders.contains_key(&key)
+    // Untrusted remote waiters and `Phase::Replaced` history wait until a
+    // competing pool spender leaves so they never spin the wake loop. Trusted
+    // `Phase::Waiting` entries (`Recovery` / `Local`) must still distinguish a
+    // live pool-spent output from a missing producer: waking to `Resolve` lets
+    // admission run RBF or emit an accurate `OutPointError::Dead` instead of
+    // dropping the entry with a false `OutPointError::Unknown`.
+    let block_on_pool_spender =
+        !(matches!(entry.phase, Phase::Waiting(_)) && entry.source.requires_known_producer());
+    if block_on_pool_spender
+        && state.spenders.contains_key(&key)
         && (entry.transaction.cell_deps().is_empty()
             || entry.transaction.input_pts_iter().any(|p| p == *point))
     {
@@ -122,9 +131,6 @@ pub(super) fn commit_page(
         after,
         entries,
     } = page;
-    #[cfg(feature = "profiling")]
-    let _span =
-        tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.maintenance.wake").entered();
 
     // Off-lock pre-warm: run `readiness` purely to populate `cells` via the DB
     // lookup closure before acquiring the writer lock; the final action is

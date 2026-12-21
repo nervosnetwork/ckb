@@ -46,10 +46,6 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2"] 
 http-body-util.workspace = true
 tokio-util.workspace = true
 ckb-fee-estimator.workspace = true
-tracing = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
-console-subscriber = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -62,40 +58,14 @@ winapi = { version = "0.3", features = ["handleapi", "processthreadsapi", "winnt
 ckb-app-config = { workspace = true, features = ["test"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-libc.workspace = true
 ckb-hash.workspace = true
 ckb-dao-utils.workspace = true
 ckb-test-chain-utils.workspace = true
 ckb-systemtime = { workspace = true, features = ["enable_faketime"] }
-ckb-system-scripts.workspace = true
-ckb-crypto.workspace = true
-
-[[bench]]
-name = "profile_one_shot"
-harness = false
-
-[[test]]
-name = "profile_contract"
-path = "benches/profile_contract/mod.rs"
-
-[[bench]]
-name = "packing_one_shot"
-harness = false
-required-features = ["packing-bench"]
-
-[[test]]
-name = "packing_contract"
-path = "benches/packing/contract.rs"
-required-features = ["packing-bench"]
 
 [features]
 calibration-observation = []
-packing-bench = []
-allocation-observation = []
-cross-version-legacy-bench-adapter = []
 internal = []
-profiling = ["tracing", "tracing-subscriber"]
-tokio-trace = ["console-subscriber", "tonic", "profiling"]
 # Preserve existing feature selections without an unused direct dependency.
 sentry = []
 with_sentry = ["sentry"]
@@ -105,6 +75,3 @@ march-native = [
     "ckb-store/march-native",
     "ckb-snapshot/march-native",
 ]
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }

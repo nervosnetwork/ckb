@@ -263,7 +263,10 @@ impl AuthorityState {
     fn add_descendant(&mut self, ancestor: [u8; 32], own: Aggregate) -> Result<(), Error> {
         match self.descendants.entry(ancestor) {
             MapEntry::Occupied(mut slot) => {
-                *slot.get_mut() = slot.get().checked_add(own)?;
+                *slot.get_mut() = slot
+                    .get()
+                    .checked_add(own)
+                    .map_err(|_| Error::Fault("descendant aggregate overflow"))?;
             }
             MapEntry::Vacant(slot) => {
                 let base = Aggregate::one(
@@ -272,7 +275,10 @@ impl AuthorityState {
                         .and_then(|e| e.accepted())
                         .ok_or(Error::Fault("descendant ancestor owner"))?,
                 );
-                slot.insert(base.checked_add(own)?);
+                slot.insert(
+                    base.checked_add(own)
+                        .map_err(|_| Error::Fault("descendant aggregate overflow"))?,
+                );
             }
         }
         Ok(())
@@ -438,7 +444,10 @@ impl AuthorityState {
         }
         for (hash, old_own, new_own) in weight_changed {
             if let Some(agg) = self.descendants.get_mut(&hash) {
-                *agg = agg.checked_sub(old_own)?.checked_add(new_own)?;
+                *agg = agg
+                    .checked_sub(old_own)?
+                    .checked_add(new_own)
+                    .map_err(|_| Error::Fault("descendant aggregate overflow"))?;
             }
         }
 

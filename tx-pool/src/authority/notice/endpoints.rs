@@ -199,9 +199,6 @@ impl Endpoints {
     }
 
     fn publish_effect(&mut self, effect: &Effect, write_recent: bool) {
-        #[cfg(feature = "profiling")]
-        let _span = tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.effects.publish")
-            .entered();
         match effect {
             Effect::Accepted { callback, relay } => {
                 self.publish_callback(callback);

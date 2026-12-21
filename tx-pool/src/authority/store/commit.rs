@@ -270,10 +270,6 @@ impl Store {
         &self,
         operation: impl FnOnce(&AuthorityState, &Limits, Instant) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        #[cfg(feature = "profiling")]
-        let _span =
-            tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.authority.preview")
-                .entered();
         if self.is_faulted() {
             return Err(Error::Fault("closed generation"));
         }
@@ -325,9 +321,6 @@ impl Store {
         priority_guard: Option<&mut Option<ReorgPriorityGuard<'_>>>,
         options: CommitOptions,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        #[cfg(feature = "profiling")]
-        let _span = tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.authority.apply")
-            .entered();
         if self.is_faulted() {
             return Err(Error::Fault("closed generation"));
         }

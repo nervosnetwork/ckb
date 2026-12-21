@@ -1,181 +1,285 @@
-//! Fast hash collections for locally computed digest keys, verified outpoints,
-//! and bounded TTL deadline caches.
+//! Fast keyed hash collections for cryptographic digests and outpoints, plus
+//! bounded TTL deadline caches.
 //!
-//! - [`FastHashMap`] / [`FastHashSet`] use [`HashKeyBuildHasher`], intended
-//!   exclusively for locally computed cryptographic digests (`[u8; 32]`) and
-//!   their proposal short-ID prefixes (`[u8; 10]`).
-//! - [`OutPointMap`] / [`OutPointSet`] use [`OutPointBuildHasher`], intended
-//!   exclusively for verified live / committed `OutPointKey`s
-//!   (`[tx_hash(32B) | index_le(4B)]`), mixing the unforgeable blake2b prefix
-//!   with a bijective Fibonacci-multiplied output index. Standard randomized
-//!   `HashMap` / `HashSet` remain the default for unverified wire inputs (such
-//!   as `waiters` and off-lock `Premises`).
-//! - [`DeadlineCache`] pairs a bounded `LruCache<K, Instant>` with an
-//!   `AtomicBool` empty fast path for short-TTL cooldowns and peer pacing.
+//! - [`FastHashMap`] / [`FastHashSet`] use [`HashKeyBuildHasher`], mixing up to
+//!   128 bits of digest/prefix bytes with a per-process CSPRNG-initialized key
+//!   via 128-bit folded multiplication.
+//! - [`OutPointMap`] / [`OutPointSet`] use [`OutPointBuildHasher`], mixing the
+//!   transaction digest prefix and Fibonacci-multiplied output index with the
+//!   same per-process random key so offline cross-node collision grinding
+//!   cannot target either unverified wire maps or accepted pool indexes.
+//! - [`DeadlineCache`] pairs a bounded `LruCache<K, Instant>` with a lock-free
+//!   maximum-deadline horizon (`AtomicU64`) so expired entries never keep
+//!   hot callers pinned on the mutex slow path.
 
 use ckb_util::parking_lot::Mutex;
 use lru::LruCache;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Zero-overhead hasher for locally computed cryptographic digest keys and
-/// their prefixes. Never use for unverified or attacker-chosen keys.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct HashKeyBuildHasher;
+/// 64-bit golden-ratio multiplicative hashing constant (`floor(2^64 / phi)`),
+/// used to disperse sequential output indices evenly across 64 bits.
+const FIBONACCI_HASH_MULTIPLIER_U64: u64 = 0x9e37_79b9_7f4a_7c15;
 
-pub(crate) struct HashKeyHasher(u64);
+/// Distinct domain constants derived from pi's fractional digits (Blowfish
+/// P-array initial words) used to extract two independent 64-bit keys from
+/// `RandomState` once per process.
+const SEED_DOMAIN_0: u64 = 0x243f_6a88_85a3_08d3;
+const SEED_DOMAIN_1: u64 = 0x1319_8a2e_0370_7344;
+
+/// Process-local random 128-bit key initialized once from `RandomState`.
+/// Stored by value in each `BuildHasher` so lookups incur zero atomic loads.
+#[inline]
+fn process_hash_keys() -> [u64; 2] {
+    static KEYS: OnceLock<[u64; 2]> = OnceLock::new();
+    *KEYS.get_or_init(|| {
+        let state = RandomState::new();
+        let k0 = state.hash_one(SEED_DOMAIN_0);
+        let k1 = state.hash_one(SEED_DOMAIN_1) | 1;
+        [k0, k1]
+    })
+}
+
+/// 64x64->128-bit folded multiply mixing both inputs across all 64 output bits
+/// (covering both SwissTable's low-bit bucket index `h1` and top-7-bit `h2`).
+#[inline]
+fn folded_multiply(a: u64, b: u64) -> u64 {
+    let wide = u128::from(a).wrapping_mul(u128::from(b));
+    (wide as u64) ^ ((wide >> 64) as u64)
+}
+
+/// Read up to 8 bytes from `bytes` as a little-endian `u64`, zero-padding any
+/// trailing bytes if `bytes.len() < 8`.
+#[inline]
+fn read_le_u64_padded(bytes: &[u8]) -> u64 {
+    if let Some(chunk) = bytes.first_chunk::<8>() {
+        u64::from_le_bytes(*chunk)
+    } else {
+        let mut buf = [0u8; 8];
+        if let Some(dst) = buf.get_mut(..bytes.len()) {
+            dst.copy_from_slice(bytes);
+        }
+        u64::from_le_bytes(buf)
+    }
+}
+
+/// Per-process randomized fast hasher for cryptographic digest keys (`[u8; 32]`)
+/// and proposal short-ID prefixes (`[u8; 10]`).
+#[derive(Clone, Copy)]
+pub(crate) struct HashKeyBuildHasher {
+    k0: u64,
+    k1: u64,
+}
+
+impl Default for HashKeyBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        let [k0, k1] = process_hash_keys();
+        Self { k0, k1 }
+    }
+}
+
+pub(crate) struct HashKeyHasher {
+    state: u64,
+    k0: u64,
+    k1: u64,
+}
 
 impl BuildHasher for HashKeyBuildHasher {
     type Hasher = HashKeyHasher;
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        HashKeyHasher(0)
+        HashKeyHasher {
+            state: 0,
+            k0: self.k0,
+            k1: self.k1,
+        }
     }
 }
 
 impl Hasher for HashKeyHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.state
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        if let Some(prefix) = bytes.first_chunk::<8>() {
-            self.0 ^= u64::from_le_bytes(*prefix);
-        } else {
-            let mut buf = [0u8; 8];
-            if let Some(dst) = buf.get_mut(..bytes.len()) {
-                dst.copy_from_slice(bytes);
-            }
-            self.0 ^= u64::from_le_bytes(buf);
-        }
+        let lo = read_le_u64_padded(bytes);
+        let hi = bytes.get(8..).map_or(0, read_le_u64_padded);
+        self.state ^= folded_multiply(lo ^ self.k0, hi ^ self.k1);
     }
 }
 
-/// Fast `HashMap` keyed by pre-hashed cryptographic digests or proposal prefixes.
+/// Fast per-process-seeded `HashMap` keyed by cryptographic digests or proposal prefixes.
 pub(crate) type FastHashMap<K, V> = HashMap<K, V, HashKeyBuildHasher>;
 
-/// Fast `HashSet` keyed by pre-hashed cryptographic digests or proposal prefixes.
+/// Fast per-process-seeded `HashSet` keyed by cryptographic digests or proposal prefixes.
 pub(crate) type FastHashSet<K> = HashSet<K, HashKeyBuildHasher>;
 
 /// Allocate a [`FastHashMap`] with pre-reserved `capacity`.
 #[inline]
 pub(crate) fn fast_hash_map<K, V>(capacity: usize) -> FastHashMap<K, V> {
-    FastHashMap::with_capacity_and_hasher(capacity, HashKeyBuildHasher)
+    FastHashMap::with_capacity_and_hasher(capacity, HashKeyBuildHasher::default())
 }
 
 /// Allocate a [`FastHashSet`] with pre-reserved `capacity`.
 #[inline]
 pub(crate) fn fast_hash_set<K>(capacity: usize) -> FastHashSet<K> {
-    FastHashSet::with_capacity_and_hasher(capacity, HashKeyBuildHasher)
+    FastHashSet::with_capacity_and_hasher(capacity, HashKeyBuildHasher::default())
 }
 
-/// 64-bit golden-ratio multiplicative hashing constant (`floor(2^64 / phi)`),
-/// used in Knuth's Fibonacci hashing to disperse sequential output indices
-/// evenly across hash buckets without losing bijectivity over `u32`.
-const FIBONACCI_HASH_MULTIPLIER_U64: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// Fast hasher for verified live / committed `OutPointKey`s
+/// Per-process randomized fast hasher for packed `OutPointKey`s
 /// (`[tx_hash(32B) | index_le(4B)]`).
-///
-/// Mixes the unforgeable 64-bit blake2b digest prefix with the bijective
-/// Fibonacci-multiplied output index (`index * FIBONACCI_HASH_MULTIPLIER_U64`),
-/// guaranteeing zero hash collisions across outputs of the same transaction
-/// while preserving blake2b uniformity across distinct verified transactions.
-/// Never use for unverified or attacker-chosen outpoints.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct OutPointBuildHasher;
+#[derive(Clone, Copy)]
+pub(crate) struct OutPointBuildHasher {
+    k0: u64,
+    k1: u64,
+}
 
-pub(crate) struct OutPointHasher(u64);
+impl Default for OutPointBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        let [k0, k1] = process_hash_keys();
+        Self { k0, k1 }
+    }
+}
+
+pub(crate) struct OutPointHasher {
+    state: u64,
+    k0: u64,
+    k1: u64,
+}
 
 impl BuildHasher for OutPointBuildHasher {
     type Hasher = OutPointHasher;
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        OutPointHasher(0)
+        OutPointHasher {
+            state: 0,
+            k0: self.k0,
+            k1: self.k1,
+        }
     }
 }
 
 impl Hasher for OutPointHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.state
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         if bytes.len() == 36
-            && let (Some(head), Some(tail)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<4>())
+            && let (Some(head), Some(tail)) = (bytes.first_chunk::<16>(), bytes.last_chunk::<4>())
         {
-            let h = u64::from_le_bytes(*head);
+            let lo = u64::from_le_bytes([
+                head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+            ]);
+            let hi = u64::from_le_bytes([
+                head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+            ]);
             let idx = u64::from(u32::from_le_bytes(*tail));
-            self.0 ^= h ^ idx.wrapping_mul(FIBONACCI_HASH_MULTIPLIER_U64);
+            let mixed = hi ^ idx.wrapping_mul(FIBONACCI_HASH_MULTIPLIER_U64);
+            self.state ^= folded_multiply(lo ^ self.k0, mixed ^ self.k1);
         } else {
-            for &b in bytes {
-                self.0 = self.0.rotate_left(8) ^ u64::from(b);
-            }
+            let lo = read_le_u64_padded(bytes);
+            let hi = bytes.get(8..).map_or(0, read_le_u64_padded);
+            self.state ^= folded_multiply(lo ^ self.k0, hi ^ self.k1);
         }
     }
 }
 
-/// Fast `HashMap` keyed exclusively by verified live / committed `OutPointKey`s.
+/// Fast per-process-seeded `HashMap` keyed by packed `OutPointKey`s.
 pub(crate) type OutPointMap<K, V> = HashMap<K, V, OutPointBuildHasher>;
 
-/// Fast `HashSet` keyed exclusively by verified live / committed `OutPointKey`s.
+/// Fast per-process-seeded `HashSet` keyed by packed `OutPointKey`s.
 pub(crate) type OutPointSet<K> = HashSet<K, OutPointBuildHasher>;
 
 /// Allocate an [`OutPointMap`] with pre-reserved `capacity`.
 #[inline]
 pub(crate) fn out_point_map<K, V>(capacity: usize) -> OutPointMap<K, V> {
-    OutPointMap::with_capacity_and_hasher(capacity, OutPointBuildHasher)
+    OutPointMap::with_capacity_and_hasher(capacity, OutPointBuildHasher::default())
 }
 
-/// Bounded, non-persistent TTL cache with a lock-free empty fast path.
+/// Bounded, non-persistent TTL cache with a lock-free expiry horizon fast path.
 ///
-/// All `non_empty` transitions happen while holding the inner mutex so
-/// concurrent `record` and `clear` calls cannot leave a live entry hidden
-/// behind `non_empty == false`.
+/// `max_deadline_nanos` stores `0` when empty or `1 + deadline_nanos_since_origin`
+/// (monotonic maximum over all inserted deadlines since the last `clear`/empty
+/// drain). All writes to `max_deadline_nanos` happen under `entries.lock()`, so
+/// concurrent `record` and `clear` calls cannot hide a live entry, while callers
+/// immediately return to the lock-free fast path once `now >= max_deadline` even
+/// if expired keys are never queried again.
 pub(crate) struct DeadlineCache<K: Eq + Hash> {
-    non_empty: AtomicBool,
+    origin: Instant,
+    max_deadline_nanos: AtomicU64,
     entries: Mutex<LruCache<K, Instant>>,
 }
 
 impl<K: Eq + Hash> DeadlineCache<K> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            non_empty: AtomicBool::new(false),
+            origin: Instant::now(),
+            max_deadline_nanos: AtomicU64::new(0),
             entries: Mutex::new(LruCache::new(capacity)),
         }
     }
 
     #[inline]
+    fn elapsed_nanos(&self, instant: Instant) -> u64 {
+        u64::try_from(instant.saturating_duration_since(self.origin).as_nanos())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1)
+    }
+
+    #[inline]
     pub(crate) fn is_non_empty(&self) -> bool {
-        self.non_empty.load(Ordering::SeqCst)
+        self.max_deadline_nanos.load(Ordering::SeqCst) != 0
+    }
+
+    /// Lock-free check whether any recorded entry could still be active at `now`.
+    #[inline]
+    pub(crate) fn has_active(&self, now: Instant) -> bool {
+        let horizon = self.max_deadline_nanos.load(Ordering::SeqCst);
+        horizon != 0 && self.elapsed_nanos(now) < horizon.saturating_sub(1)
+    }
+
+    fn raise_horizon(&self, deadline: Instant) {
+        let encoded = self.elapsed_nanos(deadline).saturating_add(1);
+        self.max_deadline_nanos.fetch_max(encoded, Ordering::SeqCst);
     }
 
     pub(crate) fn record(&self, key: K, deadline: Instant) {
         let mut entries = self.entries.lock();
+        if entries.cap() == 0 {
+            return;
+        }
         entries.put(key, deadline);
-        self.non_empty.store(true, Ordering::SeqCst);
+        self.raise_horizon(deadline);
     }
 
     pub(crate) fn record_max(&self, key: K, deadline: Instant) {
         let mut entries = self.entries.lock();
+        if entries.cap() == 0 {
+            return;
+        }
         let next = entries
             .peek(&key)
             .copied()
             .map_or(deadline, |existing| existing.max(deadline));
         entries.put(key, next);
-        self.non_empty.store(true, Ordering::SeqCst);
+        self.raise_horizon(next);
     }
 
     pub(crate) fn is_active(&self, key: &K, now: Instant) -> bool {
-        if !self.is_non_empty() {
+        if !self.has_active(now) {
             return false;
         }
         let mut entries = self.entries.lock();
@@ -184,7 +288,7 @@ impl<K: Eq + Hash> DeadlineCache<K> {
             Some(_) => {
                 entries.pop(key);
                 if entries.is_empty() {
-                    self.non_empty.store(false, Ordering::SeqCst);
+                    self.max_deadline_nanos.store(0, Ordering::SeqCst);
                 }
                 false
             }
@@ -198,6 +302,52 @@ impl<K: Eq + Hash> DeadlineCache<K> {
         }
         let mut entries = self.entries.lock();
         entries.clear();
-        self.non_empty.store(false, Ordering::SeqCst);
+        self.max_deadline_nanos.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn keyed_hashers_mix_low_prefix_collisions_across_full_digest() {
+        let build = HashKeyBuildHasher::default();
+        let mut k1 = [0u8; 32];
+        let mut k2 = [0u8; 32];
+        k2[8] = 1;
+        // Identical low 64-bit prefix must not collide because bytes 8..16 are mixed.
+        assert_ne!(build.hash_one(k1), build.hash_one(k2));
+
+        // Zero-prefix digest does not hash to zero.
+        k1[0] = 0;
+        assert_ne!(build.hash_one(k1), 0);
+    }
+
+    #[test]
+    fn deadline_cache_returns_to_lock_free_fast_path_after_expiry_without_requery() {
+        let cache = DeadlineCache::new(8);
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(50);
+        cache.record(1u64, deadline);
+        assert!(cache.has_active(now));
+        assert!(cache.is_active(&1u64, now));
+
+        // After expiry, even without ever querying key 1 again, the lock-free
+        // horizon reports inactive.
+        let after = deadline + Duration::from_millis(1);
+        assert!(!cache.has_active(after));
+        assert!(!cache.is_active(&2u64, after));
+    }
+
+    #[test]
+    fn deadline_cache_zero_capacity_never_latches_non_empty() {
+        let cache = DeadlineCache::new(0);
+        let now = Instant::now();
+        cache.record(1u64, now + Duration::from_secs(10));
+        cache.record_max(2u64, now + Duration::from_secs(10));
+        assert!(!cache.is_non_empty());
+        assert!(!cache.has_active(now));
     }
 }

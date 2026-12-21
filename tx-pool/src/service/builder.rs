@@ -272,7 +272,9 @@ impl TxPoolServiceBuilder {
             publisher_exit: None,
             completed: false,
         };
-        let Some(persisted) = load_persisted_replay(Arc::clone(&pool.config)).await else {
+        let Some(persisted) =
+            load_persisted_replay(Arc::clone(&pool.config), pool.current_snapshot()).await
+        else {
             return;
         };
         let endpoints = Endpoints::new(
@@ -306,10 +308,13 @@ impl TxPoolServiceBuilder {
     }
 }
 
-async fn load_persisted_replay(config: Arc<TxPoolConfig>) -> Option<PreparedReplay> {
+async fn load_persisted_replay(
+    config: Arc<TxPoolConfig>,
+    snapshot: Arc<Snapshot>,
+) -> Option<PreparedReplay> {
     match tokio::task::spawn_blocking(move || {
         crate::persisted::load_persistence_snapshot(&config)
-            .and_then(crate::persisted::PersistenceSnapshot::prepare_replay)
+            .and_then(|persisted| persisted.prepare_replay_with_snapshot(&snapshot))
     })
     .await
     {

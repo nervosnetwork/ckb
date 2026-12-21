@@ -1,13 +1,15 @@
 use crate::constants::ResidencyLimits;
 use ckb_app_config::TxPoolConfig;
 use ckb_error::{AnyError, OtherError};
+use ckb_snapshot::Snapshot;
 use ckb_types::{
-    core::TransactionView,
-    packed::{TransactionVec, TransactionVecReader},
+    bytes::Bytes,
+    core::{DepType, TransactionView},
+    packed::{Byte32, OutPoint, TransactionVec, TransactionVecReader},
     prelude::*,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::OpenOptions,
     io::{BufWriter, Read as _, Write as _},
     path::{Path, PathBuf},
@@ -51,18 +53,78 @@ impl PersistenceSnapshot {
     /// and retained replacement history; neither bypasses admission on restart.
     /// Finish fallible input preparation before starting pool workers. A failed
     /// recovery attempt can then be discarded without faulting a live pool.
-    pub(crate) fn prepare_replay(mut self) -> Result<PreparedReplay, AnyError> {
-        crate::dependency_sort::sort_transactions(&mut self.recovery)?;
+    #[cfg(test)]
+    pub(crate) fn prepare_replay(self) -> Result<PreparedReplay, AnyError> {
+        self.prepare_replay_with_cell_data(|_| None)
+    }
+
+    /// Prepare startup replay using live chain `snapshot` cells (in addition to
+    /// the persisted accepted/recovery partitions) to expand `DepType::DepGroup`
+    /// member dependencies before topologically ordering the recovery partition.
+    pub(crate) fn prepare_replay_with_snapshot(
+        self,
+        snapshot: &Snapshot,
+    ) -> Result<PreparedReplay, AnyError> {
+        self.prepare_replay_with_cell_data(|point| {
+            crate::dependency_sort::snapshot_live_cell_data(snapshot, point)
+        })
+    }
+
+    pub(crate) fn prepare_replay_with_cell_data(
+        mut self,
+        external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
+    ) -> Result<PreparedReplay, AnyError> {
         let mut seen = self
             .accepted
             .iter()
             .map(TransactionView::hash)
             .collect::<HashSet<_>>();
-        self.accepted.extend(
-            self.recovery
-                .into_iter()
-                .filter_map(|tx| seen.insert(tx.hash()).then_some(tx)),
-        );
+        self.recovery.retain(|tx| seen.insert(tx.hash()));
+
+        let dep_group_type = DepType::DepGroup.into();
+        // Legacy v1 files load into `accepted`; re-sorting when any accepted
+        // entry uses a DepGroup is an identity no-op for already-ordered v2
+        // accepted partitions while fixing confirmed-group member edges for v1.
+        if self.accepted.iter().any(|tx| {
+            tx.cell_deps_iter()
+                .any(|dep| dep.dep_type() == dep_group_type)
+        }) {
+            crate::dependency_sort::sort_by_dependencies_with_cell_data(
+                &mut self.accepted,
+                |tx| tx,
+                &external_cell_data,
+            )?;
+        }
+
+        let has_dep_group = self.recovery.iter().any(|tx| {
+            tx.cell_deps_iter()
+                .any(|dep| dep.dep_type() == dep_group_type)
+        });
+        let accepted_producers: HashMap<Byte32, usize> = if has_dep_group {
+            self.accepted
+                .iter()
+                .enumerate()
+                .filter(|(_, tx)| !tx.outputs().is_empty())
+                .map(|(idx, tx)| (tx.hash(), idx))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let accepted = &self.accepted;
+        crate::dependency_sort::sort_by_dependencies_with_cell_data(
+            &mut self.recovery,
+            |tx| tx,
+            |point| {
+                let output: u32 = point.index().unpack();
+                accepted_producers
+                    .get(&point.tx_hash())
+                    .and_then(|&idx| accepted.get(idx))
+                    .and_then(|tx| tx.outputs_data().get(output as usize))
+                    .map(|bytes| bytes.raw_data())
+                    .or_else(|| external_cell_data(point))
+            },
+        )?;
+        self.accepted.extend(self.recovery);
         Ok(PreparedReplay(self.accepted))
     }
 }

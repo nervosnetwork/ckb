@@ -20,6 +20,10 @@ use ckb_types::core::TransactionView;
 use std::{collections::HashMap, sync::Arc};
 
 impl Pool {
+    pub(crate) fn current_snapshot(&self) -> Arc<Snapshot> {
+        self.store.snapshot().1
+    }
+
     pub(crate) async fn save(&self) -> Result<(), AnyError> {
         let save_guard = Arc::clone(&self.save_gate).lock_owned().await;
         if self.store.is_faulted() {
@@ -51,6 +55,9 @@ impl Pool {
         let mut loaded = 0;
         let mut rejected = 0;
         for transaction in transactions {
+            if self.is_stopped() {
+                break;
+            }
             let transaction = match BoundedTransaction::try_new(transaction) {
                 Ok(transaction) => transaction,
                 Err(_) => {

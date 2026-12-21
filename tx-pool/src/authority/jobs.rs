@@ -202,15 +202,6 @@ pub(super) async fn verify(
     .await
 }
 
-#[cfg_attr(
-    feature = "profiling",
-    tracing::instrument(
-        level = "trace",
-        target = "ckb_tx_pool_profile",
-        name = "tx_pool.stage.verify",
-        skip_all
-    )
-)]
 pub(super) async fn verify_with_compute(
     store: &Store,
     entry: &Entry,

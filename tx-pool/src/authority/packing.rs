@@ -324,7 +324,7 @@ impl BlockSelection<'_, '_> {
         self.selection.proposal_short_ids_with_indices(limit).0
     }
 
-    #[cfg(any(test, feature = "internal", feature = "packing-bench"))]
+    #[cfg(any(test, feature = "internal"))]
     pub(super) fn pack_transactions(
         self,
         limits: TemplatePackingLimits,

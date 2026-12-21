@@ -232,3 +232,97 @@ fn wake_poll_drains_before_the_token_path_broadcasts() {
         ));
     });
 }
+
+#[test]
+fn banned_remote_duplicate_preserves_accepted_local_pending_announcement() {
+    let (_chain, relayer, always_success_out_point) = build_chain(1);
+    let local_tx = new_transaction(&relayer, 1, &always_success_out_point);
+    let local_hash = local_tx.hash();
+    let controller = relayer.shared.shared().tx_pool_controller();
+    let accepted = controller
+        .submit_local_tx(local_tx.clone())
+        .expect("local submission reaches tx-pool");
+    assert!(accepted.is_ok());
+
+    let mock = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let mock_handle = Arc::clone(&mock);
+    let nc: Arc<dyn ckb_network::CKBProtocolContext + Sync> = mock_handle;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Drain the local acceptance result into pending_relay_txs (with no peers yet).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !relayer.shared.state().already_known_tx(&local_hash) {
+                relayer.send_bulk_of_tx_hashes(&nc).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("local acceptance enters relay projection");
+
+        // Trigger GenerationReset: known hashes clear while the still-accepted
+        // local announcement remains queued in `pending_relay_txs` with origin `None`.
+        relayer.shared.state().reset_tx_pool_relay_projection();
+        assert!(!relayer.shared.state().already_known_tx(&local_hash));
+
+        // A remote batch from peer 11 triggers a malformed-tx ban (declared cycles > max_block_cycles),
+        // immediately followed by a duplicate of `local_tx` from the same now-banned peer.
+        let malformed_tx = new_transaction(&relayer, 2, &always_success_out_point);
+        let malformed_hash = malformed_tx.hash();
+        let peer_bad = PeerIndex::from(11);
+        let excessive_cycles = relayer
+            .shared
+            .shared()
+            .consensus()
+            .max_block_cycles()
+            .saturating_add(1);
+        let batch = vec![(malformed_tx, excessive_cycles), (local_tx, 1_000)];
+        controller
+            .submit_remote_txs(batch, peer_bad)
+            .expect("remote batch submission succeeds")
+            .await
+            .expect("remote batch completes");
+
+        // Wait until the malformed tx's Reject is drained, then verify `local_tx`
+        // is still accepted AND still queued in `pending_relay_txs` with origin `None`.
+        relayer
+            .shared
+            .state()
+            .mark_as_known_tx(malformed_hash.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while relayer.shared.state().already_known_tx(&malformed_hash) {
+                relayer.send_bulk_of_tx_hashes(&nc).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("malformed rejection drains");
+
+        let status = controller
+            .get_transaction_with_status(local_hash.clone())
+            .expect("query succeeds")
+            .expect("local tx remains accepted");
+        assert!(matches!(
+            status.tx_status,
+            ckb_types::core::tx_pool::TxStatus::Pending
+        ));
+
+        let peer_honest = PeerIndex::from(12);
+        mock.set_full_relay_peers(vec![peer_honest]);
+        relayer.send_bulk_of_tx_hashes(&nc).await;
+        let content = packed::RelayTransactionHashes::new_builder()
+            .tx_hashes(vec![local_hash])
+            .build();
+        let message = packed::RelayMessage::new_builder().set(content).build();
+        assert!(
+            mock.has_sent(
+                SupportProtocols::RelayV3.protocol_id(),
+                peer_honest,
+                message.as_bytes(),
+            ),
+            "banned duplicate must never revoke accepted local announcement"
+        );
+    });
+}

@@ -1,4 +1,4 @@
-//! OS residency observations shared by finite benchmarks and service stability tests.
+//! OS process residency observation helper for stability tests.
 
 #[cfg(target_os = "macos")]
 #[allow(

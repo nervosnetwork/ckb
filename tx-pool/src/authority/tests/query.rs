@@ -984,7 +984,7 @@ fn summary_tracks_phase_and_snapshot_changes_without_retaining_removed_maximum()
 }
 
 #[test]
-fn replacement_fee_zero_increment_keeps_saturated_descendant_fee() {
+fn replacement_fee_returns_none_when_descendant_fee_overflows_u64() {
     let store = store();
     let parent = output_tx(6590);
     let hash = accept(&store, parent, u64::MAX - 1, 1, Status::Pending);
@@ -996,7 +996,8 @@ fn replacement_fee_zero_increment_keeps_saturated_descendant_fee() {
         Status::Pending,
     );
     // Each child's ancestor sum fits u64, while their shared parent's total
-    // descendant fee exceeds u64. Both admissions are individually valid.
+    // descendant fee exceeds u64. Both admissions are individually valid, and
+    // query must return None consistently with `validate_rbf_fee`.
     accept(
         &store,
         spend(6592, &[], &[OutPoint::new(hash.clone(), 0)]),
@@ -1014,5 +1015,5 @@ fn replacement_fee_zero_increment_keeps_saturated_descendant_fee() {
         Capacity::zero()
     );
     let found = transaction(&store, &hash, &configuration).unwrap().unwrap();
-    assert_eq!(found.min_replace_fee, Some(Capacity::shannons(u64::MAX)));
+    assert_eq!(found.min_replace_fee, None);
 }

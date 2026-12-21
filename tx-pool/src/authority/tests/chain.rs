@@ -2336,3 +2336,97 @@ fn reorg_worker_panic_propagates_and_never_installs_partial_pool_view() {
         assert_eq!(accepted_hashes(&store), [incumbent].into());
     }
 }
+
+#[test]
+fn reconcile_drops_conflicting_preaccepted_owner_even_when_also_in_detached_block() {
+    let store = store();
+    let shared_input = OutPoint::new(tx(46_000).hash(), 0);
+    let tx_t = spend(46_001, std::slice::from_ref(&shared_input), &[]);
+    let tx_t2 = spend(46_002, std::slice::from_ref(&shared_input), &[]);
+
+    // T is currently preaccepted in the pool (e.g., relayed while detached block B1
+    // was on-chain), then a reorg detaches B1 (containing T) and attaches B2
+    // (containing conflicting spender T2 of the same input).
+    let preaccepted = entry(&store, tx_t.clone(), remote(7, 1));
+    insert(&store, preaccepted);
+
+    let (_, before_snapshot) = store.snapshot();
+    let detached_block = BlockBuilder::default()
+        .transaction(tx(46_010))
+        .transaction(tx_t.clone())
+        .build();
+    let attached_block = BlockBuilder::default()
+        .transaction(tx(46_011))
+        .transaction(tx_t2)
+        .build();
+    let next = snapshot(
+        &before_snapshot,
+        &attached_block,
+        HashSet::new(),
+        HashSet::new(),
+    );
+    let args = ChainReorgArgs::for_test([detached_block].into(), [attached_block].into(), next);
+    let batch = commit_reconcile(&store, &args, &config())
+        .unwrap()
+        .expect("reconcile commits removal batch");
+
+    // T must be removed (not reinstalled from detached_entries) with exactly one Dead rejection.
+    assert!(
+        store.point(&tx_t.hash()).1.is_none(),
+        "conflicting detached/preaccepted tx must not remain in Resolve"
+    );
+    let dead_rejects = batch
+        .effects()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.relay_result(),
+                Some(crate::service::TxVerificationResult::Reject { tx_hash }) if *tx_hash == tx_t.hash()
+            )
+        })
+        .count();
+    assert_eq!(dead_rejects, 1);
+    assert!(!store.is_faulted());
+}
+
+#[test]
+fn bounded_recovery_prioritizes_accepted_and_detached_ahead_of_replaced_history() {
+    use super::super::model::RecoveryTriggers;
+
+    let store = store();
+    let shared_input = OutPoint::new(tx(47_000).hash(), 0);
+    let loser = spend(47_001, std::slice::from_ref(&shared_input), &[]);
+    let winner = spend(47_002, std::slice::from_ref(&shared_input), &[]);
+    let detached_tx = tx(47_003);
+
+    // Earlier-arriving Phase::Replaced history loser (`arrival` < `winner.arrival`).
+    let replaced_entry = entry(&store, loser.clone(), Source::Recovery).with_phase(
+        Phase::Replaced(RecoveryTriggers::RetryInputs([shared_input].into())),
+    );
+    insert(&store, replaced_entry);
+    // Later-arriving live accepted winner.
+    accept(&store, winner.clone(), 10_000, 1, Status::Pending);
+
+    let (_, before_snapshot) = store.snapshot();
+    let detached_block = BlockBuilder::default()
+        .transaction(tx(47_010))
+        .transaction(detached_tx.clone())
+        .build();
+    let attached_block = BlockBuilder::default().transaction(tx(47_011)).build();
+    let next = snapshot(
+        &before_snapshot,
+        &attached_block,
+        HashSet::new(),
+        HashSet::new(),
+    );
+    let args = ChainReorgArgs::for_test([detached_block].into(), [attached_block].into(), next);
+    commit_recover_bounded(&store, &args).unwrap();
+
+    let winner_arrival = store.point(&winner.hash()).1.unwrap().arrival;
+    let detached_arrival = store.point(&detached_tx.hash()).1.unwrap().arrival;
+    let loser_arrival = store.point(&loser.hash()).1.unwrap().arrival;
+    assert!(
+        winner_arrival < detached_arrival && detached_arrival < loser_arrival,
+        "expected Accepted ({winner_arrival}) < Detached ({detached_arrival}) < Replaced ({loser_arrival})"
+    );
+}

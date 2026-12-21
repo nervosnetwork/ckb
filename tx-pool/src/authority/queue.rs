@@ -338,8 +338,12 @@ impl Queues {
         budget: &Arc<ActiveBudget>,
     ) -> Result<Option<(Arc<Entry>, ActivePermit)>, Error> {
         let mut lane = self.lane(stage).lock();
-        let pacing_active = self.paced_peers.is_non_empty();
-        let now = pacing_active.then(Instant::now);
+        let (pacing_active, now) = if self.paced_peers.is_non_empty() {
+            let now = Instant::now();
+            (self.paced_peers.has_active(now), Some(now))
+        } else {
+            (false, None)
+        };
         let passes: &[bool] = if pacing_active {
             &[true, false]
         } else {
@@ -349,18 +353,13 @@ impl Queues {
             let mut cursor = lane.cursor;
             let bound = lane.owners.len();
             for _ in 0..bound {
-                let next = lane
+                let Some(owner) = lane
                     .owners
                     .range((cursor.map_or(Unbounded, Excluded), Unbounded))
                     .next()
                     .or_else(|| lane.owners.first_key_value())
-                    .map(|(owner, queue)| {
-                        let head = queue
-                            .front(selection)
-                            .map(|(size, key, entry)| (size, *key, entry.upgrade()));
-                        (*owner, head)
-                    });
-                let Some((owner, head)) = next else {
+                    .map(|(owner, _)| *owner)
+                else {
                     return Ok(None);
                 };
                 cursor = Some(owner);
@@ -371,25 +370,32 @@ impl Queues {
                 {
                     continue;
                 }
-                let Some((size, key, entry)) = head else {
-                    continue;
-                };
-                let selected = match entry {
-                    Some(entry) => match budget.active(entry.source) {
-                        Ok(reservation) => Some((entry, reservation)),
-                        // Total capacity blocks every peer and both work stages.
-                        Err(error @ Error::Full(FullReason::Active)) => return Err(error),
-                        Err(Error::Full(_)) => continue,
-                        Err(error) => return Err(error),
-                    },
-                    None => None,
-                };
-                if lane.remove(owner, size, &key, None) {
-                    self.decrement_len(stage);
-                }
-                if let Some(selected) = selected {
-                    lane.cursor = Some(owner);
-                    return Ok(Some(selected));
+                loop {
+                    let head = lane.owners.get(&owner).and_then(|queue| {
+                        queue
+                            .front(selection)
+                            .map(|(size, key, entry)| (size, *key, entry.upgrade()))
+                    });
+                    let Some((size, key, entry)) = head else {
+                        break;
+                    };
+                    let selected = match entry {
+                        Some(entry) => match budget.active(entry.source) {
+                            Ok(reservation) => Some((entry, reservation)),
+                            // Total capacity blocks every peer and both work stages.
+                            Err(error @ Error::Full(FullReason::Active)) => return Err(error),
+                            Err(Error::Full(_)) => break,
+                            Err(error) => return Err(error),
+                        },
+                        None => None,
+                    };
+                    if lane.remove(owner, size, &key, None) {
+                        self.decrement_len(stage);
+                    }
+                    if let Some(selected) = selected {
+                        lane.cursor = Some(owner);
+                        return Ok(Some(selected));
+                    }
                 }
             }
         }

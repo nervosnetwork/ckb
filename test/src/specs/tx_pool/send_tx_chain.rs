@@ -13,7 +13,6 @@ use ckb_types::{
 pub struct SendTxChain;
 
 const MAX_CHAIN_COUNT: usize = 100;
-const PROPOSAL_LIMIT: usize = 1500;
 
 impl Spec for SendTxChain {
     fn run(&self, nodes: &mut Vec<Node>) {
@@ -52,6 +51,37 @@ impl Spec for SendTxChain {
             err.contains("PoolIsFull") && err.contains("per-transition limit of 100"),
             "unexpected rejection: {err}"
         );
+        assert_eq!(
+            node0.get_tip_tx_pool_info().pending.value(),
+            MAX_CHAIN_COUNT as u64
+        );
+
+        // Once the root confirms on-chain, the surviving unconfirmed chain
+        // shrinks to 99 and resubmitting the 101st transaction succeeds.
+        let template = node0.new_block(None, None, None);
+        let root_proposal = template
+            .as_advanced_builder()
+            .set_proposals(vec![txs[0].proposal_short_id()])
+            .set_transactions(vec![template.transaction(0).unwrap()])
+            .build();
+        node0.submit_block(&root_proposal);
+        for _ in 1..node0.consensus().tx_proposal_window().closest() {
+            node0.submit_block(&blank(node0));
+        }
+        let template = node0.new_block(None, None, None);
+        let commit_root = template
+            .as_advanced_builder()
+            .set_proposals(vec![])
+            .set_transactions(vec![template.transaction(0).unwrap(), txs[0].clone()])
+            .build();
+        node0.submit_block(&commit_root);
+        let ret = node0
+            .rpc_client()
+            .send_transaction_result(txs[MAX_CHAIN_COUNT].data().into());
+        assert!(
+            ret.is_ok(),
+            "resubmitting tail after root confirmation should succeed: {ret:?}"
+        );
 
         node0.mine(3);
 
@@ -72,15 +102,13 @@ impl Spec for SendTxChain {
         }
         assert_eq!(txs.len(), MAX_CHAIN_COUNT + 1);
 
-        for chunk in txs.chunks(PROPOSAL_LIMIT) {
-            let template = node0.new_block(None, None, None);
-            let block_with_proposals = template
-                .as_advanced_builder()
-                .set_proposals(chunk.iter().map(|tx| tx.proposal_short_id()).collect())
-                .set_transactions(vec![template.transaction(0).unwrap()])
-                .build();
-            node0.submit_block(&block_with_proposals);
-        }
+        let template = node0.new_block(None, None, None);
+        let block_with_proposals = template
+            .as_advanced_builder()
+            .set_proposals(txs.iter().map(|tx| tx.proposal_short_id()).collect())
+            .set_transactions(vec![template.transaction(0).unwrap()])
+            .build();
+        node0.submit_block(&block_with_proposals);
         node0.mine(node0.consensus().tx_proposal_window().closest());
 
         info!("submit proposed txs chain to node0");

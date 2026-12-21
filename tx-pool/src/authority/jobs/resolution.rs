@@ -176,9 +176,6 @@ pub(in crate::authority) fn resolve_prefetched(
     premises: Premises,
     prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
 ) -> Result<Resolution, Error> {
-    #[cfg(feature = "profiling")]
-    let _span =
-        tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.stage.resolve").entered();
     store.budget.limits.fits_per_job(entry)?;
     let provider = Provider::with_prefetched(store, snapshot, premises, prefetched);
     let result = provider.resolve_transaction(&entry.transaction)?;

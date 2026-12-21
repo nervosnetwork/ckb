@@ -680,3 +680,45 @@ fn waiting_cell_dep_wakes_symmetrically_even_when_pool_spender_exists() {
     ));
     assert!(!store.is_faulted());
 }
+
+#[test]
+fn recovery_waiting_child_wakes_to_resolve_when_competing_pool_spender_races_ahead() {
+    let store = store();
+    let parent = output_tx(7870);
+    let point = OutPoint::new(parent.hash(), 0);
+
+    // Recovered child waiting on parent:0 (`Source::Recovery`, requires_known_producer == true).
+    let recovery_child = entry(
+        &store,
+        spend(7871, std::slice::from_ref(&point), &[]),
+        Source::Recovery,
+    )
+    .with_phase(Phase::Waiting(BTreeSet::from([point.clone()])));
+    insert(&store, Arc::clone(&recovery_child));
+
+    // Parent is accepted and a competing pool spender races ahead before wake runs.
+    accept(&store, parent, 10, 1, Status::Pending);
+    accept(
+        &store,
+        spend(7872, std::slice::from_ref(&point), &[]),
+        1,
+        1,
+        Status::Pending,
+    );
+    assert!(drain_wakes(&store) > 0);
+
+    // Recovery child must wake to `Phase::Resolve` (for RBF / accurate Dead)
+    // instead of being dropped with a false `OutPointError::Unknown`.
+    let current = store
+        .point(&recovery_child.hash())
+        .1
+        .expect("recovery child must not be dropped as Unknown");
+    assert!(matches!(current.phase, Phase::Resolve));
+    assert!(
+        store
+            .outbox
+            .pending_reject(&recovery_child.hash())
+            .is_none()
+    );
+    assert!(!store.is_faulted());
+}

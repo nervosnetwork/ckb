@@ -597,3 +597,70 @@ fn capacity_history_accepts_fresh_submissions_but_blocked_history_waits() {
         }
     }
 }
+
+#[test]
+fn rejected_duplicate_remote_requests_never_emit_relay_reject_for_accepted_owner() {
+    let store = store();
+    let accepted_tx = tx(91_800);
+    let hash = accept(&store, accepted_tx.clone(), 10_000, 100, Status::Pending);
+    let hash_bytes = super::super::model::hash_key(&hash);
+
+    // 1. Banned peer submits a duplicate of an already-accepted tx.
+    ban_peer(&store, 95);
+    let batch =
+        ingress::commit_ingress(&store, Arc::new(accepted_tx.clone()), remote(95, 1)).unwrap();
+    assert!(
+        batch.is_none(),
+        "banned duplicate of accepted tx must not emit relay Reject"
+    );
+    assert!(store.point(&hash).1.unwrap().accepted().is_some());
+
+    // 2. Cooled-down witness duplicate of an already-accepted tx.
+    store.record_budget_cooldown(
+        hash_bytes,
+        super::super::model::hash_key(&accepted_tx.witness_hash()),
+    );
+    let batch = ingress::commit_ingress(&store, Arc::new(accepted_tx), remote(96, 1)).unwrap();
+    assert!(
+        batch.is_none(),
+        "cooled-down duplicate of accepted tx must not emit relay Reject"
+    );
+
+    // 3. Capacity refusal for a duplicate of an already-accepted tx.
+    let batch =
+        ingress::commit_capacity_refusal(&store, &hash, remote(97, 1), FullReason::Pipeline)
+            .unwrap()
+            .unwrap();
+    assert!(
+        batch.effects().iter().all(|e| e.relay_result().is_none()),
+        "capacity refusal must not emit relay Reject for accepted owner"
+    );
+
+    // 4. Non-malformed candidate rejection with `before: None` on an already-accepted tx.
+    let batch = ingress::commit_rejection(
+        &store,
+        store.snapshot().0,
+        &Premises::default(),
+        None,
+        &hash,
+        remote(98, 1),
+        Reject::LowFeeRate(ckb_types::core::FeeRate::from_u64(1_000), 100, 10),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        batch.effects().iter().all(|e| e.relay_result().is_none()),
+        "duplicate ingress rejection must not emit relay Reject for accepted owner"
+    );
+
+    // Sanity: the banned peer submitting an UNACCEPTED tx still emits relay Reject
+    // so the relayer clears `unknown_tx_hashes`.
+    let unknown = tx(91_801);
+    let batch = ingress::commit_ingress(&store, Arc::new(unknown.clone()), remote(95, 1))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        batch.effects()[0].relay_result(),
+        Some(crate::service::TxVerificationResult::Reject { tx_hash }) if *tx_hash == unknown.hash()
+    ));
+}

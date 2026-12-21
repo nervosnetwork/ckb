@@ -223,6 +223,16 @@ pub(super) fn commit_ingress_chunk(
     Ok(committed)
 }
 
+/// Emit a hash-keyed relay `Reject` for an ingress/candidate refusal only when
+/// no accepted owner currently occupies `hash`. Otherwise the relayer would
+/// treat `Reject` as membership withdrawal and clear the accepted owner's
+/// pending announcement.
+fn relay_reject_allowed(state: &AuthorityState, hash: &[u8; 32]) -> bool {
+    state
+        .owner(hash)
+        .is_none_or(|owner| owner.accepted().is_none())
+}
+
 /// Validate a received transaction off-lock, then retain, acknowledge or
 /// promote its live owner atomically under one short write guard.
 pub(super) fn commit_ingress(
@@ -245,6 +255,9 @@ pub(super) fn commit_ingress(
                 crate::metrics::record_verify_budget_cooldown_hit();
             }
             if banned || cooled_down {
+                if !relay_reject_allowed(tx.state, &hash_bytes) {
+                    return Ok(());
+                }
                 return tx.commit_effects(
                     vec![Effect::relay(TxVerificationResult::Reject {
                         tx_hash: compact_packed(&hash),
@@ -365,8 +378,12 @@ pub(super) fn commit_capacity_refusal(
     source: Source,
     reason: FullReason,
 ) -> Result<Option<Arc<Batch>>, Error> {
+    let hash_bytes = hash_key(hash);
     let (_, batch) = store.commit_with(|tx| {
-        let effect = Effect::capacity_refused(hash, reason, source, &tx.state.usage, tx.limits);
+        let mut effect = Effect::capacity_refused(hash, reason, source, &tx.state.usage, tx.limits);
+        if !relay_reject_allowed(tx.state, &hash_bytes) {
+            effect = effect.without_relay_reject();
+        }
         tx.commit_effects(vec![effect], source.notice_class())
     })?;
     Ok(batch)
@@ -479,7 +496,7 @@ pub(super) fn commit_rejection_locked(
         return ban_malformed_peer_locked(tx, origin.peer, hash, reject, effect_class);
     }
 
-    let effect = Effect::candidate_rejected(
+    let mut effect = Effect::candidate_rejected(
         hash,
         reject,
         source,
@@ -487,6 +504,9 @@ pub(super) fn commit_rejection_locked(
         &tx.state.usage,
         tx.limits,
     )?;
+    if before.is_none() && !relay_reject_allowed(tx.state, &hash_key(hash)) {
+        effect = effect.without_relay_reject();
+    }
     match before {
         Some(before) => tx.commit_single(
             before.hash_bytes(),

@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::{
     module::pool::WellKnownScriptsOnlyValidator,
-    tests::{RpcTestRequest, always_success_transaction, setup},
+    tests::{RpcTestRequest, always_success_transaction},
 };
 
 #[test]
@@ -370,55 +370,182 @@ fn timed_out_submission_during_active_verification_completes_once_and_reclaims_c
 #[test]
 #[ignore]
 fn test_send_transaction_exceeded_maximum_ancestors_count() {
-    const MAX_ANCESTORS_COUNT: u64 = 1000;
+    const MAX_FAMILY_COUNT: usize = 100;
+    const MAX_ANCESTORS_COUNT: usize = 1000;
 
-    let suite = setup(always_success_consensus());
-
+    let suite = crate::tests::setup_rpc_test_suite(25, Some(always_success_consensus()));
     let store = suite.shared.store();
     let tip = store.get_tip_header().unwrap();
     let tip_block = store.get_block(&tip.hash()).unwrap();
-    let mut parent_tx_hash = tip_block.transactions().first().unwrap().hash();
+    let cell_dep = CellDep::new_builder()
+        .out_point(OutPoint::new(always_success_transaction().hash(), 0))
+        .build();
+    let send_tx = |tx: &core::TransactionView| {
+        let new_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
+        suite.rpc(&RpcTestRequest {
+            id: 42,
+            jsonrpc: "2.0".to_string(),
+            method: "send_transaction".to_string(),
+            params: vec![json!(new_tx), json!("passthrough")],
+        })
+    };
 
-    // generate 2000 child-spends-parent txs
-    for i in 0..(MAX_ANCESTORS_COUNT + 1) {
+    // 1. Single-root linear chain enforces the 100-tx per-transition removable
+    //    family cap (-1106 PoolIsFull) and leaves the first 100 txs intact.
+    let mut parent_tx_hash = tip_block.transactions().first().unwrap().hash();
+    for i in 0..=MAX_FAMILY_COUNT {
         let input = CellInput::new(OutPoint::new(parent_tx_hash.clone(), 0), 0);
         let output = CellOutputBuilder::default()
             .capacity(
                 Capacity::bytes(1000)
                     .unwrap()
-                    .safe_sub(Capacity::shannons(i * 41 * 1000))
+                    .safe_sub(Capacity::shannons((i as u64) * 41 * 1000))
                     .unwrap(),
             )
             .lock(always_success_cell().2.clone())
-            .build();
-        let cell_dep = CellDep::new_builder()
-            .out_point(OutPoint::new(always_success_transaction().hash(), 0))
             .build();
         let tx = TransactionBuilder::default()
             .input(input)
             .output(output)
             .output_data(packed::Bytes::default())
-            .cell_dep(cell_dep)
+            .cell_dep(cell_dep.clone())
             .build();
-        let new_tx: ckb_jsonrpc_types::Transaction = tx.data().into();
-        let response = suite.rpc(&RpcTestRequest {
-            id: 42,
-            jsonrpc: "2.0".to_string(),
-            method: "send_transaction".to_string(),
-            params: vec![json!(new_tx), json!("passthrough")],
-        });
-        if i != MAX_ANCESTORS_COUNT {
-            assert_eq!(response.error.to_string(), "null".to_string());
+        let response = send_tx(&tx);
+        if i < MAX_FAMILY_COUNT {
+            assert_eq!(response.error.to_string(), "null");
         } else {
+            assert_eq!(response.error["code"], -1106);
             assert!(
                 response
                     .error
                     .to_string()
-                    .contains("ExceededMaximumAncestorsCount")
+                    .contains("per-transition limit of 100"),
+                "unexpected error: {}",
+                response.error
             );
         }
         parent_tx_hash = tx.hash();
     }
+    let info = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "tx_pool_info".to_string(),
+        params: vec![],
+    });
+    assert_eq!(info.result["pending"], format!("0x{MAX_FAMILY_COUNT:x}"));
+
+    // 2. Multi-root merging DAG enforces `max_ancestors_count = 1000` (-1105)
+    //    independently while every root's surviving family stays <= 92 <= 100.
+    //    10 roots * 91 + 1 root * 89 = 999 strict ancestors (+ self = 1000, allowed);
+    //    extending the 11th chain to 90 gives 1000 strict ancestors (+ self = 1001, rejected).
+    let mut chain_tips = Vec::with_capacity(11);
+    for root_idx in 0..11usize {
+        let block_hash = store
+            .get_block_hash((root_idx + 12) as u64)
+            .expect("setup builds 25 blocks");
+        let block = store.get_block(&block_hash).unwrap();
+        let mut parent = block.transactions().first().unwrap().hash();
+        let chain_len = if root_idx < 10 { 91 } else { 89 };
+        let mut last_capacity = Capacity::bytes(1000).unwrap();
+        for step in 0..chain_len {
+            last_capacity = last_capacity
+                .safe_sub(Capacity::shannons(41 * 1000))
+                .unwrap();
+            let tx = TransactionBuilder::default()
+                .input(CellInput::new(OutPoint::new(parent.clone(), 0), 0))
+                .output(
+                    CellOutputBuilder::default()
+                        .capacity(last_capacity)
+                        .lock(always_success_cell().2.clone())
+                        .build(),
+                )
+                .output_data(packed::Bytes::default())
+                .cell_dep(cell_dep.clone())
+                .build();
+            let response = send_tx(&tx);
+            assert_eq!(
+                response.error.to_string(),
+                "null",
+                "root {root_idx} step {step} failed: {}",
+                response.error
+            );
+            parent = tx.hash();
+        }
+        chain_tips.push((parent, last_capacity));
+    }
+    assert_eq!(10 * 91 + 89 + 1, MAX_ANCESTORS_COUNT);
+
+    let build_merge = |tips: &[(packed::Byte32, Capacity)]| {
+        let total_input = tips
+            .iter()
+            .try_fold(Capacity::zero(), |acc, (_, cap)| acc.safe_add(*cap))
+            .unwrap();
+        let mut builder = TransactionBuilder::default().cell_dep(cell_dep.clone());
+        for (hash, _) in tips {
+            builder = builder.input(CellInput::new(OutPoint::new(hash.clone(), 0), 0));
+        }
+        builder
+            .output(
+                CellOutputBuilder::default()
+                    .capacity(
+                        total_input
+                            .safe_sub(Capacity::shannons(500 * 1000))
+                            .unwrap(),
+                    )
+                    .lock(always_success_cell().2.clone())
+                    .build(),
+            )
+            .output_data(packed::Bytes::default())
+            .build()
+    };
+
+    // Exact boundary: 999 strict ancestors (+ self = 1000) succeeds in dry run.
+    let merge_at_limit = build_merge(&chain_tips);
+    let accept_response = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "test_tx_pool_accept".to_string(),
+        params: vec![
+            json!(ckb_jsonrpc_types::Transaction::from(merge_at_limit.data())),
+            json!("passthrough"),
+        ],
+    });
+    assert_eq!(
+        accept_response.error.to_string(),
+        "null",
+        "999 strict ancestors (+ self = 1000) should pass: {}",
+        accept_response.error
+    );
+
+    // One more ancestor on chain 10 -> 1000 strict ancestors (+ self = 1001 > 1000)
+    // hits -1105 ExceededMaximumAncestorsCount (each root's family is still <= 92 <= 100).
+    let (last_parent, last_cap) = chain_tips.pop().unwrap();
+    let next_cap = last_cap.safe_sub(Capacity::shannons(41 * 1000)).unwrap();
+    let tx_90 = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new(last_parent, 0), 0))
+        .output(
+            CellOutputBuilder::default()
+                .capacity(next_cap)
+                .lock(always_success_cell().2.clone())
+                .build(),
+        )
+        .output_data(packed::Bytes::default())
+        .cell_dep(cell_dep.clone())
+        .build();
+    assert_eq!(send_tx(&tx_90).error.to_string(), "null");
+    chain_tips.push((tx_90.hash(), next_cap));
+
+    let merge_over_limit = build_merge(&chain_tips);
+    let response = send_tx(&merge_over_limit);
+    assert_eq!(response.error["code"], -1105);
+    assert!(
+        response
+            .error
+            .to_string()
+            .contains("ExceededMaximumAncestorsCount"),
+        "unexpected error: {}",
+        response.error
+    );
 }
 
 fn build_tx(

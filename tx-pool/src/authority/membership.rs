@@ -714,9 +714,6 @@ pub(super) fn commit_admission(
     store
         .admission_attempts
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    #[cfg(feature = "profiling")]
-    let _span = tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.membership.admission")
-        .entered();
 
     let resolved = verified.resolved();
     let accepted_rtx = residency::accepted_resolution(&resolved.transaction);

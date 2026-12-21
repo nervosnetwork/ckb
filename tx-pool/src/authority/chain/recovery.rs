@@ -47,10 +47,22 @@ pub(in crate::authority) fn commit_clear(
     Ok(batch)
 }
 
+/// Explicit retention priority for bounded fallback recovery so live accepted
+/// winners and detached-block transactions always outrank optional replacement
+/// history when pipeline shedding (`retain_fitting`) drops excess entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RecoveryTier {
+    Accepted = 0,
+    Detached = 1,
+    PreacceptedTrusted = 2,
+    PreacceptedRemote = 3,
+    ReplacedHistory = 4,
+}
+
 struct RecoveryCandidate {
     transaction: Arc<TransactionView>,
     source: Source,
-    detached: bool,
+    tier: RecoveryTier,
     arrival: u64,
 }
 
@@ -66,17 +78,24 @@ fn collect_recovery_candidates(
         if replaced.contains(hash) {
             continue;
         }
-        let source = if entry.accepted().is_some() {
-            Source::Recovery
+        let (source, tier) = if entry.accepted().is_some() {
+            (Source::Recovery, RecoveryTier::Accepted)
         } else if let Some(source) = current_source(entry, &state.snapshot, snapshot) {
-            source
+            let tier = if matches!(entry.phase, Phase::Replaced(_)) {
+                RecoveryTier::ReplacedHistory
+            } else if matches!(source, Source::Remote { .. }) {
+                RecoveryTier::PreacceptedRemote
+            } else {
+                RecoveryTier::PreacceptedTrusted
+            };
+            (source, tier)
         } else {
             continue;
         };
         candidates.push(RecoveryCandidate {
             transaction: Arc::clone(&entry.transaction),
             source,
-            detached: false,
+            tier,
             arrival: entry.arrival,
         });
     }
@@ -87,24 +106,31 @@ fn collect_recovery_candidates(
             .map(|(index, tx)| RecoveryCandidate {
                 transaction: Arc::clone(tx),
                 source: Source::Recovery,
-                detached: true,
+                tier: RecoveryTier::Detached,
                 arrival: index as u64,
             }),
     );
     candidates
 }
 
-fn order_recovery_candidates(candidates: &mut [RecoveryCandidate]) -> Result<(), Error> {
+fn order_recovery_candidates(
+    candidates: &mut [RecoveryCandidate],
+    snapshot: &Snapshot,
+) -> Result<(), Error> {
     candidates.sort_unstable_by_key(|item| {
         (
+            item.tier,
             item.source.priority(),
-            item.detached,
             item.arrival,
             hash_key(item.transaction.hash_ref()),
         )
     });
-    crate::dependency_sort::sort_by_dependencies(candidates, |item| item.transaction.as_ref())
-        .map_err(|_| Error::Full("recovery dependency ordering".into()))
+    crate::dependency_sort::sort_by_dependencies_with_cell_data(
+        candidates,
+        |item| item.transaction.as_ref(),
+        |point| crate::dependency_sort::snapshot_live_cell_data(snapshot, point),
+    )
+    .map_err(|_| Error::Full("recovery dependency ordering".into()))
 }
 
 fn commit_recovery_candidates(
@@ -171,9 +197,6 @@ pub(in crate::authority) fn commit_recover_bounded(
     store: &Store,
     command: &ChainReorgArgs,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    #[cfg(feature = "profiling")]
-    let _span =
-        tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.chain.recover").entered();
     let snapshot = command.snapshot();
     let Some(fork) = command.fork() else {
         return commit_clear(store, ClearScope::ResetTo(Arc::clone(snapshot)));
@@ -208,7 +231,7 @@ pub(in crate::authority) fn commit_recover_bounded(
                 collect_recovery_candidates(&state, snapshot, &replaced, &compacted_detached);
             (version, candidates)
         };
-        order_recovery_candidates(&mut candidates)?;
+        order_recovery_candidates(&mut candidates, snapshot)?;
 
         let result = store.commit_reorg_releasing(&mut priority, |tx| {
             commit_recovery_candidates(store, tx, version, candidates, snapshot, &attached_views)

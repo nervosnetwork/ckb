@@ -4,11 +4,22 @@
 //! no pool state and performs no I/O, so neither service path has to depend on
 //! the other's mutable authority merely to establish deterministic ordering.
 
-use ckb_types::{core::TransactionView, packed::Byte32, prelude::*};
+use ckb_snapshot::Snapshot;
+use ckb_store::ChainStore;
+use ckb_types::{
+    bytes::Bytes,
+    core::{DepType, TransactionView, cell::parse_dep_group_data},
+    packed::{Byte32, OutPoint},
+    prelude::*,
+};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
 };
+
+/// Matches `ckb_types::core::cell::MAX_DEP_EXPANSION_LIMIT` so hostile or
+/// oversized persisted dep-group payloads cannot cause unbounded edge growth.
+const MAX_DEP_EXPANSION_LIMIT: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DependencySortError {
@@ -35,6 +46,14 @@ impl std::fmt::Display for DependencySortError {
 
 impl std::error::Error for DependencySortError {}
 
+/// Read cell data for a live on-chain cell from `snapshot`.
+pub(crate) fn snapshot_live_cell_data(snapshot: &Snapshot, point: &OutPoint) -> Option<Bytes> {
+    snapshot
+        .have_cell(point)
+        .then(|| snapshot.get_cell_data(point).map(|(data, _)| data))
+        .flatten()
+}
+
 pub(crate) fn sort_transactions(
     transactions: &mut [TransactionView],
 ) -> Result<(), DependencySortError> {
@@ -50,11 +69,23 @@ pub(crate) fn sort_by_dependencies<T>(
     items: &mut [T],
     transaction: impl Fn(&T) -> &TransactionView,
 ) -> Result<(), DependencySortError> {
+    sort_by_dependencies_with_cell_data(items, transaction, |_| None)
+}
+
+/// Like [`sort_by_dependencies`], additionally expanding `DepType::DepGroup`
+/// cell dependencies against in-batch producers and `external_cell_data`
+/// (such as an already-ordered accepted partition or live chain snapshot) so
+/// dep-group member producers sort ahead of readers.
+pub(crate) fn sort_by_dependencies_with_cell_data<T>(
+    items: &mut [T],
+    transaction: impl Fn(&T) -> &TransactionView,
+    external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
+) -> Result<(), DependencySortError> {
     if items.len() <= 1 {
         return Ok(());
     }
 
-    let Some(mut sorted) = dependency_order(items, transaction)? else {
+    let Some(mut sorted) = dependency_order(items, transaction, external_cell_data)? else {
         return Ok(());
     };
 
@@ -88,6 +119,7 @@ pub(crate) fn sort_by_dependencies<T>(
 fn dependency_order<T>(
     items: &[T],
     transaction: impl Fn(&T) -> &TransactionView,
+    external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
 ) -> Result<Option<Vec<usize>>, DependencySortError> {
     // Canonical raw hashes identify the complete output vector. Keep the last
     // cohort member for duplicate hashes, including different witnesses.
@@ -102,12 +134,20 @@ fn dependency_order<T>(
             producers.insert(tx.hash(), (index, outputs));
         }
     }
-    let producer = |point: &ckb_types::packed::OutPoint| {
+    let producer = |point: &OutPoint| {
         let output: u32 = point.index().unpack();
         producers
             .get(&point.tx_hash())
             .filter(|(_, outputs)| (output as usize) < *outputs)
             .map(|(index, _)| *index)
+    };
+    let batch_cell_data = |point: &OutPoint| -> Option<Bytes> {
+        let parent = producer(point)?;
+        let output: u32 = point.index().unpack();
+        transaction(items.get(parent)?)
+            .outputs_data()
+            .get(output as usize)
+            .map(|bytes| bytes.raw_data())
     };
 
     let mut in_degree = Vec::new();
@@ -120,20 +160,67 @@ fn dependency_order<T>(
         .try_reserve_exact(items.len())
         .map_err(|_| DependencySortError::Allocation("child lists"))?;
     children.resize_with(items.len(), Vec::new);
+    let dep_group_type = DepType::DepGroup.into();
+    // Memoize expanded DepGroup member producer indices so shared dep-groups
+    // (such as the genesis secp256k1 dep-group referenced by every transaction)
+    // are read from `external_cell_data` and Molecule-parsed at most once.
+    let mut dep_group_cache: HashMap<OutPoint, Vec<usize>> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         let tx = transaction(item);
-        let dependencies = tx
-            .input_pts_iter()
-            .map(|point| (point, DependencyRelation::Input))
-            .chain(
-                tx.cell_deps_iter()
-                    .map(|dep| (dep.out_point(), DependencyRelation::CellDep)),
-            );
-        for (point, relation) in dependencies {
+        for point in tx.input_pts_iter() {
             if let Some(parent) = producer(&point)
                 && parent != index
             {
-                register_edge(&mut in_degree, &mut children, parent, index, relation)?;
+                register_edge(
+                    &mut in_degree,
+                    &mut children,
+                    parent,
+                    index,
+                    DependencyRelation::Input,
+                )?;
+            }
+        }
+        let mut remaining_dep_slots = MAX_DEP_EXPANSION_LIMIT;
+        for dep in tx.cell_deps_iter() {
+            let point = dep.out_point();
+            if let Some(parent) = producer(&point)
+                && parent != index
+            {
+                register_edge(
+                    &mut in_degree,
+                    &mut children,
+                    parent,
+                    index,
+                    DependencyRelation::CellDep,
+                )?;
+            }
+            if dep.dep_type() == dep_group_type && remaining_dep_slots > 0 {
+                let member_parents = dep_group_cache.entry(point.clone()).or_insert_with(|| {
+                    let Some(data) = batch_cell_data(&point).or_else(|| external_cell_data(&point))
+                    else {
+                        return Vec::new();
+                    };
+                    let Ok(members) = parse_dep_group_data(&data) else {
+                        return Vec::new();
+                    };
+                    members
+                        .into_iter()
+                        .take(MAX_DEP_EXPANSION_LIMIT)
+                        .filter_map(|member| producer(&member))
+                        .collect()
+                });
+                for &member_parent in member_parents.iter().take(remaining_dep_slots) {
+                    remaining_dep_slots = remaining_dep_slots.saturating_sub(1);
+                    if member_parent != index {
+                        register_edge(
+                            &mut in_degree,
+                            &mut children,
+                            member_parent,
+                            index,
+                            DependencyRelation::CellDep,
+                        )?;
+                    }
+                }
             }
         }
     }

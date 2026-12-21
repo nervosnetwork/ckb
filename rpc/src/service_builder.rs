@@ -195,18 +195,21 @@ impl<'a> ServiceBuilder<'a> {
         db_config: &DBConfig,
         indexer_config: &IndexerConfig,
     ) -> Self {
-        // Initialize instances of data sources that will be shared for use by indexer and rich-indexer.
+        // Initialize shared secondary DB for indexer and rich-indexer. Each
+        // indexer gets its own `PoolService` so its tip-gated `dead_cells`
+        // bridge advances strictly with its own applied block height (while
+        // sharing the controller's cached `InputSnapshotCache`).
         let ckb_secondary_db = new_secondary_db(db_config, &indexer_config.into());
-        let pool_service = PoolService::new(
-            indexer_config.index_tx_pool,
-            shared.tx_pool_controller().clone(),
-        );
 
         if self.config.indexer_enable() {
             // Init indexer service.
+            let pool_service = PoolService::new(
+                indexer_config.index_tx_pool,
+                shared.tx_pool_controller().clone(),
+            );
             let indexer = IndexerService::new(
                 ckb_secondary_db.clone(),
-                pool_service.clone(),
+                pool_service,
                 indexer_config,
                 shared.async_handle().clone(),
             );
@@ -225,6 +228,10 @@ impl<'a> ServiceBuilder<'a> {
 
         if self.config.rich_indexer_enable() {
             // Init rich-indexer service
+            let pool_service = PoolService::new(
+                indexer_config.index_tx_pool,
+                shared.tx_pool_controller().clone(),
+            );
             let rich_indexer = RichIndexerService::new(
                 ckb_secondary_db,
                 pool_service,

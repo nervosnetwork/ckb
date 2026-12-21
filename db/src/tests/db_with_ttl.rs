@@ -36,4 +36,27 @@ fn test_open_db_with_ttl() {
     assert!(db.get_pinned("1", &[1]).unwrap().is_none());
     db.put("1", [1], [3]).unwrap();
     assert_eq!(db.get_pinned("1", &[1]).unwrap().unwrap().as_ref(), &[3]);
+
+    // Empty batch is a no-op; multi-entry batch writes atomically.
+    db.put_batch(std::iter::empty()).unwrap();
+    db.put_batch([
+        ("1", &10u8.to_le_bytes()[..], &[11][..]),
+        ("1", &20u8.to_le_bytes()[..], &[22][..]),
+    ])
+    .unwrap();
+    assert_eq!(db.get_pinned("1", &[10]).unwrap().unwrap().as_ref(), &[11]);
+    assert_eq!(db.get_pinned("1", &[20]).unwrap().unwrap().as_ref(), &[22]);
+
+    // A missing column family fails before writing any earlier entry in the batch.
+    let err = db
+        .put_batch([
+            ("1", &30u8.to_le_bytes()[..], &[33][..]),
+            ("missing", &40u8.to_le_bytes()[..], &[44][..]),
+        ])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("column missing not found"),
+        "{err}"
+    );
+    assert!(db.get_pinned("1", &[30]).unwrap().is_none());
 }

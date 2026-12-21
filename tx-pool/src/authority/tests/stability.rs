@@ -32,7 +32,6 @@ use std::{
     },
 };
 
-#[path = "../../../benches/resource_phases/memory.rs"]
 mod memory;
 
 const COHORTS: usize = 4;

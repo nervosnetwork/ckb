@@ -649,17 +649,22 @@ fn reconcile_touched_owners(
         let Some(entry) = state.owner(&hash).cloned() else {
             continue;
         };
-        let next = match detached_entries.remove(&hash) {
-            Some(detached) => Some(detached),
-            None => reconcile_existing_owner(
-                &hash,
-                &entry,
-                &ctx.facts.attached,
-                &impacts.conflicts,
-                &impacts.recovery,
-                &state.snapshot,
-                ctx.snapshot,
-            )?,
+        let detached = detached_entries.remove(&hash);
+        let next = if impacts.conflicts.contains_key(&hash) {
+            None
+        } else {
+            match detached {
+                Some(detached) => Some(detached),
+                None => reconcile_existing_owner(
+                    &hash,
+                    &entry,
+                    &ctx.facts.attached,
+                    &impacts.conflicts,
+                    &impacts.recovery,
+                    &state.snapshot,
+                    ctx.snapshot,
+                )?,
+            }
         };
         if ctx.facts.attached.contains(&hash) {
             if let Some(peer) = entry.preaccepted_peer() {
@@ -754,9 +759,6 @@ pub(super) fn commit_reconcile(
     command: &ChainReorgArgs,
     config: &TxPoolConfig,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    #[cfg(feature = "profiling")]
-    let _span =
-        tracing::trace_span!(target: "ckb_tx_pool_profile", "tx_pool.chain.reconcile").entered();
     let snapshot = command.snapshot();
     let Some(fork) = command.fork() else {
         return commit_clear(store, ClearScope::ResetTo(Arc::clone(snapshot)));

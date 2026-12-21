@@ -50,7 +50,7 @@ impl Ord for AncestorsScoreSortKey {
 /// Compact sort key retaining only the limiting fee rate and ancestor weight
 /// tie-breaker so repeated rank-index comparisons take 2 `u128` multiplies
 /// instead of 6.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct AncestorRank {
     fee: u64,
     weight: u64,
@@ -69,6 +69,14 @@ impl AncestorRank {
         }
     }
 }
+
+impl PartialEq for AncestorRank {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for AncestorRank {}
 
 impl PartialOrd for AncestorRank {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -128,5 +136,26 @@ impl<H: Ord, S: Ord> Ord for TransactionPriority<H, S> {
 impl<H: Ord, S: Ord> PartialOrd for TransactionPriority<H, S> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestor_rank_eq_is_consistent_with_ord() {
+        let a = AncestorRank {
+            fee: 100,
+            weight: 100,
+            ancestors_weight: 200,
+        };
+        let b = AncestorRank {
+            fee: 200,
+            weight: 200,
+            ancestors_weight: 200,
+        };
+        assert_eq!(a.cmp(&b), Ordering::Equal);
+        assert_eq!(a, b);
     }
 }

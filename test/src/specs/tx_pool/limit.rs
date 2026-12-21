@@ -183,5 +183,48 @@ impl Spec for TxPoolLimitAncestorCount {
                 );
             }
         }
+
+        // Independently exercise `max_ancestors_count = 1000` (-1105) via a
+        // multi-root merging DAG: 11 independent chains of 91 txs each keep
+        // every root's surviving family <= 92 <= 100, while a merge spending
+        // all 11 chain tips has 1001 strict ancestors (+ self = 1002 > 1000).
+        let mut chain_tips = Vec::with_capacity(11);
+        for root_idx in 0..11usize {
+            let root_input = &initial_inputs[2002 + root_idx];
+            let mut prev = always_success_transaction(node0, root_input);
+            node0.submit_transaction(&prev);
+            for _ in 1..91 {
+                let input =
+                    CellMetaBuilder::from_cell_output(prev.output(0).unwrap(), Default::default())
+                        .out_point(OutPoint::new(prev.hash(), 0))
+                        .build();
+                let cur = always_success_transaction(node0, &input);
+                node0.submit_transaction(&cur);
+                prev = cur;
+            }
+            chain_tips.push(prev);
+        }
+        let merge_tx = {
+            let base = always_success_transaction(node0, &initial_inputs[2013]);
+            let mut builder = base.as_advanced_builder();
+            for tip_tx in &chain_tips {
+                builder = builder.cell_dep(
+                    CellDepBuilder::default()
+                        .dep_type(DepType::Code)
+                        .out_point(OutPoint::new(tip_tx.hash(), 0))
+                        .build(),
+                );
+            }
+            builder.build()
+        };
+        let merge_res = node0
+            .rpc_client()
+            .send_transaction_result(merge_tx.data().into());
+        assert!(merge_res.is_err());
+        let merge_msg = merge_res.err().unwrap().to_string();
+        assert!(
+            merge_msg.contains("PoolRejectedTransactionByMaxAncestorsCountLimit"),
+            "expected max_ancestors_count rejection, got: {merge_msg}"
+        );
     }
 }

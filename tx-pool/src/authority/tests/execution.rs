@@ -3473,6 +3473,112 @@ async fn explicit_save_reports_a_disk_write_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistence_save_and_replay_recovers_dep_group_member_across_all_orders() {
+    use ckb_types::{
+        core::DepType,
+        packed::{CellDep, OutPointVec},
+        prelude::*,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let configuration = TxPoolConfig {
+        persisted_data: directory.path().join("pool_dep_group"),
+        ..config()
+    };
+    let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 64_000_000);
+    let (pool, _, _) = Pool::with_store(
+        configuration.clone(),
+        store,
+        Arc::new(RwLock::new(init_cache())),
+        None,
+        None,
+        FeeEstimator::new_dummy(),
+    )
+    .unwrap();
+
+    // Three independent funding roots, accepted so they save in the accepted partition.
+    let member_m = fund(&pool, 6901);
+    let group_seed = fund(&pool, 6902);
+    let reader_seed = fund(&pool, 6903);
+
+    let group_data = OutPointVec::new_builder()
+        .push(OutPoint::new(member_m.hash(), 0))
+        .build()
+        .as_bytes();
+    let group_g = group_seed
+        .as_advanced_builder()
+        .set_outputs_data(vec![group_data.pack()])
+        .build();
+    let reader_r = reader_seed
+        .as_advanced_builder()
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(OutPoint::new(group_g.hash(), 0))
+                .dep_type(DepType::DepGroup)
+                .build(),
+        )
+        .build();
+
+    // Place M, G, R in Source::Recovery (preaccepted Resolve) so Pool::save writes
+    // them into the v2 recovery partition regardless of map iteration order.
+    for tx in [&member_m, &group_g, &reader_r] {
+        insert(
+            &pool.store,
+            entry(&pool.store, tx.clone(), Source::Recovery),
+        );
+    }
+    within(pool.save()).await.unwrap();
+    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
+    assert_eq!(saved.recovery.len(), 3);
+
+    // Replay all 6 permutations of (G, R, M) plus the saved snapshot through a fresh Pool.
+    let perms = [
+        vec![group_g.clone(), reader_r.clone(), member_m.clone()],
+        vec![reader_r.clone(), group_g.clone(), member_m.clone()],
+        vec![group_g.clone(), member_m.clone(), reader_r.clone()],
+        vec![member_m.clone(), group_g.clone(), reader_r.clone()],
+        vec![member_m.clone(), reader_r.clone(), group_g.clone()],
+        vec![reader_r.clone(), member_m.clone(), group_g.clone()],
+        saved.recovery,
+    ];
+    for recovery in perms {
+        let (restored, sink, _, _) = fixture();
+        // Install the three funding parent outputs as accepted before replaying recovery.
+        let _ = fund(&restored, 6901);
+        let _ = fund(&restored, 6902);
+        let _ = fund(&restored, 6903);
+        let publisher = tokio::spawn(
+            Arc::clone(&restored.store.outbox)
+                .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
+        );
+        let snapshot = restored.current_snapshot();
+        let prepared = crate::persisted::PersistenceSnapshot {
+            accepted: Vec::new(),
+            recovery,
+        }
+        .prepare_replay_with_snapshot(&snapshot)
+        .unwrap();
+        let (loaded, rejected) = within(restored.replay(prepared)).await.unwrap();
+        assert_eq!((loaded, rejected), (3, 0));
+        for tx in [&member_m, &group_g, &reader_r] {
+            assert!(
+                restored
+                    .store
+                    .point(&tx.hash())
+                    .1
+                    .and_then(|o| o.accepted().cloned())
+                    .is_some(),
+                "expected {} to be accepted after dep-group recovery replay",
+                tx.hash()
+            );
+        }
+        restored.stop();
+        restored.close_outbox();
+        within(publisher).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_history_pressure_preserves_local_and_owned_job_admission() {
     for (local, stop) in [(false, false), (true, false), (false, true), (true, true)] {
         let configuration = TxPoolConfig {

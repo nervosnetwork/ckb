@@ -304,6 +304,15 @@ impl Effect {
         .with_rejection_context(source, None, usage, limits)
     }
 
+    /// Suppress relay `Reject` emission when an accepted owner remains live at
+    /// this hash so duplicate-request refusals never revoke its announcement.
+    pub(in crate::authority) fn without_relay_reject(mut self) -> Self {
+        if let Self::Rejected { relay, .. } = &mut self {
+            *relay = None;
+        }
+        self
+    }
+
     fn with_rejection_context(
         mut self,
         source: Source,

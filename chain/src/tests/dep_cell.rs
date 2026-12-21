@@ -495,7 +495,7 @@ fn test_package_txs_with_deps2() {
 }
 
 #[test]
-fn test_package_dep_reader_after_rejecting_spent_dependency() {
+fn test_package_dep_reader_with_spent_dependency() {
     let (_, _, always_success_script) = always_success_cell();
     let always_success_tx = create_always_success_tx();
     let issue_tx = TransactionBuilder::default()

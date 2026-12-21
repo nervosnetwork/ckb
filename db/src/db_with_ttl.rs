@@ -89,12 +89,17 @@ impl DBWithTTL {
         entries: impl IntoIterator<Item = (&'a str, &'a [u8], &'a [u8])>,
     ) -> Result<()> {
         let mut batch = WriteBatch::default();
+        let mut count = 0usize;
         for (col, key, value) in entries {
             let cf = self
                 .inner
                 .cf_handle(col)
                 .ok_or_else(|| internal_error(format!("column {col} not found")))?;
             batch.put_cf(cf, key, value).map_err(internal_error)?;
+            count = count.saturating_add(1);
+        }
+        if count == 0 {
+            return Ok(());
         }
         self.inner.write(&batch).map_err(internal_error)
     }

@@ -1364,3 +1364,56 @@ fn spawn_create_17_spawn() {
 
     assert_eq!(cycles, 36445673);
 }
+
+#[test]
+fn verify_with_runner_rejects_over_budget_terminated_result() {
+    use crate::verify::{SchedulerRunner, TerminatedResult};
+    use ckb_vm::Error as VMInternalError;
+
+    struct OverBudgetRunner;
+
+    impl<S: Send> SchedulerRunner<S> for OverBudgetRunner {
+        async fn run(
+            &mut self,
+            _scheduler: S,
+            max_cycles: Cycle,
+        ) -> Result<Option<TerminatedResult>, VMInternalError> {
+            Ok(Some(TerminatedResult {
+                exit_code: 0,
+                consumed_cycles: max_cycles.saturating_add(1),
+            }))
+        }
+    }
+
+    if SCRIPT_VERSION < ScriptVersion::V2 {
+        return;
+    }
+    let (cell, data_hash) = load_cell_from_path("testdata/always_success");
+    let script = Script::new_builder()
+        .hash_type(SCRIPT_VERSION.data_hash_type())
+        .code_hash(data_hash)
+        .build();
+    let output = CellOutputBuilder::default()
+        .capacity(capacity_bytes!(100))
+        .lock(script)
+        .build();
+    let rtx = ResolvedTransaction {
+        transaction: TransactionBuilder::default()
+            .input(CellInput::new(OutPoint::null(), 0))
+            .build(),
+        resolved_cell_deps: vec![cell],
+        resolved_inputs: vec![create_dummy_cell(output)],
+        resolved_dep_groups: vec![],
+    };
+    let verifier = TransactionScriptsVerifierWithEnv::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let err = verifier.verify_map(SCRIPT_VERSION, &rtx, |v| {
+        rt.block_on(v.verify_with_runner(1_000, &mut OverBudgetRunner))
+    });
+    assert!(
+        matches!(err, Err(ref e) if e.to_string().contains("ExceededMaximumCycles")),
+        "expected ExceededMaximumCycles, got {err:?}"
+    );
+}
