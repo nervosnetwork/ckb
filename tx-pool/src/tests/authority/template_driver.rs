@@ -199,12 +199,19 @@ async fn template_refreshes_only_final_transaction_proofs() {
         .filter(|entry| entry.transaction().hash() == kept.transaction.transaction.hash())
         .collect::<Vec<_>>();
     assert_eq!(transactions.len(), 1);
-    let (_, proofs) = TemplateSource::from_content(
+    let (_, proofs) = TemplateSource::from_selected(
         view,
         driver.store.state_read().accepted_detach_revision,
+        std::iter::once(
+            selection
+                .candidates()
+                .iter()
+                .find(|c| c.hash() == &proposal.transaction.transaction.hash())
+                .unwrap()
+                .owner(),
+        ),
         selection.candidates().iter().map(|c| c.owner()),
-        &transactions,
-        &[proposal.transaction.transaction.proposal_short_id()],
+        transactions.iter(),
     )
     .unwrap();
     assert_eq!(proofs, [proof]);
@@ -285,12 +292,18 @@ fn template_sources_follow_final_contents_and_overlapping_proposals() {
         .filter(|entry| entry.transaction().hash() == kept.hash())
         .collect::<Vec<_>>();
     assert_eq!(transactions.len(), 1);
-    let (source, proofs) = TemplateSource::from_content(
+    let proposal_owner = selection
+        .candidates()
+        .iter()
+        .find(|c| c.hash() == &proposal.hash())
+        .unwrap()
+        .owner();
+    let (source, proofs) = TemplateSource::from_selected(
         view,
         accepted_detach_revision,
+        std::iter::once(proposal_owner),
         selection.candidates().iter().map(|c| c.owner()),
-        &transactions,
-        &[kept.proposal_short_id(), proposal.proposal_short_id()],
+        transactions.iter(),
     )
     .unwrap();
     assert!(
@@ -323,7 +336,7 @@ async fn missing_parent_in_a_coherent_capture_faults_and_releases_template_reade
     accept(&driver.store, child.clone(), 1, 1, Status::Proposed);
     let owner = driver.store.point(&child.hash()).1.unwrap();
     let mut accepted = owner.accepted().unwrap().clone();
-    accepted.parents.insert(tx(7198).hash());
+    accepted.parents.insert(hash_key(&tx(7198).hash()));
     replace(&driver.store, owner, Phase::Accepted(accepted));
     let mut reader = Box::pin(driver.read(deadline()));
     assert!(futures_util::poll!(reader.as_mut()).is_pending());
@@ -342,7 +355,8 @@ fn selected_transaction_outside_its_captured_owner_faults_template_source() {
     let hash = accept(&driver.store, tx(7196), 1, 1, Status::Proposed);
     let owner = driver.store.point(&hash).1.unwrap();
     let outsider = TxEntry::dummy_resolve(tx(7197), 1, ckb_types::core::Capacity::shannons(1), 100);
-    let result = TemplateSource::from_content(0, 0, [&owner], &[outsider], &[]);
+    let result =
+        TemplateSource::from_selected(0, 0, std::iter::empty(), [&owner], [outsider].iter());
     assert!(matches!(
         result,
         Err(Error::Fault(

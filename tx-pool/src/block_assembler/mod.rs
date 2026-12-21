@@ -20,6 +20,7 @@ pub(crate) use candidate_uncles::{
 use cell_liveness::CellLivenessMemo;
 use ckb_app_config::BlockAssemblerConfig;
 use ckb_error::{AnyError, InternalErrorKind};
+#[cfg(test)]
 use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
 use ckb_reward_calculator::RewardCalculator;
 use ckb_snapshot::Snapshot;
@@ -133,15 +134,15 @@ impl BlockAssembler {
         let cellbase = Self::build_cellbase(config, &snapshot)?;
         let extension = Self::build_extension(&snapshot)?;
         let fixed_size =
-            Self::basic_block_size(cellbase.data(), &[], iter::empty(), extension.clone());
+            Self::basic_block_size(cellbase.data(), &[], iter::empty(), extension.as_ref());
         if fixed_size > Self::max_block_bytes(&snapshot)? {
             return Err(BlockAssemblerError::Overflow.into());
         }
 
         let (dao, _checked_txs) =
-            Self::calc_dao(&snapshot, current_epoch, cellbase.clone(), vec![], memo)?;
+            Self::calc_dao(&snapshot, current_epoch, cellbase.clone(), &[], memo)?;
 
-        let mut template = BlockTemplate::new(
+        let _template = BlockTemplate::new(
             &snapshot,
             current_epoch,
             cellbase,
@@ -149,7 +150,6 @@ impl BlockAssembler {
             dao,
             unix_time_as_millis(),
         )?;
-        template.extension = extension;
         Ok(())
     }
 
@@ -194,6 +194,7 @@ impl BlockAssembler {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn get_current(&self) -> Option<JsonBlockTemplate> {
         // Only clone the inner Arc while holding the read lock; the lock is
         // released immediately after this statement.
@@ -348,7 +349,7 @@ impl BlockAssembler {
         cellbase: Transaction,
         uncles: &[UncleBlockView],
         proposals: impl Iterator<Item = &'a ProposalShortId>,
-        extension_opt: Option<packed::Bytes>,
+        extension_opt: Option<&packed::Bytes>,
     ) -> usize {
         let empty_dao = packed::Byte32::default();
         let raw_header = packed::RawHeader::new_builder().dao(empty_dao).build();
@@ -359,7 +360,7 @@ impl BlockAssembler {
                 .transactions(vec![cellbase])
                 .uncles(uncles.iter().map(|u| u.data()).collect::<Vec<_>>())
                 .proposals(proposals.cloned().collect::<Vec<_>>())
-                .extension(extension)
+                .extension(extension.clone())
                 .build()
                 .as_v0()
         } else {

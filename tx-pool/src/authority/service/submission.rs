@@ -1,6 +1,6 @@
 //! Direct and queued submission, removal and internal fixture admission.
 
-use super::super::model::{Premises, Resolved};
+use super::super::model::{Premises, Resolved, hash_key};
 use super::{membership::Admission, *};
 use ckb_snapshot::Snapshot;
 
@@ -649,7 +649,7 @@ impl Pool {
         hash: &Byte32,
     ) -> Result<Result<bool, LocalRemovalCompetingProgress>, Error> {
         self.open()?;
-        let Some(root) = self.store.point(hash).1 else {
+        let Some(root) = self.store.state_read().owner(&hash_key(hash)).cloned() else {
             return Ok(Ok(false));
         };
         match self

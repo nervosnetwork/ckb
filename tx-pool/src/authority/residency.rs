@@ -164,13 +164,6 @@ pub(super) fn compact_fixture_resolution(
     Arc::new(resolved)
 }
 
-/// Construct only the compact post-verification resolution. The active result
-/// owns its full cells until admission finishes, without an intermediate clone
-/// of dependency scripts or data.
-pub(super) fn accepted_resolution(resolved: &ResolvedTransaction) -> Arc<AcceptedResolution> {
-    AcceptedResolution::from_resolved(resolved)
-}
-
 fn cell_meta_payload_bytes(cell: &CellMeta) -> usize {
     cell.cell_output
         .as_slice()

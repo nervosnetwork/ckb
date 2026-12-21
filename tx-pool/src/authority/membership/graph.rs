@@ -3,7 +3,7 @@
 
 use crate::{
     authority::{
-        model::{Accepted, Entry, Error, hash_key},
+        model::{Accepted, Entry, Error},
         state::AuthorityState,
     },
     component::entry::TxEntrySnapshot,
@@ -88,9 +88,9 @@ pub(in crate::authority) fn visit_ancestors(
 ) -> Result<(), Error> {
     let mut traversal = None;
     let mut ancestors = Vec::new();
-    let mut stack = Vec::new();
+    let mut stack: Vec<&[u8; 32]> = Vec::new();
     for (root, entry) in entries.iter().enumerate() {
-        let hash = entry.transaction.hash_ref();
+        let hash = entry.hash_bytes();
         let own = accepted(entry)?;
         if own.parents.is_empty() {
             if max_ancestors == 0 {
@@ -99,17 +99,17 @@ pub(in crate::authority) fn visit_ancestors(
             visit(root, std::slice::from_ref(&root), Aggregate::one(own))?;
             continue;
         }
-        if own.parents.contains(hash) {
-            return Err(causal_cycle(hash));
+        if own.parents.contains(&hash) {
+            return Err(causal_cycle(entry.transaction.hash_ref()));
         }
         if max_ancestors == 0 {
             return Err(Reject::ExceededMaximumAncestorsCount.into());
         }
         let (positions, seen) = traversal.get_or_insert_with(|| {
-            let positions: FastHashMap<_, _> = entries
+            let positions: FastHashMap<[u8; 32], usize> = entries
                 .iter()
                 .enumerate()
-                .map(|(index, entry)| (entry.transaction.hash_ref(), index))
+                .map(|(index, entry)| (entry.hash_bytes(), index))
                 .collect();
             (positions, vec![usize::MAX; entries.len()])
         });
@@ -118,8 +118,8 @@ pub(in crate::authority) fn visit_ancestors(
         ancestors.push(root);
         stack.extend(own.parents.iter());
         while let Some(parent) = stack.pop() {
-            if parent == hash {
-                return Err(causal_cycle(hash));
+            if *parent == hash {
+                return Err(causal_cycle(entry.transaction.hash_ref()));
             }
             let index = positions.get(parent).copied();
             if index.is_some_and(|index| seen[index] == root) {
@@ -206,7 +206,7 @@ pub(super) fn walk_ancestor_keys<'a>(
     roots: impl IntoIterator<Item = [u8; 32]>,
     excluded: Option<&FastHashSet<[u8; 32]>>,
     limit: usize,
-    parents_of: impl Fn(&[u8; 32]) -> Result<&'a BTreeSet<Byte32>, Error>,
+    parents_of: impl Fn(&[u8; 32]) -> Result<&'a BTreeSet<[u8; 32]>, Error>,
 ) -> Result<FastHashSet<[u8; 32]>, Error> {
     let mut result = FastHashSet::default();
     let mut stack: Vec<[u8; 32]> = roots.into_iter().collect();
@@ -217,9 +217,7 @@ pub(super) fn walk_ancestor_keys<'a>(
         if result.len() > limit {
             return Err(Reject::ExceededMaximumAncestorsCount.into());
         }
-        for parent in parents_of(&hash)? {
-            stack.push(hash_key(parent));
-        }
+        stack.extend(parents_of(&hash)?.iter().copied());
     }
     Ok(result)
 }
@@ -251,7 +249,7 @@ pub(in crate::authority) fn removal_order(
     for hash in removed {
         let entry = state.owner(hash).ok_or(Error::Stale)?;
         for parent in &accepted(entry)?.parents {
-            if let Some(count) = counts.get_mut(&hash_key(parent)) {
+            if let Some(count) = counts.get_mut(parent) {
                 *count = count
                     .checked_add(1)
                     .ok_or(Error::Fault("removal order count"))?;
@@ -266,14 +264,13 @@ pub(in crate::authority) fn removal_order(
     let mut order = Vec::with_capacity(removed.len());
     while let Some(hash) = leaves.pop_first() {
         let entry = state.owner(&hash).ok_or(Error::Stale)?;
-        for parent in &accepted(entry)?.parents {
-            let parent_key = hash_key(parent);
-            if let Some(count) = counts.get_mut(&parent_key) {
+        for &parent in &accepted(entry)?.parents {
+            if let Some(count) = counts.get_mut(&parent) {
                 *count = count
                     .checked_sub(1)
                     .ok_or(Error::Fault("removal order count"))?;
                 if *count == 0 {
-                    leaves.insert(parent_key);
+                    leaves.insert(parent);
                 }
             }
         }

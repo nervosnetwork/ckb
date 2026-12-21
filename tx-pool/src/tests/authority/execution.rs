@@ -1,5 +1,6 @@
 use super::*;
 use crate::authority::chain::ClearScope;
+use crate::authority::model::hash_key;
 use crate::persisted::PersistenceSnapshot;
 use crate::service::{TxPoolController, TxPoolServiceBuilder};
 use crate::{
@@ -1295,7 +1296,7 @@ async fn remote_waiting_transaction_accepts_after_its_parent_completes_normal_ve
             .accepted()
             .unwrap()
             .parents
-            .contains(&parent.hash())
+            .contains(&hash_key(&parent.hash()))
     );
     shutdown_pool(&pool, tasks, publisher).await;
 }

@@ -1,7 +1,7 @@
 //! One immutable causal graph compiled from the captured accepted owners.
 
 use super::{Candidate, PackageAggregate, PackingError};
-use crate::authority::model::{Error, hash_key};
+use crate::authority::model::Error;
 use crate::error::Reject;
 use crate::util::fast_hash_map;
 use std::ops::Index;
@@ -198,11 +198,7 @@ impl Graph {
         for candidate in candidates {
             indegree.push(candidate.accepted.parents.len());
             for parent in &candidate.accepted.parents {
-                edges.push(
-                    *positions
-                        .get(&hash_key(parent))
-                        .ok_or(PackingError::Projection)?,
-                );
+                edges.push(*positions.get(parent).ok_or(PackingError::Projection)?);
             }
             offsets.push(edges.len());
         }

@@ -737,13 +737,13 @@ fn full_query_waits_for_an_atomic_commit_and_returns_one_coherent_cut() {
     type ReadUsage = fn(&Store) -> (usize, usize, u64);
 
     fn captured_usage(captured: Captured) -> (usize, usize, u64) {
-        use crate::authority::budget::{Amount, owner_amount};
+        use crate::authority::budget::Amount;
         let expected = captured
             .owners
             .iter()
             .filter(|entry| entry.accepted().is_some())
             .fold(Amount::default(), |total, entry| {
-                total.checked_add(owner_amount(entry)).unwrap()
+                total.checked_add(entry.charge()).unwrap()
             });
         (expected.items, expected.serialized, expected.cycles)
     }

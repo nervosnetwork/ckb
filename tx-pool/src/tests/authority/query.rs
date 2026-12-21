@@ -766,12 +766,12 @@ fn replacement_fee_walks_only_target_descendants_and_counts_shared_fanout_once()
         max_ancestors_count: 1,
         ..rbf_config()
     };
-    let PointWithDescendants {
+    let AcceptedPoint {
         entry: owner,
         descendants,
         ..
-    } = store.point_with_descendants(&hash, true).unwrap();
-    assert_eq!(owner.unwrap().hash(), hash);
+    } = store.accepted_point(&hash, true).unwrap();
+    assert_eq!(owner.hash(), hash);
     let descendants = descendants.unwrap();
     assert_eq!(descendants.count, readers.len() + 2);
     assert_eq!(descendants.fee, 10 + readers.len() as u128 + 7);

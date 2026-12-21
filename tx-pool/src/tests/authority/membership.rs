@@ -28,9 +28,9 @@ fn rbf() -> TxPoolConfig {
 // transaction bodies independently of relation indexes and stored parents.
 fn assert_parents_match_transactions(store: &Store) {
     let owners = store.capture_accepted().owners;
-    let present: BTreeSet<_> = owners.iter().map(|owner| owner.hash()).collect();
+    let present: BTreeSet<[u8; 32]> = owners.iter().map(|owner| owner.hash_bytes()).collect();
     for owner in owners {
-        let expected: BTreeSet<_> = owner
+        let expected: BTreeSet<[u8; 32]> = owner
             .transaction
             .input_pts_iter()
             .chain(
@@ -39,7 +39,7 @@ fn assert_parents_match_transactions(store: &Store) {
                     .cell_deps_iter()
                     .map(|dep| dep.out_point()),
             )
-            .map(|point| point.tx_hash())
+            .map(|point| hash_key(&point.tx_hash()))
             .filter(|hash| present.contains(hash))
             .collect();
         assert_eq!(owner.accepted().unwrap().parents, expected);

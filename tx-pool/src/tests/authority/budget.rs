@@ -1,5 +1,5 @@
 use super::super::{
-    budget::{AccountUsage, owner_amount},
+    budget::AccountUsage,
     model::{Error, FullReason, Source, Status},
     store::Store,
 };
@@ -21,7 +21,7 @@ fn inline_account_usage_tracks_admission_and_exact_owner_release() {
         commit_admission(&store, &candidate, 1, 1, Status::Pending, &config()).unwrap();
     assert!(reject.is_none());
     let accepted = store.point(&candidate.hash()).1.unwrap();
-    let charge = owner_amount(&accepted);
+    let charge = accepted.charge();
     assert_eq!(store.accepted_usage(), charge);
     delete(&store, accepted).unwrap();
     assert_eq!(store.accepted_usage().items, 0);

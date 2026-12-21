@@ -315,6 +315,7 @@ fn cached_packed_reuses_across_pending_churn_and_invalidates_on_proposed_changes
     let (packed1, owners1) = cache
         .pack_transactions(&sel1, &c1, max_ancestors, limits)
         .unwrap();
+    let packed1_len = packed1.len();
     let owners1_len = owners1.iter().count();
     assert_eq!(
         packed1
@@ -332,7 +333,7 @@ fn cached_packed_reuses_across_pending_churn_and_invalidates_on_proposed_changes
     let (hit_txs, hit_owners) = cache
         .cached_packed(c2.view, c2.proposed_revision, max_ancestors, limits)
         .expect("pure Pending insert must reuse CachedPacked");
-    assert_eq!(hit_txs.len(), packed1.len());
+    assert_eq!(hit_txs.len(), packed1_len);
     assert_eq!(hit_owners.len(), owners1_len);
     delete(&authority, authority.point(&pending).1.unwrap()).unwrap();
     let c3 = authority.capture_accepted();
@@ -492,7 +493,7 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
             "groups={groups} cold should pack high + low + parent"
         );
         assert!(cold.iter().any(|e| e.transaction().hash() == low_hash));
-        assert_same_packing(&warm, &cold, &format!("shared-ancestor groups={groups}"));
+        assert_same_packing(warm, cold, &format!("shared-ancestor groups={groups}"));
     }
 
     // 2. Independent fast path around exact 3,999 / 4,000 / 4,001 failure-bound crossings.
@@ -549,8 +550,8 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
             "medium_count={medium_count} small fits high+low"
         );
         assert_same_packing(
-            &warm,
-            &cold,
+            warm,
+            cold,
             &format!("independent medium_count={medium_count}"),
         );
     }

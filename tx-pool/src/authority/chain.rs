@@ -288,35 +288,29 @@ fn first_spent_accepted(entry: &Entry, spent: &OutPointSet<OutPointKey>) -> Opti
         .map(OutPointKey::to_out_point)
 }
 
-fn owner_needs_recovery(entry: &Entry, facts: &ChainFacts, rules_changed: bool) -> bool {
-    let Some(value) = entry.accepted() else {
-        return false;
-    };
-    if rules_changed {
-        return true;
-    }
-    !facts.detached_headers.is_empty()
-        && (value.context_sensitive
-            || value.resolution.inputs.iter().any(|cell| {
-                // Reattaching a producer preserves its outpoint, but its
-                // old block location no longer describes the live cell.
-                cell.transaction_info.as_ref().is_some_and(|info| {
-                    facts.detached_headers.contains(&hash_key(&info.block_hash))
-                }) || facts
+fn owner_needs_recovery(entry: &Entry, value: &super::model::Accepted, facts: &ChainFacts) -> bool {
+    value.context_sensitive
+        || value.resolution.inputs.iter().any(|cell| {
+            // Reattaching a producer preserves its outpoint, but its
+            // old block location no longer describes the live cell.
+            cell.transaction_info
+                .as_ref()
+                .is_some_and(|info| facts.detached_headers.contains(&hash_key(&info.block_hash)))
+                || facts
                     .detached_transactions
                     .contains(&hash_key(&cell.out_point.tx_hash()))
-            })
-            || value.resolution.deps.iter().any(|dep| {
-                dep.block_hash
-                    .is_some_and(|hash| facts.detached_headers.contains(&hash))
-                    || facts
-                        .detached_transactions
-                        .contains(dep.out_point.tx_hash())
-            })
-            || entry
-                .transaction
-                .header_deps_iter()
-                .any(|header| facts.detached_headers.contains(&hash_key(&header))))
+        })
+        || value.resolution.deps.iter().any(|dep| {
+            dep.block_hash
+                .is_some_and(|hash| facts.detached_headers.contains(&hash))
+                || facts
+                    .detached_transactions
+                    .contains(dep.out_point.tx_hash())
+        })
+        || entry
+            .transaction
+            .header_deps_iter()
+            .any(|header| facts.detached_headers.contains(&hash_key(&header)))
 }
 
 fn collect_recovery_roots(
@@ -328,32 +322,22 @@ fn collect_recovery_roots(
     if !rules_changed && facts.detached_headers.is_empty() {
         return Ok(FastHashSet::default());
     }
+    let eligible = state.owners.iter().filter_map(|(hash, entry)| {
+        let value = entry.accepted()?;
+        (!facts.attached.contains(hash) && !conflicts.contains_key(hash)).then_some((
+            *hash,
+            entry.as_ref(),
+            value,
+        ))
+    });
     if rules_changed {
-        return Ok(state
-            .owners
-            .iter()
-            .filter(|(hash, entry)| {
-                entry.accepted().is_some()
-                    && !facts.attached.contains(*hash)
-                    && !conflicts.contains_key(*hash)
-            })
-            .map(|(hash, _)| *hash)
-            .collect());
+        return Ok(eligible.map(|(hash, _, _)| hash).collect());
     }
-    let candidates: Vec<([u8; 32], &Entry)> = state
-        .owners
-        .iter()
-        .filter(|(hash, entry)| {
-            entry.accepted().is_some()
-                && !facts.attached.contains(*hash)
-                && !conflicts.contains_key(*hash)
-        })
-        .map(|(hash, entry)| (*hash, entry.as_ref()))
-        .collect();
+    let candidates: Vec<_> = eligible.collect();
     Ok(parallel_filter_map(
         candidates,
         PARALLEL_OWNER_SCAN_THRESHOLD,
-        |(hash, entry)| owner_needs_recovery(entry, facts, false).then_some(hash),
+        |(hash, entry, value)| owner_needs_recovery(entry, value, facts).then_some(hash),
     )?
     .into_iter()
     .collect())
@@ -391,15 +375,9 @@ fn reconcile_existing_owner(
     }
     if let Some(value) = entry.accepted() {
         if !recovery.contains(hash) {
-            if value
-                .parents
-                .iter()
-                .any(|parent| attached.contains(&hash_key(parent)))
-            {
+            if value.parents.iter().any(|parent| attached.contains(parent)) {
                 let mut updated = value.clone();
-                updated
-                    .parents
-                    .retain(|parent| !attached.contains(&hash_key(parent)));
+                updated.parents.retain(|parent| !attached.contains(parent));
                 return Ok(Some(entry.try_with_phase(Phase::Accepted(updated))?));
             }
             return Ok(Some(Arc::clone(entry)));
@@ -491,17 +469,14 @@ fn collect_conflicts_and_recovery(
                 conflicts.insert(*hash, compact_packed(&point));
             }
         }
-        let mut readers = Vec::new();
         for point in &facts.spent {
-            readers.clear();
-            state.accepted_readers(point, &mut readers);
-            for hash in &readers {
-                if !facts.attached.contains(hash)
-                    && !conflicts.contains_key(hash)
-                    && let Some(entry) = state.owner(hash)
+            for hash in state.accepted_readers(point) {
+                if !facts.attached.contains(&hash)
+                    && !conflicts.contains_key(&hash)
+                    && let Some(entry) = state.owner(&hash)
                     && let Some(first_point) = first_spent_accepted(entry, &facts.spent)
                 {
-                    conflicts.insert(*hash, first_point);
+                    conflicts.insert(hash, first_point);
                 }
             }
         }

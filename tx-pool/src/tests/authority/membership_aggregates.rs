@@ -25,7 +25,7 @@ fn fixture(parents: &[Vec<usize>]) -> Members {
             .collect();
         let transaction = Arc::new(spend(index as u32, &[], &points));
         let value = Accepted {
-            resolution: crate::authority::residency::accepted_resolution(
+            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
                 &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
             ),
             size: transaction.data().serialized_size_in_block(),
@@ -34,7 +34,7 @@ fn fixture(parents: &[Vec<usize>]) -> Members {
             timestamp: index as u64,
             parents: parents
                 .iter()
-                .map(|parent| owners[*parent].hash())
+                .map(|parent| owners[*parent].hash_bytes())
                 .collect(),
             context_sensitive: false,
             forced_status: Some(Status::Proposed),
@@ -59,9 +59,9 @@ fn reference(members: &Members, max_ancestors: usize) -> FastHashMap<[u8; 32], N
     use super::super::membership::Aggregate;
     let mut children: BTreeMap<Byte32, Vec<Byte32>> = BTreeMap::new();
     for (hash, entry) in members {
-        for parent in &entry.accepted().unwrap().parents {
+        for &parent in &entry.accepted().unwrap().parents {
             children
-                .entry(parent.clone())
+                .entry(Byte32::new(parent))
                 .or_default()
                 .push(hash.clone());
         }
@@ -80,7 +80,15 @@ fn reference(members: &Members, max_ancestors: usize) -> FastHashMap<[u8; 32], N
             while let Some(cur) = stack.pop() {
                 if ancestors.insert(cur.clone()) {
                     assert!(ancestors.len() <= max_ancestors);
-                    stack.extend(members[&cur].accepted().unwrap().parents.iter().cloned());
+                    stack.extend(
+                        members[&cur]
+                            .accepted()
+                            .unwrap()
+                            .parents
+                            .iter()
+                            .copied()
+                            .map(Byte32::new),
+                    );
                 }
             }
             let mut descendants = BTreeSet::new();
@@ -162,7 +170,7 @@ fn complete_totals_preserve_zero_limit_missing_parent_phase_and_cycle_rejections
         Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
     ));
     change(&mut members, &hash, |value| {
-        value.parents.insert(Byte32::new([0xff; 32]));
+        value.parents.insert([0xff; 32]);
     });
     assert!(matches!(
         membership::aggregates(members.values(), 1),
@@ -173,7 +181,7 @@ fn complete_totals_preserve_zero_limit_missing_parent_phase_and_cycle_rejections
         Err(Error::Stale)
     ));
     change(&mut members, &hash, |value| {
-        value.parents = BTreeSet::from([hash.clone()])
+        value.parents = BTreeSet::from([hash_key(&hash)])
     });
     assert!(matches!(
         membership::aggregates(members.values(), 0),

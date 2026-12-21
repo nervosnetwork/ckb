@@ -18,7 +18,7 @@ use super::{
     jobs::Verified,
     model::{Accepted, Entry, Error, OutPointKey, Phase, RecoveryTriggers, Source, Status},
     notice::{Batch, Class, Effect},
-    residency,
+    residency::AcceptedResolution,
     state::{AuthorityState, EditBatch, OwnerEdit},
     store::Store,
 };
@@ -34,8 +34,8 @@ use ckb_verification::transaction_depends_on_time;
 use graph::{accepted, causal_cycle, overflow, state_ancestors, walk_ancestor_keys};
 use std::{collections::BTreeSet, sync::Arc};
 use validation::{
-    RbfConflicts, enforce_post_verify_min_fee_rate, rbf, validate_family_budget, validate_order,
-    validate_pool_backing, validate_read_before_spend_backing,
+    RbfConflicts, enforce_post_verify_min_fee_rate, rbf, resolve_pool_parents,
+    validate_family_budget, validate_order, validate_read_before_spend_backing,
 };
 
 fn component_limit() -> Error {
@@ -125,7 +125,7 @@ impl Admission {
 struct AdmissionInput<'a> {
     candidate: &'a Arc<Entry>,
     verified: &'a Verified,
-    accepted_resolution: Arc<residency::AcceptedResolution>,
+    accepted_resolution: Arc<AcceptedResolution>,
     base_charge: Amount,
     context_sensitive: bool,
     compact_hash: Option<Byte32>,
@@ -136,6 +136,8 @@ struct AdmissionInput<'a> {
 struct PreparedAdmission {
     first_pending: Option<EvictionKey>,
     admitted: Arc<Entry>,
+    admitted_status: Status,
+    admitted_own: Aggregate,
     candidate_ancestors: FastHashSet<[u8; 32]>,
     conflicts: RbfConflicts,
     removed: FastHashSet<[u8; 32]>,
@@ -154,29 +156,6 @@ pub(super) fn affected_count(
         .saturating_add(late_descendants.difference(removed).count())
 }
 
-/// Discover surviving accepted pool parents from `resolved.pool_cells`.
-/// Independent on-chain transactions (`pool_cells.is_empty()`) skip `state.owners`.
-fn collect_pool_parents(
-    state: &AuthorityState,
-    verified: &Verified,
-    removed: &FastHashSet<[u8; 32]>,
-) -> (BTreeSet<Byte32>, Vec<[u8; 32]>) {
-    let mut parents = BTreeSet::new();
-    let mut parent_keys = Vec::new();
-    for point in &verified.resolved().pool_cells {
-        let producer = *OutPointKey::from_out_point(point).tx_hash();
-        if !removed.contains(&producer)
-            && state
-                .owner(&producer)
-                .is_some_and(|e| e.accepted().is_some())
-            && parents.insert(Byte32::new(producer))
-        {
-            parent_keys.push(producer);
-        }
-    }
-    (parents, parent_keys)
-}
-
 struct LateReaders {
     direct: FastHashSet<[u8; 32]>,
     descendants: FastHashSet<[u8; 32]>,
@@ -192,14 +171,13 @@ fn collect_late_descendants(
 ) -> Result<LateReaders, Error> {
     let candidate_hash = candidate.hash_bytes();
     let mut direct = FastHashSet::default();
-    let mut readers_buf = Vec::new();
     for idx in 0..candidate.transaction.outputs().len() {
-        readers_buf.clear();
-        state.accepted_readers(
-            &OutPointKey::from_parts(candidate_hash, idx as u32),
-            &mut readers_buf,
+        let key = OutPointKey::from_parts(candidate_hash, idx as u32);
+        direct.extend(
+            state
+                .accepted_readers(&key)
+                .filter(|reader| !removed.contains(reader)),
         );
-        direct.extend(readers_buf.iter().copied().filter(|r| !removed.contains(r)));
     }
     if direct.is_empty() {
         return Ok(LateReaders {
@@ -241,11 +219,10 @@ fn link_late_readers(
         return Ok(late_entries);
     }
     let candidate_hash = admitted.hash_bytes();
-    let candidate_hash_b32 = compact_packed(&admitted.hash());
     for hash in &late.direct {
         let old = state.owner(hash).ok_or(Error::Stale)?;
         let mut updated = accepted(old)?.clone();
-        updated.parents.insert(candidate_hash_b32.clone());
+        updated.parents.insert(candidate_hash);
         late_entries.insert(*hash, old.try_with_phase(Phase::Accepted(updated))?);
     }
     let projected = |current: &[u8; 32]| {
@@ -320,15 +297,13 @@ fn evaluate_admission(
     let candidate_hash = input.candidate.hash_bytes();
     let conflicts = rbf(state, input.candidate, input.verified, input.config)?;
     let mut removed = conflicts.victims.clone();
-    validate_pool_backing(input.verified, &removed)?;
-
-    let (parents, parent_keys) = collect_pool_parents(state, input.verified, &removed);
-    let candidate_ancestors = if parent_keys.is_empty() {
+    let parents = resolve_pool_parents(state, input.verified, &removed)?;
+    let candidate_ancestors = if parents.is_empty() {
         FastHashSet::default()
     } else {
         state_ancestors(
             state,
-            parent_keys,
+            parents.iter().copied(),
             Some(&removed),
             input.config.max_ancestors_count.saturating_sub(1),
         )?
@@ -363,6 +338,9 @@ fn evaluate_admission(
         },
         input.base_charge,
     )?;
+    let admitted_accepted = accepted(&admitted)?;
+    let admitted_status = admitted_accepted.status(&admitted.transaction, &state.snapshot);
+    let admitted_own = Aggregate::one(admitted_accepted);
 
     let late_entries = link_late_readers(
         state,
@@ -379,8 +357,12 @@ fn evaluate_admission(
     if excess != Amount::default() {
         first_pending = eviction::select_victims(
             state,
-            &admitted,
-            &candidate_ancestors,
+            eviction::EvictionCandidate {
+                entry: &admitted,
+                status: admitted_status,
+                own: admitted_own,
+                ancestors: &candidate_ancestors,
+            },
             &late_entries,
             &late.descendants,
             &mut removed,
@@ -392,6 +374,8 @@ fn evaluate_admission(
     Ok(PreparedAdmission {
         first_pending,
         admitted,
+        admitted_status,
+        admitted_own,
         candidate_ancestors,
         conflicts,
         removed,
@@ -419,9 +403,10 @@ fn single_owner_totals(
     entry: &Entry,
     max_ancestors: usize,
 ) -> Result<NeighborhoodTotals, Error> {
+    let value = accepted(entry)?;
     Ok(NeighborhoodTotals {
         ancestors: state.ancestor_sum(entry, max_ancestors)?,
-        descendants: state.descendant_aggregate(hash)?,
+        descendants: state.descendant_aggregate_for(hash, value),
     })
 }
 
@@ -473,7 +458,7 @@ fn build_removal_edits(
             }
             RemovalEffect::Silent => {}
         }
-        dispositions.push(disposition);
+        dispositions.push((old, disposition));
     }
     let removed_totals = (needs_totals && order.len() > 1)
         .then(|| state.live_totals(order, max_ancestors))
@@ -484,13 +469,12 @@ fn build_removal_edits(
         Vec::new()
     };
     let mut edits = Vec::with_capacity(order.len().saturating_add(extra_edit_capacity));
-    for (hash, disposition) in order.iter().zip(dispositions) {
-        let old = state.owner(hash).cloned().ok_or(Error::Stale)?;
+    for (hash, (old, disposition)) in order.iter().zip(dispositions) {
         match disposition {
             RemovalEffect::Reject(reason) => {
                 let snap =
-                    removal_snapshot(state, hash, &old, removed_totals.as_ref(), max_ancestors)?;
-                effects.push(Effect::removed(&old, reason, Some(snap))?);
+                    removal_snapshot(state, hash, old, removed_totals.as_ref(), max_ancestors)?;
+                effects.push(Effect::removed(old, reason, Some(snap))?);
             }
             RemovalEffect::WithdrawAnnouncement => {
                 if old.accepted().is_some() {
@@ -499,7 +483,7 @@ fn build_removal_edits(
             }
             RemovalEffect::Silent => {}
         }
-        edits.push(OwnerEdit::remove(*hash, old));
+        edits.push(OwnerEdit::remove(*hash, Arc::clone(old)));
     }
     Ok((edits, effects))
 }
@@ -701,9 +685,8 @@ fn plan_admission_transition(
         )));
     }
 
-    let admitted_accepted = accepted(&prepared.admitted)?;
-    let admitted_status = admitted_accepted.status(&prepared.admitted.transaction, &state.snapshot);
-    let own = Aggregate::one(admitted_accepted);
+    let admitted_status = prepared.admitted_status;
+    let own = prepared.admitted_own;
     let ancestors_agg = sum_owners(state, own, prepared.candidate_ancestors.iter())?;
     let descendants_agg = sum_owners(
         state,
@@ -730,7 +713,7 @@ fn plan_admission_transition(
 
     if prepared.removed.is_empty() && prepared.late_entries.is_empty() {
         return Ok(PlannedAdmission::Accepted(
-            EditBatch::One(candidate_edit),
+            EditBatch::one_with_ancestors(candidate_edit, prepared.candidate_ancestors),
             candidate_effect.into_iter().collect(),
         ));
     }
@@ -762,7 +745,7 @@ pub(super) fn commit_admission(
     admission: Admission,
 ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
     let resolved = verified.resolved();
-    let accepted_resolution = residency::accepted_resolution(&resolved.transaction);
+    let accepted_resolution = AcceptedResolution::from_resolved(&resolved.transaction);
     let base_charge = compute_accepted_base_amount(
         &candidate.transaction,
         &accepted_resolution,

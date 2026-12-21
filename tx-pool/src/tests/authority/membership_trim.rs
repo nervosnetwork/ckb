@@ -66,12 +66,10 @@ fn reference_trim(
     while excess != Amount::default() {
         let mut children: BTreeMap<Byte32, Vec<Byte32>> = BTreeMap::new();
         for (hash, entry) in &remaining {
-            for parent in &entry.accepted().unwrap().parents {
-                if remaining.contains_key(parent) {
-                    children
-                        .entry(parent.clone())
-                        .or_default()
-                        .push(hash.clone());
+            for &parent in &entry.accepted().unwrap().parents {
+                let parent = Byte32::new(parent);
+                if remaining.contains_key(&parent) {
+                    children.entry(parent).or_default().push(hash.clone());
                 }
             }
         }
@@ -136,19 +134,20 @@ fn reference_trim(
 fn candidate_ancestors_in(store: &Store, candidate: &Entry) -> BTreeSet<Byte32> {
     let state = store.state_read();
     let mut seen = BTreeSet::from([candidate.hash()]);
-    let mut stack: Vec<_> = candidate
+    let mut stack: Vec<Byte32> = candidate
         .accepted()
         .unwrap()
         .parents
         .iter()
-        .cloned()
+        .copied()
+        .map(Byte32::new)
         .collect();
     while let Some(cur) = stack.pop() {
         if seen.insert(cur.clone())
             && let Some(owner) = state.owner(&hash_key(&cur))
             && let Some(acc) = owner.accepted()
         {
-            stack.extend(acc.parents.iter().cloned());
+            stack.extend(acc.parents.iter().copied().map(Byte32::new));
         }
     }
     seen
@@ -291,14 +290,14 @@ fn select_victims_matches_reference_oracle_for_leaf_with_shared_ancestor() {
     for fee in (0..=100_000).step_by(2500) {
         let verified = common::verification_fixture(&pool, &raw, fee, 1, Status::Pending);
         let value = Accepted {
-            resolution: crate::authority::residency::accepted_resolution(
+            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
                 &verified.resolved().transaction,
             ),
             scripts: verified.scripts(),
             fee: verified.resolved().fee,
             size: verified.serialized_size(),
             timestamp: verified.timestamp(),
-            parents: parents.iter().map(|p| p.tx_hash()).collect(),
+            parents: parents.iter().map(|p| hash_key(&p.tx_hash())).collect(),
             context_sensitive: false,
             forced_status: Some(Status::Pending),
         };
@@ -434,10 +433,18 @@ fn select_victims_simple(
     excess: Amount,
 ) -> Result<Option<EvictionKey>, Error> {
     let empty_late = FastHashMap::default();
+    let state = pool.state_read();
+    let accepted = candidate.accepted().unwrap();
+    let status = accepted.status(&candidate.transaction, &state.snapshot);
+    let own = Aggregate::one(accepted);
     eviction::select_victims(
-        &pool.state_read(),
-        candidate,
-        ancestors,
+        &state,
+        eviction::EvictionCandidate {
+            entry: candidate,
+            status,
+            own,
+            ancestors,
+        },
         &empty_late,
         late_descendants,
         removed,
@@ -735,10 +742,15 @@ fn protected_ancestor_eviction_matches_reference_with_diamonds_and_fanout() {
     );
 
     let mut actual_removed = FastHashSet::default();
+    let cand_acc = candidate.accepted().unwrap();
     eviction::select_victims(
         &state,
-        &candidate,
-        &protected,
+        eviction::EvictionCandidate {
+            entry: &candidate,
+            status: cand_acc.status(&candidate.transaction, &state.snapshot),
+            own: Aggregate::one(cand_acc),
+            ancestors: &protected,
+        },
         &empty_late,
         &late_descendants,
         &mut actual_removed,

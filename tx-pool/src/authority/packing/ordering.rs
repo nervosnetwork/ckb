@@ -2,7 +2,7 @@
 //! spender only in an execution order containing both transactions.
 
 use super::{Accepted, Links, PackingError, Selection, Status, package_order_key};
-use crate::authority::model::{OutPointKey, hash_key};
+use crate::authority::model::OutPointKey;
 use crate::util::{fast_hash_map, out_point_map};
 use ckb_types::core::TransactionView;
 use std::{cmp::Reverse, collections::BinaryHeap};
@@ -27,22 +27,42 @@ pub(in crate::authority) fn executable(
     if edges.is_empty() {
         return Ok(true);
     }
+    let mut indegree = vec![0usize; members.len()];
+    for &(from, to) in &edges {
+        let degree = indegree.get_mut(to).ok_or(PackingError::Projection)?;
+        *degree = degree.checked_add(1).ok_or(PackingError::Arithmetic)?;
+        let _ = from;
+    }
     let mut indices = fast_hash_map(members.len());
     for (index, (hash, _)) in members.iter().enumerate() {
         indices.insert(*hash, index);
     }
     for (index, (_, member)) in members.iter().enumerate() {
         for parent in &member.parents {
-            let parent = *indices
-                .get(&hash_key(parent))
-                .ok_or(PackingError::Projection)?;
+            let parent = *indices.get(parent).ok_or(PackingError::Projection)?;
             edges.push((parent, index));
+            let degree = indegree.get_mut(index).ok_or(PackingError::Projection)?;
+            *degree = degree.checked_add(1).ok_or(PackingError::Arithmetic)?;
         }
     }
-    edges.sort_unstable();
-    edges.dedup();
     let graph = Links::from_edges(members.len(), &edges)?;
-    Ok(topological_active_order(&vec![true; members.len()], &graph, |_| true, |i| i)?.complete)
+    let mut ready: Vec<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &degree)| (degree == 0).then_some(index))
+        .collect();
+    let mut remaining = members.len();
+    while let Some(index) = ready.pop() {
+        remaining = remaining.checked_sub(1).ok_or(PackingError::Projection)?;
+        for &child in &graph[index] {
+            let degree = indegree.get_mut(child).ok_or(PackingError::Projection)?;
+            *degree = degree.checked_sub(1).ok_or(PackingError::Projection)?;
+            if *degree == 0 {
+                ready.push(child);
+            }
+        }
+    }
+    Ok(remaining == 0)
 }
 
 fn conditional_edges<'a>(
@@ -104,31 +124,55 @@ impl Selection<'_> {
     pub(in crate::authority) fn replay_transactions(
         &self,
     ) -> Result<Vec<TransactionView>, PackingError> {
-        let mut remaining = vec![true; self.candidates.len()];
-        // Persistence ranks every active body, regardless of proposal phase.
-        let mut ordered = topological_active_order(
-            &remaining,
-            &self.execution_graph(self.read_before_spend()?)?,
-            |_| true,
-            |index| Reverse(self.candidates[index].arrival),
-        )?
-        .eligible;
-        for &index in &ordered {
-            remaining[index] = false;
+        let len = self.candidates.len();
+        let edges = self.read_before_spend()?;
+        if edges.is_empty() && self.is_independent() {
+            let mut ordered: Vec<usize> = (0..len).collect();
+            ordered.sort_unstable_by_key(|&index| (self.candidates[index].arrival, index));
+            return Ok(ordered
+                .into_iter()
+                .map(|index| self.candidates[index].owner.transaction.as_ref().clone())
+                .collect());
         }
-        // A conditional cycle has no complete read-before-spend order. Retain
-        // those bodies in causal order for fresh admission instead of applying
-        // the block selector's eviction policy to the persistence snapshot.
-        if let Some(graph) = self.dag() {
-            ordered.extend(
-                graph
-                    .topological
-                    .iter()
-                    .copied()
-                    .filter(|index| remaining[*index]),
-            );
+        let active = vec![true; len];
+        // Persistence ranks every active body, regardless of proposal phase.
+        let result = if edges.is_empty()
+            && let Some(graph) = self.dag()
+        {
+            topological_active_order(
+                &active,
+                &graph.children,
+                |_| true,
+                |index| Reverse(self.candidates[index].arrival),
+            )?
         } else {
-            ordered.extend((0..self.candidates.len()).filter(|index| remaining[*index]));
+            topological_active_order(
+                &active,
+                &self.execution_graph(edges)?,
+                |_| true,
+                |index| Reverse(self.candidates[index].arrival),
+            )?
+        };
+        let mut ordered = result.eligible;
+        if !result.complete {
+            let mut remaining = active;
+            for &index in &ordered {
+                remaining[index] = false;
+            }
+            // A conditional cycle has no complete read-before-spend order. Retain
+            // those bodies in causal order for fresh admission instead of applying
+            // the block selector's eviction policy to the persistence snapshot.
+            if let Some(graph) = self.dag() {
+                ordered.extend(
+                    graph
+                        .topological
+                        .iter()
+                        .copied()
+                        .filter(|index| remaining[*index]),
+                );
+            } else {
+                ordered.extend((0..len).filter(|index| remaining[*index]));
+            }
         }
         Ok(ordered
             .into_iter()
@@ -143,23 +187,7 @@ impl Selection<'_> {
     pub(super) fn causal_order(&self) -> Result<CausalOrder, PackingError> {
         let len = self.candidates.len();
         let eligible = match self.dag() {
-            None => self
-                .candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(index, candidate)| {
-                    (candidate.status == Status::Proposed).then_some(index)
-                })
-                .collect(),
-            Some(graph) if graph.parents.is_empty() => self
-                .candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(index, candidate)| {
-                    (candidate.status == Status::Proposed).then_some(index)
-                })
-                .collect(),
-            Some(graph) => {
+            Some(graph) if !graph.parents.is_empty() => {
                 topological_active_order(
                     &vec![true; len],
                     &graph.children,
@@ -170,6 +198,14 @@ impl Selection<'_> {
                 )?
                 .eligible
             }
+            _ => self
+                .candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| {
+                    (candidate.status == Status::Proposed).then_some(index)
+                })
+                .collect(),
         };
         let mut positions = vec![0; len];
         for (position, &index) in eligible.iter().enumerate() {

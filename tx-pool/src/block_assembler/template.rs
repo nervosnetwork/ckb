@@ -1,6 +1,6 @@
-//! Complete block template, published state and JSON-RPC conversion.
+//! Block template header metadata, published state and direct JSON-RPC assembly.
 
-use crate::error::BlockAssemblerError;
+use crate::{component::entry::TxEntry, error::BlockAssemblerError};
 use ckb_jsonrpc_types::{
     BlockTemplate as JsonBlockTemplate, CellbaseTemplate, TransactionTemplate, UncleTemplate,
 };
@@ -22,17 +22,10 @@ pub(crate) struct BlockTemplate {
     pub(crate) cycles_limit: Cycle,
     pub(crate) bytes_limit: u64,
     pub(crate) uncles_count_limit: u64,
-
-    // Optional and dynamic block-body payloads populated per template build.
-    pub(crate) uncles: Vec<UncleBlockView>,
-    // Resolution metadata is needed only while preparing DAO and source reads.
-    pub(crate) transactions: Vec<(TransactionView, Cycle)>,
-    pub(crate) proposals: Vec<ProposalShortId>,
     pub(crate) cellbase: TransactionView,
     pub(crate) work_id: u64,
     pub(crate) dao: Byte32,
     pub(crate) current_time: u64,
-    pub(crate) extension: Option<Bytes>,
 }
 
 impl BlockTemplate {
@@ -70,45 +63,33 @@ impl BlockTemplate {
             cycles_limit: consensus.max_block_cycles(),
             bytes_limit: consensus.max_block_bytes(),
             uncles_count_limit,
-            uncles: Vec::new(),
-            transactions: Vec::new(),
-            proposals: Vec::new(),
             cellbase,
             work_id,
             dao,
             current_time,
-            extension: None,
         })
     }
 }
 
 pub(crate) struct CurrentTemplate {
     pub(crate) json: JsonBlockTemplate,
-    pub(crate) current_time: u64,
     pub(crate) cellbase: TransactionView,
     pub(crate) extension: Option<Bytes>,
     pub(crate) source: crate::authority::TemplateSource,
 }
 
 impl CurrentTemplate {
-    pub(crate) fn from_template(
+    /// Assemble the published JSON-RPC template directly from borrowed final
+    /// transactions, proposals and uncles without cloning transaction views.
+    pub(crate) fn build<'t>(
         template: BlockTemplate,
+        extension: Option<Bytes>,
+        transactions: impl ExactSizeIterator<Item = &'t TxEntry>,
+        proposals: &[ProposalShortId],
+        uncles: &[UncleBlockView],
         source: crate::authority::TemplateSource,
     ) -> Self {
-        let json: JsonBlockTemplate = (&template).into();
-        Self {
-            json,
-            current_time: template.current_time,
-            cellbase: template.cellbase,
-            extension: template.extension,
-            source,
-        }
-    }
-}
-
-impl<'a> From<&'a BlockTemplate> for JsonBlockTemplate {
-    fn from(template: &'a BlockTemplate) -> JsonBlockTemplate {
-        JsonBlockTemplate {
+        let json = JsonBlockTemplate {
             version: template.version.into(),
             compact_target: template.compact_target.into(),
             number: template.number.into(),
@@ -117,31 +98,38 @@ impl<'a> From<&'a BlockTemplate> for JsonBlockTemplate {
             cycles_limit: template.cycles_limit.into(),
             bytes_limit: template.bytes_limit.into(),
             uncles_count_limit: template.uncles_count_limit.into(),
-            uncles: template.uncles.iter().map(uncle_to_template).collect(),
-            transactions: template
-                .transactions
-                .iter()
-                .map(|(transaction, cycles)| TransactionTemplate {
-                    hash: transaction.hash().into(),
-                    required: false, // not supported by CKB
-                    cycles: Some((*cycles).into()),
-                    depends: None, // not supported by CKB
-                    data: transaction.data().into(),
+            uncles: uncles.iter().map(uncle_to_template).collect(),
+            transactions: transactions
+                .map(|entry| {
+                    let transaction = entry.transaction();
+                    TransactionTemplate {
+                        hash: transaction.hash_ref().into(),
+                        required: false, // not supported by CKB
+                        cycles: Some(entry.cycles.into()),
+                        depends: None, // not supported by CKB
+                        data: transaction.data().into(),
+                    }
                 })
                 .collect(),
-            proposals: template.proposals.iter().map(Into::into).collect(),
+            proposals: proposals.iter().map(Into::into).collect(),
             cellbase: cellbase_to_template(&template.cellbase),
             work_id: template.work_id.into(),
-            dao: template.dao.clone().into(),
+            dao: template.dao.into(),
             current_time: template.current_time.into(),
-            extension: template.extension.as_ref().map(Into::into),
+            extension: extension.as_ref().map(Into::into),
+        };
+        Self {
+            json,
+            cellbase: template.cellbase,
+            extension,
+            source,
         }
     }
 }
 
 fn uncle_to_template(uncle: &UncleBlockView) -> UncleTemplate {
     UncleTemplate {
-        hash: uncle.hash().into(),
+        hash: (&uncle.hash()).into(),
         required: false,
         proposals: uncle
             .data()
@@ -155,7 +143,7 @@ fn uncle_to_template(uncle: &UncleBlockView) -> UncleTemplate {
 
 fn cellbase_to_template(tx: &TransactionView) -> CellbaseTemplate {
     CellbaseTemplate {
-        hash: tx.hash().into(),
+        hash: tx.hash_ref().into(),
         cycles: None,
         data: tx.data().into(),
     }

@@ -1,7 +1,7 @@
 //! DAO field calculation for block templates.
 //!
-//! Resolves candidates in block order, retaining successful entries for the
-//! template and its DAO field.
+//! Resolves candidates in block order, retaining successful entries as an
+//! order-preserving subsequence for the template and its DAO field.
 
 use super::BlockAssembler;
 use super::cell_liveness::{CellLivenessMemo, MemoizedChecker};
@@ -23,26 +23,65 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::iter;
 
+/// Order-preserving subsequence of candidate transactions retained by
+/// [`BlockAssembler::calc_dao`].
+///
+/// Borrows the original slice with zero allocation on the common path where
+/// every candidate passes, allocating a filtered pointer list only when a
+/// candidate is dropped.
+pub(crate) enum CheckedEntries<'a> {
+    All(&'a [TxEntry]),
+    Filtered(Vec<&'a TxEntry>),
+}
+
+impl<'a> CheckedEntries<'a> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::All(all) => all.len(),
+            Self::Filtered(kept) => kept.len(),
+        }
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Indices are drawn directly from `0..self.len()`."
+    )]
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &'a TxEntry> + Clone + '_ {
+        (0..self.len()).map(|index| match self {
+            Self::All(all) => &all[index],
+            Self::Filtered(kept) => kept[index],
+        })
+    }
+}
+
 impl BlockAssembler {
-    pub(crate) fn calc_dao(
+    /// Validate candidate transactions in block order and compute the block DAO
+    /// field.
+    ///
+    /// Internal contract: the returned [`CheckedEntries`] is strictly an
+    /// order-preserving subsequence of `entries`, enabling linear two-pointer
+    /// matching against packed owners without hash-set reconstruction.
+    pub(crate) fn calc_dao<'a>(
         snapshot: &Snapshot,
         current_epoch: &EpochExt,
         cellbase: TransactionView,
-        entries: Vec<TxEntry>,
+        entries: &'a [TxEntry],
         memo: &Mutex<CellLivenessMemo>,
-    ) -> Result<(Byte32, Vec<TxEntry>), AnyError> {
+    ) -> Result<(Byte32, CheckedEntries<'a>), AnyError> {
         let tip_header = snapshot.tip_header();
         let consensus = snapshot.consensus();
-        let mut seen_inputs = HashSet::new();
-        let mut transactions_checker = TransactionsChecker::new(iter::once(&cellbase));
-        let checked_entries: Vec<_> = {
-            let mut memo_guard = memo.lock();
-            memo_guard.prepare_tip(snapshot);
-            let memo_cell = RefCell::new(&mut *memo_guard);
+        let checked_entries = if entries.is_empty() {
+            CheckedEntries::All(entries)
+        } else {
+            let mut seen_inputs = HashSet::with_capacity(entries.len());
+            let mut transactions_checker = TransactionsChecker::new(iter::once(&cellbase));
+            let mut filtered: Option<Vec<&'a TxEntry>> = None;
+            {
+                let mut memo_guard = memo.lock();
+                memo_guard.prepare_tip(snapshot);
+                let memo_cell = RefCell::new(&mut *memo_guard);
 
-            entries
-                .into_iter()
-                .filter_map(|entry| {
+                for (index, entry) in entries.iter().enumerate() {
                     // The chain-snapshot fallback goes through the per-tip
                     // memo; only the in-block overlay is rebuilt per entry.
                     let checker = MemoizedChecker {
@@ -59,16 +98,28 @@ impl BlockAssembler {
                              tip_number: {}, tip_hash: {}, tx_hash: {}, error: {:?}",
                             tip_header.number(),
                             tip_header.hash(),
-                            entry.transaction().hash(),
+                            entry.transaction().hash_ref(),
                             err
                         );
-                        None
+                        if filtered.is_none() {
+                            let mut kept = Vec::with_capacity(entries.len().saturating_sub(1));
+                            if let Some(prefix) = entries.get(..index) {
+                                kept.extend(prefix.iter());
+                            }
+                            filtered = Some(kept);
+                        }
                     } else {
                         transactions_checker.insert(entry.transaction());
-                        Some(entry)
+                        if let Some(kept) = &mut filtered {
+                            kept.push(entry);
+                        }
                     }
-                })
-                .collect()
+                }
+            }
+            match filtered {
+                Some(kept) => CheckedEntries::Filtered(kept),
+                None => CheckedEntries::All(entries),
+            }
         };
 
         let cellbase = ResolvedTransaction::dummy_resolve(cellbase);

@@ -6,13 +6,13 @@ use crate::{
         budget::{Account, Amount, Limits},
         eviction::EvictionKey,
         membership::Aggregate,
-        model::{Entry, Error, OutPointKey, Phase, Status, hash_key, proposal_key},
+        model::{Accepted, Entry, Error, OutPointKey, Phase, Status, proposal_key},
         queue::{Queues, WorkStage},
     },
-    util::{FastHashMap, OutPointMap, fast_hash_map},
+    util::{FastHashMap, FastHashSet, OutPointMap, fast_hash_map},
 };
 use ckb_network::PeerIndex;
-use std::{sync::Arc, time::Instant};
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 struct PeerUsageSnapshot {
     first: Option<(PeerIndex, Amount)>,
@@ -58,12 +58,13 @@ struct PreservedIndexKeys {
 }
 
 #[derive(Clone, Copy)]
-struct IndexTransition {
+struct IndexTransition<'a> {
     is_new: bool,
     removing: bool,
     preserved: PreservedIndexKeys,
     before_status: Option<Status>,
     after_status: Option<Status>,
+    before_parents: Option<&'a BTreeSet<[u8; 32]>>,
 }
 
 /// One validated owner transition passed into `AuthorityState::apply_edits`.
@@ -117,16 +118,43 @@ impl OwnerEdit {
         Self::new(hash, None, Some(after))
     }
 
+    pub(in crate::authority) fn is_noop(&self) -> bool {
+        matches!((&self.before, &self.after), (Some(old), Some(new)) if Arc::ptr_eq(old, new))
+    }
+
+    pub(in crate::authority) fn before_accepted(&self) -> Option<&Accepted> {
+        self.before.as_deref().and_then(Entry::accepted)
+    }
+
+    pub(in crate::authority) fn after_accepted(&self) -> Option<&Accepted> {
+        self.after.as_deref().and_then(Entry::accepted)
+    }
+
     pub(in crate::authority) fn affects_accepted(&self) -> bool {
-        self.before.as_ref().is_some_and(|e| e.accepted().is_some())
-            || self.after.as_ref().is_some_and(|e| e.accepted().is_some())
+        self.before_accepted().is_some() || self.after_accepted().is_some()
+    }
+
+    pub(in crate::authority) fn keeps_resolved_cells(&self) -> bool {
+        matches!(
+            (self.before_accepted(), self.after_accepted()),
+            (Some(old), Some(new)) if Arc::ptr_eq(&old.resolution, &new.resolution)
+        )
+    }
+
+    pub(in crate::authority) fn is_simple_accepted_add(&self) -> bool {
+        !self.is_noop() && self.before_accepted().is_none() && self.after_accepted().is_some()
     }
 }
 
 /// Stack-first batch of owner edits so common single-owner commits allocate
 /// zero `Vec<OwnerEdit>` heap memory.
 pub(in crate::authority) enum EditBatch {
-    One(OwnerEdit),
+    One {
+        edit: OwnerEdit,
+        /// Precomputed strict live ancestors for a simple single-owner
+        /// acceptance so `finish_descendants_update` skips a second ancestor DFS.
+        precomputed_ancestors: Option<FastHashSet<[u8; 32]>>,
+    },
     Many {
         edits: Vec<OwnerEdit>,
         /// Earliest pending key observed before the batch's removals.
@@ -135,9 +163,28 @@ pub(in crate::authority) enum EditBatch {
 }
 
 impl EditBatch {
+    pub(in crate::authority) fn one(edit: OwnerEdit) -> Self {
+        Self::One {
+            edit,
+            precomputed_ancestors: None,
+        }
+    }
+
+    pub(in crate::authority) fn one_with_ancestors(
+        edit: OwnerEdit,
+        ancestors: FastHashSet<[u8; 32]>,
+    ) -> Self {
+        let precomputed_ancestors =
+            (edit.is_simple_accepted_add() && !ancestors.is_empty()).then_some(ancestors);
+        Self::One {
+            edit,
+            precomputed_ancestors,
+        }
+    }
+
     pub(in crate::authority) fn as_slice(&self) -> &[OwnerEdit] {
         match self {
-            Self::One(edit) => std::slice::from_ref(edit),
+            Self::One { edit, .. } => std::slice::from_ref(edit),
             Self::Many { edits, .. } => edits,
         }
     }
@@ -162,19 +209,11 @@ impl AuthorityState {
         let mut touches_accepted = false;
         let mut removes_accepted = false;
         for edit in edits {
-            if let (Some(old), Some(new)) = (&edit.before, &edit.after)
-                && Arc::ptr_eq(old, new)
-            {
+            if edit.is_noop() {
                 continue;
             }
-            let had_accepted = edit
-                .before
-                .as_deref()
-                .is_some_and(|e| e.accepted().is_some());
-            let has_accepted = edit
-                .after
-                .as_deref()
-                .is_some_and(|e| e.accepted().is_some());
+            let had_accepted = edit.before_accepted().is_some();
+            let has_accepted = edit.after_accepted().is_some();
             touches_accepted |= had_accepted || has_accepted;
             removes_accepted |= had_accepted && !has_accepted;
             if let Some(after) = &edit.after {
@@ -272,35 +311,26 @@ impl AuthorityState {
             {
                 return Err(Error::Full("peer is banned".into()));
             }
-            if let Some(accepted) = after.accepted() {
-                let keeps_spenders = edit.before.as_deref().is_some_and(|old| {
-                    old.accepted().is_some_and(|old_acc| {
-                        Arc::ptr_eq(&old_acc.resolution, &accepted.resolution)
-                    })
-                });
-                if !keeps_spenders {
-                    for cell in &accepted.resolution.inputs {
-                        let key = OutPointKey::from_out_point(&cell.out_point);
-                        let existing_spender_conflict = self
-                            .spenders
-                            .get(&key)
-                            .filter(|other| **other != edit.hash)
-                            .is_some_and(|other| {
-                                !multi
-                                    || edit_for(other).is_none_or(|other_edit| {
-                                        other_edit
-                                            .before
-                                            .as_ref()
-                                            .is_none_or(|e| e.accepted().is_none())
-                                    })
-                            });
-                        let batch_spender_conflict = new_accepted > 1
-                            && new_spenders
-                                .insert(key, edit.hash)
-                                .is_some_and(|prev| prev != edit.hash);
-                        if existing_spender_conflict || batch_spender_conflict {
-                            return Err(Error::Fault("multiple accepted spenders"));
-                        }
+            if let Some(accepted) = edit.after_accepted()
+                && !edit.keeps_resolved_cells()
+            {
+                for cell in &accepted.resolution.inputs {
+                    let key = OutPointKey::from_out_point(&cell.out_point);
+                    let existing_spender_conflict = self
+                        .spenders
+                        .get(&key)
+                        .filter(|other| **other != edit.hash)
+                        .is_some_and(|other| {
+                            !multi
+                                || edit_for(other)
+                                    .is_none_or(|other_edit| other_edit.before_accepted().is_none())
+                        });
+                    let batch_spender_conflict = new_accepted > 1
+                        && new_spenders
+                            .insert(key, edit.hash)
+                            .is_some_and(|prev| prev != edit.hash);
+                    if existing_spender_conflict || batch_spender_conflict {
+                        return Err(Error::Fault("multiple accepted spenders"));
                     }
                 }
             }
@@ -334,29 +364,33 @@ impl AuthorityState {
     /// 3. Fire dependency wakes when waiters exist.
     pub(in crate::authority) fn apply_edits(
         &mut self,
-        edits: EditBatch,
+        mut edits: EditBatch,
         mut extra_wake_keys: Vec<OutPointKey>,
         queues: &Queues,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
+        let precomputed_ancestors = match &mut edits {
+            EditBatch::One {
+                precomputed_ancestors,
+                ..
+            } => precomputed_ancestors.take(),
+            EditBatch::Many { .. } => None,
+        };
         let edit_slice = edits.as_slice();
         let before_fixed = self.usage.fixed_snapshot();
         let before_peers = self.before_peer_usage(edit_slice);
         let had_waiters = !self.waiters.is_empty();
         self.collect_derived_wake_keys(edit_slice, had_waiters, &mut extra_wake_keys);
 
-        let descendants_update = self.prepare_descendants_update(edit_slice)?;
+        let descendants_update =
+            self.prepare_descendants_update(edit_slice, precomputed_ancestors)?;
         // Unrelated history may outlive many blocks. Only a matching wake
         // key couples an otherwise independent insert to the waiter index.
         let pure_leaf_insert = if extra_wake_keys.is_empty() {
             match edit_slice {
                 [edit]
                     if edit.before.is_none()
-                        && edit
-                            .after
-                            .as_ref()
-                            .and_then(|e| e.accepted())
-                            .is_some_and(|v| v.parents.is_empty()) =>
+                        && edit.after_accepted().is_some_and(|v| v.parents.is_empty()) =>
                 {
                     Some(edit.hash)
                 }
@@ -369,7 +403,7 @@ impl AuthorityState {
         let mut pass = EditPassState::default();
 
         let (one, many) = match edits {
-            EditBatch::One(edit) => (Some(edit), Vec::new().into_iter()),
+            EditBatch::One { edit, .. } => (Some(edit), Vec::new().into_iter()),
             EditBatch::Many {
                 edits,
                 first_pending,
@@ -427,6 +461,10 @@ impl AuthorityState {
         pass: &mut EditPassState,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
+        if edit.is_noop() {
+            return Ok(());
+        }
+        let same_resolved_cells = edit.keeps_resolved_cells();
         let OwnerEdit {
             hash,
             before,
@@ -434,11 +472,6 @@ impl AuthorityState {
             ancestors,
             after_status,
         } = edit;
-        if let (Some(old), Some(new)) = (&before, &after)
-            && Arc::ptr_eq(old, new)
-        {
-            return Ok(());
-        }
         let before_status = before.as_deref().and_then(|entry| {
             entry
                 .accepted()
@@ -456,10 +489,8 @@ impl AuthorityState {
             before_status == Some(Status::Proposed) || after_status == Some(Status::Proposed);
         if affects_accepted {
             outcome.template_changed = true;
-            if self
-                .unproposed_ranks
-                .is_current(self.rank_generation, usize::MAX)
-            {
+            pass.record_affected(hash, before_accepted && after_accepted);
+            if !pass.rank_dirty {
                 self.unproposed_ranks.update(
                     self.rank_generation,
                     before.as_deref().zip(before_status),
@@ -467,7 +498,6 @@ impl AuthorityState {
                     ancestors,
                 );
             }
-            pass.record_affected(hash, before_accepted && after_accepted);
         }
         if after
             .as_ref()
@@ -476,13 +506,6 @@ impl AuthorityState {
             outcome.work_ready = true;
         }
 
-        let same_resolved_cells = match (
-            before.as_deref().and_then(Entry::accepted),
-            after.as_deref().and_then(Entry::accepted),
-        ) {
-            (Some(old_acc), Some(new_acc)) => Arc::ptr_eq(&old_acc.resolution, &new_acc.resolution),
-            _ => false,
-        };
         let preserved_eviction_key = match (
             before
                 .as_deref()
@@ -499,6 +522,10 @@ impl AuthorityState {
             }
             _ => false,
         };
+        let before_parents = before
+            .as_deref()
+            .and_then(Entry::accepted)
+            .map(|a| &a.parents);
         let transition = IndexTransition {
             is_new: before.is_none(),
             removing: after.is_none(),
@@ -522,11 +549,16 @@ impl AuthorityState {
             },
             before_status,
             after_status,
+            before_parents,
         };
         self.usage.apply_edit(before.as_deref(), after.as_deref())?;
 
         if let Some(old) = &before {
-            self.detach_owner(hash, old, transition, queues, outcome);
+            let after_parents = after
+                .as_deref()
+                .and_then(Entry::accepted)
+                .map(|a| &a.parents);
+            self.detach_owner(hash, old, after_parents, transition, queues, outcome);
         }
         if let Some(new) = after {
             self.attach_owner(
@@ -555,7 +587,8 @@ impl AuthorityState {
         &mut self,
         hash: [u8; 32],
         old: &Arc<Entry>,
-        transition: IndexTransition,
+        after_parents: Option<&BTreeSet<[u8; 32]>>,
+        transition: IndexTransition<'_>,
         queues: &Queues,
         outcome: &mut CommitOutcome,
     ) {
@@ -614,8 +647,10 @@ impl AuthorityState {
                         }
                     }
                 }
-                for parent in &accepted.parents {
-                    remove_reader(&mut self.children, hash_key(parent), &hash);
+                for &parent in &accepted.parents {
+                    if after_parents.is_none_or(|kept| !kept.contains(&parent)) {
+                        remove_reader(&mut self.children, parent, &hash);
+                    }
                 }
                 self.accepted_detach_revision = self.accepted_detach_revision.wrapping_add(1);
             }
@@ -642,7 +677,7 @@ impl AuthorityState {
         &mut self,
         hash: [u8; 32],
         new: Arc<Entry>,
-        transition: IndexTransition,
+        transition: IndexTransition<'_>,
         queues: &Queues,
         new_wait_entries: &mut Vec<([u8; 32], Arc<Entry>)>,
         outcome: &mut CommitOutcome,
@@ -700,8 +735,13 @@ impl AuthorityState {
                         }
                     }
                 }
-                for parent in &accepted.parents {
-                    insert_reader(&mut self.children, hash_key(parent), hash);
+                for &parent in &accepted.parents {
+                    if transition
+                        .before_parents
+                        .is_none_or(|kept| !kept.contains(&parent))
+                    {
+                        insert_reader(&mut self.children, parent, hash);
+                    }
                 }
             }
             Phase::Waiting(_) | Phase::Replaced(_) => {

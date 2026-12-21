@@ -11,14 +11,15 @@ pub(super) use cache::Cache;
 pub(super) use ordering::executable;
 
 use super::model::{self, Accepted, Error, Status};
+use super::ranks;
 use super::store::DependencyFacts;
 use crate::component::{
     entry::TxEntry,
-    sort_key::{AncestorRank, AncestorsScoreSortKey, TransactionPriority},
+    sort_key::{AncestorRank, TransactionPriority},
 };
 use ckb_snapshot::Snapshot;
 use ckb_types::{
-    core::{Capacity, Cycle, tx_pool::get_transaction_weight},
+    core::{Capacity, Cycle},
     packed::{Byte32, ProposalShortId, ProposalShortIdReader},
     prelude::Reader,
 };
@@ -110,16 +111,24 @@ impl<'a> Selection<'a> {
         snapshot: &Snapshot,
         max_ancestors: usize,
     ) -> Result<Self, Error> {
-        Self::new_with_facts(owners, snapshot, max_ancestors, DependencyFacts::default())
+        Self::new_with_facts(
+            owners,
+            Some(snapshot),
+            max_ancestors,
+            DependencyFacts::default(),
+        )
     }
 
     pub(super) fn new_with_facts(
         owners: &'a [Arc<model::Entry>],
-        snapshot: &Snapshot,
+        snapshot: Option<&Snapshot>,
         max_ancestors: usize,
         dependencies: DependencyFacts,
     ) -> Result<Self, Error> {
-        let candidates = Candidate::capture(owners, snapshot);
+        let candidates = match snapshot {
+            Some(snapshot) => Candidate::capture(owners, snapshot),
+            None => Candidate::capture_with(owners, |_| Status::Pending),
+        };
         let graph = if dependencies.no_pool_parents {
             Graph::check_independent(&candidates, max_ancestors)?;
             SelectionGraph::Independent
@@ -358,11 +367,16 @@ type PackageOrderKey<'a> = (
 );
 
 fn leaf_order_key<'a>(index: usize, candidate: &'a Candidate<'_>) -> PackageOrderKey<'a> {
-    let weight =
-        get_transaction_weight(candidate.accepted.size, candidate.accepted.scripts.cycles());
+    let accepted = candidate.accepted;
     (
         TransactionPriority {
-            score: AncestorRank::from_leaf(candidate.accepted.fee, weight),
+            score: ranks::ancestor_rank(
+                accepted,
+                1,
+                accepted.fee,
+                accepted.size,
+                accepted.scripts.cycles(),
+            ),
             arrival: candidate.arrival,
             hash: candidate.hash(),
         },
@@ -375,25 +389,18 @@ fn package_order_key<'a>(
     candidate: &'a Candidate<'_>,
     aggregate: PackageAggregate,
 ) -> PackageOrderKey<'a> {
-    let score = if aggregate.entries == 1 {
-        let weight =
-            get_transaction_weight(candidate.accepted.size, candidate.accepted.scripts.cycles());
-        AncestorRank::from_leaf(candidate.accepted.fee, weight)
-    } else {
-        AncestorsScoreSortKey {
-            fee: candidate.accepted.fee,
-            weight: get_transaction_weight(
-                candidate.accepted.size,
-                candidate.accepted.scripts.cycles(),
-            ),
-            ancestors_fee: aggregate.fee,
-            ancestors_weight: get_transaction_weight(aggregate.serialized_bytes, aggregate.cycles),
-        }
-        .rank()
-    };
+    if aggregate.entries == 1 {
+        return leaf_order_key(index, candidate);
+    }
     (
         TransactionPriority {
-            score,
+            score: ranks::ancestor_rank(
+                candidate.accepted,
+                aggregate.entries,
+                aggregate.fee,
+                aggregate.serialized_bytes,
+                aggregate.cycles,
+            ),
             arrival: candidate.arrival,
             hash: candidate.hash(),
         },

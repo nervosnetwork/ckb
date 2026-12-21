@@ -146,7 +146,7 @@ impl Commit<'_> {
         class: Class,
     ) -> Result<(), Error> {
         self.commit_batch(
-            EditBatch::One(OwnerEdit::new(hash, before, after)),
+            EditBatch::one(OwnerEdit::new(hash, before, after)),
             Vec::new(),
             effects,
             class,

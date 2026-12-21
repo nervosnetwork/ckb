@@ -4,6 +4,7 @@ use crate::authority::model::{Entry, Phase, Source, VerifiedScripts};
 use crate::error::Reject;
 use ckb_proposal_table::ProposalView;
 use ckb_test_chain_utils::MockStore;
+use ckb_types::core::tx_pool::get_transaction_weight;
 use ckb_types::{
     bytes::Bytes,
     core::{FeeRate, TransactionBuilder, cell::ResolvedTransaction},
@@ -41,7 +42,7 @@ pub(super) fn fixture(
         let size = transaction.data().serialized_size_in_block();
         let (fee, cycles, arrival) = metrics(index, size);
         let accepted = Accepted {
-            resolution: crate::authority::residency::accepted_resolution(
+            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
                 &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
             ),
             scripts: VerifiedScripts::Fixture(cycles),
@@ -50,7 +51,7 @@ pub(super) fn fixture(
             timestamp: index as u64,
             parents: incoming
                 .iter()
-                .map(|parent| owners[*parent].hash())
+                .map(|parent| owners[*parent].hash_bytes())
                 .collect(),
             context_sensitive: false,
             forced_status: Some(Status::Proposed),
@@ -441,7 +442,7 @@ fn overlapping_ancestor_closures_preserve_the_thousand_entry_boundary() {
         }
         let transaction = Arc::new(transaction.build());
         let accepted = Accepted {
-            resolution: crate::authority::residency::accepted_resolution(
+            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
                 &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
             ),
             scripts: VerifiedScripts::Fixture(index as u64 + 1),
@@ -452,7 +453,7 @@ fn overlapping_ancestor_closures_preserve_the_thousand_entry_boundary() {
                 .iter()
                 .rev()
                 .take(2)
-                .map(|parent| parent.hash())
+                .map(|parent| parent.hash_bytes())
                 .collect(),
             context_sensitive: false,
             forced_status: Some(Status::Proposed),
@@ -539,7 +540,7 @@ fn budget_exhaustion_keeps_a_small_child_after_its_large_parent_is_selected() {
         assert_eq!(transaction.hash(), owner.hash());
         let mut value = owner.accepted().unwrap().clone();
         value.size = transaction.data().serialized_size_in_block();
-        value.resolution = crate::authority::residency::accepted_resolution(
+        value.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
             &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
         );
         owners[index] = Entry::try_new(
@@ -813,7 +814,7 @@ fn compiled_graph_checks_limits_sources_cycles_and_arithmetic() {
         Err(Error::Fault("template graph"))
     ));
     let mut cycle = owners[..2].to_vec();
-    let child = cycle[1].hash();
+    let child = cycle[1].hash_bytes();
     change(&mut cycle, 0, |value| {
         value.parents.insert(child);
     });
@@ -854,7 +855,7 @@ fn graph_structure_errors_precede_ancestor_limits_and_amounts_in_other_branches(
     let mut owners = fixture(&[vec![], vec![0], vec![], vec![2]], |index, _| {
         (if index == 0 { u64::MAX } else { 1 }, 1, 0)
     });
-    let child = owners[3].hash();
+    let child = owners[3].hash_bytes();
     change(&mut owners, 2, |value| {
         value.parents.insert(child);
     });
@@ -1072,7 +1073,7 @@ fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
         );
         let mut value = owner.accepted().unwrap().clone();
         value.size = transaction.data().serialized_size_in_block();
-        value.resolution = crate::authority::residency::accepted_resolution(
+        value.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
             &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
         );
         *owner = Entry::try_new(

@@ -1,10 +1,9 @@
 use super::super::{
-    budget::owner_amount,
     chain::{self, ClearScope},
     ingress,
     model::{
         Accepted, Error, FullReason, Phase, Premises, RecoveryTriggers, Resolved, Source, Status,
-        VerifiedScripts,
+        VerifiedScripts, hash_key,
     },
     queue::{WorkSelection, WorkStage},
     store::Store,
@@ -419,12 +418,14 @@ fn phase_edge_charges_match_owner_dependencies() {
         ),
         (
             Phase::Accepted(Accepted {
-                resolution: crate::authority::residency::accepted_resolution(&resolved),
+                resolution: crate::authority::residency::AcceptedResolution::from_resolved(
+                    &resolved,
+                ),
                 scripts: VerifiedScripts::Fixture(1),
                 fee: Capacity::shannons(1),
                 size: owner.transaction.data().serialized_size_in_block(),
                 timestamp: 0,
-                parents: BTreeSet::from([input.tx_hash()]),
+                parents: BTreeSet::from([hash_key(&input.tx_hash())]),
                 context_sensitive: false,
                 forced_status: Some(Status::Pending),
             }),
@@ -435,7 +436,7 @@ fn phase_edge_charges_match_owner_dependencies() {
     ];
     for (phase, edges) in phases {
         let value = owner.with_phase(phase);
-        assert_eq!(owner_amount(&value).edges, edges);
+        assert_eq!(value.charge().edges, edges);
     }
 }
 

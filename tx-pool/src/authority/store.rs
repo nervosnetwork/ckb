@@ -319,6 +319,10 @@ impl Store {
         self.queues.pace_peer(peer, delay);
     }
 
+    pub(super) fn view(&self) -> u64 {
+        self.state.read().view
+    }
+
     pub(super) fn snapshot(&self) -> (u64, Arc<Snapshot>) {
         let state = self.state.read();
         (state.view, Arc::clone(&state.snapshot))
@@ -369,6 +373,7 @@ impl Store {
         self.stopped.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
     pub(super) fn point(&self, hash: &Byte32) -> (Arc<Snapshot>, Option<Arc<Entry>>) {
         let state = self.state.read();
         (

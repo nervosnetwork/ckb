@@ -57,9 +57,9 @@ fn for_each_derived_wake_key(edits: &[OwnerEdit], mut visit: impl FnMut(OutPoint
         }
         // An in-place Accepted -> Accepted update on the same transaction body
         // (for example pruning confirmed parents) changes neither inputs nor outputs.
-        if let (Some(before), Some(after)) = (&edit.before, &edit.after)
-            && before.accepted().is_some()
-            && after.accepted().is_some()
+        if edit.before_accepted().is_some()
+            && edit.after_accepted().is_some()
+            && let (Some(before), Some(after)) = (&edit.before, &edit.after)
             && Arc::ptr_eq(&before.transaction, &after.transaction)
         {
             continue;

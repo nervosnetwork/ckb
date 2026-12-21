@@ -183,11 +183,6 @@ pub(in crate::authority) fn compute_owner_amount(
     }
 }
 
-#[cfg(test)]
-pub(in crate::authority) fn owner_amount(entry: &Entry) -> Amount {
-    entry.charge()
-}
-
 /// One owner charges Accepted, Pipeline+History, or Pipeline plus its remote
 /// and peer accounts. Bounded stack routing with zero allocation.
 pub(in crate::authority) fn owner_accounts(entry: &Entry) -> [Option<(Account, Amount)>; 3] {

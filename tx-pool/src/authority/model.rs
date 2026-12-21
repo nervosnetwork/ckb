@@ -355,7 +355,7 @@ pub(super) struct Accepted {
     pub(super) fee: Capacity,
     pub(super) size: usize,
     pub(super) timestamp: u64,
-    pub(super) parents: BTreeSet<Byte32>,
+    pub(super) parents: BTreeSet<[u8; 32]>,
     pub(super) context_sensitive: bool,
     #[cfg(any(test, feature = "internal"))]
     pub(super) forced_status: Option<Status>,

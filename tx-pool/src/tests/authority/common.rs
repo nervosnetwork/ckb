@@ -607,7 +607,8 @@ pub(in crate::authority) fn parents_of(store: &Store, hash: &Byte32) -> BTreeSet
         .unwrap()
         .parents
         .iter()
-        .cloned()
+        .copied()
+        .map(Byte32::new)
         .collect()
 }
 

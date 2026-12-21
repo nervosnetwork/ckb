@@ -12,7 +12,7 @@ use crate::{
     },
     component::entry::TxEntry,
     error::BlockAssemblerError,
-    util::{FastHashSet, block_offload, fast_hash_set},
+    util::block_offload,
 };
 use ckb_error::{AnyError, prelude::thiserror};
 use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
@@ -21,8 +21,7 @@ use ckb_store::ChainStore;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
     core::{EpochExt, TransactionView},
-    packed::{Bytes as PackedBytes, ProposalShortId},
-    prelude::Entity,
+    packed::Bytes as PackedBytes,
 };
 use ckb_verification::cache::{ScriptVerificationProof, TxVerificationCache};
 use std::{
@@ -59,116 +58,47 @@ pub(crate) struct TemplateSource {
 }
 
 impl TemplateSource {
-    /// Fast path when `proposal_owners` (all `Pending`) and `packed_owners`
-    /// (all `Proposed`) are already disjoint and `calc_dao` kept all or a
-    /// subset of `packed_owners`. Allocates zero hash sets on the common path
-    /// where `calc_dao` drops nothing.
-    fn from_selected<'s>(
+    /// Build template validity sources and script proofs in one linear pass.
+    ///
+    /// `proposal_owners` (all `Pending`) and `packed_owners` (all `Proposed`)
+    /// are disjoint, and `BlockAssembler::calc_dao` guarantees `transactions`
+    /// is an order-preserving subsequence of `packed_owners`. Merging both
+    /// streams in lockstep collects only final block owners and proofs with
+    /// zero hash sets or intermediate owner vectors.
+    fn from_selected<'s, 't>(
         view: u64,
         removal_revision: u64,
         proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
         packed_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        transactions: &[TxEntry],
+        transactions: impl ExactSizeIterator<Item = &'t TxEntry>,
     ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
-        let mut selected_owners = Vec::with_capacity(transactions.len());
-        let mut proofs = Vec::with_capacity(transactions.len());
-        for owner in proposal_owners {
+        let proposal_iter = proposal_owners.into_iter();
+        let mut selected_owners = Vec::with_capacity(
+            proposal_iter
+                .size_hint()
+                .0
+                .saturating_add(transactions.len()),
+        );
+        for owner in proposal_iter {
             selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
         }
-        let packed: Vec<&'s Arc<Entry>> = packed_owners.into_iter().collect();
-        if packed.len() == transactions.len()
-            && packed.iter().zip(transactions).all(|(owner, entry)| {
-                owner.hash_bytes() == hash_key(entry.transaction().hash_ref())
-            })
-        {
-            selected_owners.reserve(packed.len());
-            for owner in packed {
-                if let Some(proof) = owner.accepted().and_then(|a| a.scripts.proof()) {
-                    proofs.push(proof);
-                }
-                selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
-            }
-            return Ok((
-                Self {
-                    view,
-                    removal_revision,
-                    selected_owners,
-                },
-                proofs,
-            ));
-        }
-        Self::from_content_filtered(
-            view,
-            removal_revision,
-            selected_owners,
-            proofs,
-            packed,
-            transactions,
-            &[],
-        )
-    }
-
-    #[cfg(test)]
-    fn from_content<'s>(
-        view: u64,
-        removal_revision: u64,
-        owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        transactions: &[TxEntry],
-        proposals: &[ProposalShortId],
-    ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
-        Self::from_content_filtered(
-            view,
-            removal_revision,
-            Vec::with_capacity(transactions.len().saturating_add(proposals.len())),
-            Vec::with_capacity(transactions.len()),
-            owners,
-            transactions,
-            proposals,
-        )
-    }
-
-    fn from_content_filtered<'s>(
-        view: u64,
-        removal_revision: u64,
-        mut selected_owners: Vec<([u8; 32], Weak<Entry>)>,
-        mut proofs: Vec<ScriptVerificationProof>,
-        owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        transactions: &[TxEntry],
-        proposals: &[ProposalShortId],
-    ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
-        let mut selected: FastHashSet<[u8; 32]> = fast_hash_set(transactions.len());
-        selected.extend(
-            transactions
-                .iter()
-                .map(|transaction| hash_key(transaction.transaction().hash_ref())),
-        );
-        let mut proposals_set: FastHashSet<[u8; ProposalShortId::TOTAL_SIZE]> =
-            fast_hash_set(proposals.len());
-        for proposal in proposals {
-            if let Some(bytes) = proposal
-                .as_slice()
-                .first_chunk::<{ ProposalShortId::TOTAL_SIZE }>()
-            {
-                proposals_set.insert(*bytes);
-            }
-        }
-        for owner in owners {
-            let key = owner.hash_bytes();
-            let transaction = selected.remove(&key);
-            let proposed = proposals_set.remove(&super::model::proposal_key(&key));
-            if transaction && let Some(proof) = owner.accepted().and_then(|a| a.scripts.proof()) {
+        let mut proofs = Vec::with_capacity(transactions.len());
+        let mut packed_iter = packed_owners.into_iter();
+        for tx in transactions {
+            let target = hash_key(tx.transaction().hash_ref());
+            let Some(owner) = packed_iter.find(|owner| owner.hash_bytes() == target) else {
+                ckb_logger::error!(
+                    "selected transaction {} is outside template candidates",
+                    tx.transaction().hash_ref()
+                );
+                return Err(Error::Fault(
+                    "selected transaction outside template candidates",
+                ));
+            };
+            if let Some(proof) = owner.accepted().and_then(|a| a.scripts.proof()) {
                 proofs.push(proof);
             }
-            if transaction || proposed {
-                selected_owners.push((key, Arc::downgrade(owner)));
-            }
-        }
-        if let Some(hash) = selected.iter().min() {
-            let hash = ckb_types::packed::Byte32::new(*hash);
-            ckb_logger::error!("selected transaction {hash} is outside template candidates");
-            return Err(Error::Fault(
-                "selected transaction outside template candidates",
-            ));
+            selected_owners.push((target, Arc::downgrade(owner)));
         }
         Ok((
             Self {
@@ -188,9 +118,9 @@ struct MandatoryParts {
 }
 
 /// Selected block payloads ready for DAO calculation and template assembly.
-struct TemplatePayload {
+struct TemplatePayload<'t> {
     mandatory: MandatoryParts,
-    selected: Vec<TxEntry>,
+    selected: &'t [TxEntry],
     optional: FittedOptionalContent,
     prune: CandidateUnclePrune,
 }
@@ -334,7 +264,9 @@ impl Driver {
             check_deadline(deadline)?;
         }
         let mut output = current.json.clone();
-        output.current_time = unix_time_as_millis().max(current.current_time).into();
+        output.current_time = unix_time_as_millis()
+            .max(u64::from(current.json.current_time))
+            .into();
         check_deadline(deadline)?;
         Ok(output)
     }
@@ -425,7 +357,7 @@ impl Driver {
             mandatory.cellbase.data(),
             &[],
             std::iter::empty(),
-            mandatory.extension.clone(),
+            mandatory.extension.as_ref(),
         );
         if fixed_size > maximum {
             return Err(BlockAssemblerError::Overflow.into());
@@ -471,7 +403,7 @@ impl Driver {
         &self,
         captured: &Captured,
         epoch: &EpochExt,
-        payload: TemplatePayload,
+        payload: TemplatePayload<'_>,
         proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
         packed_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
     ) -> Result<PreparedTemplate, BuildError> {
@@ -495,11 +427,11 @@ impl Driver {
             captured.accepted_detach_revision,
             proposal_owners,
             packed_owners,
-            &transactions,
+            transactions.iter(),
         )?;
         // Work IDs and timestamp belong to this publication attempt, not the
         // reused mandatory parts.
-        let mut template = BlockTemplate::new(
+        let template = BlockTemplate::new(
             snapshot,
             epoch,
             mandatory.cellbase,
@@ -507,15 +439,15 @@ impl Driver {
             dao,
             unix_time_as_millis(),
         )?;
-        template.extension = mandatory.extension;
-        template.transactions = transactions
-            .into_iter()
-            .map(|entry| (entry.transaction().clone(), entry.cycles))
-            .collect();
-        template.proposals = optional.proposals;
-        template.uncles = optional.uncles;
         Ok(PreparedTemplate {
-            current: Arc::new(CurrentTemplate::from_template(template, source)),
+            current: Arc::new(CurrentTemplate::build(
+                template,
+                mandatory.extension,
+                transactions.iter(),
+                &optional.proposals,
+                &optional.uncles,
+                source,
+            )),
             prune,
             proofs,
         })
@@ -582,8 +514,7 @@ impl Driver {
             // maintenance. Recheck after subscribing; an unrelated state wake
             // must neither end the wait nor renew its deadline.
             let changed = self.store.changed.notified();
-            if self.store.is_faulted() || self.store.is_stopped() || self.store.snapshot().0 != view
-            {
+            if self.store.is_faulted() || self.store.is_stopped() || self.store.view() != view {
                 return;
             }
             tokio::select! {
@@ -599,7 +530,7 @@ impl Driver {
         let mut packing = Cache::default();
         loop {
             if coalesce {
-                let view = self.store.snapshot().0;
+                let view = self.store.view();
                 let current_view = self
                     .assembler
                     .current

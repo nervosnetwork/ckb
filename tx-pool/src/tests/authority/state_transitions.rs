@@ -2,7 +2,7 @@
 //! The matrix exercises Store directly; planner sequences exercise its producers.
 use super::*;
 use crate::authority::{
-    budget::{Amount, OwnerUsage, owner_amount},
+    budget::{Amount, OwnerUsage},
     eviction::EvictionKey,
     model::{
         Accepted, Phase, Premises, RecoveryTriggers, RemoteOrigin, Source, Status, VerifiedScripts,
@@ -225,12 +225,14 @@ impl Fixture {
                 })
             }
             Shape::Pending | Shape::Gap | Shape::Proposed => Phase::Accepted(Accepted {
-                resolution: crate::authority::residency::accepted_resolution(&self.resolved),
+                resolution: crate::authority::residency::AcceptedResolution::from_resolved(
+                    &self.resolved,
+                ),
                 scripts: VerifiedScripts::Fixture(19),
                 fee: Capacity::shannons(11),
                 size: self.transaction.data().serialized_size_in_block(),
                 timestamp,
-                parents: BTreeSet::from([self.parent.hash()]),
+                parents: BTreeSet::from([hash_key(&self.parent.hash())]),
                 context_sensitive: false,
                 forced_status: Some(match shape {
                     Shape::Pending => Status::Pending,
@@ -326,7 +328,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         let proposal: [u8; ProposalShortId::TOTAL_SIZE] =
             expected.owner.proposal().as_slice().try_into().unwrap();
         proposals.insert(proposal, hash);
-        let amount = owner_amount(&expected.owner);
+        let amount = expected.owner.charge();
         if expected.shape.accepted() {
             add(&mut usage.accepted, amount);
             accepted_times.insert((expected.timestamp, hash));
@@ -585,7 +587,7 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
     let fixture = Fixture::new();
     let parent = entry(&store, fixture.parent.clone(), Source::Local);
     let parent = parent.with_phase(Phase::Accepted(Accepted {
-        resolution: crate::authority::residency::accepted_resolution(
+        resolution: crate::authority::residency::AcceptedResolution::from_resolved(
             &ResolvedTransaction::dummy_resolve(fixture.parent.clone()),
         ),
         scripts: VerifiedScripts::Fixture(1),
@@ -855,8 +857,7 @@ fn accepted_readers_deduplicates_spender_and_multiple_cell_dep_readers() {
         );
         dep_readers.push(hash_key(&reader));
     }
-    let mut out = Vec::new();
-    store.state_read().accepted_readers(&key, &mut out);
+    let out: Vec<_> = store.state_read().accepted_readers(&key).collect();
     assert_eq!(out.len(), dep_readers.len());
     assert_eq!(
         out.iter().copied().collect::<BTreeSet<_>>(),
@@ -872,14 +873,11 @@ fn accepted_readers_deduplicates_spender_and_multiple_cell_dep_readers() {
         Status::Pending,
     );
     let pure_spender_key = hash_key(&pure_spender);
-    let prefix_sentinel = [0xAA; 32];
-    let mut out = vec![prefix_sentinel];
-    store.state_read().accepted_readers(&key, &mut out);
-    assert_eq!(out[0], prefix_sentinel);
-    assert_eq!(out.len(), 1 + dep_readers.len() + 1);
+    let out: Vec<_> = store.state_read().accepted_readers(&key).collect();
+    assert_eq!(out.len(), dep_readers.len() + 1);
     let mut expected: BTreeSet<[u8; 32]> = dep_readers.iter().copied().collect();
     expected.insert(pure_spender_key);
-    assert_eq!(out[1..].iter().copied().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(out.iter().copied().collect::<BTreeSet<_>>(), expected);
 
     // 3. Remove pure_spender and add a transaction that is BOTH spender AND cell-dep reader.
     delete(&store, store.point(&pure_spender).1.unwrap()).unwrap();
@@ -895,17 +893,15 @@ fn accepted_readers_deduplicates_spender_and_multiple_cell_dep_readers() {
         Status::Pending,
     );
     let dual_key = hash_key(&dual);
-    let mut out = vec![prefix_sentinel];
-    store.state_read().accepted_readers(&key, &mut out);
-    assert_eq!(out[0], prefix_sentinel);
+    let out: Vec<_> = store.state_read().accepted_readers(&key).collect();
     assert_eq!(
         out.len(),
-        1 + dep_readers.len() + 1,
+        dep_readers.len() + 1,
         "spender that is also a cell-dep reader must appear exactly once"
     );
     let mut expected: BTreeSet<[u8; 32]> = dep_readers.iter().copied().collect();
     expected.insert(dual_key);
-    assert_eq!(out[1..].iter().copied().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(out.iter().copied().collect::<BTreeSet<_>>(), expected);
 }
 
 #[test]

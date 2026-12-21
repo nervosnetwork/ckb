@@ -4,14 +4,22 @@
 use super::{AuthorityState, OwnerEdit, ReaderSet};
 use crate::authority::{
     membership::{Aggregate, NeighborhoodTotals},
-    model::{Accepted, Entry, Error, hash_key},
+    model::{Accepted, Entry, Error},
 };
 use crate::util::{FastHashMap, FastHashSet, fast_hash_map};
-use std::{collections::hash_map::Entry as MapEntry, sync::Arc};
+use std::collections::hash_map::Entry as MapEntry;
 
-pub(super) struct DescendantsUpdate {
-    added: Vec<[u8; 32]>,
-    recompute: FastHashSet<[u8; 32]>,
+pub(super) enum DescendantsUpdate {
+    /// Simple single-owner acceptance reusing the strict live ancestors
+    /// already discovered during admission evaluation.
+    PrecomputedAdd {
+        own: Aggregate,
+        ancestors: FastHashSet<[u8; 32]>,
+    },
+    Recompute {
+        added: Vec<[u8; 32]>,
+        recompute: FastHashSet<[u8; 32]>,
+    },
 }
 
 enum SingleDescendantsResult {
@@ -38,20 +46,21 @@ impl AuthorityState {
     }
 
     /// Core DFS over accepted descendants of `roots` (excluding `excluded`) up
-    /// to `limit` nodes. Returns `Ok(false)` if the closure exceeds `limit`.
-    pub(super) fn visit_descendants(
+    /// to `limit` nodes. Returns `Ok(None)` if the closure exceeds `limit`, or
+    /// `Ok(Some(visited))` owning the deduplicated closure set directly.
+    fn collect_descendants(
         &self,
         roots: impl IntoIterator<Item = [u8; 32]>,
         excluded: Option<&FastHashSet<[u8; 32]>>,
         limit: usize,
         mut on_visit: impl FnMut([u8; 32]),
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<FastHashSet<[u8; 32]>>, Error> {
         let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
         for root in roots {
             if !excluded.is_some_and(|ex| ex.contains(&root)) && seen.insert(root) {
                 if seen.len() > limit {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 stack.push(root);
             }
@@ -63,17 +72,17 @@ impl AuthorityState {
                 for &child in children.iter() {
                     if !excluded.is_some_and(|ex| ex.contains(&child)) && seen.insert(child) {
                         if seen.len() > limit {
-                            return Ok(false);
+                            return Ok(None);
                         }
                         stack.push(child);
                     }
                 }
             }
         }
-        Ok(true)
+        Ok(Some(seen))
     }
 
-    /// Bounded descendant closure of `root`, excluding `excluded`.
+    /// Bounded descendant closure of `root`, excluding `excluded`, in DFS visit order.
     pub(in crate::authority) fn descendants_bounded(
         &self,
         root: &[u8; 32],
@@ -81,8 +90,9 @@ impl AuthorityState {
         limit: usize,
     ) -> Result<Option<Vec<[u8; 32]>>, Error> {
         let mut order = Vec::new();
-        let ok = self.visit_descendants([*root], Some(excluded), limit, |h| order.push(h))?;
-        Ok(ok.then_some(order))
+        Ok(self
+            .collect_descendants([*root], Some(excluded), limit, |h| order.push(h))?
+            .map(|_| order))
     }
 
     /// Unbounded descendant closure of `root`, excluding `excluded`.
@@ -93,6 +103,19 @@ impl AuthorityState {
     ) -> Result<FastHashSet<[u8; 32]>, Error> {
         self.descendants_of_roots([*root], excluded, usize::MAX)?
             .ok_or(Error::Fault("unbounded descendants"))
+    }
+
+    /// Return the exact live descendant closure aggregate (including `hash`
+    /// itself) for a validated accepted owner in O(1), without re-probing `owners`.
+    pub(in crate::authority) fn descendant_aggregate_for(
+        &self,
+        hash: &[u8; 32],
+        value: &Accepted,
+    ) -> Aggregate {
+        self.descendants
+            .get(hash)
+            .copied()
+            .unwrap_or_else(|| Aggregate::one(value))
     }
 
     /// Return the exact live descendant closure aggregate (including `hash`
@@ -116,6 +139,9 @@ impl AuthorityState {
         ancestors: &mut FastHashSet<[u8; 32]>,
         stack: &mut Vec<[u8; 32]>,
     ) {
+        #[cfg(test)]
+        self.strict_ancestor_walks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         ancestors.clear();
         stack.clear();
         let Some(accepted) = self.owners.get(hash).and_then(|e| e.accepted()) else {
@@ -124,7 +150,7 @@ impl AuthorityState {
         if accepted.parents.is_empty() {
             return;
         }
-        stack.extend(accepted.parents.iter().map(hash_key));
+        stack.extend(accepted.parents.iter().copied());
         while let Some(parent) = stack.pop() {
             if parent == *hash {
                 continue;
@@ -132,7 +158,7 @@ impl AuthorityState {
             if let Some(parent_accepted) = self.owners.get(&parent).and_then(|e| e.accepted())
                 && ancestors.insert(parent)
             {
-                stack.extend(parent_accepted.parents.iter().map(hash_key));
+                stack.extend(parent_accepted.parents.iter().copied());
             }
         }
     }
@@ -145,15 +171,11 @@ impl AuthorityState {
         ancestors
     }
 
-    /// Count strict accepted descendants of an accepted `root` in O(1).
-    pub(in crate::authority) fn descendant_count(&self, root: &[u8; 32]) -> Result<usize, Error> {
-        if self.owners.get(root).is_none_or(|e| e.accepted().is_none()) {
-            return Err(Error::Stale);
-        }
-        Ok(self
-            .descendants
+    /// Count strict accepted descendants of a validated accepted owner in O(1).
+    pub(in crate::authority) fn descendant_count_for(&self, root: &[u8; 32]) -> usize {
+        self.descendants
             .get(root)
-            .map_or(0, |aggregate| aggregate.count.saturating_sub(1)))
+            .map_or(0, |aggregate| aggregate.count.saturating_sub(1))
     }
 
     /// Bounded descendant closure of multiple `roots`, excluding `excluded`.
@@ -163,11 +185,7 @@ impl AuthorityState {
         excluded: Option<&FastHashSet<[u8; 32]>>,
         limit: usize,
     ) -> Result<Option<FastHashSet<[u8; 32]>>, Error> {
-        let mut out = FastHashSet::default();
-        let ok = self.visit_descendants(roots, excluded, limit, |h| {
-            out.insert(h);
-        })?;
-        Ok(ok.then_some(out))
+        self.collect_descendants(roots, excluded, limit, |_| {})
     }
 
     /// Every strict ancestor is a key in `descendants`. A current rank
@@ -188,6 +206,9 @@ impl AuthorityState {
         seen: &mut FastHashSet<[u8; 32]>,
         stack: &mut Vec<[u8; 32]>,
     ) -> Result<Aggregate, Error> {
+        #[cfg(test)]
+        self.ancestor_sum_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let own = entry.accepted().ok_or(Error::Stale)?;
         if own.parents.is_empty() {
             if limit == 0 {
@@ -208,7 +229,7 @@ impl AuthorityState {
         stack.clear();
         seen.insert(*hash);
         let mut sum = Aggregate::one(own);
-        stack.extend(own.parents.iter().map(hash_key));
+        stack.extend(own.parents.iter().copied());
         while let Some(parent) = stack.pop() {
             if parent == *hash {
                 return Err(crate::error::Reject::Invalidated(format!(
@@ -231,7 +252,7 @@ impl AuthorityState {
             sum = sum
                 .checked_add(Aggregate::one(value))
                 .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
-            stack.extend(value.parents.iter().map(hash_key));
+            stack.extend(value.parents.iter().copied());
         }
         Ok(sum)
     }
@@ -264,9 +285,10 @@ impl AuthorityState {
                 .owners
                 .get(hash)
                 .ok_or(Error::Fault("live total owner"))?;
+            let value = entry.accepted().ok_or(Error::Stale)?;
             let ancestors =
                 self.ancestor_sum_with_scratch(hash, entry, max_ancestors, &mut seen, &mut stack)?;
-            let descendants = self.descendant_aggregate(hash)?;
+            let descendants = self.descendant_aggregate_for(hash, value);
             totals.insert(
                 *hash,
                 NeighborhoodTotals {
@@ -321,9 +343,10 @@ impl AuthorityState {
     pub(super) fn prepare_descendants_update(
         &mut self,
         edit_slice: &[OwnerEdit],
+        precomputed_ancestors: Option<FastHashSet<[u8; 32]>>,
     ) -> Result<Option<DescendantsUpdate>, Error> {
         if let [edit] = edit_slice {
-            match self.prepare_single_descendants_update(edit)? {
+            match self.prepare_single_descendants_update(edit, precomputed_ancestors)? {
                 SingleDescendantsResult::Done => return Ok(None),
                 SingleDescendantsResult::Finish(update) => return Ok(Some(update)),
                 SingleDescendantsResult::FallbackBatch => {}
@@ -335,25 +358,35 @@ impl AuthorityState {
     fn prepare_single_descendants_update(
         &mut self,
         edit: &OwnerEdit,
+        precomputed_ancestors: Option<FastHashSet<[u8; 32]>>,
     ) -> Result<SingleDescendantsResult, Error> {
-        if let (Some(old), Some(new)) = (&edit.before, &edit.after)
-            && Arc::ptr_eq(old, new)
-        {
+        if edit.is_noop() {
             return Ok(SingleDescendantsResult::Done);
         }
-        match (
-            edit.before.as_deref().and_then(Entry::accepted),
-            edit.after.as_deref().and_then(Entry::accepted),
-        ) {
+        match (edit.before_accepted(), edit.after_accepted()) {
             (None, None) => Ok(SingleDescendantsResult::Done),
             (None, Some(after)) => {
                 if after.parents.is_empty() {
                     return Ok(SingleDescendantsResult::Done);
                 }
-                Ok(SingleDescendantsResult::Finish(DescendantsUpdate {
-                    added: vec![edit.hash],
-                    recompute: FastHashSet::default(),
-                }))
+                if let Some(ancestors) = precomputed_ancestors {
+                    debug_assert!(
+                        !ancestors.is_empty() && !ancestors.contains(&edit.hash),
+                        "precomputed admission ancestors must be non-empty strict ancestors"
+                    );
+                    return Ok(SingleDescendantsResult::Finish(
+                        DescendantsUpdate::PrecomputedAdd {
+                            own: Aggregate::one(after),
+                            ancestors,
+                        },
+                    ));
+                }
+                Ok(SingleDescendantsResult::Finish(
+                    DescendantsUpdate::Recompute {
+                        added: vec![edit.hash],
+                        recompute: FastHashSet::default(),
+                    },
+                ))
             }
             (Some(before), None) if !self.children.contains_key(&edit.hash) => {
                 if !before.parents.is_empty() {
@@ -389,11 +422,10 @@ impl AuthorityState {
                     if new.parents.contains(p) {
                         return false;
                     }
-                    let key = hash_key(p);
-                    if !removed_accepted.contains(&key) {
+                    if !removed_accepted.contains(p) {
                         return true;
                     }
-                    self.strict_ancestors_into(&key, &mut anc_scratch, &mut stack_scratch);
+                    self.strict_ancestors_into(p, &mut anc_scratch, &mut stack_scratch);
                     anc_scratch
                         .iter()
                         .any(|anc| !removed_accepted.contains(anc))
@@ -403,17 +435,12 @@ impl AuthorityState {
                 }
             }
         }
-        let mut recompute = FastHashSet::default();
-        if !dirty_parent_roots.is_empty() {
-            self.visit_descendants(
-                dirty_parent_roots,
-                Some(removed_accepted),
-                usize::MAX,
-                |hash| {
-                    recompute.insert(hash);
-                },
-            )?;
-        }
+        let mut recompute = if dirty_parent_roots.is_empty() {
+            FastHashSet::default()
+        } else {
+            self.descendants_of_roots(dirty_parent_roots, Some(removed_accepted), usize::MAX)?
+                .ok_or(Error::Fault("unbounded descendants"))?
+        };
         for &(hash, _, _) in &weight_changed {
             recompute.insert(hash);
         }
@@ -431,15 +458,10 @@ impl AuthorityState {
         let mut added = Vec::new();
         let mut surviving_edits = Vec::new();
         for edit in edit_slice {
-            if let (Some(old), Some(new)) = (&edit.before, &edit.after)
-                && Arc::ptr_eq(old, new)
-            {
+            if edit.is_noop() {
                 continue;
             }
-            match (
-                edit.before.as_deref().and_then(Entry::accepted),
-                edit.after.as_deref().and_then(Entry::accepted),
-            ) {
+            match (edit.before_accepted(), edit.after_accepted()) {
                 (None, None) => {}
                 (Some(_), None) => {
                     removed_accepted.insert(edit.hash);
@@ -495,7 +517,7 @@ impl AuthorityState {
         if added.is_empty() && recompute.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(DescendantsUpdate { added, recompute }))
+            Ok(Some(DescendantsUpdate::Recompute { added, recompute }))
         }
     }
 
@@ -503,19 +525,28 @@ impl AuthorityState {
         &mut self,
         update: DescendantsUpdate,
     ) -> Result<(), Error> {
-        let mut anc_scratch = FastHashSet::default();
-        let mut stack_scratch = Vec::new();
-        for hash in update.added.into_iter().chain(update.recompute) {
-            let new_acc = self
-                .owners
-                .get(&hash)
-                .and_then(|e| e.accepted())
-                .ok_or(Error::Fault("descendant new owner"))?;
-            if !new_acc.parents.is_empty() {
-                let own = Aggregate::one(new_acc);
-                self.strict_ancestors_into(&hash, &mut anc_scratch, &mut stack_scratch);
-                for &anc in &anc_scratch {
+        match update {
+            DescendantsUpdate::PrecomputedAdd { own, ancestors } => {
+                for anc in ancestors {
                     self.add_descendant(anc, own)?;
+                }
+            }
+            DescendantsUpdate::Recompute { added, recompute } => {
+                let mut anc_scratch = FastHashSet::default();
+                let mut stack_scratch = Vec::new();
+                for hash in added.into_iter().chain(recompute) {
+                    let new_acc = self
+                        .owners
+                        .get(&hash)
+                        .and_then(|e| e.accepted())
+                        .ok_or(Error::Fault("descendant new owner"))?;
+                    if !new_acc.parents.is_empty() {
+                        let own = Aggregate::one(new_acc);
+                        self.strict_ancestors_into(&hash, &mut anc_scratch, &mut stack_scratch);
+                        for &anc in &anc_scratch {
+                            self.add_descendant(anc, own)?;
+                        }
+                    }
                 }
             }
         }

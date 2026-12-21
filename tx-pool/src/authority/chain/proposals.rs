@@ -3,7 +3,7 @@
 use crate::{
     authority::{
         membership::{self, Aggregate, NeighborhoodTotals},
-        model::{Accepted, Entry, Error, Status, hash_key},
+        model::{Accepted, Entry, Error, Status},
         notice::Effect,
         state::{AuthorityState, OwnerEdit},
     },
@@ -82,7 +82,7 @@ impl<'a> SurvivingGraph<'a> {
             let Some((entry, value)) = self.owner(&hash) else {
                 continue;
             };
-            let parents = value.parents.iter().map(hash_key);
+            let parents = value.parents.iter().copied();
             let children = self
                 .state
                 .children

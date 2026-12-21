@@ -835,10 +835,16 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
             expected.insert(hash_key(victim));
             let mut removed = crate::util::FastHashSet::default();
             let candidate_ancestors = [candidate.hash_bytes()].into_iter().collect();
+            let state = store.state_read();
+            let cand_acc = candidate.accepted().unwrap();
             eviction::select_victims(
-                &store.state_read(),
-                &candidate,
-                &candidate_ancestors,
+                &state,
+                eviction::EvictionCandidate {
+                    entry: &candidate,
+                    status: cand_acc.status(&candidate.transaction, &state.snapshot),
+                    own: crate::authority::membership::Aggregate::one(cand_acc),
+                    ancestors: &candidate_ancestors,
+                },
                 &crate::util::FastHashMap::default(),
                 &crate::util::FastHashSet::default(),
                 &mut removed,

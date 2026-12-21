@@ -1,4 +1,4 @@
-use super::super::residency::{accepted_resolution, compact_fixture_resolution};
+use super::super::residency::{AcceptedResolution, compact_fixture_resolution};
 use ckb_types::{
     bytes::Bytes,
     core::{
@@ -102,7 +102,7 @@ fn accepted_residency_discards_dependency_payload_without_cloning_it() {
     });
     let shared = std::sync::Arc::clone(&resolved);
 
-    let retained = accepted_resolution(&resolved);
+    let retained = AcceptedResolution::from_resolved(&resolved);
 
     assert_eq!(
         shared.resolved_cell_deps[0]

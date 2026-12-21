@@ -86,7 +86,7 @@ pub(super) fn persistence_snapshot(
         dependencies,
         ..
     } = captured;
-    let accepted = Selection::new_with_facts(&owners, &snapshot, max_ancestors, dependencies)?
+    let accepted = Selection::new_with_facts(&owners, None, max_ancestors, dependencies)?
         .replay_transactions()?;
     let recovery = recovery_transactions(owners, &snapshot);
     Ok(PersistenceSnapshot::new(accepted, recovery))

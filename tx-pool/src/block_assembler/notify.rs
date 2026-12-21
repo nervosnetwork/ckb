@@ -22,9 +22,10 @@ impl BlockAssembler {
     }
 
     pub(crate) async fn notify(&self) {
-        let Some(template_json) = self
-            .get_current()
-            .and_then(|template| serde_json::to_string(&template).ok())
+        let current = self.current.read().clone();
+        let Some(template_json) = current
+            .as_ref()
+            .and_then(|current| serde_json::to_string(&current.json).ok())
         else {
             return;
         };

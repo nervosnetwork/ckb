@@ -10,8 +10,6 @@ mod charges;
 mod usage;
 
 pub(super) use active::{ActiveBudget, ActivePermit};
-#[cfg(test)]
-pub(super) use charges::owner_amount;
 pub(super) use charges::{
     compute_accepted_base_amount, compute_owner_amount, compute_resolved_amount,
     compute_unresolved_amount, finish_accepted_amount, owner_accounts,

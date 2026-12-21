@@ -18,6 +18,27 @@ use ckb_types::core::{Capacity, tx_pool::get_transaction_weight};
 
 type Priority = TransactionPriority<[u8; 32], AncestorRank>;
 
+pub(super) fn ancestor_rank(
+    value: &Accepted,
+    entries: usize,
+    ancestors_fee: Capacity,
+    ancestors_bytes: usize,
+    ancestors_cycles: u64,
+) -> AncestorRank {
+    let weight = get_transaction_weight(value.size, value.scripts.cycles());
+    if entries == 1 {
+        AncestorRank::from_leaf(value.fee, weight)
+    } else {
+        AncestorsScoreSortKey {
+            fee: value.fee,
+            weight,
+            ancestors_fee,
+            ancestors_weight: get_transaction_weight(ancestors_bytes, ancestors_cycles),
+        }
+        .rank()
+    }
+}
+
 pub(super) fn score(
     value: &Accepted,
     ancestors: Aggregate,
@@ -34,12 +55,12 @@ pub(super) fn score(
 
 fn priority(owner: &Entry, sum: Aggregate) -> Result<Priority, Error> {
     let value = owner.accepted().ok_or(Error::Stale)?;
-    let rank = if sum.count == 1 {
-        let weight = get_transaction_weight(value.size, value.scripts.cycles());
-        AncestorRank::from_leaf(value.fee, weight)
+    let ancestors_fee = if sum.count == 1 {
+        value.fee
     } else {
-        score(value, sum)?.rank()
+        Capacity::shannons(u64::try_from(sum.fee).map_err(|_| Error::Full("query fee".into()))?)
     };
+    let rank = ancestor_rank(value, sum.count, ancestors_fee, sum.bytes, sum.cycles);
     Ok(Priority {
         score: rank,
         arrival: owner.arrival,
@@ -54,7 +75,6 @@ const CHUNK_SPLIT: usize = CHUNK_TARGET * 2;
 /// fast path so summing trailing chunk lengths stays bounded on async workers.
 const MAX_INLINE_CHUNKS: usize = 256;
 
-#[derive(Default)]
 pub(super) struct RankedPriorities {
     generation: u64,
     longest: usize,
@@ -241,6 +261,7 @@ impl RankedPriorities {
         pending_count: usize,
     ) -> Result<Self, Error> {
         let entries: Vec<&Entry> = owners.iter().map(std::sync::Arc::as_ref).collect();
+        let status_lookup = snapshot.proposals().status_lookup(owners.len());
         let mut longest = 0usize;
         let mut pending = Vec::with_capacity(pending_count);
         let mut by_hash = fast_hash_map(pending_count);
@@ -250,7 +271,9 @@ impl RankedPriorities {
             };
             let value = owner.accepted().ok_or(Error::Stale)?;
             longest = longest.max(sum.count);
-            if value.status(&owner.transaction, snapshot) != Status::Proposed {
+            if value.status_with(|| status_lookup(owner.transaction.proposal_short_id_reader()))
+                != Status::Proposed
+            {
                 let key = priority(owner, sum)?;
                 by_hash.insert(key.hash, sum);
                 pending.push(key);

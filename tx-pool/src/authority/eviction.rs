@@ -156,6 +156,9 @@ pub(super) fn capacity_rejection(value: &Accepted) -> Reject {
 
 enum SelectedVictim {
     Leaf([u8; 32]),
+    /// An unchanged family whose live closure already satisfied both rank and
+    /// budget; members are materialized only if it wins the round.
+    UnchangedFamily([u8; 32]),
     Family(Vec<[u8; 32]>),
 }
 
@@ -163,6 +166,15 @@ enum SelectedVictim {
 enum ProtectedUpdate {
     Subtract,
     Keep,
+}
+
+/// Pre-derived metadata for the admission candidate being protected and ranked
+/// during capacity eviction.
+pub(super) struct EvictionCandidate<'a> {
+    pub(super) entry: &'a Entry,
+    pub(super) status: Status,
+    pub(super) own: Aggregate,
+    pub(super) ancestors: &'a FastHashSet<[u8; 32]>,
 }
 
 /// Stack-local planner holding virtual eviction state across rounds of one
@@ -202,26 +214,24 @@ struct EvictionPlanner<'a> {
 impl<'a> EvictionPlanner<'a> {
     fn new(
         state: &'a AuthorityState,
-        candidate: &'a Entry,
-        candidate_ancestors: &FastHashSet<[u8; 32]>,
+        candidate: EvictionCandidate<'a>,
         late_entries: &'a FastHashMap<[u8; 32], Arc<Entry>>,
         late_descendants: &'a FastHashSet<[u8; 32]>,
         removed: &'a mut FastHashSet<[u8; 32]>,
         excess: Amount,
     ) -> Result<Self, Error> {
-        let snapshot = state.snapshot.as_ref();
-        let candidate_hash = candidate.hash_bytes();
-        let candidate_accepted = candidate.accepted().ok_or(Error::Stale)?;
-        let candidate_status = candidate_accepted.status(&candidate.transaction, snapshot);
+        let candidate_hash = candidate.entry.hash_bytes();
+        let candidate_accepted = candidate.entry.accepted().ok_or(Error::Stale)?;
+        let candidate_status = candidate.status;
+        let candidate_own = candidate.own;
         let remaining = RemainingStatuses::new(state)?;
         // Replacements can only raise the minimum. Reject before building families.
         if candidate_status < remaining.minimum() {
             return Err(capacity_rejection(candidate_accepted).into());
         }
         let candidate_bound =
-            EvictionKey::new(candidate_accepted, candidate.arrival, candidate_hash)
+            EvictionKey::new(candidate_accepted, candidate.entry.arrival, candidate_hash)
                 .at_status(candidate_status);
-        let candidate_own = Aggregate::one(candidate_accepted);
         let all_pending = state.gap_count == 0 && state.proposed_count == 0;
         let seek_pending = !all_pending && candidate_status == Status::Pending;
         let first_possible = if seek_pending {
@@ -231,8 +241,8 @@ impl<'a> EvictionPlanner<'a> {
         };
         let base_touched = affected_count(removed, late_descendants);
 
-        let mut protected_totals = fast_hash_map(candidate_ancestors.len());
-        for &anc in candidate_ancestors {
+        let mut protected_totals = fast_hash_map(candidate.ancestors.len());
+        for &anc in candidate.ancestors {
             if anc != candidate_hash {
                 let total = state
                     .descendant_aggregate(&anc)?
@@ -414,19 +424,28 @@ impl<'a> EvictionPlanner<'a> {
         winner: &mut EvictionRank,
         selected: &mut Option<SelectedVictim>,
     ) -> Result<(), Error> {
-        let live_agg = self.state.descendant_aggregate(&bound.hash)?;
         let unchanged = !self.affected.contains(&bound.hash);
-        if unchanged {
+        let unchanged_rank = if unchanged {
+            let live_agg = self.state.descendant_aggregate(&bound.hash)?;
             if self.late_descendants.is_empty()
                 && self.base_touched.saturating_add(live_agg.count) > MAX_POOL_MUTATION_CANDIDATES
             {
                 self.skipped.insert(bound.hash);
                 return Ok(());
             }
-            if bound.with_descendants(live_agg) >= *winner {
+            let live_rank = bound.with_descendants(live_agg);
+            if live_rank >= *winner {
                 return Ok(());
             }
-        }
+            if self.late_descendants.is_empty() {
+                *winner = live_rank;
+                *selected = Some(SelectedVictim::UnchangedFamily(bound.hash));
+                return Ok(());
+            }
+            Some(live_rank)
+        } else {
+            None
+        };
 
         let Some(family) =
             self.state
@@ -448,14 +467,15 @@ impl<'a> EvictionPlanner<'a> {
             return Ok(());
         }
 
-        let total = if unchanged {
-            live_agg
-        } else {
-            family
-                .iter()
-                .try_fold(Aggregate::default(), |sum, hash| self.add_owner(sum, hash))?
+        let rank = match unchanged_rank {
+            Some(rank) => rank,
+            None => {
+                let total = family
+                    .iter()
+                    .try_fold(Aggregate::default(), |sum, hash| self.add_owner(sum, hash))?;
+                bound.with_descendants(total)
+            }
         };
-        let rank = bound.with_descendants(total);
         if rank < *winner {
             *winner = rank;
             *selected = Some(SelectedVictim::Family(family));
@@ -575,6 +595,17 @@ impl<'a> EvictionPlanner<'a> {
             };
             let late_changed = match victim {
                 SelectedVictim::Leaf(hash) => self.retire_member(hash)?,
+                SelectedVictim::UnchangedFamily(root) => {
+                    let family = self
+                        .state
+                        .descendants_bounded(&root, self.removed, MAX_POOL_MUTATION_CANDIDATES)?
+                        .ok_or(Error::Fault("unchanged eviction family"))?;
+                    let mut changed = false;
+                    for hash in family {
+                        changed |= self.retire_member(hash)?;
+                    }
+                    changed
+                }
                 SelectedVictim::Family(family) => {
                     let mut changed = false;
                     for hash in family {
@@ -603,8 +634,7 @@ impl<'a> EvictionPlanner<'a> {
 /// future pending scans. Only the committed batch installs that bound.
 pub(super) fn select_victims(
     state: &AuthorityState,
-    candidate: &Entry,
-    candidate_ancestors: &FastHashSet<[u8; 32]>,
+    candidate: EvictionCandidate<'_>,
     late_entries: &FastHashMap<[u8; 32], Arc<Entry>>,
     late_descendants: &FastHashSet<[u8; 32]>,
     removed: &mut FastHashSet<[u8; 32]>,
@@ -616,7 +646,6 @@ pub(super) fn select_victims(
     EvictionPlanner::new(
         state,
         candidate,
-        candidate_ancestors,
         late_entries,
         late_descendants,
         removed,

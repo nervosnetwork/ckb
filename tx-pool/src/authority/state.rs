@@ -198,6 +198,10 @@ pub(super) struct AuthorityState {
     pub(super) unproposed_ranks: RankedPriorities,
     pub(super) rank_generation: u64,
     pub(super) committed: CommittedHashes,
+    #[cfg(test)]
+    pub(super) strict_ancestor_walks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) ancestor_sum_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl AuthorityState {
@@ -235,6 +239,10 @@ impl AuthorityState {
             unproposed_ranks: RankedPriorities::invalid(),
             rank_generation: 0,
             committed: CommittedHashes::new(COMMITTED_HASH_CACHE_CAPACITY),
+            #[cfg(test)]
+            strict_ancestor_walks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            ancestor_sum_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -311,21 +319,22 @@ impl AuthorityState {
         Ok(())
     }
 
-    /// Collect all accepted input and cell-dep readers of `point` into `out` in O(k).
-    /// `ReaderSet` already deduplicates `cell_deps`, so at most the sole `spender`
-    /// can overlap with it.
-    pub(super) fn accepted_readers(&self, point: &OutPointKey, out: &mut Vec<[u8; 32]>) {
+    /// Iterate over all accepted input and cell-dep readers of `point` in O(k)
+    /// without allocating. `ReaderSet` already deduplicates `cell_deps`, so at
+    /// most the sole `spender` can overlap with it.
+    pub(super) fn accepted_readers(
+        &self,
+        point: &OutPointKey,
+    ) -> impl Iterator<Item = [u8; 32]> + '_ {
         let spender = self.spenders.get(point).copied();
-        if let Some(spender) = spender {
-            out.push(spender);
-        }
-        if let Some(deps) = self.cell_deps.get(point) {
-            for reader in deps.iter() {
-                if spender != Some(*reader) {
-                    out.push(*reader);
-                }
-            }
-        }
+        let deps = self
+            .cell_deps
+            .get(point)
+            .into_iter()
+            .flat_map(ReaderSet::iter)
+            .copied()
+            .filter(move |reader| spender != Some(*reader));
+        spender.into_iter().chain(deps)
     }
 
     pub(super) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant, now: Instant) {

@@ -207,7 +207,7 @@ fn proposal_prefix_drains_a_chain_through_the_real_proposal_window() {
             let mut accepted = owner.accepted().unwrap().clone();
             accepted
                 .parents
-                .retain(|parent| !committed.contains(parent));
+                .retain(|parent| !committed.contains(&Byte32::new(*parent)));
             *owner = owner.with_phase(Phase::Accepted(accepted));
         }
         table.insert(height, proposals);

@@ -412,7 +412,9 @@ impl RelayReceiver {
     pub(super) fn try_recv(&self) -> Option<TxVerificationResult> {
         let mut state = self.inner.state.lock();
         let result = state.pop_front();
-        crate::metrics::relay_queue(state.queue.len(), self.inner.max_items);
+        if result.is_some() {
+            crate::metrics::relay_queue(state.queue.len(), self.inner.max_items);
+        }
         result
     }
 
@@ -431,7 +433,9 @@ impl RelayReceiver {
             };
             drained.push(result);
         }
-        crate::metrics::relay_queue(state.queue.len(), self.inner.max_items);
+        if !drained.is_empty() {
+            crate::metrics::relay_queue(state.queue.len(), self.inner.max_items);
+        }
         drained
     }
 }
@@ -553,7 +557,7 @@ impl RelayDrain {
         // busy producer cannot keep rewinding the cursor to its first page.
         if cursor.is_none() && std::mem::take(&mut self.receiver.inner.state.lock().rebuild_missing)
         {
-            *cursor = Some(MissingCursor::new(store.snapshot().0));
+            *cursor = Some(MissingCursor::new(store.view()));
         }
         let Some(current) = cursor.as_mut() else {
             return RecvStep::Idle;
@@ -572,7 +576,7 @@ impl RelayDrain {
         *self.cursor.lock() = self
             .store
             .upgrade()
-            .map(|store| MissingCursor::new(store.snapshot().0));
+            .map(|store| MissingCursor::new(store.view()));
     }
 
     pub(crate) fn drain(&self, limit: usize) -> Vec<TxVerificationResult> {

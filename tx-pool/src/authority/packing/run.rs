@@ -59,6 +59,132 @@ pub(super) struct PackOutcome {
     pub(super) completeness: PackingCompleteness,
 }
 
+/// Stack-inlined resource accounting shared by independent and DAG packing runs.
+#[derive(Clone, Copy)]
+struct PackingBudget {
+    limits: TemplatePackingLimits,
+    minimum_bytes: usize,
+    max_consecutive_failures: usize,
+    selected_bytes: usize,
+    selected_cycles: u64,
+    consecutive_failures: usize,
+}
+
+impl PackingBudget {
+    #[inline]
+    fn new(
+        limits: TemplatePackingLimits,
+        minimum_bytes: usize,
+        max_consecutive_failures: usize,
+    ) -> Self {
+        Self {
+            limits,
+            minimum_bytes,
+            max_consecutive_failures,
+            selected_bytes: 0,
+            selected_cycles: 0,
+            consecutive_failures: 0,
+        }
+    }
+
+    #[inline]
+    fn remaining(&self) -> Result<TemplatePackingLimits, PackingError> {
+        Ok(TemplatePackingLimits::new(
+            self.limits
+                .serialized_bytes
+                .checked_sub(self.selected_bytes)
+                .ok_or(PackingError::Projection)?,
+            self.limits
+                .cycles
+                .checked_sub(self.selected_cycles)
+                .ok_or(PackingError::Projection)?,
+        ))
+    }
+
+    #[inline]
+    fn check_projected(&self, aggregate: PackageAggregate) -> Result<(), PackingError> {
+        // Preserve projected arithmetic rejection even for synthetic limits.
+        self.selected_bytes
+            .checked_add(aggregate.serialized_bytes)
+            .ok_or(PackingError::Arithmetic)?;
+        self.selected_cycles
+            .checked_add(aggregate.cycles)
+            .ok_or(PackingError::Arithmetic)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn try_accept_leaf(&mut self, bytes: usize, cycles: u64) -> Result<bool, PackingError> {
+        let next_bytes = self
+            .selected_bytes
+            .checked_add(bytes)
+            .ok_or(PackingError::Arithmetic)?;
+        let next_cycles = self
+            .selected_cycles
+            .checked_add(cycles)
+            .ok_or(PackingError::Arithmetic)?;
+        if next_bytes > self.limits.serialized_bytes || next_cycles > self.limits.cycles {
+            return Ok(false);
+        }
+        self.selected_bytes = next_bytes;
+        self.selected_cycles = next_cycles;
+        self.consecutive_failures = 0;
+        Ok(true)
+    }
+
+    #[inline]
+    fn record_selected(&mut self, actual: PackageAggregate) -> Result<(), PackingError> {
+        self.selected_bytes = self
+            .selected_bytes
+            .checked_add(actual.serialized_bytes)
+            .ok_or(PackingError::Arithmetic)?;
+        self.selected_cycles = self
+            .selected_cycles
+            .checked_add(actual.cycles)
+            .ok_or(PackingError::Arithmetic)?;
+        self.consecutive_failures = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn record_failure(&mut self) -> Result<bool, PackingError> {
+        self.consecutive_failures = self
+            .consecutive_failures
+            .checked_add(1)
+            .ok_or(PackingError::Arithmetic)?;
+        Ok(self.consecutive_failures > self.max_consecutive_failures)
+    }
+
+    #[inline]
+    fn is_full_for_minimum(&self) -> bool {
+        // Every remaining package contains a queued candidate's own bytes,
+        // even after selected ancestors are subtracted. Keep checked-add
+        // errors observable when synthetic limits approach integer bounds.
+        self.limits
+            .serialized_bytes
+            .saturating_sub(self.selected_bytes)
+            < self.minimum_bytes
+            && self
+                .selected_bytes
+                .checked_add(self.limits.serialized_bytes)
+                .is_some()
+            && self
+                .selected_cycles
+                .checked_add(self.limits.cycles)
+                .is_some()
+    }
+
+    #[inline]
+    fn completeness(&self, selected_count: usize, eligible_count: usize) -> PackingCompleteness {
+        PackingCompleteness::from_counts(
+            selected_count,
+            eligible_count,
+            self.selected_bytes,
+            self.selected_cycles,
+        )
+    }
+}
+
 /// Fast greedy packing for parent-free populations (`no_pool_parents == true`
 /// or DAGs with zero causal edges): skips `CausalOrder`, `states`,
 /// `live_children`, `Traversal`, `adjustments`, and `BTreeSet`.
@@ -93,50 +219,23 @@ pub(super) fn pack_independent(
     }
     let mut heap = BinaryHeap::from(heap_items);
     let mut selected = Vec::new();
-    let mut selected_bytes = 0usize;
-    let mut selected_cycles = 0u64;
-    let mut consecutive_failures = 0usize;
+    let mut budget = PackingBudget::new(limits, minimum_bytes, max_consecutive_failures);
     while let Some((_, Reverse(index))) = heap.pop() {
         let candidate = &selection.candidates[index];
-        let tx_bytes = candidate.accepted.size;
-        let tx_cycles = candidate.accepted.scripts.cycles();
-        let next_bytes = selected_bytes
-            .checked_add(tx_bytes)
-            .ok_or(PackingError::Arithmetic)?;
-        let next_cycles = selected_cycles
-            .checked_add(tx_cycles)
-            .ok_or(PackingError::Arithmetic)?;
-        if next_bytes > limits.serialized_bytes || next_cycles > limits.cycles {
-            consecutive_failures = consecutive_failures
-                .checked_add(1)
-                .ok_or(PackingError::Arithmetic)?;
-            if consecutive_failures > max_consecutive_failures {
+        if !budget.try_accept_leaf(candidate.accepted.size, candidate.accepted.scripts.cycles())? {
+            if budget.record_failure()? {
                 break;
             }
             continue;
         }
         selected.push(index);
-        selected_bytes = next_bytes;
-        selected_cycles = next_cycles;
-        consecutive_failures = 0;
-        if limits.serialized_bytes.saturating_sub(selected_bytes) < minimum_bytes
-            && selected_bytes
-                .checked_add(limits.serialized_bytes)
-                .is_some()
-            && selected_cycles.checked_add(limits.cycles).is_some()
-        {
+        if budget.is_full_for_minimum() {
             break;
         }
     }
-    let completeness = PackingCompleteness::from_counts(
-        selected.len(),
-        eligible_proposed,
-        selected_bytes,
-        selected_cycles,
-    );
     Ok(PackOutcome {
+        completeness: budget.completeness(selected.len(), eligible_proposed),
         selected,
-        completeness,
     })
 }
 
@@ -244,34 +343,15 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
     ) -> Result<PackOutcome, PackingError> {
         let eligible_count = self.order.eligible.len();
         let mut selected = Vec::with_capacity(eligible_count);
-        let mut selected_bytes = 0usize;
-        let mut selected_cycles = 0u64;
-        let mut consecutive_failures = 0usize;
+        let mut budget =
+            PackingBudget::new(self.limits, self.minimum_bytes, max_consecutive_failures);
         while let Some((index, aggregate)) = self.next_candidate()? {
-            let remaining = TemplatePackingLimits::new(
-                self.limits
-                    .serialized_bytes
-                    .checked_sub(selected_bytes)
-                    .ok_or(PackingError::Projection)?,
-                self.limits
-                    .cycles
-                    .checked_sub(selected_cycles)
-                    .ok_or(PackingError::Projection)?,
-            );
-            // Preserve projected arithmetic rejection even for synthetic limits.
-            selected_bytes
-                .checked_add(aggregate.serialized_bytes)
-                .ok_or(PackingError::Arithmetic)?;
-            selected_cycles
-                .checked_add(aggregate.cycles)
-                .ok_or(PackingError::Arithmetic)?;
+            let remaining = budget.remaining()?;
+            budget.check_projected(aggregate)?;
             let Some(actual) = self.collect_package(index, remaining)? else {
                 self.finish_candidate(index, CandidatePackingState::Failed)?;
                 self.package.clear();
-                consecutive_failures = consecutive_failures
-                    .checked_add(1)
-                    .ok_or(PackingError::Arithmetic)?;
-                if consecutive_failures > max_consecutive_failures {
+                if budget.record_failure()? {
                     break;
                 }
                 continue;
@@ -281,35 +361,15 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 self.finish_candidate(self.package[position], CandidatePackingState::Selected)?;
             }
             selected.extend_from_slice(&self.package);
-            selected_bytes = selected_bytes
-                .checked_add(actual.serialized_bytes)
-                .ok_or(PackingError::Arithmetic)?;
-            selected_cycles = selected_cycles
-                .checked_add(actual.cycles)
-                .ok_or(PackingError::Arithmetic)?;
-            consecutive_failures = 0;
-            // Every remaining package contains a queued candidate's own bytes,
-            // even after selected ancestors are subtracted. Keep checked-add
-            // errors observable when synthetic limits approach integer bounds.
-            if self.limits.serialized_bytes.saturating_sub(selected_bytes) < self.minimum_bytes
-                && selected_bytes
-                    .checked_add(self.limits.serialized_bytes)
-                    .is_some()
-                && selected_cycles.checked_add(self.limits.cycles).is_some()
-            {
+            budget.record_selected(actual)?;
+            if budget.is_full_for_minimum() {
                 break;
             }
             self.reprice_descendants()?;
         }
-        let completeness = PackingCompleteness::from_counts(
-            selected.len(),
-            eligible_count,
-            selected_bytes,
-            selected_cycles,
-        );
         Ok(PackOutcome {
+            completeness: budget.completeness(selected.len(), eligible_count),
             selected,
-            completeness,
         })
     }
 
@@ -321,6 +381,20 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         limits: TemplatePackingLimits,
     ) -> Result<Option<PackageAggregate>, PackingError> {
         self.package.clear();
+        if self.graph.parents[index].is_empty() {
+            return match self.states[index] {
+                CandidatePackingState::Selected => Ok(Some(PackageAggregate::default())),
+                CandidatePackingState::Ineligible => Ok(None),
+                _ => {
+                    let aggregate = PackageAggregate::one(&self.selection.candidates[index]);
+                    if !aggregate.fits(limits) {
+                        return Ok(None);
+                    }
+                    self.package.push(index);
+                    Ok(Some(aggregate))
+                }
+            };
+        }
         let mut pass = self.traversal.begin()?;
         pass.stack.push(index);
         let mut aggregate = PackageAggregate::default();
@@ -401,6 +475,9 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
     /// affected queue score after all package members have been counted.
     fn reprice_descendants(&mut self) -> Result<(), PackingError> {
         for &member in &self.package {
+            if self.graph.children[member].is_empty() {
+                continue;
+            }
             let delta = PackageAggregate::one(&self.selection.candidates[member]);
             let mut pass = self.traversal.begin()?;
             pass.stack.extend(&self.graph.children[member]);

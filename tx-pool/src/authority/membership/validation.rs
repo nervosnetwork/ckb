@@ -25,6 +25,7 @@ use ckb_types::{
     core::{Capacity, FeeRate, error::OutPointError, tx_pool::get_transaction_weight},
     packed::OutPoint,
 };
+use std::collections::BTreeSet;
 
 /// Input-conflict RBF victims and shared spent inputs. Only shared inputs block
 /// replacement recovery; descendants can lose a producer without sharing an input.
@@ -208,20 +209,27 @@ pub(super) fn rbf(
 }
 
 /// Validate that none of the candidate's resolved pool producers were removed
-/// as direct RBF conflicts. Input double-spends are already covered by `rbf()`,
-/// and eviction protects all `candidate_ancestors`.
-pub(super) fn validate_pool_backing(
+/// as RBF victims, and collect all surviving accepted pool parents in one pass.
+/// Independent on-chain transactions (`pool_cells.is_empty()`) skip `state.owners`.
+pub(super) fn resolve_pool_parents(
+    state: &AuthorityState,
     verified: &Verified,
     removed: &FastHashSet<[u8; 32]>,
-) -> Result<(), Error> {
-    if !removed.is_empty() {
-        for point in &verified.resolved().pool_cells {
-            if removed.contains(&hash_key(&point.tx_hash())) {
-                return Err(Reject::Resolve(OutPointError::Dead(point.clone())).into());
-            }
+) -> Result<BTreeSet<[u8; 32]>, Error> {
+    let mut parents = BTreeSet::new();
+    for point in &verified.resolved().pool_cells {
+        let producer = *OutPointKey::from_out_point(point).tx_hash();
+        if !removed.is_empty() && removed.contains(&producer) {
+            return Err(Reject::Resolve(OutPointError::Dead(point.clone())).into());
+        }
+        if state
+            .owner(&producer)
+            .is_some_and(|e| e.accepted().is_some())
+        {
+            parents.insert(producer);
         }
     }
-    Ok(())
+    Ok(parents)
 }
 
 /// Enforce CKB consensus read-before-spend (`cell_dep` / `dep_group`) admission
@@ -338,7 +346,7 @@ pub(super) fn validate_family_budget(
             root_accepted
                 .parents
                 .iter()
-                .all(|parent| removed.contains(&hash_key(parent)))
+                .all(|parent| removed.contains(parent))
         };
         if !is_surviving_root {
             continue;
