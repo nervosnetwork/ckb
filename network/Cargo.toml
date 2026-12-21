@@ -69,7 +69,7 @@ tempfile.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 num_cpus.workspace = true
-ckb-systemtime = { workspace = true, features = ["enable_faketime"] }
+ckb-systemtime = { workspace = true, features = ["simulation"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 turmoil = "=0.7.2"

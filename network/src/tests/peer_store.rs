@@ -173,212 +173,215 @@ fn test_update_status() {
     );
 }
 
+// Keep each synchronous test's clock private to its worker thread.
+fn with_peer_time(start: u64, run: impl FnOnce(&std::cell::Cell<u64>)) {
+    thread_local! {
+        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    NOW.set(start);
+    ckb_systemtime::with_simulation_clock(|| Some(NOW.get()), || NOW.with(run));
+}
+
 #[test]
 fn test_ban_peer() {
-    let _faketime_guard = ckb_systemtime::faketime();
-    _faketime_guard.set_faketime(0);
-
-    let mut peer_store: PeerStore = Default::default();
-    let addr = random_addr();
-    peer_store.add_connected_peer(addr.clone(), SessionType::Inbound);
-    peer_store.ban_addr(&addr, 10_000, "no reason".into());
-    assert!(peer_store.is_addr_banned(&addr));
-    peer_store
-        .mut_ban_list()
-        .unban_network(&multiaddr_to_ip_network(&addr).unwrap());
-    assert!(!peer_store.is_addr_banned(&addr));
-
-    let mut set = HashSet::with_capacity(CLEAR_INTERVAL_COUNTER);
-    for _ in 0..CLEAR_INTERVAL_COUNTER - 2 {
-        let addr: Multiaddr = loop {
-            let addr = std::net::Ipv4Addr::new(
-                rand::random(),
-                rand::random(),
-                rand::random(),
-                rand::random(),
-            );
-            if set.insert(addr) {
-                break Multiaddr::from(addr);
-            }
-        };
+    with_peer_time(0, |now_ms| {
+        let mut peer_store: PeerStore = Default::default();
+        let addr = random_addr();
+        peer_store.add_connected_peer(addr.clone(), SessionType::Inbound);
         peer_store.ban_addr(&addr, 10_000, "no reason".into());
-    }
+        assert!(peer_store.is_addr_banned(&addr));
+        peer_store
+            .mut_ban_list()
+            .unban_network(&multiaddr_to_ip_network(&addr).unwrap());
+        assert!(!peer_store.is_addr_banned(&addr));
 
-    _faketime_guard.set_faketime(30_000);
+        let mut set = HashSet::with_capacity(CLEAR_INTERVAL_COUNTER);
+        for _ in 0..CLEAR_INTERVAL_COUNTER - 2 {
+            let addr: Multiaddr = loop {
+                let addr = std::net::Ipv4Addr::new(
+                    rand::random(),
+                    rand::random(),
+                    rand::random(),
+                    rand::random(),
+                );
+                if set.insert(addr) {
+                    break Multiaddr::from(addr);
+                }
+            };
+            peer_store.ban_addr(&addr, 10_000, "no reason".into());
+        }
 
-    // Cleanup will be performed every 1024 inserts
-    let addr = random_addr_v6();
-    peer_store.ban_addr(&addr, 10_000, "no reason".into());
-    assert_eq!(peer_store.ban_list().count(), 1)
+        now_ms.set(30_000);
+
+        // Cleanup will be performed every 1024 inserts
+        let addr = random_addr_v6();
+        peer_store.ban_addr(&addr, 10_000, "no reason".into());
+        assert_eq!(peer_store.ban_list().count(), 1)
+    });
 }
 
 #[test]
 fn test_ban_addr_timeout_saturates_instead_of_overflowing() {
-    let _faketime_guard = ckb_systemtime::faketime();
-    _faketime_guard.set_faketime(1_000);
+    with_peer_time(1_000, |_| {
+        let mut peer_store: PeerStore = Default::default();
+        let addr = random_addr();
+        peer_store.add_connected_peer(addr.clone(), SessionType::Inbound);
+        // `now_ms + timeout_ms` would overflow u64; it must saturate, not panic.
+        peer_store.ban_addr(&addr, u64::MAX, "no reason".into());
 
-    let mut peer_store: PeerStore = Default::default();
-    let addr = random_addr();
-    peer_store.add_connected_peer(addr.clone(), SessionType::Inbound);
-    // `now_ms + timeout_ms` would overflow u64; it must saturate, not panic.
-    peer_store.ban_addr(&addr, u64::MAX, "no reason".into());
-
-    assert!(peer_store.is_addr_banned(&addr));
-    assert_eq!(
-        peer_store.ban_list().get_banned_addrs()[0].ban_until,
-        u64::MAX
-    );
+        assert!(peer_store.is_addr_banned(&addr));
+        assert_eq!(
+            peer_store.ban_list().get_banned_addrs()[0].ban_until,
+            u64::MAX
+        );
+    });
 }
 
 #[test]
 fn test_attempt_ban() {
-    let _faketime_guard = ckb_systemtime::faketime();
-    _faketime_guard.set_faketime(1);
-
-    let mut peer_store: PeerStore = Default::default();
-    let addr = random_addr();
-    peer_store
-        .add_addr(addr.clone(), Flags::COMPATIBILITY)
-        .unwrap();
-    peer_store
-        .mut_addr_manager()
-        .get_mut(&addr)
-        .unwrap()
-        .mark_connected(ckb_systemtime::unix_time_as_millis());
-
-    _faketime_guard.set_faketime(100_000);
-
-    assert_eq!(
+    with_peer_time(1, |now_ms| {
+        let mut peer_store: PeerStore = Default::default();
+        let addr = random_addr();
         peer_store
-            .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
-            .len(),
-        1
-    );
-    peer_store.ban_addr(&addr, 10_000, "no reason".into());
-    assert_eq!(
+            .add_addr(addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
         peer_store
-            .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
-            .len(),
-        0
-    );
+            .mut_addr_manager()
+            .get_mut(&addr)
+            .unwrap()
+            .mark_connected(ckb_systemtime::unix_time_as_millis());
+
+        now_ms.set(100_000);
+
+        assert_eq!(
+            peer_store
+                .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
+                .len(),
+            1
+        );
+        peer_store.ban_addr(&addr, 10_000, "no reason".into());
+        assert_eq!(
+            peer_store
+                .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
+                .len(),
+            0
+        );
+    });
 }
 
 #[test]
 fn test_fetch_addrs_to_attempt() {
-    let _faketime_guard = ckb_systemtime::faketime();
-    _faketime_guard.set_faketime(1);
+    with_peer_time(1, |now_ms| {
+        let mut peer_store: PeerStore = Default::default();
+        assert!(
+            peer_store
+                .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
+                .is_empty()
+        );
+        let addr = random_addr();
+        peer_store
+            .add_addr(addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+        peer_store
+            .mut_addr_manager()
+            .get_mut(&addr)
+            .unwrap()
+            .mark_connected(ckb_systemtime::unix_time_as_millis());
+        now_ms.set(100_000);
 
-    let mut peer_store: PeerStore = Default::default();
-    assert!(
-        peer_store
-            .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
-            .is_empty()
-    );
-    let addr = random_addr();
-    peer_store
-        .add_addr(addr.clone(), Flags::COMPATIBILITY)
-        .unwrap();
-    peer_store
-        .mut_addr_manager()
-        .get_mut(&addr)
-        .unwrap()
-        .mark_connected(ckb_systemtime::unix_time_as_millis());
-    _faketime_guard.set_faketime(100_000);
-
-    assert_eq!(
-        peer_store
-            .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
-            .len(),
-        1
-    );
-    peer_store.add_connected_peer(addr, SessionType::Outbound);
-    assert!(
-        peer_store
-            .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
-            .is_empty()
-    );
+        assert_eq!(
+            peer_store
+                .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
+                .len(),
+            1
+        );
+        peer_store.add_connected_peer(addr, SessionType::Outbound);
+        assert!(
+            peer_store
+                .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
+                .is_empty()
+        );
+    });
 }
 
 #[test]
 fn test_fetch_addrs_to_attempt_or_feeler() {
-    let _faketime_guard = ckb_systemtime::faketime();
-    _faketime_guard.set_faketime(1);
+    with_peer_time(1, |now_ms| {
+        let mut peer_store: PeerStore = Default::default();
+        let addr = random_addr();
+        peer_store.add_outbound_addr(addr, Flags::COMPATIBILITY);
 
-    let mut peer_store: PeerStore = Default::default();
-    let addr = random_addr();
-    peer_store.add_outbound_addr(addr, Flags::COMPATIBILITY);
+        now_ms.set(100_000);
 
-    _faketime_guard.set_faketime(100_000);
+        assert_eq!(
+            peer_store
+                .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
+                .len(),
+            1
+        );
+        assert!(peer_store.fetch_addrs_to_feeler(2, |_| true).is_empty());
 
-    assert_eq!(
-        peer_store
-            .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
-            .len(),
-        1
-    );
-    assert!(peer_store.fetch_addrs_to_feeler(2, |_| true).is_empty());
+        now_ms.set(100_000 + ADDR_TRY_TIMEOUT_MS + 1);
 
-    _faketime_guard.set_faketime(100_000 + ADDR_TRY_TIMEOUT_MS + 1);
-
-    assert!(
-        peer_store
-            .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
-            .is_empty()
-    );
-    assert_eq!(peer_store.fetch_addrs_to_feeler(2, |_| true).len(), 1);
+        assert!(
+            peer_store
+                .fetch_addrs_to_attempt(2, Flags::COMPATIBILITY, |_| true)
+                .is_empty()
+        );
+        assert_eq!(peer_store.fetch_addrs_to_feeler(2, |_| true).len(), 1);
+    });
 }
 
 #[test]
 fn test_fetch_addrs_to_attempt_in_last_minutes() {
-    let _faketime_guard = ckb_systemtime::faketime();
-    _faketime_guard.set_faketime(100_000);
+    with_peer_time(100_000, |now_ms| {
+        let mut peer_store: PeerStore = Default::default();
+        let addr = random_addr();
+        peer_store
+            .add_addr(addr.clone(), Flags::COMPATIBILITY)
+            .unwrap();
+        let now = ckb_systemtime::unix_time_as_millis();
 
-    let mut peer_store: PeerStore = Default::default();
-    let addr = random_addr();
-    peer_store
-        .add_addr(addr.clone(), Flags::COMPATIBILITY)
-        .unwrap();
-    let now = ckb_systemtime::unix_time_as_millis();
+        if let Some(paddr) = peer_store.mut_addr_manager().get_mut(&addr) {
+            paddr.mark_tried(now);
+        }
+        assert!(
+            peer_store
+                .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
+                .is_empty()
+        );
+        // after 60 seconds
+        if let Some(paddr) = peer_store.mut_addr_manager().get_mut(&addr) {
+            paddr.mark_tried(now - 60_001);
+        }
+        assert!(
+            peer_store
+                .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
+                .is_empty()
+        );
+        peer_store
+            .mut_addr_manager()
+            .get_mut(&addr)
+            .unwrap()
+            .mark_connected(now);
+        now_ms.set(200_000);
 
-    if let Some(paddr) = peer_store.mut_addr_manager().get_mut(&addr) {
-        paddr.mark_tried(now);
-    }
-    assert!(
-        peer_store
-            .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
-            .is_empty()
-    );
-    // after 60 seconds
-    if let Some(paddr) = peer_store.mut_addr_manager().get_mut(&addr) {
-        paddr.mark_tried(now - 60_001);
-    }
-    assert!(
-        peer_store
-            .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
-            .is_empty()
-    );
-    peer_store
-        .mut_addr_manager()
-        .get_mut(&addr)
-        .unwrap()
-        .mark_connected(now);
-    _faketime_guard.set_faketime(200_000);
-
-    assert_eq!(
-        peer_store
-            .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
-            .len(),
-        1
-    );
-    if let Some(paddr) = peer_store.mut_addr_manager().get_mut(&addr) {
-        paddr.mark_tried(now);
-    }
-    assert_eq!(
-        peer_store
-            .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
-            .len(),
-        1
-    );
+        assert_eq!(
+            peer_store
+                .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
+                .len(),
+            1
+        );
+        if let Some(paddr) = peer_store.mut_addr_manager().get_mut(&addr) {
+            paddr.mark_tried(now);
+        }
+        assert_eq!(
+            peer_store
+                .fetch_addrs_to_attempt(1, Flags::COMPATIBILITY, |_| true)
+                .len(),
+            1
+        );
+    });
 }
 
 #[test]
