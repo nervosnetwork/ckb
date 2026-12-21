@@ -81,7 +81,7 @@ fn repeated_materialization_shares_one_precharged_detached_cell() {
     let mut provider = Provider {
         store: &store,
         snapshot: &snapshot,
-        prefetched: HashMap::new(),
+        prefetched: OutPointMap::default(),
         observed: RefCell::new(Observed::default()),
         max_bytes: 100_000,
         max_edges: 4,
@@ -404,7 +404,7 @@ fn materialization_keeps_current_spender_in_original_reads() {
     let provider = Provider {
         store: &store,
         snapshot: &snapshot,
-        prefetched: HashMap::new(),
+        prefetched: OutPointMap::default(),
         observed: RefCell::new(Observed::default()),
         max_bytes: 100_000,
         max_edges: 4,
@@ -443,7 +443,7 @@ fn successful_system_cache_resolution_checks_its_added_observations() {
     let cached = SYSTEM_CELL.get_or_init(|| {
         let point = OutPoint::new(tx(1905).hash(), 0);
         let dep = CellDep::new_builder().out_point(point.clone()).build();
-        HashMap::from([(
+        std::collections::HashMap::from([(
             dep,
             ResolvedDep::Cell(CellMeta {
                 out_point: point,

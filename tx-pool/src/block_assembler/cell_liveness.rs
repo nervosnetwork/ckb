@@ -1,16 +1,14 @@
 //! Per-tip memoization of chain-cell liveness for block-template building;
 //! see [`CellLivenessMemo`].
 
+use crate::util::{OutPointBuildHasher, OutPointKey};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::cell::{CellChecker, TransactionsChecker},
     packed::{Byte32, OutPoint},
 };
-use ckb_util::Mutex;
 use lru::LruCache;
-use std::collections::hash_map::RandomState;
-
-use crate::util::compact_packed;
+use std::cell::RefCell;
 
 /// Default block-byte budget (1 MiB) for standalone `CellLivenessMemo::default()`.
 const DEFAULT_MEMO_BLOCK_BYTES: usize = 1 << 20;
@@ -31,14 +29,15 @@ pub(crate) struct CellLivenessMemo {
     tip_hash: Option<Byte32>,
     /// The entry cap follows the block byte limit. Refreshing hits and evicting
     /// one least-recently-used key preserves hot lookups through bounded churn.
-    /// Keys have compact backing; values include cached unknown results.
-    inner: LruCache<OutPoint, Option<bool>, RandomState>,
+    /// Inline 36-byte keys own no transaction buffer; values include cached
+    /// unknown results.
+    inner: LruCache<OutPointKey, Option<bool>, OutPointBuildHasher>,
 }
 
 impl CellLivenessMemo {
     pub(crate) fn for_block_bytes(max_block_bytes: usize) -> Self {
         // Set the bound without eagerly reserving a maximum-sized hash table.
-        let mut inner = LruCache::with_hasher(0, RandomState::new());
+        let mut inner = LruCache::with_hasher(0, OutPointBuildHasher::default());
         inner.resize(max_block_bytes.div_ceil(OutPoint::TOTAL_SIZE).max(1));
         Self {
             tip_hash: None,
@@ -46,22 +45,36 @@ impl CellLivenessMemo {
         }
     }
 
-    pub(crate) fn get_or_load(
-        &mut self,
-        snapshot: &Snapshot,
-        out_point: &OutPoint,
-    ) -> Option<bool> {
+    pub(crate) fn prepare_tip(&mut self, snapshot: &Snapshot) {
         let tip_hash = snapshot.tip_hash();
         if self.tip_hash.as_ref() != Some(&tip_hash) {
             self.tip_hash = Some(tip_hash);
             self.inner.clear();
         }
-        if let Some(&live) = self.inner.get(out_point) {
+    }
+
+    pub(crate) fn get_or_load_for_current_tip(
+        &mut self,
+        snapshot: &Snapshot,
+        out_point: &OutPoint,
+    ) -> Option<bool> {
+        let key = OutPointKey::from_out_point(out_point);
+        if let Some(&live) = self.inner.get(&key) {
             return live;
         }
         let live = snapshot.is_live(out_point);
-        self.inner.put(compact_packed(out_point), live);
+        self.inner.put(key, live);
         live
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_or_load(
+        &mut self,
+        snapshot: &Snapshot,
+        out_point: &OutPoint,
+    ) -> Option<bool> {
+        self.prepare_tip(snapshot);
+        self.get_or_load_for_current_tip(snapshot, out_point)
     }
 }
 
@@ -74,22 +87,24 @@ impl Default for CellLivenessMemo {
 }
 
 /// Cell checker that memoizes the chain-snapshot fallback per tip while
-/// evaluating the in-block overlay fresh on every call.
-pub(crate) struct MemoizedChecker<'a> {
+/// evaluating the in-block overlay fresh on every call. Callers acquire the
+/// memo lock and call [`CellLivenessMemo::prepare_tip`] once per template build.
+pub(crate) struct MemoizedChecker<'a, 'b> {
     pub(crate) transactions_checker: &'a TransactionsChecker,
     pub(crate) snapshot: &'a Snapshot,
-    pub(crate) memo: &'a Mutex<CellLivenessMemo>,
+    pub(crate) memo: &'a RefCell<&'b mut CellLivenessMemo>,
 }
 
-impl CellChecker for MemoizedChecker<'_> {
+impl CellChecker for MemoizedChecker<'_, '_> {
     fn is_live(&self, out_point: &OutPoint) -> Option<bool> {
         // Overlay first, matching `OverlayCellChecker` semantics: in-block
         // producers/consumers change on every update and are never memoized.
         if let Some(live) = self.transactions_checker.is_live(out_point) {
             return Some(live);
         }
-        let mut memo = self.memo.lock();
-        memo.get_or_load(self.snapshot, out_point)
+        self.memo
+            .borrow_mut()
+            .get_or_load_for_current_tip(self.snapshot, out_point)
     }
 }
 

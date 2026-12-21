@@ -108,20 +108,44 @@ pub(in crate::authority) enum PackedOwners<'a> {
     Upgraded(Vec<Arc<model::Entry>>),
 }
 
-impl<'a> PackedOwners<'a> {
-    pub(in crate::authority) fn iter(
-        &'a self,
-    ) -> Box<dyn Iterator<Item = &'a Arc<model::Entry>> + 'a> {
+pub(in crate::authority) enum PackedOwnersIter<'a> {
+    Borrowed {
+        candidates: &'a [Candidate<'a>],
+        indices: std::slice::Iter<'a, usize>,
+    },
+    Upgraded(std::slice::Iter<'a, Arc<model::Entry>>),
+}
+
+impl<'a> Iterator for PackedOwnersIter<'a> {
+    type Item = &'a Arc<model::Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Borrowed {
                 candidates,
                 indices,
-            } => Box::new(
-                indices
-                    .iter()
-                    .filter_map(|&idx| candidates.get(idx).map(Candidate::owner)),
-            ),
-            Self::Upgraded(owners) => Box::new(owners.iter()),
+            } => loop {
+                let idx = *indices.next()?;
+                if let Some(candidate) = candidates.get(idx) {
+                    return Some(candidate.owner());
+                }
+            },
+            Self::Upgraded(iter) => iter.next(),
+        }
+    }
+}
+
+impl<'a> PackedOwners<'a> {
+    pub(in crate::authority) fn iter(&'a self) -> PackedOwnersIter<'a> {
+        match self {
+            Self::Borrowed {
+                candidates,
+                indices,
+            } => PackedOwnersIter::Borrowed {
+                candidates,
+                indices: indices.iter(),
+            },
+            Self::Upgraded(owners) => PackedOwnersIter::Upgraded(owners.iter()),
         }
     }
 }

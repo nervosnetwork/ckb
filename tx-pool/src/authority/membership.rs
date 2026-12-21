@@ -36,8 +36,8 @@ use ckb_verification::transaction_depends_on_time;
 use graph::{accepted, causal_cycle, overflow, state_ancestors, walk_ancestor_keys};
 use std::{collections::BTreeSet, sync::Arc};
 use validation::{
-    RbfConflicts, enforce_post_verify_min_fee_rate, rbf, validate_backing, validate_family_budget,
-    validate_order, validate_read_before_spend_backing,
+    RbfConflicts, enforce_post_verify_min_fee_rate, rbf, validate_family_budget, validate_order,
+    validate_pool_backing, validate_read_before_spend_backing,
 };
 
 fn component_limit() -> Error {
@@ -257,8 +257,6 @@ fn link_late_readers(
         updated.parents.insert(candidate_hash_b32.clone());
         late_entries.insert(*hash, old.try_with_phase(Phase::Accepted(updated))?);
     }
-    let mut ordered_late: Vec<[u8; 32]> = late.descendants.iter().copied().collect();
-    ordered_late.sort_unstable();
     let projected = |current: &[u8; 32]| {
         if *current == candidate_hash {
             return accepted(admitted);
@@ -269,7 +267,17 @@ fn link_late_readers(
             .ok_or(Error::Stale)?;
         accepted(owner)
     };
-    for hash in ordered_late {
+    // Every non-leaf in `late.descendants` has its ancestor closure strictly
+    // contained in at least one leaf's closure, so validating only leaves is
+    // both necessary and sufficient (avoiding O(k^2) walks).
+    for &hash in &late.descendants {
+        let has_late_child = state
+            .children
+            .get(&hash)
+            .is_some_and(|children| children.iter().any(|c| late.descendants.contains(c)));
+        if has_late_child {
+            continue;
+        }
         let family = walk_ancestor_keys([hash], Some(removed), max_ancestors, |key| {
             Ok(&projected(key)?.parents)
         })?;
@@ -321,7 +329,7 @@ fn evaluate_admission(
     let candidate_hash = input.candidate.hash_bytes();
     let conflicts = rbf(state, input.candidate, input.verified, input.config)?;
     let mut removed = conflicts.victims.clone();
-    validate_backing(state, input.verified, &removed)?;
+    validate_pool_backing(input.verified, &removed)?;
 
     let (parents, parent_keys) = collect_pool_parents(state, input.verified, &removed);
     let candidate_ancestors = if parent_keys.is_empty() {
@@ -340,11 +348,9 @@ fn evaluate_admission(
     let late = collect_late_descendants(state, input.candidate, &candidate_ancestors, &removed)?;
     validate_read_before_spend_backing(
         state,
-        candidate_hash,
         input.verified,
         &candidate_ancestors,
         &late.descendants,
-        &removed,
     )?;
     if parents.len() > 1 && state.spent_deps_count != 0 {
         validate_order(&candidate_ancestors, |hash| {
@@ -389,7 +395,6 @@ fn evaluate_admission(
             &mut removed,
             excess,
         )?;
-        validate_backing(state, input.verified, &removed)?;
     }
     validate_family_budget(state, &candidate_ancestors, &late.descendants, &removed)?;
 
@@ -413,6 +418,7 @@ fn sum_owners<'a>(
         sum.checked_add(Aggregate::one(accepted(
             state.owner(hash).ok_or(Error::Stale)?,
         )?))
+        .ok_or_else(overflow)
     })
 }
 
@@ -544,6 +550,20 @@ fn retain_replacement_history(
     if victims.is_empty() {
         return Ok(());
     }
+    // Pure capacity evictions never retire existing history, so skip building
+    // victim history entries under `state.write()` whenever item slots are full.
+    if prepared.conflicts.victims.is_empty()
+        && !state.usage.history_fits(
+            Amount {
+                items: victims.len(),
+                ..Amount::default()
+            },
+            candidate.before.as_deref(),
+            limits,
+        )
+    {
+        return Ok(());
+    }
     let mut added = Amount::default();
     let mut records = Vec::with_capacity(victims.len());
     for edit in victims.iter() {
@@ -671,6 +691,12 @@ fn plan_admission_transition(
     let compact_hash = input.compact_hash.take();
     let config = input.config;
     let admission = input.admission;
+    #[cfg(any(test, feature = "internal"))]
+    if admission == Admission::Plug && before.is_some() {
+        return Ok(PlannedAdmission::Rejected(Reject::Full(
+            "internal insertion would displace an owner".into(),
+        )));
+    }
     let prepared = match evaluate_admission(state, limits, input) {
         Ok(prepared) => prepared,
         Err(Error::Rejected(reject)) => return Ok(PlannedAdmission::Rejected(reject)),
@@ -678,7 +704,7 @@ fn plan_admission_transition(
     };
 
     #[cfg(any(test, feature = "internal"))]
-    if admission == Admission::Plug && (before.is_some() || !prepared.removed.is_empty()) {
+    if admission == Admission::Plug && !prepared.removed.is_empty() {
         return Ok(PlannedAdmission::Rejected(Reject::Full(
             "internal insertion would displace an owner".into(),
         )));

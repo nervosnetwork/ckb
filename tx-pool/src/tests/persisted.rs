@@ -29,10 +29,10 @@ fn persistence_v2_roundtrip_preserves_partitions_and_recovery_order() {
     let recovery_second = transaction(2);
     write_snapshot(
         &base,
-        PersistenceSnapshot {
-            accepted: vec![accepted.clone()],
-            recovery: vec![recovery_first.clone(), recovery_second.clone()],
-        },
+        PersistenceSnapshot::new(
+            vec![accepted.clone()],
+            vec![recovery_first.clone(), recovery_second.clone()],
+        ),
     )
     .expect("v2 snapshot writes atomically");
 
@@ -173,10 +173,10 @@ fn accepted_partition_wins_a_defensive_recovery_duplicate() {
     assert_eq!(accepted.hash(), other_witness.hash());
     assert_ne!(accepted.witness_hash(), other_witness.witness_hash());
     let recovery_only = transaction(6);
-    let transactions = PersistenceSnapshot {
-        accepted: vec![accepted.clone()],
-        recovery: vec![other_witness, recovery_only.clone()],
-    }
+    let transactions = PersistenceSnapshot::new(
+        vec![accepted.clone()],
+        vec![other_witness, recovery_only.clone()],
+    )
     .prepare_replay()
     .expect("replay input is prepared");
 
@@ -216,14 +216,11 @@ fn persistence_orders_legacy_and_recovery_bodies_without_reordering_accepted() {
         );
     }
     for snapshot in [
-        PersistenceSnapshot {
-            accepted: vec![parent.clone(), child.clone(), independent.clone()],
-            recovery: Vec::new(),
-        },
-        PersistenceSnapshot {
-            accepted: Vec::new(),
-            recovery: vec![child.clone(), parent.clone(), independent],
-        },
+        PersistenceSnapshot::new(
+            vec![parent.clone(), child.clone(), independent.clone()],
+            Vec::new(),
+        ),
+        PersistenceSnapshot::new(Vec::new(), vec![child.clone(), parent.clone(), independent]),
     ] {
         write_snapshot(&base, snapshot).unwrap();
         let prepared = load_persistence_snapshot(&config(&base))
@@ -294,14 +291,7 @@ fn persistence_replay_orders_dep_group_members_for_all_v1_and_v2_permutations() 
     for perm in permutations {
         let items: Vec<_> = perm.into_iter().cloned().collect();
         // v2 recovery partition
-        write_snapshot(
-            &base,
-            PersistenceSnapshot {
-                accepted: Vec::new(),
-                recovery: items.clone(),
-            },
-        )
-        .unwrap();
+        write_snapshot(&base, PersistenceSnapshot::new(Vec::new(), items.clone())).unwrap();
         let ordered_v2: Vec<_> = load_persistence_snapshot(&config(&base))
             .and_then(PersistenceSnapshot::prepare_replay)
             .unwrap()
@@ -373,17 +363,14 @@ fn persistence_replay_orders_dep_group_members_for_all_v1_and_v2_permutations() 
         vec![reader_r.clone(), reader_r2.clone(), member_m.clone()],
         vec![member_m.clone(), reader_r.clone(), reader_r2],
     ] {
-        let ordered: Vec<_> = PersistenceSnapshot {
-            accepted: Vec::new(),
-            recovery,
-        }
-        .prepare_replay_with_cell_data(|point| {
-            (*point == confirmed_group_point).then(|| group_data.clone())
-        })
-        .unwrap()
-        .into_iter()
-        .map(|tx| tx.hash())
-        .collect();
+        let ordered: Vec<_> = PersistenceSnapshot::new(Vec::new(), recovery)
+            .prepare_replay_with_cell_data(|point| {
+                (*point == confirmed_group_point).then(|| group_data.clone())
+            })
+            .unwrap()
+            .into_iter()
+            .map(|tx| tx.hash())
+            .collect();
         assert_eq!(ordered[0], member_m.hash());
         assert_eq!(ordered.len(), 3);
     }
@@ -413,16 +400,16 @@ fn persistence_replay_orders_dep_group_members_for_all_v1_and_v2_permutations() 
                 .build(),
         )
         .build();
-    let prepared: Vec<_> = PersistenceSnapshot {
-        accepted: vec![group_g.clone()],
-        recovery: vec![
+    let prepared: Vec<_> = PersistenceSnapshot::new(
+        vec![group_g.clone()],
+        vec![
             group_g.clone(),
             bad_reader,
             corrupt_group,
             reader_r,
             member_m,
         ],
-    }
+    )
     .prepare_replay()
     .unwrap()
     .into_iter()

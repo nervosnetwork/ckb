@@ -453,6 +453,12 @@ pub(crate) struct RelayDrain {
 const REBUILD_PAGES_PER_RECEIVE: usize = 4;
 const REBUILD_PAGE_SIZE: usize = 64;
 
+enum RecvStep {
+    Item(TxVerificationResult),
+    Incomplete,
+    Idle,
+}
+
 impl RelayDrain {
     pub(super) fn new(receiver: RelayReceiver, store: &Arc<Store>) -> Self {
         Self {
@@ -466,33 +472,65 @@ impl RelayDrain {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        // A reset can cover the whole relay LRU. Do not pin a pool read
-        // guard across the scan or call the relayer under a pool lock.
-        hashes.retain(|hash| {
+        // A reset can cover the whole relay LRU. Check in bounded chunks so we
+        // neither pin a pool read guard across the full scan nor re-lock per hash.
+        let mut write = 0usize;
+        let mut read = 0usize;
+        while read < hashes.len() {
+            let end = read.saturating_add(REBUILD_PAGE_SIZE).min(hashes.len());
             let Ok(state) = store.open_state_read() else {
-                return true;
+                break;
             };
-            state
-                .owner(&hash_key(hash))
-                .is_none_or(|entry| entry.accepted().is_none())
-        });
+            for idx in read..end {
+                let Some(hash) = hashes.get(idx) else {
+                    break;
+                };
+                if state
+                    .owner(&hash_key(hash))
+                    .is_none_or(|entry| entry.accepted().is_none())
+                {
+                    if write != idx {
+                        hashes.swap(write, idx);
+                    }
+                    write = write.saturating_add(1);
+                }
+            }
+            read = end;
+        }
+        // If the generation faulted mid-scan, conservatively keep the remaining suffix.
+        while read < hashes.len() {
+            if write != read {
+                hashes.swap(write, read);
+            }
+            write = write.saturating_add(1);
+            read = read.saturating_add(1);
+        }
+        hashes.truncate(write);
     }
 
     pub(crate) fn try_recv(&self) -> Option<TxVerificationResult> {
-        // Bound reconstruction work even when a page contains no remote waiter.
-        (0..REBUILD_PAGES_PER_RECEIVE).find_map(|_| self.try_recv_page())
+        // Bound reconstruction work even when a page contains no remote waiter,
+        // stopping immediately once neither mailbox nor rebuild cursor has work.
+        for _ in 0..REBUILD_PAGES_PER_RECEIVE {
+            match self.try_recv_page() {
+                RecvStep::Item(result) => return Some(result),
+                RecvStep::Incomplete => continue,
+                RecvStep::Idle => return None,
+            }
+        }
+        None
     }
 
-    fn try_recv_page(&self) -> Option<TxVerificationResult> {
+    fn try_recv_page(&self) -> RecvStep {
         if let Some(result) = self.receiver.try_recv() {
             if matches!(result, TxVerificationResult::GenerationReset) {
                 self.reset_cursor();
             }
-            return Some(result);
+            return RecvStep::Item(result);
         }
         let Some(store) = self.store.upgrade() else {
             *self.cursor.lock() = None;
-            return None;
+            return RecvStep::Idle;
         };
         let mut cursor = self.cursor.lock();
         // Finish the current pass before consuming another request so a
@@ -501,13 +539,15 @@ impl RelayDrain {
         {
             *cursor = Some(MissingCursor::new(store.snapshot().0));
         }
-        let current = cursor.as_mut()?;
+        let Some(current) = cursor.as_mut() else {
+            return RecvStep::Idle;
+        };
         match next_missing(&store, current, REBUILD_PAGE_SIZE) {
-            MissingPage::Waiter(result) => Some(result),
-            MissingPage::Incomplete => None,
+            MissingPage::Waiter(result) => RecvStep::Item(result),
+            MissingPage::Incomplete => RecvStep::Incomplete,
             MissingPage::Exhausted => {
                 *cursor = None;
-                None
+                RecvStep::Idle
             }
         }
     }
@@ -539,8 +579,10 @@ impl RelayDrain {
             if drained.try_reserve(1).is_err() {
                 break;
             }
-            if let Some(result) = self.try_recv_page() {
-                drained.push(result);
+            match self.try_recv_page() {
+                RecvStep::Item(result) => drained.push(result),
+                RecvStep::Incomplete => continue,
+                RecvStep::Idle => break,
             }
         }
         drained

@@ -31,6 +31,27 @@ pub(crate) struct PersistenceSnapshot {
     /// Preserve that order: raw bodies cannot reconstruct expanded cell-dep constraints.
     pub(crate) accepted: Vec<TransactionView>,
     pub(crate) recovery: Vec<TransactionView>,
+    /// Legacy v1 files store one unordered transaction vector in `accepted`,
+    /// which still requires dependency sorting (including `DepGroup` expansion).
+    is_legacy_v1: bool,
+}
+
+impl PersistenceSnapshot {
+    pub(crate) fn new(accepted: Vec<TransactionView>, recovery: Vec<TransactionView>) -> Self {
+        Self {
+            accepted,
+            recovery,
+            is_legacy_v1: false,
+        }
+    }
+
+    fn from_legacy_v1(accepted: Vec<TransactionView>) -> Self {
+        Self {
+            accepted,
+            recovery: Vec::new(),
+            is_legacy_v1: true,
+        }
+    }
 }
 
 /// Accepted-first replay input whose recovery partition has been ordered and
@@ -74,6 +95,16 @@ impl PersistenceSnapshot {
         mut self,
         external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
     ) -> Result<PreparedReplay, AnyError> {
+        if self.is_legacy_v1 {
+            crate::dependency_sort::sort_by_dependencies_with_cell_data(
+                &mut self.accepted,
+                |tx| tx,
+                &external_cell_data,
+            )?;
+        }
+        if self.recovery.is_empty() {
+            return Ok(PreparedReplay(self.accepted));
+        }
         let mut seen = self
             .accepted
             .iter()
@@ -81,49 +112,37 @@ impl PersistenceSnapshot {
             .collect::<HashSet<_>>();
         self.recovery.retain(|tx| seen.insert(tx.hash()));
 
-        let dep_group_type = DepType::DepGroup.into();
-        // Legacy v1 files load into `accepted`; re-sorting when any accepted
-        // entry uses a DepGroup is an identity no-op for already-ordered v2
-        // accepted partitions while fixing confirmed-group member edges for v1.
-        if self.accepted.iter().any(|tx| {
-            tx.cell_deps_iter()
-                .any(|dep| dep.dep_type() == dep_group_type)
-        }) {
+        if self.recovery.len() > 1 {
+            let dep_group_type = DepType::DepGroup.into();
+            let has_dep_group = self.recovery.iter().any(|tx| {
+                tx.cell_deps_iter()
+                    .any(|dep| dep.dep_type() == dep_group_type)
+            });
+            let accepted_producers: HashMap<Byte32, usize> = if has_dep_group {
+                self.accepted
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tx)| !tx.outputs().is_empty())
+                    .map(|(idx, tx)| (tx.hash(), idx))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let accepted = &self.accepted;
             crate::dependency_sort::sort_by_dependencies_with_cell_data(
-                &mut self.accepted,
+                &mut self.recovery,
                 |tx| tx,
-                &external_cell_data,
+                |point| {
+                    let output: u32 = point.index().unpack();
+                    accepted_producers
+                        .get(&point.tx_hash())
+                        .and_then(|&idx| accepted.get(idx))
+                        .and_then(|tx| tx.outputs_data().get(output as usize))
+                        .map(|bytes| bytes.raw_data())
+                        .or_else(|| external_cell_data(point))
+                },
             )?;
         }
-
-        let has_dep_group = self.recovery.iter().any(|tx| {
-            tx.cell_deps_iter()
-                .any(|dep| dep.dep_type() == dep_group_type)
-        });
-        let accepted_producers: HashMap<Byte32, usize> = if has_dep_group {
-            self.accepted
-                .iter()
-                .enumerate()
-                .filter(|(_, tx)| !tx.outputs().is_empty())
-                .map(|(idx, tx)| (tx.hash(), idx))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let accepted = &self.accepted;
-        crate::dependency_sort::sort_by_dependencies_with_cell_data(
-            &mut self.recovery,
-            |tx| tx,
-            |point| {
-                let output: u32 = point.index().unpack();
-                accepted_producers
-                    .get(&point.tx_hash())
-                    .and_then(|&idx| accepted.get(idx))
-                    .and_then(|tx| tx.outputs_data().get(output as usize))
-                    .map(|bytes| bytes.raw_data())
-                    .or_else(|| external_cell_data(point))
-            },
-        )?;
         self.accepted.extend(self.recovery);
         Ok(PreparedReplay(self.accepted))
     }
@@ -237,7 +256,7 @@ fn decode_v2(path: &Path, bytes: &[u8]) -> Result<PersistenceSnapshot, AnyError>
         .ok_or_else(|| broken(path, "declared accepted section exceeds file length"))?;
     let accepted = decode_transactions(path, accepted)?;
     let recovery = decode_transactions(path, recovery)?;
-    Ok(PersistenceSnapshot { accepted, recovery })
+    Ok(PersistenceSnapshot::new(accepted, recovery))
 }
 
 pub(crate) fn write_snapshot(base: &Path, snapshot: PersistenceSnapshot) -> Result<(), AnyError> {
@@ -326,12 +345,8 @@ pub(crate) fn load_persistence_snapshot(
         return decode_v2(&v2, &read_bounded(&v2, max_bytes)?);
     }
     if v1.exists() {
-        let mut accepted = decode_transactions(&v1, &read_bounded(&v1, max_bytes)?)?;
-        crate::dependency_sort::sort_transactions(&mut accepted)?;
-        return Ok(PersistenceSnapshot {
-            accepted,
-            recovery: Vec::new(),
-        });
+        let accepted = decode_transactions(&v1, &read_bounded(&v1, max_bytes)?)?;
+        return Ok(PersistenceSnapshot::from_legacy_v1(accepted));
     }
     Ok(PersistenceSnapshot::default())
 }

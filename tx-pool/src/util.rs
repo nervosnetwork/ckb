@@ -2,11 +2,9 @@
 
 mod collections;
 
-#[cfg(test)]
-pub(crate) use collections::OutPointBuildHasher;
 pub(crate) use collections::{
-    DeadlineCache, FastHashMap, FastHashSet, OutPointMap, OutPointSet, fast_hash_map,
-    fast_hash_set, out_point_map,
+    DeadlineCache, FastHashMap, FastHashSet, OutPointBuildHasher, OutPointKey, OutPointMap,
+    OutPointSet, fast_hash_map, fast_hash_set, out_point_map,
 };
 
 use ckb_types::prelude::Entity;

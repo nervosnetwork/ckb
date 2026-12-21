@@ -49,9 +49,12 @@ impl EditPassState {
 
 #[derive(Clone, Copy)]
 struct PreservedIndexKeys {
+    preaccepted: bool,
     deadline: bool,
     peer: bool,
     timestamp: bool,
+    eviction_key: bool,
+    resolved_cells: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -154,30 +157,53 @@ impl AuthorityState {
         now: Instant,
         wake_keys: &[OutPointKey],
     ) -> Result<(), Error> {
-        let mut accepted_edits = 0u64;
-        let mut removed_accepted = 0u64;
         let mut new_owners = 0usize;
         let mut new_accepted = 0usize;
+        let mut touches_accepted = false;
+        let mut removes_accepted = false;
         for edit in edits {
-            if edit.affects_accepted() {
-                accepted_edits = accepted_edits.saturating_add(1);
+            if let (Some(old), Some(new)) = (&edit.before, &edit.after)
+                && Arc::ptr_eq(old, new)
+            {
+                continue;
             }
-            if edit.before.as_ref().is_some_and(|e| e.accepted().is_some()) {
-                removed_accepted = removed_accepted.saturating_add(1);
-            }
+            let had_accepted = edit
+                .before
+                .as_deref()
+                .is_some_and(|e| e.accepted().is_some());
+            let has_accepted = edit
+                .after
+                .as_deref()
+                .is_some_and(|e| e.accepted().is_some());
+            touches_accepted |= had_accepted || has_accepted;
+            removes_accepted |= had_accepted && !has_accepted;
             if let Some(after) = &edit.after {
                 new_owners = new_owners.saturating_add(1);
-                if after.accepted().is_some() {
+                if has_accepted {
                     new_accepted = new_accepted.saturating_add(1);
+                }
+                if matches!(after.phase, Phase::Waiting(_) | Phase::Replaced(_))
+                    && self.wake_epoch == u64::MAX
+                {
+                    return Err(Error::Fault("wake pass"));
                 }
             }
         }
-        self.accepted_revision
-            .checked_add(accepted_edits)
-            .ok_or(Error::Fault("accepted revision"))?;
-        self.accepted_removal_revision
-            .checked_add(removed_accepted)
-            .ok_or(Error::Fault("accepted removal revision"))?;
+        if touches_accepted && self.accepted_revision == u64::MAX {
+            return Err(Error::Fault("accepted revision"));
+        }
+        if removes_accepted && self.accepted_removal_revision == u64::MAX {
+            return Err(Error::Fault("accepted removal revision"));
+        }
+        for key in wake_keys {
+            if self
+                .waiters
+                .get(key)
+                .is_some_and(|row| row.next_pass == u64::MAX)
+            {
+                return Err(Error::Fault("wake pass"));
+            }
+        }
         if new_owners > 0 {
             self.preflight_owner_conflicts(edits, new_owners, new_accepted, now)?;
         }
@@ -190,9 +216,6 @@ impl AuthorityState {
                 edits.iter().filter_map(|edit| edit.after.as_deref()),
                 limits,
             )?;
-        }
-        if !self.waiters.is_empty() {
-            self.preflight_waiters(edits, wake_keys)?;
         }
         Ok(())
     }
@@ -250,27 +273,32 @@ impl AuthorityState {
                 return Err(Error::Full("peer is banned".into()));
             }
             if let Some(accepted) = after.accepted() {
-                for cell in &accepted.transaction.resolved_inputs {
-                    let key = OutPointKey::from_out_point(&cell.out_point);
-                    let existing_spender_conflict = self
-                        .spenders
-                        .get(&key)
-                        .filter(|other| **other != edit.hash)
-                        .is_some_and(|other| {
-                            !multi
-                                || edit_for(other).is_none_or(|other_edit| {
-                                    other_edit
-                                        .before
-                                        .as_ref()
-                                        .is_none_or(|e| e.accepted().is_none())
-                                })
-                        });
-                    let batch_spender_conflict = new_accepted > 1
-                        && new_spenders
-                            .insert(key, edit.hash)
-                            .is_some_and(|prev| prev != edit.hash);
-                    if existing_spender_conflict || batch_spender_conflict {
-                        return Err(Error::Fault("multiple accepted spenders"));
+                let keeps_spenders = edit.before.as_deref().is_some_and(|old| {
+                    old.accepted().is_some() && Arc::ptr_eq(&old.transaction, &after.transaction)
+                });
+                if !keeps_spenders {
+                    for cell in &accepted.transaction.resolved_inputs {
+                        let key = OutPointKey::from_out_point(&cell.out_point);
+                        let existing_spender_conflict = self
+                            .spenders
+                            .get(&key)
+                            .filter(|other| **other != edit.hash)
+                            .is_some_and(|other| {
+                                !multi
+                                    || edit_for(other).is_none_or(|other_edit| {
+                                        other_edit
+                                            .before
+                                            .as_ref()
+                                            .is_none_or(|e| e.accepted().is_none())
+                                    })
+                            });
+                        let batch_spender_conflict = new_accepted > 1
+                            && new_spenders
+                                .insert(key, edit.hash)
+                                .is_some_and(|prev| prev != edit.hash);
+                        if existing_spender_conflict || batch_spender_conflict {
+                            return Err(Error::Fault("multiple accepted spenders"));
+                        }
                     }
                 }
             }
@@ -313,7 +341,7 @@ impl AuthorityState {
         let before_fixed = self.usage.fixed_snapshot();
         let before_peers = self.before_peer_usage(edit_slice);
         let had_waiters = !self.waiters.is_empty();
-        self.collect_derived_wake_keys(edit_slice, had_waiters, &mut extra_wake_keys)?;
+        self.collect_derived_wake_keys(edit_slice, had_waiters, &mut extra_wake_keys);
 
         let descendants_update = self.prepare_descendants_update(edit_slice)?;
         // Unrelated history may outlive many blocks. Only a matching wake
@@ -390,10 +418,6 @@ impl AuthorityState {
         Ok(())
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Preflight validated revision bounds and exact owner membership bounds phase counts."
-    )]
     fn apply_one_edit(
         &mut self,
         edit: OwnerEdit,
@@ -448,10 +472,36 @@ impl AuthorityState {
             outcome.work_ready = true;
         }
 
+        let same_accepted_tx = match (&before, &after) {
+            (Some(old), Some(new)) => {
+                old.accepted().is_some()
+                    && new.accepted().is_some()
+                    && Arc::ptr_eq(&old.transaction, &new.transaction)
+            }
+            _ => false,
+        };
+        let preserved_eviction_key = match (
+            before
+                .as_deref()
+                .and_then(|e| Some((e.arrival, e.accepted()?))),
+            after
+                .as_deref()
+                .and_then(|e| Some((e.arrival, e.accepted()?))),
+        ) {
+            (Some((old_arr, old_acc)), Some((new_arr, new_acc))) => {
+                old_arr == new_arr
+                    && old_acc.fee == new_acc.fee
+                    && old_acc.scripts.cycles() == new_acc.scripts.cycles()
+                    && old_acc.size == new_acc.size
+            }
+            _ => false,
+        };
         let transition = IndexTransition {
             is_new: before.is_none(),
             removing: after.is_none(),
             preserved: PreservedIndexKeys {
+                preaccepted: before.as_deref().is_some_and(Entry::preaccepted)
+                    == after.as_deref().is_some_and(Entry::preaccepted),
                 deadline: before.as_deref().and_then(Entry::preaccepted_deadline)
                     == after.as_deref().and_then(Entry::preaccepted_deadline),
                 peer: before.as_deref().and_then(Entry::preaccepted_peer)
@@ -464,6 +514,8 @@ impl AuthorityState {
                         .as_deref()
                         .and_then(Entry::accepted)
                         .map(|a| a.timestamp),
+                eviction_key: preserved_eviction_key,
+                resolved_cells: same_accepted_tx,
             },
             before_status,
             after_status,
@@ -484,7 +536,7 @@ impl AuthorityState {
             );
         }
         if affects_accepted {
-            self.accepted_revision += 1;
+            self.accepted_revision = self.accepted_revision.wrapping_add(1);
         }
         if affects_proposed {
             self.proposed_revision = self.proposed_revision.wrapping_add(1);
@@ -494,7 +546,7 @@ impl AuthorityState {
 
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "Preflight validated revision bounds and exact owner membership bounds phase and spent-dep counts."
+        reason = "Exact owner membership bounds phase and spent-dep counts."
     )]
     fn detach_owner(
         &mut self,
@@ -507,7 +559,7 @@ impl AuthorityState {
         if WorkStage::for_phase(&old.phase).is_some() {
             queues.remove(old);
         }
-        if old.preaccepted() {
+        if !transition.preserved.preaccepted && old.preaccepted() {
             self.preaccepted_owners.remove(&hash);
         }
         if matches!(old.phase, Phase::Waiting(_)) {
@@ -529,35 +581,41 @@ impl AuthorityState {
         }
         match &old.phase {
             Phase::Accepted(accepted) => {
-                if let Some(status) = transition.before_status {
+                if transition.before_status != transition.after_status
+                    && let Some(status) = transition.before_status
+                {
                     self.gap_count -= usize::from(status == Status::Gap);
                     self.proposed_count -= usize::from(status == Status::Proposed);
                 }
                 if !transition.preserved.timestamp {
                     self.accepted_times.remove(&(accepted.timestamp, hash));
                 }
-                let key = EvictionKey::new(accepted, old.arrival, hash);
-                self.eviction_bounds.remove(&key);
-                for cell in &accepted.transaction.resolved_inputs {
-                    let key = OutPointKey::from_out_point(&cell.out_point);
-                    if clear_if_owner(&mut self.spenders, key, hash)
-                        && self.cell_deps.contains_key(&key)
-                    {
-                        self.spent_deps_count -= 1;
-                    }
+                if !transition.preserved.eviction_key {
+                    let key = EvictionKey::new(accepted, old.arrival, hash);
+                    self.eviction_bounds.remove(&key);
                 }
-                for point in accepted.dependencies() {
-                    let key = OutPointKey::from_out_point(point);
-                    if remove_reader(&mut self.cell_deps, key, &hash)
-                        && self.spenders.contains_key(&key)
-                    {
-                        self.spent_deps_count -= 1;
+                if !transition.preserved.resolved_cells {
+                    for cell in &accepted.transaction.resolved_inputs {
+                        let key = OutPointKey::from_out_point(&cell.out_point);
+                        if clear_if_owner(&mut self.spenders, key, hash)
+                            && self.cell_deps.contains_key(&key)
+                        {
+                            self.spent_deps_count -= 1;
+                        }
+                    }
+                    for point in accepted.dependencies() {
+                        let key = OutPointKey::from_out_point(point);
+                        if remove_reader(&mut self.cell_deps, key, &hash)
+                            && self.spenders.contains_key(&key)
+                        {
+                            self.spent_deps_count -= 1;
+                        }
                     }
                 }
                 for parent in &accepted.parents {
                     remove_reader(&mut self.children, hash_key(parent), &hash);
                 }
-                self.accepted_removal_revision += 1;
+                self.accepted_removal_revision = self.accepted_removal_revision.wrapping_add(1);
             }
             Phase::Waiting(keys) => self.remove_waiter_keys(&hash, keys),
             Phase::Replaced(triggers) => {
@@ -587,7 +645,7 @@ impl AuthorityState {
         new_wait_entries: &mut Vec<([u8; 32], Arc<Entry>)>,
         outcome: &mut CommitOutcome,
     ) {
-        if new.preaccepted() {
+        if !transition.preserved.preaccepted && new.preaccepted() {
             self.preaccepted_owners.insert(hash);
         }
         if matches!(new.phase, Phase::Waiting(_)) {
@@ -606,33 +664,39 @@ impl AuthorityState {
         match &new.phase {
             Phase::Accepted(accepted) => {
                 let status = transition.after_status;
-                if let Some(status) = status {
+                if transition.before_status != status
+                    && let Some(status) = status
+                {
                     self.gap_count += usize::from(status == Status::Gap);
                     self.proposed_count += usize::from(status == Status::Proposed);
                 }
                 if !transition.preserved.timestamp {
                     self.accepted_times.insert((accepted.timestamp, hash));
                 }
-                let key = EvictionKey::new(accepted, new.arrival, hash);
-                if status == Some(Status::Pending)
-                    && let Some(start) = &mut self.pending_eviction_start
-                {
-                    *start = (*start).min(key);
-                }
-                self.eviction_bounds.insert(key);
-                for cell in &accepted.transaction.resolved_inputs {
-                    let key = OutPointKey::from_out_point(&cell.out_point);
-                    let had_spender = self.spenders.insert(key, hash).is_some();
-                    if !had_spender && self.cell_deps.contains_key(&key) {
-                        self.spent_deps_count += 1;
-                    }
-                }
-                for point in accepted.dependencies() {
-                    let key = OutPointKey::from_out_point(point);
-                    if insert_reader(&mut self.cell_deps, key, hash)
-                        && self.spenders.contains_key(&key)
+                if !transition.preserved.eviction_key {
+                    let key = EvictionKey::new(accepted, new.arrival, hash);
+                    if status == Some(Status::Pending)
+                        && let Some(start) = &mut self.pending_eviction_start
                     {
-                        self.spent_deps_count += 1;
+                        *start = (*start).min(key);
+                    }
+                    self.eviction_bounds.insert(key);
+                }
+                if !transition.preserved.resolved_cells {
+                    for cell in &accepted.transaction.resolved_inputs {
+                        let key = OutPointKey::from_out_point(&cell.out_point);
+                        let had_spender = self.spenders.insert(key, hash).is_some();
+                        if !had_spender && self.cell_deps.contains_key(&key) {
+                            self.spent_deps_count += 1;
+                        }
+                    }
+                    for point in accepted.dependencies() {
+                        let key = OutPointKey::from_out_point(point);
+                        if insert_reader(&mut self.cell_deps, key, hash)
+                            && self.spenders.contains_key(&key)
+                        {
+                            self.spent_deps_count += 1;
+                        }
                     }
                 }
                 for parent in &accepted.parents {

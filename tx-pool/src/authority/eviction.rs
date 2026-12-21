@@ -159,6 +159,12 @@ enum SelectedVictim {
     Family(Vec<[u8; 32]>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtectedUpdate {
+    Subtract,
+    Keep,
+}
+
 /// Stack-local planner holding virtual eviction state across rounds of one
 /// admission without allocating persistent indexes.
 struct EvictionPlanner<'a> {
@@ -185,10 +191,12 @@ struct EvictionPlanner<'a> {
     /// Strict ancestors of any removed owner whose cached descendant aggregate
     /// must be recomputed from surviving members.
     affected: FastHashSet<[u8; 32]>,
-    /// Exact virtual descendant aggregates for every protected ancestor in O(1)
-    /// per eviction round without walking unbounded descendant subtrees.
+    /// Exact virtual descendant aggregates for every protected ancestor; lookup
+    /// per candidate is O(1) while retirement updates walk strict ancestors.
     protected_totals: FastHashMap<[u8; 32], Aggregate>,
     base_touched: usize,
+    anc_scratch: FastHashSet<[u8; 32]>,
+    stack_scratch: Vec<[u8; 32]>,
 }
 
 impl<'a> EvictionPlanner<'a> {
@@ -228,7 +236,8 @@ impl<'a> EvictionPlanner<'a> {
             if anc != candidate_hash {
                 let total = state
                     .descendant_aggregate(&anc)?
-                    .checked_add(candidate_own)?;
+                    .checked_add(candidate_own)
+                    .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
                 protected_totals.insert(anc, total);
             }
         }
@@ -254,6 +263,8 @@ impl<'a> EvictionPlanner<'a> {
             affected: FastHashSet::default(),
             protected_totals,
             base_touched,
+            anc_scratch: FastHashSet::default(),
+            stack_scratch: Vec::new(),
         };
         planner.candidate_rank = planner.compute_candidate_rank()?;
         planner.account_initial_removals_and_late_descendants()?;
@@ -266,7 +277,9 @@ impl<'a> EvictionPlanner<'a> {
 
     fn add_owner(&self, total: Aggregate, hash: &[u8; 32]) -> Result<Aggregate, Error> {
         let entry = self.state.owners.get(hash).ok_or(Error::Stale)?;
-        total.checked_add(Aggregate::one(entry.accepted().ok_or(Error::Stale)?))
+        total
+            .checked_add(Aggregate::one(entry.accepted().ok_or(Error::Stale)?))
+            .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))
     }
 
     fn compute_candidate_rank(&self) -> Result<EvictionRank, Error> {
@@ -282,12 +295,16 @@ impl<'a> EvictionPlanner<'a> {
         &mut self,
         hash: &[u8; 32],
         own: Aggregate,
-        subtract_protected: bool,
+        protected: ProtectedUpdate,
     ) -> Result<(), Error> {
-        for ancestor in self.state.strict_ancestors(hash) {
+        self.state
+            .strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
+        for &ancestor in &self.anc_scratch {
             if let Some(total) = self.protected_totals.get_mut(&ancestor) {
-                if subtract_protected {
-                    *total = total.checked_sub(own)?;
+                if protected == ProtectedUpdate::Subtract {
+                    *total = total
+                        .checked_sub(own)
+                        .ok_or(Error::Fault("aggregate underflow"))?;
                 }
             } else {
                 self.affected.insert(ancestor);
@@ -321,7 +338,11 @@ impl<'a> EvictionPlanner<'a> {
                     if !self.all_pending {
                         self.remaining.remove(old.status(snapshot))?;
                     }
-                    self.invalidate_ancestors(&hash, Aggregate::one(old), true)?;
+                    self.invalidate_ancestors(
+                        &hash,
+                        Aggregate::one(old),
+                        ProtectedUpdate::Subtract,
+                    )?;
                 }
             }
         }
@@ -338,10 +359,16 @@ impl<'a> EvictionPlanner<'a> {
                         .accepted()
                         .ok_or(Error::Stale)?,
                 );
-                let old_anc = self.state.strict_ancestors(desc);
+                self.state.strict_ancestors_into(
+                    desc,
+                    &mut self.anc_scratch,
+                    &mut self.stack_scratch,
+                );
                 for (&anc, total) in &mut self.protected_totals {
-                    if anc != *desc && !old_anc.contains(&anc) {
-                        *total = total.checked_add(desc_own)?;
+                    if anc != *desc && !self.anc_scratch.contains(&anc) {
+                        *total = total
+                            .checked_add(desc_own)
+                            .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
                     }
                 }
             }
@@ -351,6 +378,86 @@ impl<'a> EvictionPlanner<'a> {
 
     fn is_excluded(&self, hash: &[u8; 32]) -> bool {
         *hash == self.candidate_hash || self.removed.contains(hash) || self.skipped.contains(hash)
+    }
+
+    fn try_select_leaf(
+        &mut self,
+        bound: EvictionRank,
+        min_status: Status,
+        remaining_budget: usize,
+        winner: &mut EvictionRank,
+        selected: &mut Option<SelectedVictim>,
+    ) -> bool {
+        let extra_touched = usize::from(!self.late_descendants.contains(&bound.hash));
+        if remaining_budget == 0
+            || self.base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES
+        {
+            self.skipped.insert(bound.hash);
+            return false;
+        }
+        *selected = Some(SelectedVictim::Leaf(bound.hash));
+        // A leaf in the lowest remaining status attains its lower bound immediately.
+        if bound.status == min_status {
+            return true;
+        }
+        *winner = bound;
+        false
+    }
+
+    fn try_select_family(
+        &mut self,
+        bound: EvictionRank,
+        remaining_budget: usize,
+        winner: &mut EvictionRank,
+        selected: &mut Option<SelectedVictim>,
+    ) -> Result<(), Error> {
+        let live_agg = self.state.descendant_aggregate(&bound.hash)?;
+        let unchanged = !self.affected.contains(&bound.hash);
+        if unchanged {
+            if self.late_descendants.is_empty()
+                && self.base_touched.saturating_add(live_agg.count) > MAX_POOL_MUTATION_CANDIDATES
+            {
+                self.skipped.insert(bound.hash);
+                return Ok(());
+            }
+            if bound.with_descendants(live_agg) >= *winner {
+                return Ok(());
+            }
+        }
+
+        let Some(family) =
+            self.state
+                .descendants_bounded(&bound.hash, self.removed, remaining_budget)?
+        else {
+            self.skipped.insert(bound.hash);
+            return Ok(());
+        };
+        let extra_touched = if self.late_descendants.is_empty() {
+            family.len()
+        } else {
+            family
+                .iter()
+                .filter(|hash| !self.late_descendants.contains(*hash))
+                .count()
+        };
+        if self.base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES {
+            self.skipped.insert(bound.hash);
+            return Ok(());
+        }
+
+        let total = if unchanged {
+            live_agg
+        } else {
+            family
+                .iter()
+                .try_fold(Aggregate::default(), |sum, hash| self.add_owner(sum, hash))?
+        };
+        let rank = bound.with_descendants(total);
+        if rank < *winner {
+            *winner = rank;
+            *selected = Some(SelectedVictim::Family(family));
+        }
+        Ok(())
     }
 
     fn find_next_victim(&mut self) -> Result<Option<SelectedVictim>, Error> {
@@ -400,82 +507,27 @@ impl<'a> EvictionPlanner<'a> {
                 }
                 continue;
             }
-
             if !self.state.children.contains_key(&bound.hash) {
-                let extra_touched = usize::from(!self.late_descendants.contains(&bound.hash));
-                if remaining_budget == 0
-                    || self.base_touched.saturating_add(extra_touched)
-                        > MAX_POOL_MUTATION_CANDIDATES
-                {
-                    self.skipped.insert(bound.hash);
-                    continue;
-                }
-                selected = Some(SelectedVictim::Leaf(bound.hash));
-                // A leaf in the lowest remaining status attains its bound.
-                if bound.status == min_status {
+                if self.try_select_leaf(
+                    bound,
+                    min_status,
+                    remaining_budget,
+                    &mut winner,
+                    &mut selected,
+                ) {
                     break;
                 }
-                winner = bound;
-                continue;
-            }
-
-            let live_agg = self.state.descendant_aggregate(&bound.hash)?;
-            if live_agg.count.saturating_sub(self.removed.len()) > remaining_budget {
-                self.skipped.insert(bound.hash);
-                continue;
-            }
-            let unchanged = !self.affected.contains(&bound.hash);
-            if unchanged {
-                if self.late_descendants.is_empty()
-                    && self.base_touched.saturating_add(live_agg.count)
-                        > MAX_POOL_MUTATION_CANDIDATES
-                {
-                    self.skipped.insert(bound.hash);
-                    continue;
-                }
-                let rank = bound.with_descendants(live_agg);
-                if rank >= winner {
-                    continue;
-                }
-            }
-
-            let Some(family) =
-                self.state
-                    .descendants_bounded(&bound.hash, self.removed, remaining_budget)?
-            else {
-                self.skipped.insert(bound.hash);
-                continue;
-            };
-            let extra_touched = if self.late_descendants.is_empty() {
-                family.len()
             } else {
-                family
-                    .iter()
-                    .filter(|hash| !self.late_descendants.contains(*hash))
-                    .count()
-            };
-            if self.base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES {
-                self.skipped.insert(bound.hash);
-                continue;
-            }
-
-            let total = if unchanged {
-                live_agg
-            } else {
-                family
-                    .iter()
-                    .try_fold(Aggregate::default(), |sum, hash| self.add_owner(sum, hash))?
-            };
-            let rank = bound.with_descendants(total);
-            if rank < winner {
-                winner = rank;
-                selected = Some(SelectedVictim::Family(family));
+                self.try_select_family(bound, remaining_budget, &mut winner, &mut selected)?;
             }
         }
         Ok(selected)
     }
 
     fn retire_member(&mut self, hash: [u8; 32]) -> Result<bool, Error> {
+        if !self.removed.insert(hash) {
+            return Ok(false);
+        }
         // Refund the exact projected charge that fed `excess`: a late child
         // counted its updated parent-edge charge in `evaluate_admission` and
         // will not be installed once evicted.
@@ -485,9 +537,6 @@ impl<'a> EvictionPlanner<'a> {
             .or_else(|| self.state.owners.get(&hash))
             .ok_or(Error::Stale)?;
         self.excess = self.excess.positive_difference(entry.charge());
-        if !self.removed.insert(hash) {
-            return Ok(false);
-        }
         let accepted = entry.accepted().ok_or(Error::Stale)?;
         if !self.all_pending && self.excess != Amount::default() {
             self.remaining
@@ -501,12 +550,17 @@ impl<'a> EvictionPlanner<'a> {
             let own = Aggregate::one(accepted);
             // A late descendant belongs to every protected family,
             // including ancestors it did not have in the live graph.
-            if is_late {
+            let protected_update = if is_late {
                 for total in self.protected_totals.values_mut() {
-                    *total = total.checked_sub(own)?;
+                    *total = total
+                        .checked_sub(own)
+                        .ok_or(Error::Fault("aggregate underflow"))?;
                 }
-            }
-            self.invalidate_ancestors(&hash, own, !is_late)?;
+                ProtectedUpdate::Keep
+            } else {
+                ProtectedUpdate::Subtract
+            };
+            self.invalidate_ancestors(&hash, own, protected_update)?;
         }
         Ok(is_late)
     }

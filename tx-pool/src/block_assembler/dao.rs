@@ -19,6 +19,7 @@ use ckb_types::{
     packed::Byte32,
 };
 use ckb_util::Mutex;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::iter;
 
@@ -34,36 +35,41 @@ impl BlockAssembler {
         let consensus = snapshot.consensus();
         let mut seen_inputs = HashSet::new();
         let mut transactions_checker = TransactionsChecker::new(iter::once(&cellbase));
+        let checked_entries: Vec<_> = {
+            let mut memo_guard = memo.lock();
+            memo_guard.prepare_tip(snapshot);
+            let memo_cell = RefCell::new(&mut *memo_guard);
 
-        let checked_entries: Vec<_> = entries
-            .into_iter()
-            .filter_map(|entry| {
-                // The chain-snapshot fallback goes through the per-tip
-                // memo; only the in-block overlay is rebuilt per entry.
-                let checker = MemoizedChecker {
-                    transactions_checker: &transactions_checker,
-                    snapshot,
-                    memo,
-                };
-                if let Err(err) = entry.rtx.check(&mut seen_inputs, &checker, snapshot) {
-                    // An unresolved candidate can recur on every template
-                    // rebuild. Keep this at debug level to avoid flooding
-                    // the error log while its inputs remain unavailable.
-                    debug!(
-                        "Resolving transactions while building block template, \
-                         tip_number: {}, tip_hash: {}, tx_hash: {}, error: {:?}",
-                        tip_header.number(),
-                        tip_header.hash(),
-                        entry.transaction().hash(),
-                        err
-                    );
-                    None
-                } else {
-                    transactions_checker.insert(entry.transaction());
-                    Some(entry)
-                }
-            })
-            .collect();
+            entries
+                .into_iter()
+                .filter_map(|entry| {
+                    // The chain-snapshot fallback goes through the per-tip
+                    // memo; only the in-block overlay is rebuilt per entry.
+                    let checker = MemoizedChecker {
+                        transactions_checker: &transactions_checker,
+                        snapshot,
+                        memo: &memo_cell,
+                    };
+                    if let Err(err) = entry.rtx.check(&mut seen_inputs, &checker, snapshot) {
+                        // An unresolved candidate can recur on every template
+                        // rebuild. Keep this at debug level to avoid flooding
+                        // the error log while its inputs remain unavailable.
+                        debug!(
+                            "Resolving transactions while building block template, \
+                             tip_number: {}, tip_hash: {}, tx_hash: {}, error: {:?}",
+                            tip_header.number(),
+                            tip_header.hash(),
+                            entry.transaction().hash(),
+                            err
+                        );
+                        None
+                    } else {
+                        transactions_checker.insert(entry.transaction());
+                        Some(entry)
+                    }
+                })
+                .collect()
+        };
 
         let cellbase = ResolvedTransaction::dummy_resolve(cellbase);
         let entries_iter =

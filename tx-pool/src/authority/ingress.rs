@@ -25,20 +25,24 @@ use std::{
 
 /// Unaccepted remote transactions expire after 100 maximum block intervals.
 const REMOTE_TX_EXPIRY_BLOCK_INTERVALS: u64 = 100;
+const REMOTE_TX_EXPIRY_DURATION: Duration =
+    Duration::from_secs(REMOTE_TX_EXPIRY_BLOCK_INTERVALS * MAX_BLOCK_INTERVAL);
 
-pub(super) fn remote_source(peer: PeerIndex, cycles: Cycle) -> Result<Source, Error> {
-    let duration = Duration::from_secs(
-        REMOTE_TX_EXPIRY_BLOCK_INTERVALS
-            .checked_mul(MAX_BLOCK_INTERVAL)
-            .ok_or(Error::Fault("remote duration"))?,
-    );
-    let deadline = Instant::now()
-        .checked_add(duration)
-        .ok_or(Error::Fault("remote deadline"))?;
-    Ok(Source::Remote {
+pub(super) fn remote_deadline() -> Result<Instant, Error> {
+    Instant::now()
+        .checked_add(REMOTE_TX_EXPIRY_DURATION)
+        .ok_or(Error::Fault("remote deadline"))
+}
+
+pub(super) fn remote_source_at(peer: PeerIndex, cycles: Cycle, deadline: Instant) -> Source {
+    Source::Remote {
         origin: RemoteOrigin { peer, deadline },
         cycles: Some(cycles),
-    })
+    }
+}
+
+pub(super) fn remote_source(peer: PeerIndex, cycles: Cycle) -> Result<Source, Error> {
+    Ok(remote_source_at(peer, cycles, remote_deadline()?))
 }
 
 fn validate_ingress_tx(
@@ -63,6 +67,17 @@ fn validate_ingress_tx(
 /// network relay or proposal batch, balancing lock amortization with reorg preemption.
 pub(super) const INGRESS_BATCH_CHUNK: usize = 32;
 
+fn is_fresh_in_state(
+    state: &AuthorityState,
+    now: Instant,
+    peer: Option<PeerIndex>,
+    hash: [u8; 32],
+) -> bool {
+    !peer.is_some_and(|p| state.is_peer_banned(p, now))
+        && state.owner(&hash).is_none()
+        && !state.proposals.contains_key(&proposal_key(&hash))
+}
+
 fn is_fresh_unbanned(
     state: &AuthorityState,
     now: Instant,
@@ -71,14 +86,9 @@ fn is_fresh_unbanned(
     seen_hashes: &mut FastHashSet<[u8; 32]>,
     seen_proposals: &mut FastHashSet<[u8; ProposalShortId::TOTAL_SIZE]>,
 ) -> bool {
-    if peer.is_some_and(|p| state.is_peer_banned(p, now)) {
-        return false;
-    }
-    if state.owner(&hash).is_some() || !seen_hashes.insert(hash) {
-        return false;
-    }
-    let proposal = proposal_key(&hash);
-    !state.proposals.contains_key(&proposal) && seen_proposals.insert(proposal)
+    is_fresh_in_state(state, now, peer, hash)
+        && seen_hashes.insert(hash)
+        && seen_proposals.insert(proposal_key(&hash))
 }
 
 struct ChunkQuota {
@@ -146,7 +156,7 @@ pub(super) fn commit_ingress_chunk(
             .take_while(|(tx, source)| {
                 let hash = hash_key(tx.hash_ref());
                 !(matches!(source, Source::Remote { .. })
-                    && store.is_budget_cooled_down(hash, hash_key(&tx.witness_hash()), now))
+                    && store.is_tx_budget_cooled_down(tx, now))
                     && is_fresh_unbanned(
                         &state,
                         now,
@@ -184,25 +194,17 @@ pub(super) fn commit_ingress_chunk(
         return Ok(0);
     }
     let (committed, _) = store.commit_with(|tx| {
-        let mut seen_hashes = FastHashSet::default();
-        let mut seen_proposals = FastHashSet::default();
         let mut quota = ChunkQuota {
             pipeline: tx.state.usage.pipeline,
             remote: tx.state.usage.remote,
             peer: None,
         };
         let mut edits = Vec::with_capacity(prepared.len());
+        // Pre-screening already proved `prepared` has distinct hashes and proposal IDs.
         for (hash, entry) in prepared {
             if (matches!(entry.source, Source::Remote { .. })
-                && tx.is_budget_cooled_down(hash, hash_key(&entry.transaction.witness_hash())))
-                || !is_fresh_unbanned(
-                    tx.state,
-                    tx.now,
-                    entry.preaccepted_peer(),
-                    hash,
-                    &mut seen_hashes,
-                    &mut seen_proposals,
-                )
+                && tx.is_tx_budget_cooled_down(&entry.transaction))
+                || !is_fresh_in_state(tx.state, tx.now, entry.preaccepted_peer(), hash)
                 || !quota.try_add(tx.state, tx.limits, &entry)
             {
                 break;
@@ -253,8 +255,7 @@ pub(super) fn commit_ingress(
     let (_, batch) = store.commit_with(|tx| {
         if let Source::Remote { origin, .. } = source {
             let banned = tx.state.is_peer_banned(origin.peer, tx.now);
-            let cooled_down = !banned
-                && tx.is_budget_cooled_down(hash_bytes, hash_key(&transaction.witness_hash()));
+            let cooled_down = !banned && tx.is_tx_budget_cooled_down(&transaction);
             if cooled_down {
                 crate::metrics::record_verify_budget_cooldown_hit();
             }

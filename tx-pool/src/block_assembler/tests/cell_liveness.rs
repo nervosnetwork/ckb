@@ -1,10 +1,12 @@
 use super::{CellLivenessMemo, MemoizedChecker};
 use crate::block_assembler::tests::{genesis_snapshot, snapshot_with_consensus};
+use crate::util::OutPointKey;
 use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_types::{
     core::cell::CellChecker,
     packed::{Byte32, OutPoint},
 };
+use std::cell::RefCell;
 use std::sync::Arc;
 
 #[test]
@@ -42,7 +44,11 @@ fn cell_liveness_memo_caches_and_invalidates_on_tip_change() {
     assert_ne!(snapshot.tip_hash(), next.tip_hash());
     assert_eq!(memo.get_or_load(&next, &live_out_point), Some(true));
     assert_eq!(memo.inner.len(), 1);
-    assert!(!memo.inner.contains(&unknown_out_point));
+    assert!(
+        !memo
+            .inner
+            .contains(&OutPointKey::from_out_point(&unknown_out_point))
+    );
     assert_eq!(
         memo.get_or_load(&next, &live_out_point),
         next.is_live(&live_out_point)
@@ -62,17 +68,23 @@ fn cell_liveness_memo_preserves_recent_live_and_unknown_entries_under_churn() {
         let cold = OutPoint::new(Byte32::zero(), index);
         assert_eq!(memo.get_or_load(&snapshot, &cold), None);
         assert_eq!(memo.inner.len(), 3);
-        assert_eq!(memo.inner.peek(&live), Some(&Some(true)));
-        assert_eq!(memo.inner.peek(&unknown), Some(&None));
+        assert_eq!(
+            memo.inner.peek(&OutPointKey::from_out_point(&live)),
+            Some(&Some(true))
+        );
+        assert_eq!(
+            memo.inner.peek(&OutPointKey::from_out_point(&unknown)),
+            Some(&None)
+        );
         if index > 1 {
             let previous = OutPoint::new(Byte32::zero(), index - 1);
-            assert!(!memo.inner.contains(&previous));
+            assert!(!memo.inner.contains(&OutPointKey::from_out_point(&previous)));
         }
     }
 }
 
 #[test]
-fn cell_liveness_memo_has_a_nonzero_cap_and_detaches_retained_keys() {
+fn cell_liveness_memo_has_a_nonzero_cap_and_owns_inline_keys() {
     use ckb_types::{bytes::Bytes, prelude::Entity};
 
     let snapshot = genesis_snapshot();
@@ -80,15 +92,15 @@ fn cell_liveness_memo_has_a_nonzero_cap_and_detaches_retained_keys() {
     assert_eq!(memo.inner.cap(), 1);
     let backing = Bytes::from(vec![0xacu8; 128 * 1024]);
     let point = OutPoint::new_unchecked(backing.slice(..36));
+    let key = OutPointKey::from_out_point(&point);
     assert_eq!(memo.get_or_load(&snapshot, &point), None);
     let (retained, value) = memo.inner.peek_lru().unwrap();
-    assert_eq!(retained, &point);
+    assert_eq!(retained, &key);
     assert_eq!(value, &None);
-    assert_ne!(retained.as_slice().as_ptr(), point.as_slice().as_ptr());
     let next = OutPoint::new(Byte32::zero(), 1);
     assert_eq!(memo.get_or_load(&snapshot, &next), None);
     assert_eq!(memo.inner.len(), 1);
-    assert!(!memo.inner.contains(&point));
+    assert!(!memo.inner.contains(&key));
 }
 
 #[test]
@@ -97,7 +109,6 @@ fn cell_liveness_memo_keeps_block_overlay_ahead_of_cached_chain_unknown() {
         core::{TransactionBuilder, cell::TransactionsChecker},
         packed::CellOutput,
     };
-    use ckb_util::Mutex;
 
     let snapshot = genesis_snapshot();
     let producer = TransactionBuilder::default()
@@ -106,21 +117,28 @@ fn cell_liveness_memo_keeps_block_overlay_ahead_of_cached_chain_unknown() {
     let point = producer.output_pts()[0].clone();
     let mut inner = CellLivenessMemo::for_block_bytes(36);
     assert_eq!(inner.get_or_load(&snapshot, &point), None);
-    let memo = Mutex::new(inner);
+    inner.prepare_tip(&snapshot);
+    let memo_cell = RefCell::new(&mut inner);
     let with_producer = TransactionsChecker::new(std::iter::once(&producer));
     let checker = MemoizedChecker {
         transactions_checker: &with_producer,
         snapshot: &snapshot,
-        memo: &memo,
+        memo: &memo_cell,
     };
     assert_eq!(checker.is_live(&point), Some(true));
-    assert_eq!(memo.lock().inner.peek(&point), Some(&None));
+    assert_eq!(
+        memo_cell
+            .borrow()
+            .inner
+            .peek(&OutPointKey::from_out_point(&point)),
+        Some(&None)
+    );
     let empty = TransactionsChecker::new(std::iter::empty());
     assert_eq!(
         MemoizedChecker {
             transactions_checker: &empty,
             snapshot: &snapshot,
-            memo: &memo,
+            memo: &memo_cell,
         }
         .is_live(&point),
         None

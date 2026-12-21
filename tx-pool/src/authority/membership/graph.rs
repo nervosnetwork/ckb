@@ -53,22 +53,21 @@ impl Aggregate {
         }
     }
 
-    pub(in crate::authority) fn checked_add(self, rhs: Self) -> Result<Self, Error> {
-        Ok(Self {
-            count: self.count.checked_add(rhs.count).ok_or_else(overflow)?,
-            bytes: self.bytes.checked_add(rhs.bytes).ok_or_else(overflow)?,
-            cycles: self.cycles.checked_add(rhs.cycles).ok_or_else(overflow)?,
-            fee: self.fee.checked_add(rhs.fee).ok_or_else(overflow)?,
+    pub(in crate::authority) fn checked_add(self, rhs: Self) -> Option<Self> {
+        Some(Self {
+            count: self.count.checked_add(rhs.count)?,
+            bytes: self.bytes.checked_add(rhs.bytes)?,
+            cycles: self.cycles.checked_add(rhs.cycles)?,
+            fee: self.fee.checked_add(rhs.fee)?,
         })
     }
 
-    pub(in crate::authority) fn checked_sub(self, rhs: Self) -> Result<Self, Error> {
-        let underflow = || Error::Fault("aggregate underflow");
-        Ok(Self {
-            count: self.count.checked_sub(rhs.count).ok_or_else(underflow)?,
-            bytes: self.bytes.checked_sub(rhs.bytes).ok_or_else(underflow)?,
-            cycles: self.cycles.checked_sub(rhs.cycles).ok_or_else(underflow)?,
-            fee: self.fee.checked_sub(rhs.fee).ok_or_else(underflow)?,
+    pub(in crate::authority) fn checked_sub(self, rhs: Self) -> Option<Self> {
+        Some(Self {
+            count: self.count.checked_sub(rhs.count)?,
+            bytes: self.bytes.checked_sub(rhs.bytes)?,
+            cycles: self.cycles.checked_sub(rhs.cycles)?,
+            fee: self.fee.checked_sub(rhs.fee)?,
         })
     }
 
@@ -138,6 +137,7 @@ pub(in crate::authority) fn visit_ancestors(
             .iter()
             .try_fold(Aggregate::default(), |sum, index| {
                 sum.checked_add(Aggregate::one(accepted(entries[*index])?))
+                    .ok_or_else(overflow)
             })?;
         visit(root, &ancestors, sum)?;
     }
@@ -159,7 +159,10 @@ pub(in crate::authority) fn aggregates<'a>(
         totals[root].ancestors = sum;
         let own = Aggregate::one(accepted(entries[root])?);
         for &index in ancestors {
-            totals[index].descendants = totals[index].descendants.checked_add(own)?;
+            totals[index].descendants = totals[index]
+                .descendants
+                .checked_add(own)
+                .ok_or_else(overflow)?;
         }
         Ok(())
     })?;

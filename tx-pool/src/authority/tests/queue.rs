@@ -81,14 +81,9 @@ fn clearing_detaches_both_queues_and_allows_fresh_work() {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            retired
-                .pop(stage, WorkSelection::Any, &store.budget)
-                .unwrap()
-                .is_some()
-        );
+        assert_eq!(retired.lane_len(stage), 1);
     }
-    assert_eq!(retired.queued_len(), 0);
+    drop(retired);
     queues.insert(&resolving);
     assert_eq!(queues.queued_len(), 1);
     let (fresh, _) = queues

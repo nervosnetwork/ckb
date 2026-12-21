@@ -206,7 +206,7 @@ fn extract_detached_txs(
     let mut raw_detached = Vec::new();
     let mut hashes = FastHashSet::default();
     for block in detached_blocks {
-        for (index, tx) in block.transactions().into_iter().enumerate() {
+        for (index, tx) in block.transactions_iter().enumerate() {
             let key = hash_key(tx.hash_ref());
             if attached.contains(&key) || !hashes.insert(key) {
                 continue;
@@ -239,7 +239,7 @@ impl ChainFacts {
         let mut attached = FastHashSet::default();
         let mut spent = OutPointSet::default();
         for block in attached_blocks {
-            for (index, tx) in block.transactions().iter().enumerate() {
+            for (index, tx) in block.transactions_iter().enumerate() {
                 attached.insert(hash_key(tx.hash_ref()));
                 if index != 0 {
                     spent.extend(
@@ -327,6 +327,18 @@ fn collect_recovery_roots(
     if !rules_changed && facts.detached_headers.is_empty() {
         return Ok(FastHashSet::default());
     }
+    if rules_changed {
+        return Ok(state
+            .owners
+            .iter()
+            .filter(|(hash, entry)| {
+                entry.accepted().is_some()
+                    && !facts.attached.contains(*hash)
+                    && !conflicts.contains_key(*hash)
+            })
+            .map(|(hash, _)| *hash)
+            .collect());
+    }
     let candidates: Vec<([u8; 32], &Entry)> = state
         .owners
         .iter()
@@ -340,7 +352,7 @@ fn collect_recovery_roots(
     Ok(parallel_filter_map(
         candidates,
         PARALLEL_OWNER_SCAN_THRESHOLD,
-        |(hash, entry)| owner_needs_recovery(entry, facts, rules_changed).then_some(hash),
+        |(hash, entry)| owner_needs_recovery(entry, facts, false).then_some(hash),
     )?
     .into_iter()
     .collect())
@@ -369,12 +381,11 @@ fn reconcile_existing_owner(
     hash: &[u8; 32],
     entry: &Arc<Entry>,
     attached: &FastHashSet<[u8; 32]>,
-    conflicts: &BTreeMap<[u8; 32], OutPoint>,
     recovery: &FastHashSet<[u8; 32]>,
     previous: &Snapshot,
     next_snapshot: &Snapshot,
 ) -> Result<Option<Arc<Entry>>, Error> {
-    if attached.contains(hash) || conflicts.contains_key(hash) {
+    if attached.contains(hash) {
         return Ok(None);
     }
     if let Some(value) = entry.accepted() {
@@ -439,14 +450,13 @@ impl ReconcilePlan {
         if state.mutation_epoch() == self.base_epoch {
             return Ok(());
         }
-        if !self.can_tolerate_disjoint_leaves || !state.preaccepted_owners.is_empty() {
+        if !self.can_tolerate_disjoint_leaves {
             return Err(Error::Stale);
         }
         for hash in state.leaf_inserts_since(self.base_epoch)? {
             let entry = state.owner(hash).ok_or(Error::Stale)?;
             let accepted = entry.accepted().ok_or(Error::Stale)?;
-            if !accepted.parents.is_empty()
-                || facts.attached.contains(hash)
+            if facts.attached.contains(hash)
                 || accepted.status(&state.snapshot) != accepted.status(snapshot)
                 || first_spent_accepted(entry, &facts.spent).is_some()
             {
@@ -564,7 +574,7 @@ fn collect_block_wake_keys(
         .map(Arc::as_ref)
         .chain(detached_blocks.iter());
     for block in blocks {
-        for transaction in block.transactions() {
+        for transaction in block.transactions_iter() {
             let hash = hash_key(transaction.hash_ref());
             if attached.contains(&hash)
                 && state
@@ -661,7 +671,6 @@ fn reconcile_touched_owners(
                     &hash,
                     &entry,
                     &ctx.facts.attached,
-                    &impacts.conflicts,
                     &impacts.recovery,
                     &state.snapshot,
                     ctx.snapshot,
@@ -778,6 +787,7 @@ pub(super) fn commit_reconcile(
         .back()
         .is_some_and(|block| block.hash() != snapshot.tip_hash())
     {
+        store.fault();
         return Err(Error::Fault("chain snapshot tip"));
     }
 

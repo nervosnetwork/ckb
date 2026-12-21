@@ -3,7 +3,9 @@
 use super::{Account, AccountSnapshot, Amount, Limits, owner_accounts};
 use crate::authority::model::{Entry, Error};
 use ckb_network::PeerIndex;
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// Inline owner accounting owned directly by `AuthorityState`.
 ///
@@ -83,17 +85,68 @@ impl AccountUsage {
 
     /// Check whether replacing `before` with `after` fits all account limits
     /// without mutating live usage.
+    ///
+    /// Tracks the four fixed accounts inline on the stack so non-peer commits
+    /// (local admissions, RBF, evictions, reorgs) perform zero heap allocations.
     pub(in crate::authority) fn check_delta<'a>(
         &self,
         before: impl Iterator<Item = &'a Entry>,
         after: impl Iterator<Item = &'a Entry>,
         limits: &Limits,
     ) -> Result<(), Error> {
-        let mut totals = BTreeMap::<Account, (Amount, Amount)>::new();
+        const FIXED_ACCOUNTS: [Account; 4] = [
+            Account::Accepted,
+            Account::Pipeline,
+            Account::Remote,
+            Account::History,
+        ];
+        let mut fixed = [(Amount::default(), Amount::default()); 4];
+        let mut peers: Vec<(PeerIndex, Amount, Amount)> = Vec::new();
         let mut accumulate = |entry: &Entry, is_after: bool| -> Result<(), Error> {
             for (account, amount) in owner_accounts(entry).into_iter().flatten() {
-                let pair = totals.entry(account).or_default();
-                let slot = if is_after { &mut pair.1 } else { &mut pair.0 };
+                let slot = match account {
+                    Account::Accepted => {
+                        if is_after {
+                            &mut fixed[0].1
+                        } else {
+                            &mut fixed[0].0
+                        }
+                    }
+                    Account::Pipeline => {
+                        if is_after {
+                            &mut fixed[1].1
+                        } else {
+                            &mut fixed[1].0
+                        }
+                    }
+                    Account::Remote => {
+                        if is_after {
+                            &mut fixed[2].1
+                        } else {
+                            &mut fixed[2].0
+                        }
+                    }
+                    Account::History => {
+                        if is_after {
+                            &mut fixed[3].1
+                        } else {
+                            &mut fixed[3].0
+                        }
+                    }
+                    Account::Peer(peer) => {
+                        let entry = match peers.iter_mut().find(|(p, _, _)| *p == peer) {
+                            Some(found) => found,
+                            None => {
+                                peers.push((peer, Amount::default(), Amount::default()));
+                                // Just pushed above; always present.
+                                peers
+                                    .last_mut()
+                                    .ok_or(Error::Full("quota arithmetic".into()))?
+                            }
+                        };
+                        if is_after { &mut entry.2 } else { &mut entry.1 }
+                    }
+                };
                 *slot = slot
                     .checked_add(amount)
                     .ok_or(Error::Full("quota arithmetic".into()))?;
@@ -106,13 +159,25 @@ impl AccountUsage {
         for entry in after {
             accumulate(entry, true)?;
         }
-        for (account, (old, new)) in totals {
-            self.check_account_delta(
-                account,
-                old.positive_difference(new),
-                new.positive_difference(old),
-                limits,
-            )?;
+        for (account, (old, new)) in FIXED_ACCOUNTS.into_iter().zip(fixed) {
+            if old != new {
+                self.check_account_delta(
+                    account,
+                    old.positive_difference(new),
+                    new.positive_difference(old),
+                    limits,
+                )?;
+            }
+        }
+        for (peer, old, new) in peers {
+            if old != new {
+                self.check_account_delta(
+                    Account::Peer(peer),
+                    old.positive_difference(new),
+                    new.positive_difference(old),
+                    limits,
+                )?;
+            }
         }
         Ok(())
     }

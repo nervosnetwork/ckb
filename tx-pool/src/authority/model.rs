@@ -2,17 +2,18 @@ use super::budget::{Amount, compute_owner_amount, finish_accepted_amount};
 use super::notice::Class;
 use crate::component::entry::TxEntry;
 use crate::error::Reject;
-use crate::util::OutPointSet;
+pub(super) use crate::util::OutPointKey;
+use crate::util::{FastHashMap, OutPointMap, OutPointSet};
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{Capacity, Cycle, TransactionView, cell::ResolvedTransaction},
     packed::{Byte32, OutPoint, ProposalShortId},
-    prelude::{Entity, Unpack},
+    prelude::Unpack,
 };
 use ckb_verification::cache::ScriptVerificationProof;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     fmt,
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -222,51 +223,6 @@ pub(super) fn proposal_key(hash: &[u8; 32]) -> [u8; ProposalShortId::TOTAL_SIZE]
     id
 }
 
-/// Compact stack-owned 36-byte outpoint key (`tx_hash[0..32] || index_le[32..36]`).
-///
-/// Own all bytes without retaining a transaction buffer. Unresolved outpoints
-/// come from the wire, so hash the entire key in randomly seeded maps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct OutPointKey([u8; OutPoint::TOTAL_SIZE]);
-
-impl OutPointKey {
-    #[inline]
-    pub(super) fn from_out_point(point: &OutPoint) -> Self {
-        let bytes = point
-            .as_slice()
-            .first_chunk::<{ OutPoint::TOTAL_SIZE }>()
-            .copied()
-            .unwrap_or([0u8; OutPoint::TOTAL_SIZE]);
-        Self(bytes)
-    }
-
-    #[inline]
-    pub(super) fn from_parts(tx_hash: [u8; 32], index: u32) -> Self {
-        let mut bytes = [0u8; OutPoint::TOTAL_SIZE];
-        let (head, tail) = bytes.split_at_mut(32);
-        head.copy_from_slice(&tx_hash);
-        tail.copy_from_slice(&index.to_le_bytes());
-        Self(bytes)
-    }
-
-    #[inline]
-    pub(super) fn tx_hash(&self) -> &[u8; 32] {
-        self.0.first_chunk::<32>().unwrap_or(&[0u8; 32])
-    }
-
-    #[inline]
-    pub(super) fn index(&self) -> u32 {
-        let bytes = self.0.last_chunk::<4>().copied().unwrap_or([0u8; 4]);
-        u32::from_le_bytes(bytes)
-    }
-
-    #[cfg(test)]
-    pub(super) fn to_out_point(self) -> OutPoint {
-        // `self.0` was captured directly from a validated `OutPoint::as_slice()`.
-        OutPoint::new_unchecked(ckb_types::bytes::Bytes::copy_from_slice(&self.0))
-    }
-}
-
 pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<Entry>>) -> bool {
     expected.as_ref().map(Weak::as_ptr) == current.map(Arc::as_ptr)
 }
@@ -279,8 +235,8 @@ pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<
 /// eviction read the live AuthorityState directly under one write guard.
 #[derive(Clone, Debug, Default)]
 pub(in crate::authority) struct Premises {
-    pub(super) owners: HashMap<[u8; 32], Option<Weak<Entry>>>,
-    pub(super) spenders: HashMap<OutPointKey, Option<[u8; 32]>>,
+    pub(super) owners: FastHashMap<[u8; 32], Option<Weak<Entry>>>,
+    pub(super) spenders: OutPointMap<OutPointKey, Option<[u8; 32]>>,
     has_spent: bool,
 }
 

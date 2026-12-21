@@ -538,11 +538,16 @@ impl Pool {
         peer: PeerIndex,
         submissions: Vec<(BoundedTransaction, Cycle)>,
     ) -> Result<(), (usize, Error)> {
-        let mut items = Vec::with_capacity(submissions.len());
-        for (completed, (transaction, cycles)) in submissions.into_iter().enumerate() {
-            let source = ingress::remote_source(peer, cycles).map_err(|e| (completed, e))?;
-            items.push((transaction.into_transaction(), source));
-        }
+        let deadline = ingress::remote_deadline().map_err(|e| (0, e))?;
+        let items: Vec<_> = submissions
+            .into_iter()
+            .map(|(transaction, cycles)| {
+                (
+                    transaction.into_transaction(),
+                    ingress::remote_source_at(peer, cycles, deadline),
+                )
+            })
+            .collect();
         self.ingest_chunked_batch(&items).await
     }
 

@@ -5,7 +5,7 @@ use super::{BUDGET_COOLDOWN_TTL, CooldownKey, Store};
 use crate::{
     authority::{
         budget::Limits,
-        model::{Entry, Error, OutPointKey, Status},
+        model::{Entry, Error, OutPointKey, Status, hash_key},
         notice::{Batch, Class, Effect, Outbox},
         queue::Queues,
         state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
@@ -14,7 +14,10 @@ use crate::{
 };
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
-use ckb_types::{core::BlockView, packed::ProposalShortId};
+use ckb_types::{
+    core::{BlockView, TransactionView},
+    packed::ProposalShortId,
+};
 use ckb_util::parking_lot::{Condvar, Mutex};
 use std::{
     sync::{
@@ -104,8 +107,10 @@ impl Commit<'_> {
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        self.state
-            .preflight_edits(edits.as_slice(), self.limits, self.now, &wake_keys)?;
+        if !edits.is_empty() || !wake_keys.is_empty() {
+            self.state
+                .preflight_edits(edits.as_slice(), self.limits, self.now, &wake_keys)?;
+        }
         self.reserve_effects(effects, class)?;
         if !edits.is_empty() || !wake_keys.is_empty() {
             self.state
@@ -200,13 +205,12 @@ impl Commit<'_> {
         }
     }
 
-    pub(in crate::authority) fn is_budget_cooled_down(
-        &self,
-        tx_hash: [u8; 32],
-        witness_hash: [u8; 32],
-    ) -> bool {
-        self.budget_cooldown
-            .is_active(&(tx_hash, witness_hash), self.now)
+    pub(in crate::authority) fn is_tx_budget_cooled_down(&self, tx: &TransactionView) -> bool {
+        self.budget_cooldown.has_active(self.now)
+            && self.budget_cooldown.is_active(
+                &(hash_key(tx.hash_ref()), hash_key(&tx.witness_hash())),
+                self.now,
+            )
     }
 }
 
@@ -331,8 +335,9 @@ impl Store {
         let mut descendants_len = 0usize;
         let result = {
             let mut state = self.state.write();
+            let now = Instant::now();
             if write_wait_start.is_some() {
-                write_hold_start = Some(Instant::now());
+                write_hold_start = Some(now);
             }
             if self.is_faulted() {
                 return Err(Error::Fault("closed generation"));
@@ -340,7 +345,7 @@ impl Store {
             let mut tx = Commit {
                 state: &mut state,
                 limits: &self.budget.limits,
-                now: Instant::now(),
+                now,
                 queues: &self.queues,
                 outbox: &self.outbox,
                 budget_cooldown: &self.budget_cooldown,

@@ -24,8 +24,6 @@ const MAX_DEP_EXPANSION_LIMIT: usize = 2048;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DependencySortError {
     Allocation(&'static str),
-    Arithmetic(&'static str),
-    Projection(&'static str),
 }
 
 impl std::fmt::Display for DependencySortError {
@@ -33,12 +31,6 @@ impl std::fmt::Display for DependencySortError {
         match self {
             Self::Allocation(context) => {
                 write!(formatter, "dependency-sort allocation failed: {context}")
-            }
-            Self::Arithmetic(context) => {
-                write!(formatter, "dependency-sort arithmetic overflow: {context}")
-            }
-            Self::Projection(context) => {
-                write!(formatter, "dependency-sort projection drift: {context}")
             }
         }
     }
@@ -54,6 +46,7 @@ pub(crate) fn snapshot_live_cell_data(snapshot: &Snapshot, point: &OutPoint) -> 
         .flatten()
 }
 
+#[cfg(test)]
 pub(crate) fn sort_transactions(
     transactions: &mut [TransactionView],
 ) -> Result<(), DependencySortError> {
@@ -121,6 +114,19 @@ fn dependency_order<T>(
     transaction: impl Fn(&T) -> &TransactionView,
     external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
 ) -> Result<Option<Vec<usize>>, DependencySortError> {
+    let (in_degree, children) = build_dependency_graph(items, transaction, external_cell_data)?;
+    kahn_topological_order(in_degree, &children)
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Every parent and child index comes from `0..items.len()`, matching `in_degree` and `children`."
+)]
+fn build_dependency_graph<T>(
+    items: &[T],
+    transaction: impl Fn(&T) -> &TransactionView,
+    external_cell_data: impl Fn(&OutPoint) -> Option<Bytes>,
+) -> Result<(Vec<usize>, Vec<Vec<usize>>), DependencySortError> {
     // Canonical raw hashes identify the complete output vector. Keep the last
     // cohort member for duplicate hashes, including different witnesses.
     let mut producers: HashMap<Byte32, (usize, usize)> = HashMap::new();
@@ -144,7 +150,7 @@ fn dependency_order<T>(
     let batch_cell_data = |point: &OutPoint| -> Option<Bytes> {
         let parent = producer(point)?;
         let output: u32 = point.index().unpack();
-        transaction(items.get(parent)?)
+        transaction(&items[parent])
             .outputs_data()
             .get(output as usize)
             .map(|bytes| bytes.raw_data())
@@ -171,13 +177,7 @@ fn dependency_order<T>(
             if let Some(parent) = producer(&point)
                 && parent != index
             {
-                register_edge(
-                    &mut in_degree,
-                    &mut children,
-                    parent,
-                    index,
-                    DependencyRelation::Input,
-                )?;
+                register_edge(&mut in_degree, &mut children, parent, index)?;
             }
         }
         let mut remaining_dep_slots = MAX_DEP_EXPANSION_LIMIT;
@@ -186,54 +186,58 @@ fn dependency_order<T>(
             if let Some(parent) = producer(&point)
                 && parent != index
             {
-                register_edge(
-                    &mut in_degree,
-                    &mut children,
-                    parent,
-                    index,
-                    DependencyRelation::CellDep,
-                )?;
+                register_edge(&mut in_degree, &mut children, parent, index)?;
             }
             if dep.dep_type() == dep_group_type && remaining_dep_slots > 0 {
-                let member_parents = dep_group_cache.entry(point.clone()).or_insert_with(|| {
-                    let Some(data) = batch_cell_data(&point).or_else(|| external_cell_data(&point))
-                    else {
-                        return Vec::new();
-                    };
-                    let Ok(members) = parse_dep_group_data(&data) else {
-                        return Vec::new();
-                    };
-                    members
-                        .into_iter()
-                        .take(MAX_DEP_EXPANSION_LIMIT)
-                        .filter_map(|member| producer(&member))
-                        .collect()
-                });
+                let member_parents = if let Some(cached) = dep_group_cache.get(&point) {
+                    cached
+                } else {
+                    let expanded = batch_cell_data(&point)
+                        .or_else(|| external_cell_data(&point))
+                        .and_then(|data| parse_dep_group_data(&data).ok())
+                        .map(|members| {
+                            members
+                                .into_iter()
+                                .take(MAX_DEP_EXPANSION_LIMIT)
+                                .filter_map(|member| producer(&member))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    dep_group_cache.entry(point).or_insert(expanded)
+                };
                 for &member_parent in member_parents.iter().take(remaining_dep_slots) {
                     remaining_dep_slots = remaining_dep_slots.saturating_sub(1);
                     if member_parent != index {
-                        register_edge(
-                            &mut in_degree,
-                            &mut children,
-                            member_parent,
-                            index,
-                            DependencyRelation::CellDep,
-                        )?;
+                        register_edge(&mut in_degree, &mut children, member_parent, index)?;
                     }
                 }
             }
         }
     }
 
-    // Producer lookup is no longer needed; release it before the sort buffers.
-    drop(producers);
+    // Both lookup tables drop on return before Kahn's sort allocates its buffers.
+    Ok((in_degree, children))
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Every node and edge index was constructed within `0..in_degree.len()`."
+)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "Each edge decrements `in_degree[child]` once, matching its earlier increment."
+)]
+fn kahn_topological_order(
+    mut in_degree: Vec<usize>,
+    children: &[Vec<usize>],
+) -> Result<Option<Vec<usize>>, DependencySortError> {
     let mut ready = BinaryHeap::new();
     ready
         .try_reserve(in_degree.len())
         .map_err(|_| DependencySortError::Allocation("ready queue"))?;
     ready.extend(
         (0..in_degree.len())
-            .filter(|&index| in_degree.get(index).is_some_and(|degree| *degree == 0))
+            .filter(|&index| in_degree[index] == 0)
             .map(Reverse),
     );
     let mut sorted = Vec::new();
@@ -242,21 +246,9 @@ fn dependency_order<T>(
         .map_err(|_| DependencySortError::Allocation("sorted indexes"))?;
     while let Some(Reverse(index)) = ready.pop() {
         sorted.push(index);
-        let planned_children = children
-            .get(index)
-            .ok_or(DependencySortError::Projection("ready child-list index"))?;
-        for &child in planned_children {
-            let degree = in_degree
-                .get_mut(child)
-                .ok_or(DependencySortError::Projection(
-                    "ready child indegree index",
-                ))?;
-            *degree = degree
-                .checked_sub(1)
-                .ok_or(DependencySortError::Projection(
-                    "dependency indegree underflow",
-                ))?;
-            if *degree == 0 {
+        for &child in &children[index] {
+            in_degree[child] -= 1;
+            if in_degree[child] == 0 {
                 ready.push(Reverse(child));
             }
         }
@@ -265,61 +257,26 @@ fn dependency_order<T>(
     Ok((sorted.len() == in_degree.len()).then_some(sorted))
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Callers pass valid indices in `0..in_degree.len()`."
+)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "In-degree equals the number of pushed child edges, bounded by available memory."
+)]
 fn register_edge(
     in_degree: &mut [usize],
     children: &mut [Vec<usize>],
     parent: usize,
     child: usize,
-    relation: DependencyRelation,
 ) -> Result<(), DependencySortError> {
-    let degree = in_degree
-        .get_mut(child)
-        .ok_or(DependencySortError::Projection(
-            relation.child_index_error(),
-        ))?;
-    let next_degree = degree
-        .checked_add(1)
-        .ok_or(DependencySortError::Arithmetic(relation.degree_error()))?;
-    let planned_children = children
-        .get_mut(parent)
-        .ok_or(DependencySortError::Projection(
-            relation.parent_index_error(),
-        ))?;
-    planned_children
+    children[parent]
         .try_reserve(1)
         .map_err(|_| DependencySortError::Allocation("child-list growth"))?;
-    planned_children.push(child);
-    *degree = next_degree;
+    children[parent].push(child);
+    in_degree[child] += 1;
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum DependencyRelation {
-    Input,
-    CellDep,
-}
-
-impl DependencyRelation {
-    const fn child_index_error(self) -> &'static str {
-        match self {
-            Self::Input => "child indegree index",
-            Self::CellDep => "dep child indegree index",
-        }
-    }
-
-    const fn degree_error(self) -> &'static str {
-        match self {
-            Self::Input => "child indegree",
-            Self::CellDep => "dep child indegree",
-        }
-    }
-
-    const fn parent_index_error(self) -> &'static str {
-        match self {
-            Self::Input => "parent child-list index",
-            Self::CellDep => "dep parent child-list index",
-        }
-    }
 }
 
 #[cfg(test)]

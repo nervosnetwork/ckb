@@ -10,7 +10,11 @@ use super::super::{
     waiting::pending_producer,
 };
 use super::Resolution;
-use crate::{error::Reject, util::compact_packed, verification::check_tx_fee_with_min_fee_rate};
+use crate::{
+    error::Reject,
+    util::{OutPointMap, compact_packed},
+    verification::check_tx_fee_with_min_fee_rate,
+};
 use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
@@ -28,7 +32,7 @@ use ckb_types::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashSet},
     mem::size_of,
     sync::Arc,
 };
@@ -97,7 +101,6 @@ fn resolve_inner(
     config: &TxPoolConfig,
     expected_view: Option<u64>,
 ) -> Result<(Arc<Snapshot>, Resolution), Error> {
-    store.budget.limits.fits_per_job(entry)?;
     let points = prefetch_points(&entry.transaction, store.budget.limits.per_job.edges);
     let mut premises = Premises::default();
     let obs = store.observe_resolution(None, &points, &mut premises)?;
@@ -174,7 +177,7 @@ pub(in crate::authority) fn resolve_prefetched(
     view: u64,
     snapshot: &Snapshot,
     premises: Premises,
-    prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
+    prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
 ) -> Result<Resolution, Error> {
     store.budget.limits.fits_per_job(entry)?;
     let provider = Provider::with_prefetched(store, snapshot, premises, prefetched);
@@ -219,7 +222,7 @@ pub(in crate::authority) fn resolve_prefetched(
 #[derive(Default)]
 struct Observed {
     premises: Premises,
-    cells: HashMap<OutPointKey, (CellMeta, usize)>,
+    cells: OutPointMap<OutPointKey, (CellMeta, usize)>,
     pool: BTreeSet<OutPoint>,
     bytes: usize,
     error: Option<Error>,
@@ -228,7 +231,7 @@ struct Observed {
 struct Provider<'a> {
     store: &'a Store,
     snapshot: &'a Snapshot,
-    prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
+    prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
     observed: RefCell<Observed>,
     max_bytes: usize,
     max_edges: usize,
@@ -237,14 +240,14 @@ struct Provider<'a> {
 impl<'a> Provider<'a> {
     #[cfg(test)]
     fn new(store: &'a Store, snapshot: &'a Snapshot) -> Self {
-        Self::with_prefetched(store, snapshot, Premises::default(), HashMap::new())
+        Self::with_prefetched(store, snapshot, Premises::default(), OutPointMap::default())
     }
 
     fn with_prefetched(
         store: &'a Store,
         snapshot: &'a Snapshot,
         premises: Premises,
-        prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
+        prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
     ) -> Self {
         Self {
             store,

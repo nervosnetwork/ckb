@@ -54,9 +54,10 @@ pub(in crate::authority) fn commit_clear(
 enum RecoveryTier {
     Accepted = 0,
     Detached = 1,
-    PreacceptedTrusted = 2,
-    PreacceptedRemote = 3,
-    ReplacedHistory = 4,
+    PreacceptedLocal = 2,
+    PreacceptedProposal = 3,
+    PreacceptedRemote = 4,
+    ReplacedHistory = 5,
 }
 
 struct RecoveryCandidate {
@@ -83,10 +84,12 @@ fn collect_recovery_candidates(
         } else if let Some(source) = current_source(entry, &state.snapshot, snapshot) {
             let tier = if matches!(entry.phase, Phase::Replaced(_)) {
                 RecoveryTier::ReplacedHistory
-            } else if matches!(source, Source::Remote { .. }) {
-                RecoveryTier::PreacceptedRemote
             } else {
-                RecoveryTier::PreacceptedTrusted
+                match source {
+                    Source::Local | Source::Recovery => RecoveryTier::PreacceptedLocal,
+                    Source::Proposal { .. } => RecoveryTier::PreacceptedProposal,
+                    Source::Remote { .. } => RecoveryTier::PreacceptedRemote,
+                }
             };
             (source, tier)
         } else {
@@ -120,7 +123,6 @@ fn order_recovery_candidates(
     candidates.sort_unstable_by_key(|item| {
         (
             item.tier,
-            item.source.priority(),
             item.arrival,
             hash_key(item.transaction.hash_ref()),
         )

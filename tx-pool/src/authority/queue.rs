@@ -9,7 +9,7 @@ use ckb_network::PeerIndex;
 use ckb_util::parking_lot::Mutex;
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry as BTreeEntry},
     ops::Bound::{Excluded, Unbounded},
     sync::{
         Arc, Weak,
@@ -43,6 +43,15 @@ pub(super) enum WorkSelection {
     SmallOnly,
     Any,
 }
+
+#[derive(Clone, Copy)]
+enum PacingPass {
+    UnpacedOnly,
+    All,
+}
+
+const PACED_PASSES: [PacingPass; 2] = [PacingPass::UnpacedOnly, PacingPass::All];
+const ALL_PASS: [PacingPass; 1] = [PacingPass::All];
 
 #[derive(Clone, Copy)]
 enum SizeClass {
@@ -91,8 +100,12 @@ struct OwnerQueue {
     large: BTreeMap<Key, Weak<Entry>>,
 }
 impl OwnerQueue {
+    fn is_empty(&self) -> bool {
+        self.small.is_empty() && self.large.is_empty()
+    }
+
     /// The lowest key across the selected size classes for this owner.
-    fn front(&self, selection: WorkSelection) -> Option<(SizeClass, &Key, &Weak<Entry>)> {
+    fn front(&self, selection: WorkSelection) -> Option<(SizeClass, &Weak<Entry>)> {
         let small = self
             .small
             .first_key_value()
@@ -106,12 +119,34 @@ impl OwnerQueue {
             .into_iter()
             .chain(large)
             .min_by(|(_, a, _), (_, b, _)| a.cmp(b))
+            .map(|(size, _, entry)| (size, entry))
     }
 
     fn entries_mut(&mut self, size: SizeClass) -> &mut BTreeMap<Key, Weak<Entry>> {
         match size {
             SizeClass::Small => &mut self.small,
             SizeClass::Large => &mut self.large,
+        }
+    }
+}
+
+/// Drained queue lanes kept alive until post-lock drop frees their `BTreeMap`s.
+#[allow(
+    dead_code,
+    reason = "Owned solely to defer deallocating drained lane maps until after lock release."
+)]
+pub(super) struct RetiredQueues(Lane, Lane);
+
+#[cfg(test)]
+impl RetiredQueues {
+    pub(super) fn queued_len(&self) -> usize {
+        self.0.len.saturating_add(self.1.len)
+    }
+
+    pub(super) fn lane_len(&self, stage: WorkStage) -> usize {
+        match stage {
+            WorkStage::Resolve => self.0.len,
+            WorkStage::Verify => self.1.len,
         }
     }
 }
@@ -132,8 +167,7 @@ struct Lane {
 }
 
 impl Lane {
-    /// Remove a key and settle its owner row and the lane count together.
-    /// Owner updates name the exact entry; Pop already selected under this lock.
+    /// Remove an exact entry by key and settle its owner row and lane count together.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "Each successful removal owns one entry already included in the lane count."
@@ -143,25 +177,50 @@ impl Lane {
         owner: WorkOwner,
         size: SizeClass,
         key: &Key,
-        expected: Option<&Arc<Entry>>,
+        expected: &Arc<Entry>,
     ) -> bool {
-        let Some(queue) = self.owners.get_mut(&owner) else {
+        let BTreeEntry::Occupied(mut owner_entry) = self.owners.entry(owner) else {
             return false;
         };
-        let entries = queue.entries_mut(size);
-        let matches = expected.is_none_or(|entry| {
-            entries
-                .get(key)
-                .is_some_and(|old| std::ptr::eq(old.as_ptr(), Arc::as_ptr(entry)))
-        });
-        let removed = matches && entries.remove(key).is_some();
+        let entries = owner_entry.get_mut().entries_mut(size);
+        let removed = match entries.entry(*key) {
+            BTreeEntry::Occupied(entry)
+                if std::ptr::eq(entry.get().as_ptr(), Arc::as_ptr(expected)) =>
+            {
+                entry.remove();
+                true
+            }
+            _ => false,
+        };
         if removed {
             self.len -= 1;
         }
-        if queue.small.is_empty() && queue.large.is_empty() {
-            self.owners.remove(&owner);
+        if owner_entry.get().is_empty() {
+            owner_entry.remove();
         }
         removed
+    }
+
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Popping the first entry of a non-empty owner map removes one counted entry."
+    )]
+    fn pop_owner_front(&mut self, owner: WorkOwner, size: SizeClass) -> bool {
+        let BTreeEntry::Occupied(mut owner_entry) = self.owners.entry(owner) else {
+            return false;
+        };
+        let popped = owner_entry
+            .get_mut()
+            .entries_mut(size)
+            .pop_first()
+            .is_some();
+        if popped {
+            self.len -= 1;
+        }
+        if owner_entry.get().is_empty() {
+            owner_entry.remove();
+        }
+        popped
     }
 }
 
@@ -202,44 +261,34 @@ impl Queues {
     }
 
     fn decrement_len(&self, stage: WorkStage) {
-        self.total_len.fetch_sub(1, AtomicOrdering::SeqCst);
+        self.total_len.fetch_sub(1, AtomicOrdering::AcqRel);
         if stage == WorkStage::Verify {
-            self.verify_len.fetch_sub(1, AtomicOrdering::SeqCst);
+            self.verify_len.fetch_sub(1, AtomicOrdering::AcqRel);
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.total_len.load(AtomicOrdering::SeqCst) == 0
+        self.total_len.load(AtomicOrdering::Acquire) == 0
     }
 
     pub(super) fn has_verify_work(&self) -> bool {
-        self.verify_len.load(AtomicOrdering::SeqCst) > 0
+        self.verify_len.load(AtomicOrdering::Acquire) > 0
     }
 
     /// Remaining work in both queues; selected jobs have already been removed.
     pub(super) fn queued_len(&self) -> usize {
-        self.total_len.load(AtomicOrdering::SeqCst)
+        self.total_len.load(AtomicOrdering::Acquire)
     }
 
-    pub(super) fn take(&self) -> Self {
+    pub(super) fn take(&self) -> RetiredQueues {
         let mut resolve = self.resolve.lock();
         let mut verify = self.verify.lock();
         let taken_resolve = std::mem::take(&mut *resolve);
         let taken_verify = std::mem::take(&mut *verify);
-        let taken_verify_len = taken_verify.len;
-        let taken_len = taken_resolve.len.saturating_add(taken_verify_len);
-        self.total_len.store(0, AtomicOrdering::SeqCst);
-        self.verify_len.store(0, AtomicOrdering::SeqCst);
+        self.total_len.store(0, AtomicOrdering::Release);
+        self.verify_len.store(0, AtomicOrdering::Release);
         self.paced_peers.clear();
-        Self {
-            resolve: Mutex::new(taken_resolve),
-            verify: Mutex::new(taken_verify),
-            total_len: AtomicUsize::new(taken_len),
-            verify_len: AtomicUsize::new(taken_verify_len),
-            paced_peers: DeadlineCache::new(PEER_PACING_CAPACITY),
-            order: self.order,
-            large_threshold: self.large_threshold,
-        }
+        RetiredQueues(taken_resolve, taken_verify)
     }
 
     fn lane(&self, stage: WorkStage) -> &Mutex<Lane> {
@@ -303,9 +352,9 @@ impl Queues {
         let entries = queue.entries_mut(size);
         if entries.insert(key, Arc::downgrade(entry)).is_none() {
             lane.len += 1;
-            self.total_len.fetch_add(1, AtomicOrdering::SeqCst);
+            self.total_len.fetch_add(1, AtomicOrdering::AcqRel);
             if stage == WorkStage::Verify {
-                self.verify_len.fetch_add(1, AtomicOrdering::SeqCst);
+                self.verify_len.fetch_add(1, AtomicOrdering::AcqRel);
             }
         }
     }
@@ -320,11 +369,7 @@ impl Queues {
         else {
             return;
         };
-        if self
-            .lane(stage)
-            .lock()
-            .remove(owner, size, &key, Some(entry))
-        {
+        if self.lane(stage).lock().remove(owner, size, &key, entry) {
             self.decrement_len(stage);
         }
     }
@@ -338,18 +383,13 @@ impl Queues {
         budget: &Arc<ActiveBudget>,
     ) -> Result<Option<(Arc<Entry>, ActivePermit)>, Error> {
         let mut lane = self.lane(stage).lock();
-        let (pacing_active, now) = if self.paced_peers.is_non_empty() {
-            let now = Instant::now();
-            (self.paced_peers.has_active(now), Some(now))
+        let now = self.paced_peers.active_now();
+        let passes: &[PacingPass] = if now.is_some() {
+            &PACED_PASSES
         } else {
-            (false, None)
+            &ALL_PASS
         };
-        let passes: &[bool] = if pacing_active {
-            &[true, false]
-        } else {
-            &[false]
-        };
-        for &skip_paced in passes {
+        for &pass in passes {
             let mut cursor = lane.cursor;
             let bound = lane.owners.len();
             for _ in 0..bound {
@@ -363,7 +403,7 @@ impl Queues {
                     return Ok(None);
                 };
                 cursor = Some(owner);
-                if skip_paced
+                if matches!(pass, PacingPass::UnpacedOnly)
                     && let WorkOwner::Peer(peer) = owner
                     && let Some(now) = now
                     && self.paced_peers.is_active(&peer, now)
@@ -374,9 +414,9 @@ impl Queues {
                     let head = lane.owners.get(&owner).and_then(|queue| {
                         queue
                             .front(selection)
-                            .map(|(size, key, entry)| (size, *key, entry.upgrade()))
+                            .map(|(size, entry)| (size, entry.upgrade()))
                     });
-                    let Some((size, key, entry)) = head else {
+                    let Some((size, entry)) = head else {
                         break;
                     };
                     let selected = match entry {
@@ -389,7 +429,7 @@ impl Queues {
                         },
                         None => None,
                     };
-                    if lane.remove(owner, size, &key, None) {
+                    if lane.pop_owner_front(owner, size) {
                         self.decrement_len(stage);
                     }
                     if let Some(selected) = selected {

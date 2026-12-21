@@ -110,9 +110,10 @@ pub(super) fn append_proposal_callbacks(
     if let Some([]) = proposals {
         return Ok(());
     }
-    let graph = SurvivingGraph::new(state, edits);
+    let mut graph: Option<SurvivingGraph<'_>> = None;
     let mut transitions = Vec::new();
     let mut record = |hash: [u8; 32], before: Status, after: Status| {
+        let graph = graph.get_or_insert_with(|| SurvivingGraph::new(state, edits));
         if let Some((entry, value)) = graph.owner(&hash) {
             let eff_before = value.status_with(|| before);
             let eff_after = value.status_with(|| after);
@@ -143,6 +144,9 @@ pub(super) fn append_proposal_callbacks(
     if transitions.is_empty() {
         return Ok(());
     }
+    let Some(graph) = graph else {
+        return Ok(());
+    };
     transitions.sort_unstable_by_key(|(hash, ..)| *hash);
 
     let connected = transitions

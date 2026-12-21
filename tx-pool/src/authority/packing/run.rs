@@ -218,11 +218,11 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         let (_, Reverse(index)) = key;
         let index = *index;
         let aggregate = self.aggregates[index];
-        if !self.states[index].queued()
-            || key != &package_order_key(index, &self.selection.candidates[index], aggregate)
-        {
-            return Err(PackingError::Projection);
-        }
+        debug_assert!(
+            self.states[index].queued()
+                && key == &package_order_key(index, &self.selection.candidates[index], aggregate),
+            "queued packing candidate must match its stored aggregate"
+        );
         Ok(Some((index, aggregate)))
     }
 

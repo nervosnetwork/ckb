@@ -775,8 +775,7 @@ fn live_eviction_clamps_wide_fees_and_rejects_resource_overflow() {
             .try_fold(Aggregate::default(), |total, owner| {
                 total.checked_add(Aggregate::one(owner.accepted().unwrap()))
             });
-        assert!(matches!(total, Err(Error::Rejected(Reject::Full(reason)))
-            if reason == "accepted pool aggregate capacity overflow"));
+        assert!(total.is_none());
     }
 }
 

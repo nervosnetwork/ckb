@@ -289,10 +289,7 @@ async fn chain_failure_during_builder_replay_releases_request_and_preserves_pers
     assert!(BoundedTransaction::try_new(transaction.clone()).is_ok());
     write_snapshot(
         &pool.config.persisted_data,
-        PersistenceSnapshot {
-            accepted: vec![transaction],
-            recovery: Vec::new(),
-        },
+        PersistenceSnapshot::new(vec![transaction], Vec::new()),
     )
     .unwrap();
     let persisted = pool.config.persisted_data.with_extension("v2");
@@ -523,10 +520,7 @@ async fn startup_replay_callback_reads_succeed_while_external_read_slots_are_sat
     let persisted_path = directory.path().join("pool");
     write_snapshot(
         &persisted_path,
-        PersistenceSnapshot {
-            accepted: vec![replay_tx.clone()],
-            recovery: Vec::new(),
-        },
+        PersistenceSnapshot::new(vec![replay_tx.clone()], Vec::new()),
     )
     .unwrap();
 

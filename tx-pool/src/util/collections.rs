@@ -12,6 +12,10 @@
 //!   maximum-deadline horizon (`AtomicU64`) so expired entries never keep
 //!   hot callers pinned on the mutex slow path.
 
+use ckb_types::{
+    packed::{OutPoint, OutPoint as PackedOutPoint},
+    prelude::Entity,
+};
 use ckb_util::parking_lot::Mutex;
 use lru::LruCache;
 use std::collections::hash_map::RandomState;
@@ -197,6 +201,51 @@ impl Hasher for OutPointHasher {
     }
 }
 
+/// Compact stack-owned 36-byte outpoint key (`tx_hash[0..32] || index_le[32..36]`).
+///
+/// Owns all bytes inline without retaining any transaction or block `Bytes` buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct OutPointKey([u8; PackedOutPoint::TOTAL_SIZE]);
+
+impl OutPointKey {
+    #[inline]
+    pub(crate) fn from_out_point(point: &OutPoint) -> Self {
+        let bytes = point
+            .as_slice()
+            .first_chunk::<{ PackedOutPoint::TOTAL_SIZE }>()
+            .copied()
+            .unwrap_or([0u8; PackedOutPoint::TOTAL_SIZE]);
+        Self(bytes)
+    }
+
+    #[inline]
+    pub(crate) fn from_parts(tx_hash: [u8; 32], index: u32) -> Self {
+        let mut bytes = [0u8; PackedOutPoint::TOTAL_SIZE];
+        let (head, tail) = bytes.split_at_mut(32);
+        head.copy_from_slice(&tx_hash);
+        tail.copy_from_slice(&index.to_le_bytes());
+        Self(bytes)
+    }
+
+    #[inline]
+    pub(crate) fn tx_hash(&self) -> &[u8; 32] {
+        self.0.first_chunk::<32>().unwrap_or(&[0u8; 32])
+    }
+
+    #[inline]
+    pub(crate) fn index(&self) -> u32 {
+        let bytes = self.0.last_chunk::<4>().copied().unwrap_or([0u8; 4]);
+        u32::from_le_bytes(bytes)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn to_out_point(self) -> OutPoint {
+        // `self.0` was captured directly from validated `OutPoint` bytes or parts.
+        OutPoint::new_unchecked(ckb_types::bytes::Bytes::copy_from_slice(&self.0))
+    }
+}
+
 /// Fast per-process-seeded `HashMap` keyed by packed `OutPointKey`s.
 pub(crate) type OutPointMap<K, V> = HashMap<K, V, OutPointBuildHasher>;
 
@@ -213,10 +262,9 @@ pub(crate) fn out_point_map<K, V>(capacity: usize) -> OutPointMap<K, V> {
 ///
 /// `max_deadline_nanos` stores `0` when empty or `1 + deadline_nanos_since_origin`
 /// (monotonic maximum over all inserted deadlines since the last `clear`/empty
-/// drain). All writes to `max_deadline_nanos` happen under `entries.lock()`, so
-/// concurrent `record` and `clear` calls cannot hide a live entry, while callers
-/// immediately return to the lock-free fast path once `now >= max_deadline` even
-/// if expired keys are never queried again.
+/// drain). Recording raises the horizon under `entries.lock()` via `fetch_max`;
+/// `active_now` may CAS an expired horizon back to `0` once real time has
+/// passed it, so steady-state callers skip both `Instant::now()` and the mutex.
 pub(crate) struct DeadlineCache<K: Eq + Hash> {
     origin: Instant,
     max_deadline_nanos: AtomicU64,
@@ -239,21 +287,39 @@ impl<K: Eq + Hash> DeadlineCache<K> {
             .min(u64::MAX - 1)
     }
 
+    /// Return `Some(Instant::now())` iff the lock-free horizon indicates at
+    /// least one entry could still be active right now. Resets an expired
+    /// horizon to `0` via CAS so subsequent calls avoid `Instant::now()`.
     #[inline]
-    pub(crate) fn is_non_empty(&self) -> bool {
-        self.max_deadline_nanos.load(Ordering::SeqCst) != 0
+    pub(crate) fn active_now(&self) -> Option<Instant> {
+        let horizon = self.max_deadline_nanos.load(Ordering::Acquire);
+        if horizon == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        if self.elapsed_nanos(now) < horizon.saturating_sub(1) {
+            Some(now)
+        } else {
+            let _ = self.max_deadline_nanos.compare_exchange(
+                horizon,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            None
+        }
     }
 
     /// Lock-free check whether any recorded entry could still be active at `now`.
     #[inline]
     pub(crate) fn has_active(&self, now: Instant) -> bool {
-        let horizon = self.max_deadline_nanos.load(Ordering::SeqCst);
+        let horizon = self.max_deadline_nanos.load(Ordering::Acquire);
         horizon != 0 && self.elapsed_nanos(now) < horizon.saturating_sub(1)
     }
 
     fn raise_horizon(&self, deadline: Instant) {
         let encoded = self.elapsed_nanos(deadline).saturating_add(1);
-        self.max_deadline_nanos.fetch_max(encoded, Ordering::SeqCst);
+        self.max_deadline_nanos.fetch_max(encoded, Ordering::AcqRel);
     }
 
     pub(crate) fn record(&self, key: K, deadline: Instant) {
@@ -288,7 +354,7 @@ impl<K: Eq + Hash> DeadlineCache<K> {
             Some(_) => {
                 entries.pop(key);
                 if entries.is_empty() {
-                    self.max_deadline_nanos.store(0, Ordering::SeqCst);
+                    self.max_deadline_nanos.store(0, Ordering::Release);
                 }
                 false
             }
@@ -297,12 +363,9 @@ impl<K: Eq + Hash> DeadlineCache<K> {
     }
 
     pub(crate) fn clear(&self) {
-        if !self.is_non_empty() {
-            return;
-        }
         let mut entries = self.entries.lock();
         entries.clear();
-        self.max_deadline_nanos.store(0, Ordering::SeqCst);
+        self.max_deadline_nanos.store(0, Ordering::Release);
     }
 }
 
@@ -342,12 +405,21 @@ mod tests {
     }
 
     #[test]
+    fn deadline_cache_active_now_resets_expired_horizon() {
+        let cache = DeadlineCache::new(8);
+        let expired = Instant::now();
+        cache.record(1u64, expired);
+        assert!(cache.active_now().is_none());
+        assert_eq!(cache.max_deadline_nanos.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn deadline_cache_zero_capacity_never_latches_non_empty() {
         let cache = DeadlineCache::new(0);
         let now = Instant::now();
         cache.record(1u64, now + Duration::from_secs(10));
         cache.record_max(2u64, now + Duration::from_secs(10));
-        assert!(!cache.is_non_empty());
+        assert!(cache.active_now().is_none());
         assert!(!cache.has_active(now));
     }
 }

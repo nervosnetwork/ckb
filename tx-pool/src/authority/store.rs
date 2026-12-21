@@ -20,12 +20,12 @@ use super::{
     state::{AuthorityState, WAKE_PAGE},
     template::TemplateSource,
 };
-use crate::util::DeadlineCache;
+use crate::util::{DeadlineCache, OutPointMap, out_point_map};
 use ckb_app_config::TxPoolConfig;
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
-    core::cell::CellMeta,
+    core::{TransactionView, cell::CellMeta},
     packed::{Byte32, OutPoint},
 };
 #[cfg(any(test, feature = "internal"))]
@@ -33,7 +33,6 @@ use ckb_util::parking_lot::Mutex;
 use ckb_util::parking_lot::{RwLock, RwLockReadGuard};
 use commit::ReorgGate;
 use std::{
-    collections::HashMap,
     ops::Bound::{Excluded, Unbounded},
     sync::{
         Arc,
@@ -56,7 +55,7 @@ pub(super) struct ResolutionObservation {
     pub(super) view: u64,
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) before: Option<Arc<Entry>>,
-    pub(super) prefetched: HashMap<OutPointKey, Option<Arc<Entry>>>,
+    pub(super) prefetched: OutPointMap<OutPointKey, Option<Arc<Entry>>>,
 }
 
 fn observe_point(
@@ -294,6 +293,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn is_budget_cooled_down(
         &self,
         tx_hash: [u8; 32],
@@ -302,6 +302,14 @@ impl Store {
     ) -> bool {
         self.budget_cooldown
             .is_active(&(tx_hash, witness_hash), now)
+    }
+
+    pub(super) fn is_tx_budget_cooled_down(&self, tx: &TransactionView, now: Instant) -> bool {
+        self.budget_cooldown.has_active(now)
+            && self.budget_cooldown.is_active(
+                &(hash_key(tx.hash_ref()), hash_key(&tx.witness_hash())),
+                now,
+            )
     }
 
     pub(super) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
@@ -314,12 +322,17 @@ impl Store {
     }
 
     pub(super) fn next_arrival(&self) -> Result<u64, Error> {
-        self.arrival
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |old| old.checked_add(1))
-            .map_err(|_| {
+        match self
+            .arrival
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(1)
+            }) {
+            Ok(current) => Ok(current),
+            Err(_) => {
                 self.fault();
-                Error::Fault("arrival counter")
-            })
+                Err(Error::Fault("arrival counter"))
+            }
+        }
     }
 
     pub(super) fn fault(&self) {
@@ -332,6 +345,7 @@ impl Store {
         self.work.notify_waiters();
         self.outbox.failed.notify_waiters();
         self.outbox.changed.notify_waiters();
+        self.outbox.room.notify_waiters();
         self.outbox.notify_publisher();
         self.budget.active_changed.notify_waiters();
     }
@@ -386,7 +400,7 @@ impl Store {
         points: &[OutPointKey],
         premises: &mut Premises,
     ) -> Result<ResolutionObservation, Error> {
-        let mut prefetched = HashMap::with_capacity(points.len());
+        let mut prefetched = out_point_map(points.len());
         premises.reserve(points.len());
         let state = self.state.read();
         let view = state.view;
@@ -538,7 +552,7 @@ impl Store {
             }
         }
         let dependencies = DependencyFacts {
-            no_pool_parents: state.children.is_empty() && state.descendants.is_empty(),
+            no_pool_parents: state.children.is_empty(),
             no_spent_deps: state.spent_deps_count == 0,
         };
         Captured {

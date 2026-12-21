@@ -799,7 +799,7 @@ impl TxPoolController {
         &self,
         hash: Byte32,
     ) -> Result<GetTransactionWithStatusResult, AnyError> {
-        self.run_read_sync_nested(|pool| pool.transaction_blocking(&self.handle, &hash))
+        self.run_read_sync_nested(|pool| pool.transaction_sync(&hash))
     }
 
     /// Mainly used for compact block reconstruction and block proposal pre-broadcasting
@@ -862,7 +862,7 @@ impl TxPoolController {
 
     /// query the details of a transaction in the pool
     pub fn get_tx_detail(&self, tx_hash: Byte32) -> Result<PoolTxDetailInfo, AnyError> {
-        self.run_read_sync(|pool| pool.detail_blocking(&self.handle, &tx_hash))
+        self.run_read_sync(|pool| pool.detail_sync(&tx_hash))
     }
 
     /// Saves tx pool into disk.

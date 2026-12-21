@@ -86,7 +86,7 @@ fn validate_rbf_topology(
     removed: &FastHashSet<[u8; 32]>,
     max_ancestors_count: usize,
 ) -> Result<(), Error> {
-    let descendants: FastHashSet<[u8; 32]> = removed.difference(direct).copied().collect();
+    let is_removed_descendant = |hash: &[u8; 32]| removed.contains(hash) && !direct.contains(hash);
     let mut producers = FastHashSet::default();
     for point in candidate.transaction.input_pts_iter() {
         let key = OutPointKey::from_out_point(&point);
@@ -94,7 +94,7 @@ fn validate_rbf_topology(
             return Err(Reject::RBFRejected("new Tx contains unconfirmed inputs".into()).into());
         }
         let producer = *key.tx_hash();
-        if descendants.contains(&producer) {
+        if is_removed_descendant(&producer) {
             return Err(Reject::RBFRejected(
                 "new Tx contains inputs in descendants of to be replaced Tx".into(),
             )
@@ -107,15 +107,20 @@ fn validate_rbf_topology(
             producers.insert(producer);
         }
     }
-    let ancestor_limit = producers
-        .len()
-        .checked_mul(max_ancestors_count)
-        .ok_or_else(overflow)?;
-    if !state_ancestors(state, producers, None, ancestor_limit)?.is_disjoint(&descendants) {
-        return Err(Reject::RBFRejected(
-            "Tx ancestors have common with conflict Tx descendants".into(),
-        )
-        .into());
+    if !producers.is_empty() {
+        let ancestor_limit = producers
+            .len()
+            .checked_mul(max_ancestors_count)
+            .ok_or_else(overflow)?;
+        if state_ancestors(state, producers, None, ancestor_limit)?
+            .iter()
+            .any(is_removed_descendant)
+        {
+            return Err(Reject::RBFRejected(
+                "Tx ancestors have common with conflict Tx descendants".into(),
+            )
+            .into());
+        }
     }
     for point in verified.resolved().transaction.related_dep_out_points() {
         if removed.contains(&hash_key(&point.tx_hash())) {
@@ -202,30 +207,15 @@ pub(super) fn rbf(
     })
 }
 
-/// Validate input double-spend exclusion and pool-producer backing after
-/// RBF / eviction removals. Read-before-spend (`cell_dep` / `dep_group`)
-/// compatibility is validated separately by `validate_read_before_spend_backing`
-/// once causal ancestry is known.
-pub(super) fn validate_backing(
-    state: &AuthorityState,
+/// Validate that none of the candidate's resolved pool producers were removed
+/// as direct RBF conflicts. Input double-spends are already covered by `rbf()`,
+/// and eviction protects all `candidate_ancestors`.
+pub(super) fn validate_pool_backing(
     verified: &Verified,
     removed: &FastHashSet<[u8; 32]>,
 ) -> Result<(), Error> {
-    let resolved = verified.resolved();
-    if resolved.premises.has_spent() {
-        for cell in &resolved.transaction.resolved_inputs {
-            let key = OutPointKey::from_out_point(&cell.out_point);
-            if state
-                .spenders
-                .get(&key)
-                .is_some_and(|spender| !removed.contains(spender))
-            {
-                return Err(Reject::Resolve(OutPointError::Dead(cell.out_point.clone())).into());
-            }
-        }
-    }
     if !removed.is_empty() {
-        for point in &resolved.pool_cells {
+        for point in &verified.resolved().pool_cells {
             if removed.contains(&hash_key(&point.tx_hash())) {
                 return Err(Reject::Resolve(OutPointError::Dead(point.clone())).into());
             }
@@ -243,20 +233,18 @@ pub(super) fn validate_backing(
 ///   are ordered lazily during post-selection block packing.
 pub(super) fn validate_read_before_spend_backing(
     state: &AuthorityState,
-    candidate_hash: [u8; 32],
     verified: &Verified,
     candidate_ancestors: &FastHashSet<[u8; 32]>,
     late_descendants: &FastHashSet<[u8; 32]>,
-    removed: &FastHashSet<[u8; 32]>,
 ) -> Result<(), Error> {
     let resolved = verified.resolved();
+    // Both `candidate_ancestors` and `late_descendants` already exclude
+    // `removed` and `candidate_hash` by construction.
     if resolved.premises.has_spent() && !candidate_ancestors.is_empty() {
         for point in resolved.transaction.related_dep_out_points() {
             let key = OutPointKey::from_out_point(point);
-            if let Some(&spender) = state.spenders.get(&key)
-                && !removed.contains(&spender)
-                && spender != candidate_hash
-                && candidate_ancestors.contains(&spender)
+            if let Some(spender) = state.spenders.get(&key)
+                && candidate_ancestors.contains(spender)
             {
                 return Err(Reject::Resolve(OutPointError::Dead(point.clone())).into());
             }
@@ -267,22 +255,17 @@ pub(super) fn validate_read_before_spend_backing(
             state,
             &resolved.transaction.resolved_inputs,
             late_descendants,
-            removed,
         )?;
         // Transitive bridge check: when `anc` is a causal ancestor of
         // `candidate` and `candidate` becomes a parent of `late_desc`, `anc`
         // becomes a strict causal ancestor of `late_desc` and cannot spend a
         // cell that `late_desc` reads as a `cell_dep`.
         for anc_hash in candidate_ancestors {
-            if removed.contains(anc_hash) {
-                continue;
-            }
             let anc_accepted = accepted(state.owner(anc_hash).ok_or(Error::Stale)?)?;
             check_inputs_against_late_readers(
                 state,
                 &anc_accepted.transaction.resolved_inputs,
                 late_descendants,
-                removed,
             )?;
         }
     }
@@ -293,13 +276,12 @@ fn check_inputs_against_late_readers(
     state: &AuthorityState,
     inputs: &[ckb_types::core::cell::CellMeta],
     late_descendants: &FastHashSet<[u8; 32]>,
-    removed: &FastHashSet<[u8; 32]>,
 ) -> Result<(), Error> {
     for cell in inputs {
         let key = OutPointKey::from_out_point(&cell.out_point);
         if let Some(readers) = state.cell_deps.get(&key) {
             for reader in readers.iter() {
-                if !removed.contains(reader) && late_descendants.contains(reader) {
+                if late_descendants.contains(reader) {
                     return Err(Reject::Resolve(OutPointError::Dead(cell.out_point.clone())).into());
                 }
             }
@@ -345,8 +327,23 @@ pub(super) fn validate_family_budget(
     if extra > MAX_POOL_MUTATION_CANDIDATES {
         return Err(component_limit());
     }
+    // In a finite DAG, every surviving ancestor's family is a subset of at
+    // least one surviving causal root's family, so checking only surviving
+    // roots is both necessary and sufficient.
     for root in ancestors {
-        let known = state.descendant_count(root)?.saturating_add(1);
+        let root_accepted = accepted(state.owner(root).ok_or(Error::Stale)?)?;
+        let is_surviving_root = if removed.is_empty() {
+            root_accepted.parents.is_empty()
+        } else {
+            root_accepted
+                .parents
+                .iter()
+                .all(|parent| removed.contains(&hash_key(parent)))
+        };
+        if !is_surviving_root {
+            continue;
+        }
+        let known = state.descendants.get(root).map_or(1, |agg| agg.count);
         if known.saturating_add(extra) <= MAX_POOL_MUTATION_CANDIDATES {
             continue;
         }

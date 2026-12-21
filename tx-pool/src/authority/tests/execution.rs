@@ -192,17 +192,15 @@ async fn maintenance_exports_accepted_statuses_and_observes_clear() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn leaf_transaction_query_retains_read_capacity_without_a_runtime_handoff() {
+async fn point_transaction_query_bypasses_heavy_read_permits_without_runtime_handoff() {
     let (pool, _, _, _) = fixture_with_config(TxPoolConfig {
         min_rbf_rate: ckb_types::core::FeeRate::from_u64(1000),
         ..config()
     });
     let hash = accept(&pool.store, output_tx(9900), 1, 17, Status::Pending);
+    // Point transaction lookups are O(1) (including live descendant totals) and
+    // must not stall behind saturated heavy-read permits or require block_in_place.
     let held = pool.reads.acquire_many(2).await.unwrap();
-    assert!(pool.transaction(&hash).now_or_never().is_none());
-    drop(held);
-    // A blocking handoff is forbidden within LocalSet. The leaf projection is
-    // bounded and in memory, while larger descendant queries keep that boundary.
     let found = tokio::task::LocalSet::new()
         .run_until(pool.transaction(&hash))
         .await
@@ -210,6 +208,7 @@ async fn leaf_transaction_query_retains_read_capacity_without_a_runtime_handoff(
     assert_eq!(found.transaction.unwrap().hash(), hash);
     assert_eq!(found.cycles, Some(17));
     assert!(found.min_replace_fee.is_some());
+    drop(held);
     assert_eq!(pool.reads.available_permits(), 2);
     pool.stop();
     assert!(pool.transaction(&hash).await.is_err());
@@ -2037,10 +2036,7 @@ async fn persistence_replay_serves_a_callback_query_before_startup_can_complete(
     let transaction = fund(&pool, 9014);
     crate::persisted::write_snapshot(
         &configuration.persisted_data,
-        PersistenceSnapshot {
-            accepted: vec![transaction.clone()],
-            recovery: Vec::new(),
-        },
+        PersistenceSnapshot::new(vec![transaction.clone()], Vec::new()),
     )
     .unwrap();
     let target = transaction.hash();
@@ -2093,10 +2089,7 @@ async fn replay_query_unwind_is_counted_before_startup_and_faults_the_generation
     let preview = fund(&pool, 9_016);
     crate::persisted::write_snapshot(
         &configuration.persisted_data,
-        PersistenceSnapshot {
-            accepted: vec![replayed.clone()],
-            recovery: Vec::new(),
-        },
+        PersistenceSnapshot::new(vec![replayed.clone()], Vec::new()),
     )
     .unwrap();
     let path = configuration.persisted_data.with_extension("v2");
@@ -3353,12 +3346,9 @@ async fn saved_replacement_history_reenters_through_verified_recovery() {
     );
     let blocked = within(
         restored.replay(
-            PersistenceSnapshot {
-                accepted: vec![replacement.clone()],
-                recovery: saved.recovery.clone(),
-            }
-            .prepare_replay()
-            .unwrap(),
+            PersistenceSnapshot::new(vec![replacement.clone()], saved.recovery.clone())
+                .prepare_replay()
+                .unwrap(),
         ),
     )
     .await
@@ -3373,12 +3363,9 @@ async fn saved_replacement_history_reenters_through_verified_recovery() {
     );
     let result = within(
         restored.replay(
-            PersistenceSnapshot {
-                accepted: Vec::new(),
-                recovery: saved.recovery,
-            }
-            .prepare_replay()
-            .unwrap(),
+            PersistenceSnapshot::new(Vec::new(), saved.recovery)
+                .prepare_replay()
+                .unwrap(),
         ),
     )
     .await
@@ -3593,12 +3580,9 @@ async fn persistence_save_and_replay_recovers_dep_group_member_across_all_orders
                 .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
         );
         let snapshot = restored.current_snapshot();
-        let prepared = crate::persisted::PersistenceSnapshot {
-            accepted: Vec::new(),
-            recovery,
-        }
-        .prepare_replay_with_snapshot(&snapshot)
-        .unwrap();
+        let prepared = crate::persisted::PersistenceSnapshot::new(Vec::new(), recovery)
+            .prepare_replay_with_snapshot(&snapshot)
+            .unwrap();
         let (loaded, rejected) = within(restored.replay(prepared)).await.unwrap();
         assert_eq!((loaded, rejected), (3, 0));
         for tx in [&member_m, &group_g, &reader_r] {

@@ -17,7 +17,7 @@ use super::{
     eviction::EvictionKey,
     membership::Aggregate,
     model::{Entry, Error, OutPointKey, Premises, Status, matches_weak, proposal_key},
-    queue::Queues,
+    queue::{Queues, RetiredQueues},
     ranks::RankedPriorities,
 };
 use crate::util::{FastHashMap, FastHashSet, OutPointMap, fast_hash_set};
@@ -141,7 +141,7 @@ fn remove_reader<K: Eq + Hash>(
 pub(super) struct Retired {
     pub(super) owners: Vec<Arc<Entry>>,
     pub(super) state: Option<Box<AuthorityState>>,
-    pub(super) queues: Option<Queues>,
+    pub(super) queues: Option<RetiredQueues>,
     pub(super) snapshot: Option<Arc<Snapshot>>,
 }
 
@@ -172,7 +172,7 @@ pub(super) struct AuthorityState {
     /// Live descendant closure aggregates for accepted owners with at least one
     /// accepted child (`count > 1`). Leaves are omitted (`Aggregate::one`).
     pub(super) descendants: FastHashMap<[u8; 32], Aggregate>,
-    pub(super) waiters: HashMap<OutPointKey, WaitRow>,
+    pub(super) waiters: OutPointMap<OutPointKey, WaitRow>,
     pub(super) dirty_wakes: BTreeSet<OutPointKey>,
     /// Monotonic high-water mark across retired `WaitRow` lifetimes so a newly
     /// recreated row never aliases an in-flight wake page's pass number.
@@ -214,7 +214,7 @@ impl AuthorityState {
             spent_deps_count: 0,
             children: FastHashMap::default(),
             descendants: FastHashMap::default(),
-            waiters: HashMap::new(),
+            waiters: OutPointMap::default(),
             dirty_wakes: BTreeSet::new(),
             wake_epoch: 0,
             waiting_owners: BTreeSet::new(),

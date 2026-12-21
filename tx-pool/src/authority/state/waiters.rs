@@ -2,10 +2,13 @@
 //! wake-pass pagination for [`AuthorityState`].
 
 use super::{AuthorityState, CommitOutcome, OwnerEdit};
-use crate::authority::model::{Entry, Error, OutPointKey, Phase};
+use crate::{
+    authority::model::{Entry, Error, OutPointKey, Phase},
+    util::OutPointSet,
+};
 use ckb_types::packed::OutPoint;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, hash_map::Entry as MapEntry},
+    collections::{BTreeMap, BTreeSet, hash_map::Entry as MapEntry},
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,
 };
@@ -43,17 +46,23 @@ impl WaitRow {
     }
 }
 
-fn for_each_derived_wake_key(
-    edits: &[OwnerEdit],
-    mut visit: impl FnMut(OutPointKey) -> Result<(), Error>,
-) -> Result<(), Error> {
+fn for_each_derived_wake_key(edits: &[OwnerEdit], mut visit: impl FnMut(OutPointKey)) {
     for edit in edits {
         if edit.after.is_none()
             && let Some(before) = edit.before.as_ref().filter(|e| e.preaccepted())
         {
             for idx in 0..before.transaction.outputs().len() {
-                visit(OutPointKey::from_parts(edit.hash, idx as u32))?;
+                visit(OutPointKey::from_parts(edit.hash, idx as u32));
             }
+        }
+        // An in-place Accepted -> Accepted update on the same transaction body
+        // (for example pruning confirmed parents) changes neither inputs nor outputs.
+        if let (Some(before), Some(after)) = (&edit.before, &edit.after)
+            && before.accepted().is_some()
+            && after.accepted().is_some()
+            && Arc::ptr_eq(&before.transaction, &after.transaction)
+        {
+            continue;
         }
         for entry in edit
             .before
@@ -62,52 +71,22 @@ fn for_each_derived_wake_key(
             .filter(|e| e.accepted().is_some())
         {
             for idx in 0..entry.transaction.outputs().len() {
-                visit(OutPointKey::from_parts(edit.hash, idx as u32))?;
+                visit(OutPointKey::from_parts(edit.hash, idx as u32));
             }
             for point in entry.transaction.input_pts_iter() {
-                visit(OutPointKey::from_out_point(&point))?;
+                visit(OutPointKey::from_out_point(&point));
             }
         }
     }
-    Ok(())
 }
 
 impl AuthorityState {
-    pub(super) fn preflight_waiters(
-        &self,
-        edits: &[OwnerEdit],
-        wake_keys: &[OutPointKey],
-    ) -> Result<(), Error> {
-        let check_key = |key: &OutPointKey| -> Result<(), Error> {
-            if let Some(row) = self.waiters.get(key) {
-                row.next_pass
-                    .checked_add(1)
-                    .ok_or(Error::Fault("wake pass"))?;
-            }
-            Ok(())
-        };
-        for key in wake_keys {
-            check_key(key)?;
-        }
-        for_each_derived_wake_key(edits, |key| check_key(&key))?;
-        for edit in edits {
-            if let Some(after) = &edit.after
-                && let Phase::Replaced(triggers) = &after.phase
-            {
-                for key in triggers.keys() {
-                    check_key(&OutPointKey::from_out_point(key))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn collect_derived_wake_keys(
         &self,
         edits: &[OwnerEdit],
         had_waiters: bool,
         extra_wake_keys: &mut Vec<OutPointKey>,
-    ) -> Result<(), Error> {
+    ) {
         let creating_waiters = edits.iter().any(|edit| {
             edit.after
                 .as_ref()
@@ -116,18 +95,15 @@ impl AuthorityState {
         if creating_waiters {
             for_each_derived_wake_key(edits, |key| {
                 extra_wake_keys.push(key);
-                Ok(())
-            })?;
+            });
         } else if had_waiters {
             let waiters = &self.waiters;
             for_each_derived_wake_key(edits, |key| {
                 if waiters.contains_key(&key) {
                     extra_wake_keys.push(key);
                 }
-                Ok(())
-            })?;
+            });
         }
-        Ok(())
     }
 
     pub(super) fn register_and_fire_waiters(
@@ -142,10 +118,10 @@ impl AuthorityState {
                 && new_wait_entries
                     .iter()
                     .any(|(_, entry)| matches!(entry.phase, Phase::Replaced(_)));
-            let wake_set: HashSet<OutPointKey> = if needs_wake_set {
+            let wake_set: OutPointSet<OutPointKey> = if needs_wake_set {
                 extra_wake_keys.iter().copied().collect()
             } else {
-                HashSet::new()
+                OutPointSet::default()
             };
             for (hash, entry) in new_wait_entries {
                 match &entry.phase {
@@ -170,12 +146,9 @@ impl AuthorityState {
             }
         }
         if had_waiters && !extra_wake_keys.is_empty() && !self.waiters.is_empty() {
-            let mut seen_wakes = HashSet::new();
+            let mut seen_wakes = OutPointSet::default();
             for key in extra_wake_keys {
-                if self.waiters.contains_key(&key)
-                    && seen_wakes.insert(key)
-                    && self.start_wake(&key)?
-                {
+                if seen_wakes.insert(key) && self.start_wake(&key)? {
                     outcome.maintenance_ready = true;
                 }
             }

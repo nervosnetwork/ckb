@@ -97,13 +97,11 @@ impl Pool {
         self.read_blocking(handle, || query::entry_info(&self.store, &self.config))
     }
 
-    pub(crate) fn detail_blocking(
+    pub(crate) fn detail_sync(
         &self,
-        handle: &Handle,
         hash: &Byte32,
     ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
-        // `query::detail` computes ranks inline without `block_in_place` once a read permit is held.
-        let _permit = self.read_permit_blocking(handle)?;
+        self.open()?;
         query::detail(&self.store, hash, &self.config)
     }
 
@@ -112,8 +110,7 @@ impl Pool {
         &self,
         hash: &Byte32,
     ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
-        self.read(|| query::detail(&self.store, hash, &self.config))
-            .await
+        self.detail_sync(hash)
     }
 
     pub(crate) fn live_cell(
@@ -228,17 +225,12 @@ impl Pool {
         ))
     }
 
-    pub(crate) fn transaction_blocking(
+    pub(crate) fn transaction_sync(
         &self,
-        handle: &Handle,
         hash: &Byte32,
     ) -> Result<TransactionWithStatus, AnyError> {
-        // `query::transaction` is an O(1) point read under one `state.read()`,
-        // so run it inline under the read permit without `block_in_place`.
-        let found = {
-            let _permit = self.read_permit_blocking(handle)?;
-            query::transaction(&self.store, hash, &self.config)?
-        };
+        self.open()?;
+        let found = query::transaction(&self.store, hash, &self.config)?;
         self.finish_transaction_lookup(hash, found)
     }
 
@@ -247,11 +239,7 @@ impl Pool {
         &self,
         hash: &Byte32,
     ) -> Result<TransactionWithStatus, AnyError> {
-        let found = {
-            let _permit = self.read_permit().await?;
-            query::transaction(&self.store, hash, &self.config)?
-        };
-        self.finish_transaction_lookup(hash, found)
+        self.transaction_sync(hash)
     }
 
     pub(crate) fn recent_count(&self) -> Option<u64> {
@@ -266,21 +254,20 @@ impl Pool {
         mode: EstimateMode,
         fallback: bool,
     ) -> Result<ckb_types::core::FeeRate, AnyError> {
-        let estimated = self.read_blocking(handle, || {
-            Ok(self
+        let _permit = self.read_permit_blocking(handle)?;
+        block_offload(|| {
+            match self
                 .estimator
-                .estimate_fee_rate_with_samples(mode, || query::fee_samples(&self.store)))
-        })?;
-        match estimated {
-            Ok(rate) => Ok(rate),
-            Err(error) if !fallback => Err(error.into()),
-            Err(_) => {
-                let target = FeeEstimator::target_blocks_for_estimate_mode(mode);
-                Ok(self.read_blocking(handle, || {
-                    query::estimate_fee(&self.store, &self.config, target)
-                })?)
+                .estimate_fee_rate_with_samples(mode, || query::fee_samples(&self.store))
+            {
+                Ok(rate) => Ok(rate),
+                Err(error) if !fallback => Err(error.into()),
+                Err(_) => {
+                    let target = FeeEstimator::target_blocks_for_estimate_mode(mode);
+                    Ok(query::estimate_fee(&self.store, &self.config, target)?)
+                }
             }
-        }
+        })
     }
 
     #[cfg(feature = "internal")]

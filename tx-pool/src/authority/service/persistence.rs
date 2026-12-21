@@ -85,7 +85,7 @@ pub(super) fn persistence_snapshot(
     } = captured;
     let accepted = Selection::new(&owners, &snapshot, max_ancestors)?.replay_transactions()?;
     let recovery = recovery_transactions(owners, &snapshot);
-    Ok(PersistenceSnapshot { accepted, recovery })
+    Ok(PersistenceSnapshot::new(accepted, recovery))
 }
 
 /// A confirmed spend invalidates optional history and anything that needs
