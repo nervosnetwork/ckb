@@ -891,6 +891,29 @@ all three trailing windows to fail. This tolerates short allocator spikes
 and can miss smaller leaks. Scheduled Linux CI runs this check separately
 from the three-node workload.
 
+#### Investigating high RSS on macOS
+
+Compare the default run with `MallocLargeCache=0 make test-dst-p2p-fanout-soak`.
+Keep the seeds, test binary and host fixed. Use this setting only for the
+diagnostic run. It changes allocator behavior and is not part of the replay
+or the CI pass criteria.
+
+For a breakdown, pause the test after collecting each sample and before the
+next seed starts. Run `vmmap -summary PID` on the test process during the
+pause. Compare resident bytes in `Malloc Large (empty)` with allocated bytes
+in the malloc zone table. Sampling after the next seed starts includes new
+node allocations.
+
+In a local arm64 comparison over seeds 7–14, the final default RSS was
+979 MiB, including about 844 MiB of resident empty large allocations in the
+adjacent snapshot. With large allocation caching disabled, final RSS was
+103 MiB. The default malloc zone reported about 21 MiB allocated in both
+snapshots. Three further runs without sampling pauses and with the cache
+disabled ended at 149, 106 and 120 MiB. Large allocation caching explains
+most of the difference on that host. Small retained
+allocations can still grow, so also inspect the per-seed samples, reference
+checks, descriptors, threads and database locks.
+
 ### Seeded Relay exploration
 
 Run `CKB_DST_SEEDS=0,1,2,3 make test-dst-p2p-explore` to exercise a single
