@@ -889,3 +889,71 @@ fn duplicate_unknown_hash_from_one_peer_has_one_request_source() {
         "one peer cannot amplify one unknown hash into repeated request slots"
     );
 }
+
+#[test]
+fn oversized_relay_tx_isolates_valid_sibling_and_settles_oversized_raw() {
+    let (_chain, mut relayer, always_success) = build_chain(1);
+    let shared = Arc::clone(&relayer.shared);
+    let state = shared.state();
+    let peer = PeerIndex::from(41);
+
+    let valid = new_transaction(&relayer, 900, &always_success);
+    let oversized_raw = new_transaction(&relayer, 901, &always_success)
+        .as_advanced_builder()
+        .set_outputs_data(vec![
+            Bytes::from(vec![0u8; TRANSACTION_SIZE_LIMIT as usize + 64]).pack(),
+        ])
+        .build();
+    let oversized_witness = new_transaction(&relayer, 902, &always_success)
+        .as_advanced_builder()
+        .witness(Bytes::from(vec![0u8; TRANSACTION_SIZE_LIMIT as usize + 64]).pack())
+        .build();
+    assert!(oversized_raw.data().raw().total_size() as u64 > TRANSACTION_SIZE_LIMIT);
+    assert!(oversized_witness.data().raw().total_size() as u64 <= TRANSACTION_SIZE_LIMIT);
+    assert!(oversized_witness.data().serialized_size_in_block() as u64 > TRANSACTION_SIZE_LIMIT);
+
+    // 1. Oversized raw tx + valid sibling in one RelayTransactions batch:
+    //    valid sibling is submitted; oversized raw tx is marked known and removed from requests.
+    state.add_ask_for_txs(peer, vec![oversized_raw.hash(), valid.hash()]);
+    state.pop_ask_for_txs();
+    let body = |tx: &ckb_types::core::TransactionView| {
+        packed::RelayTransaction::new_builder()
+            .transaction(tx.data())
+            .cycles(1u64)
+            .build()
+    };
+    let (status, _) =
+        receive_response(&mut relayer, peer, vec![body(&oversized_raw), body(&valid)]);
+    assert!(status.is_ok());
+    assert!(
+        state.already_known_tx(&valid.hash()),
+        "valid sibling must not be poisoned by an oversized tx in the same batch"
+    );
+    assert!(
+        state.already_known_tx(&oversized_raw.hash()),
+        "permanently oversized raw tx must be marked known so it is never re-requested"
+    );
+    assert!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&oversized_raw.hash())
+            .is_none()
+    );
+
+    // 2. Witness-only oversized tx + valid sibling: valid sibling succeeds and
+    //    the witness-bloated hash is NOT marked permanently known.
+    let valid2 = new_transaction(&relayer, 903, &always_success);
+    state.add_ask_for_txs(peer, vec![oversized_witness.hash(), valid2.hash()]);
+    state.pop_ask_for_txs();
+    let (status, _) = receive_response(
+        &mut relayer,
+        peer,
+        vec![body(&oversized_witness), body(&valid2)],
+    );
+    assert!(status.is_ok());
+    assert!(state.already_known_tx(&valid2.hash()));
+    assert!(
+        !state.already_known_tx(&oversized_witness.hash()),
+        "witness-only bloat must not poison the hash in tx_filter"
+    );
+}

@@ -993,3 +993,61 @@ fn summary_tracks_phase_and_snapshot_changes_without_retaining_removed_maximum()
         (0, 0, 0)
     );
 }
+
+#[test]
+fn cold_detail_runs_ancestor_sum_once_and_hot_pending_skips_recomputation() {
+    use std::sync::atomic::Ordering;
+
+    let store = store();
+    let limit = config().max_ancestors_count;
+    let a = accept(&store, output_tx(9_400), 1_000, 10, Status::Pending);
+    let b = accept(
+        &store,
+        spend(9_401, &[OutPoint::new(a, 0)], &[]),
+        2_000,
+        10,
+        Status::Pending,
+    );
+    let c = accept(
+        &store,
+        spend(9_402, &[OutPoint::new(b, 0)], &[]),
+        3_000,
+        10,
+        Status::Pending,
+    );
+    let p = accept(&store, output_tx(9_403), 4_000, 10, Status::Proposed);
+
+    let reset_calls = || {
+        store
+            .state_read()
+            .ancestor_sum_calls
+            .swap(0, Ordering::SeqCst)
+    };
+
+    // Cold Pending query must not run ancestor_sum in `try_detail_without_rebuild`;
+    // it runs exactly once under `rebuild_detail_permitted`.
+    let _ = reset_calls();
+    let cold = store.ranked_detail(&c, limit).unwrap();
+    assert_eq!(cold.ancestors_count, 2);
+    assert_eq!(cold.pending_count, 3);
+    assert_eq!(
+        reset_calls(),
+        1,
+        "cold detail query must call ancestor_sum at most once"
+    );
+
+    // Hot inline Pending query hits `unproposed_ranks` with zero `ancestor_sum` calls.
+    let hot = store.ranked_detail(&c, limit).unwrap();
+    assert_eq!(hot.ancestors_count, 2);
+    assert_eq!(hot.rank_in_pending, cold.rank_in_pending);
+    assert_eq!(
+        reset_calls(),
+        0,
+        "hot inline detail query must skip ancestor_sum"
+    );
+
+    // Proposed entry with certified limit succeeds without rebuilding ranks.
+    let prop = store.ranked_detail(&p, limit).unwrap();
+    assert_eq!(prop.entry_status, "proposed");
+    assert_eq!(prop.ancestors_count, 0);
+}

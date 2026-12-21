@@ -115,7 +115,7 @@ struct Shared {
 /// immediately after capacity is released, without snowballing into async
 /// fallback tasks.
 #[derive(Clone)]
-pub(in crate::authority) struct CapacitySignal {
+pub(crate) struct CapacitySignal {
     shared: Arc<Shared>,
 }
 
@@ -189,7 +189,7 @@ impl ComputePool {
         Arc::clone(&self.shared.worker_pauses)
     }
 
-    pub(super) fn signal(&self) -> CapacitySignal {
+    pub(crate) fn signal(&self) -> CapacitySignal {
         CapacitySignal {
             shared: Arc::clone(&self.shared),
         }

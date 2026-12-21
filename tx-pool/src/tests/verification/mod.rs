@@ -97,7 +97,7 @@ async fn runner_external_errors_preserve_interruption_and_script_attribution() {
     }
 }
 
-pub(super) fn snapshot(consensus: Arc<ckb_chain_spec::consensus::Consensus>) -> Arc<Snapshot> {
+pub(crate) fn snapshot(consensus: Arc<ckb_chain_spec::consensus::Consensus>) -> Arc<Snapshot> {
     let tmp = TempDir::new().unwrap();
     let store = ChainDB::new(RocksDB::open_in(&tmp, 1), Default::default());
     Arc::new(Snapshot::new(
@@ -110,7 +110,7 @@ pub(super) fn snapshot(consensus: Arc<ckb_chain_spec::consensus::Consensus>) -> 
     ))
 }
 
-pub(super) fn program_transaction(
+pub(crate) fn program_transaction(
     version: ScriptVersion,
     programs: &[&'static [u8]],
 ) -> Arc<ResolvedTransaction> {

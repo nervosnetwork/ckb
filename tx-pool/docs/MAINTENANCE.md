@@ -62,7 +62,7 @@ independent state-transition oracle for their combined result, including clear.
 
 For a template optional-content change, start with `fit_optional_content`:
 selected proposals consume bytes before compatible uncles, and only selected proposals
-participate in conflict filtering. `TemplateSource::from_content` owns invalidation
+participate in conflict filtering. `TemplateSource::from_selected` owns invalidation
 premises for the final DAO-filtered transactions and selected proposals.
 Preserve the dependency-first proposal prefix in `BlockSelection`: it
 includes Pending causal ancestors and crosses Gap/Proposed prerequisites.

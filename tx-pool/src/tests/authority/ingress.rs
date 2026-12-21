@@ -133,3 +133,84 @@ fn budget_cooldown_sheds_remote_replay_only_and_clears_on_reorg() {
     );
     assert!(store.point(tx_c.hash_ref()).1.is_some());
 }
+
+#[test]
+fn malformed_peer_ban_with_over_100_preaccepted_members_resets_without_faulting() {
+    use crate::{
+        authority::notice::Effect, constants::MAX_POOL_MUTATION_CANDIDATES,
+        service::TxVerificationResult,
+    };
+
+    for trigger_on_owned in [false, true] {
+        let store = store();
+        let peer: PeerIndex = if trigger_on_owned { 42 } else { 41 }.into();
+        let source = remote_source(peer, 1_000).unwrap();
+        let count = MAX_POOL_MUTATION_CANDIDATES + 5;
+        let mut owned = Vec::with_capacity(count);
+        for i in 0..count {
+            let tx = Arc::new(
+                TransactionBuilder::default()
+                    .input(CellInput::new(
+                        OutPoint::new(Byte32::new([1u8; 32]), i as u32),
+                        0,
+                    ))
+                    .output(
+                        CellOutput::new_builder()
+                            .capacity(Capacity::bytes(100).unwrap())
+                            .build(),
+                    )
+                    .output_data(Bytes::new().pack())
+                    .build(),
+            );
+            assert!(
+                commit_ingress(&store, Arc::clone(&tx), source)
+                    .unwrap()
+                    .is_none()
+            );
+            owned.push(tx);
+        }
+        let view = store.snapshot().0;
+        let reject = Reject::Malformed("bad".to_owned(), "peer test".to_owned());
+        let batch = if trigger_on_owned {
+            let target = store.point(owned[0].hash_ref()).1.unwrap();
+            commit_rejection(
+                &store,
+                view,
+                &Premises::default(),
+                Some(target),
+                owned[0].hash_ref(),
+                source,
+                reject,
+            )
+            .expect("verify-stage ban with >100 peer members must not overflow remote_batch")
+            .expect("ban emits bounded notice batch")
+        } else {
+            let unowned = valid_tx(99);
+            commit_rejection(
+                &store,
+                view,
+                &Premises::default(),
+                None,
+                unowned.hash_ref(),
+                source,
+                reject,
+            )
+            .expect("ingress-stage ban with >100 peer members must not overflow remote_batch")
+            .expect("ban emits bounded notice batch")
+        };
+
+        assert!(!store.is_faulted());
+        assert_eq!(batch.effects().len(), 2);
+        assert!(matches!(batch.effects()[0], Effect::PeerBanned(_)));
+        assert!(matches!(
+            batch.effects()[1],
+            Effect::Relay(TxVerificationResult::GenerationReset)
+        ));
+        let state = store.state_read();
+        assert!(state.is_peer_banned(peer, Instant::now()));
+        assert!(!state.peer_members.contains_key(&peer));
+        for tx in &owned {
+            assert!(state.owner(&hash_key(tx.hash_ref())).is_none());
+        }
+    }
+}

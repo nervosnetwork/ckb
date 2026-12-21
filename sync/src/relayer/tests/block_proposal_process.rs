@@ -299,3 +299,52 @@ fn delayed_proposals_bound_peer_and_global_slots_and_reuse_them_after_drain() {
     assert_eq!(next.len(), 1);
     assert_eq!(next.get(&id(TOTAL)).unwrap().len(), 2);
 }
+
+#[test]
+fn oversized_proposal_does_not_poison_valid_sibling_proposal() {
+    use ckb_types::core::tx_pool::TRANSACTION_SIZE_LIMIT;
+
+    let (_chain, relayer, always_success_out_point) = build_chain(5);
+    let valid = new_transaction(&relayer, 1, &always_success_out_point);
+    let oversized = new_transaction(&relayer, 2, &always_success_out_point)
+        .as_advanced_builder()
+        .set_outputs_data(vec![
+            Bytes::from(vec![0u8; TRANSACTION_SIZE_LIMIT as usize + 64]).pack(),
+        ])
+        .build();
+    assert!(
+        oversized.data().serialized_size_in_block() as u64 > TRANSACTION_SIZE_LIMIT
+            && oversized.data().total_size() + valid.data().total_size()
+                <= MAX_RELAY_TXS_BYTES_PER_BATCH
+    );
+
+    let proposals = vec![oversized.proposal_short_id(), valid.proposal_short_id()];
+    relayer
+        .shared
+        .state()
+        .request_proposals(proposals, 1, Some(7.into()));
+
+    let content = packed::BlockProposal::new_builder()
+        .transactions(vec![oversized.data(), valid.data()])
+        .build();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let process = BlockProposalProcess::new(content.as_reader(), &relayer, 7.into());
+    assert_eq!(rt.block_on(process.execute()), Status::ok());
+
+    let mock: Arc<dyn CKBProtocolContext + Sync> =
+        Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !relayer.shared.state().already_known_tx(&valid.hash()) {
+                relayer.send_bulk_of_tx_hashes(&mock).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("valid sibling proposal must reach tx-pool and become known");
+    });
+    assert!(!relayer.shared.state().already_known_tx(&oversized.hash()));
+}

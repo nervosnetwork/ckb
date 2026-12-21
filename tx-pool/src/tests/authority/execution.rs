@@ -4646,3 +4646,82 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
     drop(held);
     assert_eq!(pool.reads.available_permits(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_local_vm_interrupts_on_block_scripts_pause_and_compute_local_awaits_headroom() {
+    use ckb_chain_spec::consensus::ConsensusBuilder;
+    use ckb_script::ScriptVersion;
+    use ckb_types::core::hardfork::HardForks;
+    use ckb_verification::TxVerifyEnv;
+
+    // 1. Sync local VM on ComputePool worker interrupts promptly on `PauseScope::BlockScripts`.
+    let compute = ComputePool::new(2);
+    let (verification, _bg_rx, local_rx) = VerificationControl::channel(ChunkCommand::Resume);
+    verification.attach_local_pauses(compute.worker_pauses());
+    let snap = crate::verification::tests::snapshot(Arc::new(
+        ConsensusBuilder::default()
+            .hardfork_switch(HardForks::new_dev())
+            .build(),
+    ));
+    let rtx = crate::verification::tests::program_transaction(
+        ScriptVersion::V2,
+        &[include_bytes!("../../../../script/testdata/infinite_loop")],
+    );
+    let env = Arc::new(TxVerifyEnv::new_submit(snap.tip_header()));
+    let cache = Arc::new(RwLock::new(init_cache()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let sync_task = tokio::spawn({
+        let snap = Arc::clone(&snap);
+        let rtx = Arc::clone(&rtx);
+        let env = Arc::clone(&env);
+        let cache = Arc::clone(&cache);
+        let local_rx = local_rx.clone();
+        async move {
+            compute
+                .run_permitted(move || {
+                    let _ = entered_tx.send(());
+                    crate::verification::try_verify_rtx_sync(
+                        &snap,
+                        &rtx,
+                        env,
+                        &cache,
+                        &local_rx,
+                        u64::MAX,
+                    )
+                })
+                .await
+        }
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    // Wait briefly so the worker enters the VM loop, then pause BlockScripts.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    verification
+        .set_paused(PauseScope::BlockScripts, true)
+        .unwrap();
+    let result = within(sync_task).await.unwrap().unwrap();
+    assert!(
+        result.is_none(),
+        "BlockScripts pause must interrupt running sync local VM and trigger async fallback"
+    );
+
+    // 2. `compute_local` awaits both `self.cpu` and `local_headroom_cpu` concurrently.
+    let (pool, _, _, _) = pool_fixture();
+    let Some(headroom) = pool.local_headroom_cpu.as_ref().map(Arc::clone) else {
+        return;
+    };
+    let bg_held = Arc::clone(&pool.cpu)
+        .try_acquire_many_owned(pool.cpu.available_permits() as u32)
+        .unwrap();
+    let hr_held = Arc::clone(&headroom)
+        .try_acquire_many_owned(headroom.available_permits() as u32)
+        .unwrap();
+    let mut waiter = Box::pin(pool.compute_local());
+    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+    // Releasing headroom while `self.cpu` stays saturated must wake `compute_local`.
+    drop(hr_held);
+    let acquired = within(waiter).await.unwrap();
+    drop(acquired);
+    drop(bg_held);
+}

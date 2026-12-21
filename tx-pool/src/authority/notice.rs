@@ -395,9 +395,16 @@ impl Outbox {
             .and_then(|b| b.checked_add(all_effects.checked_mul(effect::PER_EFFECT_BUDGET_BYTES)?))
             .ok_or_else(arithmetic)?
             .max(MIN_BATCH_BUDGET_BYTES);
-        let parents = limits
+        // `HashSet<Byte32>` rounds capacity up to a power-of-two table load bound
+        // (at most `2 * len + 3` including small tables), so size the parent-hint
+        // budget for the worst-case `parents.capacity()`.
+        let max_parent_capacity = limits
             .per_job
             .edges
+            .checked_mul(2)
+            .and_then(|c| c.checked_add(3))
+            .ok_or_else(arithmetic)?;
+        let parents = max_parent_capacity
             .checked_mul(effect::UNKNOWN_PARENT_OVERHEAD)
             .and_then(|b| b.checked_add(effect::PER_EFFECT_BUDGET_BYTES))
             .ok_or_else(arithmetic)?;

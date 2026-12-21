@@ -827,7 +827,7 @@ The sole template loop caches three independent layers in
     `CacheHit(state, limits) == FreshPacking(state, limits)`).
   On a miss, `Cache::pack_transactions` returns `PackedOwners::Borrowed` so
   template assembly records selected owners in O(K) via
-  `TemplateSource::from_content` without cloning the full accepted pool or
+  `TemplateSource::from_selected` without cloning the full accepted pool or
   bumping extra `Arc` reference counts.
 
 Proposal phases come from the new snapshot on every call, and publication still

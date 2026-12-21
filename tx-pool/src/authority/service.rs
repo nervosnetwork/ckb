@@ -43,7 +43,7 @@ use ckb_types::{
 };
 use ckb_util::parking_lot::Mutex;
 use ckb_verification::cache::TxVerificationCache;
-pub(in crate::authority) use compute::CapacitySignal;
+pub(crate) use compute::CapacitySignal;
 pub(crate) use compute::{ComputePool, LocalStep, LocalTask, PushErrorKind, current_worker_pause};
 #[cfg(feature = "internal")]
 use std::collections::BTreeSet;
@@ -237,13 +237,13 @@ impl VerificationControl {
 
 /// Computation admitted through the pool's capacity and pause gate. The owned
 /// permit stays with the caller while synchronous or asynchronous work runs.
-pub(super) struct ComputePermit {
+pub(crate) struct ComputePermit {
     permit: Option<OwnedSemaphorePermit>,
     signal: Option<compute::CapacitySignal>,
 }
 
 impl ComputePermit {
-    fn new(permit: OwnedSemaphorePermit, signal: compute::CapacitySignal) -> Self {
+    pub(crate) fn new(permit: OwnedSemaphorePermit, signal: compute::CapacitySignal) -> Self {
         Self {
             permit: Some(permit),
             signal: Some(signal),
@@ -272,7 +272,7 @@ pub(crate) struct PermitLease<'a> {
 }
 
 impl<'a> PermitLease<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         permit: &'a mut Option<ComputePermit>,
         semaphore: &'a Arc<Semaphore>,
         signal: compute::CapacitySignal,

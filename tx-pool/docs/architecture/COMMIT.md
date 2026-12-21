@@ -84,18 +84,19 @@ log means a missing or incompatible change, so the writer retries. Otherwise
 it checks each new owner against the block's transactions, spends and proposal
 statuses. Even a full log can prove a plan valid if all intervening changes fit.
 
-If reconciliation runs out of capacity, `commit_recover_bounded` takes reorg
-priority and captures candidates under a read guard. Detached bodies supersede
-matching owners. The priority sort and dependency sort run after releasing that
-guard. The writer checks the view and mutation epoch again before allocating
-arrival numbers, checking expiring peer bans and retaining the entries that
-fit. A writer that had already passed the gate can force a fresh capture.
+If reconciliation runs out of capacity, `commit_recover_bounded` captures
+candidates under a read guard and acquires reorg priority only on a stale retry.
+Detached bodies supersede matching owners. The priority sort and dependency sort
+run after releasing that guard. The writer checks the view and mutation epoch
+again before allocating arrival numbers, checking expiring peer bans and
+retaining the entries that fit. A writer that had already passed the gate can
+force a fresh capture.
 
 ### Example: replacing an input spender
 
 Suppose candidate B spends the same input as accepted A, and C depends on A.
 Off-lock resolution and VM verification produce `Verified` plus its `Premises`,
-and compact `accepted_resolution` off-lock. Inside `Store::commit_with`:
+and compact `AcceptedResolution::from_resolved` off-lock. Inside `Store::commit_with`:
 
 1. `state.validate_premises` confirms the chain view, observed owners and spenders still match.
 2. `evaluate_admission` inspects live `state.spenders`, `state.children` and `state.cell_deps` to compute the complete RBF victim closure `{A, C}`, validate backing, check producer ancestry and late-producer readers, and run unified capacity eviction if needed.

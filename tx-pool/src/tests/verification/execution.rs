@@ -922,3 +922,68 @@ async fn compute_pool_runner_executes_on_dedicated_worker_and_enforces_budget() 
     assert!(exhausted.is_none());
     assert_eq!(runner.remaining, Some(Duration::ZERO));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn uncapped_runner_honors_suspend_and_stop_and_releases_permit_while_suspended() {
+    use crate::authority::service::PermitLease;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let pool = ComputePool::new(2);
+    let semaphore = Arc::new(Semaphore::new(1));
+    let raw = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+    let mut held = Some(crate::authority::service::ComputePermit::new(
+        raw,
+        pool.signal(),
+    ));
+    let (commands, mut receiver) = watch::channel(ChunkCommand::Resume);
+    let (execute, mut invocations, dropped) = controlled_vm();
+    let mut runner = VmRunner {
+        command: &mut receiver,
+        remaining: None,
+        compute: Some(&pool),
+        permit: Some(PermitLease::new(&mut held, &semaphore, pool.signal())),
+    };
+    let mut verification = Box::pin(runner.run_vm(execute));
+    assert!(poll!(&mut verification).is_pending());
+    let first = invocations.recv().await.unwrap();
+    assert_eq!(semaphore.available_permits(), 0);
+
+    // Suspending interrupts the uncapped slice and releases the CPU permit back to `semaphore`.
+    commands.send(ChunkCommand::Suspend).unwrap();
+    assert!(poll!(&mut verification).is_pending());
+    assert!(first.pause.has_interrupted());
+    first.finish.send(Err(Error::Pause)).unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while semaphore.available_permits() == 0 {
+            assert!(poll!(&mut verification).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("suspended VmRunner must release held CPU permit so local RPCs cannot starve");
+
+    // Acquire the sole permit externally; resuming must wait until it is returned.
+    let external = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+    commands.send(ChunkCommand::Resume).unwrap();
+    assert!(poll!(&mut verification).is_pending());
+    assert!(invocations.try_recv().is_err());
+    drop(external);
+
+    let resumed = tokio::select! {
+        result = &mut verification => panic!("unexpected completion: {result:?}"),
+        invocation = invocations.recv() => invocation.unwrap(),
+    };
+    assert_eq!(semaphore.available_permits(), 0);
+
+    // Stop interrupts and terminates the uncapped runner cleanly.
+    commands.send(ChunkCommand::Stop).unwrap();
+    assert!(poll!(&mut verification).is_pending());
+    assert!(resumed.pause.has_interrupted());
+    resumed.finish.send(Err(Error::Pause)).unwrap();
+    assert_eq!(
+        verification.await.unwrap_err(),
+        Error::External("stopped".into())
+    );
+    dropped.await.unwrap();
+}

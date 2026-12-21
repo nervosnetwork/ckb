@@ -6,7 +6,7 @@ mod execution;
 
 #[cfg(test)]
 #[path = "tests/verification/mod.rs"]
-mod tests;
+pub(crate) mod tests;
 
 use crate::{
     authority::service::{ComputePool, PermitLease, current_worker_pause},

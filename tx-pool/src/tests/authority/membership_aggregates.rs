@@ -239,3 +239,195 @@ fn complete_totals_keep_wide_fees_and_reject_byte_or_cycle_overflow() {
         Err(Error::Rejected(Reject::Full(_)))
     ));
 }
+
+#[test]
+fn simple_admission_reuses_precomputed_ancestors_without_second_walk() {
+    use super::common::{accept, config, entry, output_tx, preview_admission, store};
+    use std::sync::atomic::Ordering;
+
+    let pool = store();
+    let cfg = config();
+
+    let reset_walks = || {
+        pool.state_read()
+            .strict_ancestor_walks
+            .swap(0, Ordering::SeqCst)
+    };
+    let check_oracle = |label: &str| {
+        let state = pool.state_read();
+        let accepted_entries: Vec<&Arc<Entry>> = state
+            .owners
+            .values()
+            .filter(|e| e.accepted().is_some())
+            .collect();
+        let expected =
+            membership::aggregates(accepted_entries.iter().copied(), cfg.max_ancestors_count)
+                .unwrap();
+        for entry in accepted_entries {
+            let hash = entry.hash_bytes();
+            let actual = state.descendant_aggregate_for(&hash, entry.accepted().unwrap());
+            assert_eq!(actual, expected[&hash].descendants, "{label}");
+        }
+    };
+
+    // Parentless admission, linear chain A -> B, and diamond A -> {B, C} -> D
+    // must all skip the second strict-ancestor DFS inside `apply_edits`.
+    let _ = reset_walks();
+    let a = accept(&pool, output_tx(9_100), 1_000, 100, Status::Pending);
+    assert_eq!(reset_walks(), 0, "parentless admission skips ancestor walk");
+
+    let b = accept(
+        &pool,
+        spend(9_101, &[OutPoint::new(a.clone(), 0)], &[]),
+        2_000,
+        200,
+        Status::Pending,
+    );
+    assert_eq!(
+        reset_walks(),
+        0,
+        "simple child admission must reuse candidate_ancestors"
+    );
+    let c = accept(
+        &pool,
+        spend(9_102, &[], &[OutPoint::new(a.clone(), 0)]),
+        3_000,
+        300,
+        Status::Pending,
+    );
+    assert_eq!(reset_walks(), 0);
+
+    // Preview does not mutate authoritative descendant aggregates.
+    let d_tx = spend(9_103, &[OutPoint::new(b, 0), OutPoint::new(c, 0)], &[]);
+    let d_entry = entry(&pool, d_tx.clone(), Source::Local);
+    let preview_ok = preview_admission(&pool, &d_entry, 4_000, 400, Status::Pending, &cfg);
+    assert!(preview_ok.is_ok());
+    assert!(pool.point(&d_tx.hash()).1.is_none());
+    check_oracle("after diamond preview");
+
+    // Committing diamond child D counts shared ancestor A exactly once and does 0 extra DFS.
+    let _ = reset_walks();
+    let d = accept(&pool, d_tx, 4_000, 400, Status::Pending);
+    assert_eq!(
+        reset_walks(),
+        0,
+        "diamond admission must reuse candidate_ancestors without second DFS"
+    );
+    {
+        let state = pool.state_read();
+        assert_eq!(state.descendant_count_for(&hash_key(&a)), 3);
+        assert_eq!(state.descendant_count_for(&hash_key(&d)), 0);
+    }
+    check_oracle("after diamond commit");
+}
+
+#[test]
+fn descendants_of_roots_handles_overlap_exclusion_exact_bound_and_fault() {
+    use super::common::{accept, output_tx, store};
+    use crate::constants::MAX_POOL_MUTATION_CANDIDATES;
+    use crate::util::FastHashSet;
+
+    let pool = store();
+    let r1 = accept(&pool, output_tx(9_200), 1_000, 10, Status::Pending);
+    let r2 = accept(&pool, output_tx(9_201), 1_000, 10, Status::Pending);
+    let shared = accept(
+        &pool,
+        spend(
+            9_202,
+            &[OutPoint::new(r1.clone(), 0), OutPoint::new(r2.clone(), 0)],
+            &[],
+        ),
+        1_000,
+        10,
+        Status::Pending,
+    );
+    let leaf = accept(
+        &pool,
+        spend(9_203, &[OutPoint::new(shared.clone(), 0)], &[]),
+        1_000,
+        10,
+        Status::Pending,
+    );
+
+    let state = pool.state_read();
+    // Multi-root overlap deduplicates `shared` and `leaf` in a single set.
+    let closure = state
+        .descendants_of_roots([hash_key(&r1), hash_key(&r2)], None, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(closure.len(), 4);
+    assert!(closure.contains(&hash_key(&shared)));
+    assert!(closure.contains(&hash_key(&leaf)));
+
+    // Excluding `shared` cuts off traversal to `leaf`.
+    let excluded: FastHashSet<[u8; 32]> = [hash_key(&shared)].into_iter().collect();
+    let trimmed = state
+        .descendants_of_roots([hash_key(&r1), hash_key(&r2)], Some(&excluded), 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(trimmed.len(), 2);
+    assert!(!trimmed.contains(&hash_key(&shared)));
+    assert!(!trimmed.contains(&hash_key(&leaf)));
+
+    // Exact bound: 4 allowed, 3 returns None.
+    assert!(
+        state
+            .descendants_of_roots([hash_key(&r1), hash_key(&r2)], None, 4)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        state
+            .descendants_of_roots([hash_key(&r1), hash_key(&r2)], None, 3)
+            .unwrap()
+            .is_none()
+    );
+
+    // Structural fault propagates for missing/unaccepted root.
+    assert!(matches!(
+        state.descendants_of_roots([[0xee; 32]], None, MAX_POOL_MUTATION_CANDIDATES),
+        Err(Error::Fault(_))
+    ));
+}
+
+#[test]
+fn accepted_to_accepted_multi_edit_marks_ranks_dirty_and_matches_rebuild() {
+    use super::super::state::OwnerEdit;
+    use super::common::{accept, commit_edits, config, output_tx, store};
+
+    let pool = store();
+    let limit = config().max_ancestors_count;
+    let a = accept(&pool, output_tx(9_300), 1_000, 10, Status::Pending);
+    let b = accept(&pool, output_tx(9_301), 5_000, 10, Status::Pending);
+    // Warm rank cache.
+    let before = pool.ranked_detail(&a, limit).unwrap();
+    assert_eq!(before.rank_in_pending, 2);
+
+    // Multi-edit batch containing an Accepted -> Accepted update alongside a removal.
+    let old_a = pool.point(&a).1.unwrap();
+    let old_b = pool.point(&b).1.unwrap();
+    let mut updated_a = old_a.accepted().unwrap().clone();
+    updated_a.fee = Capacity::shannons(9_000);
+    let new_a = old_a.with_phase(Phase::Accepted(updated_a));
+    commit_edits(
+        &pool,
+        vec![
+            OwnerEdit::new(hash_key(&a), Some(old_a), Some(new_a)),
+            OwnerEdit::remove(hash_key(&b), old_b),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
+            !state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "Accepted -> Accepted edit must invalidate incremental rank cache"
+        );
+    }
+    let after = pool.ranked_detail(&a, limit).unwrap();
+    assert_eq!(after.pending_count, 1);
+    assert_eq!(after.rank_in_pending, 1);
+}

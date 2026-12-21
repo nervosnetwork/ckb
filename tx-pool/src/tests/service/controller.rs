@@ -753,3 +753,21 @@ fn local_competing_progress_keeps_the_public_typed_error_discriminator() {
     );
     assert!(!pool.is_faulted());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_worker_spawn_failure_returns_reject_full_on_fast_path() {
+    let (controller, pool, _chain, _sink, _drain) = test_controller(2, 2);
+    controller.gate.open();
+    pool.set_compute_spawn_hook(Some(Arc::new(|_| {
+        Some(Err(std::io::Error::other("simulated spawn failure")))
+    })));
+    let tx = ckb_types::core::TransactionBuilder::default()
+        .version(77_700u32)
+        .build();
+    let outcome = controller
+        .submit_local_tx_async(tx)
+        .await
+        .expect("WorkerSpawnFailed must return inner Reject::Full, not transport Err");
+    assert!(matches!(outcome, Err(crate::error::Reject::Full(_))));
+    assert!(!pool.is_faulted());
+}

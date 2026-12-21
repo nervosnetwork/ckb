@@ -1527,3 +1527,26 @@ async fn nonblocking_inline_publish_concurrent_stress_never_loses_wakeups() {
     within(publisher).await.unwrap().unwrap();
     assert!(outbox.idle_for_test());
 }
+
+#[test]
+fn trusted_batch_bytes_fits_max_unknown_parents_on_small_pool() {
+    let mut cfg = config();
+    cfg.max_tx_pool_size = 512 * 1024;
+    let store = store_with_config(&cfg);
+    let parents = (0..store.budget.limits.per_job.edges)
+        .map(|n| tx(50_000 + n as u32).hash())
+        .collect();
+    let request = Effect::Relay(TxVerificationResult::UnknownParents {
+        peer: 3.into(),
+        parents,
+    });
+    for class in [Class::Remote, Class::Trusted] {
+        let reservation = store
+            .outbox
+            .reserve(vec![request.clone()], class)
+            .expect("maximum UnknownParents batch must fit both Remote and Trusted limits")
+            .unwrap();
+        drop(reservation);
+    }
+    assert!(store.outbox.idle_for_test());
+}

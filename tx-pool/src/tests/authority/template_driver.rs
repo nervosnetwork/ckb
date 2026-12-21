@@ -1053,3 +1053,120 @@ async fn miner_delivery_respects_the_full_interval_without_delaying_shutdown() {
         std::task::Poll::Ready(Ok(()))
     ));
 }
+
+#[tokio::test]
+async fn template_source_from_selected_subsequence_merge_and_boundaries() {
+    use ckb_types::core::Capacity;
+
+    let driver = canonical_fixture();
+    let prop_hash = accept(&driver.store, output_tx(7_500), 1_000, 10, Status::Pending);
+    let prop_owner = driver.store.point(&prop_hash).1.unwrap();
+
+    // Create 5 canonical VM-verified owners with real ScriptVerificationProofs so we verify
+    // only final retained transactions contribute proofs and validity constraints.
+    let mut owners = Vec::new();
+    let mut entries = Vec::new();
+    let mut expected_proofs = Vec::new();
+    for i in 0..5u32 {
+        let (resolved, proof) = accept_canonical_child(&driver, 7_510 + i).await;
+        let hash = resolved.transaction.transaction.hash();
+        let owner = driver.store.point(&hash).1.unwrap();
+        let acc = owner.accepted().unwrap();
+        entries.push(TxEntry::new(
+            Arc::clone(&resolved.transaction),
+            acc.scripts.cycles(),
+            acc.fee,
+            acc.size,
+        ));
+        owners.push(owner);
+        expected_proofs.push(proof);
+    }
+
+    let (view, removal_rev) = {
+        let state = driver.store.state_read();
+        (state.view, state.accepted_detach_revision)
+    };
+
+    // Empty, all kept, first/middle/consecutive/tail/all filtered, and proposal prefix cases.
+    let cases: &[(&[usize], &[usize])] = &[
+        (&[], &[]),
+        (&[0], &[0, 1, 2, 3, 4]),
+        (&[0], &[1, 2, 3, 4]), // first filtered
+        (&[0], &[0, 1, 3, 4]), // middle filtered
+        (&[0], &[0, 4]),       // consecutive middle filtered
+        (&[0], &[0, 1, 2, 3]), // tail filtered
+        (&[0], &[]),           // all txs filtered, proposal kept
+    ];
+    for &(prop_sel, kept) in cases {
+        let props: Vec<&Arc<Entry>> = prop_sel.iter().map(|_| &prop_owner).collect();
+        let kept_txs: Vec<&TxEntry> = kept.iter().map(|&idx| &entries[idx]).collect();
+        let (source, proofs) = TemplateSource::from_selected(
+            view,
+            removal_rev,
+            props.iter().copied(),
+            owners.iter(),
+            kept_txs.iter().copied(),
+        )
+        .unwrap();
+        assert_eq!(proofs.len(), kept.len());
+        assert_eq!(source.selected_owners.len(), prop_sel.len() + kept.len());
+        for (proof, &idx) in proofs.iter().zip(kept.iter()) {
+            assert_eq!(proof.key(), expected_proofs[idx].key());
+            assert_eq!(proof.cycles(), expected_proofs[idx].cycles());
+        }
+        assert!(driver.store.read_template(&source, || ()).is_ok());
+    }
+
+    // External (non-candidate) and out-of-order transactions must fault.
+    let external_tx = TxEntry::new(
+        Arc::new(ckb_types::core::cell::ResolvedTransaction::dummy_resolve(
+            output_tx(7_599),
+        )),
+        10,
+        Capacity::shannons(10),
+        100,
+    );
+    assert!(matches!(
+        TemplateSource::from_selected(
+            view,
+            removal_rev,
+            [],
+            owners.iter(),
+            [&external_tx].into_iter()
+        ),
+        Err(Error::Fault(_))
+    ));
+    assert!(matches!(
+        TemplateSource::from_selected(
+            view,
+            removal_rev,
+            [],
+            owners.iter(),
+            [&entries[2], &entries[1]].into_iter()
+        ),
+        Err(Error::Fault(_))
+    ));
+
+    // Removing a DAO-filtered owner keeps TemplateSource valid; removing a kept owner invalidates it.
+    let (filtered_source, _) = TemplateSource::from_selected(
+        view,
+        removal_rev,
+        [&prop_owner],
+        owners.iter(),
+        [&entries[0], &entries[4]].into_iter(),
+    )
+    .unwrap();
+    delete(&driver.store, Arc::clone(&owners[2])).unwrap();
+    assert!(
+        driver.store.read_template(&filtered_source, || ()).is_ok(),
+        "removing a DAO-filtered owner must not invalidate the template source"
+    );
+    delete(&driver.store, Arc::clone(&owners[4])).unwrap();
+    assert!(
+        matches!(
+            driver.store.read_template(&filtered_source, || ()),
+            Err(Error::Stale)
+        ),
+        "removing a retained block owner must invalidate the template source"
+    );
+}
