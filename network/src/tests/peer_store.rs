@@ -26,8 +26,77 @@ fn simulated_seed_repeats_address_selection() {
                 .collect::<Vec<_>>()
         })
     };
-    assert_eq!(select(7), select(7));
-    assert_ne!(select(7), select(19));
+    // Other peer store tests change process-wide fake time concurrently.
+    ckb_systemtime::with_simulation_clock(
+        || Some(100_000),
+        || {
+            let first = select(7);
+            assert_eq!(first.len(), 5);
+            assert_eq!(first, select(7));
+            assert_ne!(first, select(19));
+        },
+    );
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn simulated_seed_repeats_address_selection_after_purge() {
+    // Equal-sized groups exercise both the group cutoff and member sampling.
+    let addresses: Vec<Multiaddr> = (0..ADDR_COUNT_LIMIT)
+        .map(|i| {
+            format!("/ip4/10.{}.0.1/tcp/{}", i % 4, i + 1)
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    let purge = |expired| {
+        let mut store = PeerStore::default();
+        for addr in &addresses {
+            store.add_addr(addr.clone(), Flags::COMPATIBILITY).unwrap();
+        }
+        for addr in addresses.iter().take(expired) {
+            let info = store.mut_addr_manager().get_mut(addr).unwrap();
+            for _ in 0..3 {
+                info.mark_tried(1);
+            }
+        }
+        crate::with_simulation_seed(7, || {
+            store
+                .add_addr(
+                    "/ip4/10.4.0.1/tcp/8114".parse().unwrap(),
+                    Flags::COMPATIBILITY,
+                )
+                .unwrap();
+        });
+        // Include the positions used by the next seeded shuffle. Removing the
+        // same expired addresses in a different order changes these positions.
+        addresses
+            .iter()
+            .map(|addr| {
+                store
+                    .addr_manager()
+                    .get(addr)
+                    .map(|info| info.random_id_pos)
+            })
+            .collect::<Vec<_>>()
+    };
+    ckb_systemtime::with_simulation_clock(
+        || Some(100_000),
+        || {
+            for expired in [0, 8] {
+                let first = purge(expired);
+                assert_eq!(
+                    first.iter().filter(|pos| pos.is_none()).count(),
+                    expired.max(4)
+                );
+                let second = purge(expired);
+                assert!(
+                    first == second,
+                    "unstable purge with {expired} expired addresses"
+                );
+            }
+        },
+    );
 }
 
 #[test]

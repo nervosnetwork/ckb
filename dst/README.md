@@ -34,7 +34,11 @@ simulation features. Development dependencies are intentionally excluded.
 Building the entire workspace can unify features with the runner. Even then,
 remote transaction submission keeps the native blocking reply outside an active
 simulation clock. A single-threaded simulation needs an asynchronous reply so
-the pool can run. Address selection only sorts hash sets inside a seeded scope.
+the pool can run. Only seeded simulations stabilize address sampling. When
+the peer store fills, they order expired addresses before removal and break
+ties between equal-sized network groups using the first sampling position
+in each group. This keeps the next shuffle repeatable for the same insertion
+and sampling history. Native nodes retain their original eviction order.
 `make test-dst-p2p-fast` checks the dependency graph and runs the controller
 tests both with and without the simulation feature.
 
