@@ -174,8 +174,7 @@ fn sweep(args: &ArgMatches) -> Result<()> {
 
 fn isolation() -> Result<()> {
     for features in [&[][..], &["--features", "with_sentry,with_dns_seeding"]] {
-        let out = process::Command::new(env!("CARGO"))
-            .current_dir(worker::root())
+        let out = worker::cargo()
             .args([
                 "tree",
                 "--locked",

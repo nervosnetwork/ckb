@@ -1,4 +1,7 @@
 //! Count only completed rounds. The partial download before restart has no verified marker.
+#[path = "../../../sync/src/relayer/tests/turmoil/trace_case/milestones.rs"]
+mod milestones;
+
 use super::{guided::EXTRA_CASES, read, triage, write};
 use anyhow::{Context, Result, ensure};
 use clap::{Arg, ArgMatches, Command, value_parser};
@@ -40,53 +43,37 @@ pub(super) fn transitions(saved: &Value) -> Result<Vec<String>> {
     let mut previous = "start".to_owned();
     let mut sessions = None;
     let mut edges = Vec::new();
-    let mut started = false;
-    for line in saved["expected"]
+    let lines = saved["expected"]
         .as_str()
         .context("missing checkpoints")?
         .lines()
-    {
-        if let Some(round) = line.strip_prefix("round=") {
-            let mut fields = round.split_whitespace();
-            let index = fields
-                .next()
-                .context("missing round index")?
-                .parse::<usize>()?;
-            let reverse = fields
-                .find_map(|s| s.strip_prefix("reverse="))
-                .context("missing journal block order")?
-                .parse::<bool>()?;
-            ensure!(
-                !started && index == edges.len(),
-                "unexpected round start: {line}"
-            );
-            ensure!(
-                saved["case"]["schedule"]["rounds"][index]["reverse"] == reverse,
-                "block order differs from journal in round {index}"
-            );
-            started = true;
-            continue;
-        }
-        if line.starts_with("interrupted round=") {
-            // The retry has its own round marker after the database reopens.
-            ensure!(started, "missing interrupted round start");
-            started = false;
-            continue;
-        }
-        if line.starts_with("reopened ") {
+        .collect::<Vec<_>>();
+    let seed = saved["case"]["seed"].as_u64().context("missing seed")?;
+    ensure!(
+        lines.first().copied() == Some(format!("seed={seed} continuous").as_str()),
+        "wrong journal seed"
+    );
+    let interrupted = match saved["case"]["scenario"].as_str() {
+        Some("interrupted") => true,
+        Some("continuous") => false,
+        _ => anyhow::bail!("unexpected campaign scenario"),
+    };
+    let pairs = milestones::verified_rounds(&lines, 4, interrupted).map_err(anyhow::Error::msg)?;
+    for (index, (start, line)) in pairs.into_iter().enumerate() {
+        if index == 4 {
             previous = "restart".into();
             sessions = None;
         }
-        if !line.starts_with("verified ") {
-            continue;
-        }
-        let parts = CHECK.captures(line).context("invalid checkpoint")?;
-        ensure!(started, "missing round start");
-        started = false;
+        let reverse = start
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("reverse="))
+            .context("missing journal block order")?
+            .parse::<bool>()?;
         ensure!(
-            parts[1].parse::<usize>()? == edges.len(),
-            "unexpected checkpoint: {line}"
+            saved["case"]["schedule"]["rounds"][index]["reverse"] == reverse,
+            "block order differs from journal in round {index}"
         );
+        let parts = CHECK.captures(line).context("invalid checkpoint")?;
         let owner = if parts[2].parse::<usize>()? % 2 == 0 {
             "primary"
         } else {
@@ -111,22 +98,35 @@ pub(super) fn transitions(saved: &Value) -> Result<Vec<String>> {
         edges.push(format!("{previous} -> {state}"));
         previous = state;
     }
-    ensure!(
-        edges.len() == 8 && !started,
-        "expected two stages of four verified rounds"
-    );
     Ok(edges)
 }
 
 type Counts = BTreeMap<String, u64>;
 
+// The interrupted worker omits default values when serializing its resolved case.
+fn normalized(mut case: Value) -> Value {
+    if case["scenario"] == "interrupted" {
+        let fields = case.as_object_mut().unwrap();
+        if fields.get("partition_secs") == Some(&json!([0, 0])) {
+            fields.remove("partition_secs");
+        }
+        if fields.get("fork") == Some(&Value::Bool(false)) {
+            fields.remove("fork");
+        }
+    }
+    case
+}
+
 pub(super) fn summarize(root: &Path) -> Result<Value> {
     let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
     let mut incomplete = BTreeSet::new();
+    let mut plans = BTreeMap::new();
     let mut campaigns = BTreeMap::<PathBuf, usize>::new();
     let mut edges = Counts::new();
     let mut checks = Counts::new();
     let mut recordings = 0;
+    // Discover manifests first. Numbered folders sort before campaign.json.
+    let mut cases = Vec::new();
     for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
         let entry = entry?;
         if entry.file_name() == "campaign.json" && entry.file_type().is_file() {
@@ -135,7 +135,7 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
                 .filter(|n| (1..=100).contains(n))
                 .context("invalid campaign step count")?;
             let parent = entry.path().parent().unwrap().strip_prefix(root)?;
-            campaigns.insert(parent.to_owned(), count as usize);
+            plans.insert(parent.to_owned(), count as usize);
             for scenario in EXTRA_CASES {
                 let label = parent.join(scenario);
                 if !root.join(&label).join("case.json").is_file() {
@@ -154,23 +154,52 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
         {
             continue;
         }
+        cases.push(folder.to_owned());
+    }
+    for folder in cases {
         let relative = folder.strip_prefix(root)?;
-        // Older campaigns have no manifest. The largest index still exposes gaps.
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        let planned = plans.get(parent);
+        let input = read(folder.join("case.json"))?;
         if let Some(name) = relative.file_name().and_then(|n| n.to_str())
             && name.len() == 3
             && name.bytes().all(|b| b.is_ascii_digit())
         {
-            let count = campaigns
-                .entry(relative.parent().unwrap().to_owned())
-                .or_default();
-            *count = (*count).max(name.parse::<usize>()? + 1);
+            let index = name.parse::<usize>()?;
+            if let Some(count) = planned {
+                ensure!(
+                    index < *count,
+                    "step {} exceeds planned count {count}",
+                    relative.display()
+                );
+                ensure!(
+                    matches!(
+                        input["scenario"].as_str(),
+                        Some("continuous" | "interrupted")
+                    ),
+                    "unexpected numbered scenario in {}",
+                    folder.display()
+                );
+            } else {
+                // Older campaigns have no manifest. The largest index still exposes gaps.
+                let count = campaigns.entry(parent.to_owned()).or_default();
+                *count = (*count).max(index + 1);
+            }
+        } else if planned.is_some() {
+            ensure!(
+                input["scenario"]
+                    .as_str()
+                    .is_some_and(|s| EXTRA_CASES.contains(&s) && relative.ends_with(s)),
+                "unexpected campaign case in {}",
+                folder.display()
+            );
         }
         let label = if relative.as_os_str().is_empty() {
             Path::new(".")
         } else {
             relative
         };
-        if let Some(group) = triage::classify(folder)? {
+        if let Some(group) = triage::classify(&folder)? {
             groups.entry(group).or_default().push(label.to_owned());
         }
         let file = folder.join("recording.json");
@@ -179,6 +208,11 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
             continue;
         }
         let saved = read(&file)?;
+        ensure!(
+            normalized(input) == normalized(saved["case"].clone()),
+            "recording input differs from case.json in {}",
+            folder.display()
+        );
         let journal = saved["expected"]
             .as_str()
             .context("missing recording journal")?;
@@ -251,7 +285,7 @@ pub(super) fn summarize(root: &Path) -> Result<Value> {
             }
         }
     }
-    for (parent, count) in campaigns {
+    for (parent, count) in campaigns.into_iter().chain(plans) {
         for i in 0..count {
             let label = parent.join(format!("{i:03}"));
             if !root.join(&label).join("case.json").is_file() {
@@ -341,6 +375,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reject_extra_steps_in_combined_report() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("campaign");
+        let saved: Value = serde_json::from_str(include_str!(
+            "../../../sync/src/relayer/tests/fixtures/traces/partitioned-forks.json"
+        ))?;
+        for step in ["000", "001"] {
+            let dir = root.join(step);
+            std::fs::create_dir_all(&dir)?;
+            write(dir.join("case.json"), &saved["case"])?;
+            write(dir.join("recording.json"), &saved)?;
+            write(
+                dir.join("coverage.json"),
+                &json!({"transitions": transitions(&saved)?}),
+            )?;
+        }
+        write(root.join("campaign.json"), &json!({"count": 1}))?;
+        assert!(
+            summarize(tmp.path())
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds planned count")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_wrong_case_and_seed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let saved: Value = serde_json::from_str(include_str!(
+            "../../../sync/src/relayer/tests/fixtures/traces/protocol-checks.json"
+        ))?;
+        write(root.join("recording.json"), &saved)?;
+        for input in [
+            json!({"scenario":"late-backup","seed":7}),
+            json!({"scenario":"protocol-checks","seed":8}),
+        ] {
+            write(root.join("case.json"), &input)?;
+            assert!(summarize(root).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_explicit_schedule_and_omitted_defaults() {
+        let case =
+            json!({"scenario":"interrupted","seed":7,"schedule":{"rounds":[{"delay_ms":1}]}});
+        let mut input = case.clone();
+        input["partition_secs"] = json!([0, 0]);
+        input["fork"] = json!(false);
+        assert_eq!(normalized(input.clone()), case);
+        input["schedule"]["rounds"][0]["delay_ms"] = json!(2);
+        assert_ne!(normalized(input), case);
+    }
+
+    #[test]
+    fn reject_incomplete_and_trailing_journal_events() -> Result<()> {
+        let mut saved: Value = serde_json::from_str(include_str!(
+            "../../../sync/src/relayer/tests/fixtures/traces/partitioned-forks.json"
+        ))?;
+        let full = saved["expected"].as_str().unwrap().to_owned();
+        saved["expected"] = json!(full.rsplit_once("complete ").unwrap().0);
+        assert!(transitions(&saved).is_err());
+        saved["expected"] = json!(format!("{full}\ncomplete duplicate"));
+        assert!(transitions(&saved).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn missing_step_blocks_trends() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
@@ -357,6 +461,14 @@ mod tests {
         )?;
         let legacy = summarize(root)?;
         assert_eq!(legacy["incomplete"], json!(["000"]));
+        let count: u64 = legacy["verified"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.starts_with("blocks:"))
+            .map(|(_, v)| v.as_u64().unwrap())
+            .sum();
+        assert_eq!(count, 8);
         write(root.join("campaign.json"), &json!({"count":3}))?;
         let report = summarize(root)?;
         assert_eq!(

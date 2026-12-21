@@ -33,7 +33,9 @@ The positional node simulation and soak commands still work.
 For repeated runs, build with `cargo build --locked -p ckb-dst` and call
 `target/debug/ckb-dst` directly. The simulation handlers live in test crates.
 Before a campaign, the CLI runs `cargo test --locked --no-run` once to
-resolve the appropriate test executable from Cargo's JSON output. Every
+resolve the appropriate test executable from Cargo's JSON output. It looks
+up `cargo` on PATH from the workspace root so rustup can select the
+repository toolchain even when the CLI runs from another directory. Every
 step in that campaign reuses the executable with fresh worker processes
 and temporary databases. The CLI tests reuse one build per worker type
 through `CKB_DST_SYNC_BIN` and `CKB_DST_RUNNER_BIN`. Leave these unset in
@@ -1220,10 +1222,14 @@ edges and verified outcomes, including inflight cleanup, transaction queue
 drain, block request ownership, delivery order and peer replacement.
 Counts refer to completed checkpoints. Interrupted partial rounds are
 excluded from the block delivery counts.
-The report checks block order against the journal before counting a round.
+The report checks that each recording matches its input in `case.json`.
+It checks block order against the journal and uses the replay worker's
+round, restart and completion checks before counting verified rounds.
 New campaigns record the planned step count in `campaign.json` before
 launching workers. Missing numbered steps and missing final checks appear
-in `incomplete` and prevent trend comparisons. For older campaigns the
+in `incomplete` and prevent trend comparisons. Steps outside the planned
+range, mismatched recordings and incomplete journals fail the report
+command. For older campaigns the
 report can detect gaps up to the last observed step, but cannot infer
 missing trailing steps. Rebuild older reports before comparing them.
 Failure groups share a scenario and diagnostic signature. They can include

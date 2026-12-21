@@ -305,36 +305,10 @@ fn check_protocol_states(seed: u64) {
     progress(|| "duplicate rejected".into());
 }
 
+mod milestones;
+
 fn check_continuous_milestones(lines: &[&str], rounds: usize, interrupted: bool) {
-    let mut events = lines.iter().copied().skip(1).peekable();
-    for index in 0..2 * rounds {
-        if index == rounds {
-            if interrupted {
-                let attempt = events.next().unwrap();
-                let interruption = events.next().unwrap();
-                assert_eq!(events.next().unwrap(), lines[0]);
-                let tip = events.next().unwrap().strip_prefix("reopened ").unwrap();
-                assert_eq!(interruption, format!("interrupted round={index} tip={tip}"));
-                assert_eq!(Some(&attempt), events.peek(), "retry inputs changed");
-            } else {
-                assert!(events.next().unwrap().starts_with("reopened "));
-            }
-        }
-        assert!(
-            events
-                .next()
-                .unwrap()
-                .starts_with(&format!("round={index} "))
-        );
-        let verified = events.next().unwrap();
-        assert!(
-            verified.starts_with(&format!("verified round={index} ")),
-            "wrong verified round {index}"
-        );
-        assert!(verified.ends_with(&format!(" pool={}", index % rounds + 1)));
-    }
-    assert!(events.next().unwrap().starts_with("complete "));
-    assert!(events.next().is_none());
+    milestones::verified_rounds(lines, rounds, interrupted).unwrap_or_else(|err| panic!("{err}"));
 }
 
 #[test]

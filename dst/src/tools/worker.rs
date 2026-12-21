@@ -10,14 +10,21 @@ pub fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
 }
 
+// Launch through PATH from the workspace so rustup applies rust-toolchain.toml
+// to Cargo and to rustc subprocesses running in dependency source directories.
+pub fn cargo() -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root());
+    cmd
+}
+
 fn build(runner: bool) -> Result<PathBuf> {
     let (target, args) = if runner {
         ("runner", &["-p", "ckb-dst", "--test", "runner"][..])
     } else {
         ("ckb_sync", &["-p", "ckb-sync", "--lib"][..])
     };
-    let output = Command::new(env!("CARGO"))
-        .current_dir(root())
+    let output = cargo()
         .args([
             "test",
             "--locked",
