@@ -61,10 +61,7 @@ def mutate(parent, index, rng):
     action["delay_ms"] = rng.choice([0, 1, 200])
     leaves = action["downstream"]
     rng.shuffle(leaves)
-    if action["fork"]:
-        # Both fork checkpoints require a reconnect.
-        case["partition_secs"][index // 4] = rng.choice([0, 1, 120, 600, 1800])
-    elif index % 4 == 1:
+    if index % 4 == 1:
         leaves[:] = [{"deliver": {"delay_ms": 0, "duplicate": False}} for _ in leaves]
         leaves[rng.randrange(3)] = rng.choice([
             "drop", {"reannounce": {"reconnect": True}},
@@ -112,20 +109,53 @@ def promote(root, corpus):
     return int(failed)
 
 
-def explore(root, seed, count, mode="interrupted"):
+def partition_pairs(seed):
+    # Rotate through the full product. Each aligned group of five
+    # steps exercises each duration on each side of the restart.
+    rng = random.Random(seed)
+    before, after = [120], [600]
+    for durations in (before, after):
+        durations.extend(rng.sample(sorted({0, 1, 120, 600, 1800} - set(durations)), 4))
+    return [[value, after[(index + shift) % 5]]
+            for shift in range(5) for index, value in enumerate(before)]
+
+
+def combine(case, recording):
+    """Carry upstream faults into a restart run without moving downstream events."""
+    donor = recording["case"]
+    if (donor["scenario"] != "continuous" or donor["nodes"] != 6
+            or donor["rounds_per_stage"] != 4 or donor["schedule"]["version"] != 1
+            or len(donor["schedule"]["rounds"]) != 8):
+        raise ValueError("expected a six-node continuous recording with four rounds per stage")
+    transitions(recording["expected"])
+    mixed = deepcopy(case)
+    for action, other in zip(mixed["schedule"]["rounds"], donor["schedule"]["rounds"]):
+        for field in ("primary", "failover", "reverse", "duplicate", "delay_ms"):
+            action[field] = other[field]
+    if mixed == case:
+        raise ValueError("choose a recording with different upstream faults")
+    return mixed
+
+
+def explore(root, seed, count, mode="interrupted", donor=None):
     rng = random.Random(seed)
     hits = Counter()
     selected = Counter()
     parents = {}
     case = json.loads(BASE.read_text())["case"]
+    if donor is not None:
+        case = combine(case, json.loads(donor.read_text()))
     if mode == "continuous":
         case = dict(scenario=mode, nodes=6, rounds_per_stage=4,
                     seed=seed, schedule=case["schedule"])
         for action in case["schedule"]["rounds"]:
             action["fork"] = False
+    pairs = partition_pairs(seed)
     seen = set()
     origin = None
     for step in range(count):
+        if mode == "interrupted":
+            case["partition_secs"] = pairs[step % len(pairs)]
         while json.dumps(case, sort_keys=True) in seen:
             case["schedule"]["rounds"][origin["round"]]["delay_ms"] = rng.randrange(201)
         seen.add(json.dumps(case, sort_keys=True))
@@ -168,7 +198,11 @@ def main():
     parser.add_argument("--promote", type=Path, metavar="CORPUS",
                         help="recheck pending reductions and export passing inputs")
     parser.add_argument("--mode", choices=["continuous", "interrupted"], default="interrupted")
+    parser.add_argument("--combine", type=Path, metavar="RECORDING",
+                        help="seed interrupted mode with upstream faults from a continuous recording")
     args = parser.parse_args()
+    if args.combine and (args.mode != "interrupted" or args.promote):
+        parser.error("--combine requires interrupted exploration")
     if args.promote:
         return promote(args.output.resolve(), args.promote.resolve())
     if not 1 <= args.count <= 100:
@@ -177,12 +211,14 @@ def main():
         parser.error("expected a u64 seed")
     args.output.mkdir(parents=True)
     root = args.output.resolve()
-    status = explore(root, args.seed, args.count, args.mode)
-    if not status:
-        folder = root / "late-backup"
+    status = explore(root, args.seed, args.count, args.mode, args.combine)
+    for scenario in ("late-backup", "protocol-checks"):
+        if status:
+            break
+        folder = root / scenario
         folder.mkdir()
         source = folder / "case.json"
-        source.write_text(json.dumps(dict(scenario="late-backup", seed=args.seed)))
+        source.write_text(json.dumps(dict(scenario=scenario, seed=args.seed)))
         status = replay(folder, "--record-trace", folder / "recording.json", source)
     campaign_report.summarize(root)
     return status

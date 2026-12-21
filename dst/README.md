@@ -1144,6 +1144,23 @@ comes from the partitioned fork fixture. The seed controls mutation choices,
 while the simulation seed stays fixed in the default interrupted mode.
 Use `--mode continuous` for two stages with a clean database reopen,
 no competing fork and the supplied seed for both simulation and mutation.
+Interrupted runs vary the partition length on each side of the restart.
+Each group of five schedules covers 0, 1, 120, 600 and 1800 seconds in
+each stage. The first 25 schedules cover all ordered pairs.
+
+To combine scenarios, take a continuous recording with changed upstream
+faults and use it as the starting point for interrupted exploration.
+
+```sh
+python3 dst/guided.py target/continuous-7 --mode continuous --count 2
+python3 dst/guided.py target/mixed-7 --combine target/continuous-7/001/recording.json
+```
+
+The driver copies primary selection, failover, block order, duplication
+and delay at the same round indices. The interrupted fixture supplies the
+downstream events, forks and restart. Each resulting schedule contains all
+eight rounds and replays without access to the continuous recording.
+
 Scheduled CI runs both modes on separate shards. Each successful step saves the input,
 a recording checked across two runs, and a coverage report with its parent.
 Replay a step with `python3 dst/replay.py --trace target/guided-7/001/recording.json`.
@@ -1166,14 +1183,30 @@ each accepted reduction and the final input. A smaller `diagnostic.json`
 is for investigation only. A timeout under load alone cannot establish a
 protocol fault.
 
-After all schedules pass, the driver records one additional late-backup
-scenario to check GetHeaders retries and eventual recovery. The campaign
+After all schedules pass, the driver records two additional cases.
+`late-backup` checks GetHeaders retries and eventual recovery.
+`protocol-checks` checks IBD peer reassignment, orphan connection after
+the parent arrives and duplicate transaction rejection. The last two
+checks use local chain and pool services directly. The campaign
 writes `report.json`. Run `python3 dst/report.py target/guided-7` to rebuild
 it or pass a parent directory to combine campaigns. Reports count observed
 edges and verified outcomes, including inflight cleanup, transaction queue
-drain and peer replacement. Counts refer to checkpoints, not code coverage.
+drain, block request ownership, delivery order and peer replacement.
+Counts refer to completed checkpoints. Interrupted partial rounds are
+excluded from the block delivery counts.
 Failure groups share a scenario and diagnostic signature. They can include
 different root causes. The original evidence stays in each case directory.
+
+Compare reports from the same mode and campaign size, oldest first.
+
+```sh
+python3 dst/report.py --trend target/run1/report.json target/run2/report.json --baseline target/reference/report.json
+```
+
+`counts` lists hits in input order. `lost` lists edges seen earlier and absent
+from the latest run. The optional baseline defines which additional edges to
+check for `never_seen` across the entire series. A missing edge alone does
+not establish a regression.
 
 After a fix, recheck pending cases and export only those passing twice:
 

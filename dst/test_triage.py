@@ -73,6 +73,55 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(stats["verified"]["GetHeaders: empty reply followed by retry"], 69)
         self.assertEqual(stats["distinct_edges"], 0)
 
+    def test_protocol_checkpoints_must_be_complete(self):
+        path = self.root / "recording.json"
+        data = json.loads(guided.BASE.with_name("protocol-checks.json").read_text())
+        path.write_text(json.dumps(data))
+        stats = report.summarize(self.root)
+        self.assertEqual(stats["verified"]["tx pool: duplicate rejected"], 1)
+        data["expected"] = data["expected"].replace("orphan stored\n", "")
+        path.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            report.summarize(self.root)
+
+    def test_combination_preserves_rounds_and_forks(self):
+        donor = json.loads(guided.BASE.read_text())
+        donor["case"].update(scenario="continuous", nodes=6, rounds_per_stage=4)
+        for index, action in enumerate(donor["case"]["schedule"]["rounds"]):
+            action.update(delay_ms=index, fork=False, downstream=[])
+        mixed = guided.combine(self.case, donor)
+        for index, action in enumerate(mixed["schedule"]["rounds"]):
+            original = self.case["schedule"]["rounds"][index]
+            self.assertEqual(action, dict(original, delay_ms=index))
+        donor["case"]["nodes"] = 3
+        with self.assertRaises(ValueError):
+            guided.combine(self.case, donor)
+
+    def test_incomplete_run_does_not_create_false_coverage_losses(self):
+        stats = report.summarize(self.root)
+        self.assertEqual(stats["incomplete"], ["."])
+        stats["edges"] = {"partial": 1}
+        path = self.root / "report.json"
+        path.write_text(json.dumps(stats))
+        with self.assertRaises(ValueError):
+            report.trend([path, path])
+
+    def test_trend_distinguishes_lost_and_unseen(self):
+        def save(name, edges, failures=None):
+            path = self.root / name
+            path.write_text(json.dumps(dict(edges=edges, failure_groups=failures or {})))
+            return path
+
+        reference = save("reference", {"x": 1, "y": 1})
+        first = save("first", {"x": 2, "z": 1})
+        last = save("last", {"z": 2})
+        trend = report.trend([first, last], reference)
+        self.assertEqual(trend["lost"], ["x"])
+        self.assertEqual(trend["never_seen"], ["y"])
+        self.assertEqual(trend["counts"]["z"], [1, 2])
+        with self.assertRaises(ValueError):
+            report.trend([first, save("failed", {"x": 1}, {"error": ["001"]})])
+
     def test_one_hundred_distinct_inputs(self):
         cases = set()
 
@@ -84,9 +133,15 @@ class CampaignTests(unittest.TestCase):
         with patch.object(guided, "replay", record), patch("builtins.print"):
             guided.explore(self.root, 7, 100)
         self.assertEqual(len(cases), 100)
+        pairs = {tuple(json.loads(case)["partition_secs"]) for case in cases}
+        durations = [0, 1, 120, 600, 1800]
+        self.assertEqual(pairs, {(a, b) for a in durations for b in durations})
+        self.assertEqual(guided.partition_pairs(7)[0], [120, 600])
         stats = report.summarize(self.root)
         self.assertEqual(sum(stats["edges"].values()), 800)
         self.assertEqual(stats["recordings"], 100)
+        self.assertEqual(sum(n for k, n in stats["verified"].items()
+                             if k.startswith("blocks:")), 800)
 
 
 if __name__ == "__main__":
