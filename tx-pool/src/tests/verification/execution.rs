@@ -987,3 +987,99 @@ async fn uncapped_runner_honors_suspend_and_stop_and_releases_permit_while_suspe
     );
     dropped.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn coalesced_suspend_resume_while_awaiting_permit_never_bypasses_cpu_permit() {
+    use crate::authority::service::{ComputePermit, PermitLease};
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let pool = ComputePool::new(2);
+    let semaphore = Arc::new(Semaphore::new(1));
+
+    // Repeat 10 rounds of Suspend -> external acquire -> Resume -> coalesced Suspend+Resume
+    // before polling, ensuring the VM never enters `run_slice` without holding the permit.
+    for round in 0..10 {
+        let raw = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let mut held = Some(ComputePermit::new(raw, pool.signal()));
+        let (commands, mut receiver) = watch::channel(ChunkCommand::Resume);
+        let (execute, mut invocations, dropped) = controlled_vm();
+        let mut runner = VmRunner {
+            command: &mut receiver,
+            remaining: None,
+            compute: Some(&pool),
+            permit: Some(PermitLease::new(&mut held, &semaphore, pool.signal())),
+        };
+        let mut verification = Box::pin(runner.run_vm(execute));
+        assert!(poll!(&mut verification).is_pending());
+        let first = invocations.recv().await.unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        commands.send(ChunkCommand::Suspend).unwrap();
+        assert!(poll!(&mut verification).is_pending());
+        first.finish.send(Err(Error::Pause)).unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while semaphore.available_permits() == 0 {
+                assert!(poll!(&mut verification).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("suspended runner releases permit");
+
+        // External task holds the sole permit; runner resumes and awaits re-acquisition.
+        let external = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        commands.send(ChunkCommand::Resume).unwrap();
+        assert!(poll!(&mut verification).is_pending());
+        assert!(invocations.try_recv().is_err());
+
+        // Coalesce Suspend -> Resume before polling; runner must still wait for `external`.
+        commands.send(ChunkCommand::Suspend).unwrap();
+        commands.send(ChunkCommand::Resume).unwrap();
+        assert!(poll!(&mut verification).is_pending());
+        tokio::task::yield_now().await;
+        assert!(
+            invocations.try_recv().is_err(),
+            "round {round}: coalesced Suspend->Resume must never enter run_slice without CPU permit"
+        );
+        assert_eq!(semaphore.available_permits(), 0);
+
+        if round == 8 {
+            // Stop while waiting for permit exits cleanly without touching `external`.
+            commands.send(ChunkCommand::Stop).unwrap();
+            assert_eq!(
+                verification.await.unwrap_err(),
+                Error::External("stopped".into())
+            );
+            drop(external);
+            assert_eq!(semaphore.available_permits(), 1);
+            dropped.await.unwrap();
+            continue;
+        }
+        if round == 9 {
+            // Dropping the pending future mid-wait preserves permit ownership cleanly.
+            drop(verification);
+            drop(runner);
+            assert!(held.is_none());
+            assert_eq!(semaphore.available_permits(), 0);
+            drop(external);
+            assert_eq!(semaphore.available_permits(), 1);
+            dropped.await.unwrap();
+            continue;
+        }
+
+        // Releasing `external` allows re-acquisition and execution.
+        drop(external);
+        let resumed = tokio::select! {
+            result = &mut verification => panic!("round {round}: unexpected completion: {result:?}"),
+            invocation = invocations.recv() => invocation.unwrap(),
+        };
+        assert_eq!(semaphore.available_permits(), 0);
+        resumed.finish.send(Ok(success())).unwrap();
+        assert_eq!(verification.await.unwrap().unwrap().consumed_cycles, 42);
+        drop(runner);
+        drop(held);
+        assert_eq!(semaphore.available_permits(), 1);
+        dropped.await.unwrap();
+    }
+}

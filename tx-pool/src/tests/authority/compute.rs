@@ -328,3 +328,93 @@ fn cold_start_failure_without_followup_shuts_down_cleanly() {
         drop(pool);
     });
 }
+
+#[test]
+fn worker_spawn_failures_never_cause_live_workers_to_share_pause_slots() {
+    // `max_threads = 2`: Worker 1 succeeds, Worker 2 fails to spawn (returning
+    // its reserved Pause slot), and Worker 3 succeeds. Workers 1 and 3 must own
+    // distinct `Pause` instances so clearing one never clears the other.
+    let pool = Arc::new(ComputePool::new(2));
+    *pool.spawn_hook.lock() = Some(Arc::new(|id| {
+        if id == 2 {
+            Some(Err(std::io::Error::other("simulated worker 2 failure")))
+        } else {
+            None
+        }
+    }));
+
+    let (w1_entered_tx, w1_entered_rx) = mpsc::channel();
+    let (w1_release_tx, w1_release_rx) = mpsc::channel();
+    let (w1_pause_tx, w1_pause_rx) = mpsc::channel();
+
+    // Task 1 starts Worker 1 (slot 0) and holds it busy.
+    assert!(
+        pool.push_permitted(Box::new(move || {
+            let pause = current_worker_pause().expect("worker 1 must have a Pause token");
+            let _ = w1_pause_tx.send(pause);
+            let _ = w1_entered_tx.send(());
+            let _ = w1_release_rx.recv();
+        }))
+        .is_ok()
+    );
+    w1_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker 1 running");
+
+    // Task 2 triggers extra-worker spawn id=2, which fails and returns slot 1.
+    let (t2_tx, t2_rx) = mpsc::channel();
+    assert!(
+        pool.push_permitted(Box::new(move || {
+            let _ = t2_tx.send(());
+        }))
+        .is_ok()
+    );
+    // Task 3 triggers extra-worker spawn id=3, which succeeds and claims slot 1.
+    let (w3_entered_tx, w3_entered_rx) = mpsc::channel();
+    let (w3_release_tx, w3_release_rx) = mpsc::channel();
+    let (w3_pause_tx, w3_pause_rx) = mpsc::channel();
+    assert!(
+        pool.push_permitted(Box::new(move || {
+            let pause = current_worker_pause().expect("worker 3 must have a Pause token");
+            let _ = w3_pause_tx.send(pause);
+            let _ = w3_entered_tx.send(());
+            let _ = w3_release_rx.recv();
+        }))
+        .is_ok()
+    );
+
+    // Task 2 runs on Worker 3 first, then Task 3 enters Worker 3 (while Worker 1 is still parked).
+    t2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("task 2 executed on worker 3");
+    w3_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker 3 running concurrently with worker 1");
+
+    let w1_pause = w1_pause_rx.recv().unwrap();
+    let mut w3_pause = w3_pause_rx.recv().unwrap();
+
+    // Interrupt every pool pause slot (simulating `PauseScope::BlockScripts`).
+    for pause in pool.worker_pauses().iter() {
+        pause.interrupt();
+    }
+    assert!(w1_pause.has_interrupted());
+    assert!(w3_pause.has_interrupted());
+
+    // Worker 3 calling `pause.free()` (as in `try_verify_rtx_sync`) must NOT clear Worker 1!
+    w3_pause.free();
+    assert!(!w3_pause.has_interrupted());
+    assert!(
+        w1_pause.has_interrupted(),
+        "worker 3 freeing its Pause must never clear worker 1's Pause"
+    );
+
+    let _ = w1_release_tx.send(());
+    let _ = w3_release_tx.send(());
+    {
+        let q = pool.shared.queue.lock();
+        assert_eq!(q.live_workers, 2);
+        assert!(q.free_pause_slots.is_empty());
+    }
+    drop(pool);
+}

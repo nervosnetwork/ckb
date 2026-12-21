@@ -189,11 +189,17 @@ waiting for the block consumer to resume verification. An IBD update completes
 after earlier chain publication and before its caller releases the pause.
 
 Pausing changes execution permission without retiring a transaction or its Job.
-A running network VM cooperatively suspends with its scheduler state, consumed cycles,
-compute permit and memory reservation retained; Resume continues that execution.
-Already admitted synchronous work can finish, so a pause request does not establish
-VM quiescence. Ingress can still queue bounded work. Reconciliation and publication
-have their own progress requirements, described below, and remain outside this gate.
+A running background VM cooperatively suspends with its scheduler state, consumed
+cycles and memory reservation retained while releasing its held compute permit
+(`PermitLease`) back to `Pool::cpu` so local RPC work never starves behind
+paused background workers; Resume re-acquires a compute permit before entering
+the next execution slice. Synchronous local script verification on a
+`ComputePool` worker cooperatively interrupts via its exclusive per-worker
+`Pause` token on `BlockScripts` or `External` pause and hands off to the
+interruptible async `VmRunner`. Already admitted non-VM synchronous steps can
+finish, so a pause request does not establish VM quiescence. Ingress can still
+queue bounded work. Reconciliation and publication have their own progress
+requirements, described below, and remain outside this gate.
 
 ## Verification budgets and proof reuse
 
@@ -639,30 +645,33 @@ response formatting:
   building `TxPoolInfo`.
 - Replacement-fee reads (`query::transaction` via `Pool::transaction_sync`)
   bypass heavy-read permits (`Pool::reads`) and perform a single O(1) point
-  read under one `state.read()` (`Store::point_with_descendants`), cloning the
-  paired `Snapshot`, the target `Arc<Entry>`, and—when
-  `min_rbf_rate > min_fee_rate` and status is not `Proposed`—reading the exact
-  live descendant closure aggregate directly from
-  `state.descendant_aggregate(&key)` without copying unrelated owners,
-  traversing `state.children`, or invoking `block_in_place`. The read lock drops
-  before formatting `TransactionWithStatus` and computing `min_replace_fee` from
-  the O(1) aggregate.
+  read under one `state.read()` (`Store::accepted_point`), cloning only the
+  target `Arc<TransactionView>` together with its accepted scalars, proposal
+  status and—when `min_rbf_rate > min_fee_rate` and status is not `Proposed`—
+  its exact live descendant closure aggregate from
+  `state.descendant_aggregate_for(&key, value)` without cloning `Snapshot`,
+  copying unrelated owners, traversing `state.children`, or invoking
+  `block_in_place`. The read lock drops before formatting
+  `TransactionWithStatus` and computing `min_replace_fee` from the O(1)
+  aggregate.
 - Detail queries (`Pool::detail_blocking`) separate lightweight lookups from
   cold full-pool ranking rebuilds:
   1. `Store::try_detail_without_rebuild` answers unknown/unaccepted hashes, hot
      `unproposed_ranks` cache hits (inline under `try_state_read()` when
      `fits_inline()`, or via `block_offload` under `state.read()`), and
-     `Proposed` entries with a certified ancestor limit without acquiring
-     `Pool::rank_rebuild` or `Pool::reads`.
+     `Proposed` entries with a certified ancestor limit (inline when parent-free)
+     without acquiring `Pool::rank_rebuild` or `Pool::reads`.
   2. When a cold rebuild is required, `Pool::detail_blocking` releases all
      `Store` locks, acquires the single-flight `Pool::rank_rebuild` guard,
      re-checks `try_detail_without_rebuild` (so concurrent cold callers share
      one rebuild per generation without touching `Pool::reads`), and only if
      still cold acquires one of the two `Pool::reads` heavy-read permits before
-     `Store::rebuild_detail_permitted` re-checks the cache, captures accepted
-     owners, runs `RankedPriorities::rebuild` off-lock, and calls
-     `install_unproposed_ranks` only if `view`, `accepted_revision`, and
-     `rank_generation` still match.
+     `Store::rebuild_detail_permitted` re-checks the cache, captures O(1)
+     scalar metadata and accepted owners under `state.read()` (with zero
+     read-lock ancestor DFS), runs `RankedPriorities::rebuild` off-lock to
+     compute both the full rank index and the queried transaction's ancestor
+     aggregate in one traversal, and calls `install_unproposed_ranks` only if
+     `view`, `accepted_revision`, and `rank_generation` still match.
 - Full projections (`ids`, `entry_info`, `InputSnapshotCache::capture`,
   `estimate_fee`) acquire a `Pool::reads` heavy-read permit (`MAX_CONCURRENT_HEAVY_READS = 2`),
   clone `Snapshot` and owner `Arc<Entry>` handles under `state.read()`, and

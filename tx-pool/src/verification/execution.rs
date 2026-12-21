@@ -94,14 +94,13 @@ impl VmRunner<'_> {
             if let Some(lease) = &mut self.permit
                 && !lease.is_held()
             {
-                let mut recheck = false;
                 tokio::select! {
                     biased;
                     changed = self.command.changed() => {
                         desired = changed.map_or(ChunkCommand::Stop, |_| {
                             self.command.borrow_and_update().clone()
                         });
-                        recheck = desired != ChunkCommand::Resume;
+                        continue;
                     }
                     acquired = lease.acquire() => {
                         if acquired.is_err() {
@@ -109,14 +108,12 @@ impl VmRunner<'_> {
                         }
                         if *self.command.borrow() != ChunkCommand::Resume {
                             desired = self.command.borrow_and_update().clone();
-                            recheck = desired != ChunkCommand::Resume;
+                            continue;
                         }
                     }
                 }
-                if recheck {
-                    continue;
-                }
             }
+            debug_assert!(self.permit.as_ref().is_none_or(PermitLease::is_held));
 
             let (returned, result, elapsed) = self.run_slice(execute, &mut desired).await?;
             execute = returned;

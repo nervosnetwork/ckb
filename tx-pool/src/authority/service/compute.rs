@@ -71,33 +71,62 @@ struct Queue {
     spinning: bool,
     /// Number of successfully created OS workers currently alive in `threads`.
     live_workers: usize,
-    /// Number of extra OS workers (`>= 2`) currently being created off-lock.
-    spawning: usize,
+    /// Unassigned indices into `Shared::worker_pauses`. Each live or in-flight
+    /// worker exclusively owns one slot; failed spawns return their slot here
+    /// while `next_worker_id` stays monotonic for thread naming/diagnostics.
+    free_pause_slots: Vec<usize>,
     next_worker_id: usize,
     closed: bool,
 }
 
 impl Queue {
-    /// Reserve a new worker ID when queued work exceeds all idle/spinning
-    /// workers and the pool is still below `max_threads`.
-    fn maybe_claim_spawn(&mut self, max_threads: usize) -> Option<usize> {
+    /// Reserve a diagnostic worker ID and an exclusive `Pause` slot when queued
+    /// work exceeds all idle/spinning workers and a slot remains free.
+    fn maybe_claim_spawn(&mut self) -> Option<(usize, usize)> {
         let total_idle = self
             .work_idle
             .saturating_add(self.capacity_idle)
             .saturating_add(usize::from(self.spinning));
         let pending = self.permitted.len().saturating_add(self.local.len());
-        if self.live_workers.saturating_add(self.spawning) < max_threads && pending > total_idle {
-            self.spawning = self.spawning.saturating_add(1);
+        if !self.free_pause_slots.is_empty() && pending > total_idle {
+            let slot = self.free_pause_slots.pop()?;
             self.next_worker_id = self.next_worker_id.saturating_add(1);
-            Some(self.next_worker_id)
+            Some((self.next_worker_id, slot))
         } else {
             None
         }
     }
 }
 
+/// Returns a reserved `Pause` slot to `Queue::free_pause_slots` if spawning the
+/// OS worker fails or unwinds before the thread becomes live.
+struct PauseSlotGuard<'a> {
+    queue: &'a Mutex<Queue>,
+    slot: Option<usize>,
+}
+
+impl<'a> PauseSlotGuard<'a> {
+    fn new(queue: &'a Mutex<Queue>, slot: usize) -> Self {
+        Self {
+            queue,
+            slot: Some(slot),
+        }
+    }
+
+    fn commit(mut self) {
+        self.slot = None;
+    }
+}
+
+impl Drop for PauseSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            self.queue.lock().free_pause_slots.push(slot);
+        }
+    }
+}
+
 struct Shared {
-    max_threads: usize,
     worker_pauses: Arc<[Pause]>,
     has_worker: AtomicBool,
     closed_flag: AtomicBool,
@@ -156,7 +185,6 @@ impl ComputePool {
         let worker_pauses: Arc<[Pause]> = (0..max_threads).map(|_| Pause::new()).collect();
         Self {
             shared: Arc::new(Shared {
-                max_threads,
                 worker_pauses,
                 has_worker: AtomicBool::new(false),
                 closed_flag: AtomicBool::new(false),
@@ -171,7 +199,7 @@ impl ComputePool {
                     capacity_idle: 0,
                     spinning: false,
                     live_workers: 0,
-                    spawning: 0,
+                    free_pause_slots: (0..max_threads).rev().collect(),
                     next_worker_id: 0,
                     closed: false,
                 }),
@@ -209,7 +237,11 @@ impl ComputePool {
         *self.spawn_hook.lock() = hook;
     }
 
-    fn spawn_worker_thread(&self, id: usize) -> std::io::Result<std::thread::JoinHandle<()>> {
+    fn spawn_worker_thread(
+        &self,
+        id: usize,
+        slot: usize,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
         #[cfg(test)]
         {
             let hook = self.spawn_hook.lock().clone();
@@ -220,10 +252,10 @@ impl ComputePool {
             }
         }
         let shared = Arc::clone(&self.shared);
-        let pause = id
-            .saturating_sub(1)
-            .checked_rem(self.shared.max_threads)
-            .and_then(|slot| self.shared.worker_pauses.get(slot))
+        let pause = self
+            .shared
+            .worker_pauses
+            .get(slot)
             .cloned()
             .unwrap_or_default();
         std::thread::Builder::new()
@@ -231,20 +263,15 @@ impl ComputePool {
             .spawn(move || worker_loop(shared, pause))
     }
 
-    fn spawn_extra_worker(&self, id: usize) {
-        match self.spawn_worker_thread(id) {
-            Ok(handle) => {
-                self.threads.lock().push(handle);
-                let mut q = self.shared.queue.lock();
-                q.spawning = q.spawning.saturating_sub(1);
-                q.live_workers = q.live_workers.saturating_add(1);
-                if q.closed {
-                    self.shared.work_ready.notify_all();
-                }
-            }
-            Err(_) => {
-                let mut q = self.shared.queue.lock();
-                q.spawning = q.spawning.saturating_sub(1);
+    fn spawn_extra_worker(&self, id: usize, slot: usize) {
+        let guard = PauseSlotGuard::new(&self.shared.queue, slot);
+        if let Ok(handle) = self.spawn_worker_thread(id, slot) {
+            guard.commit();
+            self.threads.lock().push(handle);
+            let mut q = self.shared.queue.lock();
+            q.live_workers = q.live_workers.saturating_add(1);
+            if q.closed {
+                self.shared.work_ready.notify_all();
             }
         }
     }
@@ -263,26 +290,33 @@ impl ComputePool {
             drop(_startup);
             return push_warm(self, task);
         }
-        let id = {
+        let (id, slot) = {
             let mut q = self.shared.queue.lock();
             if q.closed {
                 return Err((PushErrorKind::Closed, task));
             }
             debug_assert_eq!(q.live_workers, 0);
+            let Some(slot) = q.free_pause_slots.pop() else {
+                return Err((PushErrorKind::WorkerSpawnFailed, task));
+            };
             q.next_worker_id = q.next_worker_id.saturating_add(1);
-            q.next_worker_id
+            (q.next_worker_id, slot)
         };
-        let handle = match self.spawn_worker_thread(id) {
-            Ok(handle) => handle,
+        let guard = PauseSlotGuard::new(&self.shared.queue, slot);
+        let handle = match self.spawn_worker_thread(id, slot) {
+            Ok(handle) => {
+                guard.commit();
+                handle
+            }
             Err(_) => return Err((PushErrorKind::WorkerSpawnFailed, task)),
         };
         self.threads.lock().push(handle);
         let mut q = self.shared.queue.lock();
+        q.live_workers = q.live_workers.saturating_add(1);
         if q.closed {
             self.shared.work_ready.notify_all();
             return Err((PushErrorKind::Closed, task));
         }
-        q.live_workers = q.live_workers.saturating_add(1);
         self.shared.has_worker.store(true, Ordering::SeqCst);
         enqueue(&mut q, &self.shared, task);
         if q.work_idle > 0 {
@@ -323,11 +357,11 @@ impl ComputePool {
                 self.shared.capacity_ready.notify_one();
                 None
             } else {
-                q.maybe_claim_spawn(self.shared.max_threads)
+                q.maybe_claim_spawn()
             }
         };
-        if let Some(id) = need_spawn {
-            self.spawn_extra_worker(id);
+        if let Some((id, slot)) = need_spawn {
+            self.spawn_extra_worker(id, slot);
         }
         Ok(())
     }
@@ -358,11 +392,11 @@ impl ComputePool {
                 self.shared.work_ready.notify_one();
                 None
             } else {
-                q.maybe_claim_spawn(self.shared.max_threads)
+                q.maybe_claim_spawn()
             }
         };
-        if let Some(id) = need_spawn {
-            self.spawn_extra_worker(id);
+        if let Some((id, slot)) = need_spawn {
+            self.spawn_extra_worker(id, slot);
         }
         Ok(())
     }
