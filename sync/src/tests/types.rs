@@ -23,6 +23,23 @@ use crate::{
 
 const SKIPLIST_LENGTH: u64 = 10_000;
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn inflight_noops_do_not_read_the_clock() {
+    let mut inflight = crate::types::InflightBlocks::default();
+    let block: ckb_types::BlockNumberAndHash = (1, Byte32::zero()).into();
+    let peer = PeerIndex::from(0);
+    assert!(inflight.insert(peer, block.clone()));
+    ckb_systemtime::with_simulation_clock(
+        || panic!("unexpected clock read"),
+        || {
+            assert!(!inflight.insert(peer, block.clone()));
+            assert!(!inflight.remove_by_block((2, Byte32::zero()).into()));
+        },
+    );
+    assert!(inflight.remove_by_block(block));
+}
+
 #[test]
 fn pop_ask_for_txs_returns_empty_for_empty_queue() {
     let (shared, _chain) = build_chain(0);

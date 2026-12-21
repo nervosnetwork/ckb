@@ -1694,7 +1694,14 @@ fn inflight_block_timeout_follows_simulated_time() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         inflight.prune(0);
         assert!(inflight.inflight_state_by_block(&block).is_none());
-        assert!(inflight.insert(peer, block.clone()));
+        // The restart scenario retries on the BlockDownload OS thread.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| assert!(inflight.insert(peer, block.clone())))
+                .join()
+                .unwrap();
+        });
+        inflight.prune(0);
         assert_eq!(
             inflight.inflight_state_by_block(&block).unwrap().timestamp,
             1_000 + ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT + 1

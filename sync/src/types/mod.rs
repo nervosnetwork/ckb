@@ -540,6 +540,25 @@ impl DownloadScheduler {
     }
 }
 
+#[derive(Clone, Default)]
+struct InflightClock {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    simulation: Option<(u64, tokio::time::Instant, tokio::runtime::Handle)>,
+}
+
+impl InflightClock {
+    fn now_millis(&self) -> u64 {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if let Some((base, start, runtime)) = &self.simulation {
+            // BlockDownload runs on an OS thread. Read the same virtual time
+            // there as in the host task that prunes outstanding requests.
+            let _guard = runtime.enter();
+            return base.saturating_add(start.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+        }
+        unix_time_as_millis()
+    }
+}
+
 #[derive(Clone)]
 pub struct InflightBlocks {
     pub(crate) download_schedulers: HashMap<PeerIndex, DownloadScheduler>,
@@ -549,8 +568,7 @@ pub struct InflightBlocks {
     time_analyzer: TimeAnalyzer,
     pub(crate) adjustment: bool,
     pub(crate) protect_num: usize,
-    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
-    simulation_time: Option<(u64, tokio::time::Instant)>,
+    clock: InflightClock,
 }
 
 impl Default for InflightBlocks {
@@ -563,8 +581,7 @@ impl Default for InflightBlocks {
             time_analyzer: TimeAnalyzer::default(),
             adjustment: true,
             protect_num: MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT,
-            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
-            simulation_time: None,
+            clock: InflightClock::default(),
         }
     }
 }
@@ -606,22 +623,13 @@ impl InflightBlocks {
             self.inflight_states.is_empty(),
             "set simulation time before creating requests"
         );
-        self.simulation_time = Some((unix_time, tokio::time::Instant::now()));
+        self.clock.simulation = Some((
+            unix_time,
+            tokio::time::Instant::now(),
+            tokio::runtime::Handle::current(),
+        ));
     }
 
-    fn now_millis(&self) -> u64 {
-        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
-        if let Some((base, start)) = self.simulation_time {
-            return base.saturating_add(
-                tokio::time::Instant::now()
-                    .saturating_duration_since(start)
-                    .as_millis()
-                    .try_into()
-                    .unwrap_or(u64::MAX),
-            );
-        }
-        unix_time_as_millis()
-    }
     pub fn blocks_iter(&self) -> impl Iterator<Item = (&PeerIndex, &HashSet<BlockNumberAndHash>)> {
         self.download_schedulers.iter().map(|(k, v)| (k, &v.hashes))
     }
@@ -667,7 +675,7 @@ impl InflightBlocks {
     }
 
     pub fn mark_slow_block(&mut self, tip: BlockNumber) {
-        let now = self.now_millis();
+        let now = self.clock.now_millis();
         for key in self.inflight_states.keys() {
             if key.number > tip + 1 {
                 break;
@@ -677,7 +685,7 @@ impl InflightBlocks {
     }
 
     pub fn prune(&mut self, tip: BlockNumber) -> HashSet<PeerIndex> {
-        let now = self.now_millis();
+        let now = self.clock.now_millis();
         let mut disconnect_list = HashSet::new();
         // Since statistics are currently disturbed by the processing block time, when the number
         // of transactions increases, the node will be accidentally evicted.
@@ -787,18 +795,17 @@ impl InflightBlocks {
     }
 
     pub fn insert(&mut self, peer: PeerIndex, block: BlockNumberAndHash) -> bool {
-        let now = self.now_millis();
         let state = self.inflight_states.entry(block.clone());
         match state {
             Entry::Occupied(_entry) => return false,
-            Entry::Vacant(entry) => entry.insert(InflightState::new(peer, now)),
+            Entry::Vacant(entry) => entry.insert(InflightState::new(peer, self.clock.now_millis())),
         };
 
         if self.restart_number >= block.number {
             // All new requests smaller than restart_number mean that they are cleaned up and
             // cannot be immediately marked as cleaned up again.
-            let trace_now = self.now_millis();
-            self.trace_number.insert(block.clone(), trace_now);
+            self.trace_number
+                .insert(block.clone(), self.clock.now_millis());
         }
 
         let download_scheduler = self.download_schedulers.entry(peer).or_default();
@@ -826,15 +833,14 @@ impl InflightBlocks {
 
     pub fn remove_by_block(&mut self, block: BlockNumberAndHash) -> bool {
         let should_punish = self.download_schedulers.len() > self.protect_num;
-        let state = self.inflight_states.remove(&block);
-        let now = self.now_millis();
         let download_schedulers = &mut self.download_schedulers;
         let trace = &mut self.trace_number;
         let time_analyzer = &mut self.time_analyzer;
         let adjustment = self.adjustment;
-        state
+        self.inflight_states
+            .remove(&block)
             .map(|state| {
-                let elapsed = now.saturating_sub(state.timestamp);
+                let elapsed = self.clock.now_millis().saturating_sub(state.timestamp);
                 if let Some(set) = download_schedulers.get_mut(&state.peer) {
                     set.hashes.remove(&block);
                     if adjustment {
@@ -1133,8 +1139,8 @@ impl SyncShared {
         &self.state
     }
 
-    /// Configure node-local simulation clocks before any requests are created.
-    /// All accesses must remain on the same simulated Tokio runtime thread.
+    /// Configure clocks on the simulated Tokio runtime before creating requests.
+    /// Only in-flight block timing is shared with the download worker.
     #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     pub fn use_simulation_clock(&self, inflight_epoch_ms: u64) {
         self.state.use_simulation_clock();
