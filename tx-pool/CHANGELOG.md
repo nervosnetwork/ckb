@@ -121,8 +121,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bind shared script proofs to the resolved cell origins visible through header
   dependencies, seal `PreparedScriptVerification` inside `ckb-verification`, and
   record zero `ckb_tx_pool_verify_cpu_budget_ratio` on cached proof hits.
+- Re-export `TxPoolNetwork` from the crate root so external callers can name
+  and implement the trait required by `TxPoolServiceBuilder::start`.
 - Eliminate the lock-ordering race when clearing `Queues::paced_peers` by
-  unifying bounded TTL cooldown caches under `DeadlineCache`.
+  unifying bounded TTL cooldown caches under `DeadlineCache` with a lock-free
+  expiry horizon, and seed `FastHashMap`/`OutPointMap` with a per-process
+  random key to defend against remote hash-flooding.
+- Expand `DepType::DepGroup` member dependencies during persistence v2 recovery
+  and v1 migration replay (and bounded reorg fallback) against both in-batch
+  producers and live chain snapshot cells.
+- Prevent duplicate rejected remote requests (banned peer, cooldown, capacity
+  refusal, or invalid ingress) from emitting relay `Reject` while an accepted
+  owner remains live, preserve recovery waiting children across competing pool
+  spenders, drop conflicting preaccepted/detached owners in one step, and
+  prioritize live accepted and detached transactions ahead of optional
+  replacement history during bounded fallback recovery.
 - Distinguish corruption inside coherent graph captures from retryable concurrent
   changes; structural faults wake blocked consumers and stop the generation.
 - Skip pool publication when a chain-only import/replay has no pool consumer,

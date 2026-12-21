@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (SemVer-major):** Change `SharedPackage::take_relay_tx_receiver`
+  to return `TxVerificationResultReceiver`, add `into_chain_services_builder()`
+  for offline subcommands, and update startup initialization for the
+  single-writer transactional tx-pool.
+
 ## [1.1.3](https://github.com/nervosnetwork/ckb/compare/ckb-shared-v1.1.2...ckb-shared-v1.1.3) - 2026-09-28
 
 ### Fixed

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (SemVer-major):** Rewrite `ProposalTable` and `ProposalView` around
+  immutable structural sharing (`imbl`) with fallible `ProposalTable::new`,
+  incremental successor transitions, and exact proposal-window status lookups;
+  remove `ProposalTable::all`, `ProposalView::gap`, and `ProposalView::set`, and
+  update `ProposalTable::finalize` to return removed/status-change deltas.
+
 ## [1.1.1](https://github.com/nervosnetwork/ckb/compare/ckb-proposal-table-v1.1.0...ckb-proposal-table-v1.1.1) - 2026-06-08
 
 ### Changed

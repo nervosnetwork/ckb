@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `VerifyOrdering` (`TxPoolConfig::verify_ordering`, defaulting to `fee_rate`
+  with `arrival_time` supported) and a `test` feature gating test-only tx-pool
+  controls (`max_tx_verify_time_ms`).
+
+### Changed
+
+- Accept and ignore `NotifyConfig::notify_tx_timeout` and legacy tx-pool cache
+  fields on upgrade; serialize `CKBAppConfig.indexer` as `indexer_v2`.
+
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-app-config-v1.3.0...ckb-app-config-v1.3.1) - 2026-09-28
 
 ### Removed

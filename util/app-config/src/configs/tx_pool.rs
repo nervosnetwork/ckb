@@ -31,7 +31,9 @@ pub struct TxPoolConfig {
     #[serde(with = "FeeRateDef")]
     pub min_rbf_rate: FeeRate,
     /// Maximum ancestor count, including the transaction itself. Configuration
-    /// files retain the historical floor of 1,000.
+    /// files retain the historical floor of 1,000. Independently, each
+    /// surviving causal root family is bounded to the single-mutation limit
+    /// (`100`, returning `PoolIsFull`) to prevent pinning.
     pub max_ancestors_count: usize,
 
     /// Selection order for queued verification, defaulting to fee rate.

@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `header_visible_origin` shares cell-origin visibility between header/extension syscalls and script verification cache keys.
+- Add `ScriptVersion::latest_active`, `SchedulerRunner`, and `VM_INTERRUPTED_MESSAGE`.
+
+### Changed
+
+- **Breaking (SemVer-major):** Replace `TransactionScriptsVerifier::resumable_verify_with_signal`
+  with `verify_with_runner` and enforce per-group `consumed_cycles <= max_cycles`
+  on returned `TerminatedResult`s.
 
 ## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-script-v1.2.0...ckb-script-v1.2.1) - 2026-09-28
 

@@ -29,8 +29,11 @@ membership. Local submit/dry-run fuse resolution and synchronous VM/proof-cache
 verification on a dedicated `ComputePool` worker (`TxPoolCpu-*`); only
 successful local admission installs an Accepted owner, and dry-run installs
 none. The integration-test submission RPC also resolves locally, but
-acknowledges a Verify owner before background script verification. All RPC entry
-points reject missing or spent dependencies instead of creating Waiting owners.
+acknowledges a Verify owner before background script verification. All RPC entry points reject missing inputs/dependencies, already-spent on-chain
+cells, and dependencies spent by a strict causal ancestor instead of creating
+Waiting owners; non-ancestor pool-spent `cell_dep` targets are admitted
+symmetrically unless the forced-coexistence `(causal ∪ read-before-spend)`
+closure contains a cycle.
 
 Ordinary local RPC submission acquires a bounded `RequestGate` ordinary permit
 and hands admitted work off to `ComputePool` (or to the service runtime before
@@ -791,7 +794,7 @@ The sole template loop caches three independent layers in
   `(view, proposed_revision, max_ancestors, limits)` matches and every cached
   owner is still live. On a miss, `Cache::pack_transactions` returns
   `PackedOwners::Borrowed` so template assembly records selected owners in
-  O(K) via `TemplateSource::from_owners_and_proposals` without cloning the full
+  O(K) via `TemplateSource::from_content` without cloning the full
   accepted pool or bumping extra `Arc` reference counts.
 
 Proposal phases come from the new snapshot on every call, and publication still

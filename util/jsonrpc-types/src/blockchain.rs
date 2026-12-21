@@ -580,7 +580,10 @@ pub struct TransactionWithStatusResponse {
     pub tx_status: TxStatus,
     /// The transaction fee of the transaction
     pub fee: Option<Capacity>,
-    /// The minimal fee required to replace this transaction
+    /// The minimal fee required to replace this transaction, assuming the
+    /// replacement has the same transaction weight (`get_transaction_weight`)
+    /// and conflict set. Use `test_tx_pool_accept` to validate a specific
+    /// candidate with different weight or additional conflicts.
     pub min_replace_fee: Option<Capacity>,
 }
 

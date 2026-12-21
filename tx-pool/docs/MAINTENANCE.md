@@ -62,7 +62,7 @@ independent state-transition oracle for their combined result, including clear.
 
 For a template optional-content change, start with `fit_optional_content`:
 selected proposals consume bytes before compatible uncles, and only selected proposals
-participate in conflict filtering. `TemplateSource::from_owners_and_proposals` owns invalidation
+participate in conflict filtering. `TemplateSource::from_content` owns invalidation
 premises for the final DAO-filtered transactions and selected proposals.
 Preserve the dependency-first proposal prefix in `BlockSelection`: it
 includes Pending causal ancestors and crosses Gap/Proposed prerequisites.
@@ -113,7 +113,7 @@ share validation, but legacy ancestor normalization has its own compatibility fl
 | `verify_ordering` | `fee_rate` | `arrival_time` or `fee_rate`; selection order, not completion order |
 | `max_tx_verify_cycles` | `TWO_IN_TWO_OUT_CYCLES × 20` | Remote small/large scheduling boundary, not a VM limit |
 | `min_fee_rate` / `min_rbf_rate` | 1,000 / 1,500 | Shannons per kilobyte; pre-verification floor by serialized size, post-verification admission and RBF increments by cycle-aware `get_transaction_weight` |
-| `max_ancestors_count` | 1,000 | Ancestor limit; legacy parsing floors smaller values to 1,000 |
+| `max_ancestors_count` | 1,000 | Total ancestor limit (inclusive of self); legacy parsing floors smaller values to 1,000. Independently, every surviving causal root family (root plus all unconfirmed causal descendants) is bounded to `MAX_POOL_MUTATION_CANDIDATES` (100, returning `PoolIsFull`) so single-transition removal cannot be pinned; a single linear chain therefore caps at 100 while multi-root DAGs can reach `max_ancestors_count`. |
 | `expiry_hours` | 12 | Ordinary transaction expiration; replacement history has separate lifetime rules |
 | `keep_rejected_tx_hashes_days` / `keep_rejected_tx_hashes_count` | 7 / 10,000,000 | Recent-rejection retention |
 | `persisted_data` / `recent_reject` | Under the node's `tx-pool` data directory | Persistence file base and recent-rejection database; relative paths use the node root |
@@ -184,7 +184,7 @@ chain updates/reorgs maintain these counts against the paired chain snapshot.
 The sole maintenance task samples them together on its one-second interval and
 publishes after releasing the owner guards; scheduling and maintenance work can
 delay a sample. Individual exported gauges can be scraped during publication,
-so the three labels do not switch atomically. RPC `pending_size` includes Gap,
+so the three labels do not switch atomically. JSON-RPC `pending` (`TxPoolInfo::pending_size`) includes Gap,
 while this metric's `pending` label excludes it. Pipeline resource occupancy
 remains separately available as `ckb_tx_pool_pipeline_residency`.
 
@@ -199,8 +199,7 @@ remains separately available as `ckb_tx_pool_pipeline_residency`.
 | Startup has no restored transactions | Persistence-load log and v2 file | Preserve the failed input for diagnosis; malformed v2 does not fall back to v1 |
 
 Follow [execution and lifecycle](architecture/EXECUTION.md) for scheduling,
-publication and shutdown ownership, or [profiling](PROFILING.md) for CPU and task
-observations.
+publication and shutdown ownership.
 
 ## Repeat composed workloads and replay sequences
 
@@ -235,10 +234,9 @@ but supplies block snapshots without node consensus, network relay or mining.
 
 `TX_POOL_STABILITY_RESULT` retains individual latencies and p50/p95/p99/max for
 local parent responses, chain attach/detach, recovery completion and clear.
-Local/attach latency includes a controlled callback hold. Logical release does
-not require RSS to return to startup: verification/database caches and allocator
-retention remain. These instrumented observations do not replace an
-[uninstrumented comparison](BENCHMARK.md).
+Local/attach latency includes a controlled callback hold. Logical release does not require RSS to return to startup: verification/database
+caches and allocator retention remain. These instrumented runs are functional
+soak checks rather than production throughput benchmarks.
 
 The extended sequence run covers 64 seeds of 4,096 steps. It calls real admission
 and reconciliation policy functions and Store over three transaction families,

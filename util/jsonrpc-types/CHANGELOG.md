@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (SemVer-major):** Replace `impl From<Reject> for PoolTransactionReject`
+  with `impl TryFrom<Reject> for PoolTransactionReject` so non-public internal
+  policy refusals such as `Reject::ExcessiveVerifyTime` cannot silently map to
+  an RPC rejection code.
+- Clarify `TransactionWithStatusResponse::min_replace_fee` weight/conflict
+  assumptions and update `TxPoolInfo` / `TxPoolEntries` documentation for the
+  single-writer transactional tx-pool.
+
 ## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-jsonrpc-types-v1.2.0...ckb-jsonrpc-types-v1.2.1) - 2026-09-28
 
 ### Removed

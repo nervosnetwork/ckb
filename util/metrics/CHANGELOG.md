@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add low-cardinality single-writer tx-pool authority, `ReorgGate`, direct
+  request-gate, descendant-index, pipeline-residency, outbox, VM CPU-time
+  budget/calibration/cooldown, relay mailbox/reset, and dropped-notification
+  (`ckb_notify_transaction_dropped`) metrics.
+
 ## [1.2.2](https://github.com/nervosnetwork/ckb/compare/ckb-metrics-v1.2.1...ckb-metrics-v1.2.2) - 2026-07-28
 
 ### Fixed

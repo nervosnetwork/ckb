@@ -7998,19 +7998,20 @@ dependencies.
 (-1103): Pool rejects some transactions which seem contain invalid VM instructions. See the issue
 link in the error message for details.
 ### ERROR `PoolRejectedTransactionByMinFeeRate`
-(-1104): The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`
+(-1104): The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`.
 
-The fee rate is calculated as:
-
-```text
-fee / (1000 * tx_serialization_size_in_block_in_bytes)
-```
+Pre-verification checks serialized transaction size; post-verification admission checks
+`min_fee_rate.fee(weight)` using integer `FeeRate` arithmetic (`floor(rate * weight / 1000)`),
+where `weight = get_transaction_weight(tx_serialization_size_in_block_in_bytes, cycles)`.
 ### ERROR `PoolRejectedTransactionByMaxAncestorsCountLimit`
-(-1105): The in-pool ancestors count must be less than or equal to the config option `tx_pool.max_ancestors_count`
+(-1105): The in-pool ancestors count (including the transaction itself) must be less than or equal to the config option `tx_pool.max_ancestors_count`.
 
-Pool rejects a large package of chained transactions to avoid certain kinds of DoS attacks.
+Pool rejects a large package of ancestor transactions to avoid certain kinds of DoS attacks.
+Note that each surviving causal root family is also independently bounded to the
+per-transition removable limit (`100`, returning `-1106 PoolIsFull`), so a single linear chain
+caps at 100 while multi-root DAGs can reach `max_ancestors_count`.
 ### ERROR `PoolIsFull`
-(-1106): The transaction is rejected because the pool has reached its limit.
+(-1106): The transaction is rejected because the pool has reached its capacity or per-transition mutation limit (including the 100-transaction surviving causal family cap).
 ### ERROR `PoolRejectedDuplicatedTransaction`
 (-1107): The transaction is already in the pool.
 ### ERROR `PoolRejectedMalformedTransaction`
@@ -8023,6 +8024,10 @@ For example, a cellbase transaction is not allowed in `send_transaction` RPC.
 (-1110): The transaction exceeded maximum size limit.
 ### ERROR `PoolRejectedRBF`
 (-1111): The transaction is rejected for RBF checking.
+
+A valid replacement must pay at least
+`total_conflicting_fees + min_rbf_rate.fee(candidate_weight)`, where
+`candidate_weight = get_transaction_weight(serialized_size, verified_cycles)`.
 ### ERROR `PoolRejectedInvalidated`
 (-1112): The transaction is rejected for ref cell consuming.
 ### ERROR `Indexer`
