@@ -14,13 +14,6 @@ pub(super) struct Links {
 }
 
 impl Links {
-    pub(super) fn empty(len: usize) -> Self {
-        Self {
-            offsets: vec![0usize; len.saturating_add(1)],
-            edges: Vec::new(),
-        }
-    }
-
     pub(super) fn is_empty(&self) -> bool {
         self.edges.is_empty()
     }
@@ -163,12 +156,11 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    pub(super) fn new_independent(
+    pub(super) fn check_independent(
         candidates: &[Candidate<'_>],
         max_ancestors: usize,
-    ) -> Result<Self, Error> {
-        let len = candidates.len();
-        if max_ancestors == 0 && len != 0 {
+    ) -> Result<(), Error> {
+        if max_ancestors == 0 && !candidates.is_empty() {
             return Err(Reject::ExceededMaximumAncestorsCount.into());
         }
         debug_assert!(
@@ -177,12 +169,7 @@ impl Graph {
                 .all(|candidate| candidate.accepted.parents.is_empty()),
             "a parent-free capture cannot have a causal edge"
         );
-        Ok(Self {
-            parents: Links::empty(len),
-            children: Links::empty(len),
-            topological: (0..len).collect(),
-            ancestors: candidates.iter().map(PackageAggregate::one).collect(),
-        })
+        Ok(())
     }
 
     #[expect(

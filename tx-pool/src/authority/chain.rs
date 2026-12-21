@@ -27,10 +27,10 @@ use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{BlockView, TransactionView, error::OutPointError},
-    packed::{OutPoint, ProposalShortId},
+    packed::OutPoint,
 };
 use ckb_verification::cache::ScriptVerificationRules;
-use proposals::{append_proposal_callbacks, proposal_status_changes};
+use proposals::{RawProposalChange, append_proposal_callbacks, proposal_status_changes};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -279,13 +279,13 @@ fn script_rules(snapshot: &Snapshot) -> ScriptVerificationRules {
 fn first_spent_accepted(entry: &Entry, spent: &OutPointSet<OutPointKey>) -> Option<OutPoint> {
     let value = entry.accepted()?;
     value
-        .transaction
-        .resolved_inputs
+        .resolution
+        .inputs
         .iter()
-        .map(|cell| &cell.out_point)
-        .chain(value.transaction.related_dep_out_points())
-        .find(|point| spent.contains(&OutPointKey::from_out_point(point)))
-        .map(compact_packed)
+        .map(|cell| OutPointKey::from_out_point(&cell.out_point))
+        .chain(value.dep_keys())
+        .find(|key| spent.contains(key))
+        .map(OutPointKey::to_out_point)
 }
 
 fn owner_needs_recovery(entry: &Entry, facts: &ChainFacts, rules_changed: bool) -> bool {
@@ -297,21 +297,22 @@ fn owner_needs_recovery(entry: &Entry, facts: &ChainFacts, rules_changed: bool) 
     }
     !facts.detached_headers.is_empty()
         && (value.context_sensitive
-            || value
-                .transaction
-                .resolved_inputs
-                .iter()
-                .chain(&value.transaction.resolved_cell_deps)
-                .chain(&value.transaction.resolved_dep_groups)
-                .any(|cell| {
-                    // Reattaching a producer preserves its outpoint, but its
-                    // old block location no longer describes the live cell.
-                    cell.transaction_info.as_ref().is_some_and(|info| {
-                        facts.detached_headers.contains(&hash_key(&info.block_hash))
-                    }) || facts
+            || value.resolution.inputs.iter().any(|cell| {
+                // Reattaching a producer preserves its outpoint, but its
+                // old block location no longer describes the live cell.
+                cell.transaction_info.as_ref().is_some_and(|info| {
+                    facts.detached_headers.contains(&hash_key(&info.block_hash))
+                }) || facts
+                    .detached_transactions
+                    .contains(&hash_key(&cell.out_point.tx_hash()))
+            })
+            || value.resolution.deps.iter().any(|dep| {
+                dep.block_hash
+                    .is_some_and(|hash| facts.detached_headers.contains(&hash))
+                    || facts
                         .detached_transactions
-                        .contains(&hash_key(&cell.out_point.tx_hash()))
-                })
+                        .contains(dep.out_point.tx_hash())
+            })
             || entry
                 .transaction
                 .header_deps_iter()
@@ -431,7 +432,7 @@ struct ReconcilePlan {
     edits: Vec<OwnerEdit>,
     wake_keys: Vec<OutPointKey>,
     effects: Vec<Effect>,
-    proposals: Option<Vec<(ProposalShortId, Status, Status)>>,
+    proposals: Option<Vec<RawProposalChange>>,
 }
 
 impl ReconcilePlan {
@@ -457,7 +458,8 @@ impl ReconcilePlan {
             let entry = state.owner(hash).ok_or(Error::Stale)?;
             let accepted = entry.accepted().ok_or(Error::Stale)?;
             if facts.attached.contains(hash)
-                || accepted.status(&state.snapshot) != accepted.status(snapshot)
+                || accepted.status(&entry.transaction, &state.snapshot)
+                    != accepted.status(&entry.transaction, snapshot)
                 || first_spent_accepted(entry, &facts.spent).is_some()
             {
                 return Err(Error::Stale);

@@ -104,7 +104,6 @@ fn accepted_residency_discards_dependency_payload_without_cloning_it() {
 
     let retained = accepted_resolution(&resolved);
 
-    assert!(!std::sync::Arc::ptr_eq(&retained, &shared));
     assert_eq!(
         shared.resolved_cell_deps[0]
             .mem_cell_data
@@ -112,8 +111,15 @@ fn accepted_residency_discards_dependency_payload_without_cloning_it() {
             .map(Bytes::len),
         Some(dependency_data.len())
     );
+    assert_eq!(retained.deps.len(), 1);
     assert_eq!(
-        retained.resolved_cell_deps[0]
+        retained.deps[0].out_point,
+        crate::util::OutPointKey::from_out_point(&shared.resolved_cell_deps[0].out_point)
+    );
+    assert!(!retained.deps[0].is_dep_group);
+    let projected = retained.to_resolved_transaction(&resolved.transaction);
+    assert_eq!(
+        projected.resolved_cell_deps[0]
             .mem_cell_data
             .as_ref()
             .map(Bytes::len),

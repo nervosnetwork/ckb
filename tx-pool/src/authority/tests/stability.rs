@@ -373,7 +373,8 @@ impl TxPoolNetwork for NoBans {
 struct Retired {
     owners: Vec<Weak<Entry>>,
     transactions: Vec<Weak<TransactionView>>,
-    resolutions: Vec<Weak<ckb_types::core::cell::ResolvedTransaction>>,
+    accepted_resolutions: Vec<Weak<crate::authority::residency::AcceptedResolution>>,
+    verify_resolutions: Vec<Weak<ckb_types::core::cell::ResolvedTransaction>>,
 }
 
 impl Retired {
@@ -382,12 +383,12 @@ impl Retired {
             self.owners.push(Arc::downgrade(&owner));
             self.transactions.push(Arc::downgrade(&owner.transaction));
             match &owner.phase {
-                Phase::Accepted(accepted) => {
-                    self.resolutions.push(Arc::downgrade(&accepted.transaction))
-                }
-                Phase::Verify(resolved) => {
-                    self.resolutions.push(Arc::downgrade(&resolved.transaction))
-                }
+                Phase::Accepted(accepted) => self
+                    .accepted_resolutions
+                    .push(Arc::downgrade(&accepted.resolution)),
+                Phase::Verify(resolved) => self
+                    .verify_resolutions
+                    .push(Arc::downgrade(&resolved.transaction)),
                 _ => {}
             }
         }
@@ -397,7 +398,11 @@ impl Retired {
         self.owners.iter().all(|owner| owner.strong_count() == 0)
             && self.transactions.iter().all(|tx| tx.strong_count() == 0)
             && self
-                .resolutions
+                .accepted_resolutions
+                .iter()
+                .all(|resolved| resolved.strong_count() == 0)
+            && self
+                .verify_resolutions
                 .iter()
                 .all(|resolved| resolved.strong_count() == 0)
     }

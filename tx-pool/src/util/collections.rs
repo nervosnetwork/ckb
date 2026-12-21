@@ -238,7 +238,6 @@ impl OutPointKey {
         u32::from_le_bytes(bytes)
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) fn to_out_point(self) -> OutPoint {
         // `self.0` was captured directly from validated `OutPoint` bytes or parts.

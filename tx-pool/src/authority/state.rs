@@ -356,7 +356,7 @@ impl AuthorityState {
     pub(super) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
-        proposals: Option<&[(ProposalShortId, Status, Status)]>,
+        proposals: Option<&[([u8; ProposalShortId::TOTAL_SIZE], Status, Status)]>,
         attached_blocks: &[Arc<BlockView>],
         outcome: &mut CommitOutcome,
     ) {
@@ -365,7 +365,7 @@ impl AuthorityState {
             for (id, before, after) in changes {
                 let Some(owner) = self
                     .proposals
-                    .get(&id.unpack())
+                    .get(id)
                     .and_then(|hash| self.owners.get(hash))
                 else {
                     continue;
@@ -396,10 +396,12 @@ impl AuthorityState {
         } else {
             self.gap_count = 0;
             self.proposed_count = 0;
-            for accepted in self.owners.values().filter_map(|entry| entry.accepted()) {
-                let status = accepted.status(&next_snapshot);
-                self.gap_count += usize::from(status == Status::Gap);
-                self.proposed_count += usize::from(status == Status::Proposed);
+            for owner in self.owners.values() {
+                if let Some(accepted) = owner.accepted() {
+                    let status = accepted.status(&owner.transaction, &next_snapshot);
+                    self.gap_count += usize::from(status == Status::Gap);
+                    self.proposed_count += usize::from(status == Status::Proposed);
+                }
             }
             self.pending_ranks.invalidate();
         }

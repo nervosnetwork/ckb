@@ -264,7 +264,7 @@ pub(super) fn validate_read_before_spend_backing(
             let anc_accepted = accepted(state.owner(anc_hash).ok_or(Error::Stale)?)?;
             check_inputs_against_late_readers(
                 state,
-                &anc_accepted.transaction.resolved_inputs,
+                &anc_accepted.resolution.inputs,
                 late_descendants,
             )?;
         }
@@ -297,10 +297,10 @@ pub(super) fn validate_order<'a>(
     members: &FastHashSet<[u8; 32]>,
     mut lookup: impl FnMut(&[u8; 32]) -> Result<&'a Accepted, Error>,
 ) -> Result<(), Error> {
-    let owners = members
+    let owners: Vec<_> = members
         .iter()
-        .map(&mut lookup)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|hash| lookup(hash).map(|accepted| (*hash, accepted)))
+        .collect::<Result<Vec<_>, Error>>()?;
     if !packing::executable(&owners)? {
         return Err(Reject::Invalidated(
             "required transactions have incompatible cell read and spend order".into(),

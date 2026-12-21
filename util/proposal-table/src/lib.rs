@@ -105,7 +105,7 @@ impl Default for ProposalView {
     }
 }
 
-enum StatusChangesIter<'a, I>
+enum RawStatusChangesIter<'a, I>
 where
     I: Iterator<Item = (&'a ProposalKey, &'a BandCounts)>,
 {
@@ -117,18 +117,20 @@ where
     },
 }
 
-impl<'a, I> Iterator for StatusChangesIter<'a, I>
+impl<'a, I> Iterator for RawStatusChangesIter<'a, I>
 where
     I: Iterator<Item = (&'a ProposalKey, &'a BandCounts)>,
 {
-    type Item = (ProposalShortId, ProposalStatus, ProposalStatus);
+    type Item = (
+        [u8; ProposalShortId::TOTAL_SIZE],
+        ProposalStatus,
+        ProposalStatus,
+    );
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Empty => None,
-            Self::Delta(iter) => iter
-                .next()
-                .map(|&(id, old, new)| (id.into_packed(), old, new)),
+            Self::Delta(iter) => iter.next().map(|&(id, old, new)| (id.0, old, new)),
             Self::Merge { before, after } => loop {
                 let id = match (before.peek().copied(), after.peek().copied()) {
                     (Some((left, _)), Some((right, _))) => left.min(right),
@@ -142,7 +144,7 @@ where
                     .next_if(|(key, _)| *key == id)
                     .map_or(ProposalStatus::Pending, |(_, counts)| counts.status());
                 if old != new {
-                    return Some((id.into_packed(), old, new));
+                    return Some((id.0, old, new));
                 }
             },
         }
@@ -239,6 +241,69 @@ impl ProposalView {
         self.counts.get(&id).copied().unwrap_or_default().status()
     }
 
+    /// Iterates phase changes in id order as stack-owned raw 10-byte short IDs,
+    /// avoiding per-ID `Bytes` allocations when callers only index fixed keys.
+    pub fn status_changes_raw<'a>(
+        &'a self,
+        next: &'a Self,
+        population: usize,
+    ) -> Option<
+        impl Iterator<
+            Item = (
+                [u8; ProposalShortId::TOTAL_SIZE],
+                ProposalStatus,
+                ProposalStatus,
+            ),
+        > + 'a,
+    > {
+        if self.counts.ptr_eq(&next.counts) {
+            return Some(RawStatusChangesIter::Empty);
+        }
+        if let Some(delta) = &next.delta
+            && self.same_identity(&delta.origin)
+        {
+            if delta.changes.len() > population.saturating_mul(4) {
+                return None;
+            }
+            return Some(RawStatusChangesIter::Delta(delta.changes.iter()));
+        }
+        if self.counts.len().max(next.counts.len()) > population.saturating_mul(2) {
+            return None;
+        }
+        // OrdMap::diff can skip an update at a shared leaf boundary. Merge the
+        // entries directly; the sparse-change regression covers that boundary.
+        Some(RawStatusChangesIter::Merge {
+            before: self.counts.iter().peekable(),
+            after: next.counts.iter().peekable(),
+        })
+    }
+
+    /// Unbounded variant of [`Self::status_changes_raw`] for incremental
+    /// projections that always update from the full phase delta.
+    pub fn status_changes_all_raw<'a>(
+        &'a self,
+        next: &'a Self,
+    ) -> impl Iterator<
+        Item = (
+            [u8; ProposalShortId::TOTAL_SIZE],
+            ProposalStatus,
+            ProposalStatus,
+        ),
+    > + 'a {
+        if self.counts.ptr_eq(&next.counts) {
+            return RawStatusChangesIter::Empty;
+        }
+        if let Some(delta) = &next.delta
+            && self.same_identity(&delta.origin)
+        {
+            return RawStatusChangesIter::Delta(delta.changes.iter());
+        }
+        RawStatusChangesIter::Merge {
+            before: self.counts.iter().peekable(),
+            after: next.counts.iter().peekable(),
+        }
+    }
+
     /// Iterates phase changes in id order, ignoring counts within one phase.
     /// Direct successor transitions carry an exact precomputed delta bounded by
     /// the changing heights; other pairs scan at most twice the caller's
@@ -250,26 +315,8 @@ impl ProposalView {
         next: &'a Self,
         population: usize,
     ) -> Option<impl Iterator<Item = (ProposalShortId, ProposalStatus, ProposalStatus)> + 'a> {
-        if self.counts.ptr_eq(&next.counts) {
-            return Some(StatusChangesIter::Empty);
-        }
-        if let Some(delta) = &next.delta
-            && self.same_identity(&delta.origin)
-        {
-            if delta.changes.len() > population.saturating_mul(4) {
-                return None;
-            }
-            return Some(StatusChangesIter::Delta(delta.changes.iter()));
-        }
-        if self.counts.len().max(next.counts.len()) > population.saturating_mul(2) {
-            return None;
-        }
-        // OrdMap::diff can skip an update at a shared leaf boundary. Merge the
-        // entries directly; the sparse-change regression covers that boundary.
-        Some(StatusChangesIter::Merge {
-            before: self.counts.iter().peekable(),
-            after: next.counts.iter().peekable(),
-        })
+        self.status_changes_raw(next, population)
+            .map(|iter| iter.map(|(id, old, new)| (ProposalKey(id).into_packed(), old, new)))
     }
 
     /// Creates a temporary lookup for repeated phase queries against this view.

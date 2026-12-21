@@ -1,15 +1,103 @@
 //! One packing run owns candidate queues, block limits and ordered selection.
 
+use super::graph::Graph;
 use super::ordering::CausalOrder;
 use super::{
-    BlockSelection, Links, PackageAggregate, PackageOrderKey, PackingError, Selection,
-    TemplatePackingLimits, Traversal, package_order_key,
+    Links, PackageAggregate, PackageOrderKey, PackingError, Selection, Status,
+    TemplatePackingLimits, Traversal, leaf_order_key, package_order_key,
 };
 use std::{
     borrow::Cow,
     cmp::Reverse,
     collections::{BTreeSet, BinaryHeap},
 };
+
+pub(super) struct PackOutcome {
+    pub(super) selected: Vec<usize>,
+    pub(super) used_bytes: usize,
+    pub(super) used_cycles: u64,
+    pub(super) has_unpacked_proposed: bool,
+}
+
+/// Fast greedy packing for parent-free populations (`no_pool_parents == true`
+/// or DAGs with zero causal edges): skips `CausalOrder`, `states`,
+/// `live_children`, `Traversal`, `adjustments`, and `BTreeSet`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Heap keys contain only indices drawn from `selection.candidates`."
+)]
+pub(super) fn pack_independent(
+    selection: &Selection<'_>,
+    limits: TemplatePackingLimits,
+    max_consecutive_failures: usize,
+) -> Result<PackOutcome, PackingError> {
+    let mut eligible_proposed = 0usize;
+    let mut heap_items = Vec::new();
+    let mut minimum_bytes = usize::MAX;
+    for (index, candidate) in selection.candidates.iter().enumerate() {
+        if candidate.status != Status::Proposed {
+            continue;
+        }
+        eligible_proposed = eligible_proposed.saturating_add(1);
+        let aggregate = PackageAggregate::one(candidate);
+        if aggregate.fits(limits) {
+            minimum_bytes = minimum_bytes.min(candidate.accepted.size);
+            heap_items.push(leaf_order_key(index, candidate));
+        }
+    }
+    if heap_items.is_empty() {
+        return Ok(PackOutcome {
+            selected: Vec::new(),
+            used_bytes: 0,
+            used_cycles: 0,
+            has_unpacked_proposed: eligible_proposed > 0,
+        });
+    }
+    let mut heap = BinaryHeap::from(heap_items);
+    let mut selected = Vec::new();
+    let mut selected_bytes = 0usize;
+    let mut selected_cycles = 0u64;
+    let mut consecutive_failures = 0usize;
+    while let Some((_, Reverse(index))) = heap.pop() {
+        let candidate = &selection.candidates[index];
+        let tx_bytes = candidate.accepted.size;
+        let tx_cycles = candidate.accepted.scripts.cycles();
+        let next_bytes = selected_bytes
+            .checked_add(tx_bytes)
+            .ok_or(PackingError::Arithmetic)?;
+        let next_cycles = selected_cycles
+            .checked_add(tx_cycles)
+            .ok_or(PackingError::Arithmetic)?;
+        if next_bytes > limits.serialized_bytes || next_cycles > limits.cycles {
+            consecutive_failures = consecutive_failures
+                .checked_add(1)
+                .ok_or(PackingError::Arithmetic)?;
+            if consecutive_failures > max_consecutive_failures {
+                break;
+            }
+            continue;
+        }
+        selected.push(index);
+        selected_bytes = next_bytes;
+        selected_cycles = next_cycles;
+        consecutive_failures = 0;
+        if limits.serialized_bytes.saturating_sub(selected_bytes) < minimum_bytes
+            && selected_bytes
+                .checked_add(limits.serialized_bytes)
+                .is_some()
+            && selected_cycles.checked_add(limits.cycles).is_some()
+        {
+            break;
+        }
+    }
+    let has_unpacked_proposed = selected.len() < eligible_proposed;
+    Ok(PackOutcome {
+        selected,
+        used_bytes: selected_bytes,
+        used_cycles: selected_cycles,
+        has_unpacked_proposed,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CandidatePackingState {
@@ -28,6 +116,7 @@ impl CandidatePackingState {
 /// Candidate membership, residual scores and descendant uses for one block.
 pub(super) struct PackingRun<'selection, 'owner> {
     selection: &'selection Selection<'owner>,
+    graph: &'selection Graph,
     order: &'selection CausalOrder,
     limits: TemplatePackingLimits,
     aggregates: Cow<'selection, [PackageAggregate]>,
@@ -48,17 +137,19 @@ pub(super) struct PackingRun<'selection, 'owner> {
 )]
 impl<'selection, 'owner> PackingRun<'selection, 'owner> {
     pub(super) fn new(
-        block: &'selection BlockSelection<'_, 'owner>,
+        selection: &'selection Selection<'owner>,
+        order: &'selection CausalOrder,
         limits: TemplatePackingLimits,
     ) -> Result<Option<Self>, PackingError> {
-        let selection = block.selection;
-        let order = &block.order;
+        let Some(graph) = selection.dag() else {
+            return Err(PackingError::Projection);
+        };
         let eligible = &order.eligible;
         if eligible.is_empty() {
             return Ok(None);
         }
         let len = selection.candidates.len();
-        let aggregates = Cow::Borrowed(selection.graph.ancestors.as_slice());
+        let aggregates = Cow::Borrowed(graph.ancestors.as_slice());
         let mut states = vec![CandidatePackingState::Ineligible; len];
         let mut original = Vec::with_capacity(eligible.len());
         let mut minimum_bytes = usize::MAX;
@@ -77,10 +168,10 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
             return Ok(None);
         }
         let mut live_children = vec![0usize; len];
-        if !selection.graph.parents.is_empty() {
-            for &index in selection.graph.topological.iter().rev() {
+        if !graph.parents.is_empty() {
+            for &index in graph.topological.iter().rev() {
                 if states[index].queued() || live_children[index] != 0 {
-                    for &parent in &selection.graph.parents[index] {
+                    for &parent in &graph.parents[index] {
                         live_children[parent] = live_children[parent]
                             .checked_add(1)
                             .ok_or(PackingError::Arithmetic)?;
@@ -90,6 +181,7 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         }
         Ok(Some(Self {
             selection,
+            graph,
             order,
             limits,
             aggregates,
@@ -108,8 +200,9 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
     pub(super) fn pack(
         mut self,
         max_consecutive_failures: usize,
-    ) -> Result<Vec<usize>, PackingError> {
-        let mut selected = Vec::with_capacity(self.order.eligible.len());
+    ) -> Result<PackOutcome, PackingError> {
+        let eligible_count = self.order.eligible.len();
+        let mut selected = Vec::with_capacity(eligible_count);
         let mut selected_bytes = 0usize;
         let mut selected_cycles = 0u64;
         let mut consecutive_failures = 0usize;
@@ -167,7 +260,13 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
             }
             self.reprice_descendants()?;
         }
-        Ok(selected)
+        let has_unpacked_proposed = selected.len() < eligible_count;
+        Ok(PackOutcome {
+            selected,
+            used_bytes: selected_bytes,
+            used_cycles: selected_cycles,
+            has_unpacked_proposed,
+        })
     }
 
     /// Expand only the remaining causal ancestors of this package.
@@ -195,7 +294,7 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 return Ok(None);
             }
             self.package.push(member);
-            pass.stack.extend(&self.selection.graph.parents[member]);
+            pass.stack.extend(&self.graph.parents[member]);
         }
         self.order.order_package(&mut self.package);
         Ok(Some(aggregate))
@@ -247,7 +346,7 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
                 index,
                 &self.states,
                 &mut self.live_children,
-                &self.selection.graph.parents,
+                &self.graph.parents,
                 &mut self.traversal.stack,
             )?;
         }
@@ -260,15 +359,14 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
         for &member in &self.package {
             let delta = PackageAggregate::one(&self.selection.candidates[member]);
             let mut pass = self.traversal.begin()?;
-            pass.stack.extend(&self.selection.graph.children[member]);
+            pass.stack.extend(&self.graph.children[member]);
             while let Some(descendant) = pass.stack.pop() {
                 if (!self.states[descendant].queued() && self.live_children[descendant] == 0)
                     || !pass.visit(descendant)
                 {
                     continue;
                 }
-                pass.stack
-                    .extend(&self.selection.graph.children[descendant]);
+                pass.stack.extend(&self.graph.children[descendant]);
                 if self.states[descendant].queued() {
                     if self.adjustments[descendant].entries == 0 {
                         self.changed.push(descendant);

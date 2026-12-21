@@ -41,9 +41,9 @@ pub(super) fn fixture(
         let size = transaction.data().serialized_size_in_block();
         let (fee, cycles, arrival) = metrics(index, size);
         let accepted = Accepted {
-            transaction: Arc::new(ResolvedTransaction::dummy_resolve(
-                transaction.as_ref().clone(),
-            )),
+            resolution: crate::authority::residency::accepted_resolution(
+                &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
+            ),
             scripts: VerifiedScripts::Fixture(cycles),
             fee: Capacity::shannons(fee),
             size,
@@ -95,12 +95,12 @@ fn semantic_parents(owners: &[Arc<Entry>]) -> Vec<Vec<usize>> {
         .iter()
         .map(|owner| {
             let accepted = owner.accepted().unwrap();
-            accepted
-                .transaction
+            owner
                 .transaction
                 .input_pts_iter()
-                .chain(accepted.transaction.related_dep_out_points().cloned())
-                .filter_map(|point| indices.get(&point.tx_hash()).copied())
+                .map(|point| crate::util::OutPointKey::from_out_point(&point))
+                .chain(accepted.dep_keys())
+                .filter_map(|key| indices.get(&Byte32::from(key.tx_hash())).copied())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect()
@@ -265,20 +265,21 @@ fn packed(selection: &Selection<'_>, limits: TemplatePackingLimits, bound: usize
 }
 
 fn assert_graph(owners: &[Arc<Entry>], selection: &Selection<'_>) {
+    let graph = selection.dag().expect("test fixture uses Dag graph");
     let parents = semantic_parents(owners);
     for (index, incoming) in parents.iter().enumerate() {
         let mut ordered_parents = incoming.clone();
         ordered_parents.sort_unstable_by_key(|parent| owners[*parent].hash());
-        assert_eq!(&selection.graph.parents[index], ordered_parents.as_slice());
+        assert_eq!(&graph.parents[index], ordered_parents.as_slice());
         let children: Vec<_> = parents
             .iter()
             .enumerate()
             .filter_map(|(child, incoming)| incoming.contains(&index).then_some(child))
             .collect();
-        assert_eq!(&selection.graph.children[index], children.as_slice());
+        assert_eq!(&graph.children[index], children.as_slice());
         let expected = closure(index, &parents);
         let (bytes, cycles, fee) = totals(owners, &expected);
-        let actual = selection.graph.ancestors[index];
+        let actual = graph.ancestors[index];
         assert_eq!(actual.entries, expected.len());
         assert_eq!(
             (actual.serialized_bytes, actual.cycles, actual.fee.as_u64()),
@@ -440,9 +441,9 @@ fn overlapping_ancestor_closures_preserve_the_thousand_entry_boundary() {
         }
         let transaction = Arc::new(transaction.build());
         let accepted = Accepted {
-            transaction: Arc::new(ResolvedTransaction::dummy_resolve(
-                transaction.as_ref().clone(),
-            )),
+            resolution: crate::authority::residency::accepted_resolution(
+                &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
+            ),
             scripts: VerifiedScripts::Fixture(index as u64 + 1),
             fee: Capacity::shannons(index as u64 + 1),
             size: transaction.data().serialized_size_in_block(),
@@ -538,9 +539,9 @@ fn budget_exhaustion_keeps_a_small_child_after_its_large_parent_is_selected() {
         assert_eq!(transaction.hash(), owner.hash());
         let mut value = owner.accepted().unwrap().clone();
         value.size = transaction.data().serialized_size_in_block();
-        value.transaction = Arc::new(ResolvedTransaction::dummy_resolve(
-            transaction.as_ref().clone(),
-        ));
+        value.resolution = crate::authority::residency::accepted_resolution(
+            &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
+        );
         owners[index] = Entry::try_new(
             transaction,
             owner.arrival,
@@ -653,7 +654,7 @@ fn live_eviction_ranks(
             let value = owner.accepted().unwrap();
             Ok(EvictionRank::for_accepted(
                 value,
-                value.status(snapshot),
+                value.status(&owner.transaction, snapshot),
                 state.descendant_aggregate(&owner.hash_bytes())?,
                 owner.arrival,
                 &owner.hash(),
@@ -696,7 +697,7 @@ fn live_eviction_ranks_match_independent_descendant_sets() {
                     let descendants = closure(index, &children);
                     let (bytes, cycles, fee) = totals(&owners, &descendants);
                     (
-                        value.status(&snapshot),
+                        value.status(&owner.transaction, &snapshot),
                         FeeRate::calculate(
                             value.fee,
                             get_transaction_weight(value.size, value.scripts.cycles()),
@@ -844,7 +845,7 @@ fn causal_evaluation_finishes_the_last_ready_branch_first() {
     let selection = Selection::new(&owners, &snapshot, 5).unwrap();
     // Root 3 precedes root 0; after 0 makes both children ready, child 2
     // precedes child 1. This order also determines cyclic replay's fallback.
-    assert_eq!(selection.graph.topological, vec![3, 0, 2, 1, 4]);
+    assert_eq!(selection.dag().unwrap().topological, vec![3, 0, 2, 1, 4]);
 }
 
 #[test]
@@ -902,11 +903,18 @@ fn graph_cache_rebuilds_for_replacement_order_limit_and_membership() {
         packed(&first, limits, 4000),
         reference_pack(&owners, limits, 4000)
     );
-    let old_graph = Arc::downgrade(&first.graph);
-    assert!(Arc::ptr_eq(
-        &first.graph,
-        &cache.selection(&owners, &snapshot, 3).unwrap().graph
-    ));
+    let first_graph = match &first.graph {
+        SelectionGraph::Dag(graph) => Arc::clone(graph),
+        SelectionGraph::Independent => panic!("expected Dag graph"),
+    };
+    let old_graph = Arc::downgrade(&first_graph);
+    let second = cache.selection(&owners, &snapshot, 3).unwrap();
+    let second_graph = match &second.graph {
+        SelectionGraph::Dag(graph) => graph,
+        SelectionGraph::Independent => panic!("expected Dag graph"),
+    };
+    assert!(Arc::ptr_eq(&first_graph, second_graph));
+    drop((second, first_graph));
     let old_result = packed(&first, limits, 4000);
     drop(first);
     let old_hash = owners[1].hash();
@@ -935,7 +943,10 @@ fn graph_cache_rebuilds_for_replacement_order_limit_and_membership() {
         packed(&reordered, limits, 4000),
         reference_pack(&owners, limits, 4000)
     );
-    let graph = Arc::downgrade(&reordered.graph);
+    let graph = match &reordered.graph {
+        SelectionGraph::Dag(graph) => Arc::downgrade(graph),
+        SelectionGraph::Independent => panic!("expected Dag graph"),
+    };
     drop(reordered);
     assert!(matches!(
         cache.selection(&owners, &snapshot, 1),
@@ -958,7 +969,10 @@ fn one_time_selection_borrows_owners_without_retaining_source_allocations() {
         assert_eq!(Arc::strong_count(owner), 1);
         assert_eq!(Arc::weak_count(owner), 0);
     }
-    let graph = Arc::clone(&selection.graph);
+    let graph = match &selection.graph {
+        SelectionGraph::Dag(graph) => Arc::clone(graph),
+        SelectionGraph::Independent => panic!("expected Dag graph"),
+    };
     let retired = Arc::downgrade(&owners[0]);
     drop(selection);
     drop(owners);
@@ -971,7 +985,7 @@ fn graph_cache_keeps_no_retired_owner_or_resolved_payload_alive() {
     let snapshot = crate::test_support::genesis_snapshot();
     let owners = fixture(&[vec![], vec![0]], |_, _| (1, 1, 0));
     let old_owner = Arc::downgrade(&owners[0]);
-    let old_payload = Arc::downgrade(&owners[0].accepted().unwrap().transaction);
+    let old_payload = Arc::downgrade(&owners[0].accepted().unwrap().resolution);
     let old_transaction = Arc::downgrade(&owners[0].transaction);
     let mut cache = Cache::default();
     cache.selection(&owners, &snapshot, 2).unwrap();
@@ -1016,9 +1030,13 @@ fn cached_graph_uses_the_current_proposal_view_with_unchanged_owners() {
             base.cloned_consensus(),
         );
         let selection = cache.selection(&owners, &snapshot, 2).unwrap();
+        let current_graph = match &selection.graph {
+            SelectionGraph::Dag(graph) => graph,
+            SelectionGraph::Independent => panic!("expected Dag graph"),
+        };
         match &graph {
-            None => graph = Some(Arc::clone(&selection.graph)),
-            Some(graph) => assert!(Arc::ptr_eq(graph, &selection.graph)),
+            None => graph = Some(Arc::clone(current_graph)),
+            Some(graph) => assert!(Arc::ptr_eq(graph, current_graph)),
         }
         assert!(
             selection
@@ -1054,9 +1072,9 @@ fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
         );
         let mut value = owner.accepted().unwrap().clone();
         value.size = transaction.data().serialized_size_in_block();
-        value.transaction = Arc::new(ResolvedTransaction::dummy_resolve(
-            transaction.as_ref().clone(),
-        ));
+        value.resolution = crate::authority::residency::accepted_resolution(
+            &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
+        );
         *owner = Entry::try_new(
             transaction,
             owner.arrival,
@@ -1089,5 +1107,123 @@ fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
             selection.replay_transactions(),
             Err(PackingError::Projection)
         );
+    }
+}
+
+#[test]
+fn cached_packed_reuses_exact_prefix_across_limit_changes() {
+    use crate::authority::store::{Captured, DependencyFacts};
+
+    let snapshot = crate::test_support::genesis_snapshot();
+    let owners = fixture(&[vec![], vec![], vec![]], |index, _| {
+        ([3_000, 2_000, 1_000][index], 100, index as u64)
+    });
+    let sizes: Vec<usize> = owners
+        .iter()
+        .map(|owner| owner.accepted().unwrap().size)
+        .collect();
+    let captured = Captured {
+        view: 7,
+        snapshot: Arc::clone(&snapshot),
+        owners,
+        accepted_revision: 1,
+        accepted_removal_revision: 1,
+        proposed_revision: 3,
+        dependencies: DependencyFacts {
+            no_pool_parents: true,
+            no_spent_deps: true,
+        },
+    };
+    let mut cache = Cache::default();
+    let selection = cache.selection_captured(&captured, 100).unwrap();
+    assert!(
+        cache.graph.is_none(),
+        "independent capture skips CachedGraph"
+    );
+
+    // Pack only the top two transactions (third does not fit).
+    let two_limit = TemplatePackingLimits::new(sizes[0] + sizes[1] + 50, 1_000);
+    let (packed_two, _) = cache
+        .pack_transactions(&selection, &captured, 100, two_limit)
+        .unwrap();
+    assert_eq!(packed_two.len(), 2);
+
+    // Shrinking bytes by 10 (e.g. a new Pending proposal arrived) still fits
+    // the packed prefix and cannot allow the skipped 3rd tx to fit -> cache HIT.
+    let shrunk = TemplatePackingLimits::new(sizes[0] + sizes[1] + 40, 1_000);
+    assert!(cache.cached_packed(7, 3, 100, shrunk).is_some());
+
+    // Shrinking below used_bytes -> cache MISS.
+    let too_small = TemplatePackingLimits::new(sizes[0] + sizes[1] - 1, 1_000);
+    assert!(cache.cached_packed(7, 3, 100, too_small).is_none());
+
+    // Expanding while an eligible Proposed tx remained unpacked -> cache MISS.
+    let expanded = TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2], 1_000);
+    assert!(cache.cached_packed(7, 3, 100, expanded).is_none());
+
+    // After packing ALL eligible Proposed txs, both larger and still-fitting
+    // smaller limits hit the cache.
+    let (packed_all, _) = cache
+        .pack_transactions(&selection, &captured, 100, expanded)
+        .unwrap();
+    assert_eq!(packed_all.len(), 3);
+    assert!(
+        cache
+            .cached_packed(
+                7,
+                3,
+                100,
+                TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2] + 10_000, 10_000)
+            )
+            .is_some()
+    );
+    assert!(cache.cached_packed(7, 3, 100, expanded).is_some());
+    assert!(cache.cached_packed(7, 3, 100, two_limit).is_none());
+}
+
+#[test]
+fn independent_selection_fast_path_matches_dag_across_proposals_and_packing() {
+    use crate::authority::store::DependencyFacts;
+
+    let snapshot = crate::test_support::genesis_snapshot();
+    let mut owners = fixture(&vec![vec![]; 12], |index, _| {
+        (
+            ((index as u64 * 7) % 11 + 1) * 1_000,
+            (index as u64 % 3) + 1,
+            index as u64 % 4,
+        )
+    });
+    for index in 0..owners.len() {
+        change(&mut owners, index, |value| {
+            value.forced_status = Some([Status::Pending, Status::Gap, Status::Proposed][index % 3]);
+        });
+    }
+    let dag = Selection::new(&owners, &snapshot, 100).unwrap();
+    let indep = Selection::new_with_facts(
+        &owners,
+        &snapshot,
+        100,
+        DependencyFacts {
+            no_pool_parents: true,
+            no_spent_deps: true,
+        },
+    )
+    .unwrap();
+    for limit in [0, 1, 2, 3, 4, 10] {
+        assert_eq!(
+            indep.proposal_short_ids_with_indices(limit),
+            dag.proposal_short_ids_with_indices(limit),
+            "proposal limit={limit}"
+        );
+    }
+    for byte_limit in [0, 200, 600, 1_500, usize::MAX] {
+        for cycle_limit in [0, 2, 5, u64::MAX] {
+            let limits = TemplatePackingLimits::new(byte_limit, cycle_limit);
+            assert_eq!(
+                packed(&indep, limits, 4_000),
+                packed(&dag, limits, 4_000),
+                "limits={limits:?}"
+            );
+        }
     }
 }

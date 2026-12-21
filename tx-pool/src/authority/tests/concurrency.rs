@@ -231,10 +231,7 @@ fn coupled_spender_transfer_preserves_indexes_in_both_hash_orders() {
                 .as_ref()
                 .clone()
                 .fake_hash(Byte32::new([new_id; 32]));
-            let mut accepted = old.accepted().unwrap().clone();
-            let mut resolved = accepted.transaction.as_ref().clone();
-            resolved.transaction = transaction.clone();
-            accepted.transaction = Arc::new(resolved);
+            let accepted = old.accepted().unwrap().clone();
             let new =
                 entry(&store, transaction, Source::Local).with_phase(Phase::Accepted(accepted));
             let queued = entry(
@@ -280,10 +277,7 @@ fn coupled_spender_transfer_preserves_indexes_in_both_hash_orders() {
             .as_ref()
             .clone()
             .fake_hash(Byte32::new([new_id; 32]));
-        let mut accepted = old.accepted().unwrap().clone();
-        let mut resolved = accepted.transaction.as_ref().clone();
-        resolved.transaction = transaction.clone();
-        accepted.transaction = Arc::new(resolved);
+        let accepted = old.accepted().unwrap().clone();
         let new = entry(&store, transaction, Source::Local).with_phase(Phase::Accepted(accepted));
         let queued = entry(
             &store,

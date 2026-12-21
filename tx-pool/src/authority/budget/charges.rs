@@ -3,7 +3,9 @@
 use super::{Account, Amount, EDGE_BYTES, ENTRY_BYTES, PARENT_EDGE_BYTES};
 use crate::authority::{
     model::{Entry, Error, OutPointKey, Phase},
-    residency::{accepted_transaction_charge_bytes, resolved_transaction_charge_bytes},
+    residency::{
+        AcceptedResolution, accepted_transaction_charge_bytes, resolved_transaction_charge_bytes,
+    },
 };
 use ckb_types::{core::TransactionView, packed::Byte32};
 use std::collections::HashSet;
@@ -110,26 +112,22 @@ pub(in crate::authority) fn compute_unresolved_amount(
 /// so `commit_admission` only adds `parents.len()` inside `state.write()`.
 pub(in crate::authority) fn compute_accepted_base_amount(
     tx: &TransactionView,
-    accepted_rtx: &ckb_types::core::cell::ResolvedTransaction,
+    resolution: &AcceptedResolution,
     size: usize,
     cycles: u64,
 ) -> Result<Amount, Error> {
     let unique_cells = count_unique::<16, OutPointKey>(
-        accepted_rtx
-            .resolved_inputs
+        resolution
+            .inputs
             .iter()
             .map(|cell| OutPointKey::from_out_point(&cell.out_point))
-            .chain(
-                accepted_rtx
-                    .related_dep_out_points()
-                    .map(OutPointKey::from_out_point),
-            ),
+            .chain(resolution.dep_keys()),
     );
     let unique_headers = count_unique::<8, Byte32>(tx.header_deps_iter());
     let edges = unique_cells
         .checked_add(unique_headers)
         .ok_or(Error::Full("accepted edge arithmetic".into()))?;
-    let bytes = accepted_transaction_charge_bytes(tx.data().total_size(), accepted_rtx);
+    let bytes = accepted_transaction_charge_bytes(tx.data().total_size(), tx, resolution);
     Ok(Amount {
         items: 1,
         bytes,
@@ -172,7 +170,7 @@ pub(in crate::authority) fn compute_owner_amount(
         Phase::Accepted(accepted) => {
             let base = compute_accepted_base_amount(
                 tx,
-                &accepted.transaction,
+                &accepted.resolution,
                 accepted.size,
                 accepted.scripts.cycles(),
             )?;

@@ -83,9 +83,27 @@ impl BlockTemplate {
 }
 
 pub(crate) struct CurrentTemplate {
-    pub(crate) template: BlockTemplate,
     pub(crate) json: JsonBlockTemplate,
+    pub(crate) current_time: u64,
+    pub(crate) cellbase: TransactionView,
+    pub(crate) extension: Option<Bytes>,
     pub(crate) source: crate::authority::TemplateSource,
+}
+
+impl CurrentTemplate {
+    pub(crate) fn from_template(
+        template: BlockTemplate,
+        source: crate::authority::TemplateSource,
+    ) -> Self {
+        let json: JsonBlockTemplate = (&template).into();
+        Self {
+            json,
+            current_time: template.current_time,
+            cellbase: template.cellbase,
+            extension: template.extension,
+            source,
+        }
+    }
 }
 
 impl<'a> From<&'a BlockTemplate> for JsonBlockTemplate {

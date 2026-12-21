@@ -258,11 +258,15 @@ fn detached_committed_producer_invalidates_its_pool_resolved_readers_before_reco
         assert!(!accepted.context_sensitive);
         assert!(
             accepted
-                .transaction
-                .resolved_inputs
+                .resolution
+                .inputs
                 .iter()
-                .chain(&accepted.transaction.resolved_cell_deps)
                 .all(|cell| cell.transaction_info.is_none())
+                && accepted
+                    .resolution
+                    .deps
+                    .iter()
+                    .all(|dep| dep.block_hash.is_none())
         );
         let attached_blocks = attached.into_fork().unwrap().attached_blocks;
         apply(
@@ -332,7 +336,7 @@ fn reattached_producer_invalidates_readers_with_detached_block_metadata() {
     let owner = store.point(&child).1.unwrap();
     let mut value = owner.accepted().unwrap().clone();
     assert!(!value.context_sensitive);
-    Arc::make_mut(&mut value.transaction).resolved_inputs[0].transaction_info =
+    Arc::make_mut(&mut value.resolution).inputs[0].transaction_info =
         Some(ckb_types::core::TransactionInfo::new(
             previous.number(),
             previous.epoch(),
@@ -797,7 +801,7 @@ fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
 
         // Keep a gap owner so the new view still has mixed proposal states.
         let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
-        let changes = [(id, Status::Proposed, Status::Pending)];
+        let changes = [(id.unpack(), Status::Proposed, Status::Pending)];
         pool.commit_reorg(|tx| {
             tx.apply_lifecycle(after, incremental.then_some(&changes[..]), &[]);
             Ok(())
@@ -847,7 +851,7 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
             ids(Status::Gap),
             ids(Status::Proposed),
         );
-        let changes = [(id.clone(), before, after)];
+        let changes = [(id.unpack(), before, after)];
         store
             .commit_reorg(|tx| {
                 tx.apply_lifecycle(next, incremental.then_some(&changes[..]), &[]);
@@ -1397,7 +1401,10 @@ fn chain_callbacks_follow_public_pending_and_proposed_transitions() {
             );
             let current = store.point(&hash).1.unwrap();
             assert_eq!(
-                current.accepted().unwrap().status(&store.snapshot().1),
+                current
+                    .accepted()
+                    .unwrap()
+                    .status(&current.transaction, &store.snapshot().1),
                 status
             );
             assert_eq!(
@@ -1463,9 +1470,7 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                     Source::Local,
                 );
                 let new = if accepted_after {
-                    let mut value = old.accepted().unwrap().clone();
-                    Arc::make_mut(&mut value.transaction).transaction =
-                        new.transaction.as_ref().clone();
+                    let value = old.accepted().unwrap().clone();
                     new.with_phase(Phase::Accepted(value))
                 } else {
                     new
@@ -1483,7 +1488,7 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                             .state
                             .snapshot
                             .proposals()
-                            .status_changes(next.proposals(), tx.state.usage.accepted.items)
+                            .status_changes_raw(next.proposals(), tx.state.usage.accepted.items)
                             .map(Iterator::collect);
                         let edits = vec![
                             OwnerEdit::remove(old.hash_bytes(), Arc::clone(&old)),

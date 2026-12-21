@@ -13,7 +13,7 @@ use crate::{service::TxVerificationResult, util::compact_packed};
 use ckb_types::packed::Byte32;
 use ckb_util::Mutex;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     mem::size_of,
     ops::Bound::{Excluded, Unbounded},
     sync::{
@@ -268,18 +268,24 @@ pub(super) struct RelayReceiver {
     inner: Arc<RelayMailboxInner>,
 }
 
+#[cfg(test)]
 pub(super) fn authority_relay_mailbox(
     max_items: usize,
     max_bytes: usize,
     max_parents: usize,
 ) -> Result<(RelaySink, RelayReceiver), RelayMailboxConfigError> {
+    let minimum_bytes = minimum_relay_mailbox_bytes(max_parents)?;
+    authority_relay_mailbox_with_minimum(max_items, max_bytes, minimum_bytes)
+}
+
+fn authority_relay_mailbox_with_minimum(
+    max_items: usize,
+    max_bytes: usize,
+    minimum_bytes: usize,
+) -> Result<(RelaySink, RelayReceiver), RelayMailboxConfigError> {
     if max_items < MIN_RELAY_MAILBOX_ITEMS {
         return Err(RelayMailboxConfigError::ItemLimit);
     }
-    let parent_frontier_bytes = relay_parent_frontier_bytes(max_parents)?;
-    let minimum_bytes = relay_result_bytes(&TxVerificationResult::GenerationReset)
-        .and_then(|reset| reset.checked_add(parent_frontier_bytes))
-        .ok_or(RelayMailboxConfigError::ByteLimit)?;
     if max_bytes < minimum_bytes {
         return Err(RelayMailboxConfigError::ByteLimit);
     }
@@ -319,23 +325,33 @@ pub(super) fn production_authority_relay_mailbox(
     max_items: usize,
     max_parents: usize,
 ) -> Result<(RelaySink, RelayReceiver), RelayMailboxConfigError> {
-    let max_bytes = relay_result_bytes(&TxVerificationResult::GenerationReset)
-        .and_then(|reset| {
-            relay_parent_frontier_bytes(max_parents)
-                .ok()?
-                .checked_add(reset)
-        })
-        .ok_or(RelayMailboxConfigError::ByteLimit)?;
-    authority_relay_mailbox(max_items, max_bytes, max_parents)
+    let minimum_bytes = minimum_relay_mailbox_bytes(max_parents)?;
+    authority_relay_mailbox_with_minimum(max_items, minimum_bytes, minimum_bytes)
 }
 
+fn minimum_relay_mailbox_bytes(max_parents: usize) -> Result<usize, RelayMailboxConfigError> {
+    let parent_frontier_bytes = relay_parent_frontier_bytes(max_parents)?;
+    relay_result_bytes(&TxVerificationResult::GenerationReset)
+        .and_then(|reset| reset.checked_add(parent_frontier_bytes))
+        .ok_or(RelayMailboxConfigError::ByteLimit)
+}
+
+/// Conservative upper bound on `HashSet<Byte32>` capacity for `max_parents`
+/// matching hashbrown's 7/8 load factor without allocating a temporary set.
 fn relay_parent_frontier_bytes(max_parents: usize) -> Result<usize, RelayMailboxConfigError> {
-    let mut parents = HashSet::<Byte32>::new();
-    parents
-        .try_reserve(max_parents)
-        .map_err(|_| RelayMailboxConfigError::Allocation)?;
-    parents
-        .capacity()
+    let capacity = if max_parents == 0 {
+        0
+    } else {
+        let buckets = max_parents
+            .checked_mul(8)
+            .ok_or(RelayMailboxConfigError::ByteLimit)?
+            .div_ceil(7)
+            .max(4)
+            .checked_next_power_of_two()
+            .ok_or(RelayMailboxConfigError::ByteLimit)?;
+        buckets.saturating_sub(buckets / 8)
+    };
+    capacity
         .checked_mul(
             size_of::<Byte32>()
                 .checked_add(RELAY_PARENT_SLOT_OVERHEAD)

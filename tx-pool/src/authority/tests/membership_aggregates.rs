@@ -25,9 +25,9 @@ fn fixture(parents: &[Vec<usize>]) -> Members {
             .collect();
         let transaction = Arc::new(spend(index as u32, &[], &points));
         let value = Accepted {
-            transaction: Arc::new(ResolvedTransaction::dummy_resolve(
-                transaction.as_ref().clone(),
-            )),
+            resolution: crate::authority::residency::accepted_resolution(
+                &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
+            ),
             size: transaction.data().serialized_size_in_block(),
             scripts: VerifiedScripts::Fixture(index as u64 * 17 + 1),
             fee: Capacity::shannons(index as u64 * 23 + 1),

@@ -4,7 +4,7 @@
 //! - `CachedPacked`: O(1) revision-keyed block packing reuse when no `Proposed`
 //!   membership changed since the last template build.
 
-use super::{Candidate, Graph, Selection, TemplatePackingLimits};
+use super::{Candidate, Graph, PackedSelection, Selection, SelectionGraph, TemplatePackingLimits};
 use crate::{
     authority::{
         model::{self, Error, Status},
@@ -17,13 +17,14 @@ use ckb_proposal_table::ProposalView;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     packed::{ProposalShortId, ProposalShortIdReader},
-    prelude::{Reader, Unpack},
+    prelude::Reader,
 };
 use std::sync::{Arc, Weak};
 
 /// Incremental hash-indexed projection of `ProposalView` owned by the sole
 /// template loop. Direct successor transitions apply only changed short IDs
-/// via `ProposalView::status_changes` without traversing the persistent tree.
+/// via `ProposalView::status_changes_all_raw` without traversing the persistent
+/// tree or allocating packed `ProposalShortId` buffers.
 #[derive(Default)]
 struct CachedProposals {
     view: ProposalView,
@@ -32,22 +33,11 @@ struct CachedProposals {
 
 impl CachedProposals {
     fn update(&mut self, next: &ProposalView) {
-        if let Some(changes) = self.view.status_changes(next, usize::MAX) {
-            for (id, _, after) in changes {
-                let key: [u8; ProposalShortId::TOTAL_SIZE] = id.unpack();
-                if after == Status::Pending {
-                    self.statuses.remove(&key);
-                } else {
-                    self.statuses.insert(key, after);
-                }
-            }
-        } else {
-            self.statuses.clear();
-            for id in next.gap_ids() {
-                self.statuses.insert(id.unpack(), Status::Gap);
-            }
-            for id in next.proposed_ids() {
-                self.statuses.insert(id.unpack(), Status::Proposed);
+        for (key, _, after) in self.view.status_changes_all_raw(next) {
+            if after == Status::Pending {
+                self.statuses.remove(&key);
+            } else {
+                self.statuses.insert(key, after);
             }
         }
         self.view = next.clone();
@@ -86,13 +76,38 @@ struct PackedKey {
     view: u64,
     proposed_revision: u64,
     max_ancestors: usize,
-    limits: TemplatePackingLimits,
 }
 
 struct CachedPacked {
     key: PackedKey,
+    built_limits: TemplatePackingLimits,
+    used_bytes: usize,
+    used_cycles: u64,
+    has_unpacked_proposed: bool,
     transactions: Vec<TxEntry>,
     owners: Vec<Weak<model::Entry>>,
+}
+
+impl CachedPacked {
+    /// A cached packing result is exact for `limits` whenever:
+    /// - `(view, proposed_revision, max_ancestors)` matches, and either
+    /// - `limits` equals `built_limits` exactly, or
+    /// - the packed prefix still fits inside `limits` AND either every eligible
+    ///   Proposed transaction was already packed or `limits` did not expand
+    ///   beyond `built_limits` (so no skipped transaction could newly fit).
+    fn matches(&self, key: PackedKey, limits: TemplatePackingLimits) -> bool {
+        if self.key != key {
+            return false;
+        }
+        if self.built_limits == limits {
+            return true;
+        }
+        self.used_bytes <= limits.serialized_bytes
+            && self.used_cycles <= limits.cycles
+            && (!self.has_unpacked_proposed
+                || (limits.serialized_bytes <= self.built_limits.serialized_bytes
+                    && limits.cycles <= self.built_limits.cycles))
+    }
 }
 
 /// Owners backing the packed transactions of one template build.
@@ -182,9 +197,11 @@ impl Cache {
             view,
             proposed_revision,
             max_ancestors,
-            limits,
         };
-        let cached = self.packed.as_ref().filter(|entry| entry.key == key)?;
+        let cached = self
+            .packed
+            .as_ref()
+            .filter(|entry| entry.matches(key, limits))?;
         let owners = cached
             .owners
             .iter()
@@ -194,8 +211,8 @@ impl Cache {
     }
 
     /// Return packed proposed transactions and their owning entries, reusing
-    /// `CachedPacked` whenever `(view, proposed_revision, max_ancestors, limits)`
-    /// matches and every cached owner is still live.
+    /// `CachedPacked` whenever `(view, proposed_revision, max_ancestors)` matches,
+    /// the cached result remains exact for `limits`, and every owner is live.
     pub(in crate::authority) fn pack_transactions<'a>(
         &mut self,
         selection: &'a Selection<'a>,
@@ -207,9 +224,11 @@ impl Cache {
             view: captured.view,
             proposed_revision: captured.proposed_revision,
             max_ancestors,
-            limits,
         };
-        if let Some(cached) = self.packed.as_ref().filter(|entry| entry.key == key)
+        if let Some(cached) = self
+            .packed
+            .as_ref()
+            .filter(|entry| entry.matches(key, limits))
             && let Some(owners) = cached
                 .owners
                 .iter()
@@ -218,7 +237,13 @@ impl Cache {
         {
             return Ok((cached.transactions.clone(), PackedOwners::Upgraded(owners)));
         }
-        let (selected, indices) = selection
+        let PackedSelection {
+            transactions: selected,
+            indices,
+            used_bytes,
+            used_cycles,
+            has_unpacked_proposed,
+        } = selection
             .for_block()
             .and_then(|block| block.pack_transactions_with_indices(limits))?;
         let candidates = selection.candidates();
@@ -228,6 +253,10 @@ impl Cache {
             .collect();
         self.packed = Some(CachedPacked {
             key,
+            built_limits: limits,
+            used_bytes,
+            used_cycles,
+            has_unpacked_proposed,
             transactions: selected.clone(),
             owners: weak_owners,
         });
@@ -269,26 +298,31 @@ impl Cache {
     ) -> Result<Selection<'a>, Error> {
         self.proposals.update(snapshot.proposals());
         let candidates = Candidate::capture_with(owners, |id| self.proposals.status(id));
-        let graph = match &self.graph {
-            Some(cached) if cached.matches(&candidates, max_ancestors) => Arc::clone(&cached.graph),
-            _ => {
-                // Release obsolete derivations before building their replacement.
-                self.graph = None;
-                let graph = Arc::new(if dependencies.no_pool_parents {
-                    Graph::new_independent(&candidates, max_ancestors)?
-                } else {
-                    Graph::new(&candidates, max_ancestors)?
-                });
-                self.graph = Some(CachedGraph {
-                    graph: Arc::clone(&graph),
-                    sources: candidates
-                        .iter()
-                        .map(|candidate| Arc::downgrade(candidate.owner))
-                        .collect(),
-                    max_ancestors,
-                });
-                graph
-            }
+        let graph = if dependencies.no_pool_parents {
+            self.graph = None;
+            Graph::check_independent(&candidates, max_ancestors)?;
+            SelectionGraph::Independent
+        } else {
+            let dag = match &self.graph {
+                Some(cached) if cached.matches(&candidates, max_ancestors) => {
+                    Arc::clone(&cached.graph)
+                }
+                _ => {
+                    // Release obsolete derivations before building their replacement.
+                    self.graph = None;
+                    let dag = Arc::new(Graph::new(&candidates, max_ancestors)?);
+                    self.graph = Some(CachedGraph {
+                        graph: Arc::clone(&dag),
+                        sources: candidates
+                            .iter()
+                            .map(|candidate| Arc::downgrade(candidate.owner))
+                            .collect(),
+                        max_ancestors,
+                    });
+                    dag
+                }
+            };
+            SelectionGraph::Dag(dag)
         };
         Ok(Selection {
             candidates,

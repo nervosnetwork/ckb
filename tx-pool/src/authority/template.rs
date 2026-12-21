@@ -59,9 +59,56 @@ pub(crate) struct TemplateSource {
 }
 
 impl TemplateSource {
-    /// Only final DAO transactions and selected proposals constrain publication.
-    /// The Store guarantees unique short IDs; callers pass only the selected
-    /// transaction and proposal owners (`O(K)` instead of `O(N)`).
+    /// Fast path when `proposal_owners` (all `Pending`) and `packed_owners`
+    /// (all `Proposed`) are already disjoint and `calc_dao` kept all or a
+    /// subset of `packed_owners`. Allocates zero hash sets on the common path
+    /// where `calc_dao` drops nothing.
+    fn from_selected<'s>(
+        view: u64,
+        removal_revision: u64,
+        proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
+        packed_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
+        transactions: &[TxEntry],
+    ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
+        let mut selected_owners = Vec::with_capacity(transactions.len());
+        let mut proofs = Vec::with_capacity(transactions.len());
+        for owner in proposal_owners {
+            selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
+        }
+        let packed: Vec<&'s Arc<Entry>> = packed_owners.into_iter().collect();
+        if packed.len() == transactions.len()
+            && packed.iter().zip(transactions).all(|(owner, entry)| {
+                owner.hash_bytes() == hash_key(entry.transaction().hash_ref())
+            })
+        {
+            selected_owners.reserve(packed.len());
+            for owner in packed {
+                if let Some(proof) = owner.accepted().and_then(|a| a.scripts.proof()) {
+                    proofs.push(proof);
+                }
+                selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
+            }
+            return Ok((
+                Self {
+                    view,
+                    removal_revision,
+                    selected_owners,
+                },
+                proofs,
+            ));
+        }
+        Self::from_content_filtered(
+            view,
+            removal_revision,
+            selected_owners,
+            proofs,
+            packed,
+            transactions,
+            &[],
+        )
+    }
+
+    #[cfg(test)]
     fn from_content<'s>(
         view: u64,
         removal_revision: u64,
@@ -69,9 +116,26 @@ impl TemplateSource {
         transactions: &[TxEntry],
         proposals: &[ProposalShortId],
     ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
-        let mut selected_owners =
-            Vec::with_capacity(transactions.len().saturating_add(proposals.len()));
-        let mut proofs = Vec::with_capacity(transactions.len());
+        Self::from_content_filtered(
+            view,
+            removal_revision,
+            Vec::with_capacity(transactions.len().saturating_add(proposals.len())),
+            Vec::with_capacity(transactions.len()),
+            owners,
+            transactions,
+            proposals,
+        )
+    }
+
+    fn from_content_filtered<'s>(
+        view: u64,
+        removal_revision: u64,
+        mut selected_owners: Vec<([u8; 32], Weak<Entry>)>,
+        mut proofs: Vec<ScriptVerificationProof>,
+        owners: impl IntoIterator<Item = &'s Arc<Entry>>,
+        transactions: &[TxEntry],
+        proposals: &[ProposalShortId],
+    ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
         let mut selected: FastHashSet<[u8; 32]> = fast_hash_set(transactions.len());
         selected.extend(
             transactions
@@ -270,9 +334,7 @@ impl Driver {
             check_deadline(deadline)?;
         }
         let mut output = current.json.clone();
-        output.current_time = unix_time_as_millis()
-            .max(current.template.current_time)
-            .into();
+        output.current_time = unix_time_as_millis().max(current.current_time).into();
         check_deadline(deadline)?;
         Ok(output)
     }
@@ -326,8 +388,8 @@ impl Driver {
                 .as_ref()
                 .filter(|current| current.source.view == view)
                 .map(|current| MandatoryParts {
-                    cellbase: current.template.cellbase.clone(),
-                    extension: current.template.extension.clone(),
+                    cellbase: current.cellbase.clone(),
+                    extension: current.extension.clone(),
                 })
         };
         match reused {
@@ -387,11 +449,10 @@ impl Driver {
         let (selected, packed_owners) =
             packing.pack_transactions(&selection, &captured, self.max_ancestors, limits)?;
         let candidates = selection.candidates();
-        let selected_owners = proposal_indices
+        let proposal_owners = proposal_indices
             .iter()
             .take(optional.proposals.len())
-            .filter_map(|&idx| candidates.get(idx).map(|c| c.owner()))
-            .chain(packed_owners.iter());
+            .filter_map(|&idx| candidates.get(idx).map(|c| c.owner()));
         self.assemble_template(
             &captured,
             &epoch,
@@ -401,7 +462,8 @@ impl Driver {
                 optional,
                 prune,
             },
-            selected_owners,
+            proposal_owners,
+            packed_owners.iter(),
         )
     }
 
@@ -410,7 +472,8 @@ impl Driver {
         captured: &Captured,
         epoch: &EpochExt,
         payload: TemplatePayload,
-        selected_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
+        proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
+        packed_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
     ) -> Result<PreparedTemplate, BuildError> {
         let TemplatePayload {
             mandatory,
@@ -427,12 +490,12 @@ impl Driver {
             selected,
             &self.assembler.cell_liveness_memo,
         )?;
-        let (source, proofs) = TemplateSource::from_content(
+        let (source, proofs) = TemplateSource::from_selected(
             captured.view,
             captured.accepted_removal_revision,
-            selected_owners,
+            proposal_owners,
+            packed_owners,
             &transactions,
-            &optional.proposals,
         )?;
         // Work IDs and timestamp belong to this publication attempt, not the
         // reused mandatory parts.
@@ -451,13 +514,8 @@ impl Driver {
             .collect();
         template.proposals = optional.proposals;
         template.uncles = optional.uncles;
-        let json: JsonBlockTemplate = (&template).into();
         Ok(PreparedTemplate {
-            current: Arc::new(CurrentTemplate {
-                template,
-                json,
-                source,
-            }),
+            current: Arc::new(CurrentTemplate::from_template(template, source)),
             prune,
             proofs,
         })

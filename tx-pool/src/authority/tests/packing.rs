@@ -558,13 +558,16 @@ fn template_causal_eligibility_matches_every_three_vertex_dag_and_proposal_phase
             let statuses: Vec<_> = selection
                 .candidates()
                 .iter()
-                .map(
-                    |candidate| match candidate.accepted.status(&store.snapshot().1) {
+                .map(|candidate| {
+                    match candidate
+                        .accepted
+                        .status(&candidate.owner().transaction, &store.snapshot().1)
+                    {
                         Status::Pending => 0,
                         Status::Gap => 1,
                         Status::Proposed => 2,
-                    },
-                )
+                    }
+                })
                 .collect();
             let parents: Vec<BTreeSet<_>> = selection
                 .candidates()

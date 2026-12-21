@@ -274,10 +274,12 @@ impl AuthorityState {
             }
             if let Some(accepted) = after.accepted() {
                 let keeps_spenders = edit.before.as_deref().is_some_and(|old| {
-                    old.accepted().is_some() && Arc::ptr_eq(&old.transaction, &after.transaction)
+                    old.accepted().is_some_and(|old_acc| {
+                        Arc::ptr_eq(&old_acc.resolution, &accepted.resolution)
+                    })
                 });
                 if !keeps_spenders {
-                    for cell in &accepted.transaction.resolved_inputs {
+                    for cell in &accepted.resolution.inputs {
                         let key = OutPointKey::from_out_point(&cell.out_point);
                         let existing_spender_conflict = self
                             .spenders
@@ -437,14 +439,16 @@ impl AuthorityState {
         {
             return Ok(());
         }
-        let before_status = before
-            .as_deref()
-            .and_then(Entry::accepted)
-            .map(|accepted| accepted.status(&self.snapshot));
-        let after_status = after
-            .as_deref()
-            .and_then(Entry::accepted)
-            .map(|accepted| after_status.unwrap_or_else(|| accepted.status(&self.snapshot)));
+        let before_status = before.as_deref().and_then(|entry| {
+            entry
+                .accepted()
+                .map(|accepted| accepted.status(&entry.transaction, &self.snapshot))
+        });
+        let after_status = after.as_deref().and_then(|entry| {
+            entry.accepted().map(|accepted| {
+                after_status.unwrap_or_else(|| accepted.status(&entry.transaction, &self.snapshot))
+            })
+        });
         let before_accepted = before_status.is_some();
         let after_accepted = after_status.is_some();
         let affects_accepted = before_accepted || after_accepted;
@@ -472,12 +476,11 @@ impl AuthorityState {
             outcome.work_ready = true;
         }
 
-        let same_accepted_tx = match (&before, &after) {
-            (Some(old), Some(new)) => {
-                old.accepted().is_some()
-                    && new.accepted().is_some()
-                    && Arc::ptr_eq(&old.transaction, &new.transaction)
-            }
+        let same_resolved_cells = match (
+            before.as_deref().and_then(Entry::accepted),
+            after.as_deref().and_then(Entry::accepted),
+        ) {
+            (Some(old_acc), Some(new_acc)) => Arc::ptr_eq(&old_acc.resolution, &new_acc.resolution),
             _ => false,
         };
         let preserved_eviction_key = match (
@@ -515,7 +518,7 @@ impl AuthorityState {
                         .and_then(Entry::accepted)
                         .map(|a| a.timestamp),
                 eviction_key: preserved_eviction_key,
-                resolved_cells: same_accepted_tx,
+                resolved_cells: same_resolved_cells,
             },
             before_status,
             after_status,
@@ -595,7 +598,7 @@ impl AuthorityState {
                     self.eviction_bounds.remove(&key);
                 }
                 if !transition.preserved.resolved_cells {
-                    for cell in &accepted.transaction.resolved_inputs {
+                    for cell in &accepted.resolution.inputs {
                         let key = OutPointKey::from_out_point(&cell.out_point);
                         if clear_if_owner(&mut self.spenders, key, hash)
                             && self.cell_deps.contains_key(&key)
@@ -603,8 +606,7 @@ impl AuthorityState {
                             self.spent_deps_count -= 1;
                         }
                     }
-                    for point in accepted.dependencies() {
-                        let key = OutPointKey::from_out_point(point);
+                    for key in accepted.dep_keys() {
                         if remove_reader(&mut self.cell_deps, key, &hash)
                             && self.spenders.contains_key(&key)
                         {
@@ -683,15 +685,14 @@ impl AuthorityState {
                     self.eviction_bounds.insert(key);
                 }
                 if !transition.preserved.resolved_cells {
-                    for cell in &accepted.transaction.resolved_inputs {
+                    for cell in &accepted.resolution.inputs {
                         let key = OutPointKey::from_out_point(&cell.out_point);
                         let had_spender = self.spenders.insert(key, hash).is_some();
                         if !had_spender && self.cell_deps.contains_key(&key) {
                             self.spent_deps_count += 1;
                         }
                     }
-                    for point in accepted.dependencies() {
-                        let key = OutPointKey::from_out_point(point);
+                    for key in accepted.dep_keys() {
                         if insert_reader(&mut self.cell_deps, key, hash)
                             && self.spenders.contains_key(&key)
                         {

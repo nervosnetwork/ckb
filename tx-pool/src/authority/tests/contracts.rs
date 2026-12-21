@@ -439,7 +439,7 @@ fn phase_edge_charges_match_owner_dependencies() {
         ),
         (
             Phase::Accepted(Accepted {
-                transaction: resolved,
+                resolution: crate::authority::residency::accepted_resolution(&resolved),
                 scripts: VerifiedScripts::Fixture(1),
                 fee: Capacity::shannons(1),
                 size: owner.transaction.data().serialized_size_in_block(),

@@ -10,17 +10,19 @@ use crate::{
     util::{FastHashMap, FastHashSet},
 };
 use ckb_snapshot::Snapshot;
-use ckb_types::{packed::ProposalShortId, prelude::*};
+use ckb_types::packed::ProposalShortId;
 use std::sync::Arc;
+
+pub(super) type RawProposalChange = ([u8; ProposalShortId::TOTAL_SIZE], Status, Status);
 
 pub(super) fn proposal_status_changes(
     state: &AuthorityState,
     next_snapshot: &Snapshot,
-) -> Option<Vec<(ProposalShortId, Status, Status)>> {
+) -> Option<Vec<RawProposalChange>> {
     state
         .snapshot
         .proposals()
-        .status_changes(next_snapshot.proposals(), state.usage.accepted.items)
+        .status_changes_raw(next_snapshot.proposals(), state.usage.accepted.items)
         .map(Iterator::collect)
 }
 
@@ -102,7 +104,7 @@ impl<'a> SurvivingGraph<'a> {
 pub(super) fn append_proposal_callbacks(
     state: &AuthorityState,
     edits: &[OwnerEdit],
-    proposals: Option<&[(ProposalShortId, Status, Status)]>,
+    proposals: Option<&[RawProposalChange]>,
     next_snapshot: &Snapshot,
     max_ancestors: usize,
     effects: &mut Vec<Effect>,
@@ -125,7 +127,7 @@ pub(super) fn append_proposal_callbacks(
     if let Some(changes) = proposals {
         for (id, before, after) in changes {
             if (*before == Status::Proposed) != (*after == Status::Proposed)
-                && let Some(original) = state.proposal_owner(&id.unpack())
+                && let Some(original) = state.proposal_owner(id)
             {
                 record(original.hash_bytes(), *before, *after);
             }

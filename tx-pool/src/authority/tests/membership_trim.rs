@@ -108,7 +108,7 @@ fn reference_trim(
             let value = accepted(entry)?;
             let rank = EvictionRank::for_accepted(
                 value,
-                value.status(snapshot),
+                value.status(&entry.transaction, snapshot),
                 total,
                 entry.arrival,
                 hash,
@@ -340,7 +340,9 @@ fn select_victims_matches_reference_oracle_for_leaf_with_shared_ancestor() {
     for fee in (0..=100_000).step_by(2500) {
         let verified = common::verification_fixture(&pool, &raw, fee, 1, Status::Pending);
         let value = Accepted {
-            transaction: Arc::clone(&verified.resolved().transaction),
+            resolution: crate::authority::residency::accepted_resolution(
+                &verified.resolved().transaction,
+            ),
             scripts: verified.scripts(),
             fee: verified.resolved().fee,
             size: verified.serialized_size(),

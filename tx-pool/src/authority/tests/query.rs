@@ -711,10 +711,13 @@ fn fee_estimate_preserves_capacity_boundaries_block_targets_and_minimum_rate() {
 fn replacement_fee_recapture_hides_a_target_returned_to_resolution() {
     let store = store();
     let hash = accept(&store, tx(6012), 1000, 17, Status::Pending);
-    let (old_snapshot, old) = store.point(&hash);
+    let (_, old) = store.point(&hash);
     let old = old.unwrap();
     assert_eq!(
-        live_transaction(&old, &old_snapshot).unwrap().cycles,
+        transaction(&store, &hash, &rbf_config())
+            .unwrap()
+            .unwrap()
+            .cycles,
         Some(17)
     );
     replace(&store, old, Phase::Resolve);

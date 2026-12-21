@@ -48,7 +48,7 @@ impl Pool {
                 state.eviction_bounds.contains(&bound),
                 "eviction_bounds missing accepted owner"
             );
-            let status = accepted.status(&state.snapshot);
+            let status = accepted.status(&entry.transaction, &state.snapshot);
             expected_gap += usize::from(status == Status::Gap);
             expected_proposed += usize::from(status == Status::Proposed);
         }
@@ -1245,7 +1245,10 @@ async fn internal_insertion_preserves_supplied_metadata_and_duplicates_without_e
     assert_eq!(value.timestamp, 123);
     assert_eq!(value.size, 1234);
     assert_eq!(value.scripts.cycles(), 7);
-    assert_eq!(value.status(&pool.store.snapshot().1), Status::Proposed);
+    assert_eq!(
+        value.status(&owner.transaction, &pool.store.snapshot().1),
+        Status::Proposed
+    );
     entry.fee = ckb_types::core::Capacity::shannons(200);
     pool.plug(vec![entry], crate::PlugTarget::Pending)
         .await

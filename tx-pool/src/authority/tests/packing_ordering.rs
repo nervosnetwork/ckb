@@ -64,23 +64,18 @@ fn precedence_subsets_match_transaction_relationships() {
                         return false;
                     }
                     let consumer = owners[*child].accepted().unwrap();
-                    let causal = consumer
-                        .transaction
+                    let causal = owners[*child]
                         .transaction
                         .input_pts_iter()
-                        .chain(consumer.transaction.related_dep_out_points().cloned())
-                        .any(|point| point.tx_hash() == owners[parent].hash());
-                    let read_before_spend =
-                        reader
+                        .map(|point| OutPointKey::from_out_point(&point))
+                        .chain(consumer.dep_keys())
+                        .any(|key| *key.tx_hash() == owners[parent].hash_bytes());
+                    let read_before_spend = reader.dep_keys().any(|dependency| {
+                        owners[*child]
                             .transaction
-                            .related_dep_out_points()
-                            .any(|dependency| {
-                                consumer
-                                    .transaction
-                                    .transaction
-                                    .input_pts_iter()
-                                    .any(|input| input == *dependency)
-                            });
+                            .input_pts_iter()
+                            .any(|input| OutPointKey::from_out_point(&input) == dependency)
+                    });
                     causal || read_before_spend
                 })
                 .collect();

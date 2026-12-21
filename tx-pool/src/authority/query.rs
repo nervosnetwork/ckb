@@ -108,21 +108,9 @@ pub(super) fn transaction_status(
     let entry = entry?;
     let value = entry.accepted()?;
     Some((
-        public_status(value.status(&snapshot)),
+        public_status(value.status(&entry.transaction, &snapshot)),
         Some(value.scripts.cycles()),
     ))
-}
-
-fn live_transaction(entry: &Entry, snapshot: &Snapshot) -> Option<TransactionWithStatus> {
-    let value = entry.accepted()?;
-    Some(TransactionWithStatus {
-        transaction: Some(entry.transaction.as_ref().clone()),
-        tx_status: public_status(value.status(snapshot)),
-        cycles: Some(value.scripts.cycles()),
-        fee: Some(value.fee),
-        min_replace_fee: None,
-        time_added_to_pool: Some(value.timestamp),
-    })
 }
 
 pub(super) fn transaction(
@@ -132,22 +120,31 @@ pub(super) fn transaction(
 ) -> Result<Option<TransactionWithStatus>, Error> {
     let need_replace_fee = config.min_rbf_rate > config.min_fee_rate;
     let PointWithDescendants {
-        snapshot,
         entry,
+        status,
         descendants,
     } = store.point_with_descendants(hash, need_replace_fee)?;
-    let Some(entry) = entry else { return Ok(None) };
-    let Some(mut result) = live_transaction(&entry, &snapshot) else {
+    let (Some(entry), Some(status)) = (entry, status) else {
         return Ok(None);
     };
-    if let (Some(value), Some(descendants)) = (entry.accepted(), descendants) {
+    let Some(value) = entry.accepted() else {
+        return Ok(None);
+    };
+    let min_replace_fee = descendants.and_then(|descendants| {
         let weight = get_transaction_weight(value.size, value.scripts.cycles());
         let increment = config.min_rbf_rate.fee(weight);
-        result.min_replace_fee = u64::try_from(descendants.fee)
+        u64::try_from(descendants.fee)
             .ok()
-            .and_then(|fee| Capacity::shannons(fee).safe_add(increment).ok());
-    }
-    Ok(Some(result))
+            .and_then(|fee| Capacity::shannons(fee).safe_add(increment).ok())
+    });
+    Ok(Some(TransactionWithStatus {
+        transaction: Some(entry.transaction.as_ref().clone()),
+        tx_status: public_status(status),
+        cycles: Some(value.scripts.cycles()),
+        fee: Some(value.fee),
+        min_replace_fee,
+        time_added_to_pool: Some(value.timestamp),
+    }))
 }
 
 pub(super) fn summary(store: &Store, config: &TxPoolConfig) -> Result<TxPoolInfo, Error> {
@@ -177,15 +174,17 @@ pub(super) fn ids(store: &Store) -> TxPoolIds {
     let Captured {
         snapshot, owners, ..
     } = store.capture_accepted();
+    let status_lookup = snapshot.proposals().status_lookup(owners.len());
     let mut result = TxPoolIds {
-        pending: Vec::new(),
+        pending: Vec::with_capacity(owners.len()),
         proposed: Vec::new(),
     };
     for entry in owners {
-        if entry
-            .accepted()
-            .is_some_and(|value| value.status(&snapshot) == Status::Proposed)
-        {
+        let proposed = entry.accepted().is_some_and(|value| {
+            value.status_with(|| status_lookup(entry.transaction.proposal_short_id_reader()))
+                == Status::Proposed
+        });
+        if proposed {
             result.proposed.push(entry.hash());
         } else {
             result.pending.push(entry.hash());
@@ -198,15 +197,32 @@ pub(super) fn ids(store: &Store) -> TxPoolIds {
 
 pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolEntryInfo, Error> {
     let Captured {
-        snapshot, owners, ..
+        snapshot,
+        owners,
+        dependencies,
+        ..
     } = store.capture_all();
+    if dependencies.no_pool_parents
+        && config.max_ancestors_count == 0
+        && owners.iter().any(|owner| owner.accepted().is_some())
+    {
+        return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+    }
+    let totals = if dependencies.no_pool_parents {
+        None
+    } else {
+        let accepted = owners.iter().filter(|owner| owner.accepted().is_some());
+        Some(membership::aggregates(
+            accepted,
+            config.max_ancestors_count,
+        )?)
+    };
+    let status_lookup = snapshot.proposals().status_lookup(owners.len());
     let mut result = TxPoolEntryInfo {
-        pending: HashMap::new(),
+        pending: HashMap::with_capacity(owners.len()),
         proposed: HashMap::new(),
         conflicted: Vec::new(),
     };
-    let accepted = owners.iter().filter(|owner| owner.accepted().is_some());
-    let totals = membership::aggregates(accepted, config.max_ancestors_count)?;
     for entry in owners {
         let Some(value) = entry.accepted() else {
             if matches!(entry.phase, Phase::Replaced(_)) {
@@ -218,7 +234,16 @@ pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
         let NeighborhoodTotals {
             ancestors,
             descendants,
-        } = totals.get(&hash_key(&hash)).ok_or(Error::Stale)?;
+        } = match &totals {
+            Some(map) => *map.get(&hash_key(&hash)).ok_or(Error::Stale)?,
+            None => {
+                let own = Aggregate::one(value);
+                NeighborhoodTotals {
+                    ancestors: own,
+                    descendants: own,
+                }
+            }
+        };
         let info = TxEntryInfo {
             cycles: value.scripts.cycles(),
             size: value.size as u64,
@@ -230,7 +255,9 @@ pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
             ancestors_count: ancestors.count as u64,
             timestamp: value.timestamp,
         };
-        if value.status(&snapshot) == Status::Proposed {
+        let status =
+            value.status_with(|| status_lookup(entry.transaction.proposal_short_id_reader()));
+        if status == Status::Proposed {
             result.proposed.insert(hash, info);
         } else {
             result.pending.insert(hash, info);
@@ -324,9 +351,13 @@ pub(super) fn estimate_fee(
         return Err(Error::Full("invalid fee estimate target".into()));
     }
     let Captured {
-        snapshot, owners, ..
+        snapshot,
+        owners,
+        dependencies,
+        ..
     } = store.capture_accepted();
-    let selection = Selection::new(&owners, &snapshot, config.max_ancestors_count)?;
+    let selection =
+        Selection::new_with_facts(&owners, &snapshot, config.max_ancestors_count, dependencies)?;
     let mut remaining = target
         .saturating_sub(snapshot.consensus().tx_proposal_window().closest())
         .max(1);
@@ -392,7 +423,7 @@ impl DetailStats {
         let value = owner.accepted().ok_or(Error::Stale)?;
         let key = owner.hash_bytes();
         let descendants_count = state.descendant_count(&key)?;
-        let status = value.status(&state.snapshot);
+        let status = value.status(&owner.transaction, &state.snapshot);
         let proposed_count = state.proposed_count;
         Ok(Self {
             timestamp: value.timestamp,
@@ -432,8 +463,8 @@ impl DetailStats {
 }
 
 pub(super) struct PointWithDescendants {
-    pub(super) snapshot: Arc<Snapshot>,
     pub(super) entry: Option<Arc<Entry>>,
+    pub(super) status: Option<Status>,
     pub(super) descendants: Option<Aggregate>,
 }
 
@@ -530,7 +561,7 @@ impl Store {
         )
     }
 
-    /// Capture one owner, its paired chain snapshot, and—when RBF is active and
+    /// Capture one owner, its proposal status, and—when RBF is active and
     /// the owner is non-proposed accepted—its live O(1) descendant aggregate
     /// under a single read lock.
     pub(super) fn point_with_descendants(
@@ -540,26 +571,24 @@ impl Store {
     ) -> Result<PointWithDescendants, Error> {
         let key = hash_key(hash);
         let state = self.state_read();
-        let snapshot = Arc::clone(&state.snapshot);
         let Some(entry) = state.owners.get(&key).cloned() else {
             return Ok(PointWithDescendants {
-                snapshot,
                 entry: None,
+                status: None,
                 descendants: None,
             });
         };
-        let descendants = if need_descendants
-            && entry
-                .accepted()
-                .is_some_and(|value| value.status(&snapshot) != Status::Proposed)
-        {
+        let status = entry
+            .accepted()
+            .map(|value| value.status(&entry.transaction, &state.snapshot));
+        let descendants = if need_descendants && status.is_some_and(|s| s != Status::Proposed) {
             Some(state.descendant_aggregate(&key)?)
         } else {
             None
         };
         Ok(PointWithDescendants {
-            snapshot,
             entry: Some(entry),
+            status,
             descendants,
         })
     }

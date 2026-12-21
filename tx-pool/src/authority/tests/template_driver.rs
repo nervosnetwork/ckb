@@ -11,7 +11,7 @@ use ckb_snapshot::Snapshot;
 use ckb_store::data_loader_wrapper::AsDataLoader;
 use ckb_types::{bytes::Bytes, packed::OutPoint, prelude::*};
 use ckb_verification::{ContextualTransactionVerifier, cache::init_cache};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 fn template_snapshot() -> Arc<Snapshot> {
     template_snapshot_with_child(None)
@@ -156,10 +156,10 @@ async fn selected_proof_survives_cache_loss_and_contention_without_bypassing_ide
     driver.rebuild(&mut packing).unwrap();
     assert!(
         selected(&driver)
-            .template
+            .json
             .transactions
             .iter()
-            .any(|(transaction, _)| transaction.hash() == resolved.transaction.transaction.hash())
+            .any(|transaction| transaction.hash == resolved.transaction.transaction.hash().into())
     );
     assert_eq!(driver.cache.read().await.lookup(&proof.key()), Some(proof));
 
@@ -194,13 +194,13 @@ async fn selected_proof_survives_cache_loss_and_contention_without_bypassing_ide
     );
     assert!(verify(changed).verify_scripts(0, Some(proof)).is_err());
 
-    let previous_work = selected(&driver).template.work_id;
+    let previous_work: u64 = selected(&driver).json.work_id.into();
     let mut guard = driver.cache.write().await;
     *guard = init_cache();
     // A held writer is an observable contention condition on a one-worker
     // runtime. Publishing another template must not wait for that writer.
     driver.rebuild(&mut packing).unwrap();
-    assert!(selected(&driver).template.work_id > previous_work);
+    assert!(u64::from(selected(&driver).json.work_id) > previous_work);
     assert!(guard.lookup(&proof.key()).is_none());
     drop(guard);
     driver.rebuild(&mut packing).unwrap();
@@ -270,10 +270,10 @@ fn published_template_retains_miner_content_without_resolved_metadata() {
     let transaction = tx(7183);
     let hash = accept(&driver.store, transaction.clone(), 1, 37, Status::Proposed);
     let owner = driver.store.point(&hash).1.unwrap();
-    let resolved = Arc::downgrade(&owner.accepted().unwrap().transaction);
+    let resolved = Arc::downgrade(&owner.accepted().unwrap().resolution);
     driver.rebuild(&mut Cache::default()).unwrap();
     let current = selected(&driver);
-    let expected = JsonBlockTemplate::from(&current.template);
+    let expected = current.json.clone();
     assert_eq!(expected.transactions.len(), 1);
     assert_eq!(expected.transactions[0].data, transaction.data().into());
     assert_eq!(expected.transactions[0].cycles, Some(37.into()));
@@ -285,7 +285,7 @@ fn published_template_retains_miner_content_without_resolved_metadata() {
         driver.store.read_template(source, || ()),
         Err(Error::Stale)
     ));
-    assert_eq!(JsonBlockTemplate::from(&current.template), expected);
+    assert_eq!(current.json, expected);
 }
 
 #[test]
@@ -368,23 +368,19 @@ async fn missing_parent_in_a_coherent_capture_faults_and_releases_template_reade
     assert!(driver.assembler.get_current().is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn selected_transaction_outside_its_captured_owner_faults_and_releases_template_readers() {
+#[test]
+fn selected_transaction_outside_its_captured_owner_faults_template_source() {
     let driver = fixture();
     let hash = accept(&driver.store, tx(7196), 1, 1, Status::Proposed);
     let owner = driver.store.point(&hash).1.unwrap();
-    let mut accepted = owner.accepted().unwrap().clone();
-    // Corrupt the accepted projection while retaining the captured owner.
-    Arc::make_mut(&mut accepted.transaction).transaction = tx(7197);
-    replace(&driver.store, owner, Phase::Accepted(accepted));
-    let mut reader = Box::pin(driver.read(deadline()));
-    assert!(futures_util::poll!(reader.as_mut()).is_pending());
+    let outsider = TxEntry::dummy_resolve(tx(7197), 1, ckb_types::core::Capacity::shannons(1), 100);
+    let result = TemplateSource::from_content(0, 0, [&owner], &[outsider], &[]);
     assert!(matches!(
-        within(Arc::clone(&driver).run()).await,
-        Err(Error::Fault(_))
+        result,
+        Err(Error::Fault(
+            "selected transaction outside template candidates"
+        ))
     ));
-    assert!(driver.store.is_faulted());
-    assert!(matches!(within(reader).await, Err(Error::Fault(_))));
 }
 
 #[test]
@@ -421,7 +417,7 @@ fn uncle_arriving_after_preparation_retries_without_publishing_or_faulting() {
 
 fn template_bytes(current: &CurrentTemplate) -> usize {
     // Exercise the public miner conversion, including all selected contents.
-    let block: ckb_types::packed::Block = JsonBlockTemplate::from(&current.template).into();
+    let block: ckb_types::packed::Block = current.json.clone().into();
     block.serialized_size_without_uncle_proposals()
 }
 
@@ -449,12 +445,12 @@ fn mandatory_template_accepts_exact_byte_limit_and_rejects_one_byte_less() {
     exact.rebuild(&mut Cache::default()).unwrap();
     let current = selected(&exact);
     // Construction consumes work ID zero while checking the empty template.
-    assert_eq!(current.template.work_id, 1);
+    assert_eq!(u64::from(current.json.work_id), 1);
     assert_eq!(template_bytes(&current), required);
-    assert_eq!(current.template.bytes_limit, required as u64);
-    assert!(current.template.transactions.is_empty());
-    assert!(current.template.proposals.is_empty());
-    assert!(current.template.uncles.is_empty());
+    assert_eq!(u64::from(current.json.bytes_limit), required as u64);
+    assert!(current.json.transactions.is_empty());
+    assert!(current.json.proposals.is_empty());
+    assert!(current.json.uncles.is_empty());
     let error = BlockAssembler::new(template_config(60_000), snapshot((required - 1) as u64))
         .err()
         .expect("mandatory content cannot exceed the consensus byte limit");
@@ -475,17 +471,12 @@ fn template_build_reproposes_a_recovered_gap_then_packs_it_after_proposal() {
     driver.rebuild(&mut cache).unwrap();
     let output = selected(&driver);
     assert_eq!(
-        output.template.parent_hash,
-        driver.store.snapshot().1.tip_hash()
+        output.json.parent_hash,
+        driver.store.snapshot().1.tip_hash().into()
     );
     assert_eq!(
-        output
-            .template
-            .proposals
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
-        [pending.proposal_short_id()].into()
+        output.json.proposals,
+        vec![pending.proposal_short_id().into()]
     );
     let source = &output.source;
     driver.store.read_template(source, || ()).unwrap();
@@ -494,17 +485,19 @@ fn template_build_reproposes_a_recovered_gap_then_packs_it_after_proposal() {
     value.forced_status = Some(Status::Pending);
     let pending_owner = replace(&driver.store, owner, Phase::Accepted(value));
     driver.rebuild(&mut cache).unwrap();
-    assert_eq!(selected(&driver).template.proposals.len(), 2);
+    assert_eq!(selected(&driver).json.proposals.len(), 2);
     let mut value = pending_owner.accepted().unwrap().clone();
     value.forced_status = Some(Status::Proposed);
     replace(&driver.store, pending_owner, Phase::Accepted(value));
     driver.rebuild(&mut cache).unwrap();
     let output = selected(&driver);
-    assert_eq!(output.template.proposals, vec![pending.proposal_short_id()]);
-    assert_eq!(output.template.transactions.len(), 1);
-    let (transaction, _) = &output.template.transactions[0];
-    assert_eq!(transaction.hash(), gap.hash());
-    assert!(template_bytes(&output) as u64 <= output.template.bytes_limit);
+    assert_eq!(
+        output.json.proposals,
+        vec![pending.proposal_short_id().into()]
+    );
+    assert_eq!(output.json.transactions.len(), 1);
+    assert_eq!(output.json.transactions[0].hash, gap.hash().into());
+    assert!(template_bytes(&output) as u64 <= u64::from(output.json.bytes_limit));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -566,7 +559,7 @@ fn prepared_template_cannot_rebind_a_reentered_selected_owner() {
     let replacement = driver.prepare(&mut cache).unwrap().current;
     let source = &replacement.source;
     driver.store.read_template(source, || ()).unwrap();
-    assert_eq!(replacement.template.proposals, prepared.template.proposals);
+    assert_eq!(replacement.json.proposals, prepared.json.proposals);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -637,8 +630,11 @@ async fn coalescing_keeps_one_deadline_across_membership_and_state_wakes() {
     tokio::time::advance(Duration::from_millis(1)).await;
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let current = selected(&driver);
-    assert_eq!(current.template.work_id, original.template.work_id + 1);
-    assert_eq!(current.template.proposals.len(), 2);
+    assert_eq!(
+        u64::from(current.json.work_id),
+        u64::from(original.json.work_id) + 1
+    );
+    assert_eq!(current.json.proposals.len(), 2);
 
     // Notifications already represented by the new capture are consumed.
     tokio::time::advance(Duration::from_millis(100)).await;
@@ -670,8 +666,11 @@ async fn lifecycle_change_interrupts_coalescing_without_a_reader_request() {
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let current = selected(&driver);
     assert_eq!(current.source.view, view);
-    assert_eq!(current.template.work_id, original.template.work_id + 1);
-    assert!(current.template.proposals.is_empty());
+    assert_eq!(
+        u64::from(current.json.work_id),
+        u64::from(original.json.work_id) + 1
+    );
+    assert!(current.json.proposals.is_empty());
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert!(Arc::ptr_eq(&selected(&driver), &current));
@@ -709,7 +708,7 @@ async fn terminal_state_during_coalescing_does_not_start_another_build() {
         assert!(Arc::ptr_eq(&selected(&driver), &original));
         assert_eq!(
             driver.assembler.work_id.load(Ordering::SeqCst),
-            original.template.work_id + 1
+            u64::from(original.json.work_id) + 1
         );
     }
 }
@@ -728,8 +727,11 @@ async fn explicit_request_interrupts_coalescing_once() {
     driver.requested.notify_one();
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let current = selected(&driver);
-    assert_eq!(current.template.work_id, original.template.work_id + 1);
-    assert_eq!(current.template.proposals.len(), 1);
+    assert_eq!(
+        u64::from(current.json.work_id),
+        u64::from(original.json.work_id) + 1
+    );
+    assert_eq!(current.json.proposals.len(), 1);
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert!(Arc::ptr_eq(&selected(&driver), &current));
@@ -752,7 +754,10 @@ async fn explicit_request_while_idle_starts_one_build_without_coalescing() {
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let current = selected(&driver);
     assert_eq!(tokio::time::Instant::now(), now);
-    assert_eq!(current.template.work_id, original.template.work_id + 1);
+    assert_eq!(
+        u64::from(current.json.work_id),
+        u64::from(original.json.work_id) + 1
+    );
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert!(Arc::ptr_eq(&selected(&driver), &current));
@@ -784,8 +789,11 @@ async fn same_view_selected_owner_reader_request_bypasses_coalescing() {
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let current = selected(&driver);
     assert_eq!(current.source.view, original.source.view);
-    assert_eq!(current.template.work_id, original.template.work_id + 1);
-    assert!(current.template.proposals.is_empty());
+    assert_eq!(
+        u64::from(current.json.work_id),
+        u64::from(original.json.work_id) + 1
+    );
+    assert!(current.json.proposals.is_empty());
     assert!(matches!(
         futures_util::poll!(reader.as_mut()),
         std::task::Poll::Ready(Ok(output)) if output.proposals.is_empty()
@@ -810,7 +818,7 @@ async fn request_pending_before_startup_is_covered_by_the_first_capture() {
     tokio::pin!(run);
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let current = selected(&driver);
-    assert_eq!(current.template.work_id, next_work);
+    assert_eq!(u64::from(current.json.work_id), next_work);
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert!(Arc::ptr_eq(&selected(&driver), &current));
@@ -878,14 +886,14 @@ async fn changes_during_publication_remain_visible_to_the_running_driver() {
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         assert!(change.fired.load(Ordering::SeqCst));
         if membership {
-            assert_eq!(selected(&driver).template.work_id, next_work);
-            assert!(selected(&driver).template.proposals.is_empty());
+            assert_eq!(u64::from(selected(&driver).json.work_id), next_work);
+            assert!(selected(&driver).json.proposals.is_empty());
             tokio::time::advance(Duration::from_millis(100)).await;
             assert!(futures_util::poll!(run.as_mut()).is_pending());
         }
         let current = selected(&driver);
-        assert_eq!(current.template.work_id, next_work + 1);
-        assert_eq!(current.template.proposals.len(), usize::from(membership));
+        assert_eq!(u64::from(current.json.work_id), next_work + 1);
+        assert_eq!(current.json.proposals.len(), usize::from(membership));
         tokio::time::advance(Duration::from_millis(100)).await;
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         assert!(Arc::ptr_eq(&selected(&driver), &current));
@@ -948,15 +956,18 @@ fn same_view_reuses_only_mandatory_payloads_and_consumes_a_fresh_work_id() {
     driver.rebuild(&mut Cache::default()).unwrap();
     let old = selected(&driver);
     let previous_references = Arc::strong_count(&old);
-    let point = old.template.cellbase.data().as_slice().as_ptr();
+    let point = old.cellbase.data().as_slice().as_ptr();
     accept(&driver.store, tx(7190), 1, 1, Status::Pending);
     let prepared = driver.prepare(&mut Cache::default()).unwrap().current;
     assert_eq!(prepared.source.view, old.source.view);
-    assert_eq!(prepared.template.cellbase.data().as_slice().as_ptr(), point);
-    assert_eq!(prepared.template.extension, old.template.extension);
-    assert_eq!(prepared.template.work_id, old.template.work_id + 1);
-    assert!(old.template.proposals.is_empty());
-    assert_eq!(prepared.template.proposals.len(), 1);
+    assert_eq!(prepared.cellbase.data().as_slice().as_ptr(), point);
+    assert_eq!(prepared.extension, old.extension);
+    assert_eq!(
+        u64::from(prepared.json.work_id),
+        u64::from(old.json.work_id) + 1
+    );
+    assert!(old.json.proposals.is_empty());
+    assert_eq!(prepared.json.proposals.len(), 1);
     assert_eq!(Arc::strong_count(&old), previous_references);
     driver.assembler.work_id.store(u64::MAX, Ordering::SeqCst);
     let error = driver
@@ -977,13 +988,13 @@ fn identical_tip_new_view_rebuilds_mandatory_parts_and_enforces_its_byte_limit()
     let driver = fixture();
     driver.rebuild(&mut Cache::default()).unwrap();
     let old = selected(&driver);
-    let point = old.template.cellbase.data().as_slice().as_ptr();
+    let point = old.cellbase.data().as_slice().as_ptr();
     chain::commit_clear(&driver.store, ClearScope::All).unwrap();
     let prepared = driver.prepare(&mut Cache::default()).unwrap().current;
     assert_ne!(prepared.source.view, old.source.view);
-    assert_eq!(prepared.template.parent_hash, old.template.parent_hash);
-    assert_ne!(prepared.template.cellbase.data().as_slice().as_ptr(), point);
-    assert_eq!(prepared.template.cellbase, old.template.cellbase);
+    assert_eq!(prepared.json.parent_hash, old.json.parent_hash);
+    assert_ne!(prepared.cellbase.data().as_slice().as_ptr(), point);
+    assert_eq!(prepared.cellbase, old.cellbase);
     let too_small = template_snapshot_with_consensus(
         None,
         Arc::new(
@@ -1034,26 +1045,26 @@ async fn background_batching_survives_disabled_delivery_and_honors_short_interva
         let run = Arc::clone(&driver).run();
         tokio::pin!(run);
         assert!(futures_util::poll!(run.as_mut()).is_pending());
-        let initial = selected(&driver).template.work_id;
+        let initial: u64 = selected(&driver).json.work_id.into();
         for nonce in 7200..7216 {
             accept(&driver.store, tx(nonce), 1, 1, Status::Pending);
             assert!(futures_util::poll!(run.as_mut()).is_pending());
         }
         tokio::time::advance(Duration::from_millis(delay - 1)).await;
         assert!(futures_util::poll!(run.as_mut()).is_pending());
-        assert_eq!(selected(&driver).template.work_id, initial);
+        assert_eq!(u64::from(selected(&driver).json.work_id), initial);
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         let batch = selected(&driver);
-        assert_eq!(batch.template.work_id, initial + 1);
-        assert_eq!(batch.template.proposals.len(), 16);
+        assert_eq!(u64::from(batch.json.work_id), initial + 1);
+        assert_eq!(batch.json.proposals.len(), 16);
 
         accept(&driver.store, tx(7216), 1, 1, Status::Pending);
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         driver.requested.notify_one();
         assert!(futures_util::poll!(run.as_mut()).is_pending());
-        assert_eq!(selected(&driver).template.work_id, initial + 2);
-        assert_eq!(selected(&driver).template.proposals.len(), 17);
+        assert_eq!(u64::from(selected(&driver).json.work_id), initial + 2);
+        assert_eq!(selected(&driver).json.proposals.len(), 17);
         driver.store.stop();
         assert!(matches!(run.await, Ok(())));
     }

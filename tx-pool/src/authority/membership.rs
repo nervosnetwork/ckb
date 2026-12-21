@@ -16,9 +16,7 @@ use super::{
     eviction::{self, EvictionKey},
     ingress,
     jobs::Verified,
-    model::{
-        Accepted, Entry, Error, OutPointKey, Phase, RecoveryTriggers, Source, Status, hash_key,
-    },
+    model::{Accepted, Entry, Error, OutPointKey, Phase, RecoveryTriggers, Source, Status},
     notice::{Batch, Class, Effect},
     residency,
     state::{AuthorityState, EditBatch, OwnerEdit},
@@ -31,7 +29,7 @@ use crate::{
     util::{FastHashMap, FastHashSet, OutPointSet, compact_packed, fast_hash_map},
 };
 use ckb_app_config::TxPoolConfig;
-use ckb_types::{core::cell::ResolvedTransaction, packed::Byte32};
+use ckb_types::packed::Byte32;
 use ckb_verification::transaction_depends_on_time;
 use graph::{accepted, causal_cycle, overflow, state_ancestors, walk_ancestor_keys};
 use std::{collections::BTreeSet, sync::Arc};
@@ -61,26 +59,19 @@ fn build_history_entry(
     removed: &FastHashSet<[u8; 32]>,
 ) -> Result<Option<Arc<Entry>>, Error> {
     let accepted = accepted(old)?;
-    let producer_lost = |cell: &ckb_types::core::cell::CellMeta| {
-        cell.transaction_info.is_none() && removed.contains(&hash_key(&cell.out_point.tx_hash()))
-    };
     let mut keys = BTreeSet::new();
-    for cell in &accepted.transaction.resolved_inputs {
+    for cell in &accepted.resolution.inputs {
         let key = OutPointKey::from_out_point(&cell.out_point);
-        if shared_inputs.contains(&key) || producer_lost(cell) {
+        let producer_lost = cell.transaction_info.is_none() && removed.contains(key.tx_hash());
+        if shared_inputs.contains(&key) || producer_lost {
             keys.insert(compact_packed(&cell.out_point));
         }
     }
     // Under symmetric read-before-spend, a surviving spender does not block a
     // pure cell_dep/dep_group reader; only losing the dependency's pool producer does.
-    for cell in accepted
-        .transaction
-        .resolved_cell_deps
-        .iter()
-        .chain(&accepted.transaction.resolved_dep_groups)
-    {
-        if producer_lost(cell) {
-            keys.insert(compact_packed(&cell.out_point));
+    for dep in &accepted.resolution.deps {
+        if dep.block_hash.is_none() && removed.contains(dep.out_point.tx_hash()) {
+            keys.insert(dep.out_point.to_out_point());
         }
     }
     let triggers = if keys.is_empty() {
@@ -134,7 +125,7 @@ impl Admission {
 struct AdmissionInput<'a> {
     candidate: &'a Arc<Entry>,
     verified: &'a Verified,
-    accepted_rtx: Arc<ResolvedTransaction>,
+    accepted_resolution: Arc<residency::AcceptedResolution>,
     base_charge: Amount,
     context_sensitive: bool,
     compact_hash: Option<Byte32>,
@@ -360,7 +351,7 @@ fn evaluate_admission(
 
     let admitted = input.candidate.try_with_accepted(
         Accepted {
-            transaction: input.accepted_rtx,
+            resolution: input.accepted_resolution,
             scripts: input.verified.scripts(),
             fee: input.verified.resolved().fee,
             size: input.verified.serialized_size(),
@@ -711,7 +702,7 @@ fn plan_admission_transition(
     }
 
     let admitted_accepted = accepted(&prepared.admitted)?;
-    let admitted_status = admitted_accepted.status(&state.snapshot);
+    let admitted_status = admitted_accepted.status(&prepared.admitted.transaction, &state.snapshot);
     let own = Aggregate::one(admitted_accepted);
     let ancestors_agg = sum_owners(state, own, prepared.candidate_ancestors.iter())?;
     let descendants_agg = sum_owners(
@@ -776,10 +767,10 @@ pub(super) fn commit_admission(
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     let resolved = verified.resolved();
-    let accepted_rtx = residency::accepted_resolution(&resolved.transaction);
+    let accepted_resolution = residency::accepted_resolution(&resolved.transaction);
     let base_charge = compute_accepted_base_amount(
         &candidate.transaction,
-        &accepted_rtx,
+        &accepted_resolution,
         verified.serialized_size(),
         verified.cycles(),
     )?;
@@ -791,7 +782,7 @@ pub(super) fn commit_admission(
     let input = AdmissionInput {
         candidate,
         verified,
-        accepted_rtx,
+        accepted_resolution,
         base_charge,
         context_sensitive,
         compact_hash,

@@ -55,7 +55,7 @@ impl EvictionKey {
         let status = owner
             .accepted()
             .ok_or(Error::Stale)?
-            .status(&state.snapshot);
+            .status(&owner.transaction, &state.snapshot);
         Ok(self.at_status(status))
     }
 }
@@ -212,7 +212,7 @@ impl<'a> EvictionPlanner<'a> {
         let snapshot = state.snapshot.as_ref();
         let candidate_hash = candidate.hash_bytes();
         let candidate_accepted = candidate.accepted().ok_or(Error::Stale)?;
-        let candidate_status = candidate_accepted.status(snapshot);
+        let candidate_status = candidate_accepted.status(&candidate.transaction, snapshot);
         let remaining = RemainingStatuses::new(state)?;
         // Replacements can only raise the minimum. Reject before building families.
         if candidate_status < remaining.minimum() {
@@ -331,12 +331,15 @@ impl<'a> EvictionPlanner<'a> {
                     .chain(self.removed.iter().copied())
                     .collect();
                 for hash in initial {
-                    let Some(old) = self.state.owner(&hash).and_then(|entry| entry.accepted())
-                    else {
+                    let Some(entry) = self.state.owner(&hash) else {
+                        continue;
+                    };
+                    let Some(old) = entry.accepted() else {
                         continue;
                     };
                     if !self.all_pending {
-                        self.remaining.remove(old.status(snapshot))?;
+                        self.remaining
+                            .remove(old.status(&entry.transaction, snapshot))?;
                     }
                     self.invalidate_ancestors(
                         &hash,
@@ -540,7 +543,7 @@ impl<'a> EvictionPlanner<'a> {
         let accepted = entry.accepted().ok_or(Error::Stale)?;
         if !self.all_pending && self.excess != Amount::default() {
             self.remaining
-                .remove(accepted.status(self.state.snapshot.as_ref()))?;
+                .remove(accepted.status(&entry.transaction, self.state.snapshot.as_ref()))?;
         }
         let is_late = self.late_descendants.contains(&hash);
         if !is_late {

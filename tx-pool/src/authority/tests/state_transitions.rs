@@ -226,7 +226,7 @@ impl Fixture {
                 })
             }
             Shape::Pending | Shape::Gap | Shape::Proposed => Phase::Accepted(Accepted {
-                transaction: Arc::clone(&self.resolved),
+                resolution: crate::authority::residency::accepted_resolution(&self.resolved),
                 scripts: VerifiedScripts::Fixture(19),
                 fee: Capacity::shannons(11),
                 size: self.transaction.data().serialized_size_in_block(),
@@ -309,7 +309,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
                 | (Phase::Replaced(RecoveryTriggers::BlockedDependencies(_)), Shape::HistoryAll)
                 | (Phase::Replaced(RecoveryTriggers::RetryInputs(_)), Shape::HistoryAny) => true,
                 (Phase::Accepted(accepted), shape) => {
-                    let status = accepted.status(&store.snapshot().1);
+                    let status = accepted.status(&expected.owner.transaction, &store.snapshot().1);
                     matches!(
                         (shape, status),
                         (Shape::Pending, Status::Pending)
@@ -502,7 +502,10 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         for key in eviction_bounds.range(..start) {
             let owner = &owners[&key.hash];
             assert_ne!(
-                owner.accepted().unwrap().status(&state.snapshot),
+                owner
+                    .accepted()
+                    .unwrap()
+                    .status(&owner.transaction, &state.snapshot),
                 Status::Pending
             );
         }
@@ -583,7 +586,9 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
     let fixture = Fixture::new();
     let parent = entry(&store, fixture.parent.clone(), Source::Local);
     let parent = parent.with_phase(Phase::Accepted(Accepted {
-        transaction: Arc::new(ResolvedTransaction::dummy_resolve(fixture.parent.clone())),
+        resolution: crate::authority::residency::accepted_resolution(
+            &ResolvedTransaction::dummy_resolve(fixture.parent.clone()),
+        ),
         scripts: VerifiedScripts::Fixture(1),
         fee: Capacity::shannons(1),
         size: fixture.parent.data().serialized_size_in_block(),

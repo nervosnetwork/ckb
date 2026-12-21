@@ -250,7 +250,7 @@ impl RankedPriorities {
             };
             let value = owner.accepted().ok_or(Error::Stale)?;
             longest = longest.max(sum.count);
-            if value.status(snapshot) != Status::Proposed {
+            if value.status(&owner.transaction, snapshot) != Status::Proposed {
                 let key = priority(owner, sum)?;
                 by_hash.insert(key.hash, sum);
                 pending.push(key);

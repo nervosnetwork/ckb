@@ -1,5 +1,6 @@
 use super::budget::{Amount, compute_owner_amount, finish_accepted_amount};
 use super::notice::Class;
+use super::residency::AcceptedResolution;
 use crate::component::entry::TxEntry;
 use crate::error::Reject;
 pub(super) use crate::util::OutPointKey;
@@ -349,7 +350,7 @@ impl VerifiedScripts {
 
 #[derive(Clone, Debug)]
 pub(super) struct Accepted {
-    pub(super) transaction: Arc<ResolvedTransaction>,
+    pub(super) resolution: Arc<AcceptedResolution>,
     pub(super) scripts: VerifiedScripts,
     pub(super) fee: Capacity,
     pub(super) size: usize,
@@ -361,9 +362,9 @@ pub(super) struct Accepted {
 }
 
 impl Accepted {
-    pub(super) fn projection(&self) -> TxEntry {
+    pub(super) fn projection(&self, transaction: &TransactionView) -> TxEntry {
         TxEntry::new_with_timestamp(
-            Arc::clone(&self.transaction),
+            Arc::new(self.resolution.to_resolved_transaction(transaction)),
             self.scripts.cycles(),
             self.fee,
             self.size,
@@ -371,15 +372,15 @@ impl Accepted {
         )
     }
 
-    pub(super) fn dependencies(&self) -> impl Iterator<Item = &OutPoint> + '_ {
-        self.transaction.related_dep_out_points()
+    pub(super) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
+        self.resolution.dep_keys()
     }
 
-    pub(super) fn status(&self, snapshot: &Snapshot) -> Status {
+    pub(super) fn status(&self, transaction: &TransactionView, snapshot: &Snapshot) -> Status {
         self.status_with(|| {
             snapshot
                 .proposals()
-                .status_reader(self.transaction.transaction.proposal_short_id_reader())
+                .status_reader(transaction.proposal_short_id_reader())
         })
     }
 

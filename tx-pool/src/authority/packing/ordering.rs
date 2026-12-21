@@ -15,16 +15,23 @@ const MAX_CONDITIONAL_CYCLE_ROUNDS: usize = 64;
 /// readers and spenders into mandatory ancestors of one transaction. Reject
 /// admission whenever the union of causal and read-before-spend edges
 /// restricted to `members` contains a cycle.
-pub(in crate::authority) fn executable(members: &[&Accepted]) -> Result<bool, PackingError> {
-    let mut edges = conditional_edges(members.iter().copied().enumerate())?;
+pub(in crate::authority) fn executable(
+    members: &[([u8; 32], &Accepted)],
+) -> Result<bool, PackingError> {
+    let mut edges = conditional_edges(
+        members
+            .iter()
+            .enumerate()
+            .map(|(index, (_, accepted))| (index, *accepted)),
+    )?;
     if edges.is_empty() {
         return Ok(true);
     }
     let mut indices = fast_hash_map(members.len());
-    for (index, owner) in members.iter().enumerate() {
-        indices.insert(hash_key(owner.transaction.transaction.hash_ref()), index);
+    for (index, (hash, _)) in members.iter().enumerate() {
+        indices.insert(*hash, index);
     }
-    for (index, member) in members.iter().enumerate() {
+    for (index, (_, member)) in members.iter().enumerate() {
         for parent in &member.parents {
             let parent = *indices
                 .get(&hash_key(parent))
@@ -43,13 +50,13 @@ fn conditional_edges<'a>(
 ) -> Result<Vec<(usize, usize)>, PackingError> {
     let inputs = members.clone().try_fold(0usize, |count, (_, entry)| {
         count
-            .checked_add(entry.transaction.resolved_inputs.len())
+            .checked_add(entry.resolution.inputs.len())
             .ok_or(PackingError::Arithmetic)
     })?;
     let mut spenders = out_point_map(inputs);
     for (index, entry) in members.clone() {
         // Accepted resolution preserves every input's outpoint and order.
-        for input in &entry.transaction.resolved_inputs {
+        for input in &entry.resolution.inputs {
             if spenders
                 .insert(OutPointKey::from_out_point(&input.out_point), index)
                 .is_some()
@@ -60,8 +67,8 @@ fn conditional_edges<'a>(
     }
     let mut edges = Vec::new();
     for (reader, entry) in members {
-        for dependency in entry.dependencies() {
-            if let Some(&spender) = spenders.get(&OutPointKey::from_out_point(dependency))
+        for dependency in entry.dep_keys() {
+            if let Some(&spender) = spenders.get(&dependency)
                 && spender != reader
             {
                 edges.push((reader, spender));
@@ -112,13 +119,17 @@ impl Selection<'_> {
         // A conditional cycle has no complete read-before-spend order. Retain
         // those bodies in causal order for fresh admission instead of applying
         // the block selector's eviction policy to the persistence snapshot.
-        ordered.extend(
-            self.graph
-                .topological
-                .iter()
-                .copied()
-                .filter(|index| remaining[*index]),
-        );
+        if let Some(graph) = self.dag() {
+            ordered.extend(
+                graph
+                    .topological
+                    .iter()
+                    .copied()
+                    .filter(|index| remaining[*index]),
+            );
+        } else {
+            ordered.extend((0..self.candidates.len()).filter(|index| remaining[*index]));
+        }
         Ok(ordered
             .into_iter()
             .map(|index| self.candidates[index].owner.transaction.as_ref().clone())
@@ -131,26 +142,34 @@ impl Selection<'_> {
     )]
     pub(super) fn causal_order(&self) -> Result<CausalOrder, PackingError> {
         let len = self.candidates.len();
-        let eligible = if self.graph.parents.is_empty() {
-            // Singleton packages never need an internal priority order.
-            // PackingRun already ranks their roots against each other.
-            self.candidates
+        let eligible = match self.dag() {
+            None => self
+                .candidates
                 .iter()
                 .enumerate()
                 .filter_map(|(index, candidate)| {
                     (candidate.status == Status::Proposed).then_some(index)
                 })
-                .collect()
-        } else {
-            topological_active_order(
-                &vec![true; len],
-                &self.graph.children,
-                |index| self.candidates[index].status == Status::Proposed,
-                |index| {
-                    package_order_key(index, &self.candidates[index], self.graph.ancestors[index])
-                },
-            )?
-            .eligible
+                .collect(),
+            Some(graph) if graph.parents.is_empty() => self
+                .candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| {
+                    (candidate.status == Status::Proposed).then_some(index)
+                })
+                .collect(),
+            Some(graph) => {
+                topological_active_order(
+                    &vec![true; len],
+                    &graph.children,
+                    |index| self.candidates[index].status == Status::Proposed,
+                    |index| {
+                        package_order_key(index, &self.candidates[index], graph.ancestors[index])
+                    },
+                )?
+                .eligible
+            }
         };
         let mut positions = vec![0; len];
         for (position, &index) in eligible.iter().enumerate() {
@@ -175,8 +194,10 @@ impl Selection<'_> {
     }
 
     fn execution_graph(&self, mut edges: Vec<(usize, usize)>) -> Result<Links, PackingError> {
-        for (parent, children) in self.graph.children.iter().enumerate() {
-            edges.extend(children.iter().map(|child| (parent, *child)));
+        if let Some(graph) = self.dag() {
+            for (parent, children) in graph.children.iter().enumerate() {
+                edges.extend(children.iter().map(|child| (parent, *child)));
+            }
         }
         edges.sort_unstable();
         edges.dedup();
@@ -197,7 +218,10 @@ impl Selection<'_> {
         let project = |indices: Vec<usize>| {
             let entries = indices
                 .iter()
-                .map(|&index| self.candidates[index].accepted.projection())
+                .map(|&index| {
+                    let candidate = &self.candidates[index];
+                    candidate.accepted.projection(&candidate.owner.transaction)
+                })
                 .collect();
             (entries, indices)
         };
@@ -229,7 +253,13 @@ impl Selection<'_> {
             }
             let components = strongly_connected_active(&active, &graph)?;
             let roots = cycle_drop_roots(&positions, components, round)?;
-            drop_package_descendants(&mut active, roots, &self.graph.children)?;
+            if let Some(dag) = self.dag() {
+                drop_package_descendants(&mut active, roots, &dag.children)?;
+            } else {
+                for root in roots {
+                    active[root] = false;
+                }
+            }
         }
         Err(PackingError::Projection)
     }

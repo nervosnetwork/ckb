@@ -164,7 +164,7 @@ impl Commit<'_> {
     pub(in crate::authority) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
-        proposals: Option<&[(ProposalShortId, Status, Status)]>,
+        proposals: Option<&[([u8; ProposalShortId::TOTAL_SIZE], Status, Status)]>,
         attached_blocks: &[Arc<BlockView>],
     ) {
         self.state
