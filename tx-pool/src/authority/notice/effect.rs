@@ -30,7 +30,8 @@ const EFFECT_BUDGET_SLACK: usize = 256;
 /// Conservative per-effect byte bound used to size `Outbox` quotas from
 /// `Limits`, derived from the same overhead constants as `Effect::bytes()`.
 pub(super) const PER_EFFECT_BUDGET_BYTES: usize = size_of::<Effect>()
-    + size_of::<TxEntrySnapshot>()
+    + size_of::<RejectedEffect>()
+    + size_of::<CallbackEvent>()
     + EFFECT_BASE_OVERHEAD
     + REJECTION_OVERHEAD
     + REJECTION_CONTEXT_OVERHEAD
@@ -41,32 +42,58 @@ pub(super) const PER_EFFECT_BUDGET_BYTES: usize = size_of::<Effect>()
 /// so bounded rejection text still encodes inside the recent-reject byte limit.
 pub(super) const MAX_DYNAMIC_REJECT_TEXT_BYTES: usize = MAX_TX_POOL_REJECT_DESCRIPTION_BYTES - 128;
 
+/// Controls whether a candidate refusal or rejection may emit a hash-keyed
+/// relay `Reject` when the source came from a remote peer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::authority) enum RelayRejectPolicy {
+    /// Emit `TxVerificationResult::Reject` if the source is remote and the
+    /// rejection kind permits re-relaying.
+    EmitIfRemote,
+    /// Suppress relay `Reject` because an accepted owner remains live at the
+    /// same hash and its pending announcement must stay intact.
+    Suppress,
+}
+
+/// Controls whether publishing a rejection emits a debug diagnostic log line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiagnosticLog {
+    Emit,
+    Suppress,
+}
+
+#[derive(Clone)]
+pub(in crate::authority) struct RejectedEffect {
+    pub(super) rejection: Rejection,
+    pub(super) callback: Option<CallbackEvent>,
+    pub(super) relay: Option<TxVerificationResult>,
+    pub(super) log_diagnostic: DiagnosticLog,
+}
+
+#[derive(Clone)]
+pub(in crate::authority) struct PeerBannedEffect {
+    pub(super) rejection: Rejection,
+    pub(super) peer: PeerIndex,
+    pub(super) deadline: Instant,
+    pub(super) reason: String,
+}
+
 /// Closed domain set of committed post-lock effects.
 ///
 /// Each variant carries only the payloads legal for that outcome; endpoint
 /// order is recent rejection, callback, ban, relay, chain observation.
+/// Large rare payloads are boxed so every `Vec<Effect>` stays compact.
 /// These values are fully built before commit and never consult live owners.
 #[derive(Clone)]
 pub(in crate::authority) enum Effect {
     Accepted {
-        callback: CallbackEvent,
+        callback: Box<CallbackEvent>,
         relay: TxVerificationResult,
     },
-    Projected(CallbackEvent),
+    Projected(Box<CallbackEvent>),
     Relay(TxVerificationResult),
     Blocks(Vec<Arc<BlockView>>),
-    Rejected {
-        rejection: Rejection,
-        callback: Option<CallbackEvent>,
-        relay: Option<TxVerificationResult>,
-        log_diagnostic: bool,
-    },
-    PeerBanned {
-        rejection: Rejection,
-        peer: PeerIndex,
-        deadline: Instant,
-        reason: String,
-    },
+    Rejected(Box<RejectedEffect>),
+    PeerBanned(Box<PeerBannedEffect>),
 }
 
 /// One bounded reason feeds diagnostics, metrics and optional recent storage.
@@ -173,7 +200,7 @@ impl Effect {
             Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
         };
         Self::Accepted {
-            callback,
+            callback: Box::new(callback),
             relay: TxVerificationResult::Ok {
                 original_peer: peer,
                 tx_hash: compact_hash,
@@ -182,14 +209,39 @@ impl Effect {
     }
 
     pub(in crate::authority) fn projected(entry: TxEntrySnapshot, status: Status) -> Self {
-        Self::Projected(match status {
+        Self::Projected(Box::new(match status {
             Status::Proposed => CallbackEvent::Proposed(entry),
             Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(in crate::authority) fn relay(result: TxVerificationResult) -> Self {
+        Self::Relay(result)
+    }
+
+    /// Emit a compact relay acceptance acknowledgement using an owned 32-byte
+    /// hash buffer (never pinning a full `TransactionView` backing buffer).
+    pub(in crate::authority) fn relay_ok(original_peer: Option<PeerIndex>, hash: [u8; 32]) -> Self {
+        Self::Relay(TxVerificationResult::Ok {
+            original_peer,
+            tx_hash: Byte32::new(hash),
         })
     }
 
-    pub(in crate::authority) fn relay(result: TxVerificationResult) -> Self {
-        Self::Relay(result)
+    /// Emit a compact relay rejection using an owned 32-byte hash buffer.
+    pub(in crate::authority) fn relay_reject(hash: [u8; 32]) -> Self {
+        Self::Relay(TxVerificationResult::Reject {
+            tx_hash: Byte32::new(hash),
+        })
+    }
+
+    /// Withdraw any pending relay announcement for an accepted owner exiting
+    /// broadcast-eligible membership without a rejection verdict.
+    pub(in crate::authority) fn withdrawn(hash: [u8; 32]) -> Self {
+        Self::Relay(TxVerificationResult::Withdraw {
+            tx_hash: Byte32::new(hash),
+        })
     }
 
     pub(in crate::authority) fn waiting(entry: &Entry) -> Option<Self> {
@@ -214,25 +266,27 @@ impl Effect {
             peer: Some(peer),
             accounts: [None; 5],
         }));
-        Ok(Self::PeerBanned {
+        Ok(Self::PeerBanned(Box::new(PeerBannedEffect {
             rejection,
             peer,
             deadline,
             reason,
-        })
+        })))
     }
 
     pub(in crate::authority) fn callback(&self) -> Option<&CallbackEvent> {
         match self {
             Self::Accepted { callback, .. } | Self::Projected(callback) => Some(callback),
-            Self::Rejected { callback, .. } => callback.as_ref(),
-            Self::Relay(_) | Self::Blocks(_) | Self::PeerBanned { .. } => None,
+            Self::Rejected(rejected) => rejected.callback.as_ref(),
+            Self::Relay(_) | Self::Blocks(_) | Self::PeerBanned(_) => None,
         }
     }
 
-    /// Retire an existing owner. Accepted removals are eligible for relay
-    /// rejection; unaccepted removals need a remote origin. Supply a callback
-    /// snapshot if and only if the removed owner is accepted.
+    /// Retire an existing owner. Accepted removals always reconcile relay
+    /// announcements (`Reject` when re-relayable, `Withdraw` otherwise);
+    /// unaccepted removals emit relay `Reject` only when backed by a remote
+    /// origin. Supply a callback snapshot if and only if the removed owner is
+    /// accepted.
     pub(in crate::authority) fn removed(
         entry: &Entry,
         reject: Reject,
@@ -253,19 +307,32 @@ impl Effect {
         relay: bool,
     ) -> Result<Self, Error> {
         // Preserve policy bits before detaching dynamically owned diagnostics.
-        let negative =
-            relay && reject.is_allowed_relay() && !matches!(reject, Reject::Duplicated(_));
-        let log_diagnostic = !(accepted.is_some() && matches!(reject, Reject::RBFRejected(_)));
+        let relay_result = if !relay {
+            None
+        } else if reject.is_allowed_relay() && !matches!(reject, Reject::Duplicated(_)) {
+            Some(TxVerificationResult::Reject {
+                tx_hash: compact_packed(hash),
+            })
+        } else if accepted.is_some() {
+            Some(TxVerificationResult::Withdraw {
+                tx_hash: compact_packed(hash),
+            })
+        } else {
+            None
+        };
+        let log_diagnostic = if accepted.is_some() && matches!(reject, Reject::RBFRejected(_)) {
+            DiagnosticLog::Suppress
+        } else {
+            DiagnosticLog::Emit
+        };
         let rejection = Rejection::with_recent(hash, reject)?;
         let callback = accepted.map(|entry| CallbackEvent::Reject(entry, rejection.reason.clone()));
-        Ok(Self::Rejected {
+        Ok(Self::Rejected(Box::new(RejectedEffect {
             rejection,
             callback,
-            relay: negative.then(|| TxVerificationResult::Reject {
-                tx_hash: compact_packed(hash),
-            }),
+            relay: relay_result,
             log_diagnostic,
-        })
+        })))
     }
 
     pub(in crate::authority) fn candidate_rejected(
@@ -275,42 +342,36 @@ impl Effect {
         before: Option<&Entry>,
         usage: &AccountUsage,
         limits: &Limits,
+        relay_policy: RelayRejectPolicy,
     ) -> Result<Self, Error> {
-        Ok(
-            Self::rejected(hash, reject, None, source.residency_peer().is_some())?
-                .with_rejection_context(source, before, usage, limits),
-        )
+        let emit_relay =
+            relay_policy == RelayRejectPolicy::EmitIfRemote && source.residency_peer().is_some();
+        Ok(Self::rejected(hash, reject, None, emit_relay)?
+            .with_rejection_context(source, before, usage, limits))
     }
 
     /// Refusing ingress does not decide transaction validity or retire an owner.
-    /// Diagnose the pressure and release relay tracking without writing status.
+    /// Diagnose the pressure and release relay tracking without writing status
+    /// unless an accepted owner remains live at this hash.
     pub(in crate::authority) fn capacity_refused(
         hash: &Byte32,
         reason: FullReason,
         source: Source,
         usage: &AccountUsage,
         limits: &Limits,
+        relay_policy: RelayRejectPolicy,
     ) -> Self {
-        Self::Rejected {
+        let emit_relay =
+            relay_policy == RelayRejectPolicy::EmitIfRemote && source.residency_peer().is_some();
+        Self::Rejected(Box::new(RejectedEffect {
             rejection: Rejection::new(hash, Reject::Full(reason.to_string())),
             callback: None,
-            relay: source
-                .residency_peer()
-                .map(|_| TxVerificationResult::Reject {
-                    tx_hash: compact_packed(hash),
-                }),
-            log_diagnostic: true,
-        }
+            relay: emit_relay.then(|| TxVerificationResult::Reject {
+                tx_hash: compact_packed(hash),
+            }),
+            log_diagnostic: DiagnosticLog::Emit,
+        }))
         .with_rejection_context(source, None, usage, limits)
-    }
-
-    /// Suppress relay `Reject` emission when an accepted owner remains live at
-    /// this hash so duplicate-request refusals never revoke its announcement.
-    pub(in crate::authority) fn without_relay_reject(mut self) -> Self {
-        if let Self::Rejected { relay, .. } = &mut self {
-            *relay = None;
-        }
-        self
     }
 
     fn with_rejection_context(
@@ -321,8 +382,8 @@ impl Effect {
         limits: &Limits,
     ) -> Self {
         let peer = source.residency_peer();
-        if let Self::Rejected { rejection, .. } = &mut self {
-            rejection.context = Some(Box::new(RejectionContext {
+        if let Self::Rejected(rejected) = &mut self {
+            rejected.rejection.context = Some(Box::new(RejectionContext {
                 stage: match before.map(|entry| &entry.phase) {
                     None if matches!(source, Source::Local) => "direct_submission",
                     None => "ingress",
@@ -339,7 +400,7 @@ impl Effect {
                     Source::Local => "local",
                 },
                 peer,
-                accounts: if matches!(rejection.reason, Reject::Full(_)) {
+                accounts: if matches!(rejected.rejection.reason, Reject::Full(_)) {
                     usage.rejection_snapshot(limits, peer)
                 } else {
                     [None; 5]
@@ -351,9 +412,8 @@ impl Effect {
 
     fn rejection(&self) -> Option<&Rejection> {
         match self {
-            Self::Rejected { rejection, .. } | Self::PeerBanned { rejection, .. } => {
-                Some(rejection)
-            }
+            Self::Rejected(rejected) => Some(&rejected.rejection),
+            Self::PeerBanned(banned) => Some(&banned.rejection),
             _ => None,
         }
     }
@@ -361,7 +421,7 @@ impl Effect {
     pub(in crate::authority) fn relay_result(&self) -> Option<&TxVerificationResult> {
         match self {
             Self::Accepted { relay, .. } | Self::Relay(relay) => Some(relay),
-            Self::Rejected { relay, .. } => relay.as_ref(),
+            Self::Rejected(rejected) => rejected.relay.as_ref(),
             _ => None,
         }
     }
@@ -380,8 +440,17 @@ impl Effect {
 
     pub(super) fn bytes(&self) -> Option<usize> {
         const CALLBACK_METADATA_BYTES: usize =
-            size_of::<TxEntrySnapshot>() + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES;
+            size_of::<CallbackEvent>() + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES;
         let mut bytes = size_of::<Self>().checked_add(EFFECT_BASE_OVERHEAD)?;
+        match self {
+            Self::Rejected(_) => {
+                bytes = bytes.checked_add(size_of::<RejectedEffect>())?;
+            }
+            Self::PeerBanned(_) => {
+                bytes = bytes.checked_add(size_of::<PeerBannedEffect>())?;
+            }
+            _ => {}
+        }
         if let Some(rejection) = self.rejection() {
             bytes = bytes.checked_add(REJECTION_OVERHEAD + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES)?;
             if let Some(serialized) = &rejection.recent {
@@ -414,8 +483,8 @@ impl Effect {
                     bytes = bytes.checked_add(block.data().total_size())?;
                 }
             }
-            Self::PeerBanned { reason, .. } => {
-                bytes = bytes.checked_add(reason.capacity())?;
+            Self::PeerBanned(banned) => {
+                bytes = bytes.checked_add(banned.reason.capacity())?;
             }
             _ => {}
         }
@@ -466,7 +535,7 @@ pub(super) fn bound_reject_diagnostic(reject: Reject, limit: usize) -> Reject {
             Reject::Malformed(bounded_text(kind, half), bounded_text(message, half))
         }
         // Never retain a foreign dynamic error graph in the committed
-        // journal, even when its Display text happens to be short. Preserve
+        // outbox, even when its Display text happens to be short. Preserve
         // the established public shape by detaching the direct inner
         // diagnostic and letting the typed kind add its prefix exactly once.
         // Detaching `error.to_string()` would duplicate the top-level kind;

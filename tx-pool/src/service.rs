@@ -95,11 +95,11 @@ impl<R, A> Request<R, A> {
     }
 }
 
-/// Committed verification outcome consumed by sync's known-transaction
-/// projection.
+/// Committed verification and membership outcome consumed by sync's
+/// known-transaction and pending-announcement projections.
 #[derive(Clone, Debug)]
 pub enum TxVerificationResult {
-    /// Verification completed and the transaction became known to tx-pool.
+    /// Verification completed and the transaction became accepted and eligible for announcement.
     Ok {
         /// Remote peer that originally supplied the transaction, when any.
         original_peer: Option<PeerIndex>,
@@ -113,9 +113,17 @@ pub enum TxVerificationResult {
         /// Canonical hashes of the unavailable parent transactions.
         parents: HashSet<Byte32>,
     },
-    /// Verification rejected the transaction.
+    /// Verification or pool policy rejected the transaction; clear known-tx
+    /// tracking and cancel any pending announcement.
     Reject {
         /// Canonical hash of the rejected transaction.
+        tx_hash: Byte32,
+    },
+    /// A previously accepted transaction exited broadcast-eligible membership
+    /// without a rejection verdict (such as manual removal or reorg demotion);
+    /// cancel any pending announcement while preserving known-tx history.
+    Withdraw {
+        /// Canonical hash of the withdrawn transaction.
         tx_hash: Byte32,
     },
     /// Invalidate known hashes and recheck pending announcements against

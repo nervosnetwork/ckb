@@ -284,9 +284,12 @@ impl TxPoolServiceBuilder {
             recent_reject,
             estimator,
         );
-        let (mut background, publisher, exited) =
-            pool.start_background(&handle, endpoints, chain_receiver, &signal);
-        generation.publisher_exit = Some(exited);
+        let crate::authority::service::BackgroundHandles {
+            workers: mut background,
+            publisher,
+            publisher_exit,
+        } = pool.start_background(&handle, endpoints, chain_receiver, &signal);
+        generation.publisher_exit = Some(publisher_exit);
         let mut publisher = Some(publisher);
         let startup_complete = serve_until_shutdown(
             &pool,

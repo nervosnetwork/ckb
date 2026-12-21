@@ -6,7 +6,7 @@
 
 use super::{
     Batch,
-    effect::{Effect, Rejection, bounded_text},
+    effect::{DiagnosticLog, Effect, Rejection, bounded_text},
 };
 use crate::{
     authority::relay::{RelayMailboxDisposition, RelaySink},
@@ -65,6 +65,12 @@ impl RecentWrites {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecentWriteMode {
+    Inline,
+    AlreadyBatched,
+}
+
 pub(crate) struct Endpoints {
     network: TxPoolNetworkHandle,
     relay: RelaySink,
@@ -110,17 +116,14 @@ impl Endpoints {
                 !self.callback_enabled(callback)
             }
             Effect::Relay(_) => true,
-            Effect::Rejected {
-                rejection,
-                callback,
-                ..
-            } => {
-                callback
+            Effect::Rejected(rejected) => {
+                rejected
+                    .callback
                     .as_ref()
                     .is_none_or(|event| !self.callback_enabled(event))
-                    && (self.recent.is_none() || rejection.recent.is_none())
+                    && (self.recent.is_none() || rejected.rejection.recent.is_none())
             }
-            Effect::Blocks(_) | Effect::PeerBanned { .. } => false,
+            Effect::Blocks(_) | Effect::PeerBanned(_) => false,
         })
     }
 
@@ -153,14 +156,14 @@ impl Endpoints {
     fn publish_rejection(
         &mut self,
         rejection: &Rejection,
-        log_diagnostic: bool,
-        write_recent: bool,
+        log_diagnostic: DiagnosticLog,
+        recent_mode: RecentWriteMode,
     ) {
         rejection.class.record();
-        if log_diagnostic {
+        if log_diagnostic == DiagnosticLog::Emit {
             rejection.log();
         }
-        if write_recent
+        if recent_mode == RecentWriteMode::Inline
             && let (Some(store), Some(serialized)) = (&self.recent, rejection.recent.as_deref())
         {
             self.recent_writes
@@ -170,11 +173,11 @@ impl Endpoints {
 
     #[cfg(test)]
     pub(super) fn publish(&mut self, effect: &Effect) {
-        self.publish_effect(effect, true);
+        self.publish_effect(effect, RecentWriteMode::Inline);
     }
 
     pub(super) fn publish_batch(&mut self, effects: &[Effect]) {
-        let mut batched_recent = false;
+        let mut recent_mode = RecentWriteMode::Inline;
         if let Some(store) = &self.recent {
             let mut recent_count = 0usize;
             for effect in effects {
@@ -190,15 +193,15 @@ impl Endpoints {
                     effects.iter().filter_map(Effect::recent).collect();
                 self.recent_writes
                     .write(|| store.put_serialized_batch(&pairs));
-                batched_recent = true;
+                recent_mode = RecentWriteMode::AlreadyBatched;
             }
         }
         for effect in effects {
-            self.publish_effect(effect, !batched_recent);
+            self.publish_effect(effect, recent_mode);
         }
     }
 
-    fn publish_effect(&mut self, effect: &Effect, write_recent: bool) {
+    fn publish_effect(&mut self, effect: &Effect, recent_mode: RecentWriteMode) {
         match effect {
             Effect::Accepted { callback, relay } => {
                 self.publish_callback(callback);
@@ -222,31 +225,24 @@ impl Endpoints {
                     }
                 }
             }
-            Effect::Rejected {
-                rejection,
-                callback,
-                relay,
-                log_diagnostic,
-            } => {
-                self.publish_rejection(rejection, *log_diagnostic, write_recent);
-                if let Some(event) = callback {
+            Effect::Rejected(rejected) => {
+                self.publish_rejection(&rejected.rejection, rejected.log_diagnostic, recent_mode);
+                if let Some(event) = &rejected.callback {
                     self.publish_callback(event);
                 }
-                if let Some(result) = relay {
+                if let Some(result) = &rejected.relay {
                     self.publish_relay(result);
                 }
             }
-            Effect::PeerBanned {
-                rejection,
-                peer,
-                deadline,
-                reason,
-            } => {
-                self.publish_rejection(rejection, true, write_recent);
+            Effect::PeerBanned(banned) => {
+                self.publish_rejection(&banned.rejection, DiagnosticLog::Emit, recent_mode);
                 if !self.ban_disabled
                     && run_endpoint("network_ban", || {
-                        if let Some(duration) = deadline.checked_duration_since(Instant::now()) {
-                            self.network.ban_peer(*peer, duration, reason.clone());
+                        if let Some(duration) =
+                            banned.deadline.checked_duration_since(Instant::now())
+                        {
+                            self.network
+                                .ban_peer(banned.peer, duration, banned.reason.clone());
                         }
                     })
                     .is_none()

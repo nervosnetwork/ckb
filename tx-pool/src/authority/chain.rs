@@ -18,8 +18,9 @@ use super::{
     store::Store,
 };
 use crate::{
+    constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
-    service::{BoundedTransaction, ChainReorgArgs, TxVerificationResult},
+    service::{BoundedTransaction, ChainReorgArgs},
     util::{FastHashMap, FastHashSet, OutPointSet, compact_packed},
 };
 use ckb_app_config::TxPoolConfig;
@@ -645,6 +646,7 @@ fn reconcile_touched_owners(
 
     let mut edits = Vec::with_capacity(touched.len().saturating_add(detached_entries.len()));
     let mut effects = Vec::new();
+    let mut demoted_accepted = Vec::new();
     for hash in touched {
         let Some(entry) = state.owner(&hash).cloned() else {
             continue;
@@ -668,10 +670,7 @@ fn reconcile_touched_owners(
         };
         if ctx.facts.attached.contains(&hash) {
             if let Some(peer) = entry.preaccepted_peer() {
-                effects.push(Effect::relay(TxVerificationResult::Ok {
-                    original_peer: Some(peer),
-                    tx_hash: entry.hash(),
-                }));
+                effects.push(Effect::relay_ok(Some(peer), hash));
             }
         } else if let Some(point) = impacts.conflicts.get(&hash) {
             let callback = entry
@@ -690,6 +689,12 @@ fn reconcile_touched_owners(
                 Reject::Resolve(OutPointError::Dead(point.clone())),
                 callback,
             )?);
+        } else if entry.accepted().is_some()
+            && next
+                .as_deref()
+                .is_none_or(|after| after.accepted().is_none())
+        {
+            demoted_accepted.push(hash);
         }
         if !next
             .as_ref()
@@ -697,6 +702,11 @@ fn reconcile_touched_owners(
         {
             edits.push(OwnerEdit::new(hash, Some(entry), next));
         }
+    }
+    if demoted_accepted.len() > MAX_POOL_MUTATION_CANDIDATES {
+        effects.push(Effect::reset());
+    } else {
+        effects.extend(demoted_accepted.into_iter().map(Effect::withdrawn));
     }
     for (hash, entry) in detached_entries {
         edits.push(OwnerEdit::insert(hash, entry));

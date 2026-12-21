@@ -4,7 +4,7 @@ use crate::authority::{
     model::{Premises, RecoveryTriggers, Resolved, Status},
     tests::common::*,
 };
-use crate::callback::CallbackEvent;
+use crate::{callback::CallbackEvent, service::TxVerificationResult};
 use ckb_proposal_table::ProposalView;
 use ckb_test_chain_utils::MockStore;
 use ckb_types::{

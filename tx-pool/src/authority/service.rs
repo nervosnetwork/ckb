@@ -26,7 +26,7 @@ use crate::{
     error::Reject,
     service::{
         BoundedTransaction, ChainControl, ChainReorgArgs, LocalRemovalCompetingProgress, Request,
-        TxVerificationResult, respond,
+        respond,
     },
     util::block_offload,
     verification::non_contextual_verify,
@@ -250,6 +250,15 @@ impl ComputePermit {
     }
 }
 
+/// Owned handles for the background worker set and sole outbox publisher.
+/// The caller joins `workers` first and `publisher` last; `publisher_exit`
+/// closes once the native publisher thread has released its endpoints.
+pub(crate) struct BackgroundHandles {
+    pub(crate) workers: JoinSet<Result<(), Error>>,
+    pub(crate) publisher: JoinHandle<Result<(), Error>>,
+    pub(crate) publisher_exit: tokio::sync::oneshot::Receiver<()>,
+}
+
 pub(crate) struct Pool {
     pub(crate) config: Arc<TxPoolConfig>,
     pub(super) store: Arc<Store>,
@@ -417,44 +426,40 @@ impl Pool {
         !self.store.is_faulted() && self.store.outbox.drained()
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "The caller joins workers first and the sole publisher last."
-    )]
     pub(crate) fn start_background(
         self: &Arc<Self>,
         handle: &Handle,
         endpoints: Endpoints,
         chain: mpsc::Receiver<ChainControl>,
         signal: &CancellationToken,
-    ) -> (
-        JoinSet<Result<(), Error>>,
-        JoinHandle<Result<(), Error>>,
-        tokio::sync::oneshot::Receiver<()>,
-    ) {
-        let (publisher, exited) =
+    ) -> BackgroundHandles {
+        let (publisher, publisher_exit) =
             Arc::clone(&self.store.outbox).spawn_dedicated(handle, endpoints, signal.clone());
-        let mut tasks = JoinSet::new();
-        let workers = self.store.budget.limits.workers;
-        if workers == 0 {
+        let mut workers = JoinSet::new();
+        let worker_count = self.store.budget.limits.workers;
+        if worker_count == 0 {
             ckb_logger::warn!(
                 "max_tx_verify_workers = 0 disables background transaction resolution and verification; network transactions and test submissions remain queued; synchronous local RPC submissions still work"
             );
         }
         for (stage, count) in [
-            (WorkStage::Resolve, workers.min(1)),
-            (WorkStage::Verify, workers),
+            (WorkStage::Resolve, worker_count.min(1)),
+            (WorkStage::Verify, worker_count),
         ] {
             for index in 0..count {
-                tasks.spawn(Arc::clone(self).worker(stage, index));
+                workers.spawn(Arc::clone(self).worker(stage, index));
             }
         }
-        tasks.spawn(Arc::clone(self).maintain());
-        tasks.spawn(Arc::clone(self).chain_loop(chain));
+        workers.spawn(Arc::clone(self).maintain());
+        workers.spawn(Arc::clone(self).chain_loop(chain));
         if let Some(driver) = &self.template {
-            driver.start(&mut tasks);
+            driver.start(&mut workers);
         }
-        (tasks, publisher, exited)
+        BackgroundHandles {
+            workers,
+            publisher,
+            publisher_exit,
+        }
     }
 
     async fn compute_with(
@@ -742,10 +747,8 @@ impl Pool {
                                 hash,
                                 Some(Arc::clone(&entry)),
                                 None,
-                                vec![Effect::relay(TxVerificationResult::Reject {
-                                    tx_hash: entry.hash(),
-                                })],
-                                Class::Remote,
+                                vec![Effect::relay_reject(hash)],
+                                entry.source.notice_class(),
                             )
                         })?;
                         Ok(batch)

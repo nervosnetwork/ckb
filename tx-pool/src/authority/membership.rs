@@ -442,35 +442,65 @@ fn removal_snapshot(
     entry_snapshot(old, totals)
 }
 
+enum RemovalEffect {
+    /// Rejection-driven retirement (RBF, capacity eviction, expiry): emit full
+    /// rejection callback, recent-reject record and relay reconciliation.
+    Reject(Reject),
+    /// Non-rejection retirement of an accepted owner (manual local removal):
+    /// withdraw any pending relay announcement while preserving known-tx history.
+    WithdrawAnnouncement,
+    /// Dry-run or internal insertion that emits no external effects.
+    Silent,
+}
+
 fn build_removal_edits(
     state: &AuthorityState,
     order: &[[u8; 32]],
     max_ancestors: usize,
     extra_edit_capacity: usize,
-    mut reason_for: impl FnMut(&[u8; 32], &Entry) -> Result<Option<Reject>, Error>,
+    mut effect_for: impl FnMut(&[u8; 32], &Entry) -> Result<RemovalEffect, Error>,
 ) -> Result<(Vec<OwnerEdit>, Vec<Effect>), Error> {
-    let mut emit_effects = false;
-    let mut reasons = Vec::with_capacity(order.len());
+    let mut needs_totals = false;
+    let mut effect_count = 0usize;
+    let mut dispositions = Vec::with_capacity(order.len());
     for hash in order {
         let old = state.owner(hash).ok_or(Error::Stale)?;
-        let reason = reason_for(hash, old)?;
-        emit_effects |= reason.is_some();
-        reasons.push(reason);
+        let disposition = effect_for(hash, old)?;
+        match &disposition {
+            RemovalEffect::Reject(_) => {
+                needs_totals = true;
+                effect_count = effect_count.saturating_add(1);
+            }
+            RemovalEffect::WithdrawAnnouncement => {
+                effect_count = effect_count.saturating_add(1);
+            }
+            RemovalEffect::Silent => {}
+        }
+        dispositions.push(disposition);
     }
-    let removed_totals = (emit_effects && order.len() > 1)
+    let removed_totals = (needs_totals && order.len() > 1)
         .then(|| state.live_totals(order, max_ancestors))
         .transpose()?;
-    let mut effects = if emit_effects {
-        Vec::with_capacity(order.len().saturating_add(1))
+    let mut effects = if effect_count > 0 {
+        Vec::with_capacity(effect_count.saturating_add(1))
     } else {
         Vec::new()
     };
     let mut edits = Vec::with_capacity(order.len().saturating_add(extra_edit_capacity));
-    for (hash, reason) in order.iter().zip(reasons) {
+    for (hash, disposition) in order.iter().zip(dispositions) {
         let old = state.owner(hash).cloned().ok_or(Error::Stale)?;
-        if let Some(reason) = reason {
-            let snap = removal_snapshot(state, hash, &old, removed_totals.as_ref(), max_ancestors)?;
-            effects.push(Effect::removed(&old, reason, Some(snap))?);
+        match disposition {
+            RemovalEffect::Reject(reason) => {
+                let snap =
+                    removal_snapshot(state, hash, &old, removed_totals.as_ref(), max_ancestors)?;
+                effects.push(Effect::removed(&old, reason, Some(snap))?);
+            }
+            RemovalEffect::WithdrawAnnouncement => {
+                if old.accepted().is_some() {
+                    effects.push(Effect::withdrawn(*hash));
+                }
+            }
+            RemovalEffect::Silent => {}
         }
         edits.push(OwnerEdit::remove(*hash, old));
     }
@@ -579,7 +609,11 @@ fn plan_multi_edit_admission(
     config: &TxPoolConfig,
     admission: Admission,
 ) -> Result<PlannedAdmission, Error> {
-    let order = removal_order(state, &prepared.removed)?;
+    let order = if admission.is_submission() {
+        removal_order(state, &prepared.removed)?
+    } else {
+        prepared.removed.iter().copied().collect()
+    };
     let (mut edits, mut effects) = build_removal_edits(
         state,
         &order,
@@ -587,14 +621,14 @@ fn plan_multi_edit_admission(
         prepared.late_entries.len().saturating_add(1),
         |hash, old| {
             if !admission.is_submission() {
-                return Ok(None);
+                return Ok(RemovalEffect::Silent);
             }
             let reason = if prepared.conflicts.victims.contains(hash) {
                 Reject::RBFRejected(format!("replaced by tx {}", prepared.admitted.hash()))
             } else {
                 eviction::capacity_rejection(accepted(old)?)
             };
-            Ok(Some(reason))
+            Ok(RemovalEffect::Reject(reason))
         },
     )?;
     if admission.is_submission() {
@@ -814,6 +848,7 @@ pub(super) fn commit_removal(
                     )?;
                     vec![Effect::removed(root, reason.clone(), Some(snap))?]
                 }
+                (None, Some(_)) => vec![Effect::withdrawn(root_hash)],
                 _ => Vec::new(),
             };
             return tx.commit_single(
@@ -831,7 +866,10 @@ pub(super) fn commit_removal(
         }
         let (edits, effects) =
             build_removal_edits(tx.state, &order, config.max_ancestors_count, 0, |_, _| {
-                Ok(reason.clone())
+                Ok(match &reason {
+                    Some(reason) => RemovalEffect::Reject(reason.clone()),
+                    None => RemovalEffect::WithdrawAnnouncement,
+                })
             })?;
         tx.commit_edits(edits, Vec::new(), effects, Class::Trusted)
     })?;

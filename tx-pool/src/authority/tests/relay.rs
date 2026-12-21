@@ -446,3 +446,41 @@ fn relay_metrics_follow_bounded_backlog_reset_and_drain() {
         assert_eq!(resets.capacity.get(), 1);
     }
 }
+
+#[test]
+fn withdraw_overflow_coalesces_to_generation_reset_preserving_accepted_prefix() {
+    let (sink, receiver) = authority_relay_mailbox(4, TEST_BYTES, TEST_MAX_PARENTS).unwrap();
+    let ok = |byte| TxVerificationResult::Ok {
+        original_peer: None,
+        tx_hash: Byte32::new([byte; 32]),
+    };
+    let withdraw = |byte| TxVerificationResult::Withdraw {
+        tx_hash: Byte32::new([byte; 32]),
+    };
+
+    assert_eq!(sink.publish(ok(1)), RelayMailboxDisposition::Exact);
+    assert_eq!(sink.publish(ok(2)), RelayMailboxDisposition::Exact);
+    assert_eq!(sink.publish(withdraw(3)), RelayMailboxDisposition::Exact);
+    assert_eq!(sink.publish(withdraw(4)), RelayMailboxDisposition::Exact);
+    assert_eq!(
+        sink.publish(withdraw(5)),
+        RelayMailboxDisposition::Reconciled
+    );
+
+    let drained = receiver.drain(8);
+    assert_eq!(drained.len(), 4);
+    assert!(matches!(
+        &drained[0],
+        TxVerificationResult::Ok { tx_hash, .. } if *tx_hash == Byte32::new([1; 32])
+    ));
+    assert!(matches!(
+        &drained[1],
+        TxVerificationResult::Ok { tx_hash, .. } if *tx_hash == Byte32::new([2; 32])
+    ));
+    assert!(matches!(&drained[2], TxVerificationResult::GenerationReset));
+    assert!(matches!(
+        &drained[3],
+        TxVerificationResult::Withdraw { tx_hash } if *tx_hash == Byte32::new([5; 32])
+    ));
+    assert_eq!(receiver.observation(), (0, 0));
+}

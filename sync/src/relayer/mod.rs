@@ -711,6 +711,9 @@ impl Relayer {
                 TxVerificationResult::Reject { tx_hash } => {
                     self.shared.state().reject_pending_relay_tx(&tx_hash);
                 }
+                TxVerificationResult::Withdraw { tx_hash } => {
+                    self.shared.state().withdraw_pending_relay_tx(&tx_hash);
+                }
                 TxVerificationResult::GenerationReset => {
                     self.shared.state().reset_tx_pool_relay_projection();
                 }

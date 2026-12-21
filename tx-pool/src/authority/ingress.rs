@@ -7,16 +7,11 @@ use super::{
     model::{
         Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Source, hash_key, proposal_key,
     },
-    notice::{Batch, Effect},
+    notice::{Batch, Effect, RelayRejectPolicy},
     state::{AuthorityState, OwnerEdit},
     store::{Commit, Store},
 };
-use crate::{
-    error::Reject,
-    service::TxVerificationResult,
-    util::{FastHashSet, compact_packed},
-    verification::non_contextual_verify,
-};
+use crate::{error::Reject, util::FastHashSet, verification::non_contextual_verify};
 use ckb_chain_spec::consensus::{Consensus, MAX_BLOCK_INTERVAL};
 use ckb_network::PeerIndex;
 use ckb_types::{
@@ -223,14 +218,23 @@ pub(super) fn commit_ingress_chunk(
     Ok(committed)
 }
 
-/// Emit a hash-keyed relay `Reject` for an ingress/candidate refusal only when
-/// no accepted owner currently occupies `hash`. Otherwise the relayer would
-/// treat `Reject` as membership withdrawal and clear the accepted owner's
-/// pending announcement.
-fn relay_reject_allowed(state: &AuthorityState, hash: &[u8; 32]) -> bool {
-    state
-        .owner(hash)
-        .is_none_or(|owner| owner.accepted().is_none())
+/// Determine whether a candidate refusal or rejection may emit a hash-keyed
+/// relay `Reject`. Suppress emission whenever a live accepted owner remains at
+/// `hash` so duplicate remote requests never revoke its pending announcement.
+fn candidate_relay_policy(
+    state: &AuthorityState,
+    hash: &[u8; 32],
+    retiring_owner: bool,
+) -> RelayRejectPolicy {
+    if retiring_owner
+        || state
+            .owner(hash)
+            .is_none_or(|owner| owner.accepted().is_none())
+    {
+        RelayRejectPolicy::EmitIfRemote
+    } else {
+        RelayRejectPolicy::Suppress
+    }
 }
 
 /// Validate a received transaction off-lock, then retain, acknowledge or
@@ -255,15 +259,12 @@ pub(super) fn commit_ingress(
                 crate::metrics::record_verify_budget_cooldown_hit();
             }
             if banned || cooled_down {
-                if !relay_reject_allowed(tx.state, &hash_bytes) {
+                if candidate_relay_policy(tx.state, &hash_bytes, false)
+                    == RelayRejectPolicy::Suppress
+                {
                     return Ok(());
                 }
-                return tx.commit_effects(
-                    vec![Effect::relay(TxVerificationResult::Reject {
-                        tx_hash: compact_packed(&hash),
-                    })],
-                    effect_class,
-                );
+                return tx.commit_effects(vec![Effect::relay_reject(hash_bytes)], effect_class);
             }
         }
         if let Err(reject) = validity {
@@ -273,16 +274,12 @@ pub(super) fn commit_ingress(
         let (next_source, phase) = match (current.as_deref(), source) {
             (Some(old), _) if old.can_resubmit() => (source, Phase::Resolve),
             (Some(old), Source::Remote { origin, .. }) => {
-                let tx_hash = compact_packed(&hash);
-                let result = if old.accepted().is_some() {
-                    TxVerificationResult::Ok {
-                        original_peer: Some(origin.peer),
-                        tx_hash,
-                    }
+                let effect = if old.accepted().is_some() {
+                    Effect::relay_ok(Some(origin.peer), hash_bytes)
                 } else {
-                    TxVerificationResult::Reject { tx_hash }
+                    Effect::relay_reject(hash_bytes)
                 };
-                return tx.commit_effects(vec![Effect::relay(result)], effect_class);
+                return tx.commit_effects(vec![effect], effect_class);
             }
             (Some(old), _) if old.accepted().is_some() => return Ok(()),
             (Some(old), Source::Proposal { .. }) => {
@@ -380,10 +377,15 @@ pub(super) fn commit_capacity_refusal(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let hash_bytes = hash_key(hash);
     let (_, batch) = store.commit_with(|tx| {
-        let mut effect = Effect::capacity_refused(hash, reason, source, &tx.state.usage, tx.limits);
-        if !relay_reject_allowed(tx.state, &hash_bytes) {
-            effect = effect.without_relay_reject();
-        }
+        let relay_policy = candidate_relay_policy(tx.state, &hash_bytes, false);
+        let effect = Effect::capacity_refused(
+            hash,
+            reason,
+            source,
+            &tx.state.usage,
+            tx.limits,
+            relay_policy,
+        );
         tx.commit_effects(vec![effect], source.notice_class())
     })?;
     Ok(batch)
@@ -452,12 +454,11 @@ fn ban_malformed_peer_locked(
         ))
         .ok_or(Error::Fault("ban deadline"))?;
     let mut effects = vec![Effect::banned(hash, reject, peer, deadline)?];
+    let hash_bytes = hash_key(hash);
     // An ingress failure can precede ownership. Leave a different owner's
     // relay state intact, including an already accepted witness.
-    if tx.state.owner(&hash_key(hash)).is_none() {
-        effects.push(Effect::relay(TxVerificationResult::Reject {
-            tx_hash: compact_packed(hash),
-        }));
+    if tx.state.owner(&hash_bytes).is_none() {
+        effects.push(Effect::relay_reject(hash_bytes));
     }
     let mut edits = Vec::with_capacity(peer_hashes.len());
     for member_hash in peer_hashes {
@@ -467,9 +468,7 @@ fn ban_malformed_peer_locked(
             .filter(|entry| entry.preaccepted_peer() == Some(peer))
             .cloned()
             .ok_or(Error::Fault("peer projection"))?;
-        effects.push(Effect::relay(TxVerificationResult::Reject {
-            tx_hash: Byte32::new(member_hash),
-        }));
+        effects.push(Effect::relay_reject(member_hash));
         edits.push(OwnerEdit::remove(member_hash, entry));
     }
     tx.commit_edits(edits, Vec::new(), effects, effect_class)?;
@@ -496,17 +495,16 @@ pub(super) fn commit_rejection_locked(
         return ban_malformed_peer_locked(tx, origin.peer, hash, reject, effect_class);
     }
 
-    let mut effect = Effect::candidate_rejected(
+    let relay_policy = candidate_relay_policy(tx.state, &hash_key(hash), before.is_some());
+    let effect = Effect::candidate_rejected(
         hash,
         reject,
         source,
         before.as_deref(),
         &tx.state.usage,
         tx.limits,
+        relay_policy,
     )?;
-    if before.is_none() && !relay_reject_allowed(tx.state, &hash_key(hash)) {
-        effect = effect.without_relay_reject();
-    }
     match before {
         Some(before) => tx.commit_single(
             before.hash_bytes(),

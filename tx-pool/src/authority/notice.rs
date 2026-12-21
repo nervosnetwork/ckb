@@ -4,7 +4,7 @@
 mod effect;
 mod endpoints;
 
-pub(super) use effect::Effect;
+pub(super) use effect::{Effect, RelayRejectPolicy};
 pub(crate) use endpoints::Endpoints;
 
 #[cfg(test)]
@@ -164,22 +164,28 @@ impl Drop for PublishFaultGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublisherRuntime {
+    DedicatedThread,
+    AsyncFallback,
+}
+
 /// Releases the exclusive `Endpoints` lease and escalates to a fault on
 /// abnormal exit from either the dedicated publisher thread or its async fallback.
 struct PublisherShutdownGuard {
     outbox: Arc<Outbox>,
     signal: CancellationToken,
     done: bool,
-    offload_lock: bool,
+    runtime: PublisherRuntime,
 }
 
 impl PublisherShutdownGuard {
-    fn new(outbox: Arc<Outbox>, signal: CancellationToken, offload_lock: bool) -> Self {
+    fn new(outbox: Arc<Outbox>, signal: CancellationToken, runtime: PublisherRuntime) -> Self {
         Self {
             outbox,
             signal,
             done: false,
-            offload_lock,
+            runtime,
         }
     }
 
@@ -196,14 +202,15 @@ impl Drop for PublisherShutdownGuard {
         // A submitter may still be draining a callback-free prefix; retire
         // endpoints only after it returns the lease. On the Tokio fallback
         // task, offload a contended lock wait so runtime workers stay unblocked.
-        let endpoints = if self.offload_lock {
-            if let Some(mut publisher) = self.outbox.publisher.try_lock() {
-                publisher.take()
-            } else {
-                block_offload(|| self.outbox.publisher.lock().take())
+        let endpoints = match self.runtime {
+            PublisherRuntime::AsyncFallback => {
+                if let Some(mut publisher) = self.outbox.publisher.try_lock() {
+                    publisher.take()
+                } else {
+                    block_offload(|| self.outbox.publisher.lock().take())
+                }
             }
-        } else {
-            self.outbox.publisher.lock().take()
+            PublisherRuntime::DedicatedThread => self.outbox.publisher.lock().take(),
         };
         drop(endpoints);
         if !self.done {
@@ -887,7 +894,11 @@ impl Outbox {
     }
 
     fn run_dedicated_loop(self: Arc<Self>, signal: CancellationToken) -> Result<(), Error> {
-        let mut shutdown = PublisherShutdownGuard::new(Arc::clone(&self), signal, false);
+        let mut shutdown = PublisherShutdownGuard::new(
+            Arc::clone(&self),
+            signal,
+            PublisherRuntime::DedicatedThread,
+        );
         loop {
             let observed = self.wake_epoch.load(Ordering::SeqCst);
             match self.try_publish() {
@@ -971,19 +982,12 @@ impl Outbox {
                     result
                 })
             }
-            Err(_) => {
-                let endpoints = self.publisher.lock().take();
-                handle.spawn(async move {
-                    let Some(endpoints) = endpoints else {
-                        return Err(Error::Fault("notice publisher"));
-                    };
-                    self.run(endpoints, signal).await
-                })
-            }
+            Err(_) => handle.spawn(async move { self.run_installed(signal).await }),
         };
         (task, exited)
     }
 
+    #[cfg(test)]
     pub(super) async fn run(
         self: Arc<Self>,
         endpoints: Endpoints,
@@ -996,10 +1000,15 @@ impl Outbox {
             }
             *publisher = Some(endpoints);
         }
+        self.run_installed(signal).await
+    }
+
+    async fn run_installed(self: Arc<Self>, signal: CancellationToken) -> Result<(), Error> {
         // The fallback task can be dropped before the service observes
         // shutdown. Offload the publisher lock wait during drop so Tokio
         // runtime workers never stall behind an inline submitter.
-        let mut shutdown = PublisherShutdownGuard::new(Arc::clone(&self), signal, true);
+        let mut shutdown =
+            PublisherShutdownGuard::new(Arc::clone(&self), signal, PublisherRuntime::AsyncFallback);
         loop {
             let changed = self.changed.notified();
             if self.try_publish()? {

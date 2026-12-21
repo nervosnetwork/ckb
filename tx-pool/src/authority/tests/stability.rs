@@ -7,7 +7,9 @@ use super::*;
 use crate::{
     authority::budget::OwnerUsage,
     network::TxPoolNetwork,
-    service::{TxPoolController, TxPoolServiceBuilder, TxVerificationResultReceiver},
+    service::{
+        TxPoolController, TxPoolServiceBuilder, TxVerificationResult, TxVerificationResultReceiver,
+    },
 };
 use ckb_chain_spec::consensus::{Consensus, ConsensusBuilder};
 use ckb_dao_utils::genesis_dao_data;
@@ -289,6 +291,7 @@ impl RelayCounts {
                     tx_hash,
                 } => count(&mut self.accepted, (tx_hash, original_peer)),
                 TxVerificationResult::Reject { tx_hash } => count(&mut self.rejected, tx_hash),
+                TxVerificationResult::Withdraw { .. } => {}
                 TxVerificationResult::UnknownParents { peer, parents } => {
                     for parent in parents {
                         count(&mut self.parents, (peer, parent));

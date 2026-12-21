@@ -1768,6 +1768,10 @@ impl SyncState {
         self.pending_relay_txs.lock().pop(hash);
     }
 
+    pub fn withdraw_pending_relay_tx(&self, hash: &Byte32) {
+        self.pending_relay_txs.lock().pop(hash);
+    }
+
     pub fn reset_tx_pool_relay_projection(&self) {
         self.reset_known_txs();
         // The sole relay consumer owns announcements. Check membership outside

@@ -664,3 +664,45 @@ fn rejected_duplicate_remote_requests_never_emit_relay_reject_for_accepted_owner
         Some(crate::service::TxVerificationResult::Reject { tx_hash }) if *tx_hash == unknown.hash()
     ));
 }
+
+#[test]
+fn manual_removal_emits_withdraw_announcements_without_reject_effects_for_root_and_descendants() {
+    let store = store();
+    let parent = output_tx(91_810);
+    let parent_hash = accept(&store, parent, 10_000, 100, Status::Pending);
+    let child = spend(91_811, &[OutPoint::new(parent_hash.clone(), 0)], &[]);
+    let child_hash = accept(&store, child, 10_000, 100, Status::Pending);
+
+    // 1. Removing a standalone accepted leaf emits Withdraw only (no callback, no recent reject).
+    let leaf = output_tx(91_812);
+    let leaf_hash = accept(&store, leaf, 10_000, 100, Status::Pending);
+    let leaf_entry = store.point(&leaf_hash).1.unwrap();
+    let batch = super::super::membership::commit_removal(&store, &leaf_entry, &config(), None)
+        .unwrap()
+        .expect("manual leaf removal emits withdrawal batch");
+    assert_eq!(batch.effects().len(), 1);
+    assert!(batch.effects()[0].callback().is_none());
+    assert!(matches!(
+        batch.effects()[0].relay_result(),
+        Some(crate::service::TxVerificationResult::Withdraw { tx_hash }) if *tx_hash == leaf_hash
+    ));
+
+    // 2. Removing an accepted parent withdraws both descendant and parent announcements leaf-first.
+    let parent_entry = store.point(&parent_hash).1.unwrap();
+    let batch = super::super::membership::commit_removal(&store, &parent_entry, &config(), None)
+        .unwrap()
+        .expect("manual parent removal emits withdrawal batch");
+    let withdrawn: Vec<ckb_types::packed::Byte32> = batch
+        .effects()
+        .iter()
+        .map(|effect| {
+            assert!(effect.callback().is_none());
+            match effect.relay_result() {
+                Some(crate::service::TxVerificationResult::Withdraw { tx_hash }) => tx_hash.clone(),
+                other => panic!("expected Withdraw relay effect, got {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(withdrawn, vec![child_hash, parent_hash]);
+    assert!(store.state_read().owners.is_empty());
+}

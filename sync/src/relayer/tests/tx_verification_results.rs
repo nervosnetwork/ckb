@@ -1,6 +1,7 @@
 use crate::relayer::tests::helper::{MockProtocolContext, build_chain, new_transaction};
 use crate::relayer::transaction_hashes_process::TransactionHashesProcess;
 use ckb_network::{CKBProtocolHandler, PeerIndex, SupportProtocols};
+use ckb_store::ChainStore;
 use ckb_types::{
     bytes::Bytes,
     core::{Capacity, TransactionBuilder},
@@ -324,5 +325,312 @@ fn banned_remote_duplicate_preserves_accepted_local_pending_announcement() {
             ),
             "banned duplicate must never revoke accepted local announcement"
         );
+    });
+}
+
+#[test]
+fn manual_remove_local_tx_withdraws_announcement_and_preserves_known_history() {
+    // Cover both removal after and before the relayer drains the Accepted event.
+    for drain_before_remove in [true, false] {
+        let (_chain, relayer, always_success_out_point) = build_chain(1);
+        let tx = new_transaction(&relayer, 1, &always_success_out_point);
+        let tx_hash = tx.hash();
+        let controller = relayer.shared.shared().tx_pool_controller();
+        assert!(controller.submit_local_tx(tx).unwrap().is_ok());
+
+        let mock = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let mock_handle = Arc::clone(&mock);
+        let nc: Arc<dyn ckb_network::CKBProtocolContext + Sync> = mock_handle;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        if drain_before_remove {
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !relayer.shared.state().already_known_tx(&tx_hash) {
+                        relayer.send_bulk_of_tx_hashes(&nc).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("acceptance enters pending relay announcements");
+            });
+        }
+
+        assert!(
+            controller
+                .remove_local_tx(tx_hash.clone())
+                .expect("remove_local_tx succeeds")
+        );
+        let status = controller
+            .get_transaction_with_status(tx_hash.clone())
+            .expect("query succeeds")
+            .expect("status lookup succeeds");
+        assert!(
+            matches!(
+                status.tx_status,
+                ckb_types::core::tx_pool::TxStatus::Unknown
+            ),
+            "removed tx must be Unknown, not Rejected"
+        );
+
+        // Drain withdrawal in commit order with no peers, then connect a peer.
+        runtime.block_on(async {
+            let peer = PeerIndex::from(21);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !relayer.shared.state().already_known_tx(&tx_hash) {
+                    relayer.send_bulk_of_tx_hashes(&nc).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // One extra drain guarantees the subsequent Withdraw is also consumed.
+                relayer.send_bulk_of_tx_hashes(&nc).await;
+            })
+            .await
+            .expect("accepted + withdrawn results drained");
+
+            assert!(
+                relayer.shared.state().already_known_tx(&tx_hash),
+                "manual removal must preserve recent-known tx_filter history"
+            );
+            mock.set_full_relay_peers(vec![peer]);
+            relayer.send_bulk_of_tx_hashes(&nc).await;
+            assert_eq!(
+                mock.sent_messages_len(),
+                0,
+                "removed tx must not be broadcast to newly connected peer (drain_before_remove={drain_before_remove})"
+            );
+        });
+    }
+}
+
+fn spendable_parent_tx(
+    relayer: &crate::Relayer,
+    capacity_bytes: usize,
+    always_success_out_point: &OutPoint,
+) -> ckb_types::core::TransactionView {
+    let tip_hash = relayer.shared.active_chain().tip_hash();
+    let block = relayer
+        .shared
+        .shared()
+        .store()
+        .get_block(&tip_hash)
+        .unwrap();
+    let cellbase = block.transaction(0).unwrap();
+    let always_success_lock = cellbase.output(0).unwrap().lock();
+    TransactionBuilder::default()
+        .input(CellInput::new(cellbase.output_pts()[0].clone(), 0))
+        .output(
+            CellOutputBuilder::default()
+                .capacity(Capacity::bytes(capacity_bytes).unwrap())
+                .lock(always_success_lock)
+                .build(),
+        )
+        .output_data(Bytes::new())
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(always_success_out_point.clone())
+                .build(),
+        )
+        .build()
+}
+
+#[test]
+fn manual_remove_parent_withdraws_parent_and_descendant_announcements() {
+    let (_chain, relayer, always_success_out_point) = build_chain(1);
+    let parent = spendable_parent_tx(&relayer, 500, &always_success_out_point);
+    let parent_hash = parent.hash();
+    let child = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new(parent_hash.clone(), 0), 0))
+        .output(
+            CellOutputBuilder::default()
+                .capacity(Capacity::bytes(400).unwrap())
+                .build(),
+        )
+        .output_data(Bytes::new())
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(always_success_out_point)
+                .build(),
+        )
+        .build();
+    let child_hash = child.hash();
+    let controller = relayer.shared.shared().tx_pool_controller();
+    assert!(controller.submit_local_tx(parent).unwrap().is_ok());
+    assert!(controller.submit_local_tx(child).unwrap().is_ok());
+
+    let mock = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let mock_handle = Arc::clone(&mock);
+    let nc: Arc<dyn ckb_network::CKBProtocolContext + Sync> = mock_handle;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !relayer.shared.state().already_known_tx(&parent_hash)
+                || !relayer.shared.state().already_known_tx(&child_hash)
+            {
+                relayer.send_bulk_of_tx_hashes(&nc).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("parent and child enter pending relay announcements");
+    });
+
+    assert!(controller.remove_local_tx(parent_hash.clone()).unwrap());
+    assert!(matches!(
+        controller
+            .get_transaction_with_status(parent_hash.clone())
+            .unwrap()
+            .unwrap()
+            .tx_status,
+        ckb_types::core::tx_pool::TxStatus::Unknown
+    ));
+    assert!(matches!(
+        controller
+            .get_transaction_with_status(child_hash.clone())
+            .unwrap()
+            .unwrap()
+            .tx_status,
+        ckb_types::core::tx_pool::TxStatus::Unknown
+    ));
+
+    runtime.block_on(async {
+        relayer.send_bulk_of_tx_hashes(&nc).await;
+        assert!(relayer.shared.state().already_known_tx(&parent_hash));
+        assert!(relayer.shared.state().already_known_tx(&child_hash));
+
+        let peer = PeerIndex::from(22);
+        mock.set_full_relay_peers(vec![peer]);
+        relayer.send_bulk_of_tx_hashes(&nc).await;
+        assert_eq!(
+            mock.sent_messages_len(),
+            0,
+            "neither parent nor removed descendant may be broadcast"
+        );
+    });
+}
+
+#[test]
+fn reaccepted_tx_after_manual_removal_restores_pending_announcement() {
+    let (_chain, relayer, always_success_out_point) = build_chain(1);
+    let tx = new_transaction(&relayer, 1, &always_success_out_point);
+    let tx_hash = tx.hash();
+    let controller = relayer.shared.shared().tx_pool_controller();
+    assert!(controller.submit_local_tx(tx.clone()).unwrap().is_ok());
+    assert!(controller.remove_local_tx(tx_hash.clone()).unwrap());
+    assert!(controller.submit_local_tx(tx).unwrap().is_ok());
+
+    let mock = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let mock_handle = Arc::clone(&mock);
+    let nc: Arc<dyn ckb_network::CKBProtocolContext + Sync> = mock_handle;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let peer = PeerIndex::from(23);
+        mock.set_full_relay_peers(vec![peer]);
+        let content = packed::RelayTransactionHashes::new_builder()
+            .tx_hashes(vec![tx_hash.clone()])
+            .build();
+        let message = packed::RelayMessage::new_builder().set(content).build();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !mock.has_sent(
+                SupportProtocols::RelayV3.protocol_id(),
+                peer,
+                message.as_bytes(),
+            ) {
+                relayer.send_bulk_of_tx_hashes(&nc).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("re-accepted tx after manual removal must broadcast its new announcement");
+    });
+}
+
+#[test]
+fn rbf_replacement_broadcasts_only_replacement_and_drops_victim_family() {
+    let (_chain, relayer, always_success_out_point) = build_chain(1);
+    let parent = spendable_parent_tx(&relayer, 500, &always_success_out_point);
+    let parent_hash = parent.hash();
+    let child = TransactionBuilder::default()
+        .input(CellInput::new(OutPoint::new(parent_hash.clone(), 0), 0))
+        .output(
+            CellOutputBuilder::default()
+                .capacity(Capacity::bytes(400).unwrap())
+                .build(),
+        )
+        .output_data(Bytes::new())
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(always_success_out_point.clone())
+                .build(),
+        )
+        .build();
+    let child_hash = child.hash();
+    // Same input as `parent` with a strictly higher fee (smaller output capacity).
+    let replacement = spendable_parent_tx(&relayer, 300, &always_success_out_point);
+    let replacement_hash = replacement.hash();
+
+    let controller = relayer.shared.shared().tx_pool_controller();
+    assert!(controller.submit_local_tx(parent).unwrap().is_ok());
+    assert!(controller.submit_local_tx(child).unwrap().is_ok());
+
+    let mock = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+    let mock_handle = Arc::clone(&mock);
+    let nc: Arc<dyn ckb_network::CKBProtocolContext + Sync> = mock_handle;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !relayer.shared.state().already_known_tx(&parent_hash)
+                || !relayer.shared.state().already_known_tx(&child_hash)
+            {
+                relayer.send_bulk_of_tx_hashes(&nc).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial parent and child enter relay projection");
+    });
+
+    assert!(controller.submit_local_tx(replacement).unwrap().is_ok());
+
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !relayer.shared.state().already_known_tx(&replacement_hash) {
+                relayer.send_bulk_of_tx_hashes(&nc).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replacement acceptance enters relay projection");
+
+        let peer = PeerIndex::from(24);
+        mock.set_full_relay_peers(vec![peer]);
+        relayer.send_bulk_of_tx_hashes(&nc).await;
+        let expected = packed::RelayMessage::new_builder()
+            .set(
+                packed::RelayTransactionHashes::new_builder()
+                    .tx_hashes(vec![replacement_hash])
+                    .build(),
+            )
+            .build();
+        assert!(
+            mock.has_sent(
+                SupportProtocols::RelayV3.protocol_id(),
+                peer,
+                expected.as_bytes(),
+            ),
+            "RBF replacement must broadcast only the winning replacement"
+        );
+        assert_eq!(mock.sent_messages_len(), 1);
     });
 }

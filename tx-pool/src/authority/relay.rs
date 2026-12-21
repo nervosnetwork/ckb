@@ -563,6 +563,7 @@ fn relay_result_bytes(result: &TxVerificationResult) -> Option<usize> {
             .checked_add(envelope),
         TxVerificationResult::Ok { .. }
         | TxVerificationResult::Reject { .. }
+        | TxVerificationResult::Withdraw { .. }
         | TxVerificationResult::GenerationReset => Some(envelope),
     }
 }

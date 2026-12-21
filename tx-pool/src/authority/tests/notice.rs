@@ -45,7 +45,7 @@ fn callback_effect(nonce: u32) -> Effect {
     let owner = store.point(&hash).1.unwrap();
     let selected = super::super::membership::entry_snapshot(&owner, Default::default()).unwrap();
     Effect::Accepted {
-        callback: CallbackEvent::Pending(selected),
+        callback: Box::new(CallbackEvent::Pending(selected)),
         relay: TxVerificationResult::Reject {
             tx_hash: tx(nonce).hash(),
         },
@@ -482,7 +482,7 @@ async fn callback_failure_disables_all_callback_kinds_while_later_relay_drains()
     let selected = super::super::membership::entry_snapshot(&owner, Default::default()).unwrap();
     for nonce in 1..=2 {
         let event = Effect::Accepted {
-            callback: CallbackEvent::Pending(selected.clone()),
+            callback: Box::new(CallbackEvent::Pending(selected.clone())),
             relay: TxVerificationResult::Reject {
                 tx_hash: tx(nonce).hash(),
             },
@@ -494,7 +494,7 @@ async fn callback_failure_disables_all_callback_kinds_while_later_relay_drains()
         (4, CallbackEvent::Reject(selected, Reject::Expiry(0))),
     ] {
         let event = Effect::Accepted {
-            callback,
+            callback: Box::new(callback),
             relay: TxVerificationResult::Reject {
                 tx_hash: tx(nonce).hash(),
             },
@@ -687,10 +687,10 @@ fn interrupted_verification_releases_relay_without_persistent_rejection() {
             effect.relay_result(),
             Some(TxVerificationResult::Reject { .. })
         ));
-        let Effect::Rejected { rejection, .. } = effect else {
+        let Effect::Rejected(rejected) = effect else {
             panic!("expected Rejected effect");
         };
-        let detached = rejection.reason;
+        let detached = rejected.rejection.reason;
         assert!(detached.is_verification_interrupted());
         assert!(PoolTransactionReject::try_from(detached).is_err());
     }
@@ -752,6 +752,7 @@ async fn rbf_candidate_diagnostic_preserves_victim_callback_and_both_recent_outc
                 None,
                 &store.state_read().usage,
                 &store.budget.limits,
+                super::RelayRejectPolicy::EmitIfRemote,
             )
             .unwrap(),
             Effect::rejected(&victim, reason.clone(), Some(snapshot), true).unwrap(),
@@ -795,6 +796,7 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
             source,
             &store.state_read().usage,
             &store.budget.limits,
+            super::RelayRejectPolicy::EmitIfRemote,
         )
     };
     let (sink, receiver) =
@@ -832,6 +834,7 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
             source,
             &tx.state.usage,
             tx.limits,
+            super::RelayRejectPolicy::EmitIfRemote,
         );
         tx.commit_single(
             owner.hash_bytes(),
@@ -1006,7 +1009,7 @@ async fn unregistered_callbacks_do_not_cross_the_blocking_boundary() {
                 CallbackEvent::Proposed(selected.clone()),
                 CallbackEvent::Reject(selected, Reject::Full("fixture".into())),
             ] {
-                endpoints.publish(&Effect::Projected(callback));
+                endpoints.publish(&Effect::Projected(Box::new(callback)));
             }
         })
         .await;
@@ -1152,7 +1155,7 @@ async fn unregistered_callback_prefix_is_bounded_without_a_blocking_boundary() {
             let batch = append(
                 &outbox,
                 vec![Effect::Accepted {
-                    callback: callback.clone(),
+                    callback: Box::new(callback.clone()),
                     relay: TxVerificationResult::Reject {
                         tx_hash: tx(812 + u32::try_from(index).unwrap()).hash(),
                     },
