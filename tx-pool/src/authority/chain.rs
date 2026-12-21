@@ -235,6 +235,7 @@ impl ChainFacts {
     fn from_blocks(
         detached_blocks: &VecDeque<BlockView>,
         attached_blocks: &VecDeque<BlockView>,
+        snapshot: &Snapshot,
     ) -> Result<Self, Error> {
         let mut attached = FastHashSet::default();
         let mut spent = OutPointSet::default();
@@ -257,8 +258,12 @@ impl ChainFacts {
             hashes: detached_transactions,
             transactions: mut detached,
         } = extract_detached_txs(detached_blocks, &attached)?;
-        crate::dependency_sort::sort_by_dependencies(&mut detached, |tx| tx.as_ref())
-            .map_err(|_| Error::Full("detached recovery ordering".into()))?;
+        crate::dependency_sort::sort_by_dependencies_with_cell_data(
+            &mut detached,
+            |tx| tx.as_ref(),
+            |point| crate::dependency_sort::snapshot_live_cell_data(snapshot, point),
+        )
+        .map_err(|_| Error::Full("detached recovery ordering".into()))?;
         Ok(Self {
             attached,
             spent,
@@ -770,7 +775,7 @@ pub(super) fn commit_reconcile(
 
     let facts = fault_on_err(
         store,
-        ChainFacts::from_blocks(&fork.detached_blocks, &fork.attached_blocks),
+        ChainFacts::from_blocks(&fork.detached_blocks, &fork.attached_blocks, snapshot),
     )?;
     let attached_views = attached_block_views(&fork.attached_blocks);
     let next_rules = script_rules(snapshot);

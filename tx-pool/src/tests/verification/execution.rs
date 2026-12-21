@@ -222,8 +222,9 @@ async fn initial_suspend_and_stop_do_not_enter_the_scheduler() {
     let (commands, mut receiver) = watch::channel(ChunkCommand::Suspend);
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: TEST_TIMEOUT,
+        remaining: Some(TEST_TIMEOUT),
         compute: None,
+        permit: None,
     };
     let mut execution = Box::pin(runner.run_vm(|_| panic!("the scheduler must wait for Resume")));
     assert!(poll!(&mut execution).is_pending());
@@ -240,8 +241,9 @@ async fn resume_waits_for_the_interrupted_slice_to_return() {
     let (execute, mut invocations, dropped) = controlled_vm();
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: TEST_TIMEOUT,
+        remaining: Some(TEST_TIMEOUT),
         compute: None,
+        permit: None,
     };
     let mut verification = Box::pin(runner.run_vm(execute));
     assert!(poll!(&mut verification).is_pending());
@@ -273,8 +275,9 @@ async fn suspension_can_outlast_the_remaining_budget() {
     let (execute, mut invocations, dropped) = controlled_vm();
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: Duration::from_millis(250),
+        remaining: Some(Duration::from_millis(250)),
         compute: None,
+        permit: None,
     };
     let mut verification = Box::pin(runner.run_vm(execute));
     assert!(poll!(&mut verification).is_pending());
@@ -304,8 +307,9 @@ async fn off_cpu_wait_does_not_interrupt_or_exhaust_execution() {
         let (execute, mut invocations, dropped) = controlled_vm();
         let mut runner = VmRunner {
             command: &mut receiver,
-            remaining: Duration::from_millis(100),
+            remaining: Some(Duration::from_millis(100)),
             compute: None,
+            permit: None,
         };
         let mut verification = Box::pin(runner.run_vm(execute));
         assert!(poll!(&mut verification).is_pending());
@@ -344,7 +348,7 @@ async fn off_cpu_wait_does_not_interrupt_or_exhaust_execution() {
             "wall time alone must not interrupt the scheduler"
         );
         assert_eq!(result.unwrap().unwrap().consumed_cycles, 42);
-        assert!(!runner.remaining.is_zero());
+        assert!(!runner.remaining.unwrap().is_zero());
         dropped.await.unwrap();
     }
 }
@@ -355,8 +359,9 @@ async fn cancellation_interrupts_and_releases_running_vm_work() {
     let (execute, mut invocations, dropped) = controlled_vm();
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: TEST_TIMEOUT,
+        remaining: Some(TEST_TIMEOUT),
         compute: None,
+        permit: None,
     };
     let mut verification = Box::pin(runner.run_vm(execute));
     assert!(poll!(&mut verification).is_pending());
@@ -377,8 +382,9 @@ async fn stop_and_closed_control_join_running_vm_work_before_returning() {
         let (execute, mut invocations, dropped) = controlled_vm();
         let mut runner = VmRunner {
             command: &mut receiver,
-            remaining: TEST_TIMEOUT,
+            remaining: Some(TEST_TIMEOUT),
             compute: None,
+            permit: None,
         };
         let mut verification = Box::pin(runner.run_vm(execute));
         assert!(poll!(&mut verification).is_pending());
@@ -410,8 +416,9 @@ async fn cancellation_and_closed_control_release_suspended_vm_work() {
         let (execute, mut invocations, dropped) = controlled_vm();
         let mut runner = VmRunner {
             command: &mut receiver,
-            remaining: TEST_TIMEOUT,
+            remaining: Some(TEST_TIMEOUT),
             compute: None,
+            permit: None,
         };
         let mut verification = Box::pin(runner.run_vm(execute));
         assert!(poll!(&mut verification).is_pending());
@@ -471,8 +478,9 @@ async fn cpu_limit_under_resume_flood() {
     };
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: Duration::from_millis(10),
+        remaining: Some(Duration::from_millis(10)),
         compute: None,
+        permit: None,
     };
     let verification = runner.run_vm(execute);
     tokio::pin!(verification);
@@ -500,8 +508,9 @@ async fn groups_share_the_budget_and_exhaustion_precedes_completion() {
     let (_commands, mut receiver) = watch::channel(ChunkCommand::Resume);
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: TEST_TIMEOUT,
+        remaining: Some(TEST_TIMEOUT),
         compute: None,
+        permit: None,
     };
     assert!(
         runner
@@ -513,10 +522,10 @@ async fn groups_share_the_budget_and_exhaustion_precedes_completion() {
             .unwrap()
             .is_some()
     );
-    assert!(runner.remaining < TEST_TIMEOUT);
+    assert!(runner.remaining.unwrap() < TEST_TIMEOUT);
     // Even a normally completed slice is refused when its receipt exceeds the
     // remaining transaction budget. The next group must never start.
-    runner.remaining = Duration::from_nanos(1);
+    runner.remaining = Some(Duration::from_nanos(1));
     assert!(
         runner
             .run_vm(|_| {
@@ -527,7 +536,7 @@ async fn groups_share_the_budget_and_exhaustion_precedes_completion() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(runner.remaining, Duration::ZERO);
+    assert_eq!(runner.remaining, Some(Duration::ZERO));
     assert!(
         runner
             .run_vm(|_| panic!("the shared budget is exhausted"))
@@ -549,8 +558,9 @@ async fn resumed_slices_spend_one_cpu_budget() {
     let observed = Arc::clone(&attempts);
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: Duration::from_millis(120),
+        remaining: Some(Duration::from_millis(120)),
         compute: None,
+        permit: None,
     };
     let result = runner
         .run_vm(move |_| {
@@ -569,7 +579,7 @@ async fn resumed_slices_spend_one_cpu_budget() {
         "resuming must not replenish the CPU budget"
     );
     assert!((2..=3).contains(&attempts.load(Ordering::SeqCst)));
-    assert_eq!(runner.remaining, Duration::ZERO);
+    assert_eq!(runner.remaining, Some(Duration::ZERO));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -584,8 +594,9 @@ async fn consuming_the_cpu_interrupt_does_not_rearm_the_monitor() {
     };
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: Duration::from_millis(10),
+        remaining: Some(Duration::from_millis(10)),
         compute: None,
+        permit: None,
     };
     let mut verification = Box::pin(runner.run_vm(execute));
     assert!(poll!(&mut verification).is_pending());
@@ -658,8 +669,9 @@ fn waiting_for_a_runtime_worker_does_not_spend_vm_time() {
         let (_commands, mut receiver) = watch::channel(ChunkCommand::Resume);
         let mut runner = VmRunner {
             command: &mut receiver,
-            remaining: Duration::from_millis(250),
+            remaining: Some(Duration::from_millis(250)),
             compute: None,
+            permit: None,
         };
         let mut verification = Box::pin(runner.run_vm(|_| Ok(success())));
         assert!(poll!(&mut verification).is_pending());
@@ -722,8 +734,9 @@ async fn scheduler_state_and_cycles_survive_joined_pauses() {
         let (_commands, mut receiver) = watch::channel(ChunkCommand::Resume);
         let mut runner = VmRunner {
             command: &mut receiver,
-            remaining: TEST_TIMEOUT,
+            remaining: Some(TEST_TIMEOUT),
             compute: None,
+            permit: None,
         };
         let mut attempts = 0;
         let actual = runner
@@ -782,8 +795,9 @@ async fn scheduler_resume_cannot_regrant_consumed_cycles() {
             let (_commands, mut receiver) = watch::channel(ChunkCommand::Resume);
             let mut runner = VmRunner {
                 command: &mut receiver,
-                remaining: TEST_TIMEOUT,
+                remaining: Some(TEST_TIMEOUT),
                 compute: None,
+                permit: None,
             };
             let result = runner.run(scheduler, max_cycles).await;
             if max_cycles < expected.consumed_cycles {
@@ -834,8 +848,9 @@ async fn exhausted_budget_preserves_determined_failure_over_timeout() {
     //    the slice's CPU receipt simultaneously exhausted remaining budget.
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: Duration::from_nanos(1),
+        remaining: Some(Duration::from_nanos(1)),
         compute: None,
+        permit: None,
     };
     let failed = runner
         .run_vm(|_| {
@@ -850,10 +865,10 @@ async fn exhausted_budget_preserves_determined_failure_over_timeout() {
         .expect("determined failure must not be downgraded to budget timeout");
     assert_eq!(failed.exit_code, -1);
     assert_eq!(failed.consumed_cycles, 77);
-    assert_eq!(runner.remaining, Duration::ZERO);
+    assert_eq!(runner.remaining, Some(Duration::ZERO));
 
     // 2. Consensus VM error (e.g. CyclesExceeded) must also take precedence.
-    runner.remaining = Duration::from_nanos(1);
+    runner.remaining = Some(Duration::from_nanos(1));
     let err = runner
         .run_vm(|_| {
             consume_cpu(Duration::from_millis(2));
@@ -862,7 +877,7 @@ async fn exhausted_budget_preserves_determined_failure_over_timeout() {
         .await
         .expect_err("consensus VM error must not hide behind budget timeout");
     assert_eq!(err, Error::CyclesExceeded);
-    assert_eq!(runner.remaining, Duration::ZERO);
+    assert_eq!(runner.remaining, Some(Duration::ZERO));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -872,8 +887,9 @@ async fn compute_pool_runner_executes_on_dedicated_worker_and_enforces_budget() 
     let (thread_tx, thread_rx) = mpsc::channel();
     let mut runner = VmRunner {
         command: &mut receiver,
-        remaining: TEST_TIMEOUT,
+        remaining: Some(TEST_TIMEOUT),
         compute: Some(&pool),
+        permit: None,
     };
     let result = runner
         .run_vm(move |_| {
@@ -890,10 +906,10 @@ async fn compute_pool_runner_executes_on_dedicated_worker_and_enforces_budget() 
         worker_name.starts_with("TxPoolCpu-"),
         "expected dedicated ComputePool worker, got {worker_name}"
     );
-    assert!(runner.remaining < TEST_TIMEOUT);
+    assert!(runner.remaining.unwrap() < TEST_TIMEOUT);
 
     // Exhausting budget on ComputePool still cooperatively interrupts and returns Ok(None).
-    runner.remaining = Duration::from_millis(10);
+    runner.remaining = Some(Duration::from_millis(10));
     let exhausted = runner
         .run_vm(|pause| {
             while !pause.has_interrupted() {
@@ -904,5 +920,5 @@ async fn compute_pool_runner_executes_on_dedicated_worker_and_enforces_budget() 
         .await
         .unwrap();
     assert!(exhausted.is_none());
-    assert_eq!(runner.remaining, Duration::ZERO);
+    assert_eq!(runner.remaining, Some(Duration::ZERO));
 }

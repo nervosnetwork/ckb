@@ -454,13 +454,33 @@ fn ban_malformed_peer_locked(
             crate::constants::MALFORMED_TX_BAN_SECONDS,
         ))
         .ok_or(Error::Fault("ban deadline"))?;
-    let mut effects = vec![Effect::banned(hash, reject, peer, deadline)?];
     let hash_bytes = hash_key(hash);
     // An ingress failure can precede ownership. Leave a different owner's
     // relay state intact, including an already accepted witness.
-    if tx.state.owner(&hash_bytes).is_none() {
-        effects.push(Effect::relay_reject(hash_bytes));
-    }
+    let unowned = tx.state.owner(&hash_bytes).is_none();
+    let individual_effect_count = peer_hashes
+        .len()
+        .saturating_add(usize::from(unowned))
+        .saturating_add(1);
+    let individual_relay_effects =
+        individual_effect_count <= crate::constants::MAX_POOL_MUTATION_CANDIDATES + 1;
+    let mut effects = if individual_relay_effects {
+        let mut effects = Vec::with_capacity(individual_effect_count);
+        effects.push(Effect::banned(hash, reject, peer, deadline)?);
+        if unowned {
+            effects.push(Effect::relay_reject(hash_bytes));
+        }
+        effects
+    } else {
+        // When a banned peer owns more preaccepted entries than one bounded
+        // remote notice batch can carry individually, emit a single
+        // `GenerationReset` so the relayer reconciles all revoked entries
+        // without exceeding `remote_batch.effects`.
+        vec![
+            Effect::banned(hash, reject, peer, deadline)?,
+            Effect::reset(),
+        ]
+    };
     let mut edits = Vec::with_capacity(peer_hashes.len());
     for member_hash in peer_hashes {
         let entry = tx
@@ -469,7 +489,9 @@ fn ban_malformed_peer_locked(
             .filter(|entry| entry.preaccepted_peer() == Some(peer))
             .cloned()
             .ok_or(Error::Fault("peer projection"))?;
-        effects.push(Effect::relay_reject(member_hash));
+        if individual_relay_effects {
+            effects.push(Effect::relay_reject(member_hash));
+        }
         edits.push(OwnerEdit::remove(member_hash, entry));
     }
     tx.commit_edits(edits, Vec::new(), effects, effect_class)?;

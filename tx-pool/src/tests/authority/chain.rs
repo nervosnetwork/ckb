@@ -516,7 +516,12 @@ fn chain_conflicts_preserve_declared_order_and_extra_preaccepted_dependencies() 
         }
         let command = command(&store, vec![spend(5026, &spent, &[])]);
         let fork = command.fork().unwrap();
-        let facts = ChainFacts::from_blocks(&fork.detached_blocks, &fork.attached_blocks).unwrap();
+        let facts = ChainFacts::from_blocks(
+            &fork.detached_blocks,
+            &fork.attached_blocks,
+            command.snapshot(),
+        )
+        .unwrap();
         for (owner, expected_point) in owners.iter().zip(expected) {
             let detected = if owner.preaccepted() {
                 owner.find_spent_preaccepted(&facts.spent)
@@ -1902,24 +1907,36 @@ fn bounded_recovery_does_not_resurrect_an_owner_removed_after_planning() {
     let command = command(&store, vec![]);
     let removed = store.point(&hash).1.unwrap();
     let writer = Arc::clone(&store);
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&attempts);
     *store.before_commit.lock() = Some(Arc::new(move || {
-        writer.before_commit.lock().take();
-        assert!(writer.reorg_pending());
-        writer
-            .commit_reorg(|tx| {
-                tx.commit_edits(
-                    vec![OwnerEdit::remove(
-                        removed.hash_bytes(),
-                        Arc::clone(&removed),
-                    )],
-                    vec![],
-                    vec![],
-                    Class::Critical,
-                )
-            })
-            .unwrap();
+        match observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => {
+                // First pass plans and sorts without holding ReorgGate across RocksDB I/O.
+                assert!(!writer.reorg_pending());
+                writer
+                    .commit_reorg(|tx| {
+                        tx.commit_edits(
+                            vec![OwnerEdit::remove(
+                                removed.hash_bytes(),
+                                Arc::clone(&removed),
+                            )],
+                            vec![],
+                            vec![],
+                            Class::Critical,
+                        )
+                    })
+                    .unwrap();
+            }
+            _ => {
+                // Stale retry acquires ReorgGate before re-entering commit.
+                assert!(writer.reorg_pending());
+                writer.before_commit.lock().take();
+            }
+        }
     }));
     commit_recover_bounded(&store, &command).unwrap();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert!(store.point(&hash).1.is_none());
     assert!(matches!(
         store.point(&survivor).1.unwrap().phase,

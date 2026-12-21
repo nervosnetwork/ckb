@@ -254,10 +254,15 @@ impl Pool {
         cpu: ComputePermit,
         commands: &mut watch::Receiver<ChunkCommand>,
     ) -> Result<(), Error> {
+        let mut cpu = Some(cpu);
         self.maybe_refresh_calibration(PROACTIVE_REFRESH_INTERVAL)
             .await;
-        let runtime =
-            crate::verification::VerifyRuntime::new(&self.cache, commands, Some(&self.compute));
+        let runtime = crate::verification::VerifyRuntime::with_permit(
+            &self.cache,
+            commands,
+            Some(&self.compute),
+            PermitLease::new(&mut cpu, &self.cpu, self.compute.signal()),
+        );
         let verified = match snapshot {
             Some(snapshot) => {
                 jobs::verify_with_snapshot(
@@ -267,7 +272,6 @@ impl Pool {
                     &job.entry,
                     Arc::clone(&resolved),
                     &self.config,
-                    &cpu,
                     runtime,
                 )
                 .await
@@ -278,7 +282,6 @@ impl Pool {
                     &job.entry,
                     Arc::clone(&resolved),
                     &self.config,
-                    &cpu,
                     runtime,
                 )
                 .await

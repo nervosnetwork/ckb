@@ -136,6 +136,7 @@ fn prepare_and_verify_local_with(
     store: &Store,
     config: &TxPoolConfig,
     cache: &RwLock<TxVerificationCache>,
+    local_commands: &watch::Receiver<ChunkCommand>,
     transaction: &Arc<TransactionView>,
     arrival: u64,
     cpu: ComputePermit,
@@ -150,6 +151,7 @@ fn prepare_and_verify_local_with(
             &ctx.candidate,
             Arc::clone(&resolved),
             cache,
+            local_commands,
         ) {
             Some(verified) => LocalPrepared::Verified(verified, resolved),
             None => LocalPrepared::NeedsAsyncVerify(resolved, cpu),
@@ -282,6 +284,7 @@ impl Pool {
             &self.store,
             &self.config,
             &self.cache,
+            &self.local_commands,
             transaction,
             arrival,
             cpu,
@@ -381,10 +384,19 @@ impl Pool {
             let store = Arc::clone(&self.store);
             let config = Arc::clone(&self.config);
             let cache = Arc::clone(&self.cache);
+            let local_commands = self.local_commands.clone();
             let tx = Arc::clone(transaction);
             self.compute
                 .run_permitted(move || {
-                    prepare_and_verify_local_with(&store, &config, &cache, &tx, arrival, cpu)
+                    prepare_and_verify_local_with(
+                        &store,
+                        &config,
+                        &cache,
+                        &local_commands,
+                        &tx,
+                        arrival,
+                        cpu,
+                    )
                 })
                 .await
                 .map_err(capacity_rejection)?
@@ -406,7 +418,6 @@ impl Pool {
                     &ctx.candidate,
                     Arc::clone(&resolved),
                     &self.config,
-                    &cpu,
                     crate::verification::VerifyRuntime::new(
                         &self.cache,
                         &mut local_commands,

@@ -1,9 +1,9 @@
-use crate::relayer::Relayer;
+use crate::relayer::{MAX_RELAY_TXS_BYTES_PER_BATCH, MAX_RELAY_TXS_NUM_PER_BATCH, Relayer};
 use crate::types::KnownRemoteBatch;
 use crate::{Status, StatusCode};
 use ckb_logger::error;
 use ckb_network::{CKBProtocolContext, PeerIndex};
-use ckb_types::{packed, prelude::*};
+use ckb_types::{core::tx_pool::TRANSACTION_SIZE_LIMIT, packed, prelude::*};
 use itertools::Itertools;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,9 +65,45 @@ impl<'a> TransactionsProcess<'a> {
                 .with_context("duplicate transaction hashes in relay response");
         }
 
+        // Isolate individual oversized transactions and bound batch bytes so
+        // one oversized payload cannot reject valid sibling transactions in the
+        // same relay message.
+        let mut admissible = Vec::with_capacity(txs.len());
+        let mut permanently_oversized = Vec::new();
+        let mut batch_bytes = 0usize;
+        for (tx, cycles) in txs {
+            if tx.data().serialized_size_in_block() as u64 > TRANSACTION_SIZE_LIMIT {
+                // If `raw` alone exceeds the pool limit, no witness can ever
+                // make this hash admissible; mark it known to stop re-asking.
+                // Witness-only bloat skips this peer's copy without poisoning
+                // the hash for other peers.
+                if tx.data().raw().total_size() as u64 > TRANSACTION_SIZE_LIMIT {
+                    permanently_oversized.push(tx.hash());
+                }
+                continue;
+            }
+            if admissible.len() >= MAX_RELAY_TXS_NUM_PER_BATCH {
+                break;
+            }
+            let Some(next_bytes) = batch_bytes.checked_add(tx.data().total_size()) else {
+                break;
+            };
+            if next_bytes > MAX_RELAY_TXS_BYTES_PER_BATCH {
+                break;
+            }
+            batch_bytes = next_bytes;
+            admissible.push((tx, cycles));
+        }
+        if !permanently_oversized.is_empty() {
+            shared_state.mark_as_known_txs(permanently_oversized.into_iter());
+        }
+        if admissible.is_empty() {
+            return Status::ok();
+        }
+
         let mut known = KnownRemoteBatch::mark(
             Arc::clone(self.relayer.shared()),
-            txs.iter().map(|(tx, _)| tx.hash()),
+            admissible.iter().map(|(tx, _)| tx.hash()),
         );
         let tx_pool = self.relayer.shared.shared().tx_pool_controller().clone();
         let peer = self.peer;
@@ -78,7 +114,7 @@ impl<'a> TransactionsProcess<'a> {
                 return Status::ok();
             }
         };
-        let response = match tx_pool.submit_remote_txs(txs, peer) {
+        let response = match tx_pool.submit_remote_txs(admissible, peer) {
             Ok(response) => response,
             Err(error) => {
                 error!("submit remote transaction batch error {error}");

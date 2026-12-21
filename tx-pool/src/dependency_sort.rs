@@ -58,6 +58,7 @@ pub(crate) fn sort_transactions(
 /// read-before-spend precedence carried by a legacy snapshot. A cyclic input
 /// keeps its original order; callers still revalidate every transaction during
 /// replay. All fallible preparation finishes before the items are permuted.
+#[cfg(test)]
 pub(crate) fn sort_by_dependencies<T>(
     items: &mut [T],
     transaction: impl Fn(&T) -> &TransactionView,

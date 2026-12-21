@@ -1,7 +1,10 @@
 //! Owns interruptible VM work and charges execution-thread CPU time.
 
 use super::cpu_clock::CpuTime;
-use crate::{authority::service::ComputePool, util::block_offload};
+use crate::{
+    authority::service::{ComputePool, PermitLease},
+    util::block_offload,
+};
 use ckb_script::{
     ChunkCommand, RunMode, Scheduler, SchedulerRunner, VM_INTERRUPTED_MESSAGE,
     types::{DebugPrinter, Machine, TerminatedResult},
@@ -33,8 +36,9 @@ mod tests;
 
 pub(super) struct VmRunner<'a> {
     pub command: &'a mut watch::Receiver<ChunkCommand>,
-    pub remaining: Duration,
+    pub remaining: Option<Duration>,
     pub compute: Option<&'a ComputePool>,
+    pub permit: Option<PermitLease<'a>>,
 }
 
 impl<DL> SchedulerRunner<Scheduler<DL, DebugPrinter, Machine>> for VmRunner<'_>
@@ -65,34 +69,70 @@ impl VmRunner<'_> {
     ) -> Result<Option<TerminatedResult>, Error> {
         let mut desired = self.command.borrow_and_update().clone();
         loop {
-            if self.remaining.is_zero() {
+            if self.remaining == Some(Duration::ZERO) {
                 return Ok(None);
             }
-            while desired != ChunkCommand::Resume {
-                if desired == ChunkCommand::Stop {
-                    return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
+            if desired != ChunkCommand::Resume {
+                // Release held CPU capacity while parked in Suspend so local
+                // RPCs never starve behind paused background workers.
+                if let Some(lease) = &mut self.permit {
+                    lease.release();
                 }
-                desired = self
-                    .command
-                    .changed()
-                    .await
-                    .map_or(ChunkCommand::Stop, |_| {
-                        self.command.borrow_and_update().clone()
-                    });
+                while desired != ChunkCommand::Resume {
+                    if desired == ChunkCommand::Stop {
+                        return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
+                    }
+                    desired = self
+                        .command
+                        .changed()
+                        .await
+                        .map_or(ChunkCommand::Stop, |_| {
+                            self.command.borrow_and_update().clone()
+                        });
+                }
+            }
+            if let Some(lease) = &mut self.permit
+                && !lease.is_held()
+            {
+                let mut recheck = false;
+                tokio::select! {
+                    biased;
+                    changed = self.command.changed() => {
+                        desired = changed.map_or(ChunkCommand::Stop, |_| {
+                            self.command.borrow_and_update().clone()
+                        });
+                        recheck = desired != ChunkCommand::Resume;
+                    }
+                    acquired = lease.acquire() => {
+                        if acquired.is_err() {
+                            return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
+                        }
+                        if *self.command.borrow() != ChunkCommand::Resume {
+                            desired = self.command.borrow_and_update().clone();
+                            recheck = desired != ChunkCommand::Resume;
+                        }
+                    }
+                }
+                if recheck {
+                    continue;
+                }
             }
 
             let (returned, result, elapsed) = self.run_slice(execute, &mut desired).await?;
             execute = returned;
-            let elapsed = match elapsed {
-                Ok(elapsed) => elapsed,
-                Err(error) => {
-                    // This runner cannot safely grant another group or resume
-                    // after losing its CPU receipt, even if failure is final.
-                    self.remaining = Duration::ZERO;
-                    return unmeasured_result(result, error).map(Some);
-                }
-            };
-            self.remaining = self.remaining.saturating_sub(elapsed);
+            if let Some(remaining) = &mut self.remaining {
+                let elapsed = match elapsed {
+                    Ok(elapsed) => elapsed,
+                    Err(error) => {
+                        // This runner cannot safely grant another group or resume
+                        // after losing its CPU receipt, even if failure is final.
+                        *remaining = Duration::ZERO;
+                        return unmeasured_result(result, error).map(Some);
+                    }
+                };
+                *remaining = remaining.saturating_sub(elapsed);
+            }
+            let exhausted = self.remaining == Some(Duration::ZERO);
             match result {
                 // Determined consensus failures must always reach canonical
                 // attribution (and rejection/peer-ban handling), even when
@@ -100,13 +140,13 @@ impl VmRunner<'_> {
                 Ok(result) if result.exit_code != 0 => return Ok(Some(result)),
                 Err(error) if error != Error::Pause => return Err(error),
                 Ok(result) => {
-                    if self.remaining.is_zero() {
+                    if exhausted {
                         return Ok(None);
                     }
                     return Ok(Some(result));
                 }
                 Err(_) => {
-                    if self.remaining.is_zero() {
+                    if exhausted {
                         return Ok(None);
                     }
                 }
@@ -135,11 +175,16 @@ impl VmRunner<'_> {
                     if child_pause.has_interrupted() {
                         return Ok((execute, Err(Error::Pause), Ok(Duration::ZERO)));
                     }
-                    let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
-                    let _ = started.send(monitor);
-                    let result = execute(child_pause);
-                    let elapsed = clock.elapsed();
-                    Ok((execute, result, elapsed))
+                    if limit.is_some() {
+                        let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
+                        let _ = started.send(monitor);
+                        let result = execute(child_pause);
+                        let elapsed = clock.elapsed();
+                        Ok((execute, result, elapsed))
+                    } else {
+                        let result = execute(child_pause);
+                        Ok((execute, result, Ok(Duration::ZERO)))
+                    }
                 }));
                 let _ = done_tx.send(outcome);
             });
@@ -151,10 +196,15 @@ impl VmRunner<'_> {
         } else {
             SliceHandle::Tokio(tokio::spawn(async move {
                 let measured = block_offload(|| {
-                    let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
-                    let _ = started.send(monitor);
-                    let result = execute(child_pause);
-                    Ok((result, clock.elapsed()))
+                    if limit.is_some() {
+                        let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
+                        let _ = started.send(monitor);
+                        let result = execute(child_pause);
+                        Ok((result, clock.elapsed()))
+                    } else {
+                        let result = execute(child_pause);
+                        Ok((result, Ok(Duration::ZERO)))
+                    }
                 });
                 measured.map(|(result, elapsed)| (execute, result, elapsed))
             }))
@@ -163,9 +213,11 @@ impl VmRunner<'_> {
         // Off-CPU waiting may postpone checks, but cannot itself request Pause.
         // This future survives command changes and completes at most once.
         let monitor = async move {
-            match start.await {
-                Ok(monitor) => wait_for_cpu_budget(limit, || monitor.observed()).await,
-                Err(_) => std::future::pending().await,
+            match (limit, start.await) {
+                (Some(limit), Ok(monitor)) => {
+                    wait_for_cpu_budget(limit, || monitor.observed()).await
+                }
+                _ => std::future::pending().await,
             }
         };
         child.join(self.command, desired, monitor).await?

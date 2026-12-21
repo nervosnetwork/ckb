@@ -409,6 +409,7 @@ impl Outbox {
             .ok_or_else(arithmetic)?
             .max(admission)
             .max(parents);
+        let trusted_bytes = admission.max(parents);
         let remote = Charge {
             items: crate::constants::EFFECT_JOURNAL_REMOTE_MAX_BATCHES,
             bytes: remote_bytes,
@@ -416,7 +417,7 @@ impl Outbox {
         let ordinary = remote
             .add(Charge {
                 items: crate::constants::EFFECT_TRUSTED_HEADROOM_BATCHES,
-                bytes: admission,
+                bytes: trusted_bytes,
             })
             .ok_or_else(arithmetic)?;
         let total = ordinary
@@ -437,7 +438,7 @@ impl Outbox {
             },
             trusted_batch: BatchLimit {
                 effects,
-                bytes: admission,
+                bytes: trusted_bytes,
             },
             critical_batch: BatchLimit {
                 effects: all_effects,

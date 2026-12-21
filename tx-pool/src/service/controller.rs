@@ -588,7 +588,9 @@ impl TxPoolController {
             }
             Err((PushErrorKind::WorkerSpawnFailed, job)) => {
                 drop(job);
-                Err(Error::Full("compute worker unavailable".into()).into())
+                Ok(Err(crate::error::Reject::Full(
+                    "compute worker unavailable".into(),
+                )))
             }
         }
     }

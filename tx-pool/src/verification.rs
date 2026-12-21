@@ -8,10 +8,17 @@ mod execution;
 #[path = "tests/verification/mod.rs"]
 mod tests;
 
-use crate::{authority::service::ComputePool, error::Reject, util::block_offload_future};
+use crate::{
+    authority::service::{ComputePool, PermitLease, current_worker_pause},
+    error::Reject,
+    util::block_offload_future,
+};
 use ckb_chain_spec::consensus::{Consensus, TYPE_ID_CODE_HASH};
 use ckb_dao::DaoCalculator;
-use ckb_script::ChunkCommand;
+use ckb_script::{
+    ChunkCommand, RunMode, Scheduler, SchedulerRunner,
+    types::{DebugPrinter, Machine, TerminatedResult},
+};
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 use ckb_store::data_loader_wrapper::AsDataLoader;
@@ -31,6 +38,8 @@ use ckb_verification::{
     TxVerifyEnv,
     cache::{ScriptVerificationOutcome, TxVerificationCache},
 };
+use ckb_vm::machine::Pause;
+use futures_util::FutureExt;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::{RwLock, watch};
 
@@ -122,17 +131,50 @@ pub(crate) fn non_contextual_verify(
     Ok(())
 }
 
+struct SyncPauseRunner {
+    pause: Pause,
+}
+
+impl<DL> SchedulerRunner<Scheduler<DL, DebugPrinter, Machine>> for SyncPauseRunner
+where
+    DL: CellDataProvider + HeaderProvider + ExtensionProvider + Send + Sync + Clone + 'static,
+{
+    async fn run(
+        &mut self,
+        mut scheduler: Scheduler<DL, DebugPrinter, Machine>,
+        max_cycles: Cycle,
+    ) -> Result<Option<TerminatedResult>, ckb_vm::Error> {
+        let remaining = max_cycles
+            .checked_sub(scheduler.consumed_cycles())
+            .ok_or(ckb_vm::Error::CyclesExceeded)?;
+        match scheduler.run(RunMode::Pause(self.pause.clone(), remaining)) {
+            Ok(result) => Ok(Some(result)),
+            Err(ckb_vm::Error::Pause) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Synchronous fast path for uncapped local transaction verification when the
-/// sharded proof cache read lock is immediately available (100% of production
-/// calls). Returns `None` only if the outer `RwLock<TxVerificationCache>` is
-/// write-locked so the caller can fall back to the async path.
+/// sharded proof cache read lock is immediately available and local
+/// verification is running. Returns `None` if the cache lock is contended or
+/// `VerificationControl` interrupts execution via the worker's reusable
+/// [`Pause`] token, allowing the caller to fall back cleanly to async `VmRunner`.
 pub(crate) fn try_verify_rtx_sync(
     snapshot: &Arc<Snapshot>,
     rtx: &Arc<ResolvedTransaction>,
     tx_env: Arc<TxVerifyEnv>,
     cache: &RwLock<TxVerificationCache>,
+    local_commands: &watch::Receiver<ChunkCommand>,
     max_cycles: Cycle,
 ) -> Option<Result<(ScriptVerificationOutcome, u64), Reject>> {
+    // Dekker barrier against `VerificationControl::{set_paused, stop}`: clear
+    // this worker's reusable Pause token BEFORE observing `local_commands`.
+    let mut pause = current_worker_pause().unwrap_or_default();
+    pause.free();
+    if *local_commands.borrow() != ChunkCommand::Resume {
+        return None;
+    }
     let guard = cache.try_read().ok()?;
     let consensus = snapshot.cloned_consensus();
     let verifier = ContextualTransactionVerifier::new(
@@ -150,8 +192,14 @@ pub(crate) fn try_verify_rtx_sync(
     {
         return Some(Err(Reject::Verification(err)));
     }
-    let outcome = match verifier.verify_scripts(max_cycles, cache_entry) {
-        Ok(outcome) => outcome,
+    let prepared = match verifier.prepare_for_runner(max_cycles, cache_entry) {
+        Ok(prepared) => prepared,
+        Err(err) => return Some(Err(Reject::Verification(err))),
+    };
+    let mut runner = SyncPauseRunner { pause };
+    let outcome = match prepared.verify_with_runner(&mut runner).now_or_never()? {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return None,
         Err(err) => return Some(Err(Reject::Verification(err))),
     };
     if let Some(proof) = outcome.executed_proof()
@@ -174,6 +222,7 @@ pub(crate) struct VerifyRuntime<'a> {
     pub(crate) cache: &'a RwLock<TxVerificationCache>,
     pub(crate) command_rx: &'a mut watch::Receiver<ChunkCommand>,
     pub(crate) compute: Option<&'a ComputePool>,
+    pub(crate) permit: Option<PermitLease<'a>>,
     #[cfg(any(test, feature = "internal"))]
     pub(crate) before_prepare: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -188,6 +237,23 @@ impl<'a> VerifyRuntime<'a> {
             cache,
             command_rx,
             compute,
+            permit: None,
+            #[cfg(any(test, feature = "internal"))]
+            before_prepare: None,
+        }
+    }
+
+    pub(crate) fn with_permit(
+        cache: &'a RwLock<TxVerificationCache>,
+        command_rx: &'a mut watch::Receiver<ChunkCommand>,
+        compute: Option<&'a ComputePool>,
+        permit: PermitLease<'a>,
+    ) -> Self {
+        Self {
+            cache,
+            command_rx,
+            compute,
+            permit: Some(permit),
             #[cfg(any(test, feature = "internal"))]
             before_prepare: None,
         }
@@ -269,16 +335,26 @@ where
         .map_err(Reject::Verification)
 }
 
-fn finish_budgeted_run(
+fn finish_verified_run(
     outcome: Option<ScriptVerificationOutcome>,
     timestamp: u64,
-    budget: Duration,
-    remaining: Duration,
+    cpu_time: Option<Duration>,
+    remaining: Option<Duration>,
 ) -> Result<(ScriptVerificationOutcome, u64, Duration), Reject> {
-    let spent = budget.saturating_sub(remaining);
-    crate::metrics::record_verify_cpu_budget_ratio(spent, budget);
-    let outcome = outcome.ok_or(Reject::ExcessiveVerifyTime)?;
-    Ok((outcome, timestamp, spent))
+    match cpu_time {
+        Some(budget) => {
+            let spent = budget.saturating_sub(remaining.unwrap_or(Duration::ZERO));
+            crate::metrics::record_verify_cpu_budget_ratio(spent, budget);
+            let outcome = outcome.ok_or(Reject::ExcessiveVerifyTime)?;
+            Ok((outcome, timestamp, spent))
+        }
+        None => {
+            let outcome = outcome.ok_or_else(|| {
+                Reject::Verification(ckb_script::ScriptError::Interrupts.unknown_source().into())
+            })?;
+            Ok((outcome, timestamp, Duration::ZERO))
+        }
+    }
 }
 
 pub(crate) async fn verify_rtx_with_loader<DL>(
@@ -305,6 +381,7 @@ where
         cache,
         command_rx,
         compute,
+        permit,
         #[cfg(any(test, feature = "internal"))]
         before_prepare,
     } = runtime;
@@ -319,74 +396,49 @@ where
         Err(_) => cache.read().await.lookup(verifier.cache_key()),
     };
     let timestamp = ckb_systemtime::unix_time_as_millis();
-    match cpu_time {
-        None => {
-            let run = move || {
-                run_dao_preflight(
-                    rtx,
-                    consensus,
-                    data_loader,
-                    #[cfg(any(test, feature = "internal"))]
-                    before_prepare,
-                )?;
-                verifier
-                    .verify_scripts(max_cycles, cache_entry)
-                    .map_err(Reject::Verification)
+    let prepare = move || {
+        run_dao_preflight(
+            rtx,
+            consensus,
+            data_loader,
+            #[cfg(any(test, feature = "internal"))]
+            before_prepare,
+        )?;
+        verifier
+            .prepare_for_runner(max_cycles, cache_entry)
+            .map_err(Reject::Verification)
+    };
+    if let Some(compute) = compute {
+        let prepared = compute
+            .run_permitted(prepare)
+            .await
+            .map_err(map_compute_dispatch_error)??;
+        let mut runner = execution::VmRunner {
+            command: command_rx,
+            remaining: cpu_time,
+            compute: Some(compute),
+            permit,
+        };
+        let outcome = prepared
+            .verify_with_runner(&mut runner)
+            .await
+            .map_err(Reject::Verification)?;
+        finish_verified_run(outcome, timestamp, cpu_time, runner.remaining)
+    } else {
+        block_offload_future(async move {
+            let prepared = prepare()?;
+            let mut runner = execution::VmRunner {
+                command: command_rx,
+                remaining: cpu_time,
+                compute: None,
+                permit,
             };
-            let outcome = if let Some(compute) = compute {
-                compute
-                    .run_permitted(run)
-                    .await
-                    .map_err(map_compute_dispatch_error)??
-            } else {
-                block_offload_future(async move { run() }).await?
-            };
-            Ok((outcome, timestamp, Duration::ZERO))
-        }
-        Some(budget) => {
-            let prepare = move || {
-                run_dao_preflight(
-                    rtx,
-                    consensus,
-                    data_loader,
-                    #[cfg(any(test, feature = "internal"))]
-                    before_prepare,
-                )?;
-                verifier
-                    .prepare_for_runner(max_cycles, cache_entry)
-                    .map_err(Reject::Verification)
-            };
-            if let Some(compute) = compute {
-                let prepared = compute
-                    .run_permitted(prepare)
-                    .await
-                    .map_err(map_compute_dispatch_error)??;
-                let mut runner = execution::VmRunner {
-                    command: command_rx,
-                    remaining: budget,
-                    compute: Some(compute),
-                };
-                let outcome = prepared
-                    .verify_with_runner(&mut runner)
-                    .await
-                    .map_err(Reject::Verification)?;
-                finish_budgeted_run(outcome, timestamp, budget, runner.remaining)
-            } else {
-                block_offload_future(async move {
-                    let prepared = prepare()?;
-                    let mut runner = execution::VmRunner {
-                        command: command_rx,
-                        remaining: budget,
-                        compute: None,
-                    };
-                    let outcome = prepared
-                        .verify_with_runner(&mut runner)
-                        .await
-                        .map_err(Reject::Verification)?;
-                    finish_budgeted_run(outcome, timestamp, budget, runner.remaining)
-                })
+            let outcome = prepared
+                .verify_with_runner(&mut runner)
                 .await
-            }
-        }
+                .map_err(Reject::Verification)?;
+            finish_verified_run(outcome, timestamp, cpu_time, runner.remaining)
+        })
+        .await
     }
 }

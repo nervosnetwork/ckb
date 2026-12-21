@@ -220,7 +220,7 @@ pub(in crate::authority) fn commit_recover_bounded(
     // detached transactions which survived compaction participate in recovery.
     let mut replaced = attached;
     replaced.extend(compacted_detached.iter().map(|tx| hash_key(tx.hash_ref())));
-    let mut priority = Some(store.enter_reorg_priority());
+    let mut priority = None;
     loop {
         let (version, mut candidates) = {
             let state = store.open_state_read()?;
@@ -239,7 +239,11 @@ pub(in crate::authority) fn commit_recover_bounded(
             commit_recovery_candidates(store, tx, version, candidates, snapshot, &attached_views)
         });
         match result {
-            Err(Error::Stale) => continue,
+            Err(Error::Stale) => {
+                if priority.is_none() {
+                    priority = Some(store.enter_reorg_priority());
+                }
+            }
             result => return result.map(|(_, batch)| batch),
         }
     }

@@ -44,11 +44,11 @@ use ckb_types::{
 use ckb_util::parking_lot::Mutex;
 use ckb_verification::cache::TxVerificationCache;
 pub(in crate::authority) use compute::CapacitySignal;
-pub(crate) use compute::{ComputePool, LocalStep, LocalTask, PushErrorKind};
+pub(crate) use compute::{ComputePool, LocalStep, LocalTask, PushErrorKind, current_worker_pause};
 #[cfg(feature = "internal")]
 use std::collections::BTreeSet;
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 pub(crate) use submission::LocalFastOutcome;
@@ -117,6 +117,7 @@ struct VerificationControlInner {
     flags: Mutex<PauseFlags>,
     background: watch::Sender<ChunkCommand>,
     local: watch::Sender<ChunkCommand>,
+    local_pauses: OnceLock<Arc<[ckb_vm::machine::Pause]>>,
 }
 
 /// Scoped pause control separating background queue workers from local RPC
@@ -145,10 +146,26 @@ impl VerificationControl {
                 flags: Mutex::new(initial),
                 background,
                 local,
+                local_pauses: OnceLock::new(),
             })),
             bg_rx,
             local_rx,
         )
+    }
+
+    fn attach_local_pauses(&self, pauses: Arc<[ckb_vm::machine::Pause]>) {
+        let _ = self.0.local_pauses.set(pauses);
+        if *self.0.local.borrow() != ChunkCommand::Resume {
+            self.interrupt_local_pauses();
+        }
+    }
+
+    fn interrupt_local_pauses(&self) {
+        if let Some(pauses) = self.0.local_pauses.get() {
+            for pause in pauses.iter() {
+                pause.interrupt();
+            }
+        }
     }
 
     pub(crate) fn set_paused(
@@ -169,15 +186,22 @@ impl VerificationControl {
             PauseScope::Background => flags.block_background = paused,
             PauseScope::BlockScripts => flags.block_script = paused,
         }
+        let local_next = flags.local();
         for (sender, next) in [
             (&self.0.background, flags.background()),
-            (&self.0.local, flags.local()),
+            (&self.0.local, local_next.clone()),
         ] {
             sender.send_if_modified(|current| {
                 let changed = *current != next;
                 *current = next;
                 changed
             });
+        }
+        // Interrupt synchronous local compute workers AFTER publishing `local`
+        // so every worker's Dekker check (`pause.free()` then `local.borrow()`)
+        // is guaranteed to observe either the interrupt or the non-Resume state.
+        if local_next != ChunkCommand::Resume {
+            self.interrupt_local_pauses();
         }
         Ok(())
     }
@@ -197,6 +221,7 @@ impl VerificationControl {
         flags.stopped = true;
         self.0.background.send_replace(ChunkCommand::Stop);
         self.0.local.send_replace(ChunkCommand::Stop);
+        self.interrupt_local_pauses();
     }
 
     #[cfg(feature = "internal")]
@@ -234,6 +259,49 @@ impl Drop for ComputePermit {
         if let Some(signal) = self.signal.take() {
             signal.notify();
         }
+    }
+}
+
+/// Borrows a background worker's optional [`ComputePermit`] across `VmRunner`
+/// slices so `ChunkCommand::Suspend` releases `self.cpu` back to local RPCs
+/// and re-acquires it before resuming VM execution.
+pub(crate) struct PermitLease<'a> {
+    permit: &'a mut Option<ComputePermit>,
+    semaphore: &'a Arc<Semaphore>,
+    signal: compute::CapacitySignal,
+}
+
+impl<'a> PermitLease<'a> {
+    pub(super) fn new(
+        permit: &'a mut Option<ComputePermit>,
+        semaphore: &'a Arc<Semaphore>,
+        signal: compute::CapacitySignal,
+    ) -> Self {
+        Self {
+            permit,
+            semaphore,
+            signal,
+        }
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.permit.is_some()
+    }
+
+    pub(crate) fn release(&mut self) {
+        drop(self.permit.take());
+    }
+
+    pub(crate) async fn acquire(&mut self) -> Result<(), ()> {
+        if self.permit.is_some() {
+            return Ok(());
+        }
+        let permit = Arc::clone(self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ())?;
+        *self.permit = Some(ComputePermit::new(permit, self.signal.clone()));
+        Ok(())
     }
 }
 
@@ -336,6 +404,7 @@ impl Pool {
             )
         });
         let compute = compute::ComputePool::new(plan.total_compute);
+        verification.attach_local_pauses(compute.worker_pauses());
         store.budget.attach_capacity_signal(compute.signal());
         Ok((
             Arc::new(Self {
@@ -507,18 +576,29 @@ impl Pool {
     }
 
     async fn compute_local(&self) -> Result<ComputePermit, Error> {
-        if let Some(headroom) = &self.local_headroom_cpu
-            && self.channel_ready(&self.local_commands).is_ok()
-            && let Ok(permit) = Arc::clone(headroom).try_acquire_owned()
-        {
-            let permit = ComputePermit::new(permit, self.compute.signal());
+        let Some(headroom) = &self.local_headroom_cpu else {
+            return self.compute_with(&self.local_commands).await;
+        };
+        loop {
+            let cpu = tokio::select! {
+                permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,
+                permit = Arc::clone(headroom).acquire_owned() => permit.map_err(|_| Error::Closed)?,
+                _ = self.stopped.cancelled() => return Err(Error::Closed),
+            };
+            let cpu = ComputePermit::new(cpu, self.compute.signal());
             match self.channel_ready(&self.local_commands) {
-                Ok(()) => return Ok(permit),
-                Err(Error::Full(_)) => drop(permit),
+                Ok(()) => return Ok(cpu),
+                Err(Error::Full(_)) => drop(cpu),
                 Err(error) => return Err(error),
             }
+            let mut commands = self.local_commands.clone();
+            tokio::select! {
+                ready = commands.wait_for(|command| *command != ChunkCommand::Suspend) => {
+                    ready.map_err(|_| Error::Closed)?;
+                },
+                _ = self.stopped.cancelled() => return Err(Error::Closed),
+            }
         }
-        self.compute_with(&self.local_commands).await
     }
 
     /// Non-blocking compute/memory acquisition for read-only `test_accept`
@@ -632,17 +712,19 @@ impl Pool {
 
     async fn reconcile(&self, command: &ChainReorgArgs) -> Result<(), Error> {
         let (batch, recovered) = self
-            .commit_attempt(
-                || match chain::commit_reconcile(&self.store, command, &self.config) {
-                    Err(Error::Full(FullReason::NoticeOutbox)) => {
-                        Err(Error::Full(FullReason::NoticeOutbox))
+            .commit_attempt(|| {
+                block_offload(|| {
+                    match chain::commit_reconcile(&self.store, command, &self.config) {
+                        Err(Error::Full(FullReason::NoticeOutbox)) => {
+                            Err(Error::Full(FullReason::NoticeOutbox))
+                        }
+                        Err(Error::Full(_)) => {
+                            chain::commit_recover_bounded(&self.store, command).map(|b| (b, true))
+                        }
+                        result => result.map(|b| (b, false)),
                     }
-                    Err(Error::Full(_)) => {
-                        chain::commit_recover_bounded(&self.store, command).map(|b| (b, true))
-                    }
-                    result => result.map(|b| (b, false)),
-                },
-            )
+                })
+            })
             .await?;
         if recovered {
             ckb_logger::warn!(

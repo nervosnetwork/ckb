@@ -1,9 +1,10 @@
 //! Queue selection gives one worker its exact owner and active reservation
 //! through admission/discard. Selection does not rewrite the immutable owner.
+#[cfg(test)]
+use super::service::ComputePermit;
 use super::{
     budget::ActivePermit,
     model::{Entry, Error, Premises, Resolved, Source, Status, VerifiedScripts, status},
-    service::ComputePermit,
     store::Store,
 };
 use crate::{
@@ -13,7 +14,6 @@ use crate::{
     },
 };
 use ckb_app_config::TxPoolConfig;
-#[cfg(test)]
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
 #[cfg(any(test, feature = "internal"))]
@@ -21,9 +21,7 @@ use ckb_types::core::TransactionView;
 use ckb_types::packed::OutPoint;
 use ckb_verification::{TxVerifyEnv, cache::TxVerificationCache};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use tokio::sync::RwLock;
-#[cfg(test)]
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 
 mod resolution;
 pub(super) use resolution::{prefetch_points, resolve, resolve_for_view, resolve_prefetched};
@@ -147,14 +145,15 @@ pub(super) fn environment(status: Status, snapshot: &Snapshot) -> TxVerifyEnv {
 
 /// Synchronous local verification executed inside the caller's existing
 /// compute or offloaded blocking frame, avoiding a second runtime offload and
-/// redundant `snapshot_checked` read lock. Returns `None` only if the outer
-/// cache `RwLock` is write-locked.
+/// redundant `snapshot_checked` read lock. Returns `None` if the outer cache
+/// `RwLock` is write-locked or local verification is suspended/stopped.
 pub(super) fn try_verify_local_sync(
     #[cfg(any(test, feature = "internal"))] store: &Store,
     snapshot: &Arc<Snapshot>,
     entry: &Entry,
     resolved: Arc<Resolved>,
     cache: &RwLock<TxVerificationCache>,
+    local_commands: &watch::Receiver<ChunkCommand>,
 ) -> Option<Result<Verified, Error>> {
     #[cfg(any(test, feature = "internal"))]
     store.run_verify_observer(entry.transaction.hash_ref());
@@ -165,6 +164,7 @@ pub(super) fn try_verify_local_sync(
         &resolved.transaction,
         environment,
         cache,
+        local_commands,
         max_cycles,
     )?;
     Some(match result {
@@ -189,14 +189,13 @@ pub(super) async fn verify(
     cache: &RwLock<TxVerificationCache>,
     commands: &mut watch::Receiver<ChunkCommand>,
     // Retain admitted CPU capacity through canonical verification and its VM child.
-    compute: &ComputePermit,
+    _compute: &ComputePermit,
 ) -> Result<Verified, Error> {
     verify_with_compute(
         store,
         entry,
         resolved,
         config,
-        compute,
         VerifyRuntime::new(cache, commands, None),
     )
     .await
@@ -207,8 +206,6 @@ pub(super) async fn verify_with_compute(
     entry: &Entry,
     resolved: Arc<Resolved>,
     config: &TxPoolConfig,
-    // Retain admitted CPU capacity through canonical verification and its VM child.
-    compute: &ComputePermit,
     runtime: VerifyRuntime<'_>,
 ) -> Result<Verified, Error> {
     let snapshot = store.snapshot_checked(resolved.view, &resolved.premises)?;
@@ -219,7 +216,6 @@ pub(super) async fn verify_with_compute(
         entry,
         resolved,
         config,
-        compute,
         runtime,
     )
     .await
@@ -231,7 +227,6 @@ pub(super) async fn verify_with_snapshot(
     entry: &Entry,
     resolved: Arc<Resolved>,
     config: &TxPoolConfig,
-    _compute: &ComputePermit,
     runtime: VerifyRuntime<'_>,
 ) -> Result<Verified, Error> {
     let cache = runtime.cache;

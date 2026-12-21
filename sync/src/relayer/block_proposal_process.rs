@@ -2,7 +2,11 @@ use crate::relayer::{MAX_RELAY_TXS_BYTES_PER_BATCH, Relayer};
 use crate::{Status, StatusCode};
 use ckb_logger::warn_target;
 use ckb_network::PeerIndex;
-use ckb_types::{core, packed, prelude::*};
+use ckb_types::{
+    core::{self, tx_pool::TRANSACTION_SIZE_LIMIT},
+    packed,
+    prelude::*,
+};
 
 pub struct BlockProposalProcess<'a> {
     message: packed::BlockProposalReader<'a>,
@@ -63,19 +67,43 @@ impl<'a> BlockProposalProcess<'a> {
 
         // A network response consumes only its own request, exactly once.
         // Only a committed acceptance can mark the body known.
+        // Isolate per-transaction `TRANSACTION_SIZE_LIMIT` violations so one
+        // oversized proposal cannot poison valid sibling proposals in the same
+        // network batch.
+        let mut asked_any = false;
         let asked_txs: Vec<core::TransactionView> = self
             .message
             .transactions()
             .iter()
             .map(|tx| tx.to_entity().into_view())
             .filter(|tx| {
-                !sync_state.already_known_tx(&tx.hash())
-                    && sync_state.take_proposal_response(&tx.proposal_short_id(), self.peer)
+                if sync_state.already_known_tx(&tx.hash())
+                    || !sync_state.take_proposal_response(&tx.proposal_short_id(), self.peer)
+                {
+                    return false;
+                }
+                asked_any = true;
+                let tx_size = tx.data().serialized_size_in_block() as u64;
+                if tx_size > TRANSACTION_SIZE_LIMIT {
+                    warn_target!(
+                        crate::LOG_TARGET_RELAY,
+                        "BlockProposal skipping oversized transaction {:x}: {} > {}",
+                        tx.hash(),
+                        tx_size,
+                        TRANSACTION_SIZE_LIMIT,
+                    );
+                    return false;
+                }
+                true
             })
             .collect();
 
         if asked_txs.is_empty() {
-            return Status::ignored();
+            return if asked_any {
+                Status::ok()
+            } else {
+                Status::ignored()
+            };
         }
 
         let tx_pool = self.relayer.shared.shared().tx_pool_controller();

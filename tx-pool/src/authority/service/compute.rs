@@ -4,7 +4,9 @@
 
 use super::Error;
 use ckb_util::parking_lot::{Condvar, Mutex, MutexGuard};
+use ckb_vm::machine::Pause;
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     panic::AssertUnwindSafe,
     sync::{
@@ -13,6 +15,19 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+thread_local! {
+    /// Per-worker reusable VM pause token installed on each `ComputePool` OS
+    /// thread so synchronous local script verification can be cooperatively
+    /// interrupted by `VerificationControl` without any heap allocation or lock.
+    static WORKER_PAUSE: RefCell<Option<Pause>> = const { RefCell::new(None) };
+}
+
+/// Return the reusable VM [`Pause`] token belonging to the current `ComputePool`
+/// OS worker thread, if executing on one.
+pub(crate) fn current_worker_pause() -> Option<Pause> {
+    WORKER_PAUSE.with(|slot| slot.borrow().clone())
+}
 
 /// Brief single-worker adaptive spin before sleeping in the kernel after a
 /// local RPC task finishes. Cuts cross-thread wake latency on serial RPC
@@ -83,6 +98,7 @@ impl Queue {
 
 struct Shared {
     max_threads: usize,
+    worker_pauses: Arc<[Pause]>,
     has_worker: AtomicBool,
     closed_flag: AtomicBool,
     local_queued: AtomicUsize,
@@ -136,9 +152,12 @@ pub(crate) struct ComputePool {
 
 impl ComputePool {
     pub(crate) fn new(max_threads: usize) -> Self {
+        let max_threads = max_threads.max(1);
+        let worker_pauses: Arc<[Pause]> = (0..max_threads).map(|_| Pause::new()).collect();
         Self {
             shared: Arc::new(Shared {
-                max_threads: max_threads.max(1),
+                max_threads,
+                worker_pauses,
                 has_worker: AtomicBool::new(false),
                 closed_flag: AtomicBool::new(false),
                 local_queued: AtomicUsize::new(0),
@@ -164,6 +183,10 @@ impl ComputePool {
             #[cfg(test)]
             spawn_hook: Mutex::new(None),
         }
+    }
+
+    pub(super) fn worker_pauses(&self) -> Arc<[Pause]> {
+        Arc::clone(&self.shared.worker_pauses)
     }
 
     pub(super) fn signal(&self) -> CapacitySignal {
@@ -197,9 +220,15 @@ impl ComputePool {
             }
         }
         let shared = Arc::clone(&self.shared);
+        let pause = id
+            .saturating_sub(1)
+            .checked_rem(self.shared.max_threads)
+            .and_then(|slot| self.shared.worker_pauses.get(slot))
+            .cloned()
+            .unwrap_or_default();
         std::thread::Builder::new()
             .name(format!("TxPoolCpu-{id}"))
-            .spawn(move || worker_loop(shared))
+            .spawn(move || worker_loop(shared, pause))
     }
 
     fn spawn_extra_worker(&self, id: usize) {
@@ -438,7 +467,17 @@ fn spin_briefly_for_local<'a>(
     q
 }
 
-fn worker_loop(shared: Arc<Shared>) {
+struct WorkerPauseGuard;
+
+impl Drop for WorkerPauseGuard {
+    fn drop(&mut self) {
+        WORKER_PAUSE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn worker_loop(shared: Arc<Shared>, pause: Pause) {
+    WORKER_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+    let _pause_guard = WorkerPauseGuard;
     let mut q = shared.queue.lock();
     let mut should_spin = false;
     loop {

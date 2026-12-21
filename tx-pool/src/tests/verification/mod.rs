@@ -199,8 +199,9 @@ async fn local_and_budgeted_verification_preserve_vm_versions_cycles_and_errors(
             .await;
             let mut runner = execution::VmRunner {
                 command: &mut commands,
-                remaining: Duration::from_secs(2),
+                remaining: Some(Duration::from_secs(2)),
                 compute: None,
+                permit: None,
             };
             let actual = verifier.verify_with_runner(u64::MAX, &mut runner).await;
             match expected {
@@ -252,8 +253,9 @@ async fn real_spawned_vm_cannot_outlive_its_budget() {
     let (_commands, mut commands) = watch::channel(ChunkCommand::Resume);
     let mut runner = execution::VmRunner {
         command: &mut commands,
-        remaining: Duration::from_millis(20),
+        remaining: Some(Duration::from_millis(20)),
         compute: None,
+        permit: None,
     };
     let result = tokio::time::timeout(
         Duration::from_secs(3),
@@ -262,7 +264,7 @@ async fn real_spawned_vm_cannot_outlive_its_budget() {
     .await
     .unwrap();
     assert!(result.unwrap().is_none());
-    assert_eq!(runner.remaining, Duration::ZERO);
+    assert_eq!(runner.remaining, Some(Duration::ZERO));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -285,8 +287,9 @@ async fn type_id_and_cached_proofs_skip_vm_budget_without_skipping_validation() 
     let (_commands, mut commands) = watch::channel(ChunkCommand::Stop);
     let mut runner = execution::VmRunner {
         command: &mut commands,
-        remaining: Duration::ZERO,
+        remaining: Some(Duration::ZERO),
         compute: None,
+        permit: None,
     };
     let type_id = verifier(transaction(type_id, &[]));
     assert_eq!(
@@ -568,13 +571,7 @@ async fn single_worker_script_preparation_keeps_tokio_control_task_runnable() {
                 env,
                 u64::MAX,
                 Some(Duration::from_secs(2)),
-                VerifyRuntime {
-                    cache: &cache,
-                    command_rx: &mut commands,
-                    compute: Some(&compute),
-                    #[cfg(any(test, feature = "internal"))]
-                    before_prepare: None,
-                },
+                VerifyRuntime::new(&cache, &mut commands, Some(&compute)),
             )
             .await
         })
@@ -642,8 +639,9 @@ async fn prepared_script_verification_binds_cache_key_and_max_cycles_across_cach
     let (_resume_tx, mut resume_rx) = watch::channel(ChunkCommand::Resume);
     let mut runner = execution::VmRunner {
         command: &mut resume_rx,
-        remaining: Duration::from_secs(2),
+        remaining: Some(Duration::from_secs(2)),
         compute: None,
+        permit: None,
     };
     let prepared_exact = verifier.prepare_for_runner(exact_cycles, None).unwrap();
     let executed = prepared_exact
@@ -756,13 +754,7 @@ async fn cached_hit_under_positive_budget_records_one_zero_ratio_sample_on_both_
         Arc::clone(&env),
         u64::MAX,
         Some(budget),
-        VerifyRuntime {
-            cache: &cache,
-            command_rx: &mut commands,
-            compute: Some(&compute),
-            #[cfg(any(test, feature = "internal"))]
-            before_prepare: None,
-        },
+        VerifyRuntime::new(&cache, &mut commands, Some(&compute)),
     )
     .await
     .expect("cached production path must succeed");
@@ -780,13 +772,7 @@ async fn cached_hit_under_positive_budget_records_one_zero_ratio_sample_on_both_
         env,
         u64::MAX,
         Some(budget),
-        VerifyRuntime {
-            cache: &cache,
-            command_rx: &mut commands,
-            compute: None,
-            #[cfg(any(test, feature = "internal"))]
-            before_prepare: None,
-        },
+        VerifyRuntime::new(&cache, &mut commands, None),
     )
     .await
     .expect("cached fallback path must succeed");
