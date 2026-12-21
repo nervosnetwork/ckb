@@ -363,7 +363,7 @@ capacity, shared by admission, reorg payload and persistence-read bounds.
 | Replacement history | Charged to pipeline and smaller optional-history quotas |
 | Effects | Complete batches reserved before commit, with remote limits and trusted/critical headroom |
 | Scratch/concurrency | Bounded captures and graphs, fixed workers, bounded channels/read handlers and paged maintenance/relay work |
-| Packing cache | At most one `CachedProposals`, `CachedGraph` (numeric edges/aggregates + weak owner identities) and `CachedPacked` (keyed by `(view, proposed_revision, max_ancestors, limits)`) in the template loop; invalidation releases stale entries before replacement construction |
+| Packing cache | At most one `CachedProposals` (delta-maintained via `status_changes_all_raw`), `CachedGraph` (numeric edges/aggregates + weak owner identities) and `CachedPacked` (keyed by `(view, proposed_revision, max_ancestors)` plus `PackingCompleteness`: `AllEligiblePacked` reuses across any limits >= used, `ExactLimitsOnly` reuses only on exact `built_limits`) in the template loop; invalidation releases stale entries before replacement construction |
 
 Each active permit reserves the same immutable per-job byte/edge envelope, so
 active capacity is represented by total, remote and per-peer job counts. Those
@@ -375,13 +375,13 @@ changes the transaction's source.
 Full owner captures (`capture_all` / `capture_accepted`) acquire one
 `AuthorityState` read lock (`Store::state_read()`), clone the paired chain
 `Snapshot`, lifecycle view/revision counters (`accepted_revision`,
-`accepted_removal_revision`, `proposed_revision`), the requested owner
+`accepted_detach_revision`, `proposed_revision`), the requested owner
 `Arc<Entry>` handles and two O(1) dependency flags. Empty child and descendant
-indexes certify that there are no pool parents (`has_pool_parents == false`),
+indexes certify that there are no pool parents (`no_pool_parents == true`),
 and the incrementally maintained `state.spent_deps_count` counter certifies in
 O(1) whether any accepted `cell_dep` targets a pool-spent cell
-(`has_spent_deps == (state.spent_deps_count > 0)`) without scanning `cell_deps`.
-Only when a flag is true does packing derive the corresponding edges from the
+(`no_spent_deps == (state.spent_deps_count == 0)`) without scanning `cell_deps`.
+Only when a flag is false does packing derive the corresponding edges from the
 captured bodies after releasing the lock.
 
 Capacity admission and replacement planning run directly
@@ -406,12 +406,16 @@ slots until those callers settle; the ordinary handler count also bounds request
 arriving through the controller. Reconciliation and publication do not acquire
 these compute slots.
 
-Accepted owners retain input cells and an inline script proof, but reduce cell-dep
-and dep-group cells to identity/provenance fields. Retained-byte charges include the
-proof representation. A selected Verify job keeps its full resolved owner
-charge until replacement. Detached cell backing must remain shared through the
-resolver; a final owner check cannot bound an earlier duplicate allocation.
-Bounds include source/destination overlap, container capacity and concurrent producers.
+Accepted owners store compact [`AcceptedResolution`](../../src/authority/model.rs):
+resolved input cells (retaining cell outputs/metadata needed for child resolution
+and block assembly) and an inline script proof, while `cell_dep` and `dep_group`
+targets compact to [`CompactDep`](../../src/authority/model.rs) identity/provenance
+records (dropping cell data and full outputs once verification finishes).
+Retained-byte charges include the compact representation and proof. A selected
+Verify job keeps its full resolved owner charge until replacement. Detached cell
+backing must remain shared through the resolver; a final owner check cannot bound
+an earlier duplicate allocation. Bounds include source/destination overlap,
+container capacity and concurrent producers.
 
 Full graph/query/template scratch, database caches, allocator overhead and VM
 internals remain separate costs. Pool budgets are not a process-RSS cap. The local
@@ -539,7 +543,12 @@ and preserve reset order and ownership on allocation refusal.
 ## Ordered publication and projections
 
 [Effect constructors](../../src/authority/notice.rs) select the required endpoints
-and bound diagnostics before commit. Inside `Store::commit_with`,
+and bound diagnostics before commit, separating request rejections
+(`TxVerificationResult::Reject`) from accepted-member announcement withdrawals
+(`TxVerificationResult::Withdraw`, emitted on explicit `remove_local_tx` so the
+relayer drops pending broadcasts for the removed transaction and its accepted
+descendants without fabricating a rejection record, callback, or peer penalty,
+while preserving recent-known history). Inside `Store::commit_with`,
 `Commit::commit_edits` validates `preflight_edits` first, reserves the complete
 `Outbox` batch second, and mutates live state third. A refused commit keeps no
 speculative obligations.
@@ -628,37 +637,47 @@ response formatting:
   `state.gap_count`, `state.proposed_count`, `state.last_updated()`) and the
   current `Queues` length (`queued_len()`), then releases the read lock before
   building `TxPoolInfo`.
-- Replacement-fee reads (`query::transaction` via `Pool::transaction_blocking`)
-  perform a single O(1) point read under one `state.read()`
-  (`Store::point_with_descendants`), cloning the paired `Snapshot`, the target
-  `Arc<Entry>`, and—when `min_rbf_rate > 0`—reading the exact live descendant
-  closure aggregate directly from `state.descendant_aggregate(&key)` without
-  copying unrelated owners, traversing `state.children`, or invoking
-  `block_in_place`. The read lock drops before formatting `TransactionWithStatus`
-  and computing `min_replace_fee` from the O(1) aggregate.
-- `ranked_detail` (run inline by `Pool::detail_blocking` once a read permit is
-  held, without `block_in_place`) returns `PoolTxDetailInfo::with_unknown()`
-  immediately when the hash is absent or unaccepted. For accepted owners it
-  reads target ancestors, descendant count, and cached `pending_ranks` under
-  one `state.read()`, returning immediately on a cache hit. On a cache miss, it
-  clones `Snapshot` and accepted owner `Arc<Entry>` handles, releases the read
-  lock, rebuilds `RankedPriorities` off-lock, and installs the rebuilt ranks
-  only if `view`, `accepted_revision`, and `rank_generation` still match.
-- Full projections (`ids`, `entry_info`, `InputSnapshotCache::capture`) acquire
-  `state.read()` in `capture_accepted` or `capture_all` only to clone `Snapshot`
-  and owner `Arc<Entry>` handles, then release the read lock before running
-  ancestor/descendant aggregation (`membership::aggregates`), sorting, or
-  input-set construction off-lock.
+- Replacement-fee reads (`query::transaction` via `Pool::transaction_sync`)
+  bypass heavy-read permits (`Pool::reads`) and perform a single O(1) point
+  read under one `state.read()` (`Store::point_with_descendants`), cloning the
+  paired `Snapshot`, the target `Arc<Entry>`, and—when
+  `min_rbf_rate > min_fee_rate` and status is not `Proposed`—reading the exact
+  live descendant closure aggregate directly from
+  `state.descendant_aggregate(&key)` without copying unrelated owners,
+  traversing `state.children`, or invoking `block_in_place`. The read lock drops
+  before formatting `TransactionWithStatus` and computing `min_replace_fee` from
+  the O(1) aggregate.
+- Detail queries (`Pool::detail_blocking`) separate lightweight lookups from
+  cold full-pool ranking rebuilds:
+  1. `Store::try_detail_without_rebuild` answers unknown/unaccepted hashes, hot
+     `unproposed_ranks` cache hits (inline under `try_state_read()` when
+     `fits_inline()`, or via `block_offload` under `state.read()`), and
+     `Proposed` entries with a certified ancestor limit without acquiring
+     `Pool::rank_rebuild` or `Pool::reads`.
+  2. When a cold rebuild is required, `Pool::detail_blocking` releases all
+     `Store` locks, acquires the single-flight `Pool::rank_rebuild` guard,
+     re-checks `try_detail_without_rebuild` (so concurrent cold callers share
+     one rebuild per generation without touching `Pool::reads`), and only if
+     still cold acquires one of the two `Pool::reads` heavy-read permits before
+     `Store::rebuild_detail_permitted` re-checks the cache, captures accepted
+     owners, runs `RankedPriorities::rebuild` off-lock, and calls
+     `install_unproposed_ranks` only if `view`, `accepted_revision`, and
+     `rank_generation` still match.
+- Full projections (`ids`, `entry_info`, `InputSnapshotCache::capture`,
+  `estimate_fee`) acquire a `Pool::reads` heavy-read permit (`MAX_CONCURRENT_HEAVY_READS = 2`),
+  clone `Snapshot` and owner `Arc<Entry>` handles under `state.read()`, and
+  release the lock before running off-lock aggregation, sorting, or input-set
+  construction.
 
 Recent-reject database reads retain their provider's blocking boundary, and
-cancellation while acquiring one of the two read slots retains neither a slot
-nor captured owners.
+cancellation or shutdown while waiting on `Pool::rank_rebuild` or `Pool::reads`
+wakes cleanly and retains neither a permit nor captured owners.
 Optional fee overflow leaves transaction status visible.
 
 The sole [template driver](../../src/authority/template.rs)
 captures accepted owners, builds outside Store guards, pre-converts the
 `JsonBlockTemplate` once on publication, and validates selected-owner,
-lifecycle (`accepted_removal_revision` O(1) fast-path when no accepted owner
+lifecycle (`accepted_detach_revision` O(1) fast-path when no accepted owner
 was removed since capture) and uncle sources before publication to
 BlockAssembler. Unrelated additions need not invalidate output; selected-owner
 replacement and same-tip clear do. Mandatory base bytes are checked before
@@ -782,23 +801,37 @@ Persistence orders all accepted bodies separately.
 The sole template loop caches three independent layers in
 [packing/cache.rs](../../src/authority/packing/cache.rs):
 
-- `CachedProposals`: reuses the sorted proposal-window lookup table across
-  same-tip captures within the same lifecycle view.
+- `CachedProposals`: maintains a hash-indexed projection of `ProposalView`
+  across same-tip captures and updates incrementally via
+  `ProposalView::status_changes_all_raw` on direct successor transitions
+  (rebuilding from scratch when the proposal window jumps outside the bounded
+  delta or becomes non-successor).
 - `CachedGraph`: reuses one compiled causal graph when the ordered
-  accepted-owner identities and ancestor limit match exactly. Weak identities
-  prevent allocation reuse from masquerading as a hit; they retain retired
-  `Arc<Entry>` control blocks without keeping transaction or resolved payloads
-  alive.
+  accepted-owner identities and ancestor limit match exactly; parent-free
+  captures (`no_pool_parents == true`) skip `CachedGraph` entirely and use the
+  direct `pack_independent` fast path. Weak identities prevent allocation reuse
+  from masquerading as a hit; they retain retired `Arc<Entry>` control blocks
+  without keeping transaction or resolved payloads alive.
 - `CachedPacked`: reuses the packed proposed `Vec<TxEntry>` and weak selected
   owner handles across pure `Pending`/`Gap` churn whenever
-  `(view, proposed_revision, max_ancestors, limits)` matches and every cached
-  owner is still live. On a miss, `Cache::pack_transactions` returns
-  `PackedOwners::Borrowed` so template assembly records selected owners in
-  O(K) via `TemplateSource::from_content` without cloning the full
-  accepted pool or bumping extra `Arc` reference counts.
+  `(view, proposed_revision, max_ancestors)` matches, every cached owner is
+  still live, and the packing algorithm's `PackingCompleteness` proof holds:
+  - `AllEligiblePacked { used_bytes, used_cycles }`: every eligible `Proposed`
+    transaction was packed before conditional ordering, so any `limits` with
+    `used_bytes <= limits.serialized_bytes && used_cycles <= limits.cycles`
+    produces the identical initial heap, zero capacity failures, and identical
+    output across proposal-count or uncle-driven limit changes.
+  - `ExactLimitsOnly`: at least one eligible `Proposed` transaction was excluded
+    by entry filtering, remaining capacity, or failure/tail bounds, so reuse is
+    permitted only when `limits == built_limits` exactly (guaranteeing
+    `CacheHit(state, limits) == FreshPacking(state, limits)`).
+  On a miss, `Cache::pack_transactions` returns `PackedOwners::Borrowed` so
+  template assembly records selected owners in O(K) via
+  `TemplateSource::from_content` without cloning the full accepted pool or
+  bumping extra `Arc` reference counts.
 
 Proposal phases come from the new snapshot on every call, and publication still
-validates original selected owners, lifecycle (`accepted_removal_revision` O(1)
+validates original selected owners, lifecycle (`accepted_detach_revision` O(1)
 fast path when no accepted owner left) and uncle sources. A mismatch drops the
 old graph and identities before construction; an empty capture clears the old
 contents. Stop/fault releases the loop's cache. One-time queries build only the
@@ -869,7 +902,7 @@ does not release a receiver still held by an unstarted builder; its owner must
 start or drop it. During shutdown, an admitted command can complete or fail
 because the receiver closes. A successful response still establishes that its
 required publication completed. These ownership boundaries are exercised by
-the [builder lifecycle tests](../../src/service/tests/lifecycle.rs).
+the [builder lifecycle tests](../../src/tests/service/lifecycle.rs).
 
 Offline import and replay consume [SharedPackage](../../../shared/src/shared_builder.rs)
 through `into_chain_services_builder()` to release unused pool receivers before

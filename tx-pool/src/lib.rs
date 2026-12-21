@@ -27,8 +27,10 @@
 //! verification, and network/proposal batches commit fresh prefixes in chunks.
 //! A commit validates off-lock premises, evaluates membership/eviction policy
 //! directly on live state, preflights invariants, reserves its ordered `Outbox`
-//! batch, and commits atomically under a strict two-level lock order (`state`
-//! above leaf bookkeeping mutexes).
+//! batch, and commits atomically under a strict acyclic lock hierarchy
+//! (`Pool::rank_rebuild` / `Pool::reads` concurrency gates strictly outside
+//! `Store.state`, `Store.state` above leaf queue/outbox/cooldown mutexes, and
+//! queue lanes above `ActiveBudget` and `paced_peers`).
 //!
 //! Reconciliation runs off-lock block preparation and read-phase parallel
 //! planning without blocking concurrent RPC reads, then cuts over atomically
@@ -36,9 +38,9 @@
 //! ordinary writes race with the optimistic read phase). One dedicated
 //! publisher thread (`TxPoolPublisher`) invokes callbacks, relay, recent-reject,
 //! and estimator endpoints strictly after the commit lock opens, while local
-//! fast-path admissions cooperatively drain callback-free prefixes inline. One template driver builds outside locks, pre-converts
-//! `JsonBlockTemplate`, and publishes after O(1) removal-revision or
-//! selected-owner validation. `TxPoolController` executes reads and mutations
+//! fast-path admissions cooperatively drain callback-free prefixes inline. One
+//! template driver builds outside locks, pre-converts `JsonBlockTemplate`, and
+//! publishes after O(1) `accepted_detach_revision` or selected-owner validation. `TxPoolController` executes reads and mutations
 //! directly against `Weak<Pool>` under `RequestGate` backpressure and drain
 //! control, reserving a single ordered `ChainControl` channel for causal chain
 //! and administration transitions. Chain changes invalidate earlier work;

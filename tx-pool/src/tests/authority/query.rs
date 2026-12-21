@@ -180,7 +180,7 @@ fn proposed_detail_checks_the_limit_without_building_unused_pending_ranks() {
         0
     );
     let state = store.state_read();
-    assert!(!state.pending_ranks.is_current(state.rank_generation, 2));
+    assert!(!state.unproposed_ranks.is_current(state.rank_generation, 2));
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn pending_ranks_follow_proposal_window_changes_without_owner_edits() {
         let state = store.state_read();
         assert!(
             !state
-                .pending_ranks
+                .unproposed_ranks
                 .is_current(state.rank_generation, usize::MAX)
         );
     }
@@ -206,7 +206,7 @@ fn pending_ranks_follow_proposal_window_changes_without_owner_edits() {
         let state = store.state_read();
         assert!(
             state
-                .pending_ranks
+                .unproposed_ranks
                 .is_current(state.rank_generation, usize::MAX)
         );
     }

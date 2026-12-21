@@ -414,7 +414,7 @@ pub struct AncestorsScoreSortKey {
 pub struct PoolTxDetailInfo {
     /// The time added into tx-pool
     pub timestamp: u64,
-    /// The detailed status in tx-pool, `Pending`, `Gap`, `Proposed`
+    /// The detailed status in tx-pool: `"pending"`, `"gap"`, `"proposed"`, or `"unknown"`.
     pub entry_status: String,
     /// The one-based rank among Pending and Gap entries; zero for Proposed or unknown.
     pub rank_in_pending: usize,

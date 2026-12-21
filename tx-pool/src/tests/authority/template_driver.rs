@@ -201,7 +201,7 @@ async fn template_refreshes_only_final_transaction_proofs() {
     assert_eq!(transactions.len(), 1);
     let (_, proofs) = TemplateSource::from_content(
         view,
-        driver.store.state_read().accepted_removal_revision,
+        driver.store.state_read().accepted_detach_revision,
         selection.candidates().iter().map(|c| c.owner()),
         &transactions,
         &[proposal.transaction.transaction.proposal_short_id()],
@@ -269,7 +269,7 @@ fn template_sources_follow_final_contents_and_overlapping_proposals() {
         view,
         snapshot,
         owners,
-        accepted_removal_revision,
+        accepted_detach_revision,
         ..
     } = driver.store.capture_accepted();
     let mut cache = Cache::default();
@@ -287,7 +287,7 @@ fn template_sources_follow_final_contents_and_overlapping_proposals() {
     assert_eq!(transactions.len(), 1);
     let (source, proofs) = TemplateSource::from_content(
         view,
-        accepted_removal_revision,
+        accepted_detach_revision,
         selection.candidates().iter().map(|c| c.owner()),
         &transactions,
         &[kept.proposal_short_id(), proposal.proposal_short_id()],

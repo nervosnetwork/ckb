@@ -192,7 +192,7 @@ impl AuthorityState {
         if touches_accepted && self.accepted_revision == u64::MAX {
             return Err(Error::Fault("accepted revision"));
         }
-        if removes_accepted && self.accepted_removal_revision == u64::MAX {
+        if removes_accepted && self.accepted_detach_revision == u64::MAX {
             return Err(Error::Fault("accepted removal revision"));
         }
         for key in wake_keys {
@@ -398,7 +398,7 @@ impl AuthorityState {
                 .any(|hash| self.children.contains_key(&hash))
         {
             self.rank_generation = self.rank_generation.saturating_add(1);
-            self.pending_ranks.invalidate();
+            self.unproposed_ranks.invalidate();
         }
 
         if !pass.new_wait_entries.is_empty() || (had_waiters && !extra_wake_keys.is_empty()) {
@@ -457,10 +457,10 @@ impl AuthorityState {
         if affects_accepted {
             outcome.template_changed = true;
             if self
-                .pending_ranks
+                .unproposed_ranks
                 .is_current(self.rank_generation, usize::MAX)
             {
-                self.pending_ranks.update(
+                self.unproposed_ranks.update(
                     self.rank_generation,
                     before.as_deref().zip(before_status),
                     after.as_deref().zip(after_status),
@@ -617,7 +617,7 @@ impl AuthorityState {
                 for parent in &accepted.parents {
                     remove_reader(&mut self.children, hash_key(parent), &hash);
                 }
-                self.accepted_removal_revision = self.accepted_removal_revision.wrapping_add(1);
+                self.accepted_detach_revision = self.accepted_detach_revision.wrapping_add(1);
             }
             Phase::Waiting(keys) => self.remove_waiter_keys(&hash, keys),
             Phase::Replaced(triggers) => {

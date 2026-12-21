@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 
 #[test]
-fn keyed_hashers_mix_low_prefix_collisions_across_full_digest() {
+fn keyed_hashers_mix_low_prefix_collisions_across_128bit_prefix() {
     let build = HashKeyBuildHasher::default();
     let mut k1 = [0u8; 32];
     let mut k2 = [0u8; 32];

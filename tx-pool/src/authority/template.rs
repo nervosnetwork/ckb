@@ -49,7 +49,7 @@ fn check_deadline(deadline: tokio::time::Instant) -> Result<(), Error> {
 }
 
 /// Validity follows the lifecycle and selected transaction/proposal owners.
-/// When `removal_revision` matches `AuthorityState::accepted_removal_revision`,
+/// When `removal_revision` matches `AuthorityState::accepted_detach_revision`,
 /// no previously accepted owner could have been removed or replaced, enabling
 /// O(1) validation without scanning `selected_owners`.
 pub(crate) struct TemplateSource {
@@ -492,7 +492,7 @@ impl Driver {
         )?;
         let (source, proofs) = TemplateSource::from_selected(
             captured.view,
-            captured.accepted_removal_revision,
+            captured.accepted_detach_revision,
             proposal_owners,
             packed_owners,
             &transactions,

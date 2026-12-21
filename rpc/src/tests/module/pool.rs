@@ -373,7 +373,16 @@ fn test_send_transaction_exceeded_maximum_ancestors_count() {
     const MAX_FAMILY_COUNT: usize = 100;
     const MAX_ANCESTORS_COUNT: usize = 1000;
 
-    let suite = crate::tests::setup_rpc_test_suite(25, Some(always_success_consensus()));
+    let recent_dir = tempfile::tempdir().unwrap();
+    let tx_pool_config = ckb_app_config::TxPoolConfig {
+        recent_reject: recent_dir.path().join("recent_reject"),
+        ..Default::default()
+    };
+    let suite = crate::tests::setup::setup_rpc_test_suite_with_tx_pool_config(
+        25,
+        Some(always_success_consensus()),
+        Some(tx_pool_config),
+    );
     let store = suite.shared.store();
     let tip = store.get_tip_header().unwrap();
     let tip_block = store.get_block(&tip.hash()).unwrap();
@@ -545,6 +554,194 @@ fn test_send_transaction_exceeded_maximum_ancestors_count() {
             .contains("ExceededMaximumAncestorsCount"),
         "unexpected error: {}",
         response.error
+    );
+
+    // 3. `send_test_transaction` queues a distinct 1,001-ancestor transaction
+    //    synchronously (returning its tx hash) and records the -1105 rejection
+    //    asynchronously, observable via `get_transaction`.
+    let orig_output = merge_over_limit.outputs().get(0).unwrap();
+    let orig_cap: Capacity = orig_output.capacity().unpack();
+    let async_over_limit = merge_over_limit
+        .as_advanced_builder()
+        .set_outputs(vec![
+            orig_output
+                .as_builder()
+                .capacity(orig_cap.safe_sub(Capacity::shannons(1)).unwrap().pack())
+                .build(),
+        ])
+        .build();
+    assert_ne!(async_over_limit.hash(), merge_over_limit.hash());
+    let async_tx_json: ckb_jsonrpc_types::Transaction = async_over_limit.data().into();
+    let queued = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "send_test_transaction".to_string(),
+        params: vec![json!(async_tx_json), json!("passthrough")],
+    });
+    assert_eq!(
+        queued.error.to_string(),
+        "null",
+        "send_test_transaction must enqueue synchronously: {}",
+        queued.error
+    );
+    let expected_hash: ckb_types::H256 = async_over_limit.hash().unpack();
+    assert_eq!(queued.result, json!(expected_hash));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let lookup = suite.rpc(&RpcTestRequest {
+            id: 42,
+            jsonrpc: "2.0".to_string(),
+            method: "get_transaction".to_string(),
+            params: vec![json!(expected_hash)],
+        });
+        assert_eq!(lookup.error.to_string(), "null");
+        if lookup.result["tx_status"]["status"] == "rejected" {
+            let reason = lookup.result["tx_status"]["reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                reason.contains("ExceededMaximumAncestorsCount"),
+                "expected ExceededMaximumAncestorsCount async reason, got {reason:?}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for async -1105 rejection: {}",
+            lookup.result
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn test_get_transaction_min_replace_fee_quote_and_heavier_replacement() {
+    let suite = crate::tests::setup_rpc_test_suite(20, Some(always_success_consensus()));
+    let store = suite.shared.store();
+    let tip = store.get_tip_header().unwrap();
+    let tip_block = store.get_block(&tip.hash()).unwrap();
+    let input = CellInput::new(
+        OutPoint::new(tip_block.transactions().first().unwrap().hash(), 0),
+        0,
+    );
+    let cell_dep = CellDep::new_builder()
+        .out_point(OutPoint::new(always_success_transaction().hash(), 0))
+        .build();
+    let input_cap: Capacity = tip_block
+        .transactions()
+        .first()
+        .unwrap()
+        .outputs()
+        .get(0)
+        .unwrap()
+        .capacity()
+        .unpack();
+
+    let build_spending = |fee_shannons: u64, witness_bytes: usize| {
+        let mut builder = TransactionBuilder::default()
+            .input(input.clone())
+            .output(
+                CellOutputBuilder::default()
+                    .capacity(
+                        input_cap
+                            .safe_sub(Capacity::shannons(fee_shannons))
+                            .unwrap(),
+                    )
+                    .lock(always_success_cell().2.clone())
+                    .build(),
+            )
+            .output_data(packed::Bytes::default())
+            .cell_dep(cell_dep.clone());
+        if witness_bytes > 0 {
+            builder = builder.witness(vec![0u8; witness_bytes].pack());
+        }
+        builder.build()
+    };
+
+    let original = build_spending(100_000, 0);
+    let orig_json: ckb_jsonrpc_types::Transaction = original.data().into();
+    let submitted = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "send_transaction".to_string(),
+        params: vec![json!(orig_json), json!("passthrough")],
+    });
+    assert_eq!(submitted.error.to_string(), "null");
+
+    let orig_hash: ckb_types::H256 = original.hash().unpack();
+    let fetched = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "get_transaction".to_string(),
+        params: vec![json!(orig_hash)],
+    });
+    assert_eq!(fetched.error.to_string(), "null");
+    assert_eq!(fetched.result["tx_status"]["status"], "pending");
+    let quoted_hex = fetched.result["min_replace_fee"]
+        .as_str()
+        .expect("pending tx must report min_replace_fee when min_rbf_rate > min_fee_rate");
+    let quoted = u64::from_str_radix(quoted_hex.trim_start_matches("0x"), 16).unwrap();
+    assert!(quoted > 100_000);
+
+    // 1. Same-weight replacement succeeds in `test_tx_pool_accept` at exact quoted fee.
+    let same_weight = build_spending(quoted, 0);
+    assert_eq!(
+        same_weight.data().serialized_size_in_block(),
+        original.data().serialized_size_in_block()
+    );
+    let same_ok = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "test_tx_pool_accept".to_string(),
+        params: vec![
+            json!(ckb_jsonrpc_types::Transaction::from(same_weight.data())),
+            json!("passthrough"),
+        ],
+    });
+    assert_eq!(
+        same_ok.error.to_string(),
+        "null",
+        "equal-weight replacement at exact quoted min_replace_fee must pass: {}",
+        same_ok.error
+    );
+
+    // 2. Heavier replacement (extra witness bytes) fails RBF (-1111) at the
+    //    incumbent-weight quote, and succeeds once fee covers its own weight.
+    let heavy_at_quote = build_spending(quoted, 4_096);
+    let heavy_rejected = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "test_tx_pool_accept".to_string(),
+        params: vec![
+            json!(ckb_jsonrpc_types::Transaction::from(heavy_at_quote.data())),
+            json!("passthrough"),
+        ],
+    });
+    assert_eq!(
+        heavy_rejected.error["code"], -1111,
+        "heavier candidate at incumbent quote must fail RBF: {}",
+        heavy_rejected.error
+    );
+
+    let heavy_weight =
+        core::tx_pool::get_transaction_weight(heavy_at_quote.data().serialized_size_in_block(), 0);
+    let required = 100_000 + core::FeeRate::from_u64(1_500).fee(heavy_weight).as_u64() + 1_000;
+    let heavy_valid = build_spending(required, 4_096);
+    let heavy_ok = suite.rpc(&RpcTestRequest {
+        id: 42,
+        jsonrpc: "2.0".to_string(),
+        method: "send_transaction".to_string(),
+        params: vec![
+            json!(ckb_jsonrpc_types::Transaction::from(heavy_valid.data())),
+            json!("passthrough"),
+        ],
+    });
+    assert_eq!(
+        heavy_ok.error.to_string(),
+        "null",
+        "heavier replacement with weight-scaled fee must succeed: {}",
+        heavy_ok.error
     );
 }
 

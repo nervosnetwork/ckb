@@ -625,10 +625,12 @@ impl Store {
         let stats = DetailStats::capture(state, owner, ancestors)?;
         // Proposed has no pending position. Preserve the whole-pool ancestor
         // check even for a caller with a stricter limit.
-        if state.pending_ranks.is_current(state.rank_generation, limit)
+        if state
+            .unproposed_ranks
+            .is_current(state.rank_generation, limit)
             || (stats.status == Status::Proposed && state.certifies_ancestor_limit(limit))
         {
-            Ok(Ok(stats.into_info(&state.pending_ranks)))
+            Ok(Ok(stats.into_info(&state.unproposed_ranks)))
         } else {
             Ok(Err(stats))
         }
@@ -652,13 +654,14 @@ impl Store {
             let Some(owner) = state.owners.get(&key).filter(|e| e.accepted().is_some()) else {
                 return Ok(Some(PoolTxDetailInfo::with_unknown()));
             };
-            if state.pending_ranks.fits_inline()
-                && let Some(sum) = state
-                    .pending_ranks
-                    .ancestors(state.rank_generation, limit, &key)
+            if state.unproposed_ranks.fits_inline()
+                && let Some(sum) =
+                    state
+                        .unproposed_ranks
+                        .ancestors(state.rank_generation, limit, &key)
             {
                 return Ok(Some(
-                    DetailStats::capture(&state, owner, sum)?.into_info(&state.pending_ranks),
+                    DetailStats::capture(&state, owner, sum)?.into_info(&state.unproposed_ranks),
                 ));
             }
         }
@@ -707,7 +710,7 @@ impl Store {
         let ranks =
             RankedPriorities::rebuild(&owners, &snapshot, generation, limit, stats.pending_count)?;
         let info = stats.into_info(&ranks);
-        self.install_pending_ranks(view, accepted_revision, generation, ranks);
+        self.install_unproposed_ranks(view, accepted_revision, generation, ranks);
         Ok(info)
     }
 

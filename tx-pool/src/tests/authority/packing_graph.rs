@@ -1127,7 +1127,7 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
         snapshot: Arc::clone(&snapshot),
         owners,
         accepted_revision: 1,
-        accepted_removal_revision: 1,
+        accepted_detach_revision: 1,
         proposed_revision: 3,
         dependencies: DependencyFacts {
             no_pool_parents: true,

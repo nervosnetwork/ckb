@@ -503,8 +503,19 @@ pub trait IntegrationTestRpc {
     fn calculate_dao_field(&self, block_template: BlockTemplate) -> Result<Byte32>;
 
     /// Resolves a local test transaction and queues its script verification.
-    /// Missing or spent dependencies are rejected before queueing. A successful
-    /// response acknowledges the queue; final validity is reported by `get_transaction`.
+    ///
+    /// Synchronous pre-queue checks validate `outputs_validator`, non-contextual
+    /// rules, duplicate accepted/queued owners, pipeline/outbox capacity, cell and
+    /// header resolution (rejecting missing producers, on-chain dead cells, invalid
+    /// dep-groups, and dependencies spent by a strict causal ancestor; non-ancestor
+    /// pool-spent `cell_dep` targets coexist unless they form a conditional ordering
+    /// cycle), and the pre-verification serialized-size `tx_pool.min_fee_rate` floor.
+    ///
+    /// A successful response returns the transaction hash once queued; script
+    /// verification, post-verification cycle-aware `min_fee_rate`,
+    /// `tx_pool.max_ancestors_count` (inclusive of self), the 100-transaction
+    /// surviving causal family cap, pool capacity/RBF, and conditional ordering
+    /// cycle checks run asynchronously and are reported via `get_transaction`.
     ///
     /// ## Params
     ///
@@ -513,13 +524,14 @@ pub trait IntegrationTestRpc {
     ///
     /// ## Errors
     ///
-    /// * [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - The transaction is rejected by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
-    /// * [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`.
-    /// * [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The ancestors count must be greater than or equal to the config option `tx_pool.max_ancestors_count`.
-    /// * [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool is full.
-    /// * [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - The transaction is already in the pool.
-    /// * [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Failed to resolve the referenced cells and headers used in the transaction, as inputs or dependencies.
-    /// * [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Failed to verify the transaction.
+    /// * [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - Rejected synchronously by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
+    /// * [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - Rejected synchronously if the serialized-size fee rate is below `tx_pool.min_fee_rate` (cycle-aware checks run asynchronously after verification).
+    /// * [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Rejected synchronously when pipeline, active, or outbox capacity is full (pool capacity and the 100-transaction surviving causal family cap are checked asynchronously at admission).
+    /// * [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - Rejected synchronously if the transaction is already accepted or queued in the pool.
+    /// * [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Rejected synchronously when inputs, headers, dep-groups, or strict-ancestor dependencies cannot be resolved or are already dead on chain.
+    /// * [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Rejected synchronously on non-contextual or resolution-time verification failures (VM script verification runs asynchronously and is reported via `get_transaction`).
+    ///
+    /// Note: [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) (in-pool causal ancestors inclusive of self must not exceed `tx_pool.max_ancestors_count`) and [`PoolRejectedRBF (-1111)`](../enum.RPCError.html#variant.PoolRejectedRBF) are evaluated asynchronously at admission and reported through `get_transaction` rather than returned synchronously by `send_test_transaction`.
     ///
     /// ## Examples
     ///

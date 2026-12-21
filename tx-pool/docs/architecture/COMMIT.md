@@ -4,7 +4,7 @@
 how [Store::commit_with](../../src/authority/store.rs) and
 [AuthorityState](../../src/authority/state.rs) validate off-lock premises,
 preflight invariants and commit coupled mutations atomically under a strict
-two-level lock hierarchy. [Execution](EXECUTION.md) owns the surrounding job and
+acyclic lock hierarchy. [Execution](EXECUTION.md) owns the surrounding job and
 effect lifetimes.
 
 ## Off-lock premises and live-state decisions
@@ -231,22 +231,30 @@ Later rounds can skip removed owners and families that cannot fit the
 mutation budget. These exclusions stay local to the admission. A surviving
 family can change rank when it loses a shared descendant.
 
-### Chunked pending priority ranks
+### Chunked unproposed priority ranks
 
-[RankedPriorities](../../src/authority/ranks.rs) orders pending and gap
-transactions by `AncestorRank` (ancestor fee rate and weight derived from
-`Aggregate`, with a direct `AncestorRank::from_leaf` shortcut for parentless
-leaves), then earlier arrival and smaller hash. Sorted chunks target 128
-entries, and a hash index locates the priority to remove.
+[RankedPriorities](../../src/authority/ranks.rs) (`AuthorityState::unproposed_ranks`)
+orders pending and gap transactions by `AncestorRank` (ancestor fee rate and
+weight derived from `Aggregate`, with a direct `AncestorRank::from_leaf`
+shortcut for parentless leaves), then earlier arrival and smaller hash. Sorted
+chunks target 128 entries, and a hash index locates the priority to remove.
 
-The first `get_tx_detail` after invalidation rebuilds ranks off-lock. The
-writer installs them only if the captured view, accepted revision and rank
-generation still match. Ordinary insertions and removals maintain the index
-incrementally. `Pool::detail_blocking` executes `query::detail` inline once a
-read permit is held (without `block_in_place`): absent or unaccepted hashes
-return `PoolTxDetailInfo::with_unknown()` immediately, while accepted hits
-count higher-priority entries across chunks and read the descendant count in
-O(1) from the live aggregate.
+`Pool::detail_blocking` splits `get_tx_detail` into two cost tiers:
+
+1. **Fast path** (`Store::try_detail_without_rebuild`): unknown/unaccepted
+   hashes, hot rank-cache hits (inline under `try_state_read()` when
+   `fits_inline()`, or via `block_offload` under `state.read()`), and `Proposed`
+   entries with a certified ancestor bound return immediately without acquiring
+   `Pool::rank_rebuild` or `Pool::reads`.
+2. **Cold rebuild** (`Pool::rank_rebuild` single-flight mutex + `Pool::reads`
+   heavy-read permit -> `Store::rebuild_detail_permitted`): acquires the
+   single-flight `rank_rebuild` lock outside all `Store` locks, re-checks the
+   fast path (so concurrent cold callers share a just-installed ranking without
+   touching `Pool::reads`), and only if still cold acquires a heavy-read permit
+   before capturing accepted owners, rebuilding `RankedPriorities` off-lock, and
+   calling `install_unproposed_ranks` when `view`, `accepted_revision`, and
+   `rank_generation` still match. Ordinary insertions and removals maintain the
+   index incrementally.
 
 A rebuild visits **all** accepted owners, including Proposed. The `longest`
 field bounds their ancestor counts while the index is current. Removing an

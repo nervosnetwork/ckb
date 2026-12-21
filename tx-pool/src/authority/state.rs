@@ -189,13 +189,13 @@ pub(super) struct AuthorityState {
     pub(super) gap_count: usize,
     pub(super) proposed_count: usize,
     pub(super) accepted_revision: u64,
-    pub(super) accepted_removal_revision: u64,
+    pub(super) accepted_detach_revision: u64,
     pub(super) proposed_revision: u64,
     pub(super) eviction_bounds: BTreeSet<EvictionKey>,
     /// All lower keys are outside Pending in this view. Removing entries
     /// preserves that fact, even when the boundary itself is evicted.
     pub(super) pending_eviction_start: Option<EvictionKey>,
-    pub(super) pending_ranks: RankedPriorities,
+    pub(super) unproposed_ranks: RankedPriorities,
     pub(super) rank_generation: u64,
     pub(super) committed: CommittedHashes,
 }
@@ -228,11 +228,11 @@ impl AuthorityState {
             gap_count: 0,
             proposed_count: 0,
             accepted_revision: 0,
-            accepted_removal_revision: 0,
+            accepted_detach_revision: 0,
             proposed_revision: 0,
             eviction_bounds: BTreeSet::new(),
             pending_eviction_start: None,
-            pending_ranks: RankedPriorities::invalid(),
+            unproposed_ranks: RankedPriorities::invalid(),
             rank_generation: 0,
             committed: CommittedHashes::new(COMMITTED_HASH_CACHE_CAPACITY),
         }
@@ -383,13 +383,13 @@ impl AuthorityState {
                 self.proposed_count = self.proposed_count - usize::from(before == Status::Proposed)
                     + usize::from(after == Status::Proposed);
                 if self
-                    .pending_ranks
+                    .unproposed_ranks
                     .is_current(self.rank_generation, usize::MAX)
                 {
                     if before == Status::Proposed {
-                        self.pending_ranks.invalidate();
+                        self.unproposed_ranks.invalidate();
                     } else if after == Status::Proposed {
-                        self.pending_ranks.remove(owner);
+                        self.unproposed_ranks.remove(owner);
                     }
                 }
             }
@@ -403,7 +403,7 @@ impl AuthorityState {
                     self.proposed_count += usize::from(status == Status::Proposed);
                 }
             }
-            self.pending_ranks.invalidate();
+            self.unproposed_ranks.invalidate();
         }
         outcome.retired.snapshot = Some(std::mem::replace(&mut self.snapshot, next_snapshot));
         self.view += 1;
@@ -437,7 +437,7 @@ impl AuthorityState {
         fresh.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         fresh.proposed_revision = self.proposed_revision.wrapping_add(1);
         fresh.rank_generation = self.rank_generation.saturating_add(1);
-        fresh.pending_ranks = RankedPriorities::invalid();
+        fresh.unproposed_ranks = RankedPriorities::invalid();
         fresh.bans = std::mem::take(&mut self.bans);
         outcome.retired.state = Some(Box::new(std::mem::replace(self, fresh)));
         outcome.retired.queues = Some(queues.take());

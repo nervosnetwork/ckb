@@ -76,7 +76,7 @@ pub(super) struct Captured {
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) owners: Vec<Arc<Entry>>,
     pub(super) accepted_revision: u64,
-    pub(super) accepted_removal_revision: u64,
+    pub(super) accepted_detach_revision: u64,
     pub(super) proposed_revision: u64,
     pub(super) dependencies: DependencyFacts,
 }
@@ -483,7 +483,7 @@ impl Store {
     }
 
     /// Validate a `TemplateSource` under one short read guard and run `publish`.
-    /// O(1) when `accepted_removal_revision` is unchanged since template capture.
+    /// O(1) when `accepted_detach_revision` is unchanged since template capture.
     pub(super) fn read_template<R>(
         &self,
         source: &TemplateSource,
@@ -514,7 +514,7 @@ impl Store {
         if state.view != source.view {
             return Err(Error::Stale);
         }
-        if state.accepted_removal_revision != source.removal_revision {
+        if state.accepted_detach_revision != source.removal_revision {
             for (hash, expected) in &source.selected_owners {
                 if state
                     .owners
@@ -563,13 +563,13 @@ impl Store {
             snapshot: Arc::clone(&state.snapshot),
             owners,
             accepted_revision: state.accepted_revision,
-            accepted_removal_revision: state.accepted_removal_revision,
+            accepted_detach_revision: state.accepted_detach_revision,
             proposed_revision: state.proposed_revision,
             dependencies,
         }
     }
 
-    pub(super) fn install_pending_ranks(
+    pub(super) fn install_unproposed_ranks(
         &self,
         view: u64,
         accepted_revision: u64,
@@ -582,7 +582,7 @@ impl Store {
             (state.view == view
                 && state.accepted_revision == accepted_revision
                 && state.rank_generation == generation)
-                .then(|| std::mem::replace(&mut state.pending_ranks, ranks))
+                .then(|| std::mem::replace(&mut state.unproposed_ranks, ranks))
         };
         drop(retired);
     }

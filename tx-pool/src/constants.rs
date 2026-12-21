@@ -42,9 +42,9 @@ pub(crate) const EFFECT_TRUSTED_HEADROOM_BATCHES: usize = 64;
 /// One deadline for a template request, including startup and refresh waits.
 pub(crate) const BLOCK_TEMPLATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// One canonical ceiling for rejection diagnostics retained by either the
-/// authority journal or the recent-reject projection. Keeping both consumers
-/// on this value prevents an outcome that fits one committed boundary but can
-/// never be published by the other.
+/// authority effect outbox or the recent-reject projection. Keeping both
+/// consumers on this value prevents an outcome that fits one committed boundary
+/// but can never be published by the other.
 pub(crate) const MAX_TX_POOL_REJECT_DESCRIPTION_BYTES: usize = 1024;
 
 /// Maximum combined population of one admission's replacement victims,

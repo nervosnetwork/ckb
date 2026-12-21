@@ -542,6 +542,15 @@ pub trait ChainRpc {
     /// Only transactions accepted by tx-pool are reported as `pending` or `proposed`.
     /// Internal validation and waiting phases do not establish a public transaction status.
     ///
+    /// For `pending` (including proposal-window `gap`) transactions when RBF is enabled
+    /// (`tx_pool.min_rbf_rate > tx_pool.min_fee_rate`), `min_replace_fee` estimates the
+    /// minimum fee required to replace this transaction assuming the candidate has the
+    /// same cycle-aware `get_transaction_weight` and conflict set. Candidates with a
+    /// different serialized size, different verified cycles, or additional conflicts may
+    /// require a different fee; use `test_tx_pool_accept` to validate a specific candidate.
+    /// `min_replace_fee` is `null` for `proposed`, `committed`, `rejected`, or `unknown`
+    /// transactions, and when `tx_pool.min_rbf_rate <= tx_pool.min_fee_rate`.
+    ///
     /// If the transaction is in the chain, the block hash is also returned.
     ///
     /// ## Params

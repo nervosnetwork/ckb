@@ -789,6 +789,15 @@ With `only_committed`, a transaction absent from the chain is `unknown`.
 Only transactions accepted by tx-pool are reported as `pending` or `proposed`.
 Internal validation and waiting phases do not establish a public transaction status.
 
+For `pending` (including proposal-window `gap`) transactions when RBF is enabled
+(`tx_pool.min_rbf_rate > tx_pool.min_fee_rate`), `min_replace_fee` estimates the
+minimum fee required to replace this transaction assuming the candidate has the
+same cycle-aware `get_transaction_weight` and conflict set. Candidates with a
+different serialized size, different verified cycles, or additional conflicts may
+require a different fee; use `test_tx_pool_accept` to validate a specific candidate.
+`min_replace_fee` is `null` for `proposed`, `committed`, `rejected`, or `unknown`
+transactions, and when `tx_pool.min_rbf_rate <= tx_pool.min_fee_rate`.
+
 If the transaction is in the chain, the block hash is also returned.
 
 ###### Params
@@ -3568,8 +3577,19 @@ Response
 * result: [`H256`](#type-h256)
 
 Resolves a local test transaction and queues its script verification.
-Missing or spent dependencies are rejected before queueing. A successful
-response acknowledges the queue; final validity is reported by `get_transaction`.
+
+Synchronous pre-queue checks validate `outputs_validator`, non-contextual
+rules, duplicate accepted/queued owners, pipeline/outbox capacity, cell and
+header resolution (rejecting missing producers, on-chain dead cells, invalid
+dep-groups, and dependencies spent by a strict causal ancestor; non-ancestor
+pool-spent `cell_dep` targets coexist unless they form a conditional ordering
+cycle), and the pre-verification serialized-size `tx_pool.min_fee_rate` floor.
+
+A successful response returns the transaction hash once queued; script
+verification, post-verification cycle-aware `min_fee_rate`,
+`tx_pool.max_ancestors_count` (inclusive of self), the 100-transaction
+surviving causal family cap, pool capacity/RBF, and conditional ordering
+cycle checks run asynchronously and are reported via `get_transaction`.
 
 ###### Params
 
@@ -3578,13 +3598,14 @@ response acknowledges the queue; final validity is reported by `get_transaction`
 
 ###### Errors
 
-* [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - The transaction is rejected by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
-* [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`.
-* [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The ancestors count must be greater than or equal to the config option `tx_pool.max_ancestors_count`.
-* [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool is full.
-* [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - The transaction is already in the pool.
-* [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Failed to resolve the referenced cells and headers used in the transaction, as inputs or dependencies.
-* [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Failed to verify the transaction.
+* [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - Rejected synchronously by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
+* [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - Rejected synchronously if the serialized-size fee rate is below `tx_pool.min_fee_rate` (cycle-aware checks run asynchronously after verification).
+* [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Rejected synchronously when pipeline, active, or outbox capacity is full (pool capacity and the 100-transaction surviving causal family cap are checked asynchronously at admission).
+* [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - Rejected synchronously if the transaction is already accepted or queued in the pool.
+* [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Rejected synchronously when inputs, headers, dep-groups, or strict-ancestor dependencies cannot be resolved or are already dead on chain.
+* [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Rejected synchronously on non-contextual or resolution-time verification failures (VM script verification runs asynchronously and is reported via `get_transaction`).
+
+Note: [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) (in-pool causal ancestors inclusive of self must not exceed `tx_pool.max_ancestors_count`) and [`PoolRejectedRBF (-1111)`](../enum.RPCError.html#variant.PoolRejectedRBF) are evaluated asynchronously at admission and reported through `get_transaction` rather than returned synchronously by `send_test_transaction`.
 
 ###### Examples
 
@@ -4463,10 +4484,11 @@ the outcome before submitting it again.
 ###### Errors
 
 * [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - The transaction is rejected by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
-* [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`.
-* [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The ancestors count must be greater than or equal to the config option `tx_pool.max_ancestors_count`.
-* [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool is full.
+* [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to `tx_pool.min_fee_rate` (pre-verification checks serialized size; post-verification admission checks cycle-aware `get_transaction_weight`).
+* [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The in-pool causal ancestors count (inclusive of self) must not exceed `tx_pool.max_ancestors_count`.
+* [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool capacity or a single-transition mutation limit (including the 100-transaction surviving causal family cap per ancestor root) was exceeded.
 * [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - The transaction is already in the pool.
+* [`PoolRejectedRBF (-1111)`](../enum.RPCError.html#variant.PoolRejectedRBF) - The transaction conflicts with existing pool transactions and does not satisfy the cycle-aware RBF fee requirement (`tx_pool.min_rbf_rate`).
 * [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Failed to resolve the referenced cells and headers used in the transaction, as inputs or dependencies.
 * [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Failed to verify the transaction.
 
@@ -4552,10 +4574,11 @@ The parameters and errors of this method are the same as `send_transaction`.
 ###### Errors
 
 * [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - The transaction is rejected by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
-* [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`.
-* [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The ancestors count must be greater than or equal to the config option `tx_pool.max_ancestors_count`.
-* [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool is full.
+* [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to `tx_pool.min_fee_rate` (pre-verification checks serialized size; post-verification admission checks cycle-aware `get_transaction_weight`).
+* [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The in-pool causal ancestors count (inclusive of self) must not exceed `tx_pool.max_ancestors_count`.
+* [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool capacity or a single-transition mutation limit (including the 100-transaction surviving causal family cap per ancestor root) was exceeded.
 * [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - The transaction is already in the pool.
+* [`PoolRejectedRBF (-1111)`](../enum.RPCError.html#variant.PoolRejectedRBF) - The transaction conflicts with existing pool transactions and does not satisfy the cycle-aware RBF fee requirement (`tx_pool.min_rbf_rate`).
 * [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Failed to resolve the referenced cells and headers used in the transaction, as inputs or dependencies.
 * [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Failed to verify the transaction.
 

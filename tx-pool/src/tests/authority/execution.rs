@@ -4404,7 +4404,7 @@ async fn cold_detail_rebuild_respects_heavy_read_permits_while_point_and_hot_que
         }));
     }
     assert!(
-        !pool.store.state_read().pending_ranks.is_current(
+        !pool.store.state_read().unproposed_ranks.is_current(
             pool.store.state_read().rank_generation,
             config().max_ancestors_count
         ),
@@ -4570,7 +4570,7 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
             let state = pool.store.state_read();
             assert!(
                 !state
-                    .pending_ranks
+                    .unproposed_ranks
                     .is_current(state.rank_generation, config().max_ancestors_count),
                 "stale rebuild after concurrent mutation must not be installed"
             );
@@ -4584,7 +4584,7 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
         let state = pool.store.state_read();
         assert!(
             state
-                .pending_ranks
+                .unproposed_ranks
                 .is_current(state.rank_generation, config().max_ancestors_count)
         );
     }

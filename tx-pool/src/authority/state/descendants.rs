@@ -174,7 +174,10 @@ impl AuthorityState {
     /// index also bounds ancestry for all accepted owners, including Proposed.
     /// If neither proves the limit, the caller must check the affected graph.
     pub(in crate::authority) fn certifies_ancestor_limit(&self, limit: usize) -> bool {
-        self.descendants.len() < limit || self.pending_ranks.is_current(self.rank_generation, limit)
+        self.descendants.len() < limit
+            || self
+                .unproposed_ranks
+                .is_current(self.rank_generation, limit)
     }
 
     fn ancestor_sum_with_scratch(
@@ -193,7 +196,7 @@ impl AuthorityState {
             return Ok(Aggregate::one(own));
         }
         if let Some(sum) = self
-            .pending_ranks
+            .unproposed_ranks
             .ancestors(self.rank_generation, limit, hash)
         {
             return Ok(sum);

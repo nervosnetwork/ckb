@@ -635,7 +635,7 @@ fn remaining_counter_exhaustion_rejects_before_any_owner_or_notice_change() {
             match counter {
                 "view counter" => state.view = u64::MAX,
                 "accepted revision" => state.accepted_revision = u64::MAX,
-                "accepted removal revision" => state.accepted_removal_revision = u64::MAX,
+                "accepted removal revision" => state.accepted_detach_revision = u64::MAX,
                 "wake pass" => state.waiters.get_mut(&key_op).unwrap().next_pass = u64::MAX,
                 _ => unreachable!(),
             }
@@ -1258,7 +1258,7 @@ fn pending_ranks_cannot_cross_a_clear_that_reuses_accepted_revision() {
     accept(&pool, transaction, 10_000, 1, Status::Pending);
     assert_eq!(pool.state_read().accepted_revision, accepted_revision);
     // Attempting to install ranks from the pre-clear view must be rejected.
-    pool.install_pending_ranks(
+    pool.install_unproposed_ranks(
         view,
         accepted_revision,
         rank_generation,

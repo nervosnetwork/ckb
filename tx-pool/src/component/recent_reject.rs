@@ -116,7 +116,7 @@ impl RecentReject {
 
     /// Store an already serialized public rejection payload.
     ///
-    /// The effect journal uses this entry point so its stable record owns only
+    /// The effect outbox uses this entry point so its stable record owns only
     /// an exact, bounded string rather than a rich verifier error that may
     /// contain shared packed views or other hidden allocations.
     pub(crate) fn put_serialized(&self, hash: &Byte32, json_string: &str) -> Result<(), AnyError> {
@@ -124,11 +124,12 @@ impl RecentReject {
         let shard = shard_name(self.get_shard(hash));
         let json_bytes = json_string.as_bytes();
 
-        // Fast path: hold the read lock across the DB write so that `shrink`
-        // cannot drop the column family while we write to it. Pure RocksDB
-        // memtable writes never invoke Tokio `block_on`, so avoid spinning up
-        // a Tokio blocking thread on every eviction; cold shard recreation and
-        // `shrink()` still offload via `block_offload`.
+        // Fast path: hold the read lock across `get_pinned` + `put` so that
+        // `shrink` cannot drop the column family while we update it. Direct
+        // RocksDB point lookup and memtable write never invoke Tokio
+        // `block_on`, so avoid spinning up a Tokio blocking thread on every
+        // eviction; cold shard recreation and `shrink()` still offload via
+        // `block_offload`.
         let written = {
             let db = self.db.read().map_err(|e| OtherError::new(e.to_string()))?;
             if db.has_cf(&shard) {
