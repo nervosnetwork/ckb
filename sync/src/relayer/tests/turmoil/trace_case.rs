@@ -11,6 +11,9 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "scenario", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum Case {
+    ProtocolChecks {
+        seed: u64,
+    },
     LateBackup {
         seed: u64,
     },
@@ -187,6 +190,7 @@ fn trace_worker() {
         return;
     };
     match serde_json::from_str::<Case>(&input).unwrap().resolve() {
+        Case::ProtocolChecks { seed } => check_protocol_states(seed),
         Case::LateBackup { seed } => failover::late_backup::run(seed),
         Case::Interrupted {
             seed,
@@ -232,6 +236,73 @@ fn trace_worker() {
             pressure,
         } => check_delayed_unknown_parents(seed, disconnect, reconnects, pressure),
     }
+}
+
+// Exercise the IBD protocol and two service boundaries in a fresh worker.
+// Only record completed state changes, never worker timing.
+fn check_protocol_states(seed: u64) {
+    use super::{REPLAY_EPOCH_MS, build_fixture_chain, progress};
+    use ckb_store::ChainStore;
+    use ckb_types::core::tx_pool::Reject;
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    progress(|| format!("seed={seed} protocol-checks"));
+    super::check_ibd_failover(seed);
+    progress(|| "ibd reassigned".into());
+
+    let (_source_runtime, source_chain, source, dep) = build_fixture_chain(REPLAY_EPOCH_MS);
+    let origin = source.shared().shared();
+    let height = origin.consensus().finalization_delay_length() + 1;
+    crate::tests::util::generate_blocks(origin, source_chain.chain_controller(), height);
+    let block = |n| {
+        let hash = origin.store().get_block_hash(n).unwrap();
+        Arc::new(origin.store().get_block(&hash).unwrap())
+    };
+    let (_runtime, chain, relay, _) = build_fixture_chain(REPLAY_EPOCH_MS);
+    let shared = relay.shared();
+    let controller = chain.chain_controller();
+    let child = block(2);
+    let hash = child.hash();
+    let (tx, rx) = std::sync::mpsc::channel();
+    shared.accept_remote_block(
+        controller,
+        ckb_chain::RemoteBlock {
+            block: child,
+            verify_callback: Box::new(move |result| {
+                tx.send(result).unwrap();
+            }),
+        },
+    );
+    let wait = |ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "service checkpoint timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&|| controller.get_orphan_block(shared.store(), &hash).is_some());
+    assert_eq!(shared.active_chain().tip_number(), 0);
+    progress(|| "orphan stored".into());
+    assert!(controller.blocking_process_block(block(1)).unwrap());
+    assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap());
+    wait(&|| shared.active_chain().tip_hash() == hash);
+    assert_eq!(controller.orphan_blocks_len(), 0);
+    progress(|| "orphan connected".into());
+
+    let pool = origin.tx_pool_controller();
+    let tip = origin.snapshot().tip_header().hash();
+    wait(&|| pool.get_tx_pool_info().unwrap().tip_hash == tip);
+    let tx = super::super::helper::new_transaction(&source, 0, &dep);
+    let hash = tx.hash();
+    pool.submit_local_tx(tx.clone()).unwrap().unwrap();
+    assert!(matches!(pool.submit_local_tx(tx).unwrap(), Err(Reject::Duplicated(id)) if id == hash));
+    progress(|| "duplicate rejected".into());
 }
 
 fn check_continuous_milestones(lines: &[&str], rounds: usize, interrupted: bool) {
@@ -353,6 +424,15 @@ fn launch(case: &Case, recovery: Option<(&Path, &str)>) -> (std::process::Output
 
 fn observe(input: &Case) -> Observation {
     let (seed, markers): (_, &[&str]) = match *input {
+        Case::ProtocolChecks { seed } => (
+            seed,
+            &[
+                "ibd reassigned",
+                "orphan stored",
+                "orphan connected",
+                "duplicate rejected",
+            ],
+        ),
         Case::LateBackup { seed } => (seed, &["stalled tip=0 ", "recovered tip="]),
         Case::Interrupted { seed, .. } => (
             seed,
@@ -568,7 +648,7 @@ fn reproduce(failure: &Failure) {
 fn reductions(case: Case) -> Vec<Case> {
     let mut variants = Vec::new();
     match case {
-        Case::LateBackup { .. } => {}
+        Case::ProtocolChecks { .. } | Case::LateBackup { .. } => {}
         Case::Interrupted {
             seed,
             fork,
@@ -818,7 +898,8 @@ impl Recording {
         assert!(
             matches!(
                 &self.case,
-                Case::LateBackup { .. }
+                Case::ProtocolChecks { .. }
+                    | Case::LateBackup { .. }
                     | Case::Continuous {
                         schedule: Some(_),
                         ..
@@ -884,9 +965,12 @@ fn replay_saved_trace() {
         assert!(
             matches!(
                 input,
-                Case::Continuous { .. } | Case::Interrupted { .. } | Case::LateBackup { .. }
+                Case::Continuous { .. }
+                    | Case::Interrupted { .. }
+                    | Case::LateBackup { .. }
+                    | Case::ProtocolChecks { .. }
             ),
-            "recording supports continuous, interrupted and late-backup cases"
+            "unsupported recording scenario"
         );
         let pair = run(input);
         let case = pair.case.clone();

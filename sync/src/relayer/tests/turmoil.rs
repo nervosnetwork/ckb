@@ -1706,6 +1706,10 @@ fn inflight_block_timeout_follows_simulated_time() {
 
 #[test]
 fn sync_headers_moves_to_another_peer_after_disconnect() {
+    check_ibd_failover(7);
+}
+
+fn check_ibd_failover(seed: u64) {
     let (_runtime, _chain, relayer, _) = build_fixture_chain(1);
     let consensus = relayer.shared().consensus().clone();
     let (outbound, mut receiver) = tokio::sync::mpsc::channel(4);
@@ -1716,7 +1720,7 @@ fn sync_headers_moves_to_another_peer_after_disconnect() {
     let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
     let peers = [PeerIndex::from(0), PeerIndex::from(1)];
     let mut sim = turmoil::Builder::new()
-        .rng_seed(7)
+        .rng_seed(seed)
         .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
         .simulation_duration(Duration::from_secs(5))
         .build();
