@@ -371,4 +371,390 @@ fn cached_packed_reuses_across_pending_churn_and_invalidates_on_proposed_changes
     let c5 = authority.capture_accepted();
     assert_ne!(c5.view, c4.view);
     assert_ne!(c5.proposed_revision, c4.proposed_revision);
+    assert!(
+        cache
+            .cached_packed(c5.view, c5.proposed_revision, max_ancestors, limits)
+            .is_none(),
+        "lifecycle view advance must invalidate CachedPacked"
+    );
+}
+
+#[test]
+fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control() {
+    use super::Cache;
+    use crate::authority::tests::common::{commit_admission, config, entry, store_with_config};
+
+    let large_cfg = ckb_app_config::TxPoolConfig {
+        max_tx_pool_size: 180_000_000,
+        max_ancestors_count: 1_000,
+        ..config()
+    };
+    let accept_large =
+        |store: &Store, tx: ckb_types::core::TransactionView, fee: u64, cycles: u64| {
+            let cand = entry(store, tx, crate::authority::model::Source::Local);
+            let (_, reject) =
+                commit_admission(store, &cand, fee, cycles, Status::Proposed, &large_cfg).unwrap();
+            assert!(reject.is_none(), "large fixture rejected: {reject:?}");
+            cand.hash()
+        };
+
+    fn padded_tx(
+        nonce: u32,
+        payload_bytes: usize,
+        deps: &[OutPoint],
+    ) -> ckb_types::core::TransactionView {
+        let mut builder = TransactionBuilder::default()
+            .version(nonce)
+            .output(ckb_types::packed::CellOutput::default())
+            .output_data(Bytes::from(vec![0u8; payload_bytes]).pack());
+        for dep in deps {
+            builder = builder.cell_dep(CellDep::new_builder().out_point(dep.clone()).build());
+        }
+        builder.build()
+    }
+
+    fn assert_same_packing(warm: &[crate::TxEntry], cold: &[crate::TxEntry], label: &str) {
+        let hashes = |xs: &[crate::TxEntry]| {
+            xs.iter()
+                .map(|e| e.transaction().hash())
+                .collect::<Vec<_>>()
+        };
+        let totals = |xs: &[crate::TxEntry]| {
+            (
+                xs.iter().map(|e| e.size).sum::<usize>(),
+                xs.iter().map(|e| e.cycles).sum::<u64>(),
+                xs.iter().map(|e| e.fee.as_u64()).sum::<u64>(),
+            )
+        };
+        assert_eq!(
+            hashes(warm),
+            hashes(cold),
+            "{label}: ordered hashes diverged"
+        );
+        assert_eq!(
+            totals(warm),
+            totals(cold),
+            "{label}: resource/fee totals diverged"
+        );
+    }
+
+    // 1. Audit counterexample (41 groups -> 4,018 children > 4,000 failure bound)
+    //    and control (40 groups -> 3,920 children < 4,000 failure bound).
+    for (groups, expect_initial_len) in [(41usize, 1usize), (40usize, 3usize)] {
+        let authority = store_with_config(&large_cfg);
+        let high = padded_tx(1, 8_000, &[]);
+        let high_hash = accept_large(&authority, high, 5_000_000, 1_000);
+        let mut nonce = 10u32;
+        for _ in 0..groups {
+            let p1 = accept_large(&authority, padded_tx(nonce, 295_000, &[]), 600_000, 1_000);
+            nonce += 1;
+            let p2 = accept_large(&authority, padded_tx(nonce, 295_000, &[]), 600_000, 1_000);
+            nonce += 1;
+            let deps = [OutPoint::new(p1, 0), OutPoint::new(p2, 0)];
+            for _ in 0..98 {
+                accept_large(&authority, padded_tx(nonce, 0, &deps), 6_000_000, 1_000);
+                nonce += 1;
+            }
+        }
+        let low = padded_tx(nonce, 190_000, &[]);
+        let low_hash = accept_large(&authority, low, 800_000, 1_000);
+
+        let captured = authority.capture_accepted();
+        assert!(!captured.dependencies.no_pool_parents);
+        let max_ancestors = 1_000;
+        let big = TemplatePackingLimits::new(596_000, 3_500_000_000);
+        let small = TemplatePackingLimits::new(586_000, 3_500_000_000);
+
+        let mut warm_cache = Cache::default();
+        let sel = warm_cache
+            .selection_captured(&captured, max_ancestors)
+            .unwrap();
+        let (initial, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, big)
+            .unwrap();
+        assert_eq!(initial.len(), expect_initial_len, "groups={groups} initial");
+        assert_eq!(initial[0].transaction().hash(), high_hash);
+
+        let (warm, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, small)
+            .unwrap();
+        let mut cold_cache = Cache::default();
+        let cold_sel = cold_cache
+            .selection_captured(&captured, max_ancestors)
+            .unwrap();
+        let (cold, _) = cold_cache
+            .pack_transactions(&cold_sel, &captured, max_ancestors, small)
+            .unwrap();
+
+        assert_eq!(
+            cold.len(),
+            3,
+            "groups={groups} cold should pack high + low + parent"
+        );
+        assert!(cold.iter().any(|e| e.transaction().hash() == low_hash));
+        assert_same_packing(&warm, &cold, &format!("shared-ancestor groups={groups}"));
+    }
+
+    // 2. Independent fast path around exact 3,999 / 4,000 / 4,001 failure-bound crossings.
+    for medium_count in [3_999usize, 4_000, 4_001] {
+        let authority = store_with_config(&large_cfg);
+        let high = padded_tx(1, 2_000, &[]);
+        let high_size = high.data().serialized_size_in_block();
+        accept_large(&authority, high, 5_000_000, 1_000);
+        let med_template = padded_tx(2, 9_000, &[]);
+        let med_size = med_template.data().serialized_size_in_block();
+        for i in 0..medium_count {
+            accept_large(
+                &authority,
+                padded_tx(10 + i as u32, 9_000, &[]),
+                1_000_000,
+                1_000,
+            );
+        }
+        let low = padded_tx(100_000, 2_000, &[]);
+        accept_large(&authority, low, 50_000, 1_000);
+
+        let captured = authority.capture_accepted();
+        assert!(captured.dependencies.no_pool_parents);
+        let big = TemplatePackingLimits::new(med_size + high_size - 1, u64::MAX);
+        let small = TemplatePackingLimits::new(med_size - 1, u64::MAX);
+        let max_ancestors = config().max_ancestors_count;
+
+        let mut warm_cache = Cache::default();
+        let sel = warm_cache
+            .selection_captured(&captured, max_ancestors)
+            .unwrap();
+        let (initial, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, big)
+            .unwrap();
+        // `>` check triggers break on the 4,001st consecutive failure.
+        assert_eq!(
+            initial.len(),
+            if medium_count > 4_000 { 1 } else { 2 },
+            "medium_count={medium_count} initial"
+        );
+        let (warm, _) = warm_cache
+            .pack_transactions(&sel, &captured, max_ancestors, small)
+            .unwrap();
+        let mut cold_cache = Cache::default();
+        let cold_sel = cold_cache
+            .selection_captured(&captured, max_ancestors)
+            .unwrap();
+        let (cold, _) = cold_cache
+            .pack_transactions(&cold_sel, &captured, max_ancestors, small)
+            .unwrap();
+        assert_eq!(
+            cold.len(),
+            2,
+            "medium_count={medium_count} small fits high+low"
+        );
+        assert_same_packing(
+            &warm,
+            &cold,
+            &format!("independent medium_count={medium_count}"),
+        );
+    }
+}
+
+#[test]
+fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_sequences() {
+    use super::Cache;
+    use crate::authority::tests::common::{config, delete, store};
+
+    let mut seed = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for scenario in ["independent", "dag_shared", "rbs_and_cycles"] {
+        let authority = store();
+        let mut cache = Cache::default();
+        let max_ancestors = config().max_ancestors_count;
+        let mut produced: Vec<OutPoint> = Vec::new();
+        let mut accepted_hashes: Vec<Byte32> = Vec::new();
+        let mut nonce = 70_000u32;
+
+        // Seed 28 transactions covering independent, shared-ancestor DAG, or RBS/cycles.
+        for i in 0..28usize {
+            nonce += 1;
+            let payload_len = (next_u64() as usize % 600) + 16;
+            let fee = (next_u64() % 50_000) + 1_000;
+            let cycles = (next_u64() % 4_000) + 500;
+            let status = if i % 6 == 0 {
+                Status::Pending
+            } else {
+                Status::Proposed
+            };
+            let mut builder = TransactionBuilder::default()
+                .version(nonce)
+                .output(ckb_types::packed::CellOutput::default())
+                .output_data(Bytes::from(vec![i as u8; payload_len]).pack());
+            match scenario {
+                "independent" => {}
+                "dag_shared" => {
+                    if !produced.is_empty() && i % 3 != 0 {
+                        let p1 = &produced[(next_u64() as usize) % produced.len()];
+                        builder =
+                            builder.cell_dep(CellDep::new_builder().out_point(p1.clone()).build());
+                        if produced.len() > 1 && i % 2 == 0 {
+                            let p2 = &produced[(next_u64() as usize) % produced.len()];
+                            if p2 != p1 {
+                                builder = builder
+                                    .cell_dep(CellDep::new_builder().out_point(p2.clone()).build());
+                            }
+                        }
+                    }
+                }
+                "rbs_and_cycles" => {
+                    // Pair transactions on external cells to create read-before-spend
+                    // edges and occasional mutual read/spend cycles.
+                    let cell_a = OutPoint::new(Byte32::new([(i % 5 + 1) as u8; 32]), 0);
+                    let cell_b = OutPoint::new(Byte32::new([((i + 1) % 5 + 1) as u8; 32]), 0);
+                    if i % 4 == 0 {
+                        builder = builder
+                            .input(CellInput::new(
+                                OutPoint::new(Byte32::new([0xa0 + i as u8; 32]), 0),
+                                0,
+                            ))
+                            .cell_dep(CellDep::new_builder().out_point(cell_a).build());
+                    } else if i % 4 == 1 {
+                        builder = builder
+                            .input(CellInput::new(
+                                OutPoint::new(Byte32::new([0xb0 + i as u8; 32]), 0),
+                                0,
+                            ))
+                            .cell_dep(CellDep::new_builder().out_point(cell_b).build());
+                    } else if !produced.is_empty() {
+                        let p = &produced[(next_u64() as usize) % produced.len()];
+                        builder =
+                            builder.cell_dep(CellDep::new_builder().out_point(p.clone()).build());
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let tx = builder.build();
+            let hash = accept(&authority, tx, fee, cycles, status);
+            if status == Status::Proposed {
+                produced.push(OutPoint::new(hash.clone(), 0));
+            }
+            accepted_hashes.push(hash);
+        }
+
+        // Sweep mixed byte/cycle limit trajectories, Pending churn, Proposed mutation,
+        // and same-hash exit + re-entry.
+        let limits_seq = [
+            TemplatePackingLimits::new(100_000, 1_000_000), // AllEligiblePacked
+            TemplatePackingLimits::new(90_000, 900_000),    // shrink both while still AllEligible
+            TemplatePackingLimits::new(120_000, 800_000),   // bytes grow, cycles shrink
+            TemplatePackingLimits::new(2_500, 20_000),      // partial pack (ExactLimitsOnly)
+            TemplatePackingLimits::new(2_000, 20_000),      // bytes shrink
+            TemplatePackingLimits::new(2_000, 30_000),      // bytes same, cycles grow
+            TemplatePackingLimits::new(3_500, 12_000),      // bytes grow, cycles shrink
+            TemplatePackingLimits::new(1_500, 50_000),      // bytes shrink, cycles grow
+            TemplatePackingLimits::new(1_500, 50_000),      // exact repeat (must hit)
+            TemplatePackingLimits::new(0, 0),               // empty limits
+            TemplatePackingLimits::new(usize::MAX, u64::MAX),
+        ];
+
+        for (step, &limits) in limits_seq.iter().enumerate() {
+            if step == 2 {
+                // Verify AllEligiblePacked reuses across shrinking/expanding limits above used.
+                let captured = authority.capture_accepted();
+                assert!(
+                    cache
+                        .cached_packed(
+                            captured.view,
+                            captured.proposed_revision,
+                            max_ancestors,
+                            limits,
+                        )
+                        .is_some(),
+                    "{scenario}: AllEligiblePacked must hit across different limits above used"
+                );
+            }
+            if step == 4 {
+                // Partial pack must NOT hit on different limits.
+                let captured = authority.capture_accepted();
+                assert!(
+                    cache
+                        .cached_packed(
+                            captured.view,
+                            captured.proposed_revision,
+                            max_ancestors,
+                            limits,
+                        )
+                        .is_none(),
+                    "{scenario}: ExactLimitsOnly must miss when limits change"
+                );
+            }
+            if step == 8 {
+                // Pure Pending churn preserves ExactLimitsOnly hit when limits match exactly.
+                let pending = accept(
+                    &authority,
+                    TransactionBuilder::default()
+                        .version(99_000 + step as u32)
+                        .build(),
+                    500,
+                    500,
+                    Status::Pending,
+                );
+                let captured = authority.capture_accepted();
+                assert!(
+                    cache
+                        .cached_packed(
+                            captured.view,
+                            captured.proposed_revision,
+                            max_ancestors,
+                            limits,
+                        )
+                        .is_some(),
+                    "{scenario}: ExactLimitsOnly must still hit on identical limits after Pending churn"
+                );
+                delete(&authority, authority.point(&pending).1.unwrap()).unwrap();
+            }
+            if step == 9 {
+                // Same-hash exit and re-entry with different fee invalidates cached owners.
+                let target_hash = accepted_hashes.last().unwrap().clone();
+                let old_owner = authority.point(&target_hash).1.unwrap();
+                let body = old_owner.transaction.as_ref().clone();
+                delete(&authority, old_owner).unwrap();
+                accept(&authority, body, 999_999, 500, Status::Proposed);
+            }
+
+            let captured = authority.capture_accepted();
+            let warm_sel = cache.selection_captured(&captured, max_ancestors).unwrap();
+            let (warm, _) = cache
+                .pack_transactions(&warm_sel, &captured, max_ancestors, limits)
+                .unwrap();
+
+            let mut fresh = Cache::default();
+            let fresh_sel = fresh.selection_captured(&captured, max_ancestors).unwrap();
+            let (cold, _) = fresh
+                .pack_transactions(&fresh_sel, &captured, max_ancestors, limits)
+                .unwrap();
+
+            let warm_hashes: Vec<_> = warm.iter().map(|e| e.transaction().hash()).collect();
+            let cold_hashes: Vec<_> = cold.iter().map(|e| e.transaction().hash()).collect();
+            assert_eq!(
+                warm_hashes, cold_hashes,
+                "{scenario} step {step} limits={limits:?}"
+            );
+            assert_eq!(
+                (
+                    warm.iter().map(|e| e.size).sum::<usize>(),
+                    warm.iter().map(|e| e.cycles).sum::<u64>(),
+                    warm.iter().map(|e| e.fee.as_u64()).sum::<u64>(),
+                ),
+                (
+                    cold.iter().map(|e| e.size).sum::<usize>(),
+                    cold.iter().map(|e| e.cycles).sum::<u64>(),
+                    cold.iter().map(|e| e.fee.as_u64()).sum::<u64>(),
+                ),
+                "{scenario} step {step} totals mismatch"
+            );
+        }
+    }
 }

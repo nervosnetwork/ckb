@@ -862,7 +862,7 @@ impl TxPoolController {
 
     /// query the details of a transaction in the pool
     pub fn get_tx_detail(&self, tx_hash: Byte32) -> Result<PoolTxDetailInfo, AnyError> {
-        self.run_read_sync(|pool| pool.detail_sync(&tx_hash))
+        self.run_read_sync(|pool| pool.detail_blocking(&self.handle, &tx_hash))
     }
 
     /// Saves tx pool into disk.

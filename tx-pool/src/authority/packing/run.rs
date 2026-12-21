@@ -12,11 +12,51 @@ use std::{
     collections::{BTreeSet, BinaryHeap},
 };
 
+/// Authoritative cross-limit validity domain produced by the packing algorithm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PackingCompleteness {
+    /// Every eligible `Proposed` transaction was packed before conditional
+    /// ordering (`used_bytes`/`used_cycles` are the exact pre-ordering totals).
+    /// Any `limits >= (used_bytes, used_cycles)` produces the same initial heap,
+    /// zero capacity failures, and identical output.
+    AllEligiblePacked { used_bytes: usize, used_cycles: u64 },
+    /// At least one eligible `Proposed` transaction was excluded by entry
+    /// filtering, remaining capacity, or failure/tail bounds. Reuse is sound
+    /// only when `limits == built_limits`.
+    ExactLimitsOnly,
+}
+
+impl PackingCompleteness {
+    pub(super) fn from_counts(
+        selected_count: usize,
+        eligible_count: usize,
+        used_bytes: usize,
+        used_cycles: u64,
+    ) -> Self {
+        if selected_count == eligible_count {
+            Self::AllEligiblePacked {
+                used_bytes,
+                used_cycles,
+            }
+        } else {
+            Self::ExactLimitsOnly
+        }
+    }
+
+    pub(super) fn matches_other_limits(self, limits: TemplatePackingLimits) -> bool {
+        match self {
+            Self::AllEligiblePacked {
+                used_bytes,
+                used_cycles,
+            } => used_bytes <= limits.serialized_bytes && used_cycles <= limits.cycles,
+            Self::ExactLimitsOnly => false,
+        }
+    }
+}
+
 pub(super) struct PackOutcome {
     pub(super) selected: Vec<usize>,
-    pub(super) used_bytes: usize,
-    pub(super) used_cycles: u64,
-    pub(super) has_unpacked_proposed: bool,
+    pub(super) completeness: PackingCompleteness,
 }
 
 /// Fast greedy packing for parent-free populations (`no_pool_parents == true`
@@ -48,9 +88,7 @@ pub(super) fn pack_independent(
     if heap_items.is_empty() {
         return Ok(PackOutcome {
             selected: Vec::new(),
-            used_bytes: 0,
-            used_cycles: 0,
-            has_unpacked_proposed: eligible_proposed > 0,
+            completeness: PackingCompleteness::from_counts(0, eligible_proposed, 0, 0),
         });
     }
     let mut heap = BinaryHeap::from(heap_items);
@@ -90,12 +128,15 @@ pub(super) fn pack_independent(
             break;
         }
     }
-    let has_unpacked_proposed = selected.len() < eligible_proposed;
+    let completeness = PackingCompleteness::from_counts(
+        selected.len(),
+        eligible_proposed,
+        selected_bytes,
+        selected_cycles,
+    );
     Ok(PackOutcome {
         selected,
-        used_bytes: selected_bytes,
-        used_cycles: selected_cycles,
-        has_unpacked_proposed,
+        completeness,
     })
 }
 
@@ -260,12 +301,15 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
             }
             self.reprice_descendants()?;
         }
-        let has_unpacked_proposed = selected.len() < eligible_count;
+        let completeness = PackingCompleteness::from_counts(
+            selected.len(),
+            eligible_count,
+            selected_bytes,
+            selected_cycles,
+        );
         Ok(PackOutcome {
             selected,
-            used_bytes: selected_bytes,
-            used_cycles: selected_cycles,
-            has_unpacked_proposed,
+            completeness,
         })
     }
 

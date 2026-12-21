@@ -70,7 +70,8 @@ mod tests;
 
 /// Bounded relay notification mailbox capacity between the publisher and relayer.
 pub(in crate::authority) const RELAY_MAILBOX_MAX_ITEMS: usize = 512;
-/// Maximum concurrent heavy pool-scan reads (all-IDs, entry-info, input-snapshot, fee estimation).
+/// Maximum concurrent heavy pool-scan reads (all-IDs, entry-info,
+/// input-snapshot, fee estimation, and cold detail ranking rebuilds).
 const MAX_CONCURRENT_HEAVY_READS: usize = 2;
 /// Milliseconds per hour for transaction expiry calculations.
 const MILLIS_PER_HOUR: u64 = 3_600_000;
@@ -271,6 +272,10 @@ pub(crate) struct Pool {
     local_headroom_cpu: Option<Arc<Semaphore>>,
     compute: compute::ComputePool,
     reads: Semaphore,
+    /// Serializes cold full-pool ranking rebuilds so concurrent `get_tx_detail`
+    /// callers share one rebuild per generation instead of capturing duplicate
+    /// full-pool owner snapshots or holding multiple heavy-read permits.
+    rank_rebuild: AsyncMutex<()>,
     input_snapshots: query::InputSnapshotCache,
     template: Option<Arc<Driver>>,
     recent: Option<Arc<RecentReject>>,
@@ -346,6 +351,7 @@ impl Pool {
                     .then(|| Arc::new(Semaphore::new(plan.local_headroom))),
                 compute,
                 reads: Semaphore::new(MAX_CONCURRENT_HEAVY_READS),
+                rank_rebuild: AsyncMutex::new(()),
                 input_snapshots: query::InputSnapshotCache::default(),
                 template,
                 recent,

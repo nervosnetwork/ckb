@@ -49,6 +49,28 @@ impl Pool {
         }
     }
 
+    async fn rank_rebuild_permit(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        let guard = tokio::select! {
+            guard = self.rank_rebuild.lock() => guard,
+            _ = self.stopped.cancelled() => return Err(Error::Closed)
+        };
+        self.open()?;
+        Ok(guard)
+    }
+
+    fn rank_rebuild_permit_blocking(
+        &self,
+        handle: &Handle,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        match self.rank_rebuild.try_lock() {
+            Ok(guard) => {
+                self.open()?;
+                Ok(guard)
+            }
+            Err(_) => block_offload(|| handle.block_on(self.rank_rebuild_permit())),
+        }
+    }
+
     /// Run a bounded read query inline when a read slot is immediately free,
     /// falling back to waiting on `self.reads` without duplicating sync/async paths.
     fn read_blocking<T>(
@@ -97,12 +119,28 @@ impl Pool {
         self.read_blocking(handle, || query::entry_info(&self.store, &self.config))
     }
 
-    pub(crate) fn detail_sync(
+    /// Cost-tiered `get_tx_detail`:
+    /// 1. Fast path (unknown/unaccepted hashes, hot rank cache, certified `Proposed`)
+    ///    completes without touching `rank_rebuild` or `self.reads`.
+    /// 2. Cold ranking rebuild acquires the single-flight `rank_rebuild` lock,
+    ///    re-checks the cache (sharing any just-installed ranking), and only if
+    ///    still cold acquires a heavy-read permit (`self.reads`) before capturing
+    ///    the full accepted pool and running `RankedPriorities::rebuild`.
+    pub(crate) fn detail_blocking(
         &self,
+        handle: &Handle,
         hash: &Byte32,
     ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
         self.open()?;
-        query::detail(&self.store, hash, &self.config)
+        let limit = self.config.max_ancestors_count;
+        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
+            return Ok(info);
+        }
+        let _rebuild = self.rank_rebuild_permit_blocking(handle)?;
+        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
+            return Ok(info);
+        }
+        self.read_blocking(handle, || self.store.rebuild_detail_permitted(hash, limit))
     }
 
     #[cfg(test)]
@@ -110,7 +148,17 @@ impl Pool {
         &self,
         hash: &Byte32,
     ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
-        self.detail_sync(hash)
+        self.open()?;
+        let limit = self.config.max_ancestors_count;
+        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
+            return Ok(info);
+        }
+        let _rebuild = self.rank_rebuild_permit().await?;
+        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
+            return Ok(info);
+        }
+        self.read(|| self.store.rebuild_detail_permitted(hash, limit))
+            .await
     }
 
     pub(crate) fn live_cell(

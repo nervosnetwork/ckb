@@ -24,7 +24,7 @@ use ckb_types::{
 };
 use graph::{Graph, Links};
 use ordering::CausalOrder;
-use run::PackingRun;
+use run::{PackingCompleteness, PackingRun};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 use traversal::Traversal;
 
@@ -401,14 +401,11 @@ fn package_order_key<'a>(
     )
 }
 
-/// Packing output with pre-RBS resource usage and completeness metadata for
-/// exact `CachedPacked` reuse across shrinking or growing block limits.
-pub(super) struct PackedSelection {
-    pub(super) transactions: Vec<TxEntry>,
-    pub(super) indices: Vec<usize>,
-    pub(super) used_bytes: usize,
-    pub(super) used_cycles: Cycle,
-    pub(super) has_unpacked_proposed: bool,
+/// Packing output paired with the packing algorithm's cross-limit validity proof.
+struct PackedSelection {
+    transactions: Vec<TxEntry>,
+    indices: Vec<usize>,
+    completeness: PackingCompleteness,
 }
 
 /// Prepared block-packing view over an immutable [`Selection`]. Conditional
@@ -434,7 +431,7 @@ impl BlockSelection<'_, '_> {
             .map(|packed| packed.transactions)
     }
 
-    pub(super) fn pack_transactions_with_indices(
+    fn pack_transactions_with_indices(
         self,
         limits: TemplatePackingLimits,
     ) -> Result<PackedSelection, PackingError> {
@@ -461,9 +458,7 @@ impl BlockSelection<'_, '_> {
                 return Ok(PackedSelection {
                     transactions: Vec::new(),
                     indices: Vec::new(),
-                    used_bytes: 0,
-                    used_cycles: 0,
-                    has_unpacked_proposed: !order.eligible.is_empty(),
+                    completeness: PackingCompleteness::from_counts(0, order.eligible.len(), 0, 0),
                 });
             };
             run.pack(max_consecutive_failures)?
@@ -476,9 +471,7 @@ impl BlockSelection<'_, '_> {
         Ok(PackedSelection {
             transactions,
             indices,
-            used_bytes: outcome.used_bytes,
-            used_cycles: outcome.used_cycles,
-            has_unpacked_proposed: outcome.has_unpacked_proposed,
+            completeness: outcome.completeness,
         })
     }
 }

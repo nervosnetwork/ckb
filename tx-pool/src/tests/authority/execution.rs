@@ -4372,3 +4372,275 @@ async fn clear_waits_for_its_own_publication_without_running_a_successor_callbac
     outbox.close();
     within(task).await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_detail_rebuild_respects_heavy_read_permits_while_point_and_hot_queries_bypass() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (pool, _, _, handle) = pool_fixture();
+    let mut target = None;
+    for nonce in 0..100u32 {
+        let hash = accept(
+            &pool.store,
+            output_tx(51_000 + nonce),
+            1_000 + u64::from(nonce),
+            10,
+            Status::Pending,
+        );
+        if nonce == 50 {
+            target = Some(hash);
+        }
+    }
+    let target = target.unwrap();
+    let unknown = output_tx(59_999).hash();
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let last_captured = Arc::new(AtomicUsize::new(0));
+    {
+        let rebuilds = Arc::clone(&rebuilds);
+        let last_captured = Arc::clone(&last_captured);
+        *pool.store.rank_rebuild_observer.lock() = Some(Arc::new(move |owners| {
+            rebuilds.fetch_add(1, Ordering::SeqCst);
+            last_captured.store(owners, Ordering::SeqCst);
+        }));
+    }
+    assert!(
+        !pool.store.state_read().pending_ranks.is_current(
+            pool.store.state_read().rank_generation,
+            config().max_ancestors_count
+        ),
+        "ranks must start cold"
+    );
+
+    // Saturate ALL heavy-read permits (0/2 available).
+    let permit_a = pool.reads.acquire().await.unwrap();
+    let permit_b = pool.reads.acquire().await.unwrap();
+    assert_eq!(pool.reads.available_permits(), 0);
+
+    // Point transaction query and unknown detail still complete without rebuilding ranks.
+    assert_eq!(
+        within(pool.transaction(&target))
+            .await
+            .unwrap()
+            .transaction
+            .unwrap()
+            .hash(),
+        target
+    );
+    assert_eq!(
+        within(pool.detail(&unknown)).await.unwrap().entry_status,
+        "unknown"
+    );
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
+
+    // Cold detail query CANNOT bypass `pool.reads` or prematurely capture owners.
+    let mut cold_future = Box::pin(pool.detail(&target));
+    assert!(futures_util::poll!(cold_future.as_mut()).is_pending());
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
+    assert_eq!(last_captured.load(Ordering::SeqCst), 0);
+
+    // Releasing one heavy-read permit unblocks the cold rebuild exactly once.
+    drop(permit_b);
+    let info = within(cold_future).await.unwrap();
+    assert_eq!(info.entry_status, "pending");
+    assert_eq!(info.pending_count, 100);
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(last_captured.load(Ordering::SeqCst), 100);
+    assert_eq!(pool.reads.available_permits(), 1);
+
+    // Re-saturate heavy-read permits: now that ranks are hot, BOTH sync and async
+    // detail queries succeed immediately without rebuilding or touching `pool.reads`.
+    let permit_b = pool.reads.acquire().await.unwrap();
+    assert_eq!(pool.reads.available_permits(), 0);
+    let hot_async = within(pool.detail(&target)).await.unwrap();
+    let hot_sync = pool.detail_blocking(&handle, &target).unwrap();
+    assert_eq!(hot_async.rank_in_pending, info.rank_in_pending);
+    assert_eq!(hot_sync.rank_in_pending, info.rank_in_pending);
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+    drop((permit_a, permit_b));
+    assert_eq!(pool.reads.available_permits(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_error_cancel_and_stop()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Single-flight sharing: 8 concurrent cold callers perform exactly 1 rebuild
+    //    while leaving the 2nd heavy-read permit free for `pool_ids`.
+    let (pool, _, _, _) = pool_fixture();
+    let mut target = None;
+    for nonce in 0..64u32 {
+        let hash = accept(
+            &pool.store,
+            output_tx(52_000 + nonce),
+            2_000 + u64::from(nonce),
+            10,
+            Status::Pending,
+        );
+        if nonce == 10 {
+            target = Some(hash);
+        }
+    }
+    let target = target.unwrap();
+    let rebuilds = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    {
+        let rebuilds = Arc::clone(&rebuilds);
+        let release = Arc::clone(&release);
+        *pool.store.rank_rebuild_observer.lock() = Some(Arc::new(move |_| {
+            rebuilds.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let (lock, cond) = &*release;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cond.wait(open).unwrap();
+            }
+        }));
+    }
+
+    let mut tasks = JoinSet::new();
+    for _ in 0..8 {
+        let pool = Arc::clone(&pool);
+        let target = target.clone();
+        tasks.spawn(async move { pool.detail(&target).await });
+    }
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first cold caller enters rebuild");
+    })
+    .await
+    .unwrap();
+    // Only 1 heavy-read permit is consumed; the other remains free for `pool_ids`.
+    assert_eq!(pool.reads.available_permits(), 1);
+    assert_eq!(within(pool.pool_ids()).await.unwrap().pending.len(), 64);
+    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
+
+    {
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+    }
+    let mut expected_rank = None;
+    while let Some(res) = within(tasks.join_next()).await {
+        let info = res.unwrap().unwrap();
+        assert_eq!(info.pending_count, 64);
+        if let Some(rank) = expected_rank {
+            assert_eq!(info.rank_in_pending, rank);
+        } else {
+            expected_rank = Some(info.rank_in_pending);
+        }
+    }
+    assert_eq!(
+        rebuilds.load(Ordering::SeqCst),
+        1,
+        "all 8 concurrent cold callers must share a single generation rebuild"
+    );
+    assert_eq!(pool.reads.available_permits(), 2);
+
+    // 2. Concurrent chain update and membership exit+re-entry mid-rebuild must NOT
+    //    install stale ranks; subsequent detail rebuilds fresh and installs.
+    for invalidate_by_chain in [true, false] {
+        let (pool, _, _, _) = pool_fixture();
+        let victim = output_tx(53_000 + u32::from(invalidate_by_chain));
+        let victim_hash = accept(&pool.store, victim.clone(), 5_000, 10, Status::Pending);
+        let probe = accept(
+            &pool.store,
+            output_tx(53_010 + u32::from(invalidate_by_chain)),
+            1_000,
+            10,
+            Status::Pending,
+        );
+        let hook_store = Arc::clone(&pool.store);
+        let victim_body = victim.clone();
+        let victim_id = victim_hash.clone();
+        *pool.store.rank_rebuild_observer.lock() = Some(Arc::new(move |_| {
+            if invalidate_by_chain {
+                let snap = hook_store.snapshot().1;
+                install_snapshot(&hook_store, snap, Vec::new()).unwrap();
+            } else {
+                let old = hook_store.point(&victim_id).1.unwrap();
+                delete(&hook_store, old).unwrap();
+                accept(&hook_store, victim_body.clone(), 100, 10, Status::Pending);
+            }
+        }));
+        let _ = within(pool.detail(&probe)).await.unwrap();
+        {
+            let state = pool.store.state_read();
+            assert!(
+                !state
+                    .pending_ranks
+                    .is_current(state.rank_generation, config().max_ancestors_count),
+                "stale rebuild after concurrent mutation must not be installed"
+            );
+        }
+        *pool.store.rank_rebuild_observer.lock() = None;
+        let fresh = within(pool.detail(&probe)).await.unwrap();
+        assert_eq!(
+            fresh.rank_in_pending,
+            if invalidate_by_chain { 2 } else { 1 }
+        );
+        let state = pool.store.state_read();
+        assert!(
+            state
+                .pending_ranks
+                .is_current(state.rank_generation, config().max_ancestors_count)
+        );
+    }
+
+    // 3. Error recovery: failing rebuild releases lock and permit cleanly.
+    let (pool, _, _, _) = pool_with_config(TxPoolConfig {
+        max_ancestors_count: 2,
+        ..config()
+    });
+    let root = accept(&pool.store, output_tx(54_000), 1_000, 10, Status::Pending);
+    let child = accept(
+        &pool.store,
+        spend(54_001, &[OutPoint::new(root.clone(), 0)], &[]),
+        1_000,
+        10,
+        Status::Pending,
+    );
+    // Insert a 3rd-level descendant bypassing pool.config limit via default config
+    // so cold ranking rebuild hits `ExceededMaximumAncestorsCount`.
+    let deep = accept(
+        &pool.store,
+        spend(54_002, &[OutPoint::new(child.clone(), 0)], &[]),
+        1_000,
+        10,
+        Status::Pending,
+    );
+    // Querying `root` passes its own ancestor check (1 <= 2), acquires
+    // `rank_rebuild` + `reads`, and hits `ExceededMaximumAncestorsCount`
+    // inside `RankedPriorities::rebuild`, releasing both guards on error.
+    assert!(within(pool.detail(&root)).await.is_err());
+    assert_eq!(pool.reads.available_permits(), 2);
+    delete(&pool.store, pool.store.point(&deep).1.unwrap()).unwrap();
+    assert_eq!(
+        within(pool.detail(&child)).await.unwrap().ancestors_count,
+        1
+    );
+    assert_eq!(pool.reads.available_permits(), 2);
+
+    // 4. Cancellation and shutdown while waiting on `reads` / `rank_rebuild`
+    //    wake all waiters cleanly without leaking permits.
+    let (pool, _, _, _) = pool_fixture();
+    let target = accept(&pool.store, output_tx(55_000), 1_000, 10, Status::Pending);
+    let held = pool.reads.acquire_many(2).await.unwrap();
+    {
+        let mut canceled = Box::pin(pool.detail(&target));
+        assert!(futures_util::poll!(canceled.as_mut()).is_pending());
+        // Dropping `canceled` releases `rank_rebuild` immediately.
+    }
+    let mut waiter_reads = Box::pin(pool.detail(&target));
+    assert!(futures_util::poll!(waiter_reads.as_mut()).is_pending());
+    let mut waiter_mutex = Box::pin(pool.detail(&target));
+    assert!(futures_util::poll!(waiter_mutex.as_mut()).is_pending());
+
+    pool.stop();
+    assert!(matches!(within(waiter_reads).await, Err(Error::Closed)));
+    assert!(matches!(within(waiter_mutex).await, Err(Error::Closed)));
+    drop(held);
+    assert_eq!(pool.reads.available_permits(), 2);
+}

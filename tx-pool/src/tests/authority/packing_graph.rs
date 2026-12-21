@@ -1148,10 +1148,12 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
         .unwrap();
     assert_eq!(packed_two.len(), 2);
 
-    // Shrinking bytes by 10 (e.g. a new Pending proposal arrived) still fits
-    // the packed prefix and cannot allow the skipped 3rd tx to fit -> cache HIT.
+    // Partial pack (`ExactLimitsOnly`): identical limits hit, any changed
+    // limits miss (preserving exact equivalence with entry filtering and
+    // consecutive-failure bounds).
+    assert!(cache.cached_packed(7, 3, 100, two_limit).is_some());
     let shrunk = TemplatePackingLimits::new(sizes[0] + sizes[1] + 40, 1_000);
-    assert!(cache.cached_packed(7, 3, 100, shrunk).is_some());
+    assert!(cache.cached_packed(7, 3, 100, shrunk).is_none());
 
     // Shrinking below used_bytes -> cache MISS.
     let too_small = TemplatePackingLimits::new(sizes[0] + sizes[1] - 1, 1_000);
@@ -1161,8 +1163,8 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
     let expanded = TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2], 1_000);
     assert!(cache.cached_packed(7, 3, 100, expanded).is_none());
 
-    // After packing ALL eligible Proposed txs, both larger and still-fitting
-    // smaller limits hit the cache.
+    // After packing ALL eligible Proposed txs (`AllEligiblePacked`), any limit
+    // that still fits `(used_bytes, used_cycles)` hits the cache.
     let (packed_all, _) = cache
         .pack_transactions(&selection, &captured, 100, expanded)
         .unwrap();
@@ -1177,6 +1179,26 @@ fn cached_packed_reuses_exact_prefix_across_limit_changes() {
             )
             .is_some()
     );
+    assert!(
+        cache
+            .cached_packed(
+                7,
+                3,
+                100,
+                TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2], 300)
+            )
+            .is_some()
+    );
     assert!(cache.cached_packed(7, 3, 100, expanded).is_some());
     assert!(cache.cached_packed(7, 3, 100, two_limit).is_none());
+    assert!(
+        cache
+            .cached_packed(
+                7,
+                3,
+                100,
+                TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2], 299)
+            )
+            .is_none()
+    );
 }

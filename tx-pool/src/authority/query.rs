@@ -267,6 +267,7 @@ pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
     Ok(result)
 }
 
+#[cfg(test)]
 pub(super) fn detail(
     store: &Store,
     hash: &Byte32,
@@ -607,45 +608,83 @@ impl Store {
         }
     }
 
-    pub(super) fn ranked_detail(
+    /// Single authoritative rule for whether `state` can answer `get_tx_detail`
+    /// without a full-pool `RankedPriorities::rebuild`:
+    /// - `Ok(Ok(info))`: unknown/unaccepted hash, current rank cache hit, or
+    ///   `Proposed` with certified ancestor bound.
+    /// - `Ok(Err(stats))`: a cold full-pool ranking rebuild is required.
+    fn classify_detail_under_read(
+        state: &super::state::AuthorityState,
+        key: &[u8; 32],
+        limit: usize,
+    ) -> Result<Result<PoolTxDetailInfo, DetailStats>, Error> {
+        let Some(owner) = state.owners.get(key).filter(|e| e.accepted().is_some()) else {
+            return Ok(Ok(PoolTxDetailInfo::with_unknown()));
+        };
+        let ancestors = state.ancestor_sum(owner, limit)?;
+        let stats = DetailStats::capture(state, owner, ancestors)?;
+        // Proposed has no pending position. Preserve the whole-pool ancestor
+        // check even for a caller with a stricter limit.
+        if state.pending_ranks.is_current(state.rank_generation, limit)
+            || (stats.status == Status::Proposed && state.certifies_ancestor_limit(limit))
+        {
+            Ok(Ok(stats.into_info(&state.pending_ranks)))
+        } else {
+            Ok(Err(stats))
+        }
+    }
+
+    /// Answer `get_tx_detail` without capturing the full pool or acquiring a
+    /// heavy-read permit.
+    ///
+    /// Returns `Ok(Some(info))` for unknown/unaccepted hashes, hot rank-cache
+    /// hits, and `Proposed` entries when the ancestor limit is already certified.
+    /// Returns `Ok(None)` with all `Store` locks released ONLY when a cold
+    /// full-pool `RankedPriorities::rebuild` is required.
+    pub(super) fn try_detail_without_rebuild(
         &self,
         hash: &Byte32,
         limit: usize,
-    ) -> Result<PoolTxDetailInfo, Error> {
+    ) -> Result<Option<PoolTxDetailInfo>, Error> {
         let key = hash_key(hash);
-        // Never park the runtime worker or walk the graph inline.
+        // Inline zero-offload fast path for absent hashes and small hot caches.
         if let Some(state) = self.try_state_read() {
             let Some(owner) = state.owners.get(&key).filter(|e| e.accepted().is_some()) else {
-                return Ok(PoolTxDetailInfo::with_unknown());
+                return Ok(Some(PoolTxDetailInfo::with_unknown()));
             };
             if state.pending_ranks.fits_inline()
                 && let Some(sum) = state
                     .pending_ranks
                     .ancestors(state.rank_generation, limit, &key)
             {
-                return Ok(
-                    DetailStats::capture(&state, owner, sum)?.into_info(&state.pending_ranks)
-                );
+                return Ok(Some(
+                    DetailStats::capture(&state, owner, sum)?.into_info(&state.pending_ranks),
+                ));
             }
         }
-        crate::util::block_offload(|| self.load_detail(&key, limit))
+        crate::util::block_offload(|| {
+            let state = self.state_read();
+            Ok(Self::classify_detail_under_read(&state, &key, limit)?.ok())
+        })
     }
 
-    fn load_detail(&self, key: &[u8; 32], limit: usize) -> Result<PoolTxDetailInfo, Error> {
+    /// Cold-cache ranking rebuild executed only after the caller holds `Pool`'s
+    /// single-flight rank-rebuild guard and heavy-read concurrency permit.
+    ///
+    /// Re-checks live state under `state.read()` before capturing owners so
+    /// concurrent rebuilds or membership changes never duplicate work.
+    pub(super) fn rebuild_detail_permitted(
+        &self,
+        hash: &Byte32,
+        limit: usize,
+    ) -> Result<PoolTxDetailInfo, Error> {
+        let key = hash_key(hash);
         let (view, accepted_revision, generation, snapshot, owners, stats) = {
             let state = self.state_read();
-            let Some(owner) = state.owners.get(key).filter(|e| e.accepted().is_some()) else {
-                return Ok(PoolTxDetailInfo::with_unknown());
+            let stats = match Self::classify_detail_under_read(&state, &key, limit)? {
+                Ok(info) => return Ok(info),
+                Err(stats) => stats,
             };
-            let ancestors = state.ancestor_sum(owner, limit)?;
-            let stats = DetailStats::capture(&state, owner, ancestors)?;
-            // Proposed has no pending position. Preserve the whole-pool
-            // ancestor check even for a caller with a stricter limit.
-            if state.pending_ranks.is_current(state.rank_generation, limit)
-                || (stats.status == Status::Proposed && state.certifies_ancestor_limit(limit))
-            {
-                return Ok(stats.into_info(&state.pending_ranks));
-            }
             let owners: Vec<Arc<Entry>> = state
                 .owners
                 .values()
@@ -661,11 +700,27 @@ impl Store {
                 stats,
             )
         };
+        #[cfg(test)]
+        if let Some(observer) = self.rank_rebuild_observer.lock().clone() {
+            observer(owners.len());
+        }
         let ranks =
             RankedPriorities::rebuild(&owners, &snapshot, generation, limit, stats.pending_count)?;
         let info = stats.into_info(&ranks);
         self.install_pending_ranks(view, accepted_revision, generation, ranks);
         Ok(info)
+    }
+
+    #[cfg(test)]
+    pub(super) fn ranked_detail(
+        &self,
+        hash: &Byte32,
+        limit: usize,
+    ) -> Result<PoolTxDetailInfo, Error> {
+        if let Some(info) = self.try_detail_without_rebuild(hash, limit)? {
+            return Ok(info);
+        }
+        crate::util::block_offload(|| self.rebuild_detail_permitted(hash, limit))
     }
 }
 

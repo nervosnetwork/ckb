@@ -4,7 +4,10 @@
 //! - `CachedPacked`: O(1) revision-keyed block packing reuse when no `Proposed`
 //!   membership changed since the last template build.
 
-use super::{Candidate, Graph, PackedSelection, Selection, SelectionGraph, TemplatePackingLimits};
+use super::{
+    Candidate, Graph, PackedSelection, PackingCompleteness, Selection, SelectionGraph,
+    TemplatePackingLimits,
+};
 use crate::{
     authority::{
         model::{self, Error, Status},
@@ -81,32 +84,19 @@ struct PackedKey {
 struct CachedPacked {
     key: PackedKey,
     built_limits: TemplatePackingLimits,
-    used_bytes: usize,
-    used_cycles: u64,
-    has_unpacked_proposed: bool,
+    completeness: PackingCompleteness,
     transactions: Vec<TxEntry>,
     owners: Vec<Weak<model::Entry>>,
 }
 
 impl CachedPacked {
-    /// A cached packing result is exact for `limits` whenever:
-    /// - `(view, proposed_revision, max_ancestors)` matches, and either
-    /// - `limits` equals `built_limits` exactly, or
-    /// - the packed prefix still fits inside `limits` AND either every eligible
-    ///   Proposed transaction was already packed or `limits` did not expand
-    ///   beyond `built_limits` (so no skipped transaction could newly fit).
+    /// A cached packing result is exact for `limits` whenever `(view,
+    /// proposed_revision, max_ancestors)` matches and either `limits` equals
+    /// `built_limits` or the packing run proved `AllEligiblePacked` with
+    /// `used <= limits`.
     fn matches(&self, key: PackedKey, limits: TemplatePackingLimits) -> bool {
-        if self.key != key {
-            return false;
-        }
-        if self.built_limits == limits {
-            return true;
-        }
-        self.used_bytes <= limits.serialized_bytes
-            && self.used_cycles <= limits.cycles
-            && (!self.has_unpacked_proposed
-                || (limits.serialized_bytes <= self.built_limits.serialized_bytes
-                    && limits.cycles <= self.built_limits.cycles))
+        self.key == key
+            && (self.built_limits == limits || self.completeness.matches_other_limits(limits))
     }
 }
 
@@ -240,9 +230,7 @@ impl Cache {
         let PackedSelection {
             transactions: selected,
             indices,
-            used_bytes,
-            used_cycles,
-            has_unpacked_proposed,
+            completeness,
         } = selection
             .for_block()
             .and_then(|block| block.pack_transactions_with_indices(limits))?;
@@ -254,9 +242,7 @@ impl Cache {
         self.packed = Some(CachedPacked {
             key,
             built_limits: limits,
-            used_bytes,
-            used_cycles,
-            has_unpacked_proposed,
+            completeness,
             transactions: selected.clone(),
             owners: weak_owners,
         });

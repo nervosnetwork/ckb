@@ -165,6 +165,9 @@ const BUDGET_COOLDOWN_TTL: Duration = Duration::from_secs(30);
 /// remote transactions that recently exhausted their VM CPU-time budget.
 type CooldownKey = ([u8; 32], [u8; 32]);
 
+#[cfg(test)]
+pub(super) type RankRebuildObserverHook = Arc<dyn Fn(usize) + Send + Sync>;
+
 /// Acyclic lock hierarchy:
 ///   1. `state: RwLock<AuthorityState>`
 ///   2. Leaf bookkeeping locks:
@@ -179,6 +182,8 @@ pub(super) struct Store {
     pub(super) verify_observer: Mutex<Option<VerifyObserverHook>>,
     #[cfg(test)]
     pub(super) preview_observer: Mutex<Option<VerifyObserverHook>>,
+    #[cfg(test)]
+    pub(super) rank_rebuild_observer: Mutex<Option<RankRebuildObserverHook>>,
     state: RwLock<AuthorityState>,
     reorg: ReorgGate,
     arrival: AtomicU64,
@@ -225,6 +230,8 @@ impl Store {
             verify_observer: Mutex::new(None),
             #[cfg(test)]
             preview_observer: Mutex::new(None),
+            #[cfg(test)]
+            rank_rebuild_observer: Mutex::new(None),
             state: RwLock::new(AuthorityState::new(snapshot)),
             reorg: ReorgGate::default(),
             arrival: AtomicU64::new(0),
