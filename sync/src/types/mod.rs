@@ -541,13 +541,24 @@ impl DownloadScheduler {
 }
 
 #[derive(Clone, Default)]
-struct InflightClock {
+pub(crate) struct DownloadClock {
     #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     simulation: Option<(u64, tokio::time::Instant, tokio::runtime::Handle)>,
 }
 
-impl InflightClock {
-    fn now_millis(&self) -> u64 {
+impl DownloadClock {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub(crate) fn simulated(base_ms: u64) -> Self {
+        Self {
+            simulation: Some((
+                base_ms,
+                tokio::time::Instant::now(),
+                tokio::runtime::Handle::current(),
+            )),
+        }
+    }
+
+    pub(crate) fn now_millis(&self) -> u64 {
         #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
         if let Some((base, start, runtime)) = &self.simulation {
             // BlockDownload runs on an OS thread. Read the same virtual time
@@ -568,7 +579,7 @@ pub struct InflightBlocks {
     time_analyzer: TimeAnalyzer,
     pub(crate) adjustment: bool,
     pub(crate) protect_num: usize,
-    clock: InflightClock,
+    clock: DownloadClock,
 }
 
 impl Default for InflightBlocks {
@@ -581,7 +592,7 @@ impl Default for InflightBlocks {
             time_analyzer: TimeAnalyzer::default(),
             adjustment: true,
             protect_num: MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT,
-            clock: InflightClock::default(),
+            clock: DownloadClock::default(),
         }
     }
 }
@@ -623,11 +634,7 @@ impl InflightBlocks {
             self.inflight_states.is_empty(),
             "set simulation time before creating requests"
         );
-        self.clock.simulation = Some((
-            unix_time,
-            tokio::time::Instant::now(),
-            tokio::runtime::Handle::current(),
-        ));
+        self.clock = DownloadClock::simulated(unix_time);
     }
 
     pub fn blocks_iter(&self) -> impl Iterator<Item = (&PeerIndex, &HashSet<BlockNumberAndHash>)> {
@@ -1140,7 +1147,8 @@ impl SyncShared {
     }
 
     /// Configure clocks on the simulated Tokio runtime before creating requests.
-    /// Only in-flight block timing is shared with the download worker.
+    /// In-flight timestamps use their own epoch. The download worker inherits
+    /// the host's Unix time when it starts.
     #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     pub fn use_simulation_clock(&self, inflight_epoch_ms: u64) {
         self.state.use_simulation_clock();

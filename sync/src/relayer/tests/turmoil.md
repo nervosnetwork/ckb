@@ -210,17 +210,17 @@ Tentacle disconnection, header responses, or block download.
 
 The block in-flight tracker has a separate simulated millisecond clock.
 The three-block scenario drops one response and verifies that the request remains
-in flight at the exact timeout and is retried after the boundary. This clock also
-requires accesses on the same simulated runtime; it does not virtualize wall-clock
-reads in real chain-service threads.
+in flight at the exact timeout and is retried after the boundary. The tracker
+reads elapsed time from the host runtime, including on the download thread.
 
 Scenarios that call `ckb_systemtime::with_simulation_clock` additionally install
 a scoped, thread-local Unix clock around the run, following Fiber's approach.
-Calls made inside a Turmoil host observe its virtual epoch and elapsed time; calls
-outside a host fall back to the normal clock. This lets block selection check the
-two-second pending compact-block deadline with simulated time. The hook is not
-propagated to other threads and does not cover direct `SystemTime` reads. The
-separate in-flight clock and monotonic node clock are still required.
+The host and its dedicated `BlockDownload` thread use the host's virtual Unix
+time. At thread creation the worker captures the current Unix timestamp and
+the host runtime, then advances from that timestamp with the runtime clock.
+This keeps the two-second compact-block grace period, header age and worker
+start time on the same timeline. Other OS threads and direct `SystemTime`
+reads remain outside this clock. In-flight requests retain their own epoch.
 
 This is a protocol-level experiment, not a full node simulator. A recording protocol
 context forwards outgoing messages through a bounded queue to a Turmoil TCP writer;
@@ -297,9 +297,7 @@ request checks that the actual request is retried after the virtual download
 timeout before releasing the link. These timing scenarios use the inline block
 fetch adapter described below. A restart case instead uses the real block-download
 thread, checks that it exits when its queue closes, reopens a real RocksDB and
-continues synchronization. The worker reads the host's virtual clock for
-in-flight block timestamps so expiry checks use the same time base. Its
-thread scheduling and other wall-clock reads remain outside the simulation.
+continues synchronization. The OS still schedules the download thread.
 Another scenario starts the follower on a distinct shorter fork and checks that
 the real chain service reorganizes to the source tip before transaction relay.
 The initial fixture blocks are inserted with verification disabled; downloaded

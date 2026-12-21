@@ -78,6 +78,37 @@ struct FetchCMD {
     ibd_state: IBDState,
 }
 
+const DOWNLOAD_THREAD: &str = "BlockDownload";
+
+fn spawn_download_worker(
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    let run = {
+        use crate::types::DownloadClock;
+
+        // Turmoil's Unix clock is host-local. Capture its epoch and runtime
+        // before crossing the thread boundary, not a fixed timestamp per job.
+        let clock = ckb_systemtime::simulation_clock_active()
+            .then(|| DownloadClock::simulated(unix_time_as_millis()));
+        move || {
+            let Some(clock) = clock else { return run() };
+            // Each dedicated worker owns one clock for its entire lifetime.
+            thread_local! {
+                static CLOCK: std::cell::OnceCell<DownloadClock> = const { std::cell::OnceCell::new() };
+            }
+            CLOCK.with(|slot| assert!(slot.set(clock).is_ok()));
+            ckb_systemtime::with_simulation_clock(
+                || CLOCK.with(|slot| slot.get().map(DownloadClock::now_millis)),
+                run,
+            )
+        }
+    };
+    std::thread::Builder::new()
+        .name(DOWNLOAD_THREAD.into())
+        .spawn(run)
+}
+
 struct BlockFetchCMD {
     sync_shared: Arc<SyncShared>,
     p2p_control: ServiceControl,
@@ -854,26 +885,22 @@ impl Synchronizer {
                         })
                         .unwrap();
                     self.fetch_channel = Some(sender);
-                    let thread = ::std::thread::Builder::new();
                     let number = self.shared.state().shared_best_header_ref().number();
-                    const THREAD_NAME: &str = "BlockDownload";
                     let sync_shared: Arc<SyncShared> = Arc::to_owned(self.shared());
-                    let blockdownload_jh = thread
-                        .name(THREAD_NAME.into())
-                        .spawn(move || {
-                            let stop_signal = new_crossbeam_exit_rx();
-                            BlockFetchCMD {
-                                sync_shared,
-                                p2p_control,
-                                recv,
-                                number,
-                                can_start: CanStart::MinWorkNotReach,
-                                start_timestamp: unix_time_as_millis(),
-                            }
-                            .run(stop_signal);
-                        })
-                        .expect("download thread can't start");
-                    register_thread(THREAD_NAME, blockdownload_jh);
+                    let blockdownload_jh = spawn_download_worker(move || {
+                        let stop_signal = new_crossbeam_exit_rx();
+                        BlockFetchCMD {
+                            sync_shared,
+                            p2p_control,
+                            recv,
+                            number,
+                            can_start: CanStart::MinWorkNotReach,
+                            start_timestamp: unix_time_as_millis(),
+                        }
+                        .run(stop_signal);
+                    })
+                    .expect("download thread can't start");
+                    register_thread(DOWNLOAD_THREAD, blockdownload_jh);
                 }
             },
             None => {
@@ -1094,6 +1121,51 @@ mod block_fetch_cmd_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn download_worker_respects_compact_block_grace_period() {
+        let (shared, _chain) = build_chain(0);
+        let mut sim = turmoil::Builder::new()
+            .epoch(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .build();
+        sim.client("sync", async move {
+            let hash = Byte32::zero();
+            let sent = unix_time_as_millis();
+            shared
+                .state()
+                .pending_compact_blocks()
+                .await
+                .insert(hash.clone(), (Default::default(), Default::default(), sent));
+            let (tick, ticks) = channel::bounded(1);
+            let (reply, replies) = channel::bounded(1);
+            let worker = spawn_download_worker(move || {
+                while ticks.recv().is_ok() {
+                    let now = unix_time_as_millis();
+                    let ready = shared.state().compare_with_pending_compact(&hash, now);
+                    reply.send((now, ready)).unwrap();
+                }
+            })?;
+            for (delay, elapsed, ready) in [(0, 0, false), (2000, 2000, false), (1, 2001, true)] {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                tick.send(()).unwrap();
+                assert_eq!(
+                    replies.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    (sent + elapsed, ready)
+                );
+            }
+            drop(tick);
+            worker.join().unwrap();
+            Ok(())
+        });
+        ckb_systemtime::with_simulation_clock(
+            || turmoil::since_epoch().map(|time| time.as_millis() as u64),
+            || sim.run(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn simulated_fetch_breaks_ties_by_peer_index() {
         let (shared, chain) = build_chain(0);
         shared.state().use_simulation_clock();
@@ -1145,12 +1217,13 @@ mod block_fetch_cmd_tests {
                 ibd_state: IBDState::Out,
             })
             .unwrap();
-        let handle = std::thread::spawn(move || {
+        let handle = spawn_download_worker(move || {
             let _ = started_sender.send(());
             worker.run(stop_signal);
             drop(worker);
             let _ = done_sender.send(());
-        });
+        })
+        .unwrap();
         if started.recv_timeout(Duration::from_secs(30)).is_err() {
             let _ = stop_sender.try_send(());
             panic!("worker did not start in time");
