@@ -544,21 +544,7 @@ impl Store {
     fn capture(&self, accepted_only: bool) -> Captured {
         self.reorg.wait_if_pending();
         let state = self.state.read();
-        let all_accepted = state.usage.accepted.items == state.owners.len();
-        let mut owners = Vec::with_capacity(if accepted_only {
-            state.usage.accepted.items
-        } else {
-            state.owners.len()
-        });
-        if !accepted_only || all_accepted {
-            owners.extend(state.owners.values().cloned());
-        } else {
-            for entry in state.owners.values() {
-                if entry.accepted().is_some() {
-                    owners.push(Arc::clone(entry));
-                }
-            }
-        }
+        let owners = state.collect_owners(accepted_only);
         let dependencies = DependencyFacts {
             no_pool_parents: state.children.is_empty(),
             no_spent_deps: state.spent_deps_count == 0,

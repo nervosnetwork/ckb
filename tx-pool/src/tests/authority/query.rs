@@ -767,11 +767,11 @@ fn replacement_fee_walks_only_target_descendants_and_counts_shared_fanout_once()
         ..rbf_config()
     };
     let AcceptedPoint {
-        entry: owner,
+        transaction: owner_tx,
         descendants,
         ..
     } = store.accepted_point(&hash, true).unwrap();
-    assert_eq!(owner.hash(), hash);
+    assert_eq!(owner_tx.hash(), hash);
     let descendants = descendants.unwrap();
     assert_eq!(descendants.count, readers.len() + 2);
     assert_eq!(descendants.fee, 10 + readers.len() as u128 + 7);
@@ -1024,16 +1024,18 @@ fn cold_detail_runs_ancestor_sum_once_and_hot_pending_skips_recomputation() {
             .swap(0, Ordering::SeqCst)
     };
 
-    // Cold Pending query must not run ancestor_sum in `try_detail_without_rebuild`;
-    // it runs exactly once under `rebuild_detail_permitted`.
+    // Cold Pending query must not run `state.ancestor_sum` either in
+    // `try_detail_without_rebuild` or under `rebuild_detail_permitted`'s read
+    // lock; `RankedPriorities::rebuild` computes the target aggregate off-lock
+    // inside the same single traversal.
     let _ = reset_calls();
     let cold = store.ranked_detail(&c, limit).unwrap();
     assert_eq!(cold.ancestors_count, 2);
     assert_eq!(cold.pending_count, 3);
     assert_eq!(
         reset_calls(),
-        1,
-        "cold detail query must call ancestor_sum at most once"
+        0,
+        "cold detail query must derive target ancestors inside RankedPriorities::rebuild with zero read-lock ancestor_sum calls"
     );
 
     // Hot inline Pending query hits `unproposed_ranks` with zero `ancestor_sum` calls.
@@ -1046,8 +1048,13 @@ fn cold_detail_runs_ancestor_sum_once_and_hot_pending_skips_recomputation() {
         "hot inline detail query must skip ancestor_sum"
     );
 
-    // Proposed entry with certified limit succeeds without rebuilding ranks.
+    // Parent-free certified Proposed entry succeeds inline without rebuilding ranks or walking ancestors.
     let prop = store.ranked_detail(&p, limit).unwrap();
     assert_eq!(prop.entry_status, "proposed");
     assert_eq!(prop.ancestors_count, 0);
+    assert_eq!(
+        reset_calls(),
+        0,
+        "parent-free certified Proposed query must finish inline with zero ancestor_sum calls"
+    );
 }

@@ -42,10 +42,6 @@ enum MissingPage {
 }
 
 /// Bounded O(waiting) scan of current remote waiting owners for relay reconstruction.
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "The scan count advances only within the bounded page."
-)]
 fn next_missing(store: &Store, cursor: &mut MissingCursor, maximum: usize) -> MissingPage {
     let state = store.state_read();
     if cursor.view != state.view {
@@ -55,7 +51,7 @@ fn next_missing(store: &Store, cursor: &mut MissingCursor, maximum: usize) -> Mi
     let mut scanned = 0usize;
     for hash in state.waiting_owners.range((lower, Unbounded)) {
         cursor.after = Some(*hash);
-        scanned += 1;
+        scanned = scanned.saturating_add(1);
         if let Some(entry) = state.owners.get(hash)
             && let Some(result) = unknown_parents(entry)
         {

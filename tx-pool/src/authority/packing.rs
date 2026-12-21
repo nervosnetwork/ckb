@@ -186,16 +186,12 @@ impl<'a> Selection<'a> {
         }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "The priority heap contains only indices of this candidate slice."
-    )]
     pub(super) fn candidates_by_score(&self) -> impl Iterator<Item = &Candidate<'a>> {
         let mut priority = self.priority(None);
         std::iter::from_fn(move || {
             priority
                 .pop()
-                .map(|(_, Reverse(index))| &self.candidates[index])
+                .and_then(|(_, Reverse(index))| self.candidates.get(index))
         })
     }
 
@@ -282,18 +278,16 @@ impl<'a> Selection<'a> {
         (proposals, indices)
     }
 
-    /// Derive conditional read-before-spend edges (skipped in O(1) when
-    /// `no_spent_deps` holds) and causal package order for block packing.
+    /// Prepare block-packing causal order when the captured population has
+    /// pool-internal parent edges. Conditional read-before-spend edges are
+    /// derived lazily only over the final selected transactions.
     pub(super) fn for_block(&self) -> Result<BlockSelection<'_, 'a>, PackingError> {
-        let read_before_spend = self.read_before_spend()?;
-        let order = if self.is_independent() {
-            None
-        } else {
-            Some(self.causal_order()?)
+        let order = match self.dag() {
+            Some(graph) if !graph.parents.is_empty() => Some(self.causal_order(graph)?),
+            _ => None,
         };
         Ok(BlockSelection {
             selection: self,
-            read_before_spend,
             order,
         })
     }
@@ -416,11 +410,11 @@ struct PackedSelection {
 }
 
 /// Prepared block-packing view over an immutable [`Selection`]. Conditional
-/// read-before-spend constraints are applied only after block membership is fixed.
+/// read-before-spend constraints are derived and applied only after block
+/// membership is fixed.
 pub(super) struct BlockSelection<'selection, 'owner> {
     selection: &'selection Selection<'owner>,
     order: Option<CausalOrder>,
-    read_before_spend: Vec<(usize, usize)>,
 }
 
 impl BlockSelection<'_, '_> {
@@ -474,7 +468,7 @@ impl BlockSelection<'_, '_> {
         };
         let (transactions, indices) = self
             .selection
-            .order_selected_with_indices(outcome.selected, self.read_before_spend)?;
+            .order_selected_with_indices(outcome.selected)?;
         Ok(PackedSelection {
             transactions,
             indices,

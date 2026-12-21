@@ -34,7 +34,7 @@ fn residual_packages_preserve_full_closure_order_and_failed_ancestors() {
                 })
                 .collect();
             let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
-            let order = selection.causal_order().unwrap();
+            let order = selection.causal_order(selection.dag().unwrap()).unwrap();
             let mut run = PackingRun::new(&selection, &order, limits)
                 .unwrap()
                 .unwrap();
@@ -77,7 +77,7 @@ fn residual_chain_omits_a_large_selected_shared_prefix() {
     let snapshot = crate::test_support::genesis_snapshot();
     let selection = Selection::new(&owners, &snapshot, 1000).unwrap();
     let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
-    let order = selection.causal_order().unwrap();
+    let order = selection.causal_order(selection.dag().unwrap()).unwrap();
     let mut run = PackingRun::new(&selection, &order, limits)
         .unwrap()
         .unwrap();

@@ -546,7 +546,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         .keys()
         .map(|id| ProposalShortId::new(*id))
         .collect();
-    let (_, live, _) = store.compact_lookup(&proposal_ids);
+    let live = store.compact_lookup(&proposal_ids).live;
     let actual_compact: BTreeMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]> = live
         .into_iter()
         .map(|(id, entry)| (id.unpack(), entry.hash_bytes()))

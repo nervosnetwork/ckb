@@ -9,7 +9,7 @@ use super::{
     state::AuthorityState,
     store::{Captured, Store},
 };
-use crate::{component::sort_key::AncestorsScoreSortKey, util::compact_packed};
+use crate::util::compact_packed;
 use ckb_app_config::TxPoolConfig;
 use ckb_fee_estimator::FeeSample;
 use ckb_snapshot::Snapshot;
@@ -120,30 +120,31 @@ pub(super) fn transaction(
 ) -> Result<Option<TransactionWithStatus>, Error> {
     let need_replace_fee = config.min_rbf_rate > config.min_fee_rate;
     let Some(AcceptedPoint {
-        entry,
+        transaction,
         status,
+        size,
+        cycles,
+        fee,
+        timestamp,
         descendants,
     }) = store.accepted_point(hash, need_replace_fee)
     else {
         return Ok(None);
     };
-    let Some(value) = entry.accepted() else {
-        return Ok(None);
-    };
     let min_replace_fee = descendants.and_then(|descendants| {
-        let weight = get_transaction_weight(value.size, value.scripts.cycles());
+        let weight = get_transaction_weight(size, cycles);
         let increment = config.min_rbf_rate.fee(weight);
         u64::try_from(descendants.fee)
             .ok()
             .and_then(|fee| Capacity::shannons(fee).safe_add(increment).ok())
     });
     Ok(Some(TransactionWithStatus {
-        transaction: Some(entry.transaction.as_ref().clone()),
+        transaction: Some(transaction.as_ref().clone()),
         tx_status: public_status(status),
-        cycles: Some(value.scripts.cycles()),
-        fee: Some(value.fee),
+        cycles: Some(cycles),
+        fee: Some(fee),
         min_replace_fee,
-        time_added_to_pool: Some(value.timestamp),
+        time_added_to_pool: Some(timestamp),
     }))
 }
 
@@ -330,7 +331,11 @@ pub(super) fn compact_transactions(
     store: &Store,
     ids: &[ProposalShortId],
 ) -> HashMap<ProposalShortId, TransactionView> {
-    let (snapshot, live, committed) = store.compact_lookup(ids);
+    let CompactLookup {
+        snapshot,
+        live,
+        committed,
+    } = store.compact_lookup(ids);
     let mut result = HashMap::with_capacity(live.len().saturating_add(committed.len()));
     result.extend(
         live.into_iter()
@@ -437,63 +442,56 @@ pub(super) struct Summary {
     pub(super) last_updated: u64,
 }
 
-struct DetailStats {
+/// Copyable per-owner metadata captured in O(1) under `state.read()` so cold
+/// detail rebuilds never clone `Arc<Entry>` or run `ancestor_sum` under the lock.
+#[derive(Clone, Copy)]
+struct DetailMeta {
     timestamp: u64,
     status: Status,
     pending_count: usize,
     proposed_count: usize,
     descendants_count: usize,
-    ancestors_count: usize,
     hash: [u8; 32],
     arrival: u64,
-    score: AncestorsScoreSortKey,
+    fee: Capacity,
+    size: usize,
+    cycles: Cycle,
 }
 
-impl DetailStats {
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Inclusive ancestor aggregates always include the queried transaction itself."
-    )]
-    fn capture_with_status(
-        state: &AuthorityState,
-        owner: &Entry,
-        value: &Accepted,
-        status: Status,
-        ancestors: Aggregate,
-    ) -> Result<Self, Error> {
-        let key = owner.hash_bytes();
-        let descendants_count = state.descendant_count_for(&key);
+impl DetailMeta {
+    fn capture(state: &AuthorityState, owner: &Entry, value: &Accepted, status: Status) -> Self {
+        let hash = owner.hash_bytes();
         let proposed_count = state.proposed_count;
-        Ok(Self {
+        Self {
             timestamp: value.timestamp,
             status,
             pending_count: state.usage.accepted.items.saturating_sub(proposed_count),
             proposed_count,
-            descendants_count,
-            ancestors_count: ancestors.count - 1,
-            hash: key,
+            descendants_count: state.descendant_count_for(&hash),
+            hash,
             arrival: owner.arrival,
-            score: ranks::score(value, ancestors)?,
-        })
+            fee: value.fee,
+            size: value.size,
+            cycles: value.scripts.cycles(),
+        }
     }
 
-    fn capture(
-        state: &AuthorityState,
-        owner: &Entry,
-        value: &Accepted,
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "Inclusive ancestor aggregates always include the queried transaction itself."
+    )]
+    fn into_info(
+        self,
         ancestors: Aggregate,
-    ) -> Result<Self, Error> {
-        let status = value.status(&owner.transaction, &state.snapshot);
-        Self::capture_with_status(state, owner, value, status, ancestors)
-    }
-
-    fn into_info(self, ranks: &RankedPriorities) -> PoolTxDetailInfo {
+        ranks: &RankedPriorities,
+    ) -> Result<PoolTxDetailInfo, Error> {
+        let score = ranks::score_parts(self.fee, self.size, self.cycles, ancestors)?;
         let rank_in_pending = if self.status == Status::Proposed {
             0
         } else {
-            ranks.rank(self.hash, self.arrival, &self.score)
+            ranks.rank(self.hash, self.arrival, &score)
         };
-        PoolTxDetailInfo {
+        Ok(PoolTxDetailInfo {
             timestamp: self.timestamp,
             entry_status: match self.status {
                 Status::Pending => "pending",
@@ -505,30 +503,32 @@ impl DetailStats {
             pending_count: self.pending_count,
             proposed_count: self.proposed_count,
             descendants_count: self.descendants_count,
-            ancestors_count: self.ancestors_count,
-            score_sortkey: self.score.into(),
-        }
+            ancestors_count: ancestors.count - 1,
+            score_sortkey: score.into(),
+        })
     }
 }
 
 pub(super) struct AcceptedPoint {
-    pub(super) entry: Arc<Entry>,
+    pub(super) transaction: Arc<TransactionView>,
     pub(super) status: Status,
+    pub(super) size: usize,
+    pub(super) cycles: Cycle,
+    pub(super) fee: Capacity,
+    pub(super) timestamp: u64,
     pub(super) descendants: Option<Aggregate>,
 }
 
 enum DetailLookup {
     Ready(PoolTxDetailInfo),
+    NeedsOffload,
     NeedsRebuild,
 }
 
-impl DetailLookup {
-    fn into_ready(self) -> Option<PoolTxDetailInfo> {
-        match self {
-            Self::Ready(info) => Some(info),
-            Self::NeedsRebuild => None,
-        }
-    }
+pub(super) struct CompactLookup {
+    pub(super) snapshot: Arc<Snapshot>,
+    pub(super) live: Vec<(ProposalShortId, Arc<Entry>)>,
+    pub(super) committed: Vec<(ProposalShortId, [u8; 32])>,
 }
 
 impl Store {
@@ -555,18 +555,7 @@ impl Store {
         ids
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "One coherent lookup returns live owners and committed hashes with their chain snapshot."
-    )]
-    pub(super) fn compact_lookup(
-        &self,
-        ids: &[ProposalShortId],
-    ) -> (
-        Arc<Snapshot>,
-        Vec<(ProposalShortId, Arc<Entry>)>,
-        Vec<(ProposalShortId, [u8; 32])>,
-    ) {
+    pub(super) fn compact_lookup(&self, ids: &[ProposalShortId]) -> CompactLookup {
         let mut live = Vec::with_capacity(ids.len());
         let mut committed = Vec::new();
         let state = self.state_read();
@@ -578,7 +567,11 @@ impl Store {
                 committed.push((id.clone(), *hash));
             }
         }
-        (Arc::clone(&state.snapshot), live, committed)
+        CompactLookup {
+            snapshot: Arc::clone(&state.snapshot),
+            live,
+            committed,
+        }
     }
 
     /// Capture one accepted owner, its proposal status, and—when RBF is active
@@ -597,8 +590,12 @@ impl Store {
         let descendants = (need_descendants && status != Status::Proposed)
             .then(|| state.descendant_aggregate_for(&key, value));
         Some(AcceptedPoint {
-            entry: Arc::clone(entry),
+            transaction: Arc::clone(&entry.transaction),
             status,
+            size: value.size,
+            cycles: value.scripts.cycles(),
+            fee: value.fee,
+            timestamp: value.timestamp,
             descendants,
         })
     }
@@ -620,13 +617,15 @@ impl Store {
     /// Single authoritative rule for whether `state` can answer `get_tx_detail`
     /// without a full-pool `RankedPriorities::rebuild`.
     ///
-    /// Cold queries return `DetailLookup::NeedsRebuild` immediately without
-    /// running `ancestor_sum` or building `DetailStats`, deferring that work
-    /// until `rebuild_detail_permitted` holds the single-flight rebuild guard.
+    /// When `allow_walk` is `false` (inline non-blocking probe), returns
+    /// `NeedsOffload` whenever ranking or ancestor aggregation is too large for
+    /// an async worker. Cold queries always return `NeedsRebuild` immediately
+    /// without running `ancestor_sum`.
     fn lookup_detail_under_read(
         state: &AuthorityState,
         key: &[u8; 32],
         limit: usize,
+        allow_walk: bool,
     ) -> Result<DetailLookup, Error> {
         let Some(owner) = state.owners.get(key) else {
             return Ok(DetailLookup::Ready(PoolTxDetailInfo::with_unknown()));
@@ -643,10 +642,25 @@ impl Store {
         if !(is_current || (status == Status::Proposed && state.certifies_ancestor_limit(limit))) {
             return Ok(DetailLookup::NeedsRebuild);
         }
-        let ancestors = state.ancestor_sum(owner, limit)?;
-        let stats = DetailStats::capture_with_status(state, owner, value, status, ancestors)?;
+        let ancestors = if allow_walk {
+            state.ancestor_sum(owner, limit)?
+        } else if status == Status::Proposed {
+            if !value.parents.is_empty() || limit == 0 {
+                return Ok(DetailLookup::NeedsOffload);
+            }
+            Aggregate::one(value)
+        } else if state.unproposed_ranks.fits_inline()
+            && let Some(sum) = state
+                .unproposed_ranks
+                .ancestors(state.rank_generation, limit, key)
+        {
+            sum
+        } else {
+            return Ok(DetailLookup::NeedsOffload);
+        };
         Ok(DetailLookup::Ready(
-            stats.into_info(&state.unproposed_ranks),
+            DetailMeta::capture(state, owner, value, status)
+                .into_info(ancestors, &state.unproposed_ranks)?,
         ))
     }
 
@@ -663,40 +677,19 @@ impl Store {
         limit: usize,
     ) -> Result<Option<PoolTxDetailInfo>, Error> {
         let key = hash_key(hash);
-        // Inline zero-offload fast path for absent hashes, small hot caches,
-        // and immediate cold-cache detection.
         if let Some(state) = self.try_state_read() {
-            let Some(owner) = state.owners.get(&key) else {
-                return Ok(Some(PoolTxDetailInfo::with_unknown()));
-            };
-            let Some(value) = owner.accepted() else {
-                return Ok(Some(PoolTxDetailInfo::with_unknown()));
-            };
-            let is_current = state
-                .unproposed_ranks
-                .is_current(state.rank_generation, limit);
-            if is_current {
-                if state.unproposed_ranks.fits_inline()
-                    && let Some(sum) =
-                        state
-                            .unproposed_ranks
-                            .ancestors(state.rank_generation, limit, &key)
-                {
-                    return Ok(Some(
-                        DetailStats::capture(&state, owner, value, sum)?
-                            .into_info(&state.unproposed_ranks),
-                    ));
-                }
-            } else {
-                let status = value.status(&owner.transaction, &state.snapshot);
-                if !(status == Status::Proposed && state.certifies_ancestor_limit(limit)) {
-                    return Ok(None);
-                }
+            match Self::lookup_detail_under_read(&state, &key, limit, false)? {
+                DetailLookup::Ready(info) => return Ok(Some(info)),
+                DetailLookup::NeedsRebuild => return Ok(None),
+                DetailLookup::NeedsOffload => {}
             }
         }
         crate::util::block_offload(|| {
             let state = self.state_read();
-            Ok(Self::lookup_detail_under_read(&state, &key, limit)?.into_ready())
+            match Self::lookup_detail_under_read(&state, &key, limit, true)? {
+                DetailLookup::Ready(info) => Ok(Some(info)),
+                DetailLookup::NeedsRebuild | DetailLookup::NeedsOffload => Ok(None),
+            }
         })
     }
 
@@ -704,49 +697,49 @@ impl Store {
     /// single-flight rank-rebuild guard and heavy-read concurrency permit.
     ///
     /// Re-checks live state under `state.read()` before capturing owners so
-    /// concurrent rebuilds or membership changes never duplicate work.
+    /// concurrent rebuilds or membership changes never duplicate work, and
+    /// derives the target's ancestor aggregate inside the single off-lock
+    /// `RankedPriorities::rebuild` pass with zero read-lock ancestor DFS.
     pub(super) fn rebuild_detail_permitted(
         &self,
         hash: &Byte32,
         limit: usize,
     ) -> Result<PoolTxDetailInfo, Error> {
         let key = hash_key(hash);
-        let (view, accepted_revision, generation, snapshot, owners, stats) = {
+        let (view, accepted_revision, generation, snapshot, owners, meta) = {
             let state = self.state_read();
-            if let DetailLookup::Ready(info) = Self::lookup_detail_under_read(&state, &key, limit)?
+            if let DetailLookup::Ready(info) =
+                Self::lookup_detail_under_read(&state, &key, limit, true)?
             {
                 return Ok(info);
             }
             let owner = state.owners.get(&key).ok_or(Error::Stale)?;
             let value = owner.accepted().ok_or(Error::Stale)?;
-            let ancestors = state.ancestor_sum(owner, limit)?;
-            let stats = DetailStats::capture(&state, owner, value, ancestors)?;
-            let mut owners = Vec::with_capacity(state.usage.accepted.items);
-            if state.usage.accepted.items == state.owners.len() {
-                owners.extend(state.owners.values().cloned());
-            } else {
-                for entry in state.owners.values() {
-                    if entry.accepted().is_some() {
-                        owners.push(Arc::clone(entry));
-                    }
-                }
-            }
+            let status = value.status(&owner.transaction, &state.snapshot);
+            let meta = DetailMeta::capture(&state, owner, value, status);
+            let owners = state.collect_owners(true);
             (
                 state.view,
                 state.accepted_revision,
                 state.rank_generation,
                 Arc::clone(&state.snapshot),
                 owners,
-                stats,
+                meta,
             )
         };
         #[cfg(test)]
         if let Some(observer) = self.rank_rebuild_observer.lock().clone() {
             observer(owners.len());
         }
-        let ranks =
-            RankedPriorities::rebuild(&owners, &snapshot, generation, limit, stats.pending_count)?;
-        let info = stats.into_info(&ranks);
+        let (ranks, ancestors) = RankedPriorities::rebuild(
+            &owners,
+            &snapshot,
+            generation,
+            limit,
+            meta.pending_count,
+            &key,
+        )?;
+        let info = meta.into_info(ancestors, &ranks)?;
         self.install_unproposed_ranks(view, accepted_revision, generation, ranks);
         Ok(info)
     }

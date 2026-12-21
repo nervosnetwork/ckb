@@ -34,23 +34,38 @@ pub(crate) enum CheckedEntries<'a> {
     Filtered(Vec<&'a TxEntry>),
 }
 
-impl<'a> CheckedEntries<'a> {
-    pub(crate) fn len(&self) -> usize {
+#[derive(Clone)]
+enum CheckedEntriesIter<'a, 'b> {
+    All(std::slice::Iter<'a, TxEntry>),
+    Filtered(std::slice::Iter<'b, &'a TxEntry>),
+}
+
+impl<'a> Iterator for CheckedEntriesIter<'a, '_> {
+    type Item = &'a TxEntry;
+
+    fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::All(all) => all.len(),
-            Self::Filtered(kept) => kept.len(),
+            Self::All(iter) => iter.next(),
+            Self::Filtered(iter) => iter.next().copied(),
         }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Indices are drawn directly from `0..self.len()`."
-    )]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::All(iter) => iter.size_hint(),
+            Self::Filtered(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for CheckedEntriesIter<'_, '_> {}
+
+impl<'a> CheckedEntries<'a> {
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &'a TxEntry> + Clone + '_ {
-        (0..self.len()).map(|index| match self {
-            Self::All(all) => &all[index],
-            Self::Filtered(kept) => kept[index],
-        })
+        match self {
+            Self::All(all) => CheckedEntriesIter::All(all.iter()),
+            Self::Filtered(kept) => CheckedEntriesIter::Filtered(kept.iter()),
+        }
     }
 }
 

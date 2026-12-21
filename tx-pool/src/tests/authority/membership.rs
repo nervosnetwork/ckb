@@ -831,7 +831,12 @@ fn dry_run_uses_the_same_policy_without_mutating_membership_or_outbox() {
     );
     assert_eq!(empty_store.accepted_usage(), Default::default());
     assert!(empty_store.capture_all().owners.is_empty());
-    assert!(empty_store.compact_lookup(&[probe.proposal()]).1.is_empty());
+    assert!(
+        empty_store
+            .compact_lookup(&[probe.proposal()])
+            .live
+            .is_empty()
+    );
     empty_store.outbox.close();
     assert!(empty_store.outbox.drained());
     assert!(!empty_store.is_faulted());
@@ -852,7 +857,12 @@ fn dry_run_uses_the_same_policy_without_mutating_membership_or_outbox() {
     assert!(reject.is_none());
     assert_eq!(hashes(&store), BTreeSet::from([old]));
     assert_eq!(store.accepted_usage(), before);
-    assert!(store.compact_lookup(&[candidate.proposal()]).1.is_empty());
+    assert!(
+        store
+            .compact_lookup(&[candidate.proposal()])
+            .live
+            .is_empty()
+    );
     assert!(!store.is_faulted());
 }
 

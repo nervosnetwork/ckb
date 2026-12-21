@@ -581,7 +581,7 @@ impl AuthorityState {
 
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "Exact owner membership bounds phase and spent-dep counts."
+        reason = "Exact owner membership bounds phase and spent-dep counts; silent saturation would hide invariant drift."
     )]
     fn detach_owner(
         &mut self,
@@ -671,7 +671,7 @@ impl AuthorityState {
 
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "Exact owner membership bounds phase and spent-dep counts."
+        reason = "Exact owner membership bounds phase and spent-dep counts; silent saturation would hide invariant drift."
     )]
     fn attach_owner(
         &mut self,

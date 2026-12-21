@@ -104,10 +104,12 @@ fn batch_lookups_preserve_key_order_and_duplicates() {
         expected
     );
     let ids: Vec<_> = hashes.iter().map(ProposalShortId::from_tx_hash).collect();
-    let (_, live, committed) = store.compact_lookup(&ids);
-    assert!(committed.is_empty());
+    let lookup = store.compact_lookup(&ids);
+    assert!(lookup.committed.is_empty());
     assert_eq!(
-        live.iter()
+        lookup
+            .live
+            .iter()
             .map(|(_, owner)| owner.hash())
             .collect::<Vec<_>>(),
         expected
@@ -151,10 +153,12 @@ fn proposal_lookups_check_the_prefix_at_hash_boundaries_and_between_neighbors() 
             missing.clone(),
             owners[2].proposal(),
         ];
-        let (_, live, committed) = store.compact_lookup(&ids);
-        assert!(committed.is_empty());
+        let lookup = store.compact_lookup(&ids);
+        assert!(lookup.committed.is_empty());
         assert_eq!(
-            live.iter()
+            lookup
+                .live
+                .iter()
                 .map(|(_, owner)| owner.hash())
                 .collect::<Vec<_>>(),
             [1, 2, 0, 2].map(|index| owners[index].hash())
@@ -166,7 +170,12 @@ fn proposal_lookups_check_the_prefix_at_hash_boundaries_and_between_neighbors() 
         for owner in owners {
             let id = owner.proposal();
             delete(&store, owner).unwrap();
-            assert!(store.compact_lookup(std::slice::from_ref(&id)).1.is_empty());
+            assert!(
+                store
+                    .compact_lookup(std::slice::from_ref(&id))
+                    .live
+                    .is_empty()
+            );
             assert_eq!(store.filter_fresh_proposals(vec![id.clone()]), vec![id]);
         }
     }
@@ -870,10 +879,10 @@ fn phase_and_source_updates_keep_current_proposal_and_exact_expiry() {
         ));
         let verifying = replace(&store, owner, phase);
         let lookup = |expected: &Arc<Entry>| {
-            let (_, found, committed) = store.compact_lookup(std::slice::from_ref(&proposal));
-            assert!(committed.is_empty());
-            assert_eq!(found.len(), 1);
-            assert!(Arc::ptr_eq(&found[0].1, expected));
+            let result = store.compact_lookup(std::slice::from_ref(&proposal));
+            assert!(result.committed.is_empty());
+            assert_eq!(result.live.len(), 1);
+            assert!(Arc::ptr_eq(&result.live[0].1, expected));
         };
         lookup(&verifying);
         assert!(
@@ -921,7 +930,7 @@ fn phase_and_source_updates_keep_current_proposal_and_exact_expiry() {
         lookup(&final_owner);
         assert!(store.expired(later, 0, 10).is_empty());
         chain::commit_clear(&store, ClearScope::All).unwrap();
-        assert!(store.compact_lookup(&[proposal]).1.is_empty());
+        assert!(store.compact_lookup(&[proposal]).live.is_empty());
         assert!(store.expired(later, 0, 10).is_empty());
         assert!(!store.is_faulted());
     }

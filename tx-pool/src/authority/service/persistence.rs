@@ -44,16 +44,12 @@ impl Pool {
         Ok(())
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Loaded and rejected counts partition the bounded input vector."
-    )]
     pub(crate) async fn replay(
         &self,
         transactions: PreparedReplay,
     ) -> Result<(usize, usize), AnyError> {
-        let mut loaded = 0;
-        let mut rejected = 0;
+        let mut loaded = 0usize;
+        let mut rejected = 0usize;
         for transaction in transactions {
             if self.is_stopped() {
                 break;
@@ -61,13 +57,13 @@ impl Pool {
             let transaction = match BoundedTransaction::try_new(transaction) {
                 Ok(transaction) => transaction,
                 Err(_) => {
-                    rejected += 1;
+                    rejected = rejected.saturating_add(1);
                     continue;
                 }
             };
             match self.submit_local(transaction).await? {
-                Ok(_) => loaded += 1,
-                Err(_) => rejected += 1,
+                Ok(_) => loaded = loaded.saturating_add(1),
+                Err(_) => rejected = rejected.saturating_add(1),
             }
         }
         Ok((loaded, rejected))

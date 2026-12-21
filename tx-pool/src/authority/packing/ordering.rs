@@ -1,7 +1,7 @@
 //! Proposal eligibility follows causal parents. A cell reader precedes its
 //! spender only in an execution order containing both transactions.
 
-use super::{Accepted, Links, PackingError, Selection, Status, package_order_key};
+use super::{Accepted, Graph, Links, PackingError, Selection, Status, package_order_key};
 use crate::authority::model::OutPointKey;
 use crate::util::{fast_hash_map, out_point_map};
 use ckb_types::core::TransactionView;
@@ -104,12 +104,10 @@ pub(super) struct CausalOrder {
 }
 
 impl CausalOrder {
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "The packing run collects only indices of this causal graph."
-    )]
     pub(super) fn order_package(&self, package: &mut [usize]) {
-        package.sort_unstable_by_key(|member| self.positions[*member]);
+        package.sort_unstable_by_key(|&member| {
+            self.positions.get(member).copied().unwrap_or(usize::MAX)
+        });
     }
 }
 
@@ -184,29 +182,15 @@ impl Selection<'_> {
         clippy::indexing_slicing,
         reason = "Graph and candidate slices share checked indices."
     )]
-    pub(super) fn causal_order(&self) -> Result<CausalOrder, PackingError> {
+    pub(super) fn causal_order(&self, graph: &Graph) -> Result<CausalOrder, PackingError> {
         let len = self.candidates.len();
-        let eligible = match self.dag() {
-            Some(graph) if !graph.parents.is_empty() => {
-                topological_active_order(
-                    &vec![true; len],
-                    &graph.children,
-                    |index| self.candidates[index].status == Status::Proposed,
-                    |index| {
-                        package_order_key(index, &self.candidates[index], graph.ancestors[index])
-                    },
-                )?
-                .eligible
-            }
-            _ => self
-                .candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(index, candidate)| {
-                    (candidate.status == Status::Proposed).then_some(index)
-                })
-                .collect(),
-        };
+        let eligible = topological_active_order(
+            &vec![true; len],
+            &graph.children,
+            |index| self.candidates[index].status == Status::Proposed,
+            |index| package_order_key(index, &self.candidates[index], graph.ancestors[index]),
+        )?
+        .eligible;
         let mut positions = vec![0; len];
         for (position, &index) in eligible.iter().enumerate() {
             positions[index] = position;
@@ -240,16 +224,16 @@ impl Selection<'_> {
         Links::from_edges(self.candidates.len(), &edges)
     }
 
-    /// Keep the selected fee order unless a selected reader would follow
-    /// its spender. The activity mask induces both kinds of edge on this block.
+    /// Keep the selected fee order unless a selected reader would follow its
+    /// spender. Conditional edges and the induced execution graph are derived
+    /// exclusively over `selected` in local coordinates `0..selected.len()`.
     #[expect(
         clippy::indexing_slicing,
-        reason = "The packing run and the reader index use this selection's candidate indices."
+        reason = "Selected indices belong to `self.candidates`; induced graphs use local coordinates `0..selected.len()`."
     )]
     pub(super) fn order_selected_with_indices(
         &self,
         selected: Vec<usize>,
-        edges: Vec<(usize, usize)>,
     ) -> Result<(Vec<crate::TxEntry>, Vec<usize>), PackingError> {
         let project = |indices: Vec<usize>| {
             let entries = indices
@@ -261,36 +245,58 @@ impl Selection<'_> {
                 .collect();
             (entries, indices)
         };
-        if edges.is_empty() || selected.len() < 2 {
+        let count = selected.len();
+        if self.no_spent_deps || count < 2 {
             return Ok(project(selected));
         }
-        let mut positions = vec![usize::MAX; self.candidates.len()];
-        for (position, &index) in selected.iter().enumerate() {
-            positions[index] = position;
-        }
-        if !edges.iter().any(|&(reader, spender)| {
-            positions[reader] != usize::MAX && positions[reader] > positions[spender]
-        }) {
+        let mut edges = conditional_edges(
+            selected
+                .iter()
+                .enumerate()
+                .map(|(pos, &index)| (pos, self.candidates[index].accepted)),
+        )?;
+        if !edges.iter().any(|&(reader, spender)| reader > spender) {
             return Ok(project(selected));
         }
-        let mut active: Vec<_> = positions.iter().map(|&pos| pos != usize::MAX).collect();
-        let graph = self.execution_graph(edges)?;
+        let causal_children = if let Some(dag) = self.dag()
+            && !dag.parents.is_empty()
+        {
+            let mut local_pos = fast_hash_map(count);
+            for (pos, &index) in selected.iter().enumerate() {
+                local_pos.insert(index, pos);
+            }
+            let mut causal_edges = Vec::new();
+            for (pos, &index) in selected.iter().enumerate() {
+                for &parent in &dag.parents[index] {
+                    let parent_pos = *local_pos.get(&parent).ok_or(PackingError::Projection)?;
+                    causal_edges.push((parent_pos, pos));
+                    edges.push((parent_pos, pos));
+                }
+            }
+            Some(Links::from_edges(count, &causal_edges)?)
+        } else {
+            None
+        };
+        edges.sort_unstable();
+        edges.dedup();
+        let graph = Links::from_edges(count, &edges)?;
+        let mut active = vec![true; count];
         // Up to `MAX_CONDITIONAL_CYCLE_ROUNDS` single-drop passes, plus 1 bulk
         // root-retaining fallback pass and 1 final acyclic verification pass.
         for round in 1..=MAX_CONDITIONAL_CYCLE_ROUNDS + 2 {
-            let ordered = topological_active_order(
-                &active,
-                &graph,
-                |_| true,
-                |index| Reverse(positions[index]),
-            )?;
+            let ordered = topological_active_order(&active, &graph, |_| true, Reverse)?;
             if ordered.complete {
-                return Ok(project(ordered.eligible));
+                let indices: Vec<usize> = ordered
+                    .eligible
+                    .into_iter()
+                    .map(|pos| selected[pos])
+                    .collect();
+                return Ok(project(indices));
             }
             let components = strongly_connected_active(&active, &graph)?;
-            let roots = cycle_drop_roots(&positions, components, round)?;
-            if let Some(dag) = self.dag() {
-                drop_package_descendants(&mut active, roots, &dag.children)?;
+            let roots = cycle_drop_roots(components, round)?;
+            if let Some(children) = &causal_children {
+                drop_package_descendants(&mut active, roots, children)?;
             } else {
                 for root in roots {
                     active[root] = false;
@@ -301,31 +307,25 @@ impl Selection<'_> {
     }
 }
 
-/// The selection is already parent-first. The last selected member of a
-/// cycle is therefore a causal leaf within it, and the first is a causal root.
-/// After the round bound, retaining just that root breaks the entire component.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "Components are indexed by the selection's active mask."
-)]
-fn cycle_drop_roots(
-    positions: &[usize],
-    components: Vec<Vec<usize>>,
-    round: usize,
-) -> Result<Vec<usize>, PackingError> {
+/// The selection is already parent-first, so local indices `0..selected.len()`
+/// equal greedy selection positions: the largest index in a cycle is a causal
+/// leaf within it, and the smallest is a causal root. After the round bound,
+/// retaining just that root breaks the entire component.
+fn cycle_drop_roots(components: Vec<Vec<usize>>, round: usize) -> Result<Vec<usize>, PackingError> {
     let mut dropped = Vec::new();
     for component in components.into_iter().filter(|members| members.len() > 1) {
         if round > MAX_CONDITIONAL_CYCLE_ROUNDS {
-            let first = *component
+            let first = component
                 .iter()
-                .min_by_key(|&&i| positions[i])
+                .copied()
+                .min()
                 .ok_or(PackingError::Projection)?;
-            dropped.extend(component.into_iter().filter(|&i| i != first));
+            dropped.extend(component.into_iter().filter(|&pos| pos != first));
         } else {
             dropped.push(
                 component
                     .into_iter()
-                    .max_by_key(|&i| positions[i])
+                    .max()
                     .ok_or(PackingError::Projection)?,
             );
         }

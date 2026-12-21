@@ -791,10 +791,22 @@ queued transaction's own size stop selection; using own size keeps residual
 children eligible. Near integer limits this shortcut is disabled to preserve overflow
 checks. The consecutive-failure bound applies from the first attempt.
 
-[Packing precedence](../../src/authority/packing/ordering.rs) records conditional
-reader-before-spender pairs, including expanded dependency groups. Duplicate
-inputs are rejected before proposal phase or capacity filtering. A transaction
-reading its own input introduces no self-edge.
+[Packing precedence](../../src/authority/packing/ordering.rs) separates conflict
+checking and conditional reader-before-spender ordering by caller responsibility:
+- **Admission (`AuthorityState::preflight_owner_conflicts`):** rejects any
+  input conflict before a transaction can enter the accepted population, and
+  checks `(causal ∪ read-before-spend)` executability over the candidate's
+  ancestor closure.
+- **Block template packing (`order_selected_with_indices`):** derives
+  conditional reader-before-spender pairs (including expanded dependency
+  groups), verifies no duplicate inputs exist among the selected transactions,
+  and builds the induced local execution graph lazily over only the final
+  selected subset (`0..selected.len()`), skipping the pass entirely in O(1)
+  when `no_spent_deps` holds. A transaction reading its own input introduces no
+  self-edge.
+- **Persistence replay (`replay_transactions`):** derives complete conditional
+  reader-before-spender pairs and duplicate-input validation across all
+  accepted bodies regardless of proposal phase.
 
 A spender can enter the block without a reader. When both are selected,
 the reader must execute first. If the selected order already satisfies every

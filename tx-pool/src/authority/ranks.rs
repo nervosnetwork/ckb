@@ -39,18 +39,28 @@ pub(super) fn ancestor_rank(
     }
 }
 
-pub(super) fn score(
-    value: &Accepted,
+pub(super) fn score_parts(
+    fee: Capacity,
+    size: usize,
+    cycles: u64,
     ancestors: Aggregate,
 ) -> Result<AncestorsScoreSortKey, Error> {
     Ok(AncestorsScoreSortKey {
-        fee: value.fee,
-        weight: get_transaction_weight(value.size, value.scripts.cycles()),
+        fee,
+        weight: get_transaction_weight(size, cycles),
         ancestors_fee: Capacity::shannons(
             u64::try_from(ancestors.fee).map_err(|_| Error::Full("query fee".into()))?,
         ),
         ancestors_weight: get_transaction_weight(ancestors.bytes, ancestors.cycles),
     })
+}
+
+#[cfg(test)]
+pub(super) fn score(
+    value: &Accepted,
+    ancestors: Aggregate,
+) -> Result<AncestorsScoreSortKey, Error> {
+    score_parts(value.fee, value.size, value.scripts.cycles(), ancestors)
 }
 
 fn priority(owner: &Entry, sum: Aggregate) -> Result<Priority, Error> {
@@ -161,10 +171,6 @@ impl RankedPriorities {
         }
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Chunk split indices are bounded by CHUNK_SPLIT."
-    )]
     fn insert(&mut self, priority: Priority, sum: Aggregate) {
         let hash = priority.hash;
         if self.by_hash.insert(hash, sum).is_some() {
@@ -188,7 +194,7 @@ impl RankedPriorities {
         chunk.insert(pos, priority);
         if chunk.len() >= CHUNK_SPLIT {
             let upper = chunk.split_off(CHUNK_TARGET);
-            self.chunks.insert(chunk_idx + 1, upper);
+            self.chunks.insert(chunk_idx.saturating_add(1), upper);
         }
     }
 
@@ -237,10 +243,6 @@ impl RankedPriorities {
     }
 
     /// Number of indexed pending entries strictly ahead of `target`.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Counts are bounded by the chunked pending population."
-    )]
     fn ahead(&self, target: &Priority) -> usize {
         let chunk_idx = self
             .chunks
@@ -249,28 +251,38 @@ impl RankedPriorities {
             return 0;
         };
         let pos = first.partition_point(|entry| entry <= target);
-        (first.len() - pos) + tail.iter().map(Vec::len).sum::<usize>()
+        first
+            .len()
+            .saturating_sub(pos)
+            .saturating_add(tail.iter().map(Vec::len).sum())
     }
 
-    /// Rebuild the complete pending rank index off-lock from a captured accepted cut.
+    /// Rebuild the complete pending rank index off-lock from a captured accepted
+    /// cut, returning both the index and the queried `target` transaction's
+    /// inclusive ancestor aggregate from the same single traversal.
     pub(super) fn rebuild(
         owners: &[std::sync::Arc<Entry>],
         snapshot: &Snapshot,
         generation: u64,
         limit: usize,
         pending_count: usize,
-    ) -> Result<Self, Error> {
+        target: &[u8; 32],
+    ) -> Result<(Self, Aggregate), Error> {
         let entries: Vec<&Entry> = owners.iter().map(std::sync::Arc::as_ref).collect();
         let status_lookup = snapshot.proposals().status_lookup(owners.len());
         let mut longest = 0usize;
         let mut pending = Vec::with_capacity(pending_count);
         let mut by_hash = fast_hash_map(pending_count);
+        let mut target_ancestors = None;
         membership::visit_ancestors(&entries, limit, |root, _, sum| {
             let Some(owner) = owners.get(root) else {
                 return Err(Error::Fault("rank rebuild ordinal"));
             };
             let value = owner.accepted().ok_or(Error::Stale)?;
             longest = longest.max(sum.count);
+            if owner.hash_bytes() == *target {
+                target_ancestors = Some(sum);
+            }
             if value.status_with(|| status_lookup(owner.transaction.proposal_short_id_reader()))
                 != Status::Proposed
             {
@@ -280,17 +292,21 @@ impl RankedPriorities {
             }
             Ok(())
         })?;
+        let target_ancestors = target_ancestors.ok_or(Error::Stale)?;
         pending.sort_unstable();
         let chunks = pending
             .chunks(CHUNK_TARGET)
             .map(|slice| slice.to_vec())
             .collect();
-        Ok(Self {
-            generation,
-            longest,
-            chunks,
-            by_hash,
-        })
+        Ok((
+            Self {
+                generation,
+                longest,
+                chunks,
+                by_hash,
+            },
+            target_ancestors,
+        ))
     }
 }
 

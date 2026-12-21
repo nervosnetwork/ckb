@@ -127,9 +127,10 @@ impl CachedPacked {
 
 /// Owners backing the packed transactions of one template build.
 ///
-/// Cache misses borrow directly from `Selection::candidates` without allocating
-/// a cloned `Vec<Arc<Entry>>` or bumping strong refcounts; cache hits hold the
-/// upgraded weak identities retained by `CachedPacked`.
+/// Cache misses borrow directly from `Selection::candidates` using the already
+/// validated selected indices without allocating a second owner vector or
+/// bumping strong refcounts; cache hits hold the upgraded weak identities
+/// retained by `CachedPacked`.
 pub(in crate::authority) enum PackedOwners<'a> {
     Borrowed {
         candidates: &'a [Candidate<'a>],
@@ -139,17 +140,21 @@ pub(in crate::authority) enum PackedOwners<'a> {
 }
 
 impl PackedOwners<'_> {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Every borrowed index is bounds-checked against `candidates` when `PackedOwners` is constructed."
+    )]
     pub(in crate::authority) fn iter(&self) -> impl Iterator<Item = &Arc<model::Entry>> {
         let len = match self {
             Self::Borrowed { indices, .. } => indices.len(),
             Self::Upgraded(owners) => owners.len(),
         };
-        (0..len).filter_map(move |pos| match self {
+        (0..len).map(move |pos| match self {
             Self::Borrowed {
                 candidates,
                 indices,
-            } => candidates.get(*indices.get(pos)?).map(Candidate::owner),
-            Self::Upgraded(owners) => owners.get(pos),
+            } => candidates[indices[pos]].owner(),
+            Self::Upgraded(owners) => &owners[pos],
         })
     }
 }
@@ -203,42 +208,44 @@ impl Cache {
         limits: TemplatePackingLimits,
     ) -> Result<(&'cache [TxEntry], PackedOwners<'sel>), Error> {
         let key = PackedKey::from_captured(captured, max_ancestors);
-        let owners = if let Some(owners) = self
+        if let Some(owners) = self
             .packed
             .as_ref()
             .and_then(|cached| cached.upgrade_owners(key, limits))
         {
-            PackedOwners::Upgraded(owners)
-        } else {
-            let PackedSelection {
-                transactions,
-                indices,
-                completeness,
-            } = selection
-                .for_block()
-                .and_then(|block| block.pack_transactions_with_indices(limits))?;
-            let candidates = selection.candidates();
-            let weak_owners = indices
-                .iter()
-                .filter_map(|&idx| candidates.get(idx).map(|c| Arc::downgrade(c.owner())))
-                .collect();
-            self.packed = Some(CachedPacked {
-                key,
-                built_limits: limits,
-                completeness,
-                transactions,
-                owners: weak_owners,
-            });
+            let cached = self.packed.as_ref().ok_or(Error::Fault("packed cache"))?;
+            return Ok((&cached.transactions, PackedOwners::Upgraded(owners)));
+        }
+        let PackedSelection {
+            transactions,
+            indices,
+            completeness,
+        } = selection
+            .for_block()
+            .and_then(|block| block.pack_transactions_with_indices(limits))?;
+        let candidates = selection.candidates();
+        let mut weak_owners = Vec::with_capacity(indices.len());
+        for &idx in &indices {
+            let owner = candidates
+                .get(idx)
+                .ok_or(Error::Fault("packed candidate index"))?
+                .owner();
+            weak_owners.push(Arc::downgrade(owner));
+        }
+        let cached = self.packed.insert(CachedPacked {
+            key,
+            built_limits: limits,
+            completeness,
+            transactions,
+            owners: weak_owners,
+        });
+        Ok((
+            &cached.transactions,
             PackedOwners::Borrowed {
                 candidates,
                 indices,
-            }
-        };
-        let transactions = self
-            .packed
-            .as_ref()
-            .map_or(&[][..], |cached| cached.transactions.as_slice());
-        Ok((transactions, owners))
+            },
+        ))
     }
 
     pub(in crate::authority) fn selection_captured<'a>(

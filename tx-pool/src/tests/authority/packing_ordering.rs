@@ -137,17 +137,16 @@ fn proposal_ids_do_not_commit_to_a_same_block_execution_order() {
 
 #[test]
 fn cycle_round_boundary_drops_last_selected_then_keeps_first_selected() {
-    let positions = [3, 1, 4, 0, 2];
-    let components = vec![vec![0, 1], vec![2, 3, 4]];
+    let components = vec![vec![1, 3], vec![0, 2, 4]];
     for round in [1, MAX_CONDITIONAL_CYCLE_ROUNDS] {
         assert_eq!(
-            cycle_drop_roots(&positions, components.clone(), round).unwrap(),
-            vec![0, 2]
+            cycle_drop_roots(components.clone(), round).unwrap(),
+            vec![3, 4]
         );
     }
     assert_eq!(
-        cycle_drop_roots(&positions, components, MAX_CONDITIONAL_CYCLE_ROUNDS + 1).unwrap(),
-        vec![0, 2, 4]
+        cycle_drop_roots(components, MAX_CONDITIONAL_CYCLE_ROUNDS + 1).unwrap(),
+        vec![3, 2, 4]
     );
 }
 
@@ -476,10 +475,6 @@ fn independent_leaves_fast_path_matches_general_precedence_and_packing() {
     )
     .unwrap();
 
-    let fast_prec = fast.causal_order().unwrap();
-    let general_prec = general.causal_order().unwrap();
-    assert_eq!(fast_prec.eligible, general_prec.eligible);
-    assert_eq!(fast_prec.positions, general_prec.positions);
     assert_eq!(
         fast.read_before_spend().unwrap(),
         general.read_before_spend().unwrap()
@@ -525,6 +520,137 @@ fn independent_leaves_fast_path_matches_general_precedence_and_packing() {
         .selection_captured(&captured, common::config().max_ancestors_count)
         .unwrap();
     assert_eq!(selection.read_before_spend().unwrap().len(), 24);
+}
+
+#[test]
+fn lazy_selected_conditional_ordering_matches_full_pool_oracle_across_limits() {
+    let store = common::store();
+    let shared_a = OutPoint::new(Byte32::new([0xc1; 32]), 0);
+    let shared_b = OutPoint::new(Byte32::new([0xc2; 32]), 0);
+    let shared_c = OutPoint::new(Byte32::new([0xc3; 32]), 0);
+
+    // High-fee block candidates with conditional reordering (reader after spender),
+    // mutual read-before-spend cycle, and a causal child of the cycle leaf.
+    let spender_a = common::accept(
+        &store,
+        common::spend(8300, std::slice::from_ref(&shared_a), &[]),
+        20_000,
+        10,
+        Status::Proposed,
+    );
+    let reader_a = common::accept(
+        &store,
+        common::spend(8301, &[], std::slice::from_ref(&shared_a)),
+        15_000,
+        10,
+        Status::Proposed,
+    );
+    let cyc_1 = common::accept(
+        &store,
+        common::spend(
+            8302,
+            std::slice::from_ref(&shared_b),
+            std::slice::from_ref(&shared_c),
+        ),
+        12_000,
+        10,
+        Status::Proposed,
+    );
+    let cyc_2 = common::accept(
+        &store,
+        common::spend(8303, &[shared_c], &[shared_b]),
+        11_000,
+        10,
+        Status::Proposed,
+    );
+    let cyc_2_child = common::accept(
+        &store,
+        common::spend(8304, &[OutPoint::new(cyc_2.clone(), 0)], &[]),
+        10_500,
+        10,
+        Status::Proposed,
+    );
+
+    // Many lower-fee unselected distractors with cross-reading spent deps.
+    for i in 0..32u32 {
+        let cell = OutPoint::new(Byte32::new([0xd0 + (i as u8); 32]), 0);
+        let _ = common::accept(
+            &store,
+            common::spend(8400 + i * 2, std::slice::from_ref(&cell), &[]),
+            2_000 + u64::from(i),
+            10,
+            Status::Proposed,
+        );
+        let _ = common::accept(
+            &store,
+            common::spend(8401 + i * 2, &[], &[cell]),
+            1_000 + u64::from(i),
+            10,
+            Status::Proposed,
+        );
+    }
+
+    let captured = store.capture_accepted();
+    assert!(!captured.dependencies.no_spent_deps);
+    let selection = Selection::new(&captured.owners, &captured.snapshot, 64).unwrap();
+    let full_edges = selection.read_before_spend().unwrap();
+    let full_graph = selection.execution_graph(full_edges).unwrap();
+
+    for cycle_limit in [0, 10, 20, 30, 40, 50, 100, 1_000] {
+        let limits = super::super::TemplatePackingLimits::new(usize::MAX, cycle_limit);
+        let block = selection.for_block().unwrap();
+        let actual: Vec<Byte32> = block
+            .pack_transactions(limits)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.transaction().hash())
+            .collect();
+
+        // Oracle: run greedy selection, then apply full-pool `execution_graph`
+        // cycle-breaking and topological ordering over the same `selected` indices.
+        let order = selection.causal_order(selection.dag().unwrap()).unwrap();
+        let selected = super::super::PackingRun::new(&selection, &order, limits)
+            .unwrap()
+            .map(|run| run.pack(4_000).unwrap().selected)
+            .unwrap_or_default();
+        let mut positions = vec![usize::MAX; selection.candidates.len()];
+        for (pos, &idx) in selected.iter().enumerate() {
+            positions[idx] = pos;
+        }
+        let mut active: Vec<bool> = positions.iter().map(|&p| p != usize::MAX).collect();
+        let expected_indices = loop {
+            let ordered = topological_active_order(
+                &active,
+                &full_graph,
+                |_| true,
+                |idx| Reverse(positions[idx]),
+            )
+            .unwrap();
+            if ordered.complete {
+                break ordered.eligible;
+            }
+            let components = strongly_connected_active(&active, &full_graph).unwrap();
+            let mut roots = Vec::new();
+            for comp in components.into_iter().filter(|m| m.len() > 1) {
+                roots.push(comp.into_iter().max_by_key(|&i| positions[i]).unwrap());
+            }
+            drop_package_descendants(&mut active, roots, &selection.dag().unwrap().children)
+                .unwrap();
+        };
+        let expected: Vec<Byte32> = expected_indices
+            .into_iter()
+            .map(|idx| selection.candidates[idx].hash().clone())
+            .collect();
+        assert_eq!(actual, expected, "cycle_limit={cycle_limit}");
+        if cycle_limit >= 50 {
+            let r_pos = actual.iter().position(|h| h == &reader_a).unwrap();
+            let s_pos = actual.iter().position(|h| h == &spender_a).unwrap();
+            assert!(r_pos < s_pos, "reader must precede spender");
+            assert!(actual.contains(&cyc_1));
+            assert!(!actual.contains(&cyc_2));
+            assert!(!actual.contains(&cyc_2_child));
+        }
+    }
 }
 
 #[test]

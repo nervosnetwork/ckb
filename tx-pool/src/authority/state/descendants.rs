@@ -270,6 +270,25 @@ impl AuthorityState {
         self.ancestor_sum_with_scratch(&hash, owner, limit, &mut seen, &mut stack)
     }
 
+    /// Neighborhood totals for one already-resolved accepted owner, reusing
+    /// caller-owned ancestor traversal buffers with zero map lookups.
+    pub(in crate::authority) fn live_total_with_scratch(
+        &self,
+        hash: &[u8; 32],
+        entry: &Entry,
+        max_ancestors: usize,
+        seen: &mut FastHashSet<[u8; 32]>,
+        stack: &mut Vec<[u8; 32]>,
+    ) -> Result<NeighborhoodTotals, Error> {
+        let value = entry.accepted().ok_or(Error::Stale)?;
+        let ancestors = self.ancestor_sum_with_scratch(hash, entry, max_ancestors, seen, stack)?;
+        let descendants = self.descendant_aggregate_for(hash, value);
+        Ok(NeighborhoodTotals {
+            ancestors,
+            descendants,
+        })
+    }
+
     /// Totals for selected owners in the current accepted graph. Reuse the
     /// descendant index and share traversal storage across ancestor walks.
     pub(in crate::authority) fn live_totals(
@@ -285,16 +304,9 @@ impl AuthorityState {
                 .owners
                 .get(hash)
                 .ok_or(Error::Fault("live total owner"))?;
-            let value = entry.accepted().ok_or(Error::Stale)?;
-            let ancestors =
-                self.ancestor_sum_with_scratch(hash, entry, max_ancestors, &mut seen, &mut stack)?;
-            let descendants = self.descendant_aggregate_for(hash, value);
             totals.insert(
                 *hash,
-                NeighborhoodTotals {
-                    ancestors,
-                    descendants,
-                },
+                self.live_total_with_scratch(hash, entry, max_ancestors, &mut seen, &mut stack)?,
             );
         }
         Ok(totals)

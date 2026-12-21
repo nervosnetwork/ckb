@@ -21,7 +21,7 @@ use ckb_types::{
 use std::sync::Arc;
 
 impl Pool {
-    async fn read_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Error> {
+    pub(super) async fn read_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Error> {
         let permit = tokio::select! {
             permit = self.reads.acquire() => permit.map_err(|_| Error::Closed)?,
             _ = self.stopped.cancelled() => return Err(Error::Closed)
@@ -49,7 +49,9 @@ impl Pool {
         }
     }
 
-    async fn rank_rebuild_permit(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+    pub(super) async fn rank_rebuild_permit(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
         let guard = tokio::select! {
             guard = self.rank_rebuild.lock() => guard,
             _ = self.stopped.cancelled() => return Err(Error::Closed)
@@ -141,24 +143,6 @@ impl Pool {
             return Ok(info);
         }
         self.read_blocking(handle, || self.store.rebuild_detail_permitted(hash, limit))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn detail(
-        &self,
-        hash: &Byte32,
-    ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
-        self.open()?;
-        let limit = self.config.max_ancestors_count;
-        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
-            return Ok(info);
-        }
-        let _rebuild = self.rank_rebuild_permit().await?;
-        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
-            return Ok(info);
-        }
-        self.read(|| self.store.rebuild_detail_permitted(hash, limit))
-            .await
     }
 
     pub(crate) fn live_cell(

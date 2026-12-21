@@ -143,7 +143,9 @@ fn committed_parent_leaves_child_backed_by_chain_and_updates_compact_lookup() {
             .parents
             .is_empty()
     );
-    let (_, _, committed) = store.compact_lookup(&[parent.proposal_short_id()]);
+    let committed = store
+        .compact_lookup(&[parent.proposal_short_id()])
+        .committed;
     assert_eq!(committed, vec![(parent.proposal_short_id(), ph.unpack())]);
     assert_eq!(
         store.filter_fresh_proposals(vec![parent.proposal_short_id()]),
@@ -368,9 +370,9 @@ fn chain_commit_preserves_supplied_order_for_colliding_compact_ids() {
         ],
     );
     apply(&store, &command);
-    let (_, live, committed) = store.compact_lookup(&[id.clone(), tx(0).proposal_short_id()]);
-    assert!(live.is_empty());
-    assert_eq!(committed, vec![(id, bytes)]);
+    let lookup = store.compact_lookup(&[id.clone(), tx(0).proposal_short_id()]);
+    assert!(lookup.live.is_empty());
+    assert_eq!(lookup.committed, vec![(id, bytes)]);
 }
 
 #[test]
@@ -431,11 +433,22 @@ fn bounded_recovery_committed_lookup_survives_partial_clear_only() {
 
     let id = committed_tx.proposal_short_id();
     let committed = vec![(id.clone(), committed_tx.hash_ref().unpack())];
-    assert_eq!(store.compact_lookup(std::slice::from_ref(&id)).2, committed);
+    assert_eq!(
+        store.compact_lookup(std::slice::from_ref(&id)).committed,
+        committed
+    );
     commit_clear(&store, ClearScope::Unaccepted).unwrap();
-    assert_eq!(store.compact_lookup(std::slice::from_ref(&id)).2, committed);
+    assert_eq!(
+        store.compact_lookup(std::slice::from_ref(&id)).committed,
+        committed
+    );
     commit_clear(&store, ClearScope::All).unwrap();
-    assert!(store.compact_lookup(std::slice::from_ref(&id)).2.is_empty());
+    assert!(
+        store
+            .compact_lookup(std::slice::from_ref(&id))
+            .committed
+            .is_empty()
+    );
 }
 
 #[test]

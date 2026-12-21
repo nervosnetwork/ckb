@@ -39,12 +39,10 @@ impl Traversal {
 
 impl TraversalPass<'_> {
     /// Whether this is the first visit to a compiled graph index in this pass.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Traversal storage is sized to the compiled graph supplying these indices."
-    )]
     pub(super) fn visit(&mut self, index: usize) -> bool {
-        let mark = &mut self.marks[index];
+        let Some(mark) = self.marks.get_mut(index) else {
+            return false;
+        };
         if *mark == self.generation {
             return false;
         }

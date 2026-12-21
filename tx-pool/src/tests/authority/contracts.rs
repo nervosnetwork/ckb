@@ -60,7 +60,7 @@ fn proposal_handoff_preserves_new_owner_in_either_edit_order() {
         assert!(
             store
                 .compact_lookup(std::slice::from_ref(&proposal))
-                .1
+                .live
                 .is_empty()
         );
         insert(&store, Arc::clone(&old));
@@ -79,15 +79,15 @@ fn proposal_handoff_preserves_new_owner_in_either_edit_order() {
             ],
         )
         .unwrap();
-        let (_, live, committed) = store.compact_lookup(std::slice::from_ref(&proposal));
-        assert!(committed.is_empty());
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].0, proposal);
-        assert!(Arc::ptr_eq(&live[0].1, &new));
+        let lookup = store.compact_lookup(std::slice::from_ref(&proposal));
+        assert!(lookup.committed.is_empty());
+        assert_eq!(lookup.live.len(), 1);
+        assert_eq!(lookup.live[0].0, proposal);
+        assert!(Arc::ptr_eq(&lookup.live[0].1, &new));
         assert!(store.point(&old.hash()).1.is_none());
         assert!(Arc::ptr_eq(&store.point(&new.hash()).1.unwrap(), &new));
         delete(&store, new).unwrap();
-        assert!(store.compact_lookup(&[proposal]).1.is_empty());
+        assert!(store.compact_lookup(&[proposal]).live.is_empty());
     }
 }
 
@@ -125,10 +125,10 @@ fn proposal_collision_rejection_preserves_incumbent_between_new_owners() {
         &store.point(&middle.hash()).1.unwrap(),
         &middle
     ));
-    let (_, live, committed) = store.compact_lookup(&[proposal]);
-    assert!(committed.is_empty());
-    assert_eq!(live.len(), 1);
-    assert!(Arc::ptr_eq(&live[0].1, &middle));
+    let lookup = store.compact_lookup(&[proposal]);
+    assert!(lookup.committed.is_empty());
+    assert_eq!(lookup.live.len(), 1);
+    assert!(Arc::ptr_eq(&lookup.live[0].1, &middle));
     assert!(!store.is_faulted());
 }
 

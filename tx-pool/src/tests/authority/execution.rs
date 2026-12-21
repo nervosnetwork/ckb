@@ -1260,8 +1260,11 @@ async fn remote_waiting_transaction_accepts_after_its_parent_completes_normal_ve
         pool.transaction(&child.hash()).await.unwrap().tx_status,
         TxStatus::Unknown
     );
+    let handle = Handle::new(tokio::runtime::Handle::current(), None);
     assert_eq!(
-        pool.detail(&child.hash()).await.unwrap().entry_status,
+        pool.detail_blocking(&handle, &child.hash())
+            .unwrap()
+            .entry_status,
         "unknown"
     );
     let waiting = pool.store.point(&child.hash()).1.unwrap();
@@ -1286,7 +1289,9 @@ async fn remote_waiting_transaction_accepts_after_its_parent_completes_normal_ve
         (3, 0, 0)
     );
     assert_eq!(
-        pool.detail(&child.hash()).await.unwrap().entry_status,
+        pool.detail_blocking(&handle, &child.hash())
+            .unwrap()
+            .entry_status,
         "pending"
     );
     assert!(
@@ -4429,33 +4434,39 @@ async fn cold_detail_rebuild_respects_heavy_read_permits_while_point_and_hot_que
         target
     );
     assert_eq!(
-        within(pool.detail(&unknown)).await.unwrap().entry_status,
+        pool.detail_blocking(&handle, &unknown)
+            .unwrap()
+            .entry_status,
         "unknown"
     );
     assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
 
     // Cold detail query CANNOT bypass `pool.reads` or prematurely capture owners.
-    let mut cold_future = Box::pin(pool.detail(&target));
-    assert!(futures_util::poll!(cold_future.as_mut()).is_pending());
+    let cold_task = {
+        let pool = Arc::clone(&pool);
+        let handle = handle.clone();
+        let target = target.clone();
+        tokio::task::spawn_blocking(move || pool.detail_blocking(&handle, &target))
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!cold_task.is_finished());
     assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
     assert_eq!(last_captured.load(Ordering::SeqCst), 0);
 
     // Releasing one heavy-read permit unblocks the cold rebuild exactly once.
     drop(permit_b);
-    let info = within(cold_future).await.unwrap();
+    let info = within(cold_task).await.unwrap().unwrap();
     assert_eq!(info.entry_status, "pending");
     assert_eq!(info.pending_count, 100);
     assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
     assert_eq!(last_captured.load(Ordering::SeqCst), 100);
     assert_eq!(pool.reads.available_permits(), 1);
 
-    // Re-saturate heavy-read permits: now that ranks are hot, BOTH sync and async
-    // detail queries succeed immediately without rebuilding or touching `pool.reads`.
+    // Re-saturate heavy-read permits: now that ranks are hot, `detail_blocking`
+    // succeeds immediately without rebuilding or touching `pool.reads`.
     let permit_b = pool.reads.acquire().await.unwrap();
     assert_eq!(pool.reads.available_permits(), 0);
-    let hot_async = within(pool.detail(&target)).await.unwrap();
     let hot_sync = pool.detail_blocking(&handle, &target).unwrap();
-    assert_eq!(hot_async.rank_in_pending, info.rank_in_pending);
     assert_eq!(hot_sync.rank_in_pending, info.rank_in_pending);
     assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
     drop((permit_a, permit_b));
@@ -4467,8 +4478,10 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
  {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // 1. Single-flight sharing: 8 concurrent cold callers perform exactly 1 rebuild
-    //    while leaving the 2nd heavy-read permit free for `pool_ids`.
+    let handle = Handle::new(tokio::runtime::Handle::current(), None);
+
+    // 1. Single-flight sharing: 8 concurrent cold `detail_blocking` callers perform
+    //    exactly 1 rebuild while leaving the 2nd heavy-read permit free for `pool_ids`.
     let (pool, _, _, _) = pool_fixture();
     let mut target = None;
     for nonce in 0..64u32 {
@@ -4504,8 +4517,9 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
     let mut tasks = JoinSet::new();
     for _ in 0..8 {
         let pool = Arc::clone(&pool);
+        let handle = handle.clone();
         let target = target.clone();
-        tasks.spawn(async move { pool.detail(&target).await });
+        tasks.spawn_blocking(move || pool.detail_blocking(&handle, &target));
     }
     tokio::task::spawn_blocking(move || {
         entered_rx
@@ -4567,7 +4581,7 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
                 accept(&hook_store, victim_body.clone(), 100, 10, Status::Pending);
             }
         }));
-        let _ = within(pool.detail(&probe)).await.unwrap();
+        let _ = pool.detail_blocking(&handle, &probe).unwrap();
         {
             let state = pool.store.state_read();
             assert!(
@@ -4578,7 +4592,7 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
             );
         }
         *pool.store.rank_rebuild_observer.lock() = None;
-        let fresh = within(pool.detail(&probe)).await.unwrap();
+        let fresh = pool.detail_blocking(&handle, &probe).unwrap();
         assert_eq!(
             fresh.rank_in_pending,
             if invalidate_by_chain { 2 } else { 1 }
@@ -4613,36 +4627,55 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
         10,
         Status::Pending,
     );
-    // Querying `root` passes its own ancestor check (1 <= 2), acquires
-    // `rank_rebuild` + `reads`, and hits `ExceededMaximumAncestorsCount`
-    // inside `RankedPriorities::rebuild`, releasing both guards on error.
-    assert!(within(pool.detail(&root)).await.is_err());
+    // Querying `root` acquires `rank_rebuild` + `reads` and hits
+    // `ExceededMaximumAncestorsCount` inside `RankedPriorities::rebuild`,
+    // releasing both guards on error.
+    assert!(pool.detail_blocking(&handle, &root).is_err());
     assert_eq!(pool.reads.available_permits(), 2);
     delete(&pool.store, pool.store.point(&deep).1.unwrap()).unwrap();
     assert_eq!(
-        within(pool.detail(&child)).await.unwrap().ancestors_count,
+        pool.detail_blocking(&handle, &child)
+            .unwrap()
+            .ancestors_count,
         1
     );
     assert_eq!(pool.reads.available_permits(), 2);
 
-    // 4. Cancellation and shutdown while waiting on `reads` / `rank_rebuild`
-    //    wake all waiters cleanly without leaking permits.
+    // 4. Cancellation of async permit waits and shutdown of blocked
+    //    `detail_blocking` callers wake cleanly without leaking permits.
     let (pool, _, _, _) = pool_fixture();
     let target = accept(&pool.store, output_tx(55_000), 1_000, 10, Status::Pending);
     let held = pool.reads.acquire_many(2).await.unwrap();
     {
-        let mut canceled = Box::pin(pool.detail(&target));
-        assert!(futures_util::poll!(canceled.as_mut()).is_pending());
-        // Dropping `canceled` releases `rank_rebuild` immediately.
+        let _guard = pool.rank_rebuild_permit().await.unwrap();
+        let mut canceled_reads = Box::pin(pool.read_permit());
+        assert!(futures_util::poll!(canceled_reads.as_mut()).is_pending());
+        // Dropping `_guard` and `canceled_reads` releases both waiters immediately.
     }
-    let mut waiter_reads = Box::pin(pool.detail(&target));
-    assert!(futures_util::poll!(waiter_reads.as_mut()).is_pending());
-    let mut waiter_mutex = Box::pin(pool.detail(&target));
-    assert!(futures_util::poll!(waiter_mutex.as_mut()).is_pending());
+    let waiter_a = {
+        let pool = Arc::clone(&pool);
+        let handle = handle.clone();
+        let target = target.clone();
+        tokio::task::spawn_blocking(move || pool.detail_blocking(&handle, &target))
+    };
+    let waiter_b = {
+        let pool = Arc::clone(&pool);
+        let handle = handle.clone();
+        let target = target.clone();
+        tokio::task::spawn_blocking(move || pool.detail_blocking(&handle, &target))
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter_a.is_finished() && !waiter_b.is_finished());
 
     pool.stop();
-    assert!(matches!(within(waiter_reads).await, Err(Error::Closed)));
-    assert!(matches!(within(waiter_mutex).await, Err(Error::Closed)));
+    assert!(matches!(
+        within(waiter_a).await.unwrap(),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(
+        within(waiter_b).await.unwrap(),
+        Err(Error::Closed)
+    ));
     drop(held);
     assert_eq!(pool.reads.available_permits(), 2);
 }

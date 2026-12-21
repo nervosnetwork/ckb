@@ -166,10 +166,6 @@ impl BlockAssembler {
     /// ordered compatible uncle prefix consumes the remainder. Returning
     /// `None` means the mandatory cellbase and extension base already exceeds
     /// the consensus byte limit.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Both fixed widths are positive, and each count is capped by the remaining byte budget before multiplication."
-    )]
     pub(crate) fn fit_optional_content(
         snapshot: &Snapshot,
         mut proposals: Vec<ProposalShortId>,
@@ -179,14 +175,16 @@ impl BlockAssembler {
     ) -> Option<FittedOptionalContent> {
         let available = max_block_bytes.checked_sub(base_total_size)?;
         let proposal_bytes = ProposalShortId::serialized_size();
-        proposals.truncate(available / proposal_bytes);
-        let used = base_total_size + proposals.len() * proposal_bytes;
+        proposals.truncate(available.checked_div(proposal_bytes)?);
+        let used = base_total_size.saturating_add(proposals.len().saturating_mul(proposal_bytes));
 
         // Uncle proposal payloads do not count toward the canonical byte size.
         let uncle_bytes = UncleBlockView::serialized_size_in_block();
-        let slots = (max_block_bytes - used) / uncle_bytes;
+        let slots = max_block_bytes
+            .saturating_sub(used)
+            .checked_div(uncle_bytes)?;
         let uncles = Self::fit_uncles(snapshot, prepared_uncles, &proposals, slots);
-        let total_size = used + uncles.len() * uncle_bytes;
+        let total_size = used.saturating_add(uncles.len().saturating_mul(uncle_bytes));
         Some(FittedOptionalContent {
             proposals,
             uncles,

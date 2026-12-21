@@ -1091,23 +1091,18 @@ fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
             });
         }
         let selection = Selection::new(&owners, &snapshot, 2).unwrap();
-        assert!(matches!(
-            selection.for_block(),
-            Err(PackingError::Projection)
-        ));
-        for cycles in [0, 2] {
-            assert_eq!(
-                selection
-                    .for_block()
-                    .and_then(|block| block
-                        .pack_transactions(TemplatePackingLimits::new(usize::MAX, cycles))),
-                Err(PackingError::Projection)
-            );
-        }
         assert_eq!(
             selection.replay_transactions(),
             Err(PackingError::Projection)
         );
+        if status == Status::Proposed {
+            assert_eq!(
+                selection.for_block().and_then(
+                    |block| block.pack_transactions(TemplatePackingLimits::new(usize::MAX, 2))
+                ),
+                Err(PackingError::Projection)
+            );
+        }
     }
 }
 

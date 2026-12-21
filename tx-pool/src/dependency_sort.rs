@@ -126,10 +126,6 @@ fn dependency_order<T>(
     kahn_topological_order(graph.in_degree, &graph.children)
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "Every parent and child index comes from `0..items.len()`, matching `in_degree` and `children`."
-)]
 fn build_dependency_graph<T>(
     items: &[T],
     transaction: impl Fn(&T) -> &TransactionView,
@@ -158,7 +154,7 @@ fn build_dependency_graph<T>(
     let batch_cell_data = |point: &OutPoint| -> Option<Bytes> {
         let parent = producer(point)?;
         let output: u32 = point.index().unpack();
-        transaction(&items[parent])
+        transaction(items.get(parent)?)
             .outputs_data()
             .get(output as usize)
             .map(|bytes| bytes.raw_data())
@@ -222,10 +218,6 @@ fn build_dependency_graph<T>(
 }
 
 #[expect(
-    clippy::indexing_slicing,
-    reason = "Every node and edge index was constructed within `0..in_degree.len()`."
-)]
-#[expect(
     clippy::arithmetic_side_effects,
     reason = "Each edge decrements `in_degree[child]` once, matching its earlier increment."
 )]
@@ -238,9 +230,10 @@ fn kahn_topological_order(
         .try_reserve(in_degree.len())
         .map_err(|_| DependencySortError::Allocation("ready queue"))?;
     ready.extend(
-        (0..in_degree.len())
-            .filter(|&index| in_degree[index] == 0)
-            .map(Reverse),
+        in_degree
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &degree)| (degree == 0).then_some(Reverse(index))),
     );
     let mut sorted = Vec::new();
     sorted
@@ -248,10 +241,14 @@ fn kahn_topological_order(
         .map_err(|_| DependencySortError::Allocation("sorted indexes"))?;
     while let Some(Reverse(index)) = ready.pop() {
         sorted.push(index);
-        for &child in &children[index] {
-            in_degree[child] -= 1;
-            if in_degree[child] == 0 {
-                ready.push(Reverse(child));
+        if let Some(next) = children.get(index) {
+            for &child in next {
+                if let Some(degree) = in_degree.get_mut(child) {
+                    *degree -= 1;
+                    if *degree == 0 {
+                        ready.push(Reverse(child));
+                    }
+                }
             }
         }
     }
@@ -260,12 +257,8 @@ fn kahn_topological_order(
 }
 
 #[expect(
-    clippy::indexing_slicing,
-    reason = "Callers pass valid indices in `0..in_degree.len()`."
-)]
-#[expect(
     clippy::arithmetic_side_effects,
-    reason = "In-degree equals the number of pushed child edges, bounded by available memory."
+    reason = "In-degree equals the exact number of pushed child edges, bounded by available memory."
 )]
 fn register_edge(
     graph: &mut Option<DependencyGraph>,
@@ -292,11 +285,16 @@ fn register_edge(
             })
         }
     };
-    graph.children[parent]
-        .try_reserve(1)
-        .map_err(|_| DependencySortError::Allocation("child-list growth"))?;
-    graph.children[parent].push(child);
-    graph.in_degree[child] += 1;
+    if let (Some(children), Some(degree)) = (
+        graph.children.get_mut(parent),
+        graph.in_degree.get_mut(child),
+    ) {
+        children
+            .try_reserve(1)
+            .map_err(|_| DependencySortError::Allocation("child-list growth"))?;
+        children.push(child);
+        *degree += 1;
+    }
     Ok(())
 }
 

@@ -283,6 +283,29 @@ impl AuthorityState {
         self.owners.get(hash)
     }
 
+    /// Snapshot live owners into a flat `Vec`, avoiding per-entry filtering
+    /// whenever every owner in `self.owners` is already accepted.
+    pub(super) fn collect_owners(&self, accepted_only: bool) -> Vec<Arc<Entry>> {
+        let all_accepted = self.usage.accepted.items == self.owners.len();
+        let capacity = if accepted_only {
+            self.usage.accepted.items
+        } else {
+            self.owners.len()
+        };
+        let mut owners = Vec::with_capacity(capacity);
+        if !accepted_only || all_accepted {
+            owners.extend(self.owners.values().cloned());
+        } else {
+            owners.extend(
+                self.owners
+                    .values()
+                    .filter(|entry| entry.accepted().is_some())
+                    .cloned(),
+            );
+        }
+        owners
+    }
+
     pub(super) fn proposal_owner(
         &self,
         id: &[u8; ProposalShortId::TOTAL_SIZE],
@@ -360,7 +383,7 @@ impl AuthorityState {
     /// and cache committed hashes as one lifecycle cut.
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "Each changed accepted owner is counted once in its previous band and view overflow is prechecked."
+        reason = "Each changed accepted owner is counted once in its exact previous band and view overflow is prechecked."
     )]
     pub(super) fn apply_lifecycle(
         &mut self,

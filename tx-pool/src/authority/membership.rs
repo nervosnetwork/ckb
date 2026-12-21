@@ -23,7 +23,6 @@ use super::{
     store::Store,
 };
 use crate::{
-    component::entry::TxEntrySnapshot,
     constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
     util::{FastHashMap, FastHashSet, OutPointSet, compact_packed, fast_hash_map},
@@ -397,33 +396,6 @@ fn sum_owners<'a>(
     })
 }
 
-fn single_owner_totals(
-    state: &AuthorityState,
-    hash: &[u8; 32],
-    entry: &Entry,
-    max_ancestors: usize,
-) -> Result<NeighborhoodTotals, Error> {
-    let value = accepted(entry)?;
-    Ok(NeighborhoodTotals {
-        ancestors: state.ancestor_sum(entry, max_ancestors)?,
-        descendants: state.descendant_aggregate_for(hash, value),
-    })
-}
-
-fn removal_snapshot(
-    state: &AuthorityState,
-    hash: &[u8; 32],
-    old: &Entry,
-    batch_totals: Option<&FastHashMap<[u8; 32], NeighborhoodTotals>>,
-    max_ancestors: usize,
-) -> Result<TxEntrySnapshot, Error> {
-    let totals = match batch_totals {
-        Some(totals) => *totals.get(hash).ok_or(Error::Stale)?,
-        None => single_owner_totals(state, hash, old, max_ancestors)?,
-    };
-    entry_snapshot(old, totals)
-}
-
 enum RemovalEffect {
     /// Rejection-driven retirement (RBF, capacity eviction, expiry): emit full
     /// rejection callback, recent-reject record and relay reconciliation.
@@ -442,38 +414,22 @@ fn build_removal_edits(
     extra_edit_capacity: usize,
     mut effect_for: impl FnMut(&[u8; 32], &Entry) -> Result<RemovalEffect, Error>,
 ) -> Result<(Vec<OwnerEdit>, Vec<Effect>), Error> {
-    let mut needs_totals = false;
-    let mut effect_count = 0usize;
-    let mut dispositions = Vec::with_capacity(order.len());
+    let mut edits = Vec::with_capacity(order.len().saturating_add(extra_edit_capacity));
+    let mut effects = Vec::new();
+    let mut seen = FastHashSet::default();
+    let mut stack = Vec::new();
     for hash in order {
         let old = state.owner(hash).ok_or(Error::Stale)?;
-        let disposition = effect_for(hash, old)?;
-        match &disposition {
-            RemovalEffect::Reject(_) => {
-                needs_totals = true;
-                effect_count = effect_count.saturating_add(1);
-            }
-            RemovalEffect::WithdrawAnnouncement => {
-                effect_count = effect_count.saturating_add(1);
-            }
-            RemovalEffect::Silent => {}
-        }
-        dispositions.push((old, disposition));
-    }
-    let removed_totals = (needs_totals && order.len() > 1)
-        .then(|| state.live_totals(order, max_ancestors))
-        .transpose()?;
-    let mut effects = if effect_count > 0 {
-        Vec::with_capacity(effect_count.saturating_add(1))
-    } else {
-        Vec::new()
-    };
-    let mut edits = Vec::with_capacity(order.len().saturating_add(extra_edit_capacity));
-    for (hash, (old, disposition)) in order.iter().zip(dispositions) {
-        match disposition {
+        match effect_for(hash, old)? {
             RemovalEffect::Reject(reason) => {
-                let snap =
-                    removal_snapshot(state, hash, old, removed_totals.as_ref(), max_ancestors)?;
+                let totals = state.live_total_with_scratch(
+                    hash,
+                    old,
+                    max_ancestors,
+                    &mut seen,
+                    &mut stack,
+                )?;
+                let snap = entry_snapshot(old, totals)?;
                 effects.push(Effect::removed(old, reason, Some(snap))?);
             }
             RemovalEffect::WithdrawAnnouncement => {
@@ -833,14 +789,12 @@ pub(super) fn commit_removal(
         }
         if root.accepted().is_none() || !tx.state.children.contains_key(&root_hash) {
             let effects: Vec<Effect> = match (&reason, root.accepted()) {
-                (Some(reason), Some(_)) => {
-                    let snap = removal_snapshot(
-                        tx.state,
-                        &root_hash,
-                        root,
-                        None,
-                        config.max_ancestors_count,
-                    )?;
+                (Some(reason), Some(value)) => {
+                    let totals = NeighborhoodTotals {
+                        ancestors: tx.state.ancestor_sum(root, config.max_ancestors_count)?,
+                        descendants: Aggregate::one(value),
+                    };
+                    let snap = entry_snapshot(root, totals)?;
                     vec![Effect::removed(root, reason.clone(), Some(snap))?]
                 }
                 (None, Some(_)) => vec![Effect::withdrawn(root_hash)],

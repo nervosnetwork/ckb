@@ -188,10 +188,6 @@ impl PackingBudget {
 /// Fast greedy packing for parent-free populations (`no_pool_parents == true`
 /// or DAGs with zero causal edges): skips `CausalOrder`, `states`,
 /// `live_children`, `Traversal`, `adjustments`, and `BTreeSet`.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "Heap keys contain only indices drawn from `selection.candidates`."
-)]
 pub(super) fn pack_independent(
     selection: &Selection<'_>,
     limits: TemplatePackingLimits,
@@ -221,7 +217,10 @@ pub(super) fn pack_independent(
     let mut selected = Vec::new();
     let mut budget = PackingBudget::new(limits, minimum_bytes, max_consecutive_failures);
     while let Some((_, Reverse(index))) = heap.pop() {
-        let candidate = &selection.candidates[index];
+        let candidate = selection
+            .candidates
+            .get(index)
+            .ok_or(PackingError::Projection)?;
         if !budget.try_accept_leaf(candidate.accepted.size, candidate.accepted.scripts.cycles())? {
             if budget.record_failure()? {
                 break;

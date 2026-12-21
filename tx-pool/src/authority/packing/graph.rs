@@ -64,16 +64,12 @@ impl Links {
 
     /// Reverse the active subgraph directly into compact adjacency. Incoming
     /// rows are already sorted because source indices are visited in order.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Links supplies checked indices and this method checks the mask length."
-    )]
     pub(super) fn reversed(&self, active: &[bool]) -> Result<Self, PackingError> {
         let len = self.len();
         if active.len() != len {
             return Err(PackingError::Projection);
         }
-        Ok(self.reverse_where(|index| active[index]))
+        Ok(self.reverse_where(|index| active.get(index).copied().unwrap_or(false)))
     }
 
     #[expect(
