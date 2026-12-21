@@ -317,5 +317,5 @@ pub(super) fn fixture(
 }
 
 #[cfg(test)]
-#[path = "tests/verification.rs"]
+#[path = "../tests/authority/verification.rs"]
 mod tests;

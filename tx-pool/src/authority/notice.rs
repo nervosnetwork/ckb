@@ -36,7 +36,7 @@ const PUBLISH_BATCH_LIMIT: usize = 32;
 const MIN_BATCH_BUDGET_BYTES: usize = 4096;
 
 #[cfg(test)]
-#[path = "tests/notice.rs"]
+#[path = "../tests/authority/notice.rs"]
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -171,11 +171,6 @@ impl Endpoints {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn publish(&mut self, effect: &Effect) {
-        self.publish_effect(effect, RecentWriteMode::Inline);
-    }
-
     pub(super) fn publish_batch(&mut self, effects: &[Effect]) {
         let mut recent_mode = RecentWriteMode::Inline;
         if let Some(store) = &self.recent {

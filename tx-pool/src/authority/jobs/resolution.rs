@@ -557,5 +557,5 @@ fn missing(tx: &TransactionView, provider: &Provider<'_>) -> Result<BTreeSet<Out
 }
 
 #[cfg(test)]
-#[path = "../tests/resolution.rs"]
+#[path = "../../tests/authority/resolution.rs"]
 mod tests;

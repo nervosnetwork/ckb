@@ -687,5 +687,5 @@ impl Driver {
 }
 
 #[cfg(test)]
-#[path = "tests/template_driver.rs"]
+#[path = "../tests/authority/template_driver.rs"]
 pub(super) mod tests;

@@ -37,7 +37,7 @@ use std::{
 };
 
 #[cfg(test)]
-#[path = "tests/chain.rs"]
+#[path = "../tests/authority/chain.rs"]
 mod tests;
 
 /// Minimum detached transaction count before spawning scoped threads to compact

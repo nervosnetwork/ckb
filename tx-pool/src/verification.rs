@@ -5,6 +5,7 @@ mod cpu_clock;
 mod execution;
 
 #[cfg(test)]
+#[path = "tests/verification/mod.rs"]
 mod tests;
 
 use crate::{authority::service::ComputePool, error::Reject, util::block_offload_future};

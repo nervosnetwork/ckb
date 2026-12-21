@@ -499,5 +499,5 @@ fn worker_loop(shared: Arc<Shared>) {
 }
 
 #[cfg(test)]
-#[path = "../tests/compute.rs"]
+#[path = "../../tests/authority/compute.rs"]
 mod tests;

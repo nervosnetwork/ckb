@@ -557,9 +557,9 @@ pub(crate) enum ClearScope {
 pub(crate) type SyncRequest<A, T> = Request<oneshot::Sender<T>, A>;
 
 #[cfg(test)]
-#[path = "tests/support.rs"]
+#[path = "../tests/service/support.rs"]
 mod test_support;
 
 #[cfg(test)]
-#[path = "tests/message.rs"]
+#[path = "../tests/service/message.rs"]
 mod tests;

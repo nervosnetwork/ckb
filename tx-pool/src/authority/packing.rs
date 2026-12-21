@@ -288,16 +288,6 @@ impl<'a> Selection<'a> {
             order,
         })
     }
-
-    #[cfg(test)]
-    fn candidate_index(&self) -> Result<std::collections::HashMap<Byte32, usize>, PackingError> {
-        Ok(self
-            .candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| (candidate.hash.clone(), index))
-            .collect())
-    }
 }
 
 /// Upper bound on consecutive oversized package attempts before ending greedy
@@ -494,13 +484,13 @@ impl BlockSelection<'_, '_> {
 }
 
 #[cfg(test)]
-#[path = "tests/packing.rs"]
+#[path = "../tests/authority/packing.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/packing_graph.rs"]
+#[path = "../tests/authority/packing_graph.rs"]
 mod graph_tests;
 
 #[cfg(test)]
-#[path = "tests/packing_proposals.rs"]
+#[path = "../tests/authority/packing_proposals.rs"]
 mod proposal_tests;

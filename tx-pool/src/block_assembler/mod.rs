@@ -7,6 +7,7 @@ mod notify;
 mod template;
 
 #[cfg(test)]
+#[path = "../tests/block_assembler/mod.rs"]
 mod tests;
 
 use crate::error::BlockAssemblerError;

@@ -496,5 +496,5 @@ fn drop_package_descendants(
 }
 
 #[cfg(test)]
-#[path = "../tests/packing_ordering.rs"]
+#[path = "../../tests/authority/packing_ordering.rs"]
 mod tests;

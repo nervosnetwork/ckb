@@ -43,11 +43,11 @@ use std::{
 use tokio::sync::Notify;
 
 #[cfg(test)]
-#[path = "tests/concurrency.rs"]
+#[path = "../tests/authority/concurrency.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/state_transitions.rs"]
+#[path = "../tests/authority/state_transitions.rs"]
 mod transition_tests;
 
 /// Single-lock batched read observation for transaction resolution.
@@ -174,8 +174,6 @@ type CooldownKey = ([u8; 32], [u8; 32]);
 ///      - template publication (`candidate_uncles -> current`)
 pub(super) struct Store {
     #[cfg(test)]
-    pub(super) admission_attempts: AtomicU64,
-    #[cfg(test)]
     pub(super) before_commit: Mutex<Option<BeforeCommitHook>>,
     #[cfg(any(test, feature = "internal"))]
     pub(super) verify_observer: Mutex<Option<VerifyObserverHook>>,
@@ -221,8 +219,6 @@ impl Store {
         let outbox = Outbox::new(&limits, Arc::clone(&faulted))?;
         let budget = ActiveBudget::new(limits, Arc::clone(&faulted));
         Ok(Arc::new(Self {
-            #[cfg(test)]
-            admission_attempts: AtomicU64::new(0),
             #[cfg(test)]
             before_commit: Mutex::new(None),
             #[cfg(any(test, feature = "internal"))]

@@ -761,11 +761,6 @@ pub(super) fn commit_admission(
     config: &TxPoolConfig,
     admission: Admission,
 ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-    #[cfg(test)]
-    store
-        .admission_attempts
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
     let resolved = verified.resolved();
     let accepted_resolution = residency::accepted_resolution(&resolved.transaction);
     let base_charge = compute_accepted_base_amount(
@@ -894,5 +889,5 @@ pub(super) fn commit_removal(
 }
 
 #[cfg(test)]
-#[path = "tests/membership_trim.rs"]
+#[path = "../tests/authority/membership_trim.rs"]
 mod trim_tests;

@@ -28,6 +28,7 @@ use tokio::{
 };
 
 #[cfg(test)]
+#[path = "../tests/verification/execution.rs"]
 mod tests;
 
 pub(super) struct VmRunner<'a> {

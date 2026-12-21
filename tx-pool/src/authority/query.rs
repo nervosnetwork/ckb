@@ -670,5 +670,5 @@ impl Store {
 }
 
 #[cfg(test)]
-#[path = "tests/query.rs"]
+#[path = "../tests/authority/query.rs"]
 mod tests;

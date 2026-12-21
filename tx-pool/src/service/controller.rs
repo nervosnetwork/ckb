@@ -992,5 +992,5 @@ impl TxPoolController {
 }
 
 #[cfg(test)]
-#[path = "tests/controller.rs"]
+#[path = "../tests/service/controller.rs"]
 mod tests;

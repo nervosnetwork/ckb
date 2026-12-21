@@ -438,5 +438,5 @@ fn retire_candidate(
 }
 
 #[cfg(test)]
-#[path = "../tests/packing_run.rs"]
+#[path = "../../tests/authority/packing_run.rs"]
 mod tests;

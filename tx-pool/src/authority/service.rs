@@ -65,7 +65,7 @@ mod reads;
 mod submission;
 
 #[cfg(test)]
-#[path = "tests/execution.rs"]
+#[path = "../tests/authority/execution.rs"]
 mod tests;
 
 /// Bounded relay notification mailbox capacity between the publisher and relayer.
@@ -303,7 +303,7 @@ impl Pool {
         Self::with_store(config, store, cache, assembler, recent, estimator)
     }
 
-    fn with_store(
+    pub(in crate::authority) fn with_store(
         config: TxPoolConfig,
         store: Arc<Store>,
         cache: Arc<RwLock<TxVerificationCache>>,

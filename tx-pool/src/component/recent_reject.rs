@@ -351,5 +351,5 @@ impl RecentReject {
 }
 
 #[cfg(test)]
-#[path = "tests/recent_reject_test_support.rs"]
-mod test_support;
+#[path = "../tests/component/recent_reject.rs"]
+mod tests;

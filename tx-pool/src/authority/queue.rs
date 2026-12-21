@@ -464,5 +464,5 @@ impl Queues {
 }
 
 #[cfg(test)]
-#[path = "tests/queue.rs"]
+#[path = "../tests/authority/queue.rs"]
 mod tests;

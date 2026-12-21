@@ -35,4 +35,5 @@ mod waiting;
 pub(crate) use template::TemplateSource;
 
 #[cfg(test)]
+#[path = "../tests/authority/mod.rs"]
 pub(crate) mod tests;

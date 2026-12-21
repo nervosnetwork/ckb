@@ -140,22 +140,5 @@ impl<H: Ord, S: Ord> PartialOrd for TransactionPriority<H, S> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ancestor_rank_eq_is_consistent_with_ord() {
-        let a = AncestorRank {
-            fee: 100,
-            weight: 100,
-            ancestors_weight: 200,
-        };
-        let b = AncestorRank {
-            fee: 200,
-            weight: 200,
-            ancestors_weight: 200,
-        };
-        assert_eq!(a.cmp(&b), Ordering::Equal);
-        assert_eq!(a, b);
-    }
-}
+#[path = "../tests/component/sort_key.rs"]
+mod tests;
