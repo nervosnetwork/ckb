@@ -17,8 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allowance, an 8-second (`MIN_BLOCK_INTERVAL`) cap, lazy single-flight synthetic
   recalibration, a bounded non-persistent 30-second `(tx_hash, witness_hash)`
   remote replay cooldown, and work-conserving soft peer pacing. Local RPC and
-  recovery use synchronous verification without a time budget; determined
-  consensus failures take precedence over simultaneous budget exhaustion.
+  recovery remain unbudgeted while cooperatively interrupting via exclusive
+  per-worker `Pause` tokens / `VmRunner` on `BlockScripts` and `External`
+  pauses; determined consensus failures take precedence over simultaneous
+  budget exhaustion.
 - Add low-cardinality operational metrics covering single-writer authority write
   wait/hold latencies, `ReorgGate` waits, direct request-gate concurrency,
   descendant-index cardinality, pipeline residency, effect outbox usage, VM CPU
@@ -69,10 +71,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Maintain unified `AuthorityState::eviction_bounds`, compact chunked `RankedPriorities`
   (with an inline non-blocking `get_tx_detail` fast path), O(1) single-read-lock
   `get_transaction` replacement-fee lookup from live descendant aggregates (no
-  `block_in_place` or descendant DFS), lazy `script_group_count` evaluation for
-  network CPU budgets, O(1) `spent_deps_count`, revision-keyed `CachedPacked`
-  template packing reuse with O(K) `TemplateSource` assembly, and reusable
-  compiled template packing graphs. Only causal dependencies require inclusion;
+  `block_in_place` or descendant DFS), single-flight heavy-read-bounded cold
+  `get_tx_detail` ranking rebuilds (computing target ancestors in the same
+  off-lock traversal), lazy `script_group_count` evaluation for network CPU
+  budgets, O(1) `spent_deps_count`, revision- and completeness-aware
+  `CachedPacked` template packing reuse with lazy selected-only conditional
+  ordering and O(K) `TemplateSource` assembly, and reusable compiled template
+  packing graphs. Only causal dependencies require inclusion;
   every surviving causal family is bounded to the single-mutation removable limit
   (`MAX_POOL_MUTATION_CANDIDATES = 100`) to prevent pinning. Non-ancestor
   cell-dep readers are admitted symmetrically regardless of arrival order,
@@ -87,7 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prioritize conflicting replacements when recovery history fills. Capacity
   evictions use spare space and can re-enter through normal submission.
 - Coalesce adjacent relay invalidations before discarding queued acceptances
-  under pressure. Retain still-accepted announcements on reset.
+  under pressure, withdraw pending relay announcements on manual local removal
+  via `TxVerificationResult::Withdraw`, and retain still-accepted announcements
+  on reset.
 - Omit replacement history invalidated by confirmed spends from new snapshots,
   including dependent history reached through recorded dep-group members.
   Keep live history available for reorgs.

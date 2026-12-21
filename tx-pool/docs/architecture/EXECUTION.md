@@ -793,10 +793,10 @@ checks. The consecutive-failure bound applies from the first attempt.
 
 [Packing precedence](../../src/authority/packing/ordering.rs) separates conflict
 checking and conditional reader-before-spender ordering by caller responsibility:
-- **Admission (`AuthorityState::preflight_owner_conflicts`):** rejects any
-  input conflict before a transaction can enter the accepted population, and
-  checks `(causal ∪ read-before-spend)` executability over the candidate's
-  ancestor closure.
+- **Admission:** `AuthorityState::preflight_owner_conflicts` rejects any input
+  conflict before a transaction can enter the accepted population, and
+  `membership::validation::validate_order` checks `(causal ∪ read-before-spend)`
+  executability over the candidate's ancestor closure.
 - **Block template packing (`order_selected_with_indices`):** derives
   conditional reader-before-spender pairs (including expanded dependency
   groups), verifies no duplicate inputs exist among the selected transactions,
@@ -804,9 +804,12 @@ checking and conditional reader-before-spender ordering by caller responsibility
   selected subset (`0..selected.len()`), skipping the pass entirely in O(1)
   when `no_spent_deps` holds. A transaction reading its own input introduces no
   self-edge.
-- **Persistence replay (`replay_transactions`):** derives complete conditional
-  reader-before-spender pairs and duplicate-input validation across all
-  accepted bodies regardless of proposal phase.
+- **Persistence replay (`replay_transactions`):** orders all accepted bodies
+  across every proposal phase, deriving conditional reader-before-spender pairs
+  and checking for duplicate inputs across the full accepted population via
+  `read_before_spend()`, and likewise skips that scan in O(1) when
+  `no_spent_deps` holds (relying on `AuthorityState`'s disjoint-input
+  invariant).
 
 A spender can enter the block without a reader. When both are selected,
 the reader must execute first. If the selected order already satisfies every
