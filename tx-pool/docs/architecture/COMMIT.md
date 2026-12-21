@@ -104,7 +104,7 @@ and compact `AcceptedResolution::from_resolved` off-lock. Inside `Store::commit_
 4. `state.preflight_edits` checks revision arithmetic, proposal short-ID uniqueness, peer bans, accepted-spender uniqueness, exact inline `AccountUsage` quotas and wake-pass bounds.
 5. `outbox.commit` reserves the complete ordered notice batch.
 6. `state.apply_edits` updates ownership, indexes, queues and resource charges together.
-7. The write guard drops; `Store::commit_inner` activates the outbox batch (or flat-combines callback-free in-memory local fast-path batches inline via `Batch::activate_nonblocking`), notifies waiters/template driver and drops displaced `Arc<Entry>` payloads outside the lock.
+7. The write guard drops; `Store::commit_inner` activates the outbox batch (or flat-combines non-blocking in-memory local fast-path batches inline via `Batch::activate_nonblocking`), notifies waiters/template driver and drops displaced `Arc<Entry>` payloads and retired `RankedPriorities` outside the lock.
 
 If any step in 1–5 returns `Stale`, `Rejected` or `Full`, nothing is mutated
 and no partial victim removal becomes visible.

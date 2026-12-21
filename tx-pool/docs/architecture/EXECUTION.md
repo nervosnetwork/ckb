@@ -146,13 +146,15 @@ block updates completely from `ComputePool` workers, falling back to an async
 task only if thread spawn fails), batches multi-rejection writes into one
 `RecentReject` RocksDB `WriteBatch`, and parks on a `Condvar` (`wake_lock` /
 `wake_cond`) guarded by `wake_epoch` and `publisher_sleeping` (`Ordering::SeqCst`)
-with zero periodic polling sleep. For local fast-path admissions whose leading
-FIFO effects are purely non-blocking in-memory relay updates,
+with zero periodic polling sleep. For local fast-path admissions whose leading FIFO effects are purely
+non-blocking in-memory updates (relay handoff, in-memory `FeeEstimator`, and
+callbacks registered via `register_nonblocking_callbacks`),
 [`Batch::activate_nonblocking`](../../src/authority/notice.rs) flat-combines and
 drains the ready non-blocking prefix inline (up to 32 batches per round, at most
 2 rounds) under the same exclusive publisher lease using a `SeqCst` Dekker
 `publisher_contended` handshake, waking `TxPoolPublisher` only when a blocking
-head, shutdown close, or bounded-prefix spillover needs it.
+head (blocking external callback, `RecentReject` DB write, peer ban, or block
+update), shutdown close, or bounded-prefix spillover needs it.
 
 An empty background queue does not contend for compute capacity. Its worker
 still observes budget notifications, including accounting faults. Queued work
@@ -369,7 +371,7 @@ capacity, shared by admission, reorg payload and persistence-read bounds.
 | Replacement history | Charged to pipeline and smaller optional-history quotas |
 | Effects | Complete batches reserved before commit, with remote limits and trusted/critical headroom |
 | Scratch/concurrency | Bounded captures and graphs, fixed workers, bounded channels/read handlers and paged maintenance/relay work |
-| Packing cache | At most one `CachedProposals` (delta-maintained via `status_changes_all_raw`), `CachedGraph` (numeric edges/aggregates + weak owner identities) and `CachedPacked` (keyed by `(view, proposed_revision, max_ancestors)` plus `PackingCompleteness`: `AllEligiblePacked` reuses across any limits >= used, `ExactLimitsOnly` reuses only on exact `built_limits`) in the template loop; invalidation releases stale entries before replacement construction |
+| Packing cache | At most one `CachedProposals` (delta-maintained via `status_changes_all_raw`), `CachedGraph` (numeric edges/aggregates + weak owner identities) and `CachedPacked` (keyed by `(view, proposed_revision, max_ancestors)` plus `PackingCompleteness` and optional `ValidatedDao { cellbase_hash, dao }` on all-pass `calc_dao`: `AllEligiblePacked` reuses across any limits >= used, `ExactLimitsOnly` reuses only on exact `built_limits`) in the template loop; invalidation releases stale entries before replacement construction |
 
 Each active permit reserves the same immutable per-job byte/edge envelope, so
 active capacity is represented by total, remote and per-peer job counts. Those
@@ -479,15 +481,16 @@ where that removal does not already supply them (and skips hint collection
 entirely when `state.waiters` is empty). Preaccepted, canonical-only and
 detached bodies still contribute their block points when waiters exist.
 
-Rejection callbacks use `live_totals` before the edits. Proposal callbacks
-use `SurvivingGraph`, which borrows the planned edits so a child whose parent
-commits sees the correct ancestor count. Independent transactions need only
-their own totals. Connected owners can reuse the live descendant index if
-the accepted graph is unchanged and the ancestor limit is proven. Every
-strict ancestor has a child, so the number of non-leaves plus one is an
-upper bound. A current rank index supplies another bound. Otherwise the
-planner checks the affected surviving components, including unchanged
-owners, before emitting callbacks in full transaction hash order.
+Rejection callbacks compute per-owner `live_total_with_scratch` inline before
+the edits (sharing ancestor scratch buffers with no intermediate map). Proposal
+callbacks use `SurvivingGraph`, which borrows the planned edits so a child whose
+parent commits sees the correct ancestor count. Independent transactions need
+only their own totals. Connected owners reuse `live_total_with_scratch` inline
+against the live descendant index if the accepted graph is unchanged and the
+ancestor limit is proven. Every strict ancestor has a child, so the number of
+non-leaves plus one is an upper bound. A current rank index supplies another
+bound. Otherwise the planner checks the affected surviving components, including
+unchanged owners, before emitting callbacks in full transaction hash order.
 
 Pending and Gap share the public pending callback, so moving between them emits
 no second notification or fee-estimator sample. Entering or leaving Proposed
@@ -567,7 +570,8 @@ The dedicated `TxPoolPublisher` OS thread owns the endpoints for the generation
 (falling back to an async task only if thread creation fails) and parks on
 `wake_lock`/`wake_cond` (`Condvar`) via `wake_epoch` + `publisher_sleeping`
 (`Ordering::SeqCst`) whenever drained or idle—there is no timed polling sleep.
-For callback-free in-memory local fast-path batches,
+For non-blocking in-memory local fast-path batches (including non-blocking
+notification callbacks and `FeeEstimator` updates),
 [`Batch::activate_nonblocking`](../../src/authority/notice.rs) flat-combines and
 drains up to 32 ready non-blocking batches per round (at most 2 rounds) inline
 under the same exclusive publisher lease without waking `TxPoolPublisher`.
@@ -849,10 +853,14 @@ The sole template loop caches three independent layers in
     by entry filtering, remaining capacity, or failure/tail bounds, so reuse is
     permitted only when `limits == built_limits` exactly (guaranteeing
     `CacheHit(state, limits) == FreshPacking(state, limits)`).
-  On a miss, `Cache::pack_transactions` returns `PackedOwners::Borrowed` so
-  template assembly records selected owners in O(K) via
-  `TemplateSource::from_selected` without cloning the full accepted pool or
-  bumping extra `Arc` reference counts.
+  When `BlockAssembler::calc_dao` retains all packed transactions
+  (`CheckedEntries::All`), `CachedPacked` also records `ValidatedDao {
+  cellbase_hash, dao }` so subsequent `Pending`-only refreshes or unchanged
+  cellbase rebuilds skip redundant `TransactionsChecker` and `DaoCalculator`
+  work without retaining retired transactions. On a miss,
+  `Cache::pack_transactions` returns `PackedOwners::Borrowed` so template
+  assembly records selected owners in O(K) via `TemplateSource::from_selected`
+  without cloning the full accepted pool or bumping extra `Arc` reference counts.
 
 Proposal phases come from the new snapshot on every call, and publication still
 validates original selected owners, lifecycle (`accepted_detach_revision` O(1)

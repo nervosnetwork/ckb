@@ -417,18 +417,14 @@ impl SharedBuilder {
                 block_assembler_config,
                 Arc::clone(&txs_verify_cache),
                 &async_handle,
-                fee_estimator.clone(),
+                fee_estimator,
             )
             .map_err(|error| {
                 eprintln!("build tx-pool service {error}");
                 ExitCode::Failure
             })?;
 
-        register_tx_pool_callback(
-            &mut tx_pool_builder,
-            notify_controller.clone(),
-            fee_estimator,
-        );
+        register_tx_pool_callback(&mut tx_pool_builder, notify_controller.clone());
 
         let block_status_map = Arc::new(DashMap::new());
 
@@ -545,13 +541,7 @@ fn build_store(
     Ok(store)
 }
 
-fn register_tx_pool_callback(
-    tx_pool_builder: &mut TxPoolServiceBuilder,
-    notify: NotifyController,
-    fee_estimator: FeeEstimator,
-) {
-    let notify_pending = notify.clone();
-
+fn register_tx_pool_callback(tx_pool_builder: &mut TxPoolServiceBuilder, notify: NotifyController) {
     let create_notify_entry = |entry: &TxEntrySnapshot| PoolTransactionEntry {
         transaction: entry.transaction.clone(),
         cycles: entry.cycles,
@@ -560,32 +550,28 @@ fn register_tx_pool_callback(
         timestamp: entry.timestamp,
     };
 
-    let fee_estimator_clone = fee_estimator.clone();
-    tx_pool_builder.register_pending(Box::new(move |entry: &TxEntrySnapshot| {
-        // notify
-        let notify_tx_entry = create_notify_entry(entry);
-        notify_pending.notify_new_transaction(notify_tx_entry);
-        let tx_hash = entry.transaction().hash();
-        let entry_info = entry.to_info();
-        fee_estimator_clone.accept_tx(tx_hash, entry_info);
-    }));
-
+    // Relayer, recent-reject, and fee-estimator hooks are owned directly by the
+    // tx-pool effect publisher. These non-blocking callbacks only fan out to
+    // active NotifyService subscribers, skipping payload cloning and channel
+    // wakeups when no subscriber has registered.
+    let notify_pending = notify.clone();
     let notify_proposed = notify.clone();
-    tx_pool_builder.register_proposed(Box::new(move |entry: &TxEntrySnapshot| {
-        // notify
-        let notify_tx_entry = create_notify_entry(entry);
-        notify_proposed.notify_proposed_transaction(notify_tx_entry);
-    }));
-
     let notify_reject = notify;
-    tx_pool_builder.register_reject(Box::new(move |entry: &TxEntrySnapshot, reject: Reject| {
-        let tx_hash = entry.transaction().hash();
-        // Relayer and recent-reject publication are explicit tx-pool effects.
-        // This callback owns only application notification and fee accounting.
-        let notify_tx_entry = create_notify_entry(entry);
-        notify_reject.notify_reject_transaction(notify_tx_entry, reject);
-
-        // fee estimator
-        fee_estimator.reject_tx(&tx_hash);
-    }));
+    tx_pool_builder.register_nonblocking_callbacks(
+        Some(Box::new(move |entry: &TxEntrySnapshot| {
+            if notify_pending.has_new_transaction_subscribers() {
+                notify_pending.notify_new_transaction(create_notify_entry(entry));
+            }
+        })),
+        Some(Box::new(move |entry: &TxEntrySnapshot| {
+            if notify_proposed.has_proposed_transaction_subscribers() {
+                notify_proposed.notify_proposed_transaction(create_notify_entry(entry));
+            }
+        })),
+        Some(Box::new(move |entry: &TxEntrySnapshot, reject: Reject| {
+            if notify_reject.has_reject_transaction_subscribers() {
+                notify_reject.notify_reject_transaction(create_notify_entry(entry), reject);
+            }
+        })),
+    );
 }

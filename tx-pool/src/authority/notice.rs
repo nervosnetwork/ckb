@@ -667,7 +667,7 @@ impl Outbox {
                 .effects
                 .iter()
                 .filter_map(Effect::callback)
-                .any(|event| endpoints.callback_enabled(event));
+                .any(|event| endpoints.blocking_callback_enabled(event));
         let has_more = if offload {
             block_offload(|| self.publish_prefix(endpoints, head, count))?
         } else {

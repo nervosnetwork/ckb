@@ -50,6 +50,11 @@ pub type ProposedCallback = Box<dyn Fn(&TxEntrySnapshot) + Sync + Send>;
 /// Reject callback boxed fn pointer wrapper.
 pub type RejectCallback = Box<dyn Fn(&TxEntrySnapshot, Reject) + Sync + Send>;
 
+struct Registered<F> {
+    callback: F,
+    nonblocking: bool,
+}
+
 /// Synchronous notifications of committed pool changes.
 ///
 /// Callbacks must return promptly. They execute without pool owner guards, but
@@ -59,9 +64,9 @@ pub type RejectCallback = Box<dyn Fn(&TxEntrySnapshot, Reject) + Sync + Send>;
 /// context does not follow them. Panics disable callbacks for the generation;
 /// asynchronous cancellation cannot interrupt an entered callback.
 pub struct Callbacks {
-    pending: Option<PendingCallback>,
-    proposed: Option<ProposedCallback>,
-    reject: Option<RejectCallback>,
+    pending: Option<Registered<PendingCallback>>,
+    proposed: Option<Registered<ProposedCallback>>,
+    reject: Option<Registered<RejectCallback>>,
 }
 
 #[derive(Clone)]
@@ -89,17 +94,54 @@ impl Callbacks {
 
     /// Register a new pending callback
     pub fn register_pending(&mut self, callback: PendingCallback) {
-        self.pending = Some(callback);
+        self.pending = Some(Registered {
+            callback,
+            nonblocking: false,
+        });
     }
 
     /// Register a new proposed callback
     pub fn register_proposed(&mut self, callback: ProposedCallback) {
-        self.proposed = Some(callback);
+        self.proposed = Some(Registered {
+            callback,
+            nonblocking: false,
+        });
     }
 
     /// Register a new reject callback
     pub fn register_reject(&mut self, callback: RejectCallback) {
-        self.reject = Some(callback);
+        self.reject = Some(Registered {
+            callback,
+            nonblocking: false,
+        });
+    }
+
+    /// Register non-blocking notification callbacks safe for inline ordered
+    /// publication without waking the dedicated publisher thread.
+    pub(crate) fn register_nonblocking(
+        &mut self,
+        pending: Option<PendingCallback>,
+        proposed: Option<ProposedCallback>,
+        reject: Option<RejectCallback>,
+    ) {
+        if let Some(callback) = pending {
+            self.pending = Some(Registered {
+                callback,
+                nonblocking: true,
+            });
+        }
+        if let Some(callback) = proposed {
+            self.proposed = Some(Registered {
+                callback,
+                nonblocking: true,
+            });
+        }
+        if let Some(callback) = reject {
+            self.reject = Some(Registered {
+                callback,
+                nonblocking: true,
+            });
+        }
     }
 
     pub(crate) fn has_callback(&self, event: &CallbackEvent) -> bool {
@@ -110,23 +152,31 @@ impl Callbacks {
         }
     }
 
+    pub(crate) fn has_blocking_callback(&self, event: &CallbackEvent) -> bool {
+        match event {
+            CallbackEvent::Pending(_) => self.pending.as_ref().is_some_and(|r| !r.nonblocking),
+            CallbackEvent::Proposed(_) => self.proposed.as_ref().is_some_and(|r| !r.nonblocking),
+            CallbackEvent::Reject(_, _) => self.reject.as_ref().is_some_and(|r| !r.nonblocking),
+        }
+    }
+
     /// Dispatch one committed effect to its registered callback.
     /// The callback runs inline and must return before its batch can settle.
     pub(crate) fn publish(&self, event: &CallbackEvent) {
         match event {
             CallbackEvent::Pending(entry) => {
-                if let Some(call) = &self.pending {
-                    call(entry);
+                if let Some(slot) = &self.pending {
+                    (slot.callback)(entry);
                 }
             }
             CallbackEvent::Proposed(entry) => {
-                if let Some(call) = &self.proposed {
-                    call(entry);
+                if let Some(slot) = &self.proposed {
+                    (slot.callback)(entry);
                 }
             }
             CallbackEvent::Reject(entry, reject) => {
-                if let Some(call) = &self.reject {
-                    call(entry, reject.clone());
+                if let Some(slot) = &self.reject {
+                    (slot.callback)(entry, reject.clone());
                 }
             }
         }

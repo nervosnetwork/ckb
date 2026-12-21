@@ -1550,3 +1550,73 @@ fn trusted_batch_bytes_fits_max_unknown_parents_on_small_pool() {
     }
     assert!(store.outbox.idle_for_test());
 }
+
+#[test]
+fn nonblocking_callbacks_and_fee_estimator_publish_inline_without_waking_publisher() {
+    use std::sync::atomic::AtomicUsize;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_pending = Arc::clone(&calls);
+    let calls_reject = Arc::clone(&calls);
+    let mut callbacks = Callbacks::new();
+    callbacks.register_nonblocking(
+        Some(Box::new(move |_| {
+            calls_pending.fetch_add(1, Ordering::SeqCst);
+        })),
+        None,
+        Some(Box::new(move |_, _| {
+            calls_reject.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+
+    let estimator = FeeEstimator::new_confirmation_fraction();
+    let pool = store();
+    let (sink, receiver) =
+        super::super::relay::production_authority_relay_mailbox(1024, 128).unwrap();
+    let endpoints = Endpoints::new(
+        Arc::new(DummyTxPoolNetwork),
+        sink,
+        Arc::new(callbacks),
+        None,
+        estimator.clone(),
+    );
+    let outbox = Arc::clone(&pool.outbox);
+    *outbox.publisher.lock() = Some(endpoints);
+    let epoch = outbox.wake_epoch.load(Ordering::SeqCst);
+
+    // Accepted batch with non-blocking callback + active FeeEstimator publishes inline without wakeup.
+    let batch = append(&outbox, vec![callback_effect(970)]);
+    batch.activate_nonblocking(&outbox);
+    assert!(batch.is_published());
+    assert_eq!(outbox.wake_epoch.load(Ordering::SeqCst), epoch);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_relayed_rejects(&receiver, &[tx(970).hash()]);
+
+    // Rejection without recent_reject DB write + non-blocking reject callback publishes inline too.
+    let fixture_store = store();
+    let hash = accept(&fixture_store, output_tx(971), 100, 10, Status::Pending);
+    let owner = fixture_store.point(&hash).1.unwrap();
+    let snap = super::super::membership::entry_snapshot(&owner, Default::default()).unwrap();
+    let rej = Effect::removed(&owner, Reject::RBFRejected("replaced".into()), Some(snap)).unwrap();
+    let batch_rej = append(&outbox, vec![rej]);
+    batch_rej.activate_nonblocking(&outbox);
+    assert!(batch_rej.is_published());
+    assert_eq!(outbox.wake_epoch.load(Ordering::SeqCst), epoch);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Panic in a non-blocking callback disables callbacks without disabling FeeEstimator.
+    let mut panicking = Callbacks::new();
+    panicking.register_nonblocking(Some(Box::new(|_| panic!("boom"))), None, None);
+    let (sink2, _receiver2) =
+        super::super::relay::production_authority_relay_mailbox(1024, 128).unwrap();
+    let mut ep2 = Endpoints::new(
+        Arc::new(DummyTxPoolNetwork),
+        sink2,
+        Arc::new(panicking),
+        None,
+        estimator,
+    );
+    ep2.publish_batch(&[callback_effect(972)]);
+    assert!(ep2.callbacks_disabled);
+    assert!(!ep2.estimator_disabled);
+}

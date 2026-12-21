@@ -205,6 +205,24 @@ impl TxPoolServiceBuilder {
         self.callbacks.register_reject(callback);
     }
 
+    /// Register strictly non-blocking notification callbacks (such as
+    /// best-effort `try_send` fan-out).
+    ///
+    /// Unlike [`Self::register_pending`], [`Self::register_proposed`], and
+    /// [`Self::register_reject`], these callbacks must never block, perform I/O,
+    /// or reenter the controller, allowing ordered outbox batches that contain
+    /// only non-blocking effects to publish inline without waking the dedicated
+    /// publisher thread.
+    pub fn register_nonblocking_callbacks(
+        &mut self,
+        pending: Option<PendingCallback>,
+        proposed: Option<ProposedCallback>,
+        reject: Option<RejectCallback>,
+    ) {
+        self.callbacks
+            .register_nonblocking(pending, proposed, reject);
+    }
+
     /// Return the optional recent rejection database.
     pub fn recent_reject(&self) -> Option<Arc<RecentReject>> {
         self.recent_reject.clone()

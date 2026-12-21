@@ -43,9 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     graph is unchanged and the ancestor limit is proven. A forward block can
     tolerate up to 256 concurrent independent leaf admissions before retrying.
   - Committed effects publish strictly after lock release on a dedicated
-    `TxPoolPublisher` OS thread (with batched `RecentReject` RocksDB writes),
-    while callback-free in-memory local fast-path batches flat-combine inline
-    via `Batch::activate_nonblocking`.
+    `TxPoolPublisher` OS thread (which owns `FeeEstimator`, relay,
+    `RecentReject` batched RocksDB writes, peer bans, and blocking callbacks),
+    while non-blocking in-memory local fast-path batches (including
+    non-blocking subscriber-gated `NotifyController` fan-out and `FeeEstimator`
+    events) flat-combine inline via `Batch::activate_nonblocking`.
   - Only accepted owners supply public transaction bodies and `pending`/`proposed`
     status; other queries use the existing recent-rejection or `unknown` fallback.
 - Replace intermediate message channels and request-worker threads with direct
@@ -75,9 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_tx_detail` ranking rebuilds (computing target ancestors in the same
   off-lock traversal), lazy `script_group_count` evaluation for network CPU
   budgets, O(1) `spent_deps_count`, revision- and completeness-aware
-  `CachedPacked` template packing reuse with lazy selected-only conditional
-  ordering and O(K) `TemplateSource` assembly, and reusable compiled template
-  packing graphs. Only causal dependencies require inclusion;
+  `CachedPacked` template packing reuse (extending to all-pass `ValidatedDao`
+  caching) with lazy selected-only conditional ordering and O(K) `TemplateSource`
+  assembly, and reusable compiled template packing graphs. Only causal dependencies
+  require inclusion;
   every surviving causal family is bounded to the single-mutation removable limit
   (`MAX_POOL_MUTATION_CANDIDATES = 100`) to prevent pinning. Non-ancestor
   cell-dep readers are admitted symmetrically regardless of arrival order,

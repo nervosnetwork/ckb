@@ -153,3 +153,29 @@ fn full_and_closed_transaction_handoffs_release_their_payload_ownership() {
         (before.0 + 1, before.1 + 1)
     );
 }
+
+#[tokio::test]
+async fn subscriber_flags_stay_false_until_each_topic_subscribes() {
+    let controller = service().start();
+    assert!(!controller.has_new_transaction_subscribers());
+    assert!(!controller.has_proposed_transaction_subscribers());
+    assert!(!controller.has_reject_transaction_subscribers());
+
+    let mut new_rx = controller.subscribe_new_transaction("new").await;
+    assert!(controller.has_new_transaction_subscribers());
+    assert!(!controller.has_proposed_transaction_subscribers());
+    assert!(!controller.has_reject_transaction_subscribers());
+    controller.notify_new_transaction(entry(11));
+    assert_eq!(new_rx.recv().await.unwrap().timestamp, 11);
+
+    let mut proposed_rx = controller.subscribe_proposed_transaction("proposed").await;
+    assert!(controller.has_proposed_transaction_subscribers());
+    assert!(!controller.has_reject_transaction_subscribers());
+    controller.notify_proposed_transaction(entry(22));
+    assert_eq!(proposed_rx.recv().await.unwrap().timestamp, 22);
+
+    let mut reject_rx = controller.subscribe_reject_transaction("reject").await;
+    assert!(controller.has_reject_transaction_subscribers());
+    controller.notify_reject_transaction(entry(33), Reject::ExceededMaximumAncestorsCount);
+    assert_eq!(reject_rx.recv().await.unwrap().0.timestamp, 33);
+}

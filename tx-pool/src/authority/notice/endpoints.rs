@@ -81,7 +81,7 @@ pub(crate) struct Endpoints {
     pub(super) callbacks_disabled: bool,
     ban_disabled: bool,
     relay_disabled: bool,
-    estimator_disabled: bool,
+    pub(super) estimator_disabled: bool,
 }
 
 impl Endpoints {
@@ -110,17 +110,21 @@ impl Endpoints {
         !self.callbacks_disabled && self.callbacks.has_callback(event)
     }
 
+    pub(super) fn blocking_callback_enabled(&self, event: &CallbackEvent) -> bool {
+        !self.callbacks_disabled && self.callbacks.has_blocking_callback(event)
+    }
+
     pub(super) fn batch_is_nonblocking(&self, batch: &Batch) -> bool {
         batch.effects.iter().all(|effect| match effect {
             Effect::Accepted { callback, .. } | Effect::Projected(callback) => {
-                !self.callback_enabled(callback)
+                !self.blocking_callback_enabled(callback)
             }
             Effect::Relay(_) => true,
             Effect::Rejected(rejected) => {
                 rejected
                     .callback
                     .as_ref()
-                    .is_none_or(|event| !self.callback_enabled(event))
+                    .is_none_or(|event| !self.blocking_callback_enabled(event))
                     && (self.recent.is_none() || rejected.rejection.recent.is_none())
             }
             Effect::Blocks(_) | Effect::PeerBanned(_) => false,
@@ -128,13 +132,36 @@ impl Endpoints {
     }
 
     fn publish_callback(&mut self, event: &CallbackEvent) {
-        if self.callback_enabled(event)
-            && run_endpoint("callbacks", || {
-                crate::callback::with_callback_context(|| self.callbacks.publish(event))
-            })
-            .is_none()
-        {
+        if !self.callback_enabled(event) {
+            return;
+        }
+        let call = || crate::callback::with_callback_context(|| self.callbacks.publish(event));
+        let ok = if self.callbacks.has_blocking_callback(event) {
+            run_endpoint("callbacks", call)
+        } else {
+            run_inline_endpoint("callbacks", call)
+        };
+        if ok.is_none() {
             self.callbacks_disabled = true;
+        }
+    }
+
+    fn publish_estimator_event(&mut self, event: &CallbackEvent) {
+        if self.estimator_disabled || matches!(self.estimator, FeeEstimator::Dummy) {
+            return;
+        }
+        let ok = match event {
+            CallbackEvent::Pending(entry) => run_inline_endpoint("fee_estimator", || {
+                self.estimator
+                    .accept_tx(entry.transaction().hash(), entry.to_info())
+            }),
+            CallbackEvent::Reject(entry, _) => run_inline_endpoint("fee_estimator", || {
+                self.estimator.reject_tx(entry.transaction().hash_ref())
+            }),
+            CallbackEvent::Proposed(_) => return,
+        };
+        if ok.is_none() {
+            self.estimator_disabled = true;
         }
     }
 
@@ -201,10 +228,12 @@ impl Endpoints {
         match effect {
             Effect::Accepted { callback, relay } => {
                 self.publish_callback(callback);
+                self.publish_estimator_event(callback);
                 self.publish_relay(relay);
             }
             Effect::Projected(callback) => {
                 self.publish_callback(callback);
+                self.publish_estimator_event(callback);
             }
             Effect::Relay(result) => {
                 self.publish_relay(result);
@@ -225,6 +254,7 @@ impl Endpoints {
                 self.publish_rejection(&rejected.rejection, rejected.log_diagnostic, recent_mode);
                 if let Some(event) = &rejected.callback {
                     self.publish_callback(event);
+                    self.publish_estimator_event(event);
                 }
                 if let Some(result) = &rejected.relay {
                     self.publish_relay(result);
@@ -250,15 +280,15 @@ impl Endpoints {
     }
 }
 
+fn run_inline_endpoint<T>(name: &'static str, operation: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+        .map_err(|_| {
+            crate::metrics::record_failure(crate::metrics::FailureBoundary::EffectPublisher);
+            ckb_logger::error!("tx-pool {name} endpoint unwound; disabled for publisher lifetime");
+        })
+        .ok()
+}
+
 fn run_endpoint<T>(name: &'static str, operation: impl FnOnce() -> T) -> Option<T> {
-    block_offload(|| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
-            .map_err(|_| {
-                crate::metrics::record_failure(crate::metrics::FailureBoundary::EffectPublisher);
-                ckb_logger::error!(
-                    "tx-pool {name} endpoint unwound; disabled for publisher lifetime"
-                );
-            })
-            .ok()
-    })
+    block_offload(|| run_inline_endpoint(name, operation))
 }
