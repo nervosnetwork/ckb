@@ -399,7 +399,8 @@ fn capacity_waiter_ignores_local_enqueues_and_wakes_on_permitted_or_capacity_sig
     assert_eq!(pool.shared.queue.lock().capacity_idle, 1);
 
     // Permitted work wakes the capacity-parked worker immediately without
-    // losing the queued local work.
+    // losing the queued local work; the local task then retries once and
+    // re-parks until capacity is actually released.
     let (perm_tx, perm_rx) = mpsc::channel();
     assert!(
         pool.push_permitted(Box::new(move || {
@@ -408,13 +409,22 @@ fn capacity_waiter_ignores_local_enqueues_and_wakes_on_permitted_or_capacity_sig
         .is_ok()
     );
     perm_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pool.shared.queue.lock().capacity_idle == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "worker failed to re-park on capacity after permitted work"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
-    // Release capacity and verify the blocked local task plus all 8 queued
-    // local tasks drain in order.
+    // Release capacity and verify the blocked local task wakes specifically
+    // from `notify_capacity()` (3rd attempt), followed by all 8 queued tasks.
     allow.store(true, Ordering::SeqCst);
     pool.notify_capacity();
     let final_attempts = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(final_attempts >= 2);
+    assert_eq!(final_attempts, 3);
     let mut drained = Vec::new();
     for _ in 0..8 {
         drained.push(extra_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());

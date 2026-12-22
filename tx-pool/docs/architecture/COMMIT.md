@@ -49,8 +49,9 @@ indexes. Neither representation retains any transaction buffer. Resolution
 batches initial inputs, cell deps and static `SYSTEM_CELL` members under a single
 `Store::observe_resolution` read lock (skipping redundant RocksDB lookups on
 cached system cells and copying all pool cell payloads off-lock), and admission
-precomputes accepted base charges and compact relay hashes off-lock before
-entering `Store::commit_with`. Single-owner commits pass through stack-allocated
+precomputes accepted base charges off-lock before entering `Store::commit_with`
+(initializing the detached compact relay hash lazily on `Commit` only so
+`preview` and `plug` never allocate it). Single-owner commits pass through stack-allocated
 `EditBatch::One` and `AccountUsage::plan_edits` (`UsageTransition`), while P2P
 and proposal batches commit fresh prefixes in chunks of up to 32 transactions
 (`INGRESS_BATCH_CHUNK`) under a single write lock via
@@ -62,8 +63,8 @@ and proposal batches commit fresh prefixes in chunks of up to 32 transactions
 (`pending: AtomicUsize` + `Mutex<()>` + `Condvar`). Normal writes
 (`commit_with`), heavy full-pool captures (`capture`) and rank installs yield
 before contending for `state` whenever `reorg.pending > 0`, while fast point
-reads (`point`, `observe_resolution`, `read_template_at`, `capture_summary`,
-`live_cell`, `compact_lookup`) never block on `ReorgGate`.
+reads (`observe_resolution`, `read_template_at`, `capture_summary`,
+`live_cell`, `compact_lookup`, `try_detail_without_rebuild`) never block on `ReorgGate`.
 
 `chain::commit_reconcile` runs in three phases:
 
@@ -116,9 +117,10 @@ independently of the writer.
 
 ```mermaid
 flowchart LR
-    S["Store.state"] --> Q["Queue lane"]
+    S["Store.state"] --> Q["Queue lanes (resolve -> verify)"]
     S --> O["Outbox.state"]
     S --> C["Budget cooldown (DeadlineCache)"]
+    S --> U["BlockAssembler.candidate_uncles"] --> T["BlockAssembler.current"]
     Q --> A["Active budget"]
     Q --> P["Paced peers (DeadlineCache)"]
     L["Publisher lease"] --> O

@@ -589,9 +589,10 @@ async fn round(
     expected.accepted(probe.hash(), None);
     survivors.push(probe);
 
-    // Wake and verify the remote child while the blocked local callers still
-    // leave an active-work envelope. Each direct caller retains its verified
-    // data and active charge until its publication response completes.
+    // Wake and verify the remote child while the blocked local callers await
+    // publication. Heavy off-lock payloads and active permits drop before the
+    // publication wait; only `RequestGate` permits and any async-fallback direct
+    // slots stay held until publication completes.
     let late = submit_local(controller, late_parent.clone());
     observe(pool, &late_parent.hash(), |entry| {
         entry.accepted().is_some()

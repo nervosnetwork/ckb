@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::authority::{
-    eviction::{self, EvictionKey, EvictionRank, own_fee_rate},
+    eviction::{self, EvictionKey, EvictionRank},
     model::{Phase, Status, hash_key},
     tests::common::{self, delete, replace, spend, store},
 };
@@ -113,7 +113,8 @@ fn select_items(
     Ok(to_byte32_set(&removed))
 }
 
-/// Independent brute-force eviction oracle ignoring `eviction_bounds` completely.
+/// Independent brute-force eviction oracle ignoring `eviction_bounds` and
+/// production `EvictionRank`/`Aggregate` helpers completely.
 fn reference_trim(
     virtual_owners: &Members,
     snapshot: &Snapshot,
@@ -123,6 +124,13 @@ fn reference_trim(
     initial_removed: &BTreeSet<Byte32>,
     mut excess: Amount,
 ) -> Result<BTreeSet<Byte32>, Error> {
+    use ckb_types::core::{FeeRate, tx_pool::get_transaction_weight};
+
+    let rate_of = |fee_u128: u128, bytes: usize, cycles: u64| {
+        let cap = Capacity::shannons(fee_u128.min(u128::from(u64::MAX)) as u64);
+        FeeRate::calculate(cap, get_transaction_weight(bytes, cycles))
+    };
+
     let mut removed = initial_removed.clone();
     let mut remaining: Members = virtual_owners
         .iter()
@@ -130,7 +138,12 @@ fn reference_trim(
         .map(|(h, o)| (h.clone(), Arc::clone(o)))
         .collect();
     remaining.insert(candidate.hash(), Arc::new(candidate.clone()));
-    let candidate_rate = own_fee_rate(candidate.accepted().unwrap());
+    let cand_acc = candidate.accepted().unwrap();
+    let candidate_rate = rate_of(
+        u128::from(cand_acc.fee.as_u64()),
+        cand_acc.size,
+        cand_acc.scripts.cycles(),
+    );
 
     while excess != Amount::default() {
         let mut children: BTreeMap<Byte32, Vec<Byte32>> = BTreeMap::new();
@@ -142,7 +155,7 @@ fn reference_trim(
                 }
             }
         }
-        let mut best_rank: Option<EvictionRank> = None;
+        let mut best_rank: Option<(u8, FeeRate, usize, u64, [u8; 32])> = None;
         let mut best_family: Option<Vec<Byte32>> = None;
         for (hash, entry) in &remaining {
             let (mut family, mut seen, mut stack) =
@@ -167,17 +180,32 @@ fn reference_trim(
                     continue;
                 }
             }
-            let total = family.iter().fold(Aggregate::default(), |acc, m| {
-                acc.checked_add(Aggregate::one(remaining[m].accepted().unwrap()))
-                    .unwrap()
-            });
+            let (mut count, mut bytes, mut cycles, mut fee) = (0usize, 0usize, 0u64, 0u128);
+            for m in &family {
+                let acc = remaining[m].accepted().unwrap();
+                count = count.checked_add(1).unwrap();
+                bytes = bytes.checked_add(acc.size).unwrap();
+                cycles = cycles.checked_add(acc.scripts.cycles()).unwrap();
+                fee = fee.checked_add(u128::from(acc.fee.as_u64())).unwrap();
+            }
             let value = accepted(entry)?;
-            let rank = EvictionRank::for_accepted(
-                value,
-                value.status(&entry.transaction, snapshot),
-                total,
+            let status_band = match value.status(&entry.transaction, snapshot) {
+                Status::Pending => 0u8,
+                Status::Gap => 1u8,
+                Status::Proposed => 2u8,
+            };
+            let own_rate = rate_of(
+                u128::from(value.fee.as_u64()),
+                value.size,
+                value.scripts.cycles(),
+            );
+            let desc_rate = rate_of(fee, bytes, cycles);
+            let rank = (
+                status_band,
+                own_rate.max(desc_rate),
+                count,
                 entry.arrival,
-                hash,
+                hash_key(hash),
             );
             if best_rank.is_none_or(|best| rank < best) {
                 best_rank = Some(rank);

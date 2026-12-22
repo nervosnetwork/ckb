@@ -493,11 +493,23 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
                     }
                 }
             }
-            let total = visited.into_iter().fold(Aggregate::default(), |acc, m| {
-                acc.checked_add(Aggregate::one(owners[&m].accepted().unwrap()))
-                    .unwrap()
-            });
-            (hash, total)
+            let (mut count, mut bytes, mut cycles, mut fee) = (0usize, 0usize, 0u64, 0u128);
+            for m in visited {
+                let acc = owners[&m].accepted().unwrap();
+                count = count.checked_add(1).unwrap();
+                bytes = bytes.checked_add(acc.size).unwrap();
+                cycles = cycles.checked_add(acc.scripts.cycles()).unwrap();
+                fee = fee.checked_add(u128::from(acc.fee.as_u64())).unwrap();
+            }
+            (
+                hash,
+                Aggregate {
+                    count,
+                    bytes,
+                    cycles,
+                    fee,
+                },
+            )
         })
         .collect();
     let actual_descendants: BTreeMap<_, _> =

@@ -872,3 +872,129 @@ async fn local_fast_path_preserves_original_arrival_across_fallback_and_tiebreak
     );
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_commit_drops_displaced_verify_before_owner_prior_to_publication_wait() {
+    use crate::authority::tests::common::{
+        ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
+    };
+    use ckb_types::core::FeeRate;
+
+    let mut cfg = TxPoolConfig {
+        min_fee_rate: FeeRate::zero(),
+        min_rbf_rate: FeeRate::zero(),
+        max_tx_verify_workers: 0,
+        ..TxPoolConfig::default()
+    };
+    cfg.recent_reject = Default::default();
+
+    let (consensus, funding) = funded_test_genesis(2, 200_000_000_000);
+    let (_chain, snapshot) = chain_store(consensus);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let harness = ServiceHarness::start_with(cfg, Arc::clone(&snapshot), None, move |b| {
+        b.register_pending(Box::new(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+    })
+    .await;
+
+    let tx = funded_tx(OutPoint::new(funding, 0), 199_000_000_000);
+    // Seed a `Phase::Verify(Arc<Resolved>)` owner so `submit_local` supersedes it
+    // as `before` inside `settle_local_decision`.
+    let controller = harness.controller.clone();
+    let seed_tx = tx.clone();
+    within(tokio::task::spawn_blocking(move || {
+        controller.submit_local_test_tx(seed_tx)
+    }))
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(harness.pool.live_resolved_for_test(), 1);
+
+    // Execute through async `Pool::submit_local` (`settle_local_decision`).
+    let submit_pool = Arc::clone(&harness.pool);
+    let bounded = crate::service::BoundedTransaction::try_new(tx).unwrap();
+    let submit_task = tokio::spawn(async move { submit_pool.submit_local(bounded).await });
+    within(entered_rx).await.unwrap();
+
+    // While publication is still blocked, both `ActivePermit` and the displaced
+    // `Phase::Verify` `before` owner (and its `Arc<Resolved>`) must be dropped.
+    assert_eq!(harness.pool.active_total_for_test(), 0);
+    assert_eq!(harness.pool.live_resolved_for_test(), 0);
+
+    release_tx.send(()).unwrap();
+    within(submit_task).await.unwrap().unwrap().unwrap();
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_fast_path_wait_publish_caller_drop_releases_permit_publishes_once_and_drains() {
+    use crate::authority::tests::common::{
+        ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
+    };
+    use ckb_types::core::FeeRate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut cfg = TxPoolConfig {
+        min_fee_rate: FeeRate::zero(),
+        min_rbf_rate: FeeRate::zero(),
+        max_tx_verify_workers: 1,
+        ..TxPoolConfig::default()
+    };
+    cfg.recent_reject = Default::default();
+
+    let (consensus, funding) = funded_test_genesis(2, 200_000_000_000);
+    let (_chain, snapshot) = chain_store(consensus);
+    let notified = Arc::new(AtomicUsize::new(0));
+    let notified_cb = Arc::clone(&notified);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let harness = ServiceHarness::start_with(cfg, Arc::clone(&snapshot), None, move |b| {
+        b.register_pending(Box::new(move |_| {
+            notified_cb.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+    })
+    .await;
+
+    let tx = funded_tx(OutPoint::new(funding, 0), 199_000_000_000);
+    // Cancel the caller future once the fast path has committed and entered
+    // `LocalFastReply::WaitPublish` behind the blocked pending callback.
+    tokio::select! {
+        res = harness.controller.submit_local_tx_async(tx) => {
+            panic!("local submit must block on publication callback, got {res:?}");
+        }
+        res = entered_rx => {
+            res.expect("pending callback must fire after commit");
+        }
+    }
+
+    // Dropping the `WaitPublish` awaiter releases its `RequestPermit`
+    // immediately while `Outbox` still owns publication and shutdown drain.
+    wait_until(|| harness.controller.direct.gate.inflight() == 0).await;
+    assert_eq!(harness.pool.active_total_for_test(), 0);
+    assert_eq!(harness.pool.live_resolved_for_test(), 0);
+
+    harness.controller.stop();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !harness.generation.is_finished(),
+        "shutdown must wait for the committed WaitPublish batch to finish publishing"
+    );
+
+    release_tx.send(()).unwrap();
+    within(harness.generation).await.unwrap();
+    assert_eq!(notified.load(Ordering::SeqCst), 1);
+}

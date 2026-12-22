@@ -471,12 +471,14 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
     }
 }
 
-/// Independently verify both causal closure (every pool-internal parent of a
-/// selected transaction is also selected and appears strictly earlier) and
-/// read-before-spend order (every selected reader precedes a selected spender).
+/// Independently verify causal closure (every pool-internal parent of a
+/// selected transaction — including expanded `DepGroup` members — is selected
+/// and appears strictly earlier) and read-before-spend order (every selected
+/// reader of a direct or expanded `DepGroup` target precedes a selected spender).
 fn assert_valid_packed_order(
     captured_owners: &[Arc<crate::authority::model::Entry>],
     selected: &[Arc<crate::authority::model::Entry>],
+    dep_group_members: &std::collections::BTreeMap<OutPoint, Vec<OutPoint>>,
     label: &str,
 ) {
     let pool_producers: BTreeSet<Byte32> = captured_owners.iter().map(|e| e.hash()).collect();
@@ -494,7 +496,29 @@ fn assert_valid_packed_order(
             );
         }
     }
+    let check_dep = |idx: usize, reader: &Byte32, target: &OutPoint, kind: &str| {
+        let parent = target.tx_hash();
+        if pool_producers.contains(&parent) {
+            let Some(&parent_pos) = pos.get(&parent) else {
+                panic!("{label}: causal {kind} parent {parent:#x} omitted from packed selection");
+            };
+            assert!(
+                parent_pos < idx,
+                "{label}: causal {kind} parent must precede child"
+            );
+        }
+        if let Some(spender) = spender_of.get(target)
+            && spender != reader
+        {
+            let spender_pos = pos[spender];
+            assert!(
+                idx < spender_pos,
+                "{label}: read-before-spend {kind} reader must precede spender"
+            );
+        }
+    };
     for (idx, e) in selected.iter().enumerate() {
+        let reader = e.hash();
         for pt in e.transaction.input_pts_iter() {
             let parent = pt.tx_hash();
             if pool_producers.contains(&parent) {
@@ -510,24 +534,12 @@ fn assert_valid_packed_order(
             }
         }
         for dep in e.transaction.cell_deps_iter() {
-            let parent = dep.out_point().tx_hash();
-            if pool_producers.contains(&parent) {
-                let Some(&parent_pos) = pos.get(&parent) else {
-                    panic!("{label}: causal dep parent {parent:#x} omitted from packed selection");
-                };
-                assert!(
-                    parent_pos < idx,
-                    "{label}: causal dep parent must precede child"
-                );
-            }
-            if let Some(spender) = spender_of.get(&dep.out_point())
-                && *spender != e.hash()
-            {
-                let spender_pos = pos[spender];
-                assert!(
-                    idx < spender_pos,
-                    "{label}: read-before-spend reader must precede spender"
-                );
+            let target = dep.out_point();
+            check_dep(idx, &reader, &target, "cell_dep");
+            if let Some(members) = dep_group_members.get(&target) {
+                for member in members {
+                    check_dep(idx, &reader, member, "dep_group member");
+                }
             }
         }
     }
@@ -724,15 +736,17 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
                 .unwrap();
             let (used_bytes, used_cycles, _) = owner_totals(&warm);
             let cold = pack_fresh(&captured, max_ancestors, limits);
-            assert_same_packing(
+            let step_label = format!("{scenario} step {step} limits={limits:?}");
+            assert_same_packing(&warm, &cold, &step_label);
+            assert_valid_packed_order(
+                &captured.owners,
                 &warm,
-                &cold,
-                &format!("{scenario} step {step} limits={limits:?}"),
+                &std::collections::BTreeMap::new(),
+                &step_label,
             );
             if scenario == "rbs_and_cycles" && step == 0 {
-                // Independently verify real mutual Proposed RBS pairs exist,
-                // cycle breaking drops members, and the final packed order
-                // obeys every causal and read-before-spend constraint.
+                // Independently verify real mutual Proposed RBS pairs exist and
+                // cycle breaking drops members.
                 let proposed: Vec<_> = captured
                     .owners
                     .iter()
@@ -770,7 +784,6 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
                     warm.len() < proposed.len(),
                     "cycle breaking must drop at least one Proposed cycle member"
                 );
-                assert_valid_packed_order(&captured.owners, &warm, "rbs_and_cycles step 0");
             }
             if step == 0 && used_bytes > 0 && used_cycles > 0 {
                 assert!(
@@ -954,7 +967,12 @@ async fn reachable_mixed_scc_cycle_breaks_and_cascades_causal_descendants() {
         let captured = store.capture_accepted();
         let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
         let packed = pack_fresh(&captured, cfg.max_ancestors_count, limits);
-        assert_valid_packed_order(&captured.owners, &packed, "reachable_mixed_scc");
+        assert_valid_packed_order(
+            &captured.owners,
+            &packed,
+            &std::collections::BTreeMap::new(),
+            "reachable_mixed_scc",
+        );
 
         let packed_hashes: Vec<Byte32> = packed.iter().map(|e| e.hash()).collect();
         if drop_b_and_cascade_d {
@@ -972,4 +990,142 @@ async fn reachable_mixed_scc_cycle_breaks_and_cascades_causal_descendants() {
         }
         shutdown_pool(&pool, tasks, publisher).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_dep_group_packing_orders_producers_and_expanded_member_readers_before_spenders() {
+    use crate::authority::{
+        store::Store,
+        tests::common::{
+            chain_store, config, funded_test_genesis, funded_tx, install_proposals,
+            pool_with_store, shutdown_pool, start_bg,
+        },
+    };
+    use crate::callback::Callbacks;
+    use ckb_proposal_table::ProposalView;
+    use ckb_types::{core::DepType, packed::OutPointVec};
+    use std::collections::BTreeMap;
+
+    // Real on-chain cells feed five transactions admitted through the full
+    // resolution + VM + membership pipeline:
+    //   P:   produces X
+    //   G:   produces DepGroup container whose data expands to [X]
+    //   R:   reads G via DepType::DepGroup (low fee)
+    //   S_x: spends X (high fee -> naive fee order puts S_x ahead of R!)
+    //   S_g: spends G (high fee -> naive fee order puts S_g ahead of R!)
+    let (consensus, funding_hash) = funded_test_genesis(3, 20_000_000_000);
+    let (_chain, snapshot) = chain_store(consensus);
+    let cfg = config();
+    let store = Store::new(snapshot, &cfg).unwrap();
+    let (pool, sink, _drain, handle) = pool_with_store(cfg.clone(), Arc::clone(&store));
+    let (tasks, publisher, _chain_ctl) = start_bg(&pool, &handle, sink, Callbacks::new());
+
+    let tx_p = funded_tx(OutPoint::new(funding_hash.clone(), 0), 19_999_990_000);
+    let cell_x = OutPoint::new(tx_p.hash(), 0);
+
+    let group_data = OutPointVec::new_builder().push(cell_x.clone()).build();
+    let tx_g = funded_tx(OutPoint::new(funding_hash.clone(), 1), 19_999_990_000)
+        .as_advanced_builder()
+        .set_outputs_data(vec![group_data.as_bytes().pack()])
+        .build();
+    let cell_g = OutPoint::new(tx_g.hash(), 0);
+
+    let tx_r = funded_tx(OutPoint::new(funding_hash, 2), 19_999_990_000)
+        .as_advanced_builder()
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(cell_g.clone())
+                .dep_type(DepType::DepGroup)
+                .build(),
+        )
+        .build();
+    let tx_sx = funded_tx(cell_x.clone(), 19_999_800_000);
+    let tx_sg = funded_tx(cell_g.clone(), 19_999_800_000);
+
+    for tx in [&tx_p, &tx_g, &tx_r, &tx_sx, &tx_sg] {
+        pool.local_ok(tx.clone()).await;
+    }
+    let proposed = [
+        tx_p.proposal_short_id(),
+        tx_g.proposal_short_id(),
+        tx_r.proposal_short_id(),
+        tx_sx.proposal_short_id(),
+        tx_sg.proposal_short_id(),
+    ];
+    install_proposals(&store, ProposalView::new(std::iter::empty(), proposed));
+
+    let captured = store.capture_accepted();
+    let dep_group_members = BTreeMap::from([(cell_g, vec![cell_x])]);
+    let packed = pack_fresh(
+        &captured,
+        cfg.max_ancestors_count,
+        TemplatePackingLimits::new(usize::MAX, u64::MAX),
+    );
+    assert_valid_packed_order(
+        &captured.owners,
+        &packed,
+        &dep_group_members,
+        "real_dep_group_packing",
+    );
+    let pos: BTreeMap<Byte32, usize> = packed
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.hash(), i))
+        .collect();
+    assert_eq!(pos.len(), 5, "all five transactions must pack");
+    assert!(pos[&tx_p.hash()] < pos[&tx_r.hash()]);
+    assert!(pos[&tx_g.hash()] < pos[&tx_r.hash()]);
+    assert!(pos[&tx_p.hash()] < pos[&tx_sx.hash()]);
+    assert!(pos[&tx_g.hash()] < pos[&tx_sg.hash()]);
+    assert!(
+        pos[&tx_r.hash()] < pos[&tx_sx.hash()],
+        "DepGroup reader R must precede expanded-member spender S_x"
+    );
+    assert!(
+        pos[&tx_r.hash()] < pos[&tx_sg.hash()],
+        "DepGroup reader R must precede container spender S_g"
+    );
+
+    // Prove the upgraded oracle itself catches both missing expanded causal
+    // parent ([G, R]) and expanded-member spend-before-read ([P, G, S_x, R]).
+    let owner_by_hash = |hash: &Byte32| {
+        Arc::clone(
+            captured
+                .owners
+                .iter()
+                .find(|e| e.hash() == *hash)
+                .expect("captured owner"),
+        )
+    };
+    let missing_parent = vec![owner_by_hash(&tx_g.hash()), owner_by_hash(&tx_r.hash())];
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_valid_packed_order(
+                &captured.owners,
+                &missing_parent,
+                &dep_group_members,
+                "missing_dep_group_member_parent",
+            );
+        }))
+        .is_err()
+    );
+    let spend_before_read = vec![
+        owner_by_hash(&tx_p.hash()),
+        owner_by_hash(&tx_g.hash()),
+        owner_by_hash(&tx_sx.hash()),
+        owner_by_hash(&tx_r.hash()),
+    ];
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_valid_packed_order(
+                &captured.owners,
+                &spend_before_read,
+                &dep_group_members,
+                "spend_before_dep_group_read",
+            );
+        }))
+        .is_err()
+    );
+
+    shutdown_pool(&pool, tasks, publisher).await;
 }

@@ -4103,3 +4103,81 @@ async fn local_submission_preserves_prepare_error_priority_across_shutdown() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown() {
+    let cfg = config();
+    let store = Store::new(chain_snapshot(), &cfg).unwrap();
+    let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+
+    // Double-attaching a capacity signal must fail loudly rather than silently
+    // leaving a mismatched signal installed.
+    assert!(matches!(
+        store.budget.attach_capacity_signal(pool.compute.signal()),
+        Err(Error::Fault(_))
+    ));
+
+    // Saturate ONLY `Class::Remote`, keeping `Class::Trusted` headroom open.
+    let remote_full = store
+        .outbox
+        .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+
+    // Seed an already-expired remote preaccepted entry so `expire_and_publish_metrics`
+    // hits `NoticeOutbox` saturation on `Class::Remote`.
+    let expired_remote = Entry::try_new(
+        Arc::new(output_tx(9_101)),
+        1,
+        crate::authority::model::Source::Remote {
+            origin: crate::authority::model::RemoteOrigin {
+                peer: 1.into(),
+                deadline: Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            },
+            cycles: Some(1_000),
+        },
+        Phase::Resolve,
+    )
+    .unwrap();
+    insert(&store, expired_remote);
+
+    // Seed a trusted local waiter blocked on `parent`'s output.
+    let parent_tx = output_tx(9_102);
+    let parent_out = OutPoint::new(parent_tx.hash(), 0);
+    let waiter_tx = spend(9_103, std::slice::from_ref(&parent_out), &[]);
+    let waiter_hash = waiter_tx.hash();
+    let waiter = Entry::try_new(
+        Arc::new(waiter_tx),
+        2,
+        crate::authority::model::Source::Local,
+        Phase::Waiting(
+            [crate::authority::model::OutPointKey::from_out_point(
+                &parent_out,
+            )]
+            .into(),
+        ),
+    )
+    .unwrap();
+    insert(&store, waiter);
+
+    let maintain = tokio::spawn(Arc::clone(&pool).maintain());
+    // Directly exercise the synchronous expiry pass under Remote saturation;
+    // it must return immediately without blocking on Remote outbox room.
+    pool.expire_and_publish_metrics().unwrap();
+
+    // Now admit `parent_tx` so `maintain()` wakes the `Class::Trusted` waiter
+    // even while `Class::Remote` outbox remains completely full.
+    accept(&store, parent_tx, 10_000, 1_000, Status::Pending);
+    wait_until(|| {
+        store
+            .owner_of(&waiter_hash)
+            .is_some_and(|e| matches!(e.phase, Phase::Resolve))
+    })
+    .await;
+
+    // Stopping `pool` while `Class::Remote` outbox is still saturated (before
+    // `close_outbox()` runs) must terminate `maintain()` promptly.
+    pool.stop();
+    within(maintain).await.unwrap().unwrap();
+    drop(remote_full);
+}

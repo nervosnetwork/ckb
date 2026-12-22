@@ -49,12 +49,12 @@ continue asynchronously. Completed verification releases it on the worker.
 Both paths use `normalize_local_verification` to bind a rejection to the
 original owner before choosing a preview or a commit.
 
-[Pool::try_execute_local_fast](../../src/authority/service/submission.rs)
+[Pool::try_execute_local_fast](../../src/authority/pool/submission.rs)
 attempts immediate synchronous preparation, proof verification and non-blocking
 inline publication without queuing; when contended or forced onto async VM
 execution, it releases all heavy payloads and active memory before handing the
 lightweight `(transaction, arrival)` identity to
-[Pool::submit_local_with_arrival](../../src/authority/service/submission.rs) so
+[Pool::submit_local_with_arrival](../../src/authority/pool/submission.rs) so
 no unbudgeted payload crosses the async boundary and the request preserves its
 original arrival order across retries and fallback. `preview` uses non-waiting
 `try_direct_capacity`. [PreparedAdmissionInput](../../src/authority/membership.rs)
@@ -62,8 +62,8 @@ exposes explicit verbs (`preview`, `commit`, `commit_with_publish`, and internal
 `plug`), while [PublishMode](../../src/authority/store/commit.rs) governs
 post-lock publication (`Standard` vs `Inline`). `preview` runs preflight under a
 read guard; `commit_with_publish(..., PublishMode::Inline)` settles non-blocking
-batches inline after unlock; internal `plug` inserts without displacement,
-history or publication.
+batches inline after unlock and returns an `AdmissionReceipt`; internal `plug`
+inserts without displacement, history or publication.
 
 Local preparation retains its initial own-hash identity directly and checks it
 against successful resolution before verification. This check adds no premise to
@@ -119,9 +119,9 @@ chooses small work only or both buckets in their normal order. With multiple
 verification workers, the first is small-only, including its fallback to Resolve;
 dedicated Resolve workers can select either size.
 
-[Pool](../../src/authority/service.rs) admits resolution, direct input checks and
+[Pool](../../src/authority/pool.rs) admits resolution, direct input checks and
 VM execution through shared compute permits and a bounded dedicated OS worker
-pool ([`ComputePool`](../../src/authority/service/compute.rs), `TxPoolCpu-1..N`).
+pool ([`ComputePool`](../../src/compute.rs), `TxPoolCpu-1..N`).
 It checks the current pause after acquiring a permit, before selecting a queued
 job or reserving active memory. A suspended waiter returns the permit and waits
 for the control signal; dry-run declines without waiting. Memory budgets and
@@ -151,8 +151,8 @@ strands acknowledged work. CPU capacity is always released before settlement,
 while the separate active-memory permit remains with its Job or direct request.
 The sole effect publisher runs on a dedicated `TxPoolPublisher` OS thread
 (isolating external callbacks, `RecentReject` RocksDB writes, peer bans and
-block updates completely from `ComputePool` workers, falling back to an async
-task only if thread spawn fails), batches multi-rejection writes into one
+block updates completely from `ComputePool` workers, falling back to Tokio's
+blocking thread pool via `spawn_blocking` only if thread spawn fails), batches multi-rejection writes into one
 `RecentReject` RocksDB `WriteBatch`, and parks on a `Condvar` (`wake_lock` /
 `wake_cond`) guarded by `wake_epoch` and `publisher_sleeping` (`Ordering::SeqCst`)
 with zero periodic polling sleep. For local fast-path admissions whose leading FIFO effects are purely
@@ -326,7 +326,7 @@ policy.
 
 ## Settlement and failure
 
-The [worker](../../src/authority/service/execution.rs) owns its Job through
+The [worker](../../src/authority/pool/execution.rs) owns its Job through
 settlement. Acceptance, rejection and requeue borrow the Job without acknowledging
 it; only the worker calls `Job::mark_handled()` after successful settlement, including
 its orderly-stop path. The active reservation is released only when the Job drops,
@@ -395,8 +395,8 @@ Full owner captures (`capture_all` / `capture_accepted`) acquire one
 `AuthorityState` read lock (`Store::state_read()`), clone the paired chain
 `Snapshot`, lifecycle view/revision counters (`accepted_revision`,
 `accepted_detach_revision`, `proposed_revision`), the requested owner
-`Arc<Entry>` handles and two O(1) dependency flags. Empty child and descendant
-indexes certify that there are no pool parents (`no_pool_parents == true`),
+`Arc<Entry>` handles and two O(1) dependency flags. An empty `children`
+index certifies that there are no pool parents (`no_pool_parents == state.children.is_empty()`),
 and the incrementally maintained `state.spent_deps_count` counter certifies in
 O(1) whether any accepted `cell_dep` targets a pool-spent cell
 (`no_spent_deps == (state.spent_deps_count == 0)`) without scanning `cell_deps`.
@@ -417,13 +417,15 @@ Lifecycle changes and the end of a chain pause also wake maintenance.
 A maintenance page refused by notice capacity also waits for outbox room;
 chain-blocked pages ignore refunds that cannot release their gate.
 
-Direct local requests retain their verified data and active envelope while waiting
-for their committed publication response. Background jobs can return their worker
-and active permit after commit because the outbox owns the remaining obligations.
-A blocked callback can therefore leave committed local work occupying active
-slots until those callers settle; the ordinary handler count also bounds requests
-arriving through the controller. Reconciliation and publication do not acquire
-these compute slots.
+Both fast-path and async direct local requests drop their heavy off-lock
+payloads (including `PreparedAdmissionInput`, `Verified`, `candidate`, any
+displaced `Phase::Verify` `before` owner) and release `ActivePermit` strictly
+before awaiting outbox publication (`await_publication` / `LocalFastReply::WaitPublish`).
+Only the caller's `RequestGate` permit (reclaimed immediately if a `WaitPublish`
+caller drops its future) and any async-fallback `direct` slot stay held until
+publication finishes. Background jobs likewise release their worker and active
+permit after commit because `Outbox` owns the remaining obligations.
+Reconciliation and publication do not acquire compute slots.
 
 Accepted owners store compact [`AcceptedResolution`](../../src/authority/residency.rs):
 resolved input cells (retaining cell outputs/metadata needed for child resolution
@@ -512,7 +514,7 @@ still publishes its corresponding callback. Ordinary attachment skips
 detached-backing checks, while VM activation is compared once between the
 previous and next snapshots regardless of proposal phase.
 
-`ProposalView::status_changes` supplies a bounded delta when available.
+`ProposalView::status_changes_raw` supplies a bounded delta when available.
 Reconciliation passes `LifecycleProposals` (`Raw` for bounded deltas, `Owners`
 for large jumps) directly to `apply_lifecycle` so the writer never scans all
 owners under `state.write()`. The writer installs edits against the old view
@@ -566,14 +568,14 @@ and preserve reset order and ownership on allocation refusal.
 
 ## Ordered publication and projections
 
-[Effect constructors](../../src/authority/notice.rs) select the required endpoints
+[Effect constructors](../../src/authority/notice/effect.rs) select the required endpoints
 and bound diagnostics before commit, separating request rejections
 (`TxVerificationResult::Reject`) from accepted-member announcement withdrawals
 (`TxVerificationResult::Withdraw`, emitted on explicit `remove_local_tx` so the
 relayer drops pending broadcasts for the removed transaction and its accepted
 descendants without fabricating a rejection record, callback, or peer penalty,
 while preserving recent-known history). Inside `Store::commit_with`,
-`Commit::commit_edits` validates `preflight_edits` first, reserves the complete
+`Commit::commit_batch` validates `preflight_edits` first, reserves the complete
 `Outbox` batch second, and mutates live state third. A refused commit keeps no
 speculative obligations.
 
@@ -582,7 +584,7 @@ activates it after guards open. A later ready batch cannot overtake an earlier
 unready one. Each batch settles, returns capacity and releases publisher/FIFO
 references before the next. Callback-owned clones have their own lifetimes.
 The dedicated `TxPoolPublisher` OS thread owns the endpoints for the generation
-(falling back to an async task only if thread creation fails) and parks on
+(falling back to Tokio's blocking pool via `spawn_blocking` only if thread creation fails) and parks on
 `wake_lock`/`wake_cond` (`Condvar`) via `wake_epoch` + `publisher_sleeping`
 (`Ordering::SeqCst`) whenever drained or idle—there is no timed polling sleep.
 For non-blocking in-memory local fast-path batches (relay handoff and
@@ -660,20 +662,19 @@ response formatting:
 
 - `capture_summary` acquires `state.read()`, clones `state.snapshot` together
   with derived counters (`state.usage.accepted`, `state.waiting_owners.len()`,
-  `state.gap_count`, `state.proposed_count`, `state.last_updated()`) and the
-  current `Queues` length (`queued_len()`), then releases the read lock before
-  building `TxPoolInfo`.
+  `state.proposed_count`, `state.unproposed_count()`, `state.last_updated()`)
+  and the current `Queues` length (`queued_len()`), then releases the read lock
+  before building `TxPoolInfo`.
 - Replacement-fee reads (`query::transaction` via `Pool::transaction_sync`)
   bypass heavy-read permits (`Pool::reads`) and perform a single O(1) point
-  read under one `state.read()` (`Store::accepted_point`), cloning only the
-  target `Arc<TransactionView>` together with its accepted scalars, proposal
-  status and—when `min_rbf_rate > min_fee_rate` and status is not `Proposed`—
-  its exact live descendant closure aggregate from
-  `state.descendant_aggregate_for(&key, value)` without cloning `Snapshot`,
-  copying unrelated owners, traversing `state.children`, or invoking
-  `block_in_place`. The read lock drops before formatting
-  `TransactionWithStatus` and computing `min_replace_fee` from the O(1)
-  aggregate.
+  read under `state.read()`, cloning only the target `Arc<TransactionView>`
+  together with its accepted scalars, proposal status and—when
+  `min_rbf_rate > min_fee_rate` and status is not `Proposed`—its exact live
+  descendant closure aggregate from `state.descendant_aggregate_for(&key, value)`
+  without cloning `Snapshot`, copying unrelated owners, traversing
+  `state.children`, or invoking `block_in_place`. The read lock drops before
+  formatting `TransactionWithStatus` and computing `min_replace_fee` from the
+  O(1) aggregate.
 - Detail queries (`Pool::detail_blocking`) separate lightweight lookups from
   cold full-pool ranking rebuilds:
   1. `Store::try_detail_without_rebuild` answers unknown/unaccepted hashes, hot
@@ -742,9 +743,10 @@ publication is delivered immediately. Subsequent deliveries observe the full
 configured interval and use the latest published template. HTTP recipients
 share one encoded body. Script commands receive the same JSON as an argument.
 
-Each uncle cleanup plan carries its `CandidateUncleVersion`. Under the candidate lock,
-`CandidateUncles::try_prune` validates that version before applying cleanup;
-an obsolete plan is returned intact for destruction outside Store guards.
+Each uncle cleanup plan (`CandidateUnclePrune`) carries its version tag. Under
+the candidate lock, `CandidateUncles::try_prune` validates that version before
+applying cleanup; an obsolete plan is returned intact for destruction outside
+Store guards.
 Uncle delivery uses an independent lock, so a changed version requires recapture
 even if the chain and selected owners still match. A selected transaction outside
 its own captured candidates is instead an internal fault.
@@ -786,15 +788,16 @@ index. Fee estimates consume only the needed score prefix. Only causal parents c
 package membership and ancestor fees.
 
 Proposals start with the highest-scoring Pending candidate and emit its Pending
-prerequisites first. An iterative post-order walk crosses Gap and Proposed
+prerequisites first via `Selection::proposals(budget.proposal_slots())`, bounded
+once by `OptionalContentBudget`. An iterative post-order walk crosses Gap and Proposed
 members without re-proposing them, since an earlier prerequisite may still be
 Pending. One visited mask covers all candidates; shared prerequisites are walked
 once. A closure larger than the available slots contributes its dependency-first
 prefix, so even low-fee parents can advance before their consumers.
-Every output prefix has this property, including the later byte-budget truncation.
-Tentative uncles provide no proposal coverage: the assembler gives main proposals
-byte priority, then selects compatible uncles in order up to the remaining byte
-budget. It needs a proposal lookup set only when an uncle can be included.
+Tentative uncles provide no proposal coverage: `OptionalContentBudget::fit_uncles`
+gives selected proposals byte priority, verifies their count stays within
+`proposal_slots()`, and selects compatible uncles in order up to the remaining
+byte budget. It needs a proposal lookup set only when an uncle can be included.
 
 For `N` owners and `P` causal edges, this additional proposal walk
 visits at most `N` nodes and `P` edges, uses `O(N)` scratch and emits at most the
@@ -819,7 +822,7 @@ checking and conditional reader-before-spender ordering by caller responsibility
   conflict before a transaction can enter the accepted population, and
   `membership::validation::validate_order` checks `(causal ∪ read-before-spend)`
   executability over the candidate's ancestor closure.
-- **Block template packing (`order_selected_with_indices`):** derives
+- **Block template packing (`Selection::order_selected`):** derives
   conditional reader-before-spender pairs (including expanded dependency
   groups), verifies no duplicate inputs exist among the selected transactions,
   and builds the induced local execution graph lazily over only the final
