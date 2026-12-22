@@ -59,7 +59,6 @@ ckb-app-config = { workspace = true, features = ["test"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 ckb-hash.workspace = true
-ckb-dao-utils.workspace = true
 ckb-test-chain-utils.workspace = true
 ckb-systemtime = { workspace = true, features = ["enable_faketime"] }
 

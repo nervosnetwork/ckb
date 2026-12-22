@@ -1873,7 +1873,6 @@ dependencies = [
  "ckb-channel",
  "ckb-constant",
  "ckb-dao",
- "ckb-dao-utils",
  "ckb-db",
  "ckb-error",
  "ckb-fee-estimator",
