@@ -1147,39 +1147,63 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
     let (block_a, snap_a) = fork_block(10_000);
     let (block_b, snap_b) = fork_block(20_000);
 
-    let stop_readers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    struct LiveWriterGuard(Arc<AtomicUsize>);
+    impl Drop for LiveWriterGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let stop_readers = Arc::new(AtomicBool::new(false));
+    let live_writers = Arc::new(AtomicUsize::new(CHAIN_COUNT + 1));
+    let (burst_started_tx, burst_started_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
     // Subsystem 1: concurrent read-only previews (`test_accept_tx`).
-    // Under 24 concurrent chain writers with 2 workers, bounded active-job
-    // backpressure (`Reject::Full`) is valid; every other preview must succeed.
+    // Phase-separated from post-burst verification: only successes that start
+    // AND finish while `live_writers > 0` count toward `concurrent_ok`, and
+    // both `live_writers == 0` and a hard wall-clock deadline bound the loop so
+    // persistent `Reject::Full` backpressure cannot spin indefinitely.
     let preview_handle = tokio::task::spawn_blocking({
         let controller = controller.clone();
-        let stop = Arc::clone(&stop_readers);
+        let live_writers = Arc::clone(&live_writers);
         let preview_txs = preview_txs.clone();
         move || {
+            burst_started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("concurrent writers/reorgs must start");
+            let deadline = Instant::now() + Duration::from_secs(10);
             let mut rounds = 0usize;
-            let mut succeeded = 0usize;
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) || succeeded == 0 {
-                let before = succeeded;
+            let mut concurrent_ok = 0usize;
+            let mut concurrent_full = 0usize;
+            while live_writers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+                let before_ok = concurrent_ok;
                 for tx in &preview_txs {
-                    match controller.test_accept_tx(tx.clone()).unwrap() {
-                        Ok(_) => succeeded += 1,
-                        Err(crate::error::Reject::Full(_)) => {}
+                    if live_writers.load(Ordering::SeqCst) == 0 || Instant::now() >= deadline {
+                        break;
+                    }
+                    let result = controller.test_accept_tx(tx.clone()).unwrap();
+                    let still_concurrent = live_writers.load(Ordering::SeqCst) > 0;
+                    match result {
+                        Ok(_) if still_concurrent => concurrent_ok += 1,
+                        Err(crate::error::Reject::Full(_)) if still_concurrent => {
+                            concurrent_full += 1;
+                        }
+                        Ok(_) | Err(crate::error::Reject::Full(_)) => {}
                         Err(other) => panic!("unexpected preview rejection: {other:?}"),
                     }
                 }
                 rounds += 1;
-                if succeeded > 0 && rounds >= 8 {
+                if concurrent_ok > 0 && rounds >= 8 {
                     break;
                 }
-                if succeeded == before {
+                if concurrent_ok == before_ok {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            assert!(
-                succeeded > 0,
-                "at least one concurrent preview must succeed"
-            );
+            (concurrent_ok, concurrent_full)
         }
     });
 
@@ -1189,7 +1213,7 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
         let stop = Arc::clone(&stop_readers);
         move || {
             let mut reads = 0usize;
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) || reads < 3 {
+            while !stop.load(Ordering::SeqCst) || reads < 3 {
                 let _ = controller.get_tx_pool_info().unwrap();
                 let _ = controller.get_block_template(None, None, None).unwrap();
                 reads += 1;
@@ -1200,10 +1224,27 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
         }
     });
 
+    // Subsystem 4: concurrent multi-hop chain submissions (spawned before
+    // releasing `burst_started_tx` so writers are live when previews begin).
+    let mut submit_tasks = Vec::new();
+    for chain in chains {
+        let controller = controller.clone();
+        let writer_guard = LiveWriterGuard(Arc::clone(&live_writers));
+        submit_tasks.push(tokio::spawn(async move {
+            let _guard = writer_guard;
+            for tx in chain {
+                controller.submit_local_tx_async(tx).await.unwrap().unwrap();
+            }
+        }));
+    }
+
     // Subsystem 3: rapid fork reorgs + persistence saves.
     let reorg_handle = tokio::task::spawn_blocking({
         let controller = controller.clone();
+        let writer_guard = LiveWriterGuard(Arc::clone(&live_writers));
         move || {
+            let _guard = writer_guard;
+            let _ = burst_started_tx.try_send(());
             controller
                 .update_tx_pool_for_reorg(
                     VecDeque::new(),
@@ -1230,34 +1271,32 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
         }
     });
 
-    // Subsystem 4: concurrent multi-hop chain submissions.
-    let mut submit_tasks = Vec::new();
-    for chain in chains {
-        let controller = controller.clone();
-        submit_tasks.push(tokio::spawn(async move {
-            for tx in chain {
-                controller.submit_local_tx_async(tx).await.unwrap().unwrap();
-            }
-        }));
-    }
     for task in submit_tasks {
         within(task).await.unwrap();
     }
     within(reorg_handle).await.unwrap();
-    stop_readers.store(true, std::sync::atomic::Ordering::SeqCst);
-    within(preview_handle).await.unwrap();
+    assert_eq!(live_writers.load(Ordering::SeqCst), 0);
+    stop_readers.store(true, Ordering::SeqCst);
+    let (concurrent_ok, concurrent_full) = within(preview_handle).await.unwrap();
     within(reader_handle).await.unwrap();
+    assert!(
+        concurrent_ok > 0,
+        "at least one read-only preview must succeed while writers/reorgs are live (full={concurrent_full})"
+    );
 
-    // All 72 chained transactions must be present, every preview tx succeeds
-    // once the burst drains, and every derived index (descendants,
-    // eviction_bounds, phase counts, usage) must match exact recomputation.
+    // Phase 2 (post-burst drain): all 72 chained transactions must be present,
+    // every preview tx succeeds once pressure drains, and every derived index
+    // (descendants, eviction_bounds, phase counts, usage) matches recomputation.
+    let mut post_burst_ok = 0usize;
     for tx in &preview_txs {
         let res = controller.test_accept_tx(tx.clone()).unwrap();
         assert!(
             res.is_ok(),
             "post-burst read-only preview must succeed: {res:?}"
         );
+        post_burst_ok += 1;
     }
+    assert_eq!(post_burst_ok, preview_txs.len());
     let info = controller.get_tx_pool_info().unwrap();
     assert_eq!(info.pending_size, CHAIN_COUNT * CHAIN_DEPTH);
     pool.assert_state_invariants_for_test();

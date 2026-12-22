@@ -168,17 +168,17 @@ pub(super) fn replay_order(
     edges.sort_unstable();
     edges.dedup();
     let conditional = Links::from_edges(len, &edges)?;
-    let result = if let Some((children, indegree)) = &dag {
-        let mut combined_indegree = indegree.clone();
+    let causal_children = dag.as_ref().map(|(children, _)| *children);
+    let result = if let Some((children, mut indegree)) = dag {
         for &(_, to) in &edges {
-            let degree = &mut combined_indegree[to];
+            let degree = &mut indegree[to];
             *degree = degree.checked_add(1).ok_or(PackingError::Arithmetic)?;
         }
         TopologicalOrder::from_indegree(
             &active,
             children,
             Some(&conditional),
-            combined_indegree,
+            indegree,
             len,
             |index| Reverse(candidates[index].arrival),
         )?
@@ -196,8 +196,12 @@ pub(super) fn replay_order(
         // A conditional cycle has no complete read-before-spend order. Validate
         // causal acyclicity now and retain unresolved bodies in causal order for
         // fresh admission instead of applying block-selection eviction.
-        if let Some((children, indegree)) = dag {
-            let topological = Graph::check_acyclic(children, indegree)?;
+        if let Some(children) = causal_children {
+            let causal_indegree: Vec<usize> = candidates
+                .iter()
+                .map(|candidate| candidate.accepted.parents.len())
+                .collect();
+            let topological = Graph::check_acyclic(children, causal_indegree)?;
             ordered.extend(topological.into_iter().filter(|index| remaining[*index]));
         } else {
             ordered.extend((0..len).filter(|index| remaining[*index]));

@@ -240,7 +240,7 @@ impl Graph {
     clippy::indexing_slicing,
     reason = "Graph construction validates every index and completes all parents before evaluating their child's totals."
 )]
-fn ancestor_totals(
+pub(super) fn ancestor_totals(
     candidates: &[Candidate<'_>],
     parents: &Links,
     topological: &[usize],

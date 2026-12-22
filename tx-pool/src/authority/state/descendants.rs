@@ -8,9 +8,9 @@ use crate::authority::{
 };
 #[cfg(test)]
 use crate::util::FastHashMap;
-use crate::util::FastHashSet;
 #[cfg(test)]
 use crate::util::fast_hash_map;
+use crate::util::{FastHashSet, fast_hash_set};
 use std::collections::hash_map::Entry as MapEntry;
 
 pub(super) enum DescendantsUpdate {
@@ -513,6 +513,54 @@ impl AuthorityState {
         })
     }
 
+    /// Decide whether this batch can leave any surviving member's ancestor score
+    /// out of sync with per-edit `RankedPriorities::update`. Short-circuits on
+    /// the first disqualifying condition and skips temporary set allocation when
+    /// no removed owner can have surviving children.
+    fn batch_invalidates_ranks(
+        &self,
+        removed_accepted: &FastHashSet<[u8; 32]>,
+        added: &[[u8; 32]],
+        surviving_edits: &[([u8; 32], &Accepted, &Accepted)],
+        missing_ancestors: bool,
+        added_with_child: bool,
+    ) -> bool {
+        if missing_ancestors || added_with_child {
+            return true;
+        }
+        if !surviving_edits.is_empty() && !added.is_empty() {
+            return true;
+        }
+        let has_surviving_child = |hash: &[u8; 32]| {
+            !self.children.is_empty()
+                && self
+                    .children
+                    .get(hash)
+                    .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
+        };
+        let need_isolated_set = !removed_accepted.is_empty() && !self.children.is_empty();
+        let mut isolated_surviving = if need_isolated_set && !surviving_edits.is_empty() {
+            fast_hash_set(surviving_edits.len())
+        } else {
+            FastHashSet::default()
+        };
+        for &(hash, _, new) in surviving_edits {
+            if !new.parents.is_empty() || has_surviving_child(&hash) {
+                return true;
+            }
+            if need_isolated_set {
+                isolated_surviving.insert(hash);
+            }
+        }
+        need_isolated_set
+            && removed_accepted.iter().any(|hash| {
+                self.children.get(hash).is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| !removed_accepted.contains(c) && !isolated_surviving.contains(c))
+                })
+            })
+    }
+
     fn prepare_batch_descendants_update(
         &mut self,
         edit_slice: &[OwnerEdit],
@@ -545,35 +593,13 @@ impl AuthorityState {
                 }
             }
         }
-        // Incremental rank updates remain exact when every surviving Accepted ->
-        // Accepted edit ends as an isolated leaf (no remaining parents, no
-        // surviving children, no concurrent parented inserts) and every
-        // surviving direct child of a removed owner is covered by such an edit.
-        let has_surviving_child = |hash: &[u8; 32]| {
-            self.children
-                .get(hash)
-                .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
-        };
-        let mut isolated_surviving_edits = FastHashSet::default();
-        let mut surviving_invalidates_ranks = !surviving_edits.is_empty() && !added.is_empty();
-        for &(hash, _, new) in &surviving_edits {
-            if new.parents.is_empty() && !has_surviving_child(&hash) {
-                isolated_surviving_edits.insert(hash);
-            } else {
-                surviving_invalidates_ranks = true;
-            }
-        }
-        let invalidates_ranks = missing_ancestors
-            || added_with_child
-            || surviving_invalidates_ranks
-            || (!self.children.is_empty()
-                && removed_accepted.iter().any(|hash| {
-                    self.children.get(hash).is_some_and(|cs| {
-                        cs.iter().any(|c| {
-                            !removed_accepted.contains(c) && !isolated_surviving_edits.contains(c)
-                        })
-                    })
-                }));
+        let invalidates_ranks = self.batch_invalidates_ranks(
+            &removed_accepted,
+            &added,
+            &surviving_edits,
+            missing_ancestors,
+            added_with_child,
+        );
         if removed_accepted.is_empty() && added.is_empty() && surviving_edits.is_empty() {
             return Ok(PreparedGraphUpdate {
                 descendants: None,

@@ -220,9 +220,12 @@ cargo nextest run --release --locked -p ckb-tx-pool --lib \
   -E 'test(extended_state_sequences)'
 ```
 
-The extended mixed workload runs 4,096 rounds in release builds (128 rounds in
-debug builds such as `make test` unless overridden by `TX_POOL_STABILITY_ROUNDS`)
-in one service generation. Each
+The extended mixed workload is tiered: debug `make test` runs 128 rounds as a
+fast CI regression gate, while `--release` runs the full 4,096-round soak
+acceptance in one service generation (both overridable via
+`TX_POOL_STABILITY_ROUNDS`). Release-readiness verification runs the full
+4,096-round `--release` workload and records its `TX_POOL_STABILITY_MEMORY` /
+`TX_POOL_STABILITY_RESULT` observations. Each
 round combines remote pressure, replacement, dependency wakeup, attach/detach,
 recovery, same-peer retry and clear. It checks exact callback/relay outcomes,
 owned-allocation release and empty owner/index/queue/account/active/outbox
