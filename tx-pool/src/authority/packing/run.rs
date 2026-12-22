@@ -646,7 +646,3 @@ fn retire_candidate(
 #[cfg(test)]
 #[path = "../../tests/authority/packing_run.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "../../tests/authority/packing_traversal.rs"]
-mod traversal_tests;

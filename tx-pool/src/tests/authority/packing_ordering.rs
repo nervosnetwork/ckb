@@ -57,6 +57,10 @@ fn drop_package_descendants(
     breaker.drop_descendants(active, None, |node| &package_children[node])
 }
 
+/// Synthetic mixed causal + read-before-spend algorithm graph (`verification_fixture_spec`
+/// intentionally omits cell-dep spender checks so arbitrary mixed edge topologies can be
+/// fed directly into the cycle-breaker). Real-admission reachability is verified separately
+/// in `tests/authority/packing.rs::reachable_mixed_scc_cycle_breaks_and_cascades_causal_descendants`.
 fn mixed_owners(
     status: Status,
 ) -> (

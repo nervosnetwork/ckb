@@ -471,6 +471,68 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
     }
 }
 
+/// Independently verify both causal closure (every pool-internal parent of a
+/// selected transaction is also selected and appears strictly earlier) and
+/// read-before-spend order (every selected reader precedes a selected spender).
+fn assert_valid_packed_order(
+    captured_owners: &[Arc<crate::authority::model::Entry>],
+    selected: &[Arc<crate::authority::model::Entry>],
+    label: &str,
+) {
+    let pool_producers: BTreeSet<Byte32> = captured_owners.iter().map(|e| e.hash()).collect();
+    let pos: std::collections::BTreeMap<Byte32, usize> = selected
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.hash(), idx))
+        .collect();
+    let mut spender_of = std::collections::BTreeMap::new();
+    for e in selected {
+        for pt in e.transaction.input_pts_iter() {
+            assert!(
+                spender_of.insert(pt, e.hash()).is_none(),
+                "{label}: duplicate input spend in packed selection"
+            );
+        }
+    }
+    for (idx, e) in selected.iter().enumerate() {
+        for pt in e.transaction.input_pts_iter() {
+            let parent = pt.tx_hash();
+            if pool_producers.contains(&parent) {
+                let Some(&parent_pos) = pos.get(&parent) else {
+                    panic!(
+                        "{label}: causal input parent {parent:#x} omitted from packed selection"
+                    );
+                };
+                assert!(
+                    parent_pos < idx,
+                    "{label}: causal input parent must precede child"
+                );
+            }
+        }
+        for dep in e.transaction.cell_deps_iter() {
+            let parent = dep.out_point().tx_hash();
+            if pool_producers.contains(&parent) {
+                let Some(&parent_pos) = pos.get(&parent) else {
+                    panic!("{label}: causal dep parent {parent:#x} omitted from packed selection");
+                };
+                assert!(
+                    parent_pos < idx,
+                    "{label}: causal dep parent must precede child"
+                );
+            }
+            if let Some(spender) = spender_of.get(&dep.out_point())
+                && *spender != e.hash()
+            {
+                let spender_pos = pos[spender];
+                assert!(
+                    idx < spender_pos,
+                    "{label}: read-before-spend reader must precede spender"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_sequences() {
     use super::Cache;
@@ -708,31 +770,7 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
                     warm.len() < proposed.len(),
                     "cycle breaking must drop at least one Proposed cycle member"
                 );
-                let pos: std::collections::BTreeMap<_, _> = warm
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, e)| (e.hash(), idx))
-                    .collect();
-                for (idx, e) in warm.iter().enumerate() {
-                    for pt in e.transaction.input_pts_iter() {
-                        if let Some(&parent_pos) = pos.get(&pt.tx_hash()) {
-                            assert!(parent_pos < idx, "causal input parent must precede child");
-                        }
-                    }
-                    for dep in e.transaction.cell_deps_iter() {
-                        if let Some(&parent_pos) = pos.get(&dep.out_point().tx_hash()) {
-                            assert!(parent_pos < idx, "causal dep parent must precede child");
-                        }
-                        if let Some(spender) = spender_of.get(&dep.out_point())
-                            && let Some(&spender_pos) = pos.get(spender)
-                        {
-                            assert!(
-                                idx < spender_pos,
-                                "read-before-spend reader must precede spender"
-                            );
-                        }
-                    }
-                }
+                assert_valid_packed_order(&captured.owners, &warm, "rbs_and_cycles step 0");
             }
             if step == 0 && used_bytes > 0 && used_cycles > 0 {
                 assert!(
@@ -830,4 +868,108 @@ fn cached_packed_validated_dao_tracks_cellbase_and_resets_on_invalidation() {
         .pack_owners(&sel4, &c4, max_ancestors, limits)
         .unwrap();
     assert!(after_view.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reachable_mixed_scc_cycle_breaks_and_cascades_causal_descendants() {
+    use crate::authority::{
+        store::Store,
+        tests::common::{
+            chain_store, config, funded_test_genesis, funded_tx, install_proposals,
+            pool_with_store, shutdown_pool, start_bg,
+        },
+    };
+    use crate::callback::Callbacks;
+    use ckb_proposal_table::ProposalView;
+
+    // Real on-chain cells X and Y feed four transactions admitted through the
+    // real resolution + VM + membership pipeline:
+    //   A: spends X
+    //   B: spends A.out(0), reads Y   (causal A -> B, RBS B -> C)
+    //   C: spends Y, reads X          (RBS C -> A)
+    //   D: spends B.out(0)            (causal B -> D)
+    // Combined execution graph has SCC (A -> B -> C -> A) with causal child D.
+    let build_tx = |input: OutPoint, dep: Option<OutPoint>, capacity: u64| {
+        let base = funded_tx(input, capacity);
+        match dep {
+            Some(dep) => base
+                .as_advanced_builder()
+                .cell_dep(CellDep::new_builder().out_point(dep).build())
+                .build(),
+            None => base,
+        }
+    };
+
+    // Run two fee schedules so both outcomes are verified through real admission:
+    // 1. C outranks B -> cycle breaker drops B, which must cascade-drop causal child D.
+    // 2. B/D outrank C -> cycle breaker drops C, keeping the full causal chain A -> B -> D.
+    for drop_b_and_cascade_d in [true, false] {
+        let (consensus, funding_hash) = funded_test_genesis(2, 20_000_000_000);
+        let (_chain, snapshot) = chain_store(consensus);
+        let cfg = config();
+        let store = Store::new(snapshot, &cfg).unwrap();
+        let (pool, sink, _drain, handle) = pool_with_store(cfg.clone(), Arc::clone(&store));
+        let (tasks, publisher, _chain_ctl) = start_bg(&pool, &handle, sink, Callbacks::new());
+
+        let cell_x = OutPoint::new(funding_hash.clone(), 0);
+        let cell_y = OutPoint::new(funding_hash, 1);
+        let (a_out, b_out, c_out, d_out) = if drop_b_and_cascade_d {
+            // High fee on C (100k), high fee on A (80k), low fees on B (1k) & D (1k)
+            // -> packed selection order places C ahead of B, so B is the highest-index
+            // SCC member dropped and D must exit via causal closure.
+            (
+                19_999_920_000,
+                19_999_919_000,
+                19_999_900_000,
+                19_999_918_000,
+            )
+        } else {
+            // High fees on A (90k), B (80k), D (70k), low fee on C (1k)
+            // -> C is the highest-index SCC member dropped, leaving A -> B -> D intact.
+            (
+                19_999_910_000,
+                19_999_830_000,
+                19_999_999_000,
+                19_999_760_000,
+            )
+        };
+        let tx_a = build_tx(cell_x.clone(), None, a_out);
+        let tx_b = build_tx(OutPoint::new(tx_a.hash(), 0), Some(cell_y.clone()), b_out);
+        let tx_c = build_tx(cell_y, Some(cell_x), c_out);
+        let tx_d = build_tx(OutPoint::new(tx_b.hash(), 0), None, d_out);
+
+        for tx in [&tx_a, &tx_b, &tx_c, &tx_d] {
+            pool.local_ok(tx.clone()).await;
+        }
+        assert_eq!(store.capture_accepted().owners.len(), 4);
+
+        let proposed = [
+            tx_a.proposal_short_id(),
+            tx_b.proposal_short_id(),
+            tx_c.proposal_short_id(),
+            tx_d.proposal_short_id(),
+        ];
+        install_proposals(&store, ProposalView::new(std::iter::empty(), proposed));
+
+        let captured = store.capture_accepted();
+        let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
+        let packed = pack_fresh(&captured, cfg.max_ancestors_count, limits);
+        assert_valid_packed_order(&captured.owners, &packed, "reachable_mixed_scc");
+
+        let packed_hashes: Vec<Byte32> = packed.iter().map(|e| e.hash()).collect();
+        if drop_b_and_cascade_d {
+            assert_eq!(
+                packed_hashes,
+                vec![tx_c.hash(), tx_a.hash()],
+                "dropping B from SCC A->B->C->A must cascade-drop causal child D and order C before A"
+            );
+        } else {
+            assert_eq!(
+                packed_hashes,
+                vec![tx_a.hash(), tx_b.hash(), tx_d.hash()],
+                "dropping C from SCC A->B->C->A must keep A->B->D in causal order"
+            );
+        }
+        shutdown_pool(&pool, tasks, publisher).await;
+    }
 }

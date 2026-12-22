@@ -23,6 +23,41 @@ use std::{
 const TRANSACTIONS: usize = 12;
 const KINDS: usize = 8;
 
+/// Independent test-side source contract so flipping `Source::requires_known_producer`
+/// in production cannot pass both the model and implementation simultaneously.
+fn expected_requires_known_producer(source: Source) -> bool {
+    matches!(source, Source::Local | Source::Recovery)
+}
+
+#[test]
+fn source_known_producer_contract_matches_independent_table() {
+    let origin = crate::authority::model::RemoteOrigin {
+        peer: PeerIndex::from(1),
+        deadline: std::time::Instant::now(),
+    };
+    for (source, expected) in [
+        (Source::Local, true),
+        (Source::Recovery, true),
+        (
+            Source::Remote {
+                origin,
+                cycles: Some(1),
+            },
+            false,
+        ),
+        (Source::Proposal { remote: None }, false),
+        (
+            Source::Proposal {
+                remote: Some(origin),
+            },
+            false,
+        ),
+    ] {
+        assert_eq!(expected_requires_known_producer(source), expected);
+        assert_eq!(source.requires_known_producer(), expected);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Receive(usize, usize),
@@ -269,7 +304,7 @@ impl<'a> Sequence<'a> {
                         .get(&self.corpus.transactions[parent].hash(), &mut premises)
                         .unwrap();
                     let known = self.expected[parent].is_some_and(|entry| !entry.shape.history());
-                    if owner.source.requires_known_producer() && !known {
+                    if expected_requires_known_producer(owner.source) && !known {
                         self.expected[id] = None;
                         Resolution::Rejected(
                             Reject::Resolve(OutPointError::Unknown(self.corpus.input(id))),
@@ -446,7 +481,7 @@ impl<'a> Sequence<'a> {
             if self.accepted(parent) && !spent {
                 self.expected[id].as_mut().unwrap().shape = Shape::Resolve;
             } else if owner.shape == Shape::Waiting
-                && owner.origin.source.requires_known_producer()
+                && expected_requires_known_producer(owner.origin.source)
                 && self.expected[parent].is_none_or(|parent| parent.shape.history())
             {
                 self.expected[id] = None;
