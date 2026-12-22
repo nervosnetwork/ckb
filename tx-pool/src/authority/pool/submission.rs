@@ -204,7 +204,7 @@ impl Pool {
         reject: &Reject,
         premises: &Premises,
     ) -> Result<Option<Arc<Batch>>, Error> {
-        self.open()?;
+        self.ensure_open()?;
         ingress::commit_rejection(
             &self.store,
             view,
@@ -224,7 +224,7 @@ impl Pool {
     ) -> Result<membership::AdmissionReceipt, Error> {
         match decision {
             LocalDecision::Admit(verified) => {
-                self.open()?;
+                self.ensure_open()?;
                 membership::PreparedAdmissionInput::new(&ctx.candidate, verified, &self.config)?
                     .commit_with_publish(&self.store, ctx.before.clone(), PublishMode::Inline)
             }
@@ -265,7 +265,7 @@ impl Pool {
         )
         .await;
         drop(cpu);
-        self.open()?;
+        self.ensure_open()?;
         normalize_local_verification(ctx, &resolved, verified).map_err(capacity_rejection)
     }
 
@@ -283,7 +283,7 @@ impl Pool {
                 let batch = self
                     .commit_attempt(|| self.commit_local_rejection(view, hash, &reject, &premises))
                     .await?;
-                self.published(batch).await?;
+                self.await_publication(batch).await?;
             }
         }
         Err(Error::Rejected(reject))
@@ -305,7 +305,7 @@ impl Pool {
                     .await
             }
             LocalDecision::Admit(verified) => {
-                self.open()?;
+                self.ensure_open()?;
                 let LocalCommitContext {
                     candidate, before, ..
                 } = ctx;
@@ -325,7 +325,7 @@ impl Pool {
                     },
                     LocalMode::Commit => self
                         .commit_attempt(|| {
-                            self.open()?;
+                            self.ensure_open()?;
                             prepared.commit(&self.store, before.clone())
                         })
                         .await
@@ -336,7 +336,7 @@ impl Pool {
                 drop(prepared);
                 drop((verified, candidate));
                 drop(memory);
-                self.published(receipt.notice).await?;
+                self.await_publication(receipt.notice).await?;
                 receipt.verdict.map(|()| completed).map_err(Error::Rejected)
             }
         }
@@ -356,7 +356,7 @@ impl Pool {
             }
         };
         // Propagate preparation outcomes (e.g. Duplicated or Full) before
-        // re-checking `self.open()` at the verify/commit boundary.
+        // re-checking `self.ensure_open()` at the verify/commit boundary.
         let prepared = prepare_and_verify_local_with(
             &self.store,
             &self.config,
@@ -371,7 +371,7 @@ impl Pool {
             Err(Error::Stale) => return None,
             Err(error) => return Some(fast_error(error)),
         };
-        if let Err(error) = self.open() {
+        if let Err(error) = self.ensure_open() {
             return Some(LocalFastOutcome::Done(Err(error)));
         }
         let decision = match stage {
@@ -415,7 +415,7 @@ impl Pool {
         tx: &BoundedTransaction,
         arrival: &mut Option<u64>,
     ) -> LocalFastOutcome {
-        if let Err(error) = self.open() {
+        if let Err(error) = self.ensure_open() {
             return LocalFastOutcome::Done(Err(error));
         }
         let arrival = match *arrival {
@@ -511,7 +511,7 @@ impl Pool {
         arrival: u64,
         mode: LocalMode,
     ) -> Result<EntryCompleted, Error> {
-        self.open()?;
+        self.ensure_open()?;
         let capacity = match mode {
             LocalMode::Preview => self.try_direct_capacity(),
             LocalMode::Commit => self.direct_capacity().await,
@@ -535,9 +535,9 @@ impl Pool {
                 )
             })
             .await
-            .map_err(capacity_rejection)?
+            .map_err(|error| capacity_rejection(error.into()))?
             .map_err(capacity_rejection)?;
-        self.open()?;
+        self.ensure_open()?;
         let decision = match verify_stage {
             LocalVerifyStage::Decided(result) => {
                 drop(cpu);
@@ -558,20 +558,20 @@ impl Pool {
         source: Source,
     ) -> Result<(), Error> {
         loop {
-            self.open()?;
+            self.ensure_open()?;
             match self
                 .commit_attempt(|| {
-                    self.open()?;
+                    self.ensure_open()?;
                     ingress::commit_ingress(&self.store, Arc::clone(&transaction), source)
                 })
                 .await
             {
-                Ok(batch) => return self.published(batch).await,
+                Ok(batch) => return self.await_publication(batch).await,
                 Err(Error::Stale) => tokio::task::yield_now().await,
                 Err(Error::Full(reason)) => {
                     match self
                         .commit_attempt(|| {
-                            self.open()?;
+                            self.ensure_open()?;
                             ingress::commit_capacity_refusal(
                                 &self.store,
                                 transaction.hash_ref(),
@@ -581,7 +581,7 @@ impl Pool {
                         })
                         .await
                     {
-                        Ok(batch) => return self.published(batch).await,
+                        Ok(batch) => return self.await_publication(batch).await,
                         Err(Error::Stale) => continue,
                         Err(error) => return Err(error),
                     }
@@ -610,7 +610,7 @@ impl Pool {
     ) -> Result<(), (usize, Error)> {
         let mut completed = 0usize;
         while let Some(rest) = items.get(completed..).filter(|s| !s.is_empty()) {
-            if let Err(error) = self.open() {
+            if let Err(error) = self.ensure_open() {
                 return Err((completed, error));
             }
             let chunk = rest
@@ -685,7 +685,7 @@ impl Pool {
         transaction: &Arc<TransactionView>,
         arrival: u64,
     ) -> Result<(), Error> {
-        self.open()?;
+        self.ensure_open()?;
         let (cpu, memory) = self.direct_capacity().await.map_err(capacity_rejection)?;
         let store = Arc::clone(&self.store);
         let config = Arc::clone(&self.config);
@@ -702,7 +702,7 @@ impl Pool {
                 prepared
             })
             .await
-            .map_err(capacity_rejection)?
+            .map_err(|error| capacity_rejection(error.into()))?
             .map_err(capacity_rejection)?;
         if ctx.before.is_some() {
             return Err(Error::Rejected(Reject::Duplicated(transaction.hash())));
@@ -726,7 +726,7 @@ impl Pool {
         let hash = ctx.candidate.hash_bytes();
         let batch = self
             .commit_attempt(|| {
-                self.open()?;
+                self.ensure_open()?;
                 let (_, batch) = self.store.commit_with(|tx| {
                     tx.state()
                         .validate_premises(resolved.view, &resolved.premises)?;
@@ -748,14 +748,14 @@ impl Pool {
             .map_err(capacity_rejection)?;
         drop((resolved, ctx));
         drop(memory);
-        self.published(batch).await
+        self.await_publication(batch).await
     }
 
     pub(crate) async fn remove_local(
         &self,
         hash: &Byte32,
     ) -> Result<Result<bool, LocalRemovalCompetingProgress>, Error> {
-        self.open()?;
+        self.ensure_open()?;
         let Some(root) = self.store.state_read().owner(&hash_key(hash)).cloned() else {
             return Ok(Ok(false));
         };
@@ -764,7 +764,7 @@ impl Pool {
             .await
         {
             Ok(batch) => {
-                self.published(batch).await?;
+                self.await_publication(batch).await?;
                 Ok(Ok(true))
             }
             Err(Error::Stale) => Ok(Err(LocalRemovalCompetingProgress)),

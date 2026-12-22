@@ -51,19 +51,27 @@
 //! prevents persistence. No authority lock crosses an await, I/O, VM execution,
 //! callback, or displaced-payload drop.
 
-mod authority;
-pub mod block_assembler;
+// Public service boundary & external integration contracts
 mod callback;
-mod component;
-pub(crate) mod constants;
-mod dependency_sort;
 pub mod error;
 mod metrics;
 mod network;
-mod persisted;
 pub mod service;
-mod util;
+
+// Single-writer authority core, domain policies, and internal Pool runtime
+mod authority;
+
+// Shared compute workers, verification adapters, mining, and persistence
+pub mod block_assembler;
+mod compute;
+mod persisted;
 mod verification;
+
+// Shared data components, bounds, and low-level utilities
+mod component;
+pub(crate) mod constants;
+mod dependency_sort;
+mod util;
 
 #[cfg(feature = "internal")]
 #[path = "tests/blocking_service.rs"]

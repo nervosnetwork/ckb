@@ -1,9 +1,11 @@
-//! Dedicated bounded OS compute workers for synchronous transaction resolution,
-//! script verification, and local fast-path admission without Tokio
-//! `block_in_place` thread churn.
+//! Dedicated bounded OS compute workers, compute permits, and scoped VM
+//! verification pause control shared by `service`, `authority`, and
+//! `verification`.
+//!
+//! This module has zero upward dependencies into `authority` or `service`.
 
-use super::Error;
 use crate::util::OnDrop;
+use ckb_script::ChunkCommand;
 use ckb_util::parking_lot::{Condvar, Mutex, MutexGuard};
 use ckb_vm::machine::Pause;
 use std::{
@@ -16,6 +18,223 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+/// Failure dispatching synchronous compute work onto [`ComputePool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComputeError {
+    /// The compute pool has already closed for shutdown.
+    Closed,
+    /// Starting the first required OS worker thread failed.
+    WorkerSpawnFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseScope {
+    External,
+    Background,
+    BlockScripts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PauseFlags {
+    external: bool,
+    block_background: bool,
+    block_script: bool,
+    stopped: bool,
+}
+
+impl PauseFlags {
+    fn command(self, paused: bool) -> ChunkCommand {
+        if self.stopped {
+            ChunkCommand::Stop
+        } else if paused {
+            ChunkCommand::Suspend
+        } else {
+            ChunkCommand::Resume
+        }
+    }
+
+    fn background(self) -> ChunkCommand {
+        self.command(self.external || self.block_background || self.block_script)
+    }
+
+    fn local(self) -> ChunkCommand {
+        self.command(self.external || self.block_script)
+    }
+}
+
+struct VerificationControlInner {
+    flags: Mutex<PauseFlags>,
+    background: watch::Sender<ChunkCommand>,
+    local: watch::Sender<ChunkCommand>,
+    local_pauses: Arc<[Pause]>,
+}
+
+/// Scoped pause control separating background queue workers from local RPC
+/// submission (`External` and `BlockScripts` pause both; `Background` pauses
+/// only queue workers; `stop()` is terminal).
+#[derive(Clone)]
+pub(crate) struct VerificationControl(Arc<VerificationControlInner>);
+
+impl VerificationControl {
+    pub(crate) fn channel(
+        command: ChunkCommand,
+        local_pauses: Arc<[Pause]>,
+    ) -> (
+        Self,
+        watch::Receiver<ChunkCommand>,
+        watch::Receiver<ChunkCommand>,
+    ) {
+        let initial = PauseFlags {
+            external: matches!(command, ChunkCommand::Suspend),
+            stopped: matches!(command, ChunkCommand::Stop),
+            ..PauseFlags::default()
+        };
+        let (background, bg_rx) = watch::channel(initial.background());
+        let (local, local_rx) = watch::channel(initial.local());
+        let control = Self(Arc::new(VerificationControlInner {
+            flags: Mutex::new(initial),
+            background,
+            local,
+            local_pauses,
+        }));
+        if initial.local() != ChunkCommand::Resume {
+            control.interrupt_local_pauses();
+        }
+        (control, bg_rx, local_rx)
+    }
+
+    fn interrupt_local_pauses(&self) {
+        for pause in self.0.local_pauses.iter() {
+            pause.interrupt();
+        }
+    }
+
+    pub(crate) fn set_paused(
+        &self,
+        scope: PauseScope,
+        paused: bool,
+    ) -> Result<(), watch::error::SendError<ChunkCommand>> {
+        let mut flags = self.0.flags.lock();
+        if flags.stopped || self.0.background.is_closed() {
+            return Err(watch::error::SendError(if paused {
+                ChunkCommand::Suspend
+            } else {
+                ChunkCommand::Resume
+            }));
+        }
+        match scope {
+            PauseScope::External => flags.external = paused,
+            PauseScope::Background => flags.block_background = paused,
+            PauseScope::BlockScripts => flags.block_script = paused,
+        }
+        let local_next = flags.local();
+        for (sender, next) in [
+            (&self.0.background, flags.background()),
+            (&self.0.local, local_next.clone()),
+        ] {
+            sender.send_if_modified(|current| {
+                let changed = *current != next;
+                *current = next;
+                changed
+            });
+        }
+        // Interrupt synchronous local compute workers AFTER publishing `local`
+        // so every worker's Dekker check (`pause.free()` then `local.borrow()`)
+        // is guaranteed to observe either the interrupt or the non-Resume state.
+        if local_next != ChunkCommand::Resume {
+            self.interrupt_local_pauses();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut flags = self.0.flags.lock();
+        flags.stopped = true;
+        self.0.background.send_replace(ChunkCommand::Stop);
+        self.0.local.send_replace(ChunkCommand::Stop);
+        self.interrupt_local_pauses();
+    }
+
+    #[cfg(feature = "internal")]
+    pub(crate) fn subscribe(&self) -> watch::Receiver<ChunkCommand> {
+        self.0.background.subscribe()
+    }
+
+    #[cfg(feature = "internal")]
+    pub(crate) fn subscribe_local(&self) -> watch::Receiver<ChunkCommand> {
+        self.0.local.subscribe()
+    }
+}
+
+/// Computation admitted through the pool's capacity and pause gate. The owned
+/// permit stays with the caller while synchronous or asynchronous work runs.
+pub(crate) struct ComputePermit {
+    permit: Option<OwnedSemaphorePermit>,
+    signal: CapacitySignal,
+}
+
+impl ComputePermit {
+    pub(crate) fn new(permit: OwnedSemaphorePermit, signal: CapacitySignal) -> Self {
+        Self {
+            permit: Some(permit),
+            signal,
+        }
+    }
+}
+
+impl Drop for ComputePermit {
+    fn drop(&mut self) {
+        // Release the semaphore permit before notifying capacity waiters so an
+        // awakened worker immediately observes the freed slot.
+        self.permit = None;
+        self.signal.notify();
+    }
+}
+
+/// Borrows a background worker's optional [`ComputePermit`] across `VmRunner`
+/// slices so `ChunkCommand::Suspend` releases `self.cpu` back to local RPCs
+/// and re-acquires it before resuming VM execution.
+pub(crate) struct PermitLease<'a> {
+    permit: &'a mut Option<ComputePermit>,
+    semaphore: &'a Arc<Semaphore>,
+    signal: CapacitySignal,
+}
+
+impl<'a> PermitLease<'a> {
+    pub(crate) fn new(
+        permit: &'a mut Option<ComputePermit>,
+        semaphore: &'a Arc<Semaphore>,
+        signal: CapacitySignal,
+    ) -> Self {
+        Self {
+            permit,
+            semaphore,
+            signal,
+        }
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.permit.is_some()
+    }
+
+    pub(crate) fn release(&mut self) {
+        drop(self.permit.take());
+    }
+
+    pub(crate) async fn acquire(&mut self) -> Result<(), ()> {
+        if self.permit.is_some() {
+            return Ok(());
+        }
+        let permit = Arc::clone(self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ())?;
+        *self.permit = Some(ComputePermit::new(permit, self.signal.clone()));
+        Ok(())
+    }
+}
 
 thread_local! {
     /// Per-worker reusable VM pause token installed on each `ComputePool` OS
@@ -140,17 +359,16 @@ struct Shared {
     capacity_ready: Condvar,
 }
 
-/// Lock-free wake handle attached to [`super::ComputePermit`] and
-/// [`super::ActivePermit`] so capacity-waiting `ComputePool` workers resume
-/// immediately after capacity is released, without snowballing into async
-/// fallback tasks.
+/// Lock-free wake handle attached to [`ComputePermit`] and `ActivePermit` so
+/// capacity-waiting `ComputePool` workers resume immediately after capacity is
+/// released, without snowballing into async fallback tasks.
 #[derive(Clone)]
 pub(crate) struct CapacitySignal {
     shared: Arc<Shared>,
 }
 
 impl CapacitySignal {
-    pub(in crate::authority) fn notify(&self) {
+    pub(crate) fn notify(&self) {
         self.shared.capacity_epoch.fetch_add(1, Ordering::SeqCst);
         if self.shared.waiting_capacity.load(Ordering::SeqCst) > 0 {
             let _guard = self.shared.queue.lock();
@@ -160,9 +378,9 @@ impl CapacitySignal {
 }
 
 #[cfg(test)]
-pub(super) type SpawnHook = Arc<dyn Fn(usize) -> Option<std::io::Result<()>> + Send + Sync>;
+pub(crate) type SpawnHook = Arc<dyn Fn(usize) -> Option<std::io::Result<()>> + Send + Sync>;
 
-/// Bounded lazy-spawning OS worker pool owned by one [`super::Pool`] generation.
+/// Bounded lazy-spawning OS worker pool owned by one `Pool` generation.
 ///
 /// Worker threads never retain `Arc<Pool>` across idle waits, so dropping the
 /// pool cleanly closes the queue and joins every spawned OS thread with no
@@ -212,7 +430,7 @@ impl ComputePool {
         }
     }
 
-    pub(super) fn worker_pauses(&self) -> Arc<[Pause]> {
+    pub(crate) fn worker_pauses(&self) -> Arc<[Pause]> {
         Arc::clone(&self.shared.worker_pauses)
     }
 
@@ -222,7 +440,7 @@ impl ComputePool {
         }
     }
 
-    pub(super) fn notify_capacity(&self) {
+    pub(crate) fn notify_capacity(&self) {
         self.signal().notify();
     }
 
@@ -348,16 +566,16 @@ impl ComputePool {
         self.push_task(task)
     }
 
-    pub(super) fn push_local(&self, task: LocalTask) -> Result<(), (PushErrorKind, LocalTask)> {
+    pub(crate) fn push_local(&self, task: LocalTask) -> Result<(), (PushErrorKind, LocalTask)> {
         self.push_task(task)
     }
 
     /// Execute a synchronous closure on a dedicated worker for a caller that
-    /// already holds a [`super::ComputePermit`], propagating panics to the caller.
+    /// already holds a [`ComputePermit`], propagating panics to the caller.
     pub(crate) async fn run_permitted<T: Send + 'static>(
         &self,
         operation: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, Error> {
+    ) -> Result<T, ComputeError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task: ComputeTask = Box::new(move || {
             let _ = tx.send(std::panic::catch_unwind(AssertUnwindSafe(operation)));
@@ -365,16 +583,14 @@ impl ComputePool {
         if let Err((kind, task)) = self.push_permitted(task) {
             drop(task);
             return Err(match kind {
-                PushErrorKind::Closed => Error::Closed,
-                PushErrorKind::WorkerSpawnFailed => {
-                    Error::Full("compute worker unavailable".into())
-                }
+                PushErrorKind::Closed => ComputeError::Closed,
+                PushErrorKind::WorkerSpawnFailed => ComputeError::WorkerSpawnFailed,
             });
         }
         match rx.await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
-            Err(_) => Err(Error::Closed),
+            Err(_) => Err(ComputeError::Closed),
         }
     }
 }
@@ -493,5 +709,5 @@ fn worker_loop(shared: Arc<Shared>, pause: Pause) {
 }
 
 #[cfg(test)]
-#[path = "../../tests/authority/compute.rs"]
+#[path = "tests/authority/compute.rs"]
 mod tests;

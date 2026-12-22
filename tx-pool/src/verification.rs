@@ -9,7 +9,7 @@ mod execution;
 pub(crate) mod tests;
 
 use crate::{
-    authority::service::{ComputePool, PermitLease, current_worker_pause},
+    compute::{ComputeError, ComputePool, PermitLease, current_worker_pause},
     error::Reject,
 };
 use ckb_chain_spec::consensus::{Consensus, TYPE_ID_CODE_HASH};
@@ -238,10 +238,12 @@ pub(crate) fn try_verify_rtx_sync(
     Some(Ok((outcome, timestamp)))
 }
 
-fn map_compute_dispatch_error(error: crate::authority::service::Error) -> Reject {
+fn map_compute_dispatch_error(error: ComputeError) -> Reject {
     match error {
-        crate::authority::service::Error::Full(reason) => Reject::Full(reason.to_string()),
-        _ => Reject::Verification(ckb_script::ScriptError::Interrupts.unknown_source().into()),
+        ComputeError::WorkerSpawnFailed => Reject::Full("compute worker unavailable".into()),
+        ComputeError::Closed => {
+            Reject::Verification(ckb_script::ScriptError::Interrupts.unknown_source().into())
+        }
     }
 }
 

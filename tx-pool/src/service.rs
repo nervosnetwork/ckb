@@ -106,10 +106,10 @@ pub enum TxVerificationResult {
 }
 
 /// Sole nonblocking receiver for the bounded committed relay projection.
-pub struct TxVerificationResultReceiver(crate::authority::service::RelayDrain);
+pub struct TxVerificationResultReceiver(crate::authority::pool::RelayDrain);
 
 impl TxVerificationResultReceiver {
-    pub(crate) fn from_authority(receiver: crate::authority::service::RelayDrain) -> Self {
+    pub(crate) fn from_authority(receiver: crate::authority::pool::RelayDrain) -> Self {
         Self(receiver)
     }
 

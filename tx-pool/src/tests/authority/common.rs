@@ -8,8 +8,8 @@ use super::super::{
     membership::{self, Admission},
     model::{Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status},
     notice::{Batch, Class, Endpoints},
+    pool::{BackgroundHandles, Pool},
     relay::{RelayDrain, RelayReceiver, RelaySink},
-    service::{BackgroundHandles, Pool},
     state::OwnerEdit,
     store::{Store, VerifyObserverHook},
 };
@@ -449,7 +449,7 @@ pub(in crate::authority) fn verification_fixture_spec(
         size,
         spec.timestamp,
     );
-    super::super::service::internal::verified_fixture(
+    super::super::pool::internal::verified_fixture(
         store.snapshot().0,
         &projection,
         Arc::clone(&candidate.transaction),

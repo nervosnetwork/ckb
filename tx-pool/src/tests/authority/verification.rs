@@ -1,9 +1,9 @@
 use super::*;
 use crate::authority::{
     model::{OutPointKey, Phase, RemoteOrigin, Source},
-    service::ComputePermit,
     tests::common::*,
 };
+use crate::compute::ComputePermit;
 use crate::verification::tests::{test_compute_pool, verify_rtx};
 
 fn resolve(store: &Store, entry: &Entry, config: &TxPoolConfig) -> Result<Resolution, Error> {

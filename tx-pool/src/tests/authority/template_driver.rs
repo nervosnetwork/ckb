@@ -3,9 +3,9 @@ use crate::authority::chain::ClearScope;
 use crate::authority::{
     chain, jobs, membership,
     model::{FullReason, Phase, Resolved, Source, Status},
-    service::ComputePermit,
     tests::common::*,
 };
+use crate::compute::ComputePermit;
 use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_types::packed::Byte32;
 use ckb_verification::cache::init_cache;

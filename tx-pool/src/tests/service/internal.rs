@@ -9,10 +9,7 @@ use std::sync::atomic::Ordering;
 use crate::{
     PlugTarget,
     component::entry::TxEntry,
-    service::{
-        AdmissionLane, TxPoolController,
-        controller::{reject_callback_mutation, upgrade_pool},
-    },
+    service::{AdmissionLane, TxPoolController, controller::reject_callback_mutation},
 };
 #[cfg(feature = "internal")]
 use ckb_error::AnyError;
@@ -55,15 +52,15 @@ impl TxPoolController {
     /// Install or clear a verification observer hook for cross-crate ordering tests.
     pub fn set_verify_observer(
         &self,
-        hook: Option<crate::authority::service::VerifyObserverHook>,
+        hook: Option<crate::authority::pool::VerifyObserverHook>,
     ) -> Result<(), AnyError> {
-        let pool = upgrade_pool(&self.pool)?;
+        let pool = self.direct.upgrade()?;
         pool.set_verify_observer(hook);
         Ok(())
     }
 
     /// Observe current in-flight ordinary requests admitted through `RequestGate`.
     pub fn inflight_requests(&self) -> usize {
-        self.gate.inflight()
+        self.direct.gate.inflight()
     }
 }

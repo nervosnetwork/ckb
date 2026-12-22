@@ -1,7 +1,7 @@
 //! Owns interruptible VM work and charges execution-thread CPU time.
 
 use super::cpu_clock::CpuTime;
-use crate::authority::service::{ComputePool, PermitLease};
+use crate::compute::{ComputePool, PermitLease};
 use ckb_script::{
     ChunkCommand, RunMode, Scheduler, SchedulerRunner, VM_INTERRUPTED_MESSAGE,
     types::{DebugPrinter, Machine, TerminatedResult},

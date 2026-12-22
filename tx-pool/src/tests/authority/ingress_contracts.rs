@@ -5,11 +5,11 @@ use super::{
         model::{Error, FullReason, Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
         notice::{Class, Effect},
         queue::{WorkSelection, WorkStage},
-        service::ComputePermit,
         store::Store,
     },
     common::*,
 };
+use crate::compute::ComputePermit;
 use crate::error::Reject;
 use crate::service::TxVerificationResult;
 use ckb_types::{packed::OutPoint, prelude::*};

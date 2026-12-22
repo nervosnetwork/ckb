@@ -125,6 +125,16 @@ impl From<Reject> for Error {
         Self::Rejected(value)
     }
 }
+impl From<crate::compute::ComputeError> for Error {
+    fn from(value: crate::compute::ComputeError) -> Self {
+        match value {
+            crate::compute::ComputeError::Closed => Self::Closed,
+            crate::compute::ComputeError::WorkerSpawnFailed => {
+                Self::Full("compute worker unavailable".into())
+            }
+        }
+    }
+}
 
 /// Network provenance remains the same fact when a remote transaction becomes
 /// a proposal and, if its proposal window expires, remote work again.

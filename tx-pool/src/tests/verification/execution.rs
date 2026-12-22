@@ -1,5 +1,5 @@
 use super::*;
-use crate::authority::service::{ComputePermit, PermitLease};
+use crate::compute::{ComputePermit, PermitLease};
 use crate::verification::tests::test_compute_pool;
 use ckb_snapshot::Snapshot;
 use ckb_store::data_loader_wrapper::DataLoaderWrapper;

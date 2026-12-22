@@ -251,7 +251,7 @@ impl Pool {
                     .await
                 {
                     Ok(batch) => {
-                        self.published(batch).await?;
+                        self.await_publication(batch).await?;
                         break;
                     }
                     Err(Error::Stale) => continue,

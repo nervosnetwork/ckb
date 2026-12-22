@@ -187,6 +187,7 @@ impl Pool {
             .compute
             .run_permitted(operation)
             .await
+            .map_err(Error::from)
             .and_then(|outcome| outcome);
         match outcome {
             Ok(value) => Ok(Some((value, cpu))),
@@ -227,7 +228,7 @@ impl Pool {
             match membership::PreparedAdmissionInput::new(&job.entry, verified, &self.config) {
                 Ok(mut prepared) => {
                     self.commit_attempt(|| {
-                        self.open()?;
+                        self.ensure_open()?;
                         prepared.commit(&self.store, Some(Arc::clone(&job.entry)))
                     })
                     .await

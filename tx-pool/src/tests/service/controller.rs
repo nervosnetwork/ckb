@@ -1,6 +1,7 @@
 use super::*;
-use crate::authority::service::{Error, Pool, VerificationControl};
+use crate::authority::pool::{Error, Pool};
 use crate::authority::tests::common::wait_until;
+use crate::compute::VerificationControl;
 use crate::service::{ChainControl, ORDINARY_REQUEST_CAPACITY, RemoteTxBatchOutcome, RequestGate};
 use crate::test_support::genesis_snapshot;
 use ckb_app_config::TxPoolConfig;
@@ -26,7 +27,7 @@ use tokio::sync::RwLock;
 mod lifecycle;
 
 fn build_controller(
-    pool: Weak<Pool>,
+    pool: std::sync::Weak<Pool>,
     verification_command: VerificationControl,
     handle: ckb_async_runtime::Handle,
     ordinary_capacity: usize,
@@ -39,15 +40,17 @@ fn build_controller(
     }
     let (chain_control_sender, chain_control_receiver) = mpsc::channel(1);
     let controller = TxPoolController {
-        pool,
-        gate,
+        direct: DirectContext {
+            pool,
+            gate,
+            signal: tokio_util::sync::CancellationToken::new(),
+        },
         chain_control_sender,
         verification_command,
         handle,
         administration_gate: AdministrationGate::new(),
         chain_reorg_payload_limit: ChainReorgPayloadLimit::for_test(usize::MAX),
         candidate_uncle_payload_limit: usize::MAX,
-        signal: CancellationToken::new(),
     };
     (controller, chain_control_receiver)
 }
@@ -59,8 +62,8 @@ fn test_controller(
     TxPoolController,
     Arc<Pool>,
     mpsc::Receiver<ChainControl>,
-    crate::authority::service::RelaySink,
-    crate::authority::service::RelayDrain,
+    crate::authority::pool::RelaySink,
+    crate::authority::pool::RelayDrain,
 ) {
     let handle = new_background_runtime();
     let (pool, sink, drain) = Pool::new(
@@ -93,9 +96,10 @@ fn detached_controller(
     read_capacity: usize,
     open: bool,
 ) -> (TxPoolController, mpsc::Receiver<ChainControl>) {
-    let (verification_command, _bg, _local) = VerificationControl::channel(ChunkCommand::Resume);
+    let (verification_command, _bg, _local) =
+        VerificationControl::channel(ChunkCommand::Resume, Arc::from([]));
     build_controller(
-        Weak::new(),
+        std::sync::Weak::new(),
         verification_command,
         new_background_runtime(),
         ordinary_capacity,
@@ -142,16 +146,16 @@ async fn local_submission_preserves_error_layers_and_survives_caller_drop() {
     let mut dropped_request = Box::pin(controller.submit_local_tx_async(tx.clone()));
     assert!(dropped_request.as_mut().now_or_never().is_none());
     assert_eq!(
-        controller.gate.ordinary_available(),
+        controller.direct.gate.ordinary_available(),
         ORDINARY_REQUEST_CAPACITY - 1
     );
     drop(dropped_request);
     assert_eq!(
-        controller.gate.ordinary_available(),
+        controller.direct.gate.ordinary_available(),
         ORDINARY_REQUEST_CAPACITY - 1
     );
     controller.continue_chunk_process().unwrap();
-    wait_until(|| controller.gate.ordinary_available() == ORDINARY_REQUEST_CAPACITY).await;
+    wait_until(|| controller.direct.gate.ordinary_available() == ORDINARY_REQUEST_CAPACITY).await;
 
     controller.stop();
     tokio::time::timeout(Duration::from_secs(10), generation)
@@ -169,10 +173,10 @@ fn controller_gates_refuse_full_closed_and_reentrant_calls_without_lane_leakage(
     for closed in [false, true] {
         let (controller, _chain) = detached_controller(1, 1, true);
         let _held = if closed {
-            controller.gate.close();
+            controller.direct.gate.close();
             None
         } else {
-            Some(controller.gate.try_reserve_ordinary().unwrap())
+            Some(controller.direct.gate.try_reserve_ordinary().unwrap())
         };
         let expected = if closed {
             "channel closed"
@@ -228,11 +232,11 @@ fn controller_gates_refuse_full_closed_and_reentrant_calls_without_lane_leakage(
     for closed in [false, true] {
         let (controller, _chain) = detached_controller(2, 1, true);
         let (_held, expected) = if closed {
-            controller.gate.close();
+            controller.direct.gate.close();
             (None, "channel closed")
         } else {
             (
-                Some(controller.gate.try_reserve_read().unwrap()),
+                Some(controller.direct.gate.try_reserve_read().unwrap()),
                 "no available capacity",
             )
         };
@@ -240,7 +244,7 @@ fn controller_gates_refuse_full_closed_and_reentrant_calls_without_lane_leakage(
         assert_fast_error(controller.fetch_txs(HashSet::new()), expected);
         assert_fast_error(controller.fetch_txs_with_cycles(HashSet::new()), expected);
         if !closed {
-            assert_eq!(controller.gate.ordinary_available(), 2);
+            assert_eq!(controller.direct.gate.ordinary_available(), 2);
         }
     }
 }
@@ -249,7 +253,7 @@ fn controller_gates_refuse_full_closed_and_reentrant_calls_without_lane_leakage(
 async fn operational_closed_and_competing_failures_stay_nonfatal_while_fault_escalates() {
     let (controller, pool, _chain, _sink, _drain) = test_controller(4, 4);
     let competing = controller
-        .direct_guard()
+        .direct
         .settle_error::<(), crate::service::LocalRemovalCompetingProgress>(
             &pool,
             Err(crate::service::LocalRemovalCompetingProgress),
@@ -286,7 +290,7 @@ async fn operational_closed_and_competing_failures_stay_nonfatal_while_fault_esc
 
     let (controller, pool, _chain, _sink, _drain) = test_controller(4, 4);
     let err = controller
-        .direct_guard()
+        .direct
         .settle_error::<(), Error>(&pool, Err(Error::Fault("fixture integrity")))
         .unwrap_err();
     assert!(matches!(
@@ -294,15 +298,15 @@ async fn operational_closed_and_competing_failures_stay_nonfatal_while_fault_esc
         Some(Error::Fault("fixture integrity"))
     ));
     assert!(pool.is_faulted());
-    assert!(controller.gate.is_closed());
-    assert!(controller.signal.is_cancelled());
+    assert!(controller.direct.gate.is_closed());
+    assert!(controller.direct.signal.is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asynchronous_queries_and_callback_reads_use_reserved_lane_when_ordinary_is_full() {
     let (controller, _pool, _chain, _sink, _drain) = test_controller(1, 2);
-    let _full_ordinary = controller.gate.try_reserve_ordinary().unwrap();
-    assert_eq!(controller.gate.ordinary_available(), 0);
+    let _full_ordinary = controller.direct.gate.try_reserve_ordinary().unwrap();
+    assert_eq!(controller.direct.gate.ordinary_available(), 0);
 
     let tx = TransactionBuilder::default().version(7_003u32).build();
     let proposal = tx.proposal_short_id();
@@ -393,11 +397,11 @@ fn candidate_uncle_is_bounded_and_compacted_before_admission() {
 
     let error = controller.notify_new_uncle(uncle.clone()).unwrap_err();
     assert!(error.to_string().contains("TooLarge"));
-    assert_eq!(controller.gate.ordinary_available(), 2);
+    assert_eq!(controller.direct.gate.ordinary_available(), 2);
 
     controller.candidate_uncle_payload_limit = retained_bytes;
     controller.notify_new_uncle(uncle).unwrap();
-    assert_eq!(controller.gate.ordinary_available(), 2);
+    assert_eq!(controller.direct.gate.ordinary_available(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -542,10 +546,10 @@ async fn ordered_chain_and_administration_lanes_serialize_and_release_cleanly() 
 async fn remote_batch_admission_uses_one_gate_slot_and_reports_exact_prefix() {
     // 1. Empty batch completes even when full or closed.
     let (detached, _chain) = detached_controller(1, 1, true);
-    let _full = detached.gate.try_reserve_ordinary().unwrap();
+    let _full = detached.direct.gate.try_reserve_ordinary().unwrap();
     for closed in [false, true] {
         if closed {
-            detached.gate.close();
+            detached.direct.gate.close();
         }
         let outcome = detached
             .submit_remote_txs(Vec::new(), ckb_network::PeerIndex::from(1))
@@ -570,7 +574,7 @@ async fn remote_batch_admission_uses_one_gate_slot_and_reports_exact_prefix() {
     // 3. A batch larger than ORDINARY_REQUEST_CAPACITY uses 1 gate slot and survives caller drop.
     const BATCH_LEN: usize = ORDINARY_REQUEST_CAPACITY + 1;
     let (mut controller, pool, _chain, _sink, _drain) = test_controller(1, 1);
-    controller.gate = RequestGate::new(1, 1);
+    controller.direct.gate = RequestGate::new(1, 1);
     let submissions: Vec<_> = (0..BATCH_LEN)
         .map(|i| {
             (
@@ -592,18 +596,18 @@ async fn remote_batch_admission_uses_one_gate_slot_and_reports_exact_prefix() {
     let future = controller
         .submit_remote_txs(submissions, ckb_network::PeerIndex::from(1))
         .unwrap();
-    assert_eq!(controller.gate.ordinary_available(), 0);
+    assert_eq!(controller.direct.gate.ordinary_available(), 0);
     drop(future);
-    assert_eq!(controller.gate.ordinary_available(), 0);
-    controller.gate.open();
-    wait_until(|| controller.gate.ordinary_available() == 1).await;
+    assert_eq!(controller.direct.gate.ordinary_available(), 0);
+    controller.direct.gate.open();
+    wait_until(|| controller.direct.gate.ordinary_available() == 1).await;
     assert_eq!(pool.owner_hashes(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_start_worker_spawn_failure_returns_reject_full_on_fast_path() {
     let (controller, pool, _chain, _sink, _drain) = test_controller(2, 2);
-    controller.gate.open();
+    controller.direct.gate.open();
     pool.set_compute_spawn_hook(Some(Arc::new(|_| {
         Some(Err(std::io::Error::other("simulated spawn failure")))
     })));
@@ -651,7 +655,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
             tokio::spawn(async move { c.submit_local_tx_async(tx).await })
         })
         .collect();
-    wait_until(|| harness.controller.gate.inflight() == paused_tasks.len()).await;
+    wait_until(|| harness.controller.direct.gate.inflight() == paused_tasks.len()).await;
     assert_eq!(harness.pool.active_total_for_test(), 0);
     assert_eq!(harness.pool.live_resolved_for_test(), 0);
     harness.controller.continue_chunk_process().unwrap();
@@ -660,7 +664,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
     }
     assert_eq!(harness.pool.active_total_for_test(), 0);
     assert_eq!(harness.pool.live_resolved_for_test(), 0);
-    assert_eq!(harness.controller.gate.inflight(), 0);
+    assert_eq!(harness.controller.direct.gate.inflight(), 0);
 
     // Proof-cache write-locked: submitting `limit + 4` requests forces fast-path
     // `NeedsAsyncVerify -> FallbackAsync`. Old handoff retained `limit + 4`
@@ -676,7 +680,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
         })
         .collect();
     wait_until(|| {
-        harness.controller.gate.inflight() == contended_tasks.len()
+        harness.controller.direct.gate.inflight() == contended_tasks.len()
             && harness.pool.active_total_for_test() > 0
     })
     .await;
@@ -691,7 +695,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
     }
     assert_eq!(harness.pool.active_total_for_test(), 0);
     assert_eq!(harness.pool.live_resolved_for_test(), 0);
-    assert_eq!(harness.controller.gate.inflight(), 0);
+    assert_eq!(harness.controller.direct.gate.inflight(), 0);
     assert_eq!(
         harness.controller.get_tx_pool_info().unwrap().pending_size,
         3 + burst
@@ -707,7 +711,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
         let c = harness.controller.clone();
         tokio::spawn(async move { c.submit_local_tx_async(shutdown_tx).await })
     };
-    wait_until(|| harness.controller.gate.inflight() == 1).await;
+    wait_until(|| harness.controller.direct.gate.inflight() == 1).await;
     harness.controller.stop();
     drop(cache_guard);
     let outcome = within(shutdown_task).await.unwrap();
@@ -715,7 +719,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
     within(harness.generation).await.unwrap();
     assert_eq!(harness.pool.active_total_for_test(), 0);
     assert_eq!(harness.pool.live_resolved_for_test(), 0);
-    assert_eq!(harness.controller.gate.inflight(), 0);
+    assert_eq!(harness.controller.direct.gate.inflight(), 0);
 
     // 2. Real NoticeOutbox exhaustion (`Class::Trusted` quota fully reserved)
     //    deterministically hits `Error::Full(FullReason::NoticeOutbox)` ->
@@ -741,10 +745,12 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
             tokio::spawn(async move { c.submit_local_tx_async(tx).await })
         })
         .collect();
+    // All `limit` active/direct slots saturate in `commit_attempt` behind the
+    // full outbox while the remaining `burst - limit` requests wait without
+    // retaining unbudgeted `Resolved` payloads.
     wait_until(|| {
-        harness.controller.gate.inflight() == outbox_tasks.len()
-            && harness.pool.arrival_counter_for_test() >= u64::try_from(burst).unwrap()
-            && harness.pool.active_total_for_test() > 0
+        harness.controller.direct.gate.inflight() == outbox_tasks.len()
+            && harness.pool.active_total_for_test() == limit
     })
     .await;
     assert_eq!(notified.load(Ordering::SeqCst), 0);
@@ -760,7 +766,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
     assert_eq!(notified.load(Ordering::SeqCst), burst);
     assert_eq!(harness.pool.active_total_for_test(), 0);
     assert_eq!(harness.pool.live_resolved_for_test(), 0);
-    assert_eq!(harness.controller.gate.inflight(), 0);
+    assert_eq!(harness.controller.direct.gate.inflight(), 0);
     harness.stop().await;
 }
 

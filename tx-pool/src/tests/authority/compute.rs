@@ -3,12 +3,36 @@ use std::sync::mpsc;
 use tokio::sync::Semaphore;
 
 impl ComputePool {
-    pub(in crate::authority) fn capacity_epoch(&self) -> u64 {
+    pub(crate) fn capacity_epoch(&self) -> u64 {
         self.shared.capacity_epoch.load(Ordering::SeqCst)
     }
 
-    pub(in crate::authority::service) fn set_spawn_hook(&self, hook: Option<SpawnHook>) {
+    pub(crate) fn set_spawn_hook(&self, hook: Option<SpawnHook>) {
         *self.spawn_hook.lock() = hook;
+    }
+}
+
+impl VerificationControl {
+    pub(crate) fn suspend(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
+        self.set_paused(PauseScope::External, true)
+    }
+
+    pub(crate) fn resume(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
+        self.set_paused(PauseScope::External, false)
+    }
+}
+
+impl ComputePermit {
+    pub(crate) fn run<T>(&self, operation: impl FnOnce() -> T) -> T {
+        crate::util::block_offload(operation)
+    }
+
+    /// Canonical-verifier unit fixtures have no Pool, but still own CPU capacity.
+    pub(crate) fn for_test() -> Self {
+        Self::new(
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            ComputePool::new(1).signal(),
+        )
     }
 }
 
@@ -203,7 +227,7 @@ fn cold_start_failure_preserves_caller_identity_permits_and_recovers_on_both_que
         assert!(!fut_b.is_finished());
 
         release_tx.send(()).unwrap();
-        assert!(matches!(fut_a.await.unwrap(), Err(Error::Full(_))));
+        assert_eq!(fut_a.await.unwrap(), Err(ComputeError::WorkerSpawnFailed));
         assert_eq!(fut_b.await.unwrap().unwrap(), 2);
         let mut dropped = [
             dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -238,7 +262,7 @@ fn cold_start_failure_preserves_caller_identity_permits_and_recovers_on_both_que
                 let _p = p;
                 ran_c.fetch_add(1, Ordering::SeqCst);
             }));
-            assert!(matches!(res, Err(Error::Full(_))));
+            assert_eq!(res, Err(ComputeError::WorkerSpawnFailed));
         } else {
             let mut p = Some(p);
             let err = pool

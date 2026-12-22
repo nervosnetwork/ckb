@@ -1,8 +1,14 @@
-//! Runtime resources, shared commit helpers and generation coordination.
-//! Worker execution, submission, read queries, and persistence share this single `Pool`.
+//! Internal runtime coordinator for one tx-pool generation.
+//!
+//! `Pool` assembles the authoritative [`Store`], off-lock verification cache,
+//! [`ComputePool`], [`VerificationControl`], optional template [`Driver`], and
+//! background worker tasks (`Resolve`, `Verify`, `maintain`, `chain_loop`,
+//! dedicated `Outbox` publisher). Request admission, worker execution, read
+//! queries, and persistence are implemented in sibling submodules.
 
 pub(crate) use super::model::Error;
 pub(crate) use super::notice::{Batch, Endpoints};
+pub(crate) use super::query::AcceptedTransactionsWithCycles;
 pub(crate) use super::relay::{RelayDrain, RelaySink};
 #[cfg(feature = "internal")]
 pub use super::store::VerifyObserverHook;
@@ -22,8 +28,13 @@ use super::{
 };
 use crate::{
     block_assembler::{BlockAssembler, BoundedCandidateUncle},
+    callback::Callbacks,
     component::recent_reject::RecentReject,
+    compute::{
+        ComputePermit, ComputePool, LocalTask, PermitLease, PushErrorKind, VerificationControl,
+    },
     error::Reject,
+    network::TxPoolNetworkHandle,
     service::{BoundedTransaction, ChainControl, ChainReorgArgs, LocalRemovalCompetingProgress},
     util::block_offload,
     verification::non_contextual_verify,
@@ -38,12 +49,9 @@ use ckb_types::{
     core::{Cycle, TransactionView, error::OutPointError, tx_pool::EntryCompleted},
     packed::Byte32,
 };
-use ckb_util::parking_lot::Mutex;
 use ckb_verification::cache::TxVerificationCache;
-pub(crate) use compute::CapacitySignal;
-pub(crate) use compute::{ComputePool, LocalStep, LocalTask, PushErrorKind, current_worker_pause};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 pub(crate) use submission::LocalFastOutcome;
@@ -53,7 +61,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-mod compute;
 mod execution;
 mod persistence;
 mod reads;
@@ -77,221 +84,6 @@ const MILLIS_PER_HOUR: u64 = 3_600_000;
 /// Maximum expired entries retired per one-second maintenance tick.
 const EXPIRY_PAGE_SIZE: usize = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PauseScope {
-    External,
-    Background,
-    BlockScripts,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PauseFlags {
-    external: bool,
-    block_background: bool,
-    block_script: bool,
-    stopped: bool,
-}
-
-impl PauseFlags {
-    fn command(self, paused: bool) -> ChunkCommand {
-        if self.stopped {
-            ChunkCommand::Stop
-        } else if paused {
-            ChunkCommand::Suspend
-        } else {
-            ChunkCommand::Resume
-        }
-    }
-
-    fn background(self) -> ChunkCommand {
-        self.command(self.external || self.block_background || self.block_script)
-    }
-
-    fn local(self) -> ChunkCommand {
-        self.command(self.external || self.block_script)
-    }
-}
-
-struct VerificationControlInner {
-    flags: Mutex<PauseFlags>,
-    background: watch::Sender<ChunkCommand>,
-    local: watch::Sender<ChunkCommand>,
-    local_pauses: OnceLock<Arc<[ckb_vm::machine::Pause]>>,
-}
-
-/// Scoped pause control separating background queue workers from local RPC
-/// submission (`External` and `BlockScripts` pause both; `Background` pauses
-/// only queue workers; `stop()` is terminal).
-#[derive(Clone)]
-pub(crate) struct VerificationControl(Arc<VerificationControlInner>);
-
-impl VerificationControl {
-    pub(crate) fn channel(
-        command: ChunkCommand,
-    ) -> (
-        Self,
-        watch::Receiver<ChunkCommand>,
-        watch::Receiver<ChunkCommand>,
-    ) {
-        let initial = PauseFlags {
-            external: matches!(command, ChunkCommand::Suspend),
-            stopped: matches!(command, ChunkCommand::Stop),
-            ..PauseFlags::default()
-        };
-        let (background, bg_rx) = watch::channel(initial.background());
-        let (local, local_rx) = watch::channel(initial.local());
-        (
-            Self(Arc::new(VerificationControlInner {
-                flags: Mutex::new(initial),
-                background,
-                local,
-                local_pauses: OnceLock::new(),
-            })),
-            bg_rx,
-            local_rx,
-        )
-    }
-
-    fn attach_local_pauses(&self, pauses: Arc<[ckb_vm::machine::Pause]>) {
-        let _ = self.0.local_pauses.set(pauses);
-        if *self.0.local.borrow() != ChunkCommand::Resume {
-            self.interrupt_local_pauses();
-        }
-    }
-
-    fn interrupt_local_pauses(&self) {
-        if let Some(pauses) = self.0.local_pauses.get() {
-            for pause in pauses.iter() {
-                pause.interrupt();
-            }
-        }
-    }
-
-    pub(crate) fn set_paused(
-        &self,
-        scope: PauseScope,
-        paused: bool,
-    ) -> Result<(), watch::error::SendError<ChunkCommand>> {
-        let mut flags = self.0.flags.lock();
-        if flags.stopped || self.0.background.is_closed() {
-            return Err(watch::error::SendError(if paused {
-                ChunkCommand::Suspend
-            } else {
-                ChunkCommand::Resume
-            }));
-        }
-        match scope {
-            PauseScope::External => flags.external = paused,
-            PauseScope::Background => flags.block_background = paused,
-            PauseScope::BlockScripts => flags.block_script = paused,
-        }
-        let local_next = flags.local();
-        for (sender, next) in [
-            (&self.0.background, flags.background()),
-            (&self.0.local, local_next.clone()),
-        ] {
-            sender.send_if_modified(|current| {
-                let changed = *current != next;
-                *current = next;
-                changed
-            });
-        }
-        // Interrupt synchronous local compute workers AFTER publishing `local`
-        // so every worker's Dekker check (`pause.free()` then `local.borrow()`)
-        // is guaranteed to observe either the interrupt or the non-Resume state.
-        if local_next != ChunkCommand::Resume {
-            self.interrupt_local_pauses();
-        }
-        Ok(())
-    }
-
-    fn stop(&self) {
-        let mut flags = self.0.flags.lock();
-        flags.stopped = true;
-        self.0.background.send_replace(ChunkCommand::Stop);
-        self.0.local.send_replace(ChunkCommand::Stop);
-        self.interrupt_local_pauses();
-    }
-
-    #[cfg(feature = "internal")]
-    pub(crate) fn subscribe(&self) -> watch::Receiver<ChunkCommand> {
-        self.0.background.subscribe()
-    }
-
-    #[cfg(feature = "internal")]
-    pub(crate) fn subscribe_local(&self) -> watch::Receiver<ChunkCommand> {
-        self.0.local.subscribe()
-    }
-}
-
-/// Computation admitted through the pool's capacity and pause gate. The owned
-/// permit stays with the caller while synchronous or asynchronous work runs.
-pub(crate) struct ComputePermit {
-    permit: Option<OwnedSemaphorePermit>,
-    signal: compute::CapacitySignal,
-}
-
-impl ComputePermit {
-    pub(crate) fn new(permit: OwnedSemaphorePermit, signal: compute::CapacitySignal) -> Self {
-        Self {
-            permit: Some(permit),
-            signal,
-        }
-    }
-}
-
-impl Drop for ComputePermit {
-    fn drop(&mut self) {
-        // Release the semaphore permit before notifying capacity waiters so an
-        // awakened worker immediately observes the freed slot.
-        self.permit = None;
-        self.signal.notify();
-    }
-}
-
-/// Borrows a background worker's optional [`ComputePermit`] across `VmRunner`
-/// slices so `ChunkCommand::Suspend` releases `self.cpu` back to local RPCs
-/// and re-acquires it before resuming VM execution.
-pub(crate) struct PermitLease<'a> {
-    permit: &'a mut Option<ComputePermit>,
-    semaphore: &'a Arc<Semaphore>,
-    signal: compute::CapacitySignal,
-}
-
-impl<'a> PermitLease<'a> {
-    pub(crate) fn new(
-        permit: &'a mut Option<ComputePermit>,
-        semaphore: &'a Arc<Semaphore>,
-        signal: compute::CapacitySignal,
-    ) -> Self {
-        Self {
-            permit,
-            semaphore,
-            signal,
-        }
-    }
-
-    pub(crate) fn is_held(&self) -> bool {
-        self.permit.is_some()
-    }
-
-    pub(crate) fn release(&mut self) {
-        drop(self.permit.take());
-    }
-
-    pub(crate) async fn acquire(&mut self) -> Result<(), ()> {
-        if self.permit.is_some() {
-            return Ok(());
-        }
-        let permit = Arc::clone(self.semaphore)
-            .acquire_owned()
-            .await
-            .map_err(|_| ())?;
-        *self.permit = Some(ComputePermit::new(permit, self.signal.clone()));
-        Ok(())
-    }
-}
-
 pub(super) enum FastCapacityError {
     Contended,
     Suspended,
@@ -307,6 +99,7 @@ pub(crate) struct BackgroundHandles {
     pub(crate) publisher_exit: tokio::sync::oneshot::Receiver<()>,
 }
 
+/// Core runtime assembly for one tx-pool service generation.
 pub(crate) struct Pool {
     pub(crate) config: Arc<TxPoolConfig>,
     pub(super) store: Arc<Store>,
@@ -317,7 +110,7 @@ pub(crate) struct Pool {
     direct: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
     local_headroom_cpu: Option<Arc<Semaphore>>,
-    compute: compute::ComputePool,
+    compute: ComputePool,
     reads: Semaphore,
     /// Serializes cold full-pool ranking rebuilds so concurrent `get_tx_detail`
     /// callers share one rebuild per generation instead of capturing duplicate
@@ -333,13 +126,7 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    fn runtime_workers(handle: &Handle) -> Result<usize, Error> {
-        let runtime = handle.clone().into_inner();
-        if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-            return Err(Error::Full("multi-thread runtime required".into()));
-        }
-        Ok(runtime.metrics().num_workers().max(1))
-    }
+    // ── Assembly & Lifecycle ─────────────────────────────────────────────────
 
     pub(crate) fn new(
         config: TxPoolConfig,
@@ -366,8 +153,9 @@ impl Pool {
         let plan = store.budget.limits.concurrency;
         // Keep one FIFO waiter behind compute when active memory permits it.
         let direct_slots = plan.total_compute.saturating_add(1).min(plan.active_jobs);
+        let compute = ComputePool::new(plan.total_compute);
         let (verification, commands, local_commands) =
-            VerificationControl::channel(ChunkCommand::Resume);
+            VerificationControl::channel(ChunkCommand::Resume, compute.worker_pauses());
         let (relay, receiver) = production_authority_relay_mailbox(
             RELAY_MAILBOX_MAX_ITEMS,
             store.budget.limits.per_job.edges,
@@ -382,9 +170,7 @@ impl Pool {
                 config.max_ancestors_count,
             )
         });
-        let compute = compute::ComputePool::new(plan.total_compute);
-        verification.attach_local_pauses(compute.worker_pauses());
-        store.budget.attach_capacity_signal(compute.signal());
+        store.budget.attach_capacity_signal(compute.signal())?;
         Ok((
             Arc::new(Self {
                 config: Arc::new(config),
@@ -412,36 +198,25 @@ impl Pool {
         ))
     }
 
-    pub(crate) fn stop(&self) {
-        self.store.stop();
-        self.verification.stop();
-        self.stopped.cancel();
-        self.compute.notify_capacity();
+    pub(crate) fn recent_reject_db(&self) -> Option<Arc<RecentReject>> {
+        self.recent.clone()
     }
 
-    pub(crate) fn fault(&self) {
-        self.store.fault();
-        self.stop();
-    }
-
-    pub(crate) fn is_stopped(&self) -> bool {
-        self.store.is_stopped()
-    }
-
-    pub(crate) fn is_faulted(&self) -> bool {
-        self.store.is_faulted()
-    }
-
-    pub(crate) fn open(&self) -> Result<(), Error> {
-        self.store.check_open(false)
-    }
-
-    pub(crate) fn close_outbox(&self) {
-        self.store.outbox.close();
-    }
-
-    pub(crate) fn persistence_eligible(&self) -> bool {
-        !self.store.is_faulted() && self.store.outbox.drained()
+    /// Assemble the publisher endpoints from the pool's shared `recent_reject`
+    /// and `estimator` plus the startup-time network and callback handles.
+    pub(crate) fn build_endpoints(
+        &self,
+        network: TxPoolNetworkHandle,
+        relay: RelaySink,
+        callbacks: Arc<Callbacks>,
+    ) -> Endpoints {
+        Endpoints::new(
+            network,
+            relay,
+            callbacks,
+            self.recent.clone(),
+            self.estimator.clone(),
+        )
     }
 
     pub(crate) fn start_background(
@@ -479,6 +254,48 @@ impl Pool {
             publisher_exit,
         }
     }
+
+    pub(crate) fn stop(&self) {
+        self.store.stop();
+        self.verification.stop();
+        self.stopped.cancel();
+        self.compute.notify_capacity();
+    }
+
+    pub(crate) fn fault(&self) {
+        self.store.fault();
+        self.stop();
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.store.is_stopped()
+    }
+
+    pub(crate) fn is_faulted(&self) -> bool {
+        self.store.is_faulted()
+    }
+
+    pub(crate) fn ensure_open(&self) -> Result<(), Error> {
+        self.store.check_open(false)
+    }
+
+    pub(crate) fn close_outbox(&self) {
+        self.store.outbox.close();
+    }
+
+    pub(crate) fn persistence_eligible(&self) -> bool {
+        !self.store.is_faulted() && self.store.outbox.drained()
+    }
+
+    fn runtime_workers(handle: &Handle) -> Result<usize, Error> {
+        let runtime = handle.clone().into_inner();
+        if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return Err(Error::Full("multi-thread runtime required".into()));
+        }
+        Ok(runtime.metrics().num_workers().max(1))
+    }
+
+    // ── Capacity, Commit & Publication Helpers ───────────────────────────────
 
     pub(super) async fn race_stop<T>(
         &self,
@@ -535,7 +352,7 @@ impl Pool {
     }
 
     fn channel_ready(&self, channel: &watch::Receiver<ChunkCommand>) -> Result<(), Error> {
-        self.open()?;
+        self.ensure_open()?;
         match *channel.borrow() {
             ChunkCommand::Resume => Ok(()),
             ChunkCommand::Suspend => Err(Error::Full("verification is suspended".into())),
@@ -592,12 +409,12 @@ impl Pool {
     }
 
     async fn acquire_direct_slot(&self) -> Result<OwnedSemaphorePermit, Error> {
-        self.open()?;
+        self.ensure_open()?;
         let permit = self
             .race_stop(Arc::clone(&self.direct).acquire_owned())
             .await?
             .map_err(|_| Error::Closed)?;
-        self.open()?;
+        self.ensure_open()?;
         Ok(permit)
     }
 
@@ -605,7 +422,7 @@ impl Pool {
         loop {
             let changed = self.store.budget.active_changed.notified();
             tokio::pin!(changed);
-            self.open()?;
+            self.ensure_open()?;
             let cpu = self.compute_local().await?;
             match self.store.budget.active(Source::Local) {
                 Ok(memory) => return Ok((cpu, memory)),
@@ -652,12 +469,14 @@ impl Pool {
         batch.wait(&self.store.outbox).await
     }
 
-    async fn published(&self, batch: Option<Arc<Batch>>) -> Result<(), Error> {
+    async fn await_publication(&self, batch: Option<Arc<Batch>>) -> Result<(), Error> {
         if let Some(batch) = batch {
             self.wait_batch(batch).await?;
         }
         Ok(())
     }
+
+    // ── Ordered Chain Control & Maintenance Loops ────────────────────────────
 
     async fn reconcile(&self, command: &ChainReorgArgs) -> Result<(), Error> {
         let (batch, recovered) = self
@@ -692,14 +511,14 @@ impl Pool {
                 }
             }
         }
-        self.published(batch).await
+        self.await_publication(batch).await
     }
 
     async fn clear(&self, scope: chain::ClearScope) -> Result<(), Error> {
         let batch = self
             .commit_attempt(|| chain::commit_clear(&self.store, scope.clone()))
             .await?;
-        self.published(batch).await
+        self.await_publication(batch).await
     }
 
     async fn chain_loop(

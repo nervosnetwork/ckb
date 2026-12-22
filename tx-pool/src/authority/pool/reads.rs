@@ -22,7 +22,7 @@ impl Pool {
             .race_stop(self.reads.acquire())
             .await?
             .map_err(|_| Error::Closed)?;
-        self.open()?;
+        self.ensure_open()?;
         Ok(permit)
     }
 
@@ -33,7 +33,7 @@ impl Pool {
         slow: impl FnOnce() -> Fut,
     ) -> Result<T, Error> {
         if let Some(permit) = fast {
-            self.open()?;
+            self.ensure_open()?;
             Ok(permit)
         } else {
             block_on_offload(handle, slow())
@@ -51,7 +51,7 @@ impl Pool {
         &self,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
         let guard = self.race_stop(self.rank_rebuild.lock()).await?;
-        self.open()?;
+        self.ensure_open()?;
         Ok(guard)
     }
 
@@ -76,7 +76,7 @@ impl Pool {
     }
 
     pub(crate) fn pool_info_sync(&self) -> Result<ckb_types::core::tx_pool::TxPoolInfo, Error> {
-        self.open()?;
+        self.ensure_open()?;
         query::summary(&self.store, &self.config)
     }
 
@@ -113,7 +113,7 @@ impl Pool {
         handle: &Handle,
         hash: &Byte32,
     ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
-        self.open()?;
+        self.ensure_open()?;
         let limit = self.config.max_ancestors_count;
         if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
             return Ok(info);
@@ -130,7 +130,7 @@ impl Pool {
         point: &ckb_types::packed::OutPoint,
         with_data: bool,
     ) -> Result<ckb_types::core::cell::CellStatus, AnyError> {
-        self.open()?;
+        self.ensure_open()?;
         Ok(block_offload(|| {
             query::live_cell(&self.store, point, with_data)
         }))
@@ -140,7 +140,7 @@ impl Pool {
         &self,
         ids: Vec<ProposalShortId>,
     ) -> Result<Vec<ProposalShortId>, Error> {
-        self.open()?;
+        self.ensure_open()?;
         Ok(self.store.filter_fresh_proposals(ids))
     }
 
@@ -148,7 +148,7 @@ impl Pool {
         &self,
         ids: &[ProposalShortId],
     ) -> Result<std::collections::HashMap<ProposalShortId, TransactionView>, Error> {
-        self.open()?;
+        self.ensure_open()?;
         Ok(block_offload(|| {
             query::compact_transactions(&self.store, ids)
         }))
@@ -158,7 +158,7 @@ impl Pool {
         &self,
         ids: &[Byte32],
     ) -> Result<query::AcceptedTransactionsWithCycles, Error> {
-        self.open()?;
+        self.ensure_open()?;
         Ok(query::accepted_with_cycles(&self.store, ids))
     }
 
@@ -194,7 +194,7 @@ impl Pool {
         &self,
         hash: &Byte32,
     ) -> Result<(TxStatus, Option<Cycle>), AnyError> {
-        self.open()?;
+        self.ensure_open()?;
         if let Some(result) = query::transaction_status(&self.store, hash) {
             return Ok(result);
         }
@@ -209,7 +209,7 @@ impl Pool {
         &self,
         hash: &Byte32,
     ) -> Result<TransactionWithStatus, AnyError> {
-        self.open()?;
+        self.ensure_open()?;
         if let Some(result) = query::transaction(&self.store, hash, &self.config)? {
             return Ok(result);
         }

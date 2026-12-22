@@ -132,7 +132,7 @@ async fn aborting_the_builder_cancels_workers_and_releases_publication_endpoints
     assert!(within(generation).await.unwrap_err().is_cancelled());
     assert!(!controller.service_started() && pool.is_stopped() && pool.is_faulted());
     assert!(within(released).await.is_err());
-    wait_until(|| controller.gate.is_closed()).await;
+    wait_until(|| controller.direct.gate.is_closed()).await;
     assert!(!pool.config.persisted_data.with_extension("v2").exists());
 }
 
@@ -148,7 +148,7 @@ async fn stopping_joins_a_request_waiting_for_verification_resume() {
             .submit_local_tx_async(TransactionBuilder::default().build())
             .await
     });
-    wait_until(|| h.controller.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY).await;
+    wait_until(|| h.controller.direct.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY).await;
     let reader = h.controller.clone();
     blocking(move || reader.get_tx_pool_info().unwrap()).await;
     assert!(futures_util::poll!(&mut submission).is_pending());
@@ -156,7 +156,9 @@ async fn stopping_joins_a_request_waiting_for_verification_resume() {
     let (controller, pool) = (h.controller.clone(), Arc::clone(&h.pool));
     h.stop().await;
     assert!(within(submission).await.unwrap().is_err());
-    assert!(!pool.is_faulted() && !controller.service_started() && controller.gate.is_closed());
+    assert!(
+        !pool.is_faulted() && !controller.service_started() && controller.direct.gate.is_closed()
+    );
 }
 
 #[test]
@@ -180,7 +182,7 @@ fn runtime_drop_releases_idle_request_workers_under_default_and_single_blocking_
             });
             drop(runtime);
             assert!(retained.upgrade().is_none());
-            assert!(!controller.service_started() && controller.gate.is_closed());
+            assert!(!controller.service_started() && controller.direct.gate.is_closed());
             finished.send(()).unwrap();
         });
         completion.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -269,7 +271,7 @@ async fn chain_failure_during_builder_replay_releases_request_and_preserves_pers
     assert!(
         !controller.service_started()
             && !controller.accepts_chain_updates()
-            && controller.gate.is_closed()
+            && controller.direct.gate.is_closed()
     );
     assert!(retained.upgrade().is_none() && controller.continue_chunk_process().is_err());
     assert_eq!(std::fs::read(persisted).unwrap(), before);
@@ -306,7 +308,8 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
         let batch = make_batch(10_000, 40);
         let expected: BTreeSet<_> = batch.iter().map(|(tx, _)| tx.hash()).collect();
         let unpolled = h.controller.submit_remote_txs(batch, 1.into()).unwrap();
-        wait_until(|| h.controller.gate.ordinary_available() == ORDINARY_REQUEST_CAPACITY).await;
+        wait_until(|| h.controller.direct.gate.ordinary_available() == ORDINARY_REQUEST_CAPACITY)
+            .await;
         assert_eq!(h.pool.owner_hashes(), expected);
         let pool = Arc::clone(&h.pool);
         h.stop().await;
@@ -338,8 +341,8 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
         assert!(matches!(
             error
                 .as_ref()
-                .and_then(|err| err.downcast_ref::<crate::authority::service::Error>()),
-            Some(crate::authority::service::Error::Closed)
+                .and_then(|err| err.downcast_ref::<crate::authority::pool::Error>()),
+            Some(crate::authority::pool::Error::Closed)
         ));
         let stored = pool.owner_hashes();
         assert_eq!(stored, first_chunk);
@@ -420,7 +423,7 @@ async fn startup_replay_callback_reads_succeed_while_external_read_slots_are_sat
             tokio::task::spawn_blocking(move || c.get_tx_pool_info())
         })
         .collect();
-    wait_until(|| controller.gate.read_available() == 0).await;
+    wait_until(|| controller.direct.gate.read_available() == 0).await;
     assert!(
         controller
             .get_tx_pool_info()
@@ -499,8 +502,8 @@ async fn hot_block_template_respects_capacity_deadline_response_pause_and_callba
 
     // 1. Saturated ordinary lane rejects hot template; nested CallbackRead stays isolated even with both lanes full.
     let ordinary_permits: Vec<_> =
-        std::iter::from_fn(|| h.controller.gate.try_reserve_ordinary()).collect();
-    assert_eq!(h.controller.gate.ordinary_available(), 0);
+        std::iter::from_fn(|| h.controller.direct.gate.try_reserve_ordinary()).collect();
+    assert_eq!(h.controller.direct.gate.ordinary_available(), 0);
     assert!(
         h.controller
             .get_block_template(None, None, None)
@@ -509,7 +512,7 @@ async fn hot_block_template_respects_capacity_deadline_response_pause_and_callba
             .contains("no available capacity")
     );
     let read_permits: Vec<_> =
-        std::iter::from_fn(|| h.controller.gate.try_reserve_read()).collect();
+        std::iter::from_fn(|| h.controller.direct.gate.try_reserve_read()).collect();
     let cb_client = h.controller.clone();
     let cb_tpl = blocking(move || {
         crate::callback::with_callback_context(|| cb_client.get_block_template(None, None, None))
@@ -525,21 +528,21 @@ async fn hot_block_template_respects_capacity_deadline_response_pause_and_callba
     let hot_client = h.controller.clone();
     let hot_call =
         tokio::task::spawn_blocking(move || hot_client.get_block_template(None, None, None));
-    wait_until(|| h.controller.gate.inflight() != 0).await;
+    wait_until(|| h.controller.direct.gate.inflight() != 0).await;
     assert_eq!(
         (
-            h.controller.gate.inflight(),
-            h.controller.gate.ordinary_available()
+            h.controller.direct.gate.inflight(),
+            h.controller.direct.gate.ordinary_available()
         ),
         (1, ORDINARY_REQUEST_CAPACITY - 1)
     );
     drop(write_lock);
     within(hot_call).await.unwrap().unwrap().unwrap();
-    assert_eq!(h.controller.gate.inflight(), 0);
+    assert_eq!(h.controller.direct.gate.inflight(), 0);
 
     assert!(matches!(
         h.pool.current_block_template(tokio::time::Instant::now()),
-        Err(crate::authority::service::Error::Full(_))
+        Err(crate::authority::pool::Error::Full(_))
     ));
     let write_lock = h.pool.lock_state_write_for_test();
     let timed_client = h.controller.clone();
@@ -572,8 +575,8 @@ async fn hot_block_template_respects_capacity_deadline_response_pause_and_callba
     blocking(move || entered_rx.recv().unwrap()).await;
     assert_eq!(
         (
-            h.controller.gate.inflight(),
-            h.controller.gate.ordinary_available()
+            h.controller.direct.gate.inflight(),
+            h.controller.direct.gate.ordinary_available()
         ),
         (1, ORDINARY_REQUEST_CAPACITY - 1)
     );
@@ -585,14 +588,15 @@ async fn hot_block_template_respects_capacity_deadline_response_pause_and_callba
     );
     assert_eq!(
         (
-            h.controller.gate.inflight(),
-            h.controller.gate.ordinary_available()
+            h.controller.direct.gate.inflight(),
+            h.controller.direct.gate.ordinary_available()
         ),
         (1, ORDINARY_REQUEST_CAPACITY - 1)
     );
 
-    let ord: Vec<_> = std::iter::from_fn(|| h.controller.gate.try_reserve_ordinary()).collect();
-    let rd: Vec<_> = std::iter::from_fn(|| h.controller.gate.try_reserve_read()).collect();
+    let ord: Vec<_> =
+        std::iter::from_fn(|| h.controller.direct.gate.try_reserve_ordinary()).collect();
+    let rd: Vec<_> = std::iter::from_fn(|| h.controller.direct.gate.try_reserve_read()).collect();
     assert_eq!(ord.len(), ORDINARY_REQUEST_CAPACITY - 1);
     let cb_client = h.controller.clone();
     let cb_tpl = blocking(move || {
@@ -606,9 +610,9 @@ async fn hot_block_template_respects_capacity_deadline_response_pause_and_callba
 
     release_tx.send(()).unwrap();
     blocking(move || resumed_rx.recv().unwrap()).await;
-    wait_until(|| h.controller.gate.inflight() == 0).await;
+    wait_until(|| h.controller.direct.gate.inflight() == 0).await;
     assert_eq!(
-        h.controller.gate.ordinary_available(),
+        h.controller.direct.gate.ordinary_available(),
         ORDINARY_REQUEST_CAPACITY
     );
 
@@ -748,7 +752,7 @@ async fn adversarial_mixed_local_and_hostile_remote_flood_preserves_local_fairne
     assert!(!h.pool.is_faulted());
     let (controller, pool) = (h.controller.clone(), Arc::clone(&h.pool));
     h.stop().await;
-    assert_eq!(controller.gate.inflight(), 0);
+    assert_eq!(controller.direct.gate.inflight(), 0);
     assert!(!pool.is_faulted());
 }
 
@@ -796,7 +800,7 @@ async fn read_only_preview_completes_while_commit_is_in_flight() {
     h.pool.assert_state_invariants_for_test();
     let (controller, pool) = (h.controller.clone(), Arc::clone(&h.pool));
     h.stop().await;
-    assert_eq!(controller.gate.inflight(), 0);
+    assert_eq!(controller.direct.gate.inflight(), 0);
     assert!(!pool.is_faulted());
 }
 
@@ -982,7 +986,7 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
     h.pool.assert_state_invariants_for_test();
     let (controller, pool) = (h.controller.clone(), Arc::clone(&h.pool));
     h.stop().await;
-    assert_eq!(controller.gate.inflight(), 0);
+    assert_eq!(controller.direct.gate.inflight(), 0);
     assert!(!pool.is_faulted());
 }
 

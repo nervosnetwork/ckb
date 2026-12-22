@@ -1,36 +1,44 @@
-//! One single-writer transaction-pool authority and its bounded asynchronous service.
+//! Single-writer transaction-pool authority and its bounded asynchronous runtime.
 //!
 //! Expensive resolution, canonical VM verification, block-fact extraction,
-//! template packing and external publication all run off-lock. A single short
+//! template packing, and external publication all run off-lock. A single short
 //! in-memory write lock over `AuthorityState` validates off-lock premises,
 //! evaluates membership/replacement/eviction policy directly against live
 //! indexes, reserves bounded outbox notices, and commits all coupled mutations
 //! atomically. Outbox activation and displaced payload destruction strictly
 //! follow lock release.
 //!
-//! Start at [service] for request and worker coordination. Policy in [ingress],
-//! [membership], [eviction], [waiting] and [chain] mutates [state::AuthorityState]
-//! through [store::Store]; [notice] and [relay] deliver committed effects.
+//! Start at [pool] for generation assembly, request entry, and worker loops.
+//! Policy in [ingress], [membership], [eviction], [waiting], [chain], and
+//! [packing] operates on [state::AuthorityState] through [store::Store];
+//! [notice] and [relay] deliver committed effects.
 
-mod budget;
+// Runtime orchestration & mining driver
+mod jobs;
+pub(crate) mod pool;
+mod template;
+
+// Domain policies & read queries
 mod chain;
 mod eviction;
 mod ingress;
-mod jobs;
 mod membership;
-mod model;
-mod notice;
 mod packing;
-pub(crate) mod query;
-mod queue;
-mod ranks;
+mod query;
+mod waiting;
+
+// Authoritative state, atomic commit & ordered publication
+mod notice;
 mod relay;
-mod residency;
-pub(crate) mod service;
 mod state;
 mod store;
-mod template;
-mod waiting;
+
+// Core data model, budgets & derived indexes
+mod budget;
+mod model;
+mod queue;
+mod ranks;
+mod residency;
 
 pub(crate) use model::Entry;
 pub(crate) use template::TemplateSource;

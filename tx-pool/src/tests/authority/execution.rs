@@ -1,6 +1,7 @@
 use super::*;
 use crate::authority::chain::ClearScope;
 use crate::authority::model::hash_key;
+use crate::compute::PauseScope;
 use crate::persisted::PersistenceSnapshot;
 use crate::service::{TxPoolController, TxPoolServiceBuilder};
 use crate::{
@@ -17,28 +18,12 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
-impl VerificationControl {
-    pub(crate) fn suspend(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
-        self.set_paused(PauseScope::External, true)
-    }
-
-    pub(crate) fn resume(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
-        self.set_paused(PauseScope::External, false)
-    }
-}
-
-impl ComputePermit {
-    pub(in crate::authority) fn run<T>(&self, operation: impl FnOnce() -> T) -> T {
-        block_offload(operation)
-    }
-}
-
 impl Pool {
     pub(crate) fn set_before_commit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.store.before_commit.lock() = hook;
     }
 
-    pub(crate) fn set_compute_spawn_hook(&self, hook: Option<compute::SpawnHook>) {
+    pub(crate) fn set_compute_spawn_hook(&self, hook: Option<crate::compute::SpawnHook>) {
         self.compute.set_spawn_hook(hook);
     }
 
@@ -99,16 +84,6 @@ impl Pool {
 
 #[path = "stability.rs"]
 mod stability;
-
-impl ComputePermit {
-    /// Canonical-verifier unit fixtures have no Pool, but still own CPU capacity.
-    pub(in crate::authority) fn for_test() -> Self {
-        Self::new(
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            ComputePool::new(1).signal(),
-        )
-    }
-}
 
 fn service_builder(
     configuration: TxPoolConfig,
@@ -564,7 +539,7 @@ async fn suspended_transaction_handlers_leave_chain_completion_independent() {
     let generation = builder.start_with_handle(DummyTxPoolNetwork);
     wait_until(|| {
         controller.service_started()
-            || controller.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY - count
+            || controller.direct.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY - count
     })
     .await;
     assert_eq!(*pool.commands.borrow(), ChunkCommand::Suspend);
@@ -1011,7 +986,7 @@ fn check_callback_lifetime(abort_generation: bool) {
     });
     let controller = ctrl_rx.recv_timeout(timeout).unwrap();
     let deadline = Instant::now() + timeout;
-    while !controller.gate.is_closed() {
+    while !controller.direct.gate.is_closed() {
         assert!(Instant::now() < deadline, "shutdown closes request intake");
         std::thread::yield_now();
     }
@@ -1718,7 +1693,7 @@ async fn replay_query_unwind_is_counted_before_startup_and_faults_the_generation
     assert!(
         pool.is_stopped()
             && !controller.service_started()
-            && controller.gate.is_closed()
+            && controller.direct.gate.is_closed()
             && !pool.persistence_eligible()
     );
     assert_eq!(std::fs::read(path).unwrap(), persisted);
@@ -2399,15 +2374,15 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
     )
     .unwrap();
     let pool = builder.pool_for_test();
-    client.gate = RequestGate::new(2, 2);
+    client.direct.gate = RequestGate::new(2, 2);
     let request = || {
         let c = client.clone();
         tokio::task::spawn_blocking(move || c.get_block_template(None, None, None))
     };
 
-    let _held = client.gate.try_reserve_ordinary().unwrap();
+    let _held = client.direct.gate.try_reserve_ordinary().unwrap();
     let startup = request();
-    wait_until(|| client.gate.ordinary_available() == 0).await;
+    wait_until(|| client.direct.gate.ordinary_available() == 0).await;
     assert!(
         client
             .get_block_template(None, None, None)
@@ -2418,19 +2393,19 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
     let driver = Arc::clone(pool.template.as_ref().unwrap()).run();
     tokio::pin!(driver);
     assert!(futures_util::poll!(driver.as_mut()).is_pending());
-    client.gate.open();
+    client.direct.gate.open();
     let first = within(startup).await.unwrap().unwrap().unwrap().work_id;
     drop(_held);
-    assert_eq!(client.gate.ordinary_available(), 2);
+    assert_eq!(client.direct.gate.ordinary_available(), 2);
 
     // Hot hit obeys ordinary capacity while staying independent of external read permits.
     let (_o1, o2) = (
-        client.gate.try_reserve_ordinary().unwrap(),
-        client.gate.try_reserve_ordinary().unwrap(),
+        client.direct.gate.try_reserve_ordinary().unwrap(),
+        client.direct.gate.try_reserve_ordinary().unwrap(),
     );
     let (_r1, _r2) = (
-        client.gate.try_reserve_read().unwrap(),
-        client.gate.try_reserve_read().unwrap(),
+        client.direct.gate.try_reserve_read().unwrap(),
+        client.direct.gate.try_reserve_read().unwrap(),
     );
     assert!(
         within(request())
@@ -2445,7 +2420,7 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
         within(request()).await.unwrap().unwrap().unwrap().work_id,
         first
     );
-    assert_eq!(client.gate.ordinary_available(), 1);
+    assert_eq!(client.direct.gate.ordinary_available(), 1);
     pool.stop();
     within(driver).await.unwrap();
 }
@@ -3209,7 +3184,7 @@ async fn background_rejection_releases_work_before_a_blocked_callback_and_preser
             assert!(
                 res.unwrap_err().is_cancelled()
                     && pool.is_faulted()
-                    && matches!(pool.open(), Err(Error::Fault(_)))
+                    && matches!(pool.ensure_open(), Err(Error::Fault(_)))
             );
             pool.close_outbox();
             assert!(!pool.persistence_eligible());
@@ -3884,8 +3859,8 @@ async fn sync_local_vm_interrupts_on_block_scripts_pause() {
     use ckb_verification::TxVerifyEnv;
 
     let compute = ComputePool::new(2);
-    let (verification, _bg_rx, local_rx) = VerificationControl::channel(ChunkCommand::Resume);
-    verification.attach_local_pauses(compute.worker_pauses());
+    let (verification, _bg_rx, local_rx) =
+        VerificationControl::channel(ChunkCommand::Resume, compute.worker_pauses());
     let snap = crate::verification::tests::snapshot(Arc::new(
         ConsensusBuilder::default()
             .hardfork_switch(HardForks::new_dev())

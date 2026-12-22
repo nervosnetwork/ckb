@@ -1,9 +1,9 @@
 //! Active off-lock job slot reservations (`ActiveBudget` and `ActivePermit`).
 
 use super::Limits;
-use crate::authority::{
-    model::{Error, FullReason, Source},
-    service::CapacitySignal,
+use crate::{
+    authority::model::{Error, FullReason, Source},
+    compute::CapacitySignal,
 };
 use ckb_network::PeerIndex;
 use ckb_util::parking_lot::Mutex;
@@ -111,8 +111,13 @@ impl ActiveBudget {
         })
     }
 
-    pub(in crate::authority) fn attach_capacity_signal(&self, signal: CapacitySignal) {
-        let _ = self.capacity_signal.set(signal);
+    pub(in crate::authority) fn attach_capacity_signal(
+        &self,
+        signal: CapacitySignal,
+    ) -> Result<(), Error> {
+        self.capacity_signal
+            .set(signal)
+            .map_err(|_| Error::Fault("capacity signal already attached"))
     }
 
     pub(in crate::authority) fn faulted(&self) -> bool {

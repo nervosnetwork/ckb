@@ -164,7 +164,7 @@ pub(super) struct MaterializationLimits {
 }
 
 /// Shared concurrency derivation for both active-job memory budgets
-/// (`Limits`) and runtime compute permits (`service::Pool`).
+/// (`Limits`) and runtime compute permits (`pool::Pool`).
 ///
 /// - Shared/background compute permits: `bg_compute = max(1, min(W + 1, N))`.
 /// - Remote active-job memory slots: `remote_active_jobs = W + 1`.

@@ -2,7 +2,7 @@
 //! request lifecycle gate.
 
 use crate::{
-    authority::service::{Endpoints, Error, Pool, RelaySink},
+    authority::pool::{BackgroundHandles, Error, Pool, RelaySink},
     block_assembler::{BlockAssembler, BoundedCandidateUncle},
     callback::{Callbacks, PendingCallback, ProposedCallback, RejectCallback},
     component::recent_reject::RecentReject,
@@ -12,7 +12,7 @@ use crate::{
     service::{
         AdministrationGate, CHAIN_CONTROL_CHANNEL_SIZE, ChainControl, ChainReorgPayloadLimit,
         ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY, RequestGate, TxPoolController,
-        TxVerificationResultReceiver,
+        TxVerificationResultReceiver, controller::DirectContext,
     },
 };
 use ckb_app_config::{BlockAssemblerConfig, TxPoolConfig};
@@ -110,8 +110,6 @@ pub struct TxPoolServiceBuilder {
     chain_receiver: mpsc::Receiver<ChainControl>,
     pub(crate) signal_receiver: CancellationToken,
     pub(crate) handle: Handle,
-    recent_reject: Option<Arc<RecentReject>>,
-    estimator: FeeEstimator,
 }
 
 impl TxPoolServiceBuilder {
@@ -148,19 +146,21 @@ impl TxPoolServiceBuilder {
             handle,
             cache,
             assembler,
-            recent_reject.clone(),
-            estimator.clone(),
+            recent_reject,
+            estimator,
         )?;
         let controller = TxPoolController {
-            pool: Arc::downgrade(&pool),
-            gate: Arc::clone(&gate),
+            direct: DirectContext {
+                pool: Arc::downgrade(&pool),
+                gate: Arc::clone(&gate),
+                signal: signal_receiver.clone(),
+            },
             chain_control_sender,
             verification_command: pool.verification.clone(),
             handle: handle.clone(),
             administration_gate: AdministrationGate::new(),
             chain_reorg_payload_limit,
             candidate_uncle_payload_limit,
-            signal: signal_receiver.clone(),
         };
         Ok((
             Self {
@@ -171,8 +171,6 @@ impl TxPoolServiceBuilder {
                 chain_receiver,
                 signal_receiver,
                 handle: handle.clone(),
-                recent_reject,
-                estimator,
             },
             controller,
             TxVerificationResultReceiver::from_authority(drain),
@@ -220,7 +218,7 @@ impl TxPoolServiceBuilder {
 
     /// Return the optional recent rejection database.
     pub fn recent_reject(&self) -> Option<Arc<RecentReject>> {
-        self.recent_reject.clone()
+        self.pool.recent_reject_db()
     }
 
     pub(crate) fn build_recent_reject(config: &TxPoolConfig) -> Option<RecentReject> {
@@ -268,8 +266,6 @@ impl TxPoolServiceBuilder {
             chain_receiver,
             signal_receiver: signal,
             handle,
-            recent_reject,
-            estimator,
         } = self;
         let gate = gate.into_gate();
         let mut generation = GenerationGuard {
@@ -285,14 +281,8 @@ impl TxPoolServiceBuilder {
         else {
             return;
         };
-        let endpoints = Endpoints::new(
-            network,
-            relay,
-            Arc::new(callbacks),
-            recent_reject,
-            estimator,
-        );
-        let crate::authority::service::BackgroundHandles {
+        let endpoints = pool.build_endpoints(network, relay, Arc::new(callbacks));
+        let BackgroundHandles {
             workers: mut background,
             publisher,
             publisher_exit,
