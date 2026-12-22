@@ -7,7 +7,7 @@ mod ordering;
 mod run;
 mod traversal;
 
-pub(super) use cache::{Cache, ValidatedDao};
+pub(super) use cache::{Cache, PackedOwners, ValidatedDao};
 pub(super) use ordering::executable;
 
 use super::model::{self, Accepted, Error, Status};
@@ -23,7 +23,7 @@ use ckb_types::{
     packed::{Byte32, ProposalShortId, ProposalShortIdReader},
     prelude::Reader,
 };
-use graph::{Graph, Links};
+use graph::{Graph, Links, SplitLinks};
 use ordering::CausalOrder;
 use run::{PackingCompleteness, PackingRun};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};

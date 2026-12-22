@@ -982,3 +982,143 @@ fn dense_clique_scc_drop_roots_and_replay_cycle_rejection() {
         ));
     }
 }
+
+#[test]
+fn split_links_and_residual_cycle_breaker_match_full_recompute_oracle() {
+    fn full_recompute_oracle(
+        count: usize,
+        conditional: &[(usize, usize)],
+        causal: &[(usize, usize)],
+    ) -> Vec<usize> {
+        let mut all_edges = conditional.to_vec();
+        all_edges.extend_from_slice(causal);
+        let graph = Links::from_edges(count, &all_edges).unwrap();
+        let parents = graph.reversed();
+        let causal_links = Links::from_edges(count, causal).unwrap();
+        let mut active = vec![true; count];
+        for round in 1..=MAX_CONDITIONAL_CYCLE_ROUNDS + 2 {
+            let ordered = TopologicalOrder::from_active(&active, &graph, Reverse).unwrap();
+            if ordered.complete {
+                return ordered.ordered;
+            }
+            let roots = strongly_connected_drop_roots(&active, &graph, &parents, round).unwrap();
+            if causal.is_empty() {
+                for r in roots {
+                    active[r] = false;
+                }
+            } else {
+                drop_package_descendants(&mut active, roots, &causal_links).unwrap();
+            }
+        }
+        panic!("oracle did not converge");
+    }
+
+    fn run_residual(
+        count: usize,
+        conditional: &[(usize, usize)],
+        causal: &[(usize, usize)],
+    ) -> Vec<usize> {
+        let graph = SplitLinks::from_parts(count, conditional, causal).unwrap();
+        // Verify SplitLinks preserves overlapping conditional + causal edges
+        // separately on every row.
+        for node in 0..count {
+            let mut expected_causal: Vec<_> = causal
+                .iter()
+                .filter_map(|&(from, to)| (from == node).then_some(to))
+                .collect();
+            let mut actual_causal = graph.causal_children(node).to_vec();
+            expected_causal.sort_unstable();
+            actual_causal.sort_unstable();
+            assert_eq!(actual_causal, expected_causal);
+        }
+        let mut active = vec![true; count];
+        let ordered = TopologicalOrder::from_active(&active, graph.links(), Reverse).unwrap();
+        if ordered.complete {
+            ordered.ordered
+        } else {
+            CycleBreaker::break_cycles(&graph, &mut active, &ordered.ordered).unwrap()
+        }
+    }
+
+    // 1. Critical priority-unlock case: node 1 is emitted only after cycle
+    //    node 3 is dropped, and has higher priority than already-emitted node 2.
+    //    Naive prefix concatenation would emit `[2, 0, 1]` instead of `[0, 1, 2]`.
+    let unlock_cond = [(3, 1), (0, 3), (3, 0)];
+    let unlock_causal = [];
+    assert_eq!(run_residual(4, &unlock_cond, &unlock_causal), vec![0, 1, 2]);
+    assert_eq!(
+        run_residual(4, &unlock_cond, &unlock_causal),
+        full_recompute_oracle(4, &unlock_cond, &unlock_causal)
+    );
+
+    // 2. Overlapping conditional + causal edges `(0, 1)`, multiple independent
+    //    cycles, nested cycles, and causal descendants.
+    let complex_cond = [
+        (0, 1), // overlaps with causal (0, 1)
+        (1, 0), // cycle {0, 1} -> drops 1 and causal child 5
+        (2, 3),
+        (3, 4),
+        (4, 2), // nested cycle {2, 3, 4} + {2, 3}
+        (3, 2),
+        (4, 6), // node 6 unlocked after 4 drops; priority precedes node 7
+    ];
+    let complex_causal = [(0, 1), (1, 5), (2, 7)];
+    assert_eq!(
+        run_residual(8, &complex_cond, &complex_causal),
+        full_recompute_oracle(8, &complex_cond, &complex_causal)
+    );
+
+    // 3. Bulk root-retaining fallback (`round > MAX_CONDITIONAL_CYCLE_ROUNDS`):
+    //    70-node directed clique requires > 64 single drops, exercising round 65.
+    const CLIQUE: usize = MAX_CONDITIONAL_CYCLE_ROUNDS + 6;
+    let mut clique_cond = Vec::with_capacity(CLIQUE * (CLIQUE - 1));
+    for from in 0..CLIQUE {
+        for to in 0..CLIQUE {
+            if from != to {
+                clique_cond.push((from, to));
+            }
+        }
+    }
+    let clique_causal = [(0, CLIQUE), (1, CLIQUE + 1)];
+    assert_eq!(
+        run_residual(CLIQUE + 2, &clique_cond, &clique_causal),
+        vec![0, CLIQUE]
+    );
+    assert_eq!(
+        run_residual(CLIQUE + 2, &clique_cond, &clique_causal),
+        full_recompute_oracle(CLIQUE + 2, &clique_cond, &clique_causal)
+    );
+
+    // 4. Large block (1,500 selected txs) with a small 12-tx nested cyclic
+    //    subgraph + causal descendants + unlocked earlier-priority nodes.
+    const LARGE: usize = 1_500;
+    let mut large_cond = Vec::new();
+    let mut large_causal = Vec::new();
+    // Acyclic background chains across 0..1480.
+    for i in 0..740usize {
+        large_causal.push((2 * i, 2 * i + 1));
+    }
+    // Nested 8-node cyclic cluster at 1480..1488 + causal descendants 1488..1492
+    // + unlocked higher-priority targets 100 and 200.
+    for a in 1480..1488usize {
+        for b in 1480..1488usize {
+            if a != b && (a + b) % 3 != 0 {
+                large_cond.push((a, b));
+            }
+        }
+    }
+    large_cond.push((1487, 100));
+    large_cond.push((1486, 200));
+    large_causal.push((1480, 1481));
+    large_causal.push((1485, 1488));
+    large_causal.push((1488, 1489));
+    large_causal.push((1486, 1490));
+    large_causal.push((1490, 1491));
+    large_cond.sort_unstable();
+    large_cond.dedup();
+
+    assert_eq!(
+        run_residual(LARGE, &large_cond, &large_causal),
+        full_recompute_oracle(LARGE, &large_cond, &large_causal)
+    );
+}

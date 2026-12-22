@@ -210,10 +210,20 @@ impl Commit<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CommitOptions {
-    clear_cooldown: bool,
-    inline_publish: bool,
+/// Legal execution strategies for an authority write transaction.
+///
+/// Constrains waiting on reorg priority, cooldown cleanup, and post-lock
+/// outbox activation to valid combinations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::authority) enum CommitMode {
+    /// Standard mutation: waits on pending reorg, activates outbox via publisher.
+    Standard,
+    /// Inline non-blocking publication: waits on pending reorg, settles
+    /// callback-free batches inline on the submitting thread.
+    InlinePublish,
+    /// Chain/reorg mutation: bypasses reorg wait and clears budget cooldown
+    /// inside `state.write()`.
+    Reorg,
 }
 
 impl Store {
@@ -235,33 +245,18 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.reorg.wait_if_pending();
-        self.commit_inner(
-            operation,
-            None,
-            CommitOptions {
-                clear_cooldown: false,
-                inline_publish: false,
-            },
-        )
+        self.commit_with_mode(CommitMode::Standard, operation)
     }
 
-    /// Like [`Store::commit_with`], but activates any committed notice batch via
-    /// [`Batch::activate_nonblocking`] so callback-free in-memory effects settle
-    /// inline without waking `TxPoolPublisher`.
-    pub(in crate::authority) fn commit_with_inline_publish<T>(
+    pub(in crate::authority) fn commit_with_mode<T>(
         &self,
+        mode: CommitMode,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.reorg.wait_if_pending();
-        self.commit_inner(
-            operation,
-            None,
-            CommitOptions {
-                clear_cooldown: false,
-                inline_publish: true,
-            },
-        )
+        if mode != CommitMode::Reorg {
+            self.reorg.wait_if_pending();
+        }
+        self.commit_inner(operation, None, mode)
     }
 
     /// Execute a read-only admission preview under `state.read()`, never
@@ -290,14 +285,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_inner(
-            operation,
-            None,
-            CommitOptions {
-                clear_cooldown: true,
-                inline_publish: false,
-            },
-        )
+        self.commit_with_mode(CommitMode::Reorg, operation)
     }
 
     pub(in crate::authority) fn commit_reorg_releasing<T>(
@@ -305,21 +293,14 @@ impl Store {
         priority_guard: &mut Option<ReorgPriorityGuard<'_>>,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_inner(
-            operation,
-            Some(priority_guard),
-            CommitOptions {
-                clear_cooldown: true,
-                inline_publish: false,
-            },
-        )
+        self.commit_inner(operation, Some(priority_guard), CommitMode::Reorg)
     }
 
     fn commit_inner<T>(
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
         priority_guard: Option<&mut Option<ReorgPriorityGuard<'_>>>,
-        options: CommitOptions,
+        mode: CommitMode,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
         if self.is_faulted() {
             return Err(Error::Fault("closed generation"));
@@ -349,7 +330,7 @@ impl Store {
                 outcome: CommitOutcome::default(),
             };
             let committed = operation(&mut tx).map(|value| (value, tx.batch, tx.outcome));
-            if options.clear_cooldown && committed.is_ok() {
+            if mode == CommitMode::Reorg && committed.is_ok() {
                 // Clear cooldown inside `state.write()` so view transitions and
                 // same-view cooldown writes serialize atomically.
                 self.budget_cooldown.clear();
@@ -385,7 +366,7 @@ impl Store {
             }
         };
         if let Some(batch) = &batch {
-            if options.inline_publish {
+            if mode == CommitMode::InlinePublish {
                 batch.activate_nonblocking(&self.outbox);
             } else {
                 batch.activate(&self.outbox);

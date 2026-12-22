@@ -21,7 +21,7 @@ use super::{
     notice::{Batch, Class, Effect},
     residency::AcceptedResolution,
     state::{AuthorityState, EditBatch, OwnerEdit},
-    store::Store,
+    store::{CommitMode, Store},
 };
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
@@ -91,12 +91,13 @@ fn build_history_entry(
     )?))
 }
 
-/// Only submissions retain replacement history and publish effects.
+/// Membership admission policy. Publication strategy is controlled separately
+/// by [`CommitMode`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
+    /// Admit or reject a live submission, retaining replacement history and
+    /// emitting external effects.
     Commit,
-    /// Also try publishing callback-free effects on the submitting thread.
-    CommitInline,
     /// Validate the same membership decision without changing the pool.
     Preview,
     /// Seed internal fixtures without displacing owners or publishing effects.
@@ -106,7 +107,7 @@ pub(super) enum Admission {
 
 impl Admission {
     fn is_submission(self) -> bool {
-        matches!(self, Self::Commit | Self::CommitInline)
+        self == Self::Commit
     }
 
     fn enforces_min_fee_rate(self) -> bool {
@@ -164,11 +165,21 @@ impl<'a> PreparedAdmissionInput<'a> {
         })
     }
 
-    /// Commit (or preview) this prepared candidate against live pool state.
+    /// Commit (or preview) this prepared candidate using [`CommitMode::Standard`].
     pub(super) fn commit(
         &self,
         store: &Store,
         before: Option<Arc<Entry>>,
+    ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
+        self.commit_with_mode(store, before, CommitMode::Standard)
+    }
+
+    /// Commit (or preview) this prepared candidate with an explicit [`CommitMode`].
+    pub(super) fn commit_with_mode(
+        &self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+        mode: CommitMode,
     ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
         let candidate_hash_b32 = self.candidate.hash();
         if self.admission == Admission::Preview {
@@ -186,7 +197,7 @@ impl<'a> PreparedAdmissionInput<'a> {
             return Ok((None, reject));
         }
 
-        let commit_op = |tx: &mut super::store::Commit<'_>| {
+        let (reject, batch) = store.commit_with_mode(mode, |tx| {
             let retire = before
                 .as_ref()
                 .filter(|entry| Arc::ptr_eq(entry, self.candidate))
@@ -214,12 +225,7 @@ impl<'a> PreparedAdmissionInput<'a> {
                     Ok(None)
                 }
             }
-        };
-        let (reject, batch) = if self.admission == Admission::CommitInline {
-            store.commit_with_inline_publish(commit_op)?
-        } else {
-            store.commit_with(commit_op)?
-        };
+        })?;
         Ok((batch, reject))
     }
 }
@@ -788,6 +794,7 @@ fn plan_admission_transition(
 /// Compacts resolved dependencies and precomputes the accepted base charge and
 /// compact relay hash off-lock. Callers inside retry loops construct
 /// [`PreparedAdmissionInput`] once and call [`PreparedAdmissionInput::commit`].
+#[cfg(test)]
 pub(super) fn commit_admission(
     store: &Store,
     candidate: &Arc<Entry>,

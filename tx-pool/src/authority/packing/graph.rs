@@ -13,6 +13,11 @@ pub(super) struct Links {
     edges: Vec<usize>,
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "Endpoints are validated against len; prefix sums, cursors, and private offsets delimit exactly the allocated edge array."
+)]
 impl Links {
     pub(super) fn is_empty(&self) -> bool {
         self.edges.is_empty()
@@ -22,10 +27,6 @@ impl Links {
         self.offsets.len().saturating_sub(1)
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Endpoints are checked against len before counting; prefix sums and cursors describe exactly the allocated edge array."
-    )]
     pub(super) fn from_edges(len: usize, edges: &[(usize, usize)]) -> Result<Self, PackingError> {
         let mut counts = vec![0usize; len];
         for &(from, to) in edges {
@@ -64,11 +65,6 @@ impl Links {
 
     /// Transpose all edges into compact adjacency. Incoming rows stay sorted
     /// because source indices are visited in ascending order.
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        reason = "Links validates endpoints. Counts and cursors are bounded by the existing edge array; offsets have len + 1 elements."
-    )]
     pub(super) fn reversed(&self) -> Self {
         let len = self.len();
         let mut offsets = vec![0usize; len + 1];
@@ -89,10 +85,76 @@ impl Links {
         Self { offsets, edges }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "The private offsets always delimit the edge array."
-    )]
+    /// Transpose only edges `(u, v)` whose source `u` is listed in `nodes` and
+    /// whose target `v` is active in `in_subset`. Edge scanning and allocation
+    /// stay proportional to the induced subset rather than the whole graph.
+    pub(super) fn reversed_subset(
+        &self,
+        in_subset: &[bool],
+        nodes: &[usize],
+    ) -> Result<Self, PackingError> {
+        let len = self.len();
+        if in_subset.len() != len {
+            return Err(PackingError::Projection);
+        }
+        let mut offsets = vec![0usize; len + 1];
+        for &parent in nodes {
+            if parent >= len {
+                return Err(PackingError::Projection);
+            }
+            for &child in &self[parent] {
+                if in_subset[child] {
+                    offsets[child + 1] += 1;
+                }
+            }
+        }
+        for index in 0..len {
+            offsets[index + 1] += offsets[index];
+        }
+        let mut cursors = offsets[..len].to_vec();
+        let mut edges = vec![0; offsets[len]];
+        for &parent in nodes {
+            for &child in &self[parent] {
+                if in_subset[child] {
+                    edges[cursors[child]] = parent;
+                    cursors[child] += 1;
+                }
+            }
+        }
+        Ok(Self { offsets, edges })
+    }
+
+    /// Unprioritized Kahn traversal consuming `indegree`. Invokes `visit(node)`
+    /// for every emitted node and returns `Ok(true)` iff the graph is acyclic.
+    pub(super) fn kahn_visit(
+        &self,
+        mut indegree: Vec<usize>,
+        mut visit: impl FnMut(usize),
+    ) -> Result<bool, PackingError> {
+        let len = self.len();
+        if indegree.len() != len {
+            return Err(PackingError::Projection);
+        }
+        let mut ready: Vec<usize> = indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &degree)| (degree == 0).then_some(index))
+            .collect();
+        let mut remaining = len;
+        while let Some(index) = ready.pop() {
+            remaining = remaining.checked_sub(1).ok_or(PackingError::Projection)?;
+            visit(index);
+            for &child in &self[index] {
+                let slot = indegree.get_mut(child).ok_or(PackingError::Projection)?;
+                *slot = slot.checked_sub(1).ok_or(PackingError::Projection)?;
+                if *slot == 0 {
+                    ready.push(child);
+                }
+            }
+        }
+        Ok(remaining == 0)
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &[usize]> {
         self.offsets
             .windows(2)
@@ -110,6 +172,93 @@ impl Links {
             .flat_map(|(from, next)| next.iter().map(move |to| (from, *to)))
             .collect();
         Self::from_edges(lists.len(), &edges)
+    }
+}
+
+/// Compact adjacency whose rows store primary (conditional) edges followed by
+/// secondary (causal) edges, keeping both relations distinct even when two
+/// endpoints share both edge kinds while avoiding duplicate causal adjacency.
+pub(super) struct SplitLinks {
+    links: Links,
+    causal_starts: Option<Vec<usize>>,
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "Endpoints are validated against len; offsets and causal_starts delimit valid row suffixes within links.edges."
+)]
+impl SplitLinks {
+    pub(super) fn from_parts(
+        len: usize,
+        conditional: &[(usize, usize)],
+        causal: &[(usize, usize)],
+    ) -> Result<Self, PackingError> {
+        if causal.is_empty() {
+            return Ok(Self {
+                links: Links::from_edges(len, conditional)?,
+                causal_starts: None,
+            });
+        }
+        let mut offsets = vec![0usize; len.checked_add(1).ok_or(PackingError::Arithmetic)?];
+        for &(from, to) in conditional.iter().chain(causal.iter()) {
+            if from >= len || to >= len {
+                return Err(PackingError::Projection);
+            }
+            offsets[from + 1] = offsets[from + 1]
+                .checked_add(1)
+                .ok_or(PackingError::Arithmetic)?;
+        }
+        for index in 0..len {
+            offsets[index + 1] = offsets[index + 1]
+                .checked_add(offsets[index])
+                .ok_or(PackingError::Arithmetic)?;
+        }
+        // Reuse the single per-row write cursor as `causal_starts`: fill
+        // conditional edges, fill causal edges, then step back once per causal
+        // edge to recover each row's exact conditional/causal boundary without
+        // a fourth allocation.
+        let mut causal_starts = offsets[..len].to_vec();
+        let mut values = vec![0usize; offsets[len]];
+        for &(from, to) in conditional {
+            values[causal_starts[from]] = to;
+            causal_starts[from] += 1;
+        }
+        for &(from, to) in causal {
+            values[causal_starts[from]] = to;
+            causal_starts[from] += 1;
+        }
+        for &(from, _) in causal {
+            causal_starts[from] -= 1;
+        }
+        debug_assert!(
+            causal_starts
+                .iter()
+                .enumerate()
+                .all(|(node, &start)| offsets[node] <= start && start <= offsets[node + 1])
+        );
+        Ok(Self {
+            links: Links {
+                offsets,
+                edges: values,
+            },
+            causal_starts: Some(causal_starts),
+        })
+    }
+
+    pub(super) fn links(&self) -> &Links {
+        &self.links
+    }
+
+    pub(super) fn has_causal(&self) -> bool {
+        self.causal_starts.is_some()
+    }
+
+    pub(super) fn causal_children(&self, node: usize) -> &[usize] {
+        let Some(starts) = &self.causal_starts else {
+            return &[];
+        };
+        &self.links.edges[starts[node]..self.links.offsets[node + 1]]
     }
 }
 
@@ -187,28 +336,12 @@ impl Graph {
 
     pub(super) fn check_acyclic(
         children: &Links,
-        mut indegree: Vec<usize>,
+        indegree: Vec<usize>,
     ) -> Result<Vec<usize>, PackingError> {
-        let len = indegree.len();
-        let mut ready: Vec<_> = indegree
-            .iter()
-            .enumerate()
-            .filter_map(|(index, count)| (*count == 0).then_some(index))
-            .collect();
-        let mut topological = Vec::with_capacity(len);
+        let mut topological = Vec::with_capacity(children.len());
         // Finish a ready branch before starting another. This is only a graph
         // evaluation order; package priority defines the emitted block order.
-        while let Some(index) = ready.pop() {
-            topological.push(index);
-            for &child in &children[index] {
-                let slot = indegree.get_mut(child).ok_or(PackingError::Projection)?;
-                *slot = slot.checked_sub(1).ok_or(PackingError::Projection)?;
-                if *slot == 0 {
-                    ready.push(child);
-                }
-            }
-        }
-        if topological.len() != len {
+        if !children.kahn_visit(indegree, |index| topological.push(index))? {
             return Err(PackingError::CausalCycle);
         }
         Ok(topological)

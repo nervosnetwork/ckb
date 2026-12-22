@@ -8,7 +8,7 @@
 mod commit;
 
 pub(super) use super::residency::materialize_pool_cell;
-pub(super) use commit::Commit;
+pub(super) use commit::{Commit, CommitMode};
 
 use super::{
     budget::{ActiveBudget, Limits},

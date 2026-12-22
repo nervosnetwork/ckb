@@ -240,34 +240,42 @@ fn complete_totals_keep_wide_fees_and_reject_byte_or_cycle_overflow() {
     ));
 }
 
+fn reset_strict_ancestor_walks(pool: &super::super::store::Store) -> usize {
+    pool.state_read()
+        .strict_ancestor_walks
+        .swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
+fn assert_descendants_match_oracle(
+    pool: &super::super::store::Store,
+    max_ancestors_count: usize,
+    label: &str,
+) {
+    let state = pool.state_read();
+    let accepted_entries: Vec<&Arc<Entry>> = state
+        .owners
+        .values()
+        .filter(|e| e.accepted().is_some())
+        .collect();
+    let expected =
+        membership::aggregates(accepted_entries.iter().copied(), max_ancestors_count).unwrap();
+    for entry in accepted_entries {
+        let hash = entry.hash_bytes();
+        let actual = state.descendant_aggregate_for(&hash, entry.accepted().unwrap());
+        assert_eq!(actual, expected[&hash].descendants, "{label}");
+    }
+}
+
 #[test]
 fn simple_admission_reuses_precomputed_ancestors_without_second_walk() {
     use super::common::{accept, config, entry, output_tx, preview_admission, store};
-    use std::sync::atomic::Ordering;
 
     let pool = store();
     let cfg = config();
 
-    let reset_walks = || {
-        pool.state_read()
-            .strict_ancestor_walks
-            .swap(0, Ordering::SeqCst)
-    };
+    let reset_walks = || reset_strict_ancestor_walks(&pool);
     let check_oracle = |label: &str| {
-        let state = pool.state_read();
-        let accepted_entries: Vec<&Arc<Entry>> = state
-            .owners
-            .values()
-            .filter(|e| e.accepted().is_some())
-            .collect();
-        let expected =
-            membership::aggregates(accepted_entries.iter().copied(), cfg.max_ancestors_count)
-                .unwrap();
-        for entry in accepted_entries {
-            let hash = entry.hash_bytes();
-            let actual = state.descendant_aggregate_for(&hash, entry.accepted().unwrap());
-            assert_eq!(actual, expected[&hash].descendants, "{label}");
-        }
+        assert_descendants_match_oracle(&pool, cfg.max_ancestors_count, label);
     };
 
     // Parentless admission, linear chain A -> B, and diamond A -> {B, C} -> D
@@ -588,31 +596,13 @@ fn accepted_to_accepted_rank_invalidation_preserves_isolated_leaves_and_invalida
 fn ancestor_closed_batch_removal_skips_walks_and_matches_oracle_across_topologies() {
     use super::super::state::OwnerEdit;
     use super::common::{accept, commit_edits, config, output_tx, store};
-    use std::sync::atomic::Ordering;
 
     let cfg = config();
     let pool = store();
 
-    let reset_walks = || {
-        pool.state_read()
-            .strict_ancestor_walks
-            .swap(0, Ordering::SeqCst)
-    };
+    let reset_walks = || reset_strict_ancestor_walks(&pool);
     let check_oracle = |label: &str| {
-        let state = pool.state_read();
-        let accepted_entries: Vec<&Arc<Entry>> = state
-            .owners
-            .values()
-            .filter(|e| e.accepted().is_some())
-            .collect();
-        let expected =
-            membership::aggregates(accepted_entries.iter().copied(), cfg.max_ancestors_count)
-                .unwrap();
-        for entry in accepted_entries {
-            let hash = entry.hash_bytes();
-            let actual = state.descendant_aggregate_for(&hash, entry.accepted().unwrap());
-            assert_eq!(actual, expected[&hash].descendants, "{label}");
-        }
+        assert_descendants_match_oracle(&pool, cfg.max_ancestors_count, label);
     };
     let strip_parents = |hash: &Byte32, dropped: &[[u8; 32]]| {
         let old = pool.point(hash).1.unwrap();
@@ -750,7 +740,6 @@ fn multi_edit_admission_reuses_precomputed_ancestors_on_eviction_and_rbf() {
         packed::{CellInput, CellOutput},
         prelude::*,
     };
-    use std::sync::atomic::Ordering;
 
     let parent_tx = TransactionBuilder::default()
         .version(9_800u32)
@@ -797,26 +786,9 @@ fn multi_edit_admission_reuses_precomputed_ancestors_on_eviction_and_rbf() {
     };
     let pool = store_with_config(&cfg);
 
-    let reset_walks = || {
-        pool.state_read()
-            .strict_ancestor_walks
-            .swap(0, Ordering::SeqCst)
-    };
+    let reset_walks = || reset_strict_ancestor_walks(&pool);
     let check_oracle = |label: &str| {
-        let state = pool.state_read();
-        let accepted_entries: Vec<&Arc<Entry>> = state
-            .owners
-            .values()
-            .filter(|e| e.accepted().is_some())
-            .collect();
-        let expected =
-            membership::aggregates(accepted_entries.iter().copied(), cfg.max_ancestors_count)
-                .unwrap();
-        for entry in accepted_entries {
-            let hash = entry.hash_bytes();
-            let actual = state.descendant_aggregate_for(&hash, entry.accepted().unwrap());
-            assert_eq!(actual, expected[&hash].descendants, "{label}");
-        }
+        assert_descendants_match_oracle(&pool, cfg.max_ancestors_count, label);
     };
 
     for (t, fee, status) in [
@@ -989,4 +961,94 @@ fn descendant_closed_eviction_preserves_warm_unproposed_ranks() {
     }
     assert_eq!(pool.ranked_detail(&e, limit).unwrap(), detail_e_after);
     assert_eq!(pool.ranked_detail(&a, limit).unwrap().rank_in_pending, 2);
+
+    // High-fanout shared-parent confirmation: 6 children share parents P1 & P2.
+    // Confirming P1 leaves P2 on every child, so `batch_invalidates_ranks`
+    // short-circuits on the first surviving edit before allocating any coverage
+    // set. Confirming P2 next turns all 6 children (> 4) into isolated leaves,
+    // exercising the lazy hash-set coverage check and keeping ranks warm.
+    let p1 = accept(&pool, output_tx(7210), 100, 100, Status::Pending);
+    let p2 = accept(&pool, output_tx(7211), 200, 100, Status::Pending);
+    let mut children = Vec::new();
+    for i in 0..6u32 {
+        let child = accept(
+            &pool,
+            spend(
+                7220 + i,
+                &[OutPoint::new(p1.clone(), i), OutPoint::new(p2.clone(), i)],
+                &[],
+            ),
+            300 + u64::from(i) * 50,
+            100,
+            Status::Pending,
+        );
+        children.push(child);
+    }
+    let _ = pool.ranked_detail(&children[0], limit).unwrap();
+    assert!(
+        pool.state_read()
+            .unproposed_ranks
+            .is_current(pool.state_read().rank_generation, limit)
+    );
+
+    // Confirm P1: every child still has parent P2 -> ranks must invalidate.
+    let old_p1 = pool.point(&p1).1.unwrap();
+    let mut p1_edits = vec![OwnerEdit::remove(hash_key(&p1), old_p1)];
+    for child in &children {
+        let old_child = pool.point(child).1.unwrap();
+        let mut next_acc = old_child.accepted().unwrap().clone();
+        assert!(next_acc.parents.remove(&hash_key(&p1)));
+        let next_child = old_child.with_phase(Phase::Accepted(next_acc));
+        p1_edits.push(OwnerEdit::new(
+            hash_key(child),
+            Some(old_child),
+            Some(next_child),
+        ));
+    }
+    commit_edits(&pool, p1_edits, Vec::new()).unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
+            !state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "confirming P1 while children still depend on P2 must invalidate ranks"
+        );
+    }
+    // Warm ranks again, then confirm P2 so all 6 children become isolated leaves.
+    let _ = pool.ranked_detail(&children[0], limit).unwrap();
+    let old_p2 = pool.point(&p2).1.unwrap();
+    let mut p2_edits = vec![OwnerEdit::remove(hash_key(&p2), old_p2)];
+    for child in &children {
+        let old_child = pool.point(child).1.unwrap();
+        let mut next_acc = old_child.accepted().unwrap().clone();
+        assert!(next_acc.parents.remove(&hash_key(&p2)));
+        let next_child = old_child.with_phase(Phase::Accepted(next_acc));
+        p2_edits.push(OwnerEdit::new(
+            hash_key(child),
+            Some(old_child),
+            Some(next_child),
+        ));
+    }
+    commit_edits(&pool, p2_edits, Vec::new()).unwrap();
+    {
+        let state = pool.state_read();
+        assert!(
+            state
+                .unproposed_ranks
+                .is_current(state.rank_generation, limit),
+            "confirming P2 leaving 6 isolated leaves must keep unproposed_ranks warm"
+        );
+    }
+    let warm_details: Vec<_> = children
+        .iter()
+        .map(|h| pool.ranked_detail(h, limit).unwrap())
+        .collect();
+    {
+        let mut state = pool.state_write();
+        state.unproposed_ranks = super::super::ranks::RankedPriorities::invalid();
+    }
+    for (child, warm) in children.iter().zip(warm_details) {
+        assert_eq!(pool.ranked_detail(child, limit).unwrap(), warm);
+    }
 }

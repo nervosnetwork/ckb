@@ -23,49 +23,36 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::iter;
 
-/// Order-preserving subsequence of candidate transactions retained by
+/// Strictly increasing positions within `entries` retained by
 /// [`BlockAssembler::calc_dao`].
 ///
-/// Borrows the original slice with zero allocation on the common path where
-/// every candidate passes, allocating a filtered pointer list only when a
-/// candidate is dropped.
-pub(crate) enum CheckedEntries<'a> {
-    All(&'a [TxEntry]),
-    Filtered(Vec<&'a TxEntry>),
+/// Zero allocation on the common path where every candidate passes; allocates
+/// only the retained `usize` positions when a candidate is dropped, letting
+/// DAO calculation, template validity tracking, proof collection, and JSON
+/// assembly all index the packed selection by the same coordinate.
+pub(crate) enum CheckedPositions {
+    All(usize),
+    Filtered(Vec<usize>),
 }
 
-#[derive(Clone)]
-enum CheckedEntriesIter<'a, 'b> {
-    All(std::slice::Iter<'a, TxEntry>),
-    Filtered(std::slice::Iter<'b, &'a TxEntry>),
-}
-
-impl<'a> Iterator for CheckedEntriesIter<'a, '_> {
-    type Item = &'a TxEntry;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl CheckedPositions {
+    pub(crate) fn len(&self) -> usize {
         match self {
-            Self::All(iter) => iter.next(),
-            Self::Filtered(iter) => iter.next().copied(),
+            Self::All(len) => *len,
+            Self::Filtered(kept) => kept.len(),
         }
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            Self::All(iter) => iter.size_hint(),
-            Self::Filtered(iter) => iter.size_hint(),
-        }
+    pub(crate) fn is_all(&self) -> bool {
+        matches!(self, Self::All(_))
     }
-}
 
-impl ExactSizeIterator for CheckedEntriesIter<'_, '_> {}
-
-impl<'a> CheckedEntries<'a> {
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &'a TxEntry> + Clone + '_ {
-        match self {
-            Self::All(all) => CheckedEntriesIter::All(all.iter()),
-            Self::Filtered(kept) => CheckedEntriesIter::Filtered(kept.iter()),
-        }
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {
+        let len = self.len();
+        (0..len).map(move |i| match self {
+            Self::All(_) => i,
+            Self::Filtered(kept) => kept.get(i).copied().unwrap_or(usize::MAX),
+        })
     }
 }
 
@@ -73,24 +60,24 @@ impl BlockAssembler {
     /// Validate candidate transactions in block order and compute the block DAO
     /// field.
     ///
-    /// Internal contract: the returned [`CheckedEntries`] is strictly an
-    /// order-preserving subsequence of `entries`, enabling linear two-pointer
-    /// matching against packed owners without hash-set reconstruction.
-    pub(crate) fn calc_dao<'a>(
+    /// Internal contract: the returned [`CheckedPositions`] holds strictly
+    /// increasing indices into `entries`, letting downstream template assembly
+    /// index transactions, owners, and proofs directly without hash matching.
+    pub(crate) fn calc_dao(
         snapshot: &Snapshot,
         current_epoch: &EpochExt,
         cellbase: TransactionView,
-        entries: &'a [TxEntry],
+        entries: &[TxEntry],
         memo: &Mutex<CellLivenessMemo>,
-    ) -> Result<(Byte32, CheckedEntries<'a>), AnyError> {
+    ) -> Result<(Byte32, CheckedPositions), AnyError> {
         let tip_header = snapshot.tip_header();
         let consensus = snapshot.consensus();
-        let checked_entries = if entries.is_empty() {
-            CheckedEntries::All(entries)
+        let kept = if entries.is_empty() {
+            CheckedPositions::All(0)
         } else {
             let mut seen_inputs = HashSet::with_capacity(entries.len());
             let mut transactions_checker = TransactionsChecker::new(iter::once(&cellbase));
-            let mut filtered: Option<Vec<&'a TxEntry>> = None;
+            let mut filtered: Option<Vec<usize>> = None;
             {
                 let mut memo_guard = memo.lock();
                 memo_guard.prepare_tip(snapshot);
@@ -117,34 +104,34 @@ impl BlockAssembler {
                             err
                         );
                         if filtered.is_none() {
-                            let mut kept = Vec::with_capacity(entries.len().saturating_sub(1));
-                            if let Some(prefix) = entries.get(..index) {
-                                kept.extend(prefix.iter());
-                            }
-                            filtered = Some(kept);
+                            let mut positions = Vec::with_capacity(entries.len().saturating_sub(1));
+                            positions.extend(0..index);
+                            filtered = Some(positions);
                         }
                     } else {
                         transactions_checker.insert(entry.transaction());
-                        if let Some(kept) = &mut filtered {
-                            kept.push(entry);
+                        if let Some(positions) = &mut filtered {
+                            positions.push(index);
                         }
                     }
                 }
             }
             match filtered {
-                Some(kept) => CheckedEntries::Filtered(kept),
-                None => CheckedEntries::All(entries),
+                Some(positions) => CheckedPositions::Filtered(positions),
+                None => CheckedPositions::All(entries.len()),
             }
         };
 
         let cellbase = ResolvedTransaction::dummy_resolve(cellbase);
-        let entries_iter =
-            iter::once(&cellbase).chain(checked_entries.iter().map(|entry| entry.rtx.as_ref()));
+        let entries_iter = iter::once(&cellbase).chain(
+            kept.iter()
+                .filter_map(|pos| entries.get(pos).map(|entry| entry.rtx.as_ref())),
+        );
 
         // Generate DAO fields here
         let dao = DaoCalculator::new(consensus, &snapshot.borrow_as_data_loader())
             .dao_field_with_current_epoch(entries_iter, tip_header, current_epoch)?;
 
-        Ok((dao, checked_entries))
+        Ok((dao, kept))
     }
 }

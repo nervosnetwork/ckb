@@ -93,7 +93,7 @@ impl PackedKey {
 
 /// Validated block DAO field paired with the exact cellbase identity it was
 /// computed against. Recorded only when `BlockAssembler::calc_dao` retains all
-/// packed transactions (`CheckedEntries::All`).
+/// packed transactions (`CheckedPositions::All`).
 pub(in crate::authority) struct ValidatedDao {
     cellbase_hash: [u8; 32],
     dao: Byte32,
@@ -159,22 +159,25 @@ pub(in crate::authority) enum PackedOwners<'a> {
 }
 
 impl PackedOwners<'_> {
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Every borrowed index is bounds-checked against `candidates` when `PackedOwners` is constructed."
-    )]
-    pub(in crate::authority) fn iter(&self) -> impl Iterator<Item = &Arc<model::Entry>> {
-        let len = match self {
+    #[cfg(test)]
+    pub(in crate::authority) fn len(&self) -> usize {
+        match self {
             Self::Borrowed { indices, .. } => indices.len(),
             Self::Upgraded(owners) => owners.len(),
-        };
-        (0..len).map(move |pos| match self {
+        }
+    }
+
+    pub(in crate::authority) fn get(&self, pos: usize) -> Option<&Arc<model::Entry>> {
+        match self {
             Self::Borrowed {
                 candidates,
                 indices,
-            } => candidates[indices[pos]].owner(),
-            Self::Upgraded(owners) => &owners[pos],
-        })
+            } => {
+                let idx = *indices.get(pos)?;
+                candidates.get(idx).map(Candidate::owner)
+            }
+            Self::Upgraded(owners) => owners.get(pos),
+        }
     }
 }
 

@@ -3,12 +3,12 @@
 
 use super::{
     model::{Entry, Error, hash_key},
-    packing::{Cache, TemplatePackingLimits, ValidatedDao},
+    packing::{Cache, PackedOwners, TemplatePackingLimits, ValidatedDao},
     store::{Captured, Store, read_rwlock_until},
 };
 use crate::{
     block_assembler::{
-        BlockAssembler, BlockTemplate, CandidateUnclePrune, CheckedEntries, CurrentTemplate,
+        BlockAssembler, BlockTemplate, CandidateUnclePrune, CheckedPositions, CurrentTemplate,
         FittedOptionalContent,
     },
     component::entry::TxEntry,
@@ -59,35 +59,41 @@ pub(crate) struct TemplateSource {
 }
 
 impl TemplateSource {
-    /// Build template validity sources and script proofs in one linear pass.
+    /// Build template validity sources and script proofs in one positional pass.
     ///
     /// `proposal_owners` (all `Pending`) and `packed_owners` (all `Proposed`)
-    /// are disjoint, and `BlockAssembler::calc_dao` guarantees `transactions`
-    /// is an order-preserving subsequence of `packed_owners`. Merging both
-    /// streams in lockstep collects only final block owners and proofs with
-    /// zero hash sets or intermediate owner vectors.
-    fn from_selected<'s, 't>(
+    /// are disjoint, and `kept` holds strictly increasing positions into both
+    /// `selected` and `packed_owners`. Accessing both directly by position
+    /// avoids hash scanning while verifying bounds, order, and owner identity.
+    fn from_selected<'s>(
         view: u64,
         removal_revision: u64,
         proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        packed_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        transactions: impl ExactSizeIterator<Item = &'t TxEntry>,
+        selected: &[TxEntry],
+        packed_owners: &PackedOwners<'_>,
+        kept: &CheckedPositions,
     ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
         let proposal_iter = proposal_owners.into_iter();
-        let mut selected_owners = Vec::with_capacity(
-            proposal_iter
-                .size_hint()
-                .0
-                .saturating_add(transactions.len()),
-        );
+        let mut selected_owners =
+            Vec::with_capacity(proposal_iter.size_hint().0.saturating_add(kept.len()));
         for owner in proposal_iter {
             selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
         }
-        let mut proofs = Vec::with_capacity(transactions.len());
-        let mut packed_iter = packed_owners.into_iter();
-        for tx in transactions {
+        let mut proofs = Vec::with_capacity(kept.len());
+        let mut prev_pos: Option<usize> = None;
+        for pos in kept.iter() {
+            let ordered = prev_pos.is_none_or(|prev| pos > prev);
+            prev_pos = Some(pos);
+            let Some(tx) = ordered.then(|| selected.get(pos)).flatten() else {
+                return Err(Error::Fault(
+                    "selected transaction outside template candidates",
+                ));
+            };
             let target = hash_key(tx.transaction().hash_ref());
-            let Some(owner) = packed_iter.find(|owner| owner.hash_bytes() == target) else {
+            let Some(owner) = packed_owners
+                .get(pos)
+                .filter(|owner| owner.hash_bytes() == target)
+            else {
                 ckb_logger::error!(
                     "selected transaction {} is outside template candidates",
                     tx.transaction().hash_ref()
@@ -398,7 +404,7 @@ impl Driver {
                 prune,
             },
             proposal_owners,
-            packed_owners.iter(),
+            &packed_owners,
         )
     }
 
@@ -408,7 +414,7 @@ impl Driver {
         epoch: &EpochExt,
         payload: TemplatePayload<'_>,
         proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        packed_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
+        packed_owners: &PackedOwners<'_>,
     ) -> Result<PreparedTemplate, BuildError> {
         let TemplatePayload {
             mandatory,
@@ -421,31 +427,32 @@ impl Driver {
         let cellbase_hash = hash_key(&mandatory.cellbase.witness_hash());
         // Compute DAO only when not already validated for this exact
         // `(view, proposed_revision, cellbase, selected)` cut.
-        let (dao, transactions) = match validated_dao
+        let (dao, kept) = match validated_dao
             .as_ref()
             .and_then(|cached| cached.dao_for(cellbase_hash))
         {
-            Some(dao) => (dao, CheckedEntries::All(selected)),
+            Some(dao) => (dao, CheckedPositions::All(selected.len())),
             None => {
-                let (dao, transactions) = BlockAssembler::calc_dao(
+                let (dao, kept) = BlockAssembler::calc_dao(
                     snapshot,
                     epoch,
                     mandatory.cellbase.clone(),
                     selected,
                     &self.assembler.cell_liveness_memo,
                 )?;
-                if matches!(transactions, CheckedEntries::All(_)) {
+                if kept.is_all() {
                     *validated_dao = Some(ValidatedDao::new(cellbase_hash, dao.clone()));
                 }
-                (dao, transactions)
+                (dao, kept)
             }
         };
         let (source, proofs) = TemplateSource::from_selected(
             captured.view,
             captured.accepted_detach_revision,
             proposal_owners,
+            selected,
             packed_owners,
-            transactions.iter(),
+            &kept,
         )?;
         // Work IDs and timestamp belong to this publication attempt, not the
         // reused mandatory parts.
@@ -461,7 +468,8 @@ impl Driver {
             current: Arc::new(CurrentTemplate::build(
                 template,
                 mandatory.extension,
-                transactions.iter(),
+                selected,
+                &kept,
                 &optional.proposals,
                 &optional.uncles,
                 source,

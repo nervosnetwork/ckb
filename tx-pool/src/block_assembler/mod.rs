@@ -46,7 +46,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-pub(crate) use dao::CheckedEntries;
+pub(crate) use dao::CheckedPositions;
 pub(crate) use template::{BlockTemplate, CurrentTemplate};
 
 /// Deterministic optional-content prefix compiled against one exact block-byte

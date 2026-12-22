@@ -181,26 +181,24 @@ async fn template_refreshes_only_final_transaction_proofs() {
     let (kept, proof) = accept_canonical_child(&driver, 7191).await;
     let (proposal, _) = accept_canonical_child(&driver, 7192).await;
     let (filtered, _) = accept_canonical_child(&driver, 7193).await;
-    let Captured {
-        view,
-        snapshot,
-        owners,
-        ..
-    } = driver.store.capture_accepted();
-    let selection =
-        crate::authority::packing::Selection::new(&owners, &snapshot, config().max_ancestors_count)
-            .unwrap();
-    let transactions = selection
-        .for_block()
-        .unwrap()
-        .pack_transactions(TemplatePackingLimits::new(usize::MAX, u64::MAX))
-        .unwrap()
-        .into_iter()
-        .filter(|entry| entry.transaction().hash() == kept.transaction.transaction.hash())
-        .collect::<Vec<_>>();
-    assert_eq!(transactions.len(), 1);
+    let captured = driver.store.capture_accepted();
+    let max_ancestors = config().max_ancestors_count;
+    let mut cache = Cache::default();
+    let selection = cache.selection_captured(&captured, max_ancestors).unwrap();
+    let (selected, _, packed_owners) = cache
+        .pack_transactions(
+            &selection,
+            &captured,
+            max_ancestors,
+            TemplatePackingLimits::new(usize::MAX, u64::MAX),
+        )
+        .unwrap();
+    let kept_pos = selected
+        .iter()
+        .position(|entry| entry.transaction().hash() == kept.transaction.transaction.hash())
+        .unwrap();
     let (_, proofs) = TemplateSource::from_selected(
-        view,
+        captured.view,
         driver.store.state_read().accepted_detach_revision,
         std::iter::once(
             selection
@@ -210,8 +208,9 @@ async fn template_refreshes_only_final_transaction_proofs() {
                 .unwrap()
                 .owner(),
         ),
-        selection.candidates().iter().map(|c| c.owner()),
-        transactions.iter(),
+        selected,
+        &packed_owners,
+        &CheckedPositions::Filtered(vec![kept_pos]),
     )
     .unwrap();
     assert_eq!(proofs, [proof]);
@@ -272,26 +271,23 @@ fn template_sources_follow_final_contents_and_overlapping_proposals() {
     for transaction in [&kept, &proposal, &filtered] {
         accept(&driver.store, transaction.clone(), 1, 1, Status::Proposed);
     }
-    let Captured {
-        view,
-        snapshot,
-        owners,
-        accepted_detach_revision,
-        ..
-    } = driver.store.capture_accepted();
+    let captured = driver.store.capture_accepted();
     let mut cache = Cache::default();
     let selection = cache
-        .selection(&owners, &snapshot, driver.max_ancestors)
+        .selection_captured(&captured, driver.max_ancestors)
         .unwrap();
-    let transactions = selection
-        .for_block()
-        .unwrap()
-        .pack_transactions(TemplatePackingLimits::new(usize::MAX, u64::MAX))
-        .unwrap()
-        .into_iter()
-        .filter(|entry| entry.transaction().hash() == kept.hash())
-        .collect::<Vec<_>>();
-    assert_eq!(transactions.len(), 1);
+    let (selected, _, packed_owners) = cache
+        .pack_transactions(
+            &selection,
+            &captured,
+            driver.max_ancestors,
+            TemplatePackingLimits::new(usize::MAX, u64::MAX),
+        )
+        .unwrap();
+    let kept_pos = selected
+        .iter()
+        .position(|entry| entry.transaction().hash() == kept.hash())
+        .unwrap();
     let proposal_owner = selection
         .candidates()
         .iter()
@@ -299,11 +295,12 @@ fn template_sources_follow_final_contents_and_overlapping_proposals() {
         .unwrap()
         .owner();
     let (source, proofs) = TemplateSource::from_selected(
-        view,
-        accepted_detach_revision,
+        captured.view,
+        captured.accepted_detach_revision,
         std::iter::once(proposal_owner),
-        selection.candidates().iter().map(|c| c.owner()),
-        transactions.iter(),
+        selected,
+        &packed_owners,
+        &CheckedPositions::Filtered(vec![kept_pos]),
     )
     .unwrap();
     assert!(
@@ -355,8 +352,14 @@ fn selected_transaction_outside_its_captured_owner_faults_template_source() {
     let hash = accept(&driver.store, tx(7196), 1, 1, Status::Proposed);
     let owner = driver.store.point(&hash).1.unwrap();
     let outsider = TxEntry::dummy_resolve(tx(7197), 1, ckb_types::core::Capacity::shannons(1), 100);
-    let result =
-        TemplateSource::from_selected(0, 0, std::iter::empty(), [&owner], [outsider].iter());
+    let result = TemplateSource::from_selected(
+        0,
+        0,
+        std::iter::empty(),
+        &[outsider],
+        &PackedOwners::Upgraded(vec![owner]),
+        &CheckedPositions::All(1),
+    );
     assert!(matches!(
         result,
         Err(Error::Fault(
@@ -1087,7 +1090,20 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
         (state.view, state.accepted_detach_revision)
     };
 
-    // Empty, all kept, first/middle/consecutive/tail/all filtered, and proposal prefix cases.
+    let packed_owners = PackedOwners::Upgraded(owners.clone());
+    // Empty, all kept (both All & Filtered), first/middle/consecutive/tail/all filtered, and proposal prefix cases.
+    let (all_source, all_proofs) = TemplateSource::from_selected(
+        view,
+        removal_rev,
+        [&prop_owner],
+        &entries,
+        &packed_owners,
+        &CheckedPositions::All(entries.len()),
+    )
+    .unwrap();
+    assert_eq!(all_proofs.len(), entries.len());
+    assert_eq!(all_source.selected_owners.len(), 1 + entries.len());
+
     let cases: &[(&[usize], &[usize])] = &[
         (&[], &[]),
         (&[0], &[0, 1, 2, 3, 4]),
@@ -1099,13 +1115,13 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
     ];
     for &(prop_sel, kept) in cases {
         let props: Vec<&Arc<Entry>> = prop_sel.iter().map(|_| &prop_owner).collect();
-        let kept_txs: Vec<&TxEntry> = kept.iter().map(|&idx| &entries[idx]).collect();
         let (source, proofs) = TemplateSource::from_selected(
             view,
             removal_rev,
             props.iter().copied(),
-            owners.iter(),
-            kept_txs.iter().copied(),
+            &entries,
+            &packed_owners,
+            &CheckedPositions::Filtered(kept.to_vec()),
         )
         .unwrap();
         assert_eq!(proofs.len(), kept.len());
@@ -1117,7 +1133,7 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
         assert!(driver.store.read_template(&source, || ()).is_ok());
     }
 
-    // External (non-candidate) and out-of-order transactions must fault.
+    // External (mismatched identity), out-of-order, duplicate, and out-of-bounds positions must fault.
     let external_tx = TxEntry::new(
         Arc::new(ckb_types::core::cell::ResolvedTransaction::dummy_resolve(
             output_tx(7_599),
@@ -1131,29 +1147,32 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
             view,
             removal_rev,
             [],
-            owners.iter(),
-            [&external_tx].into_iter()
+            &[external_tx],
+            &packed_owners,
+            &CheckedPositions::All(1),
         ),
         Err(Error::Fault(_))
     ));
-    assert!(matches!(
-        TemplateSource::from_selected(
-            view,
-            removal_rev,
-            [],
-            owners.iter(),
-            [&entries[2], &entries[1]].into_iter()
-        ),
-        Err(Error::Fault(_))
-    ));
+    for bad in [
+        CheckedPositions::Filtered(vec![2, 1]),
+        CheckedPositions::Filtered(vec![1, 1]),
+        CheckedPositions::Filtered(vec![entries.len()]),
+        CheckedPositions::All(entries.len() + 1),
+    ] {
+        assert!(matches!(
+            TemplateSource::from_selected(view, removal_rev, [], &entries, &packed_owners, &bad,),
+            Err(Error::Fault(_))
+        ));
+    }
 
     // Removing a DAO-filtered owner keeps TemplateSource valid; removing a kept owner invalidates it.
     let (filtered_source, _) = TemplateSource::from_selected(
         view,
         removal_rev,
         [&prop_owner],
-        owners.iter(),
-        [&entries[0], &entries[4]].into_iter(),
+        &entries,
+        &packed_owners,
+        &CheckedPositions::Filtered(vec![0, 4]),
     )
     .unwrap();
     delete(&driver.store, Arc::clone(&owners[2])).unwrap();

@@ -46,24 +46,26 @@ verification carrier.
 
 Local preparation transfers the compute permit only when verification must
 continue asynchronously. Completed verification releases it on the worker.
-Both paths use `local_verification_decision` to bind a rejection to the original
-owner before choosing a preview or a commit.
+Both paths use `normalize_local_verification` to bind a rejection to the
+original owner before choosing a preview or a commit.
 
 [LocalRequest](../../src/authority/service/submission.rs) decides whether
 the caller may wait for capacity. [Admission](../../src/authority/membership.rs)
-governs the membership decision after verification. `Preview` runs preflight
-under a read guard. `Commit` and `CommitInline` both allow replacement history
-and reserve effects. The latter may publish a nonblocking batch inline after
+governs the membership policy (`Commit`, `Preview`, or internal `Plug`), while
+[CommitMode](../../src/authority/store/commit.rs) governs write execution and
+publication (`Standard`, `InlinePublish`, or `Reorg`). `Preview` runs preflight
+under a read guard. `Commit` allows replacement history and reserves effects,
+and `CommitMode::InlinePublish` settles callback-free batches inline after
 unlock. Internal `Plug` inserts without displacement, history or publication.
 
 Local preparation retains its initial own-hash identity directly and checks it
 against successful resolution before verification. This check adds no premise to
 the verification reads. Preparation rejections consume the resolution reads and
 add that same initial owner; Waiting checks the owner before selecting its missing
-cell rejection. Admission observes the initial owner inside `commit_admission`;
-a verification rejection combines it with the resolved reads only when committing
-the rejection. Queued local submission records the original absence when
-installing Verify.
+cell rejection. Admission observes the initial owner inside
+`PreparedAdmissionInput::commit_with_mode`; a verification rejection combines it
+with the resolved reads only when committing the rejection. Queued local
+submission records the original absence when installing Verify.
 
 A competing membership decision can change eviction or replacement victims while
 the verified transaction remains valid. Direct submissions and selected workers
@@ -858,13 +860,14 @@ The sole template loop caches three independent layers in
     permitted only when `limits == built_limits` exactly (guaranteeing
     `CacheHit(state, limits) == FreshPacking(state, limits)`).
   When `BlockAssembler::calc_dao` retains all packed transactions
-  (`CheckedEntries::All`), `CachedPacked` also records `ValidatedDao {
+  (`CheckedPositions::All`), `CachedPacked` also records `ValidatedDao {
   cellbase_hash, dao }` so subsequent `Pending`-only refreshes or unchanged
   cellbase rebuilds skip redundant `TransactionsChecker` and `DaoCalculator`
   work without retaining retired transactions. On a miss,
   `Cache::pack_transactions` returns `PackedOwners::Borrowed` so template
-  assembly records selected owners in O(K) via `TemplateSource::from_selected`
-  without cloning the full accepted pool or bumping extra `Arc` reference counts.
+  assembly records selected owners and proofs directly by retained position via
+  `TemplateSource::from_selected` without cloning the full accepted pool,
+  hash-scanning owners, or bumping extra `Arc` reference counts.
 
 Proposal phases come from the new snapshot on every call, and publication still
 validates original selected owners, lifecycle (`accepted_detach_revision` O(1)

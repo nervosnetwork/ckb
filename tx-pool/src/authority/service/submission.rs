@@ -1,6 +1,7 @@
 //! Direct and queued submission, removal and internal fixture admission.
 
 use super::super::model::{Premises, Resolved, hash_key};
+use super::super::store::CommitMode;
 use super::{membership::Admission, *};
 use ckb_snapshot::Snapshot;
 
@@ -29,16 +30,15 @@ struct LocalContext {
 
 type LocalResolution = Result<Arc<Resolved>, (Reject, Premises)>;
 
-enum LocalPrepared {
-    Verified(Result<Verified, Error>, Arc<Resolved>),
-    // Only unfinished verification keeps its CPU permit across the handoff.
-    NeedsAsyncVerify(Arc<Resolved>, ComputePermit),
-    ResolveRejected(Reject, Premises),
-}
-
 enum LocalDecision {
     Admit(Verified),
     Reject(Reject, Premises),
+}
+
+enum LocalVerifyOutcome {
+    Decided(LocalDecision),
+    // Only unfinished verification keeps its CPU permit across the handoff.
+    NeedsAsyncVerify(Arc<Resolved>, ComputePermit),
 }
 
 const LOCAL_FAST_STALE_RETRIES: usize = 4;
@@ -124,6 +124,25 @@ fn prepare_local_with(
     ))
 }
 
+/// Normalize a script-verification outcome into an admission/rejection decision
+/// bound to the candidate's observed premises. Shared by both synchronous fast
+/// execution and asynchronous VM fallback.
+fn normalize_local_verification(
+    ctx: &LocalContext,
+    resolved: &Resolved,
+    result: Result<Verified, Error>,
+) -> Result<LocalDecision, Error> {
+    match result {
+        Ok(verified) => Ok(LocalDecision::Admit(verified)),
+        Err(Error::Rejected(reject)) => {
+            let mut premises = resolved.premises.clone();
+            premises.observe_owner(ctx.candidate.transaction.hash_ref(), ctx.before.as_ref())?;
+            Ok(LocalDecision::Reject(reject, premises))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Run local resolution and synchronous VM/proof-cache verification in one
 /// synchronous frame on a dedicated compute worker.
 fn prepare_and_verify_local_with(
@@ -134,10 +153,12 @@ fn prepare_and_verify_local_with(
     transaction: &Arc<TransactionView>,
     arrival: u64,
     cpu: ComputePermit,
-) -> Result<(LocalContext, LocalPrepared), Error> {
+) -> Result<(LocalContext, LocalVerifyOutcome), Error> {
     let (ctx, resolved) = prepare_local_with(store, config, transaction, arrival)?;
     let outcome = match resolved {
-        Err((reject, premises)) => LocalPrepared::ResolveRejected(reject, premises),
+        Err((reject, premises)) => {
+            LocalVerifyOutcome::Decided(LocalDecision::Reject(reject, premises))
+        }
         Ok(resolved) => match jobs::try_verify_local_sync(
             #[cfg(any(test, feature = "internal"))]
             store,
@@ -147,50 +168,26 @@ fn prepare_and_verify_local_with(
             cache,
             local_commands,
         ) {
-            Some(verified) => LocalPrepared::Verified(verified, resolved),
-            None => LocalPrepared::NeedsAsyncVerify(resolved, cpu),
+            Some(result) => {
+                LocalVerifyOutcome::Decided(normalize_local_verification(&ctx, &resolved, result)?)
+            }
+            None => LocalVerifyOutcome::NeedsAsyncVerify(resolved, cpu),
         },
     };
     Ok((ctx, outcome))
 }
 
 impl Pool {
-    /// A script rejection, like a resolution rejection, can only be published
-    /// if the observed inputs and the candidate's own slot are still current.
-    fn local_verification_decision(
-        &self,
-        ctx: &LocalContext,
-        resolved: Arc<Resolved>,
-        result: Result<Verified, Error>,
-    ) -> Result<LocalDecision, Error> {
-        self.open()?;
-        match result {
-            Ok(verified) => Ok(LocalDecision::Admit(verified)),
-            Err(Error::Rejected(reject)) => {
-                let mut premises = resolved.premises.clone();
-                premises
-                    .observe_owner(ctx.candidate.transaction.hash_ref(), ctx.before.as_ref())?;
-                Ok(LocalDecision::Reject(reject, premises))
-            }
-            Err(error) => Err(capacity_rejection(error)),
-        }
-    }
-
     fn admit_local(
         &self,
         ctx: &LocalContext,
         verified: &Verified,
         admission: Admission,
+        mode: CommitMode,
     ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
         self.open()?;
-        membership::commit_admission(
-            &self.store,
-            &ctx.candidate,
-            ctx.before.clone(),
-            verified,
-            &self.config,
-            admission,
-        )
+        membership::PreparedAdmissionInput::new(&ctx.candidate, verified, &self.config, admission)?
+            .commit_with_mode(&self.store, ctx.before.clone(), mode)
     }
 
     fn commit_local_rejection(
@@ -274,7 +271,7 @@ impl Pool {
         arrival: u64,
         cpu: ComputePermit,
     ) -> Result<Option<LocalFastOutcome>, Error> {
-        let (ctx, prepared) = prepare_and_verify_local_with(
+        let prepared = prepare_and_verify_local_with(
             &self.store,
             &self.config,
             &self.cache,
@@ -282,20 +279,21 @@ impl Pool {
             transaction,
             arrival,
             cpu,
-        )
-        .map_err(capacity_rejection)?;
-        let decision = match prepared {
-            LocalPrepared::NeedsAsyncVerify(..) => return Ok(None),
-            LocalPrepared::ResolveRejected(reject, premises) => {
-                LocalDecision::Reject(reject, premises)
-            }
-            LocalPrepared::Verified(result, resolved) => {
-                self.local_verification_decision(&ctx, resolved, result)?
-            }
+        );
+        self.open()?;
+        let (ctx, outcome) = prepared.map_err(capacity_rejection)?;
+        let decision = match outcome {
+            LocalVerifyOutcome::NeedsAsyncVerify(..) => return Ok(None),
+            LocalVerifyOutcome::Decided(decision) => decision,
         };
         let (batch, rejection) = match decision {
             LocalDecision::Admit(verified) => self
-                .admit_local(&ctx, &verified, Admission::CommitInline)
+                .admit_local(
+                    &ctx,
+                    &verified,
+                    Admission::Commit,
+                    CommitMode::InlinePublish,
+                )
                 .map_err(|error| match error {
                     Error::Full(FullReason::NoticeOutbox) => Error::Full(FullReason::NoticeOutbox),
                     other => capacity_rejection(other),
@@ -380,7 +378,8 @@ impl Pool {
             let cache = Arc::clone(&self.cache);
             let local_commands = self.local_commands.clone();
             let tx = Arc::clone(transaction);
-            self.compute
+            let prepared = self
+                .compute
                 .run_permitted(move || {
                     prepare_and_verify_local_with(
                         &store,
@@ -393,17 +392,13 @@ impl Pool {
                     )
                 })
                 .await
-                .map_err(capacity_rejection)?
-                .map_err(capacity_rejection)?
+                .map_err(capacity_rejection)?;
+            self.open()?;
+            prepared.map_err(capacity_rejection)?
         };
         let decision = match outcome {
-            LocalPrepared::ResolveRejected(reject, premises) => {
-                LocalDecision::Reject(reject, premises)
-            }
-            LocalPrepared::Verified(result, resolved) => {
-                self.local_verification_decision(&ctx, resolved, result)?
-            }
-            LocalPrepared::NeedsAsyncVerify(resolved, cpu) => {
+            LocalVerifyOutcome::Decided(decision) => decision,
+            LocalVerifyOutcome::NeedsAsyncVerify(resolved, cpu) => {
                 let mut local_commands = self.local_commands.clone();
                 let verified = jobs::verify_with_snapshot(
                     #[cfg(any(test, feature = "internal"))]
@@ -420,7 +415,9 @@ impl Pool {
                 )
                 .await;
                 drop(cpu);
-                self.local_verification_decision(&ctx, resolved, verified)?
+                self.open()?;
+                normalize_local_verification(&ctx, &resolved, verified)
+                    .map_err(capacity_rejection)?
             }
         };
         let verified = match decision {
@@ -439,7 +436,9 @@ impl Pool {
             fee: verified.resolved().fee,
         };
         let (batch, rejection) = match action {
-            LocalRequest::Preview => self.admit_local(&ctx, &verified, Admission::Preview),
+            LocalRequest::Preview => {
+                self.admit_local(&ctx, &verified, Admission::Preview, CommitMode::Standard)
+            }
             LocalRequest::Commit => {
                 let prepared = membership::PreparedAdmissionInput::new(
                     &ctx.candidate,

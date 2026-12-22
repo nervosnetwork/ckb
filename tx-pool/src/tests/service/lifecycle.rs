@@ -1066,6 +1066,120 @@ async fn adversarial_mixed_local_and_hostile_remote_flood_preserves_local_fairne
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_preview_completes_while_commit_is_in_flight() {
+    use crate::authority::tests::common::{chain_store, funded_tx};
+    use ckb_types::{core::FeeRate, packed::OutPoint};
+
+    const OUTPUT_CAP: u64 = 20_000_000_000;
+    let (consensus, funding_hash) = funded_test_genesis(2, OUTPUT_CAP);
+    let (_mock_store, base_snapshot) = chain_store(consensus);
+    let directory = tempfile::tempdir().unwrap();
+    let handle = Handle::new(tokio::runtime::Handle::current(), None);
+    let (builder, controller, _relay) = TxPoolServiceBuilder::new(
+        TxPoolConfig {
+            max_tx_verify_workers: 2,
+            min_fee_rate: FeeRate::zero(),
+            max_tx_pool_size: 4_000_000,
+            persisted_data: directory.path().join("pool"),
+            recent_reject: directory.path().join("recent_reject"),
+            ..TxPoolConfig::default()
+        },
+        base_snapshot,
+        None,
+        Arc::new(RwLock::new(init_cache())),
+        &handle,
+        FeeEstimator::new_dummy(),
+    )
+    .unwrap();
+    let pool = builder.pool_for_test();
+    let generation = builder.start_with_handle(DummyTxPoolNetwork);
+    started(&controller).await;
+
+    let write_tx = funded_tx(OutPoint::new(funding_hash.clone(), 0), OUTPUT_CAP - 100_000);
+    let preview_tx = funded_tx(OutPoint::new(funding_hash, 1), OUTPUT_CAP - 100_000);
+
+    // Pause a real write submission deterministically right before it acquires
+    // the write lock, prove a read-only preview completes while the write is
+    // in flight, and guarantee bounded cleanup even if any assertion panics.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    struct ReleaseGuard<'a> {
+        pool: &'a crate::authority::service::Pool,
+        release: Option<std::sync::mpsc::Sender<()>>,
+    }
+    impl ReleaseGuard<'_> {
+        fn release_now(&mut self) {
+            self.pool.set_before_commit_hook(None);
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl Drop for ReleaseGuard<'_> {
+        fn drop(&mut self) {
+            self.release_now();
+        }
+    }
+    let mut guard = ReleaseGuard {
+        pool: &pool,
+        release: Some(release_tx),
+    };
+    let pause = ckb_util::parking_lot::Mutex::new(Some((entered_tx, release_rx)));
+    pool.set_before_commit_hook(Some(Arc::new(move || {
+        let Some((entered, release)) = pause.lock().take() else {
+            return;
+        };
+        let _ = entered.send(());
+        let _ = release.recv_timeout(Duration::from_secs(10));
+    })));
+
+    let write_task = tokio::spawn({
+        let controller = controller.clone();
+        let tx = write_tx.clone();
+        async move { controller.submit_local_tx_async(tx).await }
+    });
+
+    within(entered_rx).await.unwrap();
+    // Disarm the one-shot hook before preview so only the paused writer is held.
+    pool.set_before_commit_hook(None);
+    assert!(
+        pool.owner_hashes().is_empty(),
+        "writer must still be paused before acquiring the write lock"
+    );
+
+    let preview_result = within(tokio::task::spawn_blocking({
+        let controller = controller.clone();
+        let tx = preview_tx.clone();
+        move || controller.test_accept_tx(tx)
+    }))
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        preview_result.is_ok(),
+        "read-only preview must succeed while a write submission is paused before commit: {preview_result:?}"
+    );
+    assert!(
+        pool.owner_hashes().is_empty(),
+        "preview must not mutate membership and paused writer must not have committed yet"
+    );
+
+    guard.release_now();
+    within(write_task).await.unwrap().unwrap().unwrap();
+
+    assert_eq!(pool.owner_hashes().len(), 1);
+    assert!(pool.owner_hashes().contains(&write_tx.hash()));
+    assert!(!pool.owner_hashes().contains(&preview_tx.hash()));
+    pool.assert_state_invariants_for_test();
+    assert!(!pool.is_faulted());
+
+    controller.stop();
+    within(generation).await.unwrap();
+    assert_eq!(controller.gate.inflight(), 0);
+    assert!(!pool.is_faulted());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invariants() {
     use crate::authority::tests::common::{chain_store, funded_tx, template_config};
     use ckb_types::{U256, core::FeeRate, packed::OutPoint};
@@ -1161,11 +1275,11 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
     let live_writers = Arc::new(AtomicUsize::new(CHAIN_COUNT + 1));
     let (burst_started_tx, burst_started_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
-    // Subsystem 1: concurrent read-only previews (`test_accept_tx`).
-    // Phase-separated from post-burst verification: only successes that start
-    // AND finish while `live_writers > 0` count toward `concurrent_ok`, and
-    // both `live_writers == 0` and a hard wall-clock deadline bound the loop so
-    // persistent `Reject::Full` backpressure cannot spin indefinitely.
+    // Subsystem 1: concurrent read-only previews (`test_accept_tx`) under
+    // mixed write/reorg pressure. Deterministic concurrent-progress proof
+    // lives in `read_only_preview_completes_while_commit_is_in_flight`; this
+    // soak exercises concurrent backpressure, reorgs, and bounded exit (both
+    // `live_writers == 0` and a hard wall-clock deadline cap persistent Full).
     let preview_handle = tokio::task::spawn_blocking({
         let controller = controller.clone();
         let live_writers = Arc::clone(&live_writers);
@@ -1176,34 +1290,26 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
                 .expect("concurrent writers/reorgs must start");
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut rounds = 0usize;
-            let mut concurrent_ok = 0usize;
-            let mut concurrent_full = 0usize;
             while live_writers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-                let before_ok = concurrent_ok;
+                let mut saw_ok = false;
                 for tx in &preview_txs {
                     if live_writers.load(Ordering::SeqCst) == 0 || Instant::now() >= deadline {
                         break;
                     }
-                    let result = controller.test_accept_tx(tx.clone()).unwrap();
-                    let still_concurrent = live_writers.load(Ordering::SeqCst) > 0;
-                    match result {
-                        Ok(_) if still_concurrent => concurrent_ok += 1,
-                        Err(crate::error::Reject::Full(_)) if still_concurrent => {
-                            concurrent_full += 1;
-                        }
-                        Ok(_) | Err(crate::error::Reject::Full(_)) => {}
+                    match controller.test_accept_tx(tx.clone()).unwrap() {
+                        Ok(_) => saw_ok = true,
+                        Err(crate::error::Reject::Full(_)) => {}
                         Err(other) => panic!("unexpected preview rejection: {other:?}"),
                     }
                 }
                 rounds += 1;
-                if concurrent_ok > 0 && rounds >= 8 {
+                if saw_ok && rounds >= 8 {
                     break;
                 }
-                if concurrent_ok == before_ok {
+                if !saw_ok {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            (concurrent_ok, concurrent_full)
         }
     });
 
@@ -1277,15 +1383,11 @@ async fn concurrent_multi_subsystem_soak_preserves_state_and_descendant_invarian
     within(reorg_handle).await.unwrap();
     assert_eq!(live_writers.load(Ordering::SeqCst), 0);
     stop_readers.store(true, Ordering::SeqCst);
-    let (concurrent_ok, concurrent_full) = within(preview_handle).await.unwrap();
+    within(preview_handle).await.unwrap();
     within(reader_handle).await.unwrap();
-    assert!(
-        concurrent_ok > 0,
-        "at least one read-only preview must succeed while writers/reorgs are live (full={concurrent_full})"
-    );
 
-    // Phase 2 (post-burst drain): all 72 chained transactions must be present,
-    // every preview tx succeeds once pressure drains, and every derived index
+    // Post-burst drain: all 72 chained transactions must be present, every
+    // preview tx succeeds once pressure drains, and every derived index
     // (descendants, eviction_bounds, phase counts, usage) matches recomputation.
     let mut post_burst_ok = 0usize;
     for tx in &preview_txs {

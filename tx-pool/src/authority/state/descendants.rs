@@ -515,8 +515,7 @@ impl AuthorityState {
 
     /// Decide whether this batch can leave any surviving member's ancestor score
     /// out of sync with per-edit `RankedPriorities::update`. Short-circuits on
-    /// the first disqualifying condition and skips temporary set allocation when
-    /// no removed owner can have surviving children.
+    /// every disqualifying condition before allocating any coverage set.
     fn batch_invalidates_ranks(
         &self,
         removed_accepted: &FastHashSet<[u8; 32]>,
@@ -538,27 +537,41 @@ impl AuthorityState {
                     .get(hash)
                     .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
         };
-        let need_isolated_set = !removed_accepted.is_empty() && !self.children.is_empty();
-        let mut isolated_surviving = if need_isolated_set && !surviving_edits.is_empty() {
-            fast_hash_set(surviving_edits.len())
-        } else {
-            FastHashSet::default()
-        };
-        for &(hash, _, new) in surviving_edits {
-            if !new.parents.is_empty() || has_surviving_child(&hash) {
-                return true;
-            }
-            if need_isolated_set {
-                isolated_surviving.insert(hash);
-            }
+        if surviving_edits
+            .iter()
+            .any(|&(hash, _, new)| !new.parents.is_empty() || has_surviving_child(&hash))
+        {
+            return true;
         }
-        need_isolated_set
-            && removed_accepted.iter().any(|hash| {
-                self.children.get(hash).is_some_and(|cs| {
-                    cs.iter()
-                        .any(|c| !removed_accepted.contains(c) && !isolated_surviving.contains(c))
+        if removed_accepted.is_empty() || self.children.is_empty() {
+            return false;
+        }
+        // Every surviving edit is now proven isolated (no remaining parents or
+        // surviving children). Only allocate a lookup set when a removed owner
+        // actually leaves a surviving child and the batch has enough isolated
+        // edits to benefit from hashing.
+        let mut isolated_surviving: Option<FastHashSet<[u8; 32]>> = None;
+        removed_accepted.iter().any(|hash| {
+            self.children.get(hash).is_some_and(|cs| {
+                cs.iter().any(|c| {
+                    if removed_accepted.contains(c) {
+                        return false;
+                    }
+                    if surviving_edits.len() <= 4 {
+                        !surviving_edits.iter().any(|(h, _, _)| h == c)
+                    } else {
+                        let set = isolated_surviving.get_or_insert_with(|| {
+                            let mut set = fast_hash_set(surviving_edits.len());
+                            for &(h, _, _) in surviving_edits {
+                                set.insert(h);
+                            }
+                            set
+                        });
+                        !set.contains(c)
+                    }
                 })
             })
+        })
     }
 
     fn prepare_batch_descendants_update(

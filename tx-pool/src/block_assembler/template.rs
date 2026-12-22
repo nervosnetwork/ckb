@@ -1,6 +1,8 @@
 //! Block template header metadata, published state and direct JSON-RPC assembly.
 
-use crate::{component::entry::TxEntry, error::BlockAssemblerError};
+use crate::{
+    block_assembler::CheckedPositions, component::entry::TxEntry, error::BlockAssemblerError,
+};
 use ckb_jsonrpc_types::{
     BlockTemplate as JsonBlockTemplate, CellbaseTemplate, TransactionTemplate, UncleTemplate,
 };
@@ -81,14 +83,28 @@ pub(crate) struct CurrentTemplate {
 impl CurrentTemplate {
     /// Assemble the published JSON-RPC template directly from borrowed final
     /// transactions, proposals and uncles without cloning transaction views.
-    pub(crate) fn build<'t>(
+    pub(crate) fn build(
         template: BlockTemplate,
         extension: Option<Bytes>,
-        transactions: impl ExactSizeIterator<Item = &'t TxEntry>,
+        selected: &[TxEntry],
+        kept: &CheckedPositions,
         proposals: &[ProposalShortId],
         uncles: &[UncleBlockView],
         source: crate::authority::TemplateSource,
     ) -> Self {
+        let mut transactions = Vec::with_capacity(kept.len());
+        for pos in kept.iter() {
+            if let Some(entry) = selected.get(pos) {
+                let transaction = entry.transaction();
+                transactions.push(TransactionTemplate {
+                    hash: transaction.hash_ref().into(),
+                    required: false, // not supported by CKB
+                    cycles: Some(entry.cycles.into()),
+                    depends: None, // not supported by CKB
+                    data: transaction.data().into(),
+                });
+            }
+        }
         let json = JsonBlockTemplate {
             version: template.version.into(),
             compact_target: template.compact_target.into(),
@@ -99,18 +115,7 @@ impl CurrentTemplate {
             bytes_limit: template.bytes_limit.into(),
             uncles_count_limit: template.uncles_count_limit.into(),
             uncles: uncles.iter().map(uncle_to_template).collect(),
-            transactions: transactions
-                .map(|entry| {
-                    let transaction = entry.transaction();
-                    TransactionTemplate {
-                        hash: transaction.hash_ref().into(),
-                        required: false, // not supported by CKB
-                        cycles: Some(entry.cycles.into()),
-                        depends: None, // not supported by CKB
-                        data: transaction.data().into(),
-                    }
-                })
-                .collect(),
+            transactions,
             proposals: proposals.iter().map(Into::into).collect(),
             cellbase: cellbase_to_template(&template.cellbase),
             work_id: template.work_id.into(),

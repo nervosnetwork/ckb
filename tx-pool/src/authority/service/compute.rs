@@ -48,6 +48,32 @@ pub(crate) enum LocalStep {
 
 pub(crate) type LocalTask = Box<dyn FnMut() -> LocalStep + Send + 'static>;
 
+trait PoolTask: Sized {
+    /// Permitted tasks already hold a `ComputePermit` and may wake
+    /// capacity-parked workers; unpermitted local tasks may not.
+    const WAKE_CAPACITY: bool;
+
+    fn enqueue(self, q: &mut Queue, shared: &Shared);
+}
+
+impl PoolTask for ComputeTask {
+    const WAKE_CAPACITY: bool = true;
+
+    fn enqueue(self, q: &mut Queue, shared: &Shared) {
+        q.permitted.push_back(self);
+        shared.permitted_queued.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl PoolTask for LocalTask {
+    const WAKE_CAPACITY: bool = false;
+
+    fn enqueue(self, q: &mut Queue, shared: &Shared) {
+        q.local.push_back(self);
+        shared.local_queued.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Why a task could not be accepted into [`ComputePool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PushErrorKind {
@@ -279,16 +305,11 @@ impl ComputePool {
     /// Cold-start path: establish the first live OS worker and commit `task`
     /// inside one `queue` transition so no caller is acknowledged before a live
     /// worker exists, and spawn failure returns only this caller's exact task.
-    fn push_cold<T>(
-        &self,
-        task: T,
-        enqueue: impl FnOnce(&mut Queue, &Shared, T),
-        push_warm: impl FnOnce(&Self, T) -> Result<(), (PushErrorKind, T)>,
-    ) -> Result<(), (PushErrorKind, T)> {
+    fn push_cold<T: PoolTask>(&self, task: T) -> Result<(), (PushErrorKind, T)> {
         let _startup = self.first_worker.lock();
         if self.shared.has_worker.load(Ordering::SeqCst) {
             drop(_startup);
-            return push_warm(self, task);
+            return self.push_warm(task);
         }
         let (id, slot) = {
             let mut q = self.shared.queue.lock();
@@ -318,42 +339,24 @@ impl ComputePool {
             return Err((PushErrorKind::Closed, task));
         }
         self.shared.has_worker.store(true, Ordering::SeqCst);
-        enqueue(&mut q, &self.shared, task);
+        task.enqueue(&mut q, &self.shared);
         if q.work_idle > 0 {
             self.shared.work_ready.notify_one();
         }
         Ok(())
     }
 
-    pub(crate) fn push_permitted(
-        &self,
-        task: ComputeTask,
-    ) -> Result<(), (PushErrorKind, ComputeTask)> {
-        if !self.shared.has_worker.load(Ordering::SeqCst) {
-            return self.push_cold(
-                task,
-                |q, shared, task| {
-                    q.permitted.push_back(task);
-                    shared.permitted_queued.fetch_add(1, Ordering::SeqCst);
-                },
-                Self::push_permitted_warm,
-            );
-        }
-        self.push_permitted_warm(task)
-    }
-
-    fn push_permitted_warm(&self, task: ComputeTask) -> Result<(), (PushErrorKind, ComputeTask)> {
+    fn push_warm<T: PoolTask>(&self, task: T) -> Result<(), (PushErrorKind, T)> {
         let need_spawn = {
             let mut q = self.shared.queue.lock();
             if q.closed {
                 return Err((PushErrorKind::Closed, task));
             }
-            q.permitted.push_back(task);
-            self.shared.permitted_queued.fetch_add(1, Ordering::SeqCst);
+            task.enqueue(&mut q, &self.shared);
             if q.work_idle > 0 {
                 self.shared.work_ready.notify_one();
                 None
-            } else if q.capacity_idle > 0 {
+            } else if T::WAKE_CAPACITY && q.capacity_idle > 0 {
                 self.shared.capacity_ready.notify_one();
                 None
             } else {
@@ -366,39 +369,23 @@ impl ComputePool {
         Ok(())
     }
 
-    pub(super) fn push_local(&self, task: LocalTask) -> Result<(), (PushErrorKind, LocalTask)> {
+    fn push_task<T: PoolTask>(&self, task: T) -> Result<(), (PushErrorKind, T)> {
         if !self.shared.has_worker.load(Ordering::SeqCst) {
-            return self.push_cold(
-                task,
-                |q, shared, task| {
-                    q.local.push_back(task);
-                    shared.local_queued.fetch_add(1, Ordering::SeqCst);
-                },
-                Self::push_local_warm,
-            );
+            self.push_cold(task)
+        } else {
+            self.push_warm(task)
         }
-        self.push_local_warm(task)
     }
 
-    fn push_local_warm(&self, task: LocalTask) -> Result<(), (PushErrorKind, LocalTask)> {
-        let need_spawn = {
-            let mut q = self.shared.queue.lock();
-            if q.closed {
-                return Err((PushErrorKind::Closed, task));
-            }
-            q.local.push_back(task);
-            self.shared.local_queued.fetch_add(1, Ordering::SeqCst);
-            if q.work_idle > 0 {
-                self.shared.work_ready.notify_one();
-                None
-            } else {
-                q.maybe_claim_spawn()
-            }
-        };
-        if let Some((id, slot)) = need_spawn {
-            self.spawn_extra_worker(id, slot);
-        }
-        Ok(())
+    pub(crate) fn push_permitted(
+        &self,
+        task: ComputeTask,
+    ) -> Result<(), (PushErrorKind, ComputeTask)> {
+        self.push_task(task)
+    }
+
+    pub(super) fn push_local(&self, task: LocalTask) -> Result<(), (PushErrorKind, LocalTask)> {
+        self.push_task(task)
     }
 
     /// Execute a synchronous closure on a dedicated worker for a caller that

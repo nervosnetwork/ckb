@@ -316,7 +316,7 @@ fn cached_packed_reuses_across_pending_churn_and_invalidates_on_proposed_changes
         .pack_transactions(&sel1, &c1, max_ancestors, limits)
         .unwrap();
     let packed1_len = packed1.len();
-    let owners1_len = owners1.iter().count();
+    let owners1_len = owners1.len();
     assert_eq!(
         packed1
             .iter()
