@@ -62,7 +62,7 @@ impl PoolTask for ComputeTask {
 
     fn enqueue(self, q: &mut Queue, shared: &Shared) {
         q.permitted.push_back(self);
-        shared.permitted_queued.fetch_add(1, Ordering::SeqCst);
+        shared.activity_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -71,7 +71,7 @@ impl PoolTask for LocalTask {
 
     fn enqueue(self, q: &mut Queue, shared: &Shared) {
         q.local.push_back(self);
-        shared.local_queued.fetch_add(1, Ordering::SeqCst);
+        shared.activity_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -128,9 +128,11 @@ impl Queue {
 struct Shared {
     worker_pauses: Arc<[Pause]>,
     has_worker: AtomicBool,
-    closed_flag: AtomicBool,
-    local_queued: AtomicUsize,
-    permitted_queued: AtomicUsize,
+    /// Monotonic signal bumped under `queue` on every enqueue and on close so a
+    /// briefly spinning idle worker exits without mirroring queue lengths.
+    /// Kept strictly separate from `capacity_epoch` so ordinary local enqueues
+    /// never wake or spin capacity-parked workers.
+    activity_epoch: AtomicU64,
     capacity_epoch: AtomicU64,
     waiting_capacity: AtomicUsize,
     queue: Mutex<Queue>,
@@ -186,9 +188,7 @@ impl ComputePool {
             shared: Arc::new(Shared {
                 worker_pauses,
                 has_worker: AtomicBool::new(false),
-                closed_flag: AtomicBool::new(false),
-                local_queued: AtomicUsize::new(0),
-                permitted_queued: AtomicUsize::new(0),
+                activity_epoch: AtomicU64::new(0),
                 capacity_epoch: AtomicU64::new(0),
                 waiting_capacity: AtomicUsize::new(0),
                 queue: Mutex::new(Queue {
@@ -381,10 +381,10 @@ impl ComputePool {
 
 impl Drop for ComputePool {
     fn drop(&mut self) {
-        self.shared.closed_flag.store(true, Ordering::SeqCst);
         let (leftover_permitted, leftover_local): (Vec<ComputeTask>, Vec<LocalTask>) = {
             let mut q = self.shared.queue.lock();
             q.closed = true;
+            self.shared.activity_epoch.fetch_add(1, Ordering::Release);
             let permitted = q.permitted.drain(..).collect();
             let local = q.local.drain(..).collect();
             self.shared.work_ready.notify_all();
@@ -419,13 +419,11 @@ fn spin_briefly_for_local<'a>(
     shared: &'a Shared,
     mut q: MutexGuard<'a, Queue>,
 ) -> MutexGuard<'a, Queue> {
+    let observed = shared.activity_epoch.load(Ordering::Acquire);
     q.spinning = true;
     drop(q);
     if let Some(deadline) = Instant::now().checked_add(LOCAL_IDLE_SPIN) {
-        while !shared.closed_flag.load(Ordering::SeqCst)
-            && shared.local_queued.load(Ordering::SeqCst) == 0
-            && shared.permitted_queued.load(Ordering::SeqCst) == 0
-            && Instant::now() < deadline
+        while shared.activity_epoch.load(Ordering::Acquire) == observed && Instant::now() < deadline
         {
             std::hint::spin_loop();
         }
@@ -442,7 +440,6 @@ fn worker_loop(shared: Arc<Shared>, pause: Pause) {
     let mut should_spin = false;
     loop {
         if let Some(task) = q.permitted.pop_front() {
-            shared.permitted_queued.fetch_sub(1, Ordering::SeqCst);
             drop(q);
             let _ = std::panic::catch_unwind(AssertUnwindSafe(task));
             should_spin = false;
@@ -450,7 +447,6 @@ fn worker_loop(shared: Arc<Shared>, pause: Pause) {
             continue;
         }
         if let Some(mut task) = q.local.pop_front() {
-            shared.local_queued.fetch_sub(1, Ordering::SeqCst);
             let epoch = shared.capacity_epoch.load(Ordering::SeqCst);
             drop(q);
             let retry = matches!(
@@ -471,7 +467,6 @@ fn worker_loop(shared: Arc<Shared>, pause: Pause) {
                 return;
             }
             q.local.push_front(task);
-            shared.local_queued.fetch_add(1, Ordering::SeqCst);
             if q.permitted.is_empty() {
                 wait_for_capacity(&shared, &mut q, epoch);
             }

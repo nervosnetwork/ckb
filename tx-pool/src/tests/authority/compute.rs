@@ -144,14 +144,7 @@ fn cold_start_failure_preserves_caller_identity_permits_and_recovers_on_both_que
         assert_eq!(reply_a_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(permits.available_permits(), 2);
         let q = pool.shared.queue.lock();
-        assert_eq!(
-            (
-                q.live_workers,
-                q.local.len(),
-                pool.shared.local_queued.load(Ordering::SeqCst)
-            ),
-            (1, 0, 0)
-        );
+        assert_eq!((q.live_workers, q.local.len()), (1, 0));
     }
 
     // 2. Permitted queue: concurrent B waits, recovers after A fails, and permits/witnesses drop cleanly.
@@ -227,14 +220,7 @@ fn cold_start_failure_preserves_caller_identity_permits_and_recovers_on_both_que
             (0, 1, 2)
         );
         let q = pool.shared.queue.lock();
-        assert_eq!(
-            (
-                q.live_workers,
-                q.permitted.len(),
-                pool.shared.permitted_queued.load(Ordering::SeqCst)
-            ),
-            (1, 0, 0)
-        );
+        assert_eq!((q.live_workers, q.permitted.len()), (1, 0));
     });
 
     // 3. No follow-up tasks on either queue shuts down with zero live workers or leaked permits.
@@ -271,14 +257,8 @@ fn cold_start_failure_preserves_caller_identity_permits_and_recovers_on_both_que
         );
         let q = pool.shared.queue.lock();
         assert_eq!(
-            (
-                q.live_workers,
-                q.local.len(),
-                q.permitted.len(),
-                pool.shared.local_queued.load(Ordering::SeqCst),
-                pool.shared.permitted_queued.load(Ordering::SeqCst)
-            ),
-            (0, 0, 0, 0, 0)
+            (q.live_workers, q.local.len(), q.permitted.len()),
+            (0, 0, 0)
         );
     }
 }
@@ -339,4 +319,81 @@ fn worker_spawn_failures_never_cause_live_workers_to_share_pause_slots() {
     let q = pool.shared.queue.lock();
     assert_eq!(q.live_workers, 2);
     assert!(q.free_pause_slots.is_empty());
+}
+
+#[test]
+fn capacity_waiter_ignores_local_enqueues_and_wakes_on_permitted_or_capacity_signal() {
+    let pool = Arc::new(ComputePool::new(1));
+    let allow = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let allow_c = Arc::clone(&allow);
+    let attempts_c = Arc::clone(&attempts);
+    assert!(
+        pool.push_local(Box::new(move || {
+            let n = attempts_c.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let _ = parked_tx.send(());
+            }
+            if allow_c.load(Ordering::SeqCst) {
+                let _ = done_tx.send(n);
+                LocalStep::Finished
+            } else {
+                LocalStep::RetryOnCapacity
+            }
+        }))
+        .is_ok()
+    );
+    parked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Wait until the single worker is parked in `wait_for_capacity`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pool.shared.queue.lock().capacity_idle == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "worker failed to park on capacity"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Ordinary local enqueues bump `activity_epoch` but MUST NOT wake or spin
+    // the capacity-parked worker.
+    let (extra_done_tx, extra_done_rx) = mpsc::channel();
+    for i in 0..8usize {
+        let tx = extra_done_tx.clone();
+        assert!(
+            pool.push_local(Box::new(move || {
+                let _ = tx.send(i);
+                LocalStep::Finished
+            }))
+            .is_ok()
+        );
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.shared.queue.lock().capacity_idle, 1);
+
+    // Permitted work wakes the capacity-parked worker immediately without
+    // losing the queued local work.
+    let (perm_tx, perm_rx) = mpsc::channel();
+    assert!(
+        pool.push_permitted(Box::new(move || {
+            let _ = perm_tx.send(());
+        }))
+        .is_ok()
+    );
+    perm_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Release capacity and verify the blocked local task plus all 8 queued
+    // local tasks drain in order.
+    allow.store(true, Ordering::SeqCst);
+    pool.notify_capacity();
+    let final_attempts = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(final_attempts >= 2);
+    let mut drained = Vec::new();
+    for _ in 0..8 {
+        drained.push(extra_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    assert_eq!(drained, (0..8).collect::<Vec<_>>());
 }
