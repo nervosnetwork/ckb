@@ -148,7 +148,9 @@ pub(super) fn commit_ingress_chunk(
 /// and accidental removal of an incumbent owner unrepresentable at compile time.
 #[derive(Clone, Copy)]
 pub(super) enum RejectTarget<'a> {
-    /// Reject an incoming submission or direct request without removing any owner.
+    /// Reject an incoming submission or direct request without removing an
+    /// incumbent owner on ordinary refusals (remote malformed rejections still
+    /// revoke that peer's preaccepted cohort).
     Incoming { hash: &'a Byte32, source: Source },
     /// Retire the exact live pool owner (`Arc::ptr_eq` checked inside the lock).
     Current(&'a Arc<Entry>),
@@ -182,20 +184,24 @@ impl<'a> RejectTarget<'a> {
             Self::Current(owner) => Some(owner),
         }
     }
+
+    /// Determine whether rejecting this target may emit a hash-keyed relay
+    /// `Reject`. Retiring the live owner always emits; incoming refusals
+    /// suppress emission when a live accepted owner remains at the same hash.
+    fn relay_policy(self, state: &AuthorityState) -> RelayRejectPolicy {
+        match self {
+            Self::Current(_) => RelayRejectPolicy::EmitIfRemote,
+            Self::Incoming { hash, .. } => candidate_relay_policy(state, &hash_key(hash)),
+        }
+    }
 }
 
-/// Determine whether a candidate refusal or rejection may emit a hash-keyed
-/// relay `Reject`. Suppress emission whenever a live accepted owner remains at
+/// Suppress hash-keyed relay `Reject` whenever a live accepted owner remains at
 /// `hash` so duplicate remote requests never revoke its pending announcement.
-fn candidate_relay_policy(
-    state: &AuthorityState,
-    hash: &[u8; 32],
-    retiring_owner: bool,
-) -> RelayRejectPolicy {
-    if retiring_owner
-        || state
-            .owner(hash)
-            .is_none_or(|owner| owner.accepted().is_none())
+fn candidate_relay_policy(state: &AuthorityState, hash: &[u8; 32]) -> RelayRejectPolicy {
+    if state
+        .owner(hash)
+        .is_none_or(|owner| owner.accepted().is_none())
     {
         RelayRejectPolicy::EmitIfRemote
     } else {
@@ -224,9 +230,7 @@ pub(super) fn commit_ingress(
                 crate::metrics::record_verify_budget_cooldown_hit();
             }
             if banned || cooled_down {
-                if candidate_relay_policy(tx.state(), &hash_bytes, false)
-                    == RelayRejectPolicy::Suppress
-                {
+                if candidate_relay_policy(tx.state(), &hash_bytes) == RelayRejectPolicy::Suppress {
                     return Ok(());
                 }
                 return tx.commit_effects(vec![Effect::relay_reject(hash_bytes)], effect_class);
@@ -295,22 +299,38 @@ pub(super) fn commit_resolution(
     before: &Arc<Entry>,
     result: &Resolution,
 ) -> Result<Option<Arc<Batch>>, Error> {
+    // Build next owner and any waiting effect off-lock so `state.write()` does
+    // no payload sizing or hash-set allocation, and stale cuts drop off-lock.
+    let mut prepared = match result {
+        Resolution::Rejected(_, _) => None,
+        Resolution::Ready(resolved) => {
+            let after = before.try_with_phase(Phase::Verify(Arc::clone(resolved)))?;
+            let edit = OwnerEdit::replace(Arc::clone(before), after)?;
+            Some((edit, Vec::new()))
+        }
+        Resolution::Waiting(keys, _) => {
+            let after = before.try_with_phase(Phase::Waiting(keys.clone()))?;
+            let effects: Vec<Effect> = Effect::waiting(&after).into_iter().collect();
+            let edit = OwnerEdit::replace(Arc::clone(before), after)?;
+            Some((edit, effects))
+        }
+    };
     let (_, batch) = store.commit_with(|tx| {
         if !tx.state().is_owner(before) {
             return Err(Error::Stale);
         }
         tx.state().validate_premises(view, result.premises())?;
-        let phase = match result {
+        match result {
             Resolution::Rejected(reject, _) => {
-                return commit_rejection_locked(tx, RejectTarget::Current(before), reject.clone());
+                commit_rejection_locked(tx, RejectTarget::Current(before), reject.clone())
             }
-            Resolution::Ready(resolved) => Phase::Verify(Arc::clone(resolved)),
-            Resolution::Waiting(keys, _) => Phase::Waiting(keys.clone()),
-        };
-        let after = before.try_with_phase(phase)?;
-        let effects: Vec<Effect> = Effect::waiting(&after).into_iter().collect();
-        let edit = OwnerEdit::replace(Arc::clone(before), after)?;
-        tx.commit_single(edit, effects, before.source.notice_class())
+            Resolution::Ready(_) | Resolution::Waiting(_, _) => {
+                let (edit, effects) = prepared
+                    .take()
+                    .ok_or(Error::Fault("missing prepared resolution edit"))?;
+                tx.commit_single(edit, effects, before.source.notice_class())
+            }
+        }
     })?;
     Ok(batch)
 }
@@ -324,7 +344,7 @@ pub(super) fn commit_capacity_refusal(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let hash_bytes = hash_key(hash);
     let (_, batch) = store.commit_with(|tx| {
-        let relay_policy = candidate_relay_policy(tx.state(), &hash_bytes, false);
+        let relay_policy = candidate_relay_policy(tx.state(), &hash_bytes);
         let effect = Effect::capacity_refused(
             hash,
             reason,
@@ -459,8 +479,7 @@ pub(super) fn commit_rejection_locked(
         return ban_malformed_peer_locked(tx, origin.peer, hash, reject, effect_class);
     }
 
-    let relay_policy =
-        candidate_relay_policy(tx.state(), &target.hash_bytes(), target.owner().is_some());
+    let relay_policy = target.relay_policy(tx.state());
     let effect = Effect::candidate_rejected(
         hash,
         reject,

@@ -296,23 +296,19 @@ impl Driver {
         if fixed_size > maximum {
             return Err(BlockAssemblerError::Overflow.into());
         }
-        let proposal_slots = BlockAssembler::proposal_slots(snapshot, fixed_size, maximum)
-            .ok_or(BlockAssemblerError::Overflow)?;
-        let selected_proposals = selection.proposals(proposal_slots);
+        let budget =
+            crate::block_assembler::OptionalContentBudget::new(snapshot, fixed_size, maximum)
+                .ok_or(BlockAssemblerError::Overflow)?;
+        let selected_proposals = selection.proposals(budget.proposal_slots());
         let proposals = selected_proposals
             .iter()
             .map(|owner| {
                 ckb_types::prelude::Reader::to_entity(&owner.transaction.proposal_short_id_reader())
             })
             .collect();
-        let optional = BlockAssembler::fit_optional_content(
-            snapshot,
-            proposals,
-            prepared_uncles,
-            fixed_size,
-            maximum,
-        )
-        .ok_or(BlockAssemblerError::Overflow)?;
+        let optional = budget
+            .fit_uncles(snapshot, proposals, prepared_uncles)
+            .ok_or(BlockAssemblerError::Overflow)?;
         let limits = TemplatePackingLimits::new(
             maximum
                 .checked_sub(optional.total_size)

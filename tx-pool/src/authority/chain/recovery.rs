@@ -37,7 +37,7 @@ pub(in crate::authority) fn commit_clear(
                     .map(|entry| OwnerEdit::remove(Arc::clone(entry)))
                     .collect();
                 tx.commit_edits(edits, Vec::new(), vec![Effect::reset()], Class::Critical)?;
-                tx.apply_lifecycle(next_snapshot, Some(&LifecycleProposals::EMPTY), &[])
+                tx.apply_lifecycle(next_snapshot, &LifecycleProposals::EMPTY, &[])
             }
         }
     })?;
@@ -187,7 +187,7 @@ fn commit_recovery_candidates(
     // Recovery moves every retained owner back to Resolve.
     tx.apply_lifecycle(
         Arc::clone(snapshot),
-        Some(&LifecycleProposals::EMPTY),
+        &LifecycleProposals::EMPTY,
         attached_views,
     )
 }

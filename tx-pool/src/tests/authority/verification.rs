@@ -441,14 +441,7 @@ async fn dependency_spent_after_verification_cannot_commit_the_old_live_observat
     store.accept_pending(spend_in(1004, &[&dependency.hash()]));
     let before = store.capture_all().owners;
     let usage = store.owner_usage();
-    let outcome = commit_verified(
-        &store,
-        &candidate,
-        None,
-        &proof,
-        &cfg,
-        super::super::membership::Admission::Commit,
-    );
+    let outcome = commit_verified(&store, &candidate, None, &proof, &cfg, Admission::Commit);
     assert!(matches!(outcome, Err(Error::Stale) | Ok((_, Some(_)))));
     assert!(store.owner_of(&candidate.hash()).is_none());
     assert_eq!(
@@ -785,28 +778,12 @@ async fn canonical_conflicting_input_obeys_replacement_policy_and_preserves_reso
     let proof = run_verify(&store, &cand, backing, &cfg, &RwLock::new(init_cache()))
         .await
         .unwrap();
-    let (_, rej) = commit_verified(
-        &store,
-        &cand,
-        None,
-        &proof,
-        &cfg,
-        super::super::membership::Admission::Commit,
-    )
-    .unwrap();
+    let (_, rej) = commit_verified(&store, &cand, None, &proof, &cfg, Admission::Commit).unwrap();
     assert!(matches!(rej, Some(Reject::Resolve(OutPointError::Dead(p))) if p == input));
     assert!(store.is_accepted(&incumbent) && store.owner_of(&cand.hash()).is_none());
 
     cfg.min_rbf_rate = FeeRate::from_u64(1000);
-    let (_, rej) = commit_verified(
-        &store,
-        &cand,
-        None,
-        &proof,
-        &cfg,
-        super::super::membership::Admission::Commit,
-    )
-    .unwrap();
+    let (_, rej) = commit_verified(&store, &cand, None, &proof, &cfg, Admission::Commit).unwrap();
     assert!(rej.is_none());
     assert!(
         store

@@ -289,6 +289,15 @@ impl Pool {
         Err(Error::Rejected(reject))
     }
 
+    async fn finish_receipt(
+        &self,
+        receipt: membership::AdmissionReceipt,
+        completed: EntryCompleted,
+    ) -> Result<EntryCompleted, Error> {
+        self.await_publication(receipt.notice).await?;
+        receipt.verdict.map(|()| completed).map_err(Error::Rejected)
+    }
+
     async fn settle_local_decision(
         &self,
         ctx: LocalCommitContext,
@@ -316,28 +325,33 @@ impl Pool {
                 let mut prepared =
                     membership::PreparedAdmissionInput::new(&candidate, &verified, &self.config)
                         .map_err(capacity_rejection)?;
-                let receipt = match mode {
-                    LocalMode::Preview => membership::AdmissionReceipt {
-                        verdict: prepared
+                match mode {
+                    LocalMode::Preview => {
+                        let verdict = prepared
                             .preview(&self.store, before)
-                            .map_err(capacity_rejection)?,
-                        notice: None,
-                    },
-                    LocalMode::Commit => self
-                        .commit_attempt(|| {
-                            self.ensure_open()?;
-                            prepared.commit(&self.store, before.clone())
-                        })
-                        .await
-                        .map_err(capacity_rejection)?,
-                };
-                // Drop heavy off-lock payloads strictly before releasing `ActivePermit`
-                // and before awaiting outbox publication.
-                drop(prepared);
-                drop((verified, candidate));
-                drop(memory);
-                self.await_publication(receipt.notice).await?;
-                receipt.verdict.map(|()| completed).map_err(Error::Rejected)
+                            .map_err(capacity_rejection)?;
+                        drop(prepared);
+                        drop((verified, candidate));
+                        drop(memory);
+                        verdict.map(|()| completed).map_err(Error::Rejected)
+                    }
+                    LocalMode::Commit => {
+                        let receipt = self
+                            .commit_attempt(|| {
+                                self.ensure_open()?;
+                                prepared.commit(&self.store, before.clone())
+                            })
+                            .await
+                            .map_err(capacity_rejection)?;
+                        // Drop heavy off-lock payloads (including any displaced
+                        // `Phase::Verify` `before`) strictly before releasing
+                        // `ActivePermit` and before awaiting outbox publication.
+                        drop(prepared);
+                        drop((verified, candidate, before));
+                        drop(memory);
+                        self.finish_receipt(receipt, completed).await
+                    }
+                }
             }
         }
     }
@@ -439,7 +453,7 @@ impl Pool {
     async fn run_local_direct<T, Fut>(
         &self,
         mode: LocalMode,
-        mut attempt: impl FnMut() -> Fut,
+        mut attempt: impl FnMut(LocalMode) -> Fut,
     ) -> Result<Result<T, Reject>, Error>
     where
         Fut: std::future::Future<Output = Result<T, Error>>,
@@ -458,7 +472,7 @@ impl Pool {
             }
         };
         loop {
-            match attempt().await {
+            match attempt(mode).await {
                 Err(Error::Stale) => continue,
                 Err(Error::Rejected(reject)) => return Ok(Err(reject)),
                 result => return result.map(Ok),
@@ -486,8 +500,8 @@ impl Pool {
             Some(existing) => existing,
             None => self.store.next_arrival()?,
         };
-        self.run_local_direct(LocalMode::Commit, || {
-            self.attempt_local(&transaction, arrival, LocalMode::Commit)
+        self.run_local_direct(LocalMode::Commit, |mode| {
+            self.attempt_local(&transaction, arrival, mode)
         })
         .await
     }
@@ -499,8 +513,8 @@ impl Pool {
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
         let transaction = transaction.into_transaction();
         let arrival = self.store.next_arrival()?;
-        self.run_local_direct(LocalMode::Preview, || {
-            self.attempt_local(&transaction, arrival, LocalMode::Preview)
+        self.run_local_direct(LocalMode::Preview, |mode| {
+            self.attempt_local(&transaction, arrival, mode)
         })
         .await
     }
@@ -674,7 +688,7 @@ impl Pool {
     ) -> Result<Result<(), Reject>, Error> {
         let transaction = transaction.into_transaction();
         let arrival = self.store.next_arrival()?;
-        self.run_local_direct(LocalMode::Commit, || {
+        self.run_local_direct(LocalMode::Commit, |_| {
             self.attempt_local_enqueue_prepared(&transaction, arrival)
         })
         .await
@@ -724,6 +738,10 @@ impl Pool {
             }
         };
         let hash = ctx.candidate.hash_bytes();
+        let after = ctx
+            .candidate
+            .try_with_phase(Phase::Verify(Arc::clone(&resolved)))
+            .map_err(capacity_rejection)?;
         let batch = self
             .commit_attempt(|| {
                 self.ensure_open()?;
@@ -733,11 +751,8 @@ impl Pool {
                     if tx.state().owner(&hash).is_some() {
                         return Err(Error::Stale);
                     }
-                    let after = ctx
-                        .candidate
-                        .try_with_phase(Phase::Verify(Arc::clone(&resolved)))?;
                     tx.commit_single(
-                        super::super::state::OwnerEdit::insert(after),
+                        super::super::state::OwnerEdit::insert(Arc::clone(&after)),
                         Vec::new(),
                         Class::Trusted,
                     )
@@ -746,7 +761,7 @@ impl Pool {
             })
             .await
             .map_err(capacity_rejection)?;
-        drop((resolved, ctx));
+        drop((after, resolved, ctx));
         drop(memory);
         self.await_publication(batch).await
     }

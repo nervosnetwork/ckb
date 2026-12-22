@@ -109,7 +109,7 @@ async fn accept_canonical_child(
             None,
             &verified,
             &config(),
-            membership::Admission::Commit
+            Admission::Commit
         )
         .unwrap()
         .1

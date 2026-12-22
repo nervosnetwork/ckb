@@ -572,44 +572,24 @@ impl AuthorityState {
     pub(super) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
-        proposals: Option<&LifecycleProposals>,
+        proposals: &LifecycleProposals,
         attached_blocks: &[Arc<BlockView>],
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
         let next_view = self.next_view()?;
         self.pending_eviction_start = None;
         match proposals {
-            Some(LifecycleProposals::Raw(changes)) => {
+            LifecycleProposals::Raw(changes) => {
                 for &(id, before, after) in changes {
                     if let Some(&hash) = self.proposals.get(&id) {
                         self.apply_proposal_transition(hash, before, after, outcome)?;
                     }
                 }
             }
-            Some(LifecycleProposals::Owners(changes)) => {
+            LifecycleProposals::Owners(changes) => {
                 for &(hash, before, after) in changes {
                     self.apply_proposal_transition(hash, before, after, outcome)?;
                 }
-            }
-            None => {
-                self.gap_count = 0;
-                self.proposed_count = 0;
-                let mut gap_count = 0usize;
-                let mut proposed_count = 0usize;
-                for owner in self.owners.values() {
-                    if let Some(accepted) = owner.accepted() {
-                        match accepted.status(&owner.transaction, &next_snapshot) {
-                            Status::Gap => checked_inc(&mut gap_count, "proposal band count")?,
-                            Status::Proposed => {
-                                checked_inc(&mut proposed_count, "proposal band count")?
-                            }
-                            Status::Pending => {}
-                        }
-                    }
-                }
-                self.gap_count = gap_count;
-                self.proposed_count = proposed_count;
-                self.invalidate_ranks(&mut outcome.retired.ranks);
             }
         }
         outcome.retired.snapshot = Some(std::mem::replace(&mut self.snapshot, next_snapshot));

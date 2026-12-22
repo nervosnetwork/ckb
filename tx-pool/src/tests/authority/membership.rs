@@ -1,5 +1,5 @@
 use super::super::{
-    membership::{self, Admission},
+    membership,
     model::{Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
     store::Store,
 };

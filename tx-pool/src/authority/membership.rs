@@ -99,11 +99,11 @@ fn build_history_entry(
 
 /// Membership admission policy. Post-lock publication strategy is controlled
 /// separately by [`PublishMode`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Admission {
-    /// Admit or reject a live submission, retaining replacement history and
-    /// emitting external effects.
-    Commit,
+#[derive(Clone, Copy)]
+enum Admission<'a> {
+    /// Admit or reject a live submission, carrying its detached compact relay
+    /// hash, retaining replacement history, and emitting external effects.
+    Commit { relay_hash: &'a Byte32 },
     /// Validate the same membership decision without changing the pool.
     Preview,
     /// Seed internal fixtures without displacing owners or publishing effects.
@@ -111,14 +111,23 @@ pub(super) enum Admission {
     Plug,
 }
 
-impl Admission {
+impl<'a> Admission<'a> {
     fn is_submission(self) -> bool {
-        self == Self::Commit
+        matches!(self, Self::Commit { .. })
+    }
+
+    fn relay_hash(self) -> Option<&'a Byte32> {
+        match self {
+            Self::Commit { relay_hash } => Some(relay_hash),
+            Self::Preview => None,
+            #[cfg(any(test, feature = "internal"))]
+            Self::Plug => None,
+        }
     }
 
     fn enforces_min_fee_rate(self) -> bool {
         #[cfg(any(test, feature = "internal"))]
-        if self == Self::Plug {
+        if matches!(self, Self::Plug) {
             return false;
         }
         let _ = self;
@@ -133,20 +142,24 @@ pub(super) struct AdmissionReceipt {
     pub(super) notice: Option<Arc<Batch>>,
 }
 
-/// Immutable off-lock admission facts bound to one verified candidate and
-/// reused across outbox-full commit retries without recomputing compacted
-/// dependencies or base resource charges.
-pub(super) struct PreparedAdmissionInput<'a> {
+struct AdmissionFacts<'a> {
     candidate: &'a Arc<Entry>,
     verified: &'a Verified,
     accepted_resolution: Arc<AcceptedResolution>,
     base_charge: Amount,
     context_sensitive: bool,
+    config: &'a TxPoolConfig,
+}
+
+/// Immutable off-lock admission facts bound to one verified candidate and
+/// reused across outbox-full commit retries without recomputing compacted
+/// dependencies or base resource charges.
+pub(super) struct PreparedAdmissionInput<'a> {
+    facts: AdmissionFacts<'a>,
     /// Detached compact hash for relay acceptance notices, initialized lazily
     /// off-lock on the first `Commit` attempt so `preview` and `plug` never
     /// allocate it and retries never re-copy it.
     compact_hash: Option<Byte32>,
-    config: &'a TxPoolConfig,
 }
 
 impl<'a> PreparedAdmissionInput<'a> {
@@ -165,13 +178,15 @@ impl<'a> PreparedAdmissionInput<'a> {
         )?;
         let context_sensitive = transaction_depends_on_time(&resolved.transaction);
         Ok(Self {
-            candidate,
-            verified,
-            accepted_resolution,
-            base_charge,
-            context_sensitive,
+            facts: AdmissionFacts {
+                candidate,
+                verified,
+                accepted_resolution,
+                base_charge,
+                context_sensitive,
+                config,
+            },
             compact_hash: None,
-            config,
         })
     }
 
@@ -184,8 +199,8 @@ impl<'a> PreparedAdmissionInput<'a> {
     ) -> Result<Result<(), Reject>, Error> {
         store.preview_with(|state, limits, now| {
             #[cfg(test)]
-            store.run_preview_observer(self.candidate.transaction.hash_ref());
-            match plan_admission_transition(state, limits, before, self, None, Admission::Preview)?
+            store.run_preview_observer(self.facts.candidate.transaction.hash_ref());
+            match plan_admission_transition(state, limits, before, &self.facts, Admission::Preview)?
             {
                 PlannedAdmission::Rejected(reject) => Ok(Err(reject)),
                 PlannedAdmission::Accepted(edits, _) => {
@@ -212,17 +227,11 @@ impl<'a> PreparedAdmissionInput<'a> {
         before: Option<Arc<Entry>>,
         publish: PublishMode,
     ) -> Result<AdmissionReceipt, Error> {
-        let compact_hash = self
+        let relay_hash = self
             .compact_hash
-            .get_or_insert_with(|| compact_packed(self.candidate.transaction.hash_ref()))
-            .clone();
-        self.commit_mode(
-            store,
-            before,
-            Some(&compact_hash),
-            Admission::Commit,
-            publish,
-        )
+            .get_or_insert_with(|| compact_packed(self.facts.candidate.transaction.hash_ref()));
+        self.facts
+            .commit_mode(store, before, Admission::Commit { relay_hash }, publish)
     }
 
     /// Seed an internal fixture without displacing existing owners or emitting effects.
@@ -232,15 +241,17 @@ impl<'a> PreparedAdmissionInput<'a> {
         store: &Store,
         before: Option<Arc<Entry>>,
     ) -> Result<AdmissionReceipt, Error> {
-        self.commit_mode(store, before, None, Admission::Plug, PublishMode::Standard)
+        self.facts
+            .commit_mode(store, before, Admission::Plug, PublishMode::Standard)
     }
+}
 
+impl AdmissionFacts<'_> {
     fn commit_mode(
         &self,
         store: &Store,
         before: Option<Arc<Entry>>,
-        compact_hash: Option<&Byte32>,
-        admission: Admission,
+        admission: Admission<'_>,
         publish: PublishMode,
     ) -> Result<AdmissionReceipt, Error> {
         let (verdict, notice) = store.commit_with_publish(publish, |tx| {
@@ -248,14 +259,7 @@ impl<'a> PreparedAdmissionInput<'a> {
                 .as_ref()
                 .filter(|entry| Arc::ptr_eq(entry, self.candidate))
                 .cloned();
-            match plan_admission_transition(
-                tx.state(),
-                tx.limits(),
-                before,
-                self,
-                compact_hash,
-                admission,
-            )? {
+            match plan_admission_transition(tx.state(), tx.limits(), before, self, admission)? {
                 PlannedAdmission::Rejected(reject) => {
                     if admission.is_submission() {
                         let target = match &retire {
@@ -437,8 +441,8 @@ fn compute_capacity_delta(
 fn evaluate_admission(
     state: &AuthorityState,
     limits: &Limits,
-    input: &PreparedAdmissionInput<'_>,
-    admission: Admission,
+    input: &AdmissionFacts<'_>,
+    admission: Admission<'_>,
 ) -> Result<PreparedAdmission, Error> {
     if admission.enforces_min_fee_rate() {
         enforce_post_verify_min_fee_rate(input.verified, input.config)?;
@@ -573,7 +577,7 @@ impl<'a> PlannedRemoval<'a> {
 
 fn build_removal_edits<'a>(
     state: &AuthorityState,
-    removals: Vec<PlannedRemoval<'a>>,
+    removals: impl ExactSizeIterator<Item = PlannedRemoval<'a>>,
     max_ancestors: usize,
     extra_edit_capacity: usize,
     mut effect_for: impl FnMut(&[u8; 32], &Entry) -> Result<RemovalEffect, Error>,
@@ -662,20 +666,26 @@ fn plan_replacement_history<'a>(
     {
         return Ok(Vec::new());
     }
+    let clear_history = |removals: &mut [PlannedRemoval<'_>]| {
+        for removal in removals {
+            removal.history = None;
+        }
+    };
     let mut added = Amount::default();
-    let mut staged = Vec::with_capacity(removals.len());
-    for removal in removals.iter() {
+    for removal in removals.iter_mut() {
         let record =
             build_history_entry(removal.owner, &prepared.conflicts.inputs, &prepared.removed)?;
         if let Some(entry) = &record {
             let Some(next) = added.checked_add(entry.charge()) else {
+                clear_history(removals);
                 return Ok(Vec::new());
             };
             added = next;
         }
-        staged.push(record);
+        removal.history = record;
     }
     if !added.fits(limits.history) || !added.fits(limits.pipeline) {
+        clear_history(removals);
         return Ok(Vec::new());
     }
 
@@ -701,17 +711,16 @@ fn plan_replacement_history<'a>(
         .history_fits(added, released_history, candidate.before(), limits)
     {
         let Some(&(_, hash)) = oldest.next() else {
+            clear_history(removals);
             return Ok(Vec::new());
         };
         let old = state.owner(&hash).ok_or(Error::Stale)?;
         let Some(next_released) = released_history.checked_add(old.charge()) else {
+            clear_history(removals);
             return Ok(Vec::new());
         };
         released_history = next_released;
         retire.push(OwnerEdit::remove(Arc::clone(old)));
-    }
-    for (removal, record) in removals.iter_mut().zip(staged) {
-        removal.history = record;
     }
     Ok(retire)
 }
@@ -728,7 +737,7 @@ fn plan_multi_edit_admission(
     candidate_effect: Option<Effect>,
     prepared: PreparedAdmission,
     config: &TxPoolConfig,
-    admission: Admission,
+    admission: Admission<'_>,
 ) -> Result<PlannedAdmission, Error> {
     let mut removals: Vec<PlannedRemoval<'_>> = if admission.is_submission() {
         removal_order(state, &prepared.removed)?
@@ -754,7 +763,7 @@ fn plan_multi_edit_admission(
     };
     let (mut edits, mut effects) = build_removal_edits(
         state,
-        removals,
+        removals.into_iter(),
         config.max_ancestors_count,
         retired_history
             .len()
@@ -790,9 +799,8 @@ fn plan_admission_transition(
     state: &AuthorityState,
     limits: &Limits,
     before: Option<Arc<Entry>>,
-    input: &PreparedAdmissionInput<'_>,
-    compact_hash: Option<&Byte32>,
-    admission: Admission,
+    input: &AdmissionFacts<'_>,
+    admission: Admission<'_>,
 ) -> Result<PlannedAdmission, Error> {
     let resolved = input.verified.resolved();
     let candidate_hash = input.candidate.hash_bytes();
@@ -812,7 +820,7 @@ fn plan_admission_transition(
     }
     let config = input.config;
     #[cfg(any(test, feature = "internal"))]
-    if admission == Admission::Plug && before.is_some() {
+    if matches!(admission, Admission::Plug) && before.is_some() {
         return Ok(PlannedAdmission::Rejected(Reject::Full(
             "internal insertion would displace an owner".into(),
         )));
@@ -824,7 +832,7 @@ fn plan_admission_transition(
     };
 
     #[cfg(any(test, feature = "internal"))]
-    if admission == Admission::Plug && !prepared.removed.is_empty() {
+    if matches!(admission, Admission::Plug) && !prepared.removed.is_empty() {
         return Ok(PlannedAdmission::Rejected(Reject::Full(
             "internal insertion would displace an owner".into(),
         )));
@@ -841,7 +849,8 @@ fn plan_admission_transition(
             .iter()
             .filter(|h| !prepared.removed.contains(*h)),
     )?;
-    let candidate_effect = compact_hash
+    let candidate_effect = admission
+        .relay_hash()
         .map(|hash| {
             accepted_effect(
                 &prepared.admitted,
@@ -917,10 +926,9 @@ pub(super) fn commit_removal(
         if reason.is_some() {
             order.truncate(MAX_POOL_MUTATION_CANDIDATES);
         }
-        let removals = order.into_iter().map(PlannedRemoval::plain).collect();
         let (edits, effects) = build_removal_edits(
             tx.state(),
-            removals,
+            order.into_iter().map(PlannedRemoval::plain),
             config.max_ancestors_count,
             0,
             |_, _| {

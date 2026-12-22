@@ -95,7 +95,7 @@ impl Store {
 use crate::{
     authority::{
         chain::{self, ClearScope},
-        ingress, membership,
+        ingress,
         model::{Phase, Premises, RemoteOrigin, Source, Status, hash_key},
         notice::{Class, Effect},
         pool::Pool,
@@ -912,13 +912,13 @@ fn full_query_waits_for_an_atomic_commit_and_conflicting_inputs_admit_one_winner
         config(),
     );
     assert!(
-        commit_verified(&s, &a, None, &va, &cfg, membership::Admission::Commit)
+        commit_verified(&s, &a, None, &va, &cfg, Admission::Commit)
             .unwrap()
             .1
             .is_none()
     );
     assert!(matches!(
-        commit_verified(&s, &b, None, &vb, &cfg, membership::Admission::Commit),
+        commit_verified(&s, &b, None, &vb, &cfg, Admission::Commit),
         Err(Error::Stale)
     ));
     assert!(s.is_accepted(&a.hash()) && s.owner_of(&b.hash()).is_none() && !s.is_faulted());
@@ -1130,17 +1130,10 @@ fn transient_wake_views_release_payload_and_ranks_cannot_cross_clear() {
     let hash = cand.hash();
     let ver = verification_fixture(&s, &cand, 1, 1, Status::Pending);
     assert!(
-        commit_verified(
-            &s,
-            &cand,
-            None,
-            &ver,
-            &config(),
-            membership::Admission::Plug
-        )
-        .unwrap()
-        .1
-        .is_none()
+        commit_verified(&s, &cand, None, &ver, &config(), Admission::Plug)
+            .unwrap()
+            .1
+            .is_none()
     );
     drop((cand, ver));
     assert_eq!(backing.strong_count(), 1);

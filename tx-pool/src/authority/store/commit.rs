@@ -192,7 +192,7 @@ impl Commit<'_> {
     pub(in crate::authority) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
-        proposals: Option<&LifecycleProposals>,
+        proposals: &LifecycleProposals,
         attached_blocks: &[Arc<BlockView>],
     ) -> Result<(), Error> {
         self.state

@@ -570,7 +570,7 @@ impl Pool {
         }
     }
 
-    async fn expire_and_publish_metrics(&self) -> Result<(), Error> {
+    fn expire_and_publish_metrics(&self) -> Result<(), Error> {
         self.store.publish_metrics();
         self.store.outbox.publish_metrics();
         let age = u64::from(self.config.expiry_hours)
@@ -578,31 +578,34 @@ impl Pool {
             .ok_or(Error::Fault("expiry configuration"))?;
         let before = ckb_systemtime::unix_time_as_millis().saturating_sub(age);
         for entry in self.store.expired(Instant::now(), before, EXPIRY_PAGE_SIZE) {
-            let result = self
-                .commit_attempt(|| {
-                    if let Some(value) = entry.accepted() {
-                        membership::commit_removal(
-                            &self.store,
-                            &entry,
-                            &self.config,
-                            Some(Reject::Expiry(value.timestamp)),
+            if !self.store.should_continue("maintenance generation")? {
+                return Ok(());
+            }
+            // Best-effort per tick: never block `maintain()` on a saturated
+            // `Remote` outbox, which would starve `Trusted` waiting wakes and
+            // stall graceful shutdown before `close_outbox()` runs.
+            let result = if let Some(value) = entry.accepted() {
+                membership::commit_removal(
+                    &self.store,
+                    &entry,
+                    &self.config,
+                    Some(Reject::Expiry(value.timestamp)),
+                )
+            } else {
+                let hash = entry.hash_bytes();
+                self.store
+                    .commit_with(|tx| {
+                        if !tx.state().is_owner(&entry) {
+                            return Err(Error::Stale);
+                        }
+                        tx.commit_single(
+                            super::state::OwnerEdit::remove(Arc::clone(&entry)),
+                            vec![Effect::relay_reject(hash)],
+                            entry.source.notice_class(),
                         )
-                    } else {
-                        let hash = entry.hash_bytes();
-                        let (_, batch) = self.store.commit_with(|tx| {
-                            if !tx.state().is_owner(&entry) {
-                                return Err(Error::Stale);
-                            }
-                            tx.commit_single(
-                                super::state::OwnerEdit::remove(Arc::clone(&entry)),
-                                vec![Effect::relay_reject(hash)],
-                                entry.source.notice_class(),
-                            )
-                        })?;
-                        Ok(batch)
-                    }
-                })
-                .await;
+                    })
+                    .map(|(_, batch)| batch)
+            };
             match result {
                 Ok(_) | Err(Error::Stale) | Err(Error::Full(_)) => {}
                 Err(error) => return Err(error),
@@ -632,7 +635,7 @@ impl Pool {
                 biased;
                 _ = self.stopped.cancelled() => return Ok(()),
                 _ = expiry.tick() => {
-                    self.expire_and_publish_metrics().await?;
+                    self.expire_and_publish_metrics()?;
                     tokio::task::yield_now().await;
                 },
                 _ = tokio::task::yield_now(), if wake_result == Ok(true) => {},

@@ -5,7 +5,7 @@
 //! cells and the production verifier.
 use super::super::{
     jobs::Verified,
-    membership::{self, Admission},
+    membership,
     model::{Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status},
     notice::{Batch, Class, Endpoints},
     pool::{BackgroundHandles, Pool},
@@ -328,19 +328,38 @@ pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Ph
     after
 }
 
+pub(in crate::authority) fn lifecycle_proposals_for_state(
+    state: &crate::authority::state::AuthorityState,
+    next: &Snapshot,
+) -> super::super::state::LifecycleProposals {
+    if let Some(iter) = state
+        .snapshot
+        .proposals()
+        .status_changes_raw(next.proposals(), state.usage.accepted.items)
+    {
+        return super::super::state::LifecycleProposals::Raw(iter.collect());
+    }
+    let owner_changes = state
+        .owners
+        .iter()
+        .filter_map(|(&hash, entry)| {
+            let accepted = entry.accepted()?;
+            let before = accepted.status(&entry.transaction, &state.snapshot);
+            let after = accepted.status(&entry.transaction, next);
+            (before != after).then_some((hash, before, after))
+        })
+        .collect();
+    super::super::state::LifecycleProposals::Owners(owner_changes)
+}
+
 pub(in crate::authority) fn install_snapshot(
     store: &Store,
     next: Arc<Snapshot>,
     attached_blocks: Vec<Arc<ckb_types::core::BlockView>>,
 ) -> Result<Option<Arc<Batch>>, Error> {
     let (_, batch) = store.commit_with(|tx| {
-        let proposals = tx
-            .state()
-            .snapshot
-            .proposals()
-            .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
-            .map(|iter| super::super::state::LifecycleProposals::Raw(iter.collect()));
-        tx.apply_lifecycle(next, proposals.as_ref(), &attached_blocks)
+        let proposals = lifecycle_proposals_for_state(tx.state(), &next);
+        tx.apply_lifecycle(next, &proposals, &attached_blocks)
     })?;
     Ok(batch)
 }
@@ -512,6 +531,14 @@ pub(in crate::authority) fn commit_admission(
     let receipt = membership::PreparedAdmissionInput::new(candidate, &verified, config)?
         .commit(store, before)?;
     Ok((receipt.notice, receipt.verdict.err()))
+}
+
+/// Test selector for [`commit_verified`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::authority) enum Admission {
+    Commit,
+    Preview,
+    Plug,
 }
 
 /// Commit or preview an already-verified candidate in one shot.

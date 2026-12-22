@@ -68,9 +68,9 @@ pub(in crate::authority) fn visit_ancestors<T: Deref<Target = Entry>>(
                 .collect();
             (positions, vec![usize::MAX; entries.len()])
         });
-        if let Some(slot) = seen.get_mut(root) {
-            *slot = root;
-        }
+        *seen
+            .get_mut(root)
+            .ok_or(Error::Fault("ancestor traversal ordinal"))? = root;
         ancestors.clear();
         ancestors.push(root);
         let mut sum = Aggregate::one(own);
@@ -91,9 +91,9 @@ pub(in crate::authority) fn visit_ancestors<T: Deref<Target = Entry>>(
             sum = sum
                 .checked_add(Aggregate::one(parent_acc))
                 .ok_or_else(overflow)?;
-            if let Some(slot) = seen.get_mut(index) {
-                *slot = root;
-            }
+            *seen
+                .get_mut(index)
+                .ok_or(Error::Fault("ancestor traversal ordinal"))? = root;
             ancestors.push(index);
             stack.extend(parent_acc.parents.iter());
         }

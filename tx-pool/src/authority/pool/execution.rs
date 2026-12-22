@@ -26,6 +26,7 @@ enum FullPolicy {
 
 impl Pool {
     pub(super) async fn requeue(&self, job: &Job) -> Result<(), Error> {
+        let after = job.entry.try_with_phase(Phase::Resolve)?;
         while job.current() {
             let result = self
                 .commit_attempt(|| {
@@ -33,9 +34,10 @@ impl Pool {
                         if !tx.state().is_owner(&job.entry) {
                             return Err(Error::Stale);
                         }
-                        let after = job.entry.try_with_phase(Phase::Resolve)?;
-                        let edit =
-                            super::super::state::OwnerEdit::replace(Arc::clone(&job.entry), after)?;
+                        let edit = super::super::state::OwnerEdit::replace(
+                            Arc::clone(&job.entry),
+                            Arc::clone(&after),
+                        )?;
                         tx.commit_single(edit, Vec::new(), Class::Trusted)
                     })?;
                     Ok(batch)

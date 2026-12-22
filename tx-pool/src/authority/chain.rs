@@ -772,7 +772,7 @@ pub(super) fn commit_reconcile(
         |tx, plan| {
             plan.validate(tx.state(), &facts, snapshot)?;
             tx.commit_edits(plan.edits, plan.wake_keys, plan.effects, Class::Critical)?;
-            tx.apply_lifecycle(Arc::clone(snapshot), Some(&plan.proposals), &attached_views)?;
+            tx.apply_lifecycle(Arc::clone(snapshot), &plan.proposals, &attached_views)?;
             Ok(())
         },
     )?;

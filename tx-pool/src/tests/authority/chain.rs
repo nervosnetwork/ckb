@@ -989,12 +989,20 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
         let last = pool.accept_fee(output_tx(5126), 250, Status::Pending);
         assert_eq!(start(), Some(hash_key(&next_tx)));
         let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
-        let changes = super::super::state::LifecycleProposals::Raw(vec![(
-            id.unpack(),
-            Status::Proposed,
-            Status::Pending,
-        )]);
-        pool.commit_reorg(|tx| tx.apply_lifecycle(after, incremental.then_some(&changes), &[]))
+        let changes = if incremental {
+            super::super::state::LifecycleProposals::Raw(vec![(
+                id.unpack(),
+                Status::Proposed,
+                Status::Pending,
+            )])
+        } else {
+            super::super::state::LifecycleProposals::Owners(vec![(
+                hash_key(&high),
+                Status::Proposed,
+                Status::Pending,
+            )])
+        };
+        pool.commit_reorg(|tx| tx.apply_lifecycle(after, &changes, &[]))
             .unwrap();
         assert_eq!(start(), None);
         let fresh = pool.accept_fee(output_tx(5127), 120, Status::Pending);
@@ -1031,9 +1039,12 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
             ids(Status::Gap),
             ids(Status::Proposed),
         );
-        let changes =
-            super::super::state::LifecycleProposals::Raw(vec![(id.unpack(), before, after)]);
-        s.commit_reorg(|tx| tx.apply_lifecycle(next, incremental.then_some(&changes), &[]))
+        let changes = if incremental {
+            super::super::state::LifecycleProposals::Raw(vec![(id.unpack(), before, after)])
+        } else {
+            super::super::state::LifecycleProposals::Owners(vec![(hash_key(&hash), before, after)])
+        };
+        s.commit_reorg(|tx| tx.apply_lifecycle(next, &changes, &[]))
             .unwrap();
         let order = match after {
             Status::Pending => [&hash, &pending, &gap],
@@ -1498,12 +1509,7 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                     band(after, Status::Proposed),
                 );
                 s.commit_with(|tx| {
-                    let changes = tx
-                        .state()
-                        .snapshot
-                        .proposals()
-                        .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
-                        .map(|iter| super::super::state::LifecycleProposals::Raw(iter.collect()));
+                    let prev_snapshot = Arc::clone(&tx.state().snapshot);
                     tx.commit_edits(
                         vec![
                             OwnerEdit::remove(Arc::clone(&old)),
@@ -1513,7 +1519,15 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                         Vec::new(),
                         Class::Trusted,
                     )?;
-                    tx.apply_lifecycle(Arc::clone(&next), changes.as_ref(), &[])
+                    let changes = if let Some(iter) = prev_snapshot
+                        .proposals()
+                        .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
+                    {
+                        super::super::state::LifecycleProposals::Raw(iter.collect())
+                    } else {
+                        lifecycle_proposals_for_state(tx.state(), &next)
+                    };
+                    tx.apply_lifecycle(Arc::clone(&next), &changes, &[])
                 })
                 .unwrap();
                 assert!(

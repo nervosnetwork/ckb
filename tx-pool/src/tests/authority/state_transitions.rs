@@ -11,8 +11,8 @@ use crate::authority::{
     residency::AcceptedResolution,
     state::OwnerEdit,
     tests::common::{
-        commit_admission, commit_pairs, commit_verified, config, delete, entry, insert, op_keys,
-        output_tx, spend, store, store_with_pipeline_limit, verification_fixture,
+        Admission, commit_admission, commit_pairs, commit_verified, config, delete, entry, insert,
+        op_keys, output_tx, spend, store, store_with_pipeline_limit, verification_fixture,
     },
 };
 use ckb_network::PeerIndex;
@@ -866,7 +866,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
             Some(Arc::clone(&stale_child)),
             &stale_verified,
             &cfg,
-            membership::Admission::Commit
+            Admission::Commit
         ),
         Err(Error::Stale)
     ));

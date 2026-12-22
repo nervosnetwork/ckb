@@ -49,6 +49,68 @@ use std::sync::{
 
 pub(crate) use template::{CurrentTemplate, TemplateWork};
 
+/// Single source of truth for optional block-template byte budgets: derives
+/// the exact proposal-slot cap once and fits compatible uncles into the
+/// remaining bytes without duplicating byte arithmetic.
+#[derive(Clone, Copy)]
+pub(crate) struct OptionalContentBudget {
+    base_total_size: usize,
+    max_block_bytes: usize,
+    proposal_slots: usize,
+}
+
+impl OptionalContentBudget {
+    pub(crate) fn new(
+        snapshot: &Snapshot,
+        base_total_size: usize,
+        max_block_bytes: usize,
+    ) -> Option<Self> {
+        let available = max_block_bytes.checked_sub(base_total_size)?;
+        let by_bytes = available.checked_div(ProposalShortId::serialized_size())?;
+        let by_consensus =
+            usize::try_from(snapshot.consensus().max_block_proposals_limit()).unwrap_or(usize::MAX);
+        Some(Self {
+            base_total_size,
+            max_block_bytes,
+            proposal_slots: by_bytes.min(by_consensus),
+        })
+    }
+
+    pub(crate) fn proposal_slots(self) -> usize {
+        self.proposal_slots
+    }
+
+    /// Fit compatible uncles into the bytes left after `proposals`. Fails loudly
+    /// (`None`) if the caller passes more proposals than [`Self::proposal_slots`].
+    pub(crate) fn fit_uncles(
+        self,
+        snapshot: &Snapshot,
+        proposals: Vec<ProposalShortId>,
+        prepared_uncles: Vec<UncleBlockView>,
+    ) -> Option<FittedOptionalContent> {
+        if proposals.len() > self.proposal_slots {
+            return None;
+        }
+        let proposal_bytes = ProposalShortId::serialized_size();
+        let used = self
+            .base_total_size
+            .checked_add(proposals.len().checked_mul(proposal_bytes)?)?;
+        // Uncle proposal payloads do not count toward the canonical byte size.
+        let uncle_bytes = UncleBlockView::serialized_size_in_block();
+        let slots = self
+            .max_block_bytes
+            .checked_sub(used)?
+            .checked_div(uncle_bytes)?;
+        let uncles = BlockAssembler::fit_uncles(snapshot, prepared_uncles, &proposals, slots);
+        let total_size = used.saturating_add(uncles.len().saturating_mul(uncle_bytes));
+        Some(FittedOptionalContent {
+            proposals,
+            uncles,
+            total_size,
+        })
+    }
+}
+
 /// Deterministic optional-content prefix compiled against one exact block-byte
 /// budget. Proposals retain score order, uncles follow candidate iteration, and
 /// only proposals that actually fit may exclude a conflicting uncle.
@@ -169,25 +231,12 @@ impl BlockAssembler {
             .map_err(|_| BlockAssemblerError::CounterExhausted("work id"))
     }
 
-    /// Maximum top-level proposal slots allowed by both remaining block bytes
-    /// and consensus `max_block_proposals_limit`.
-    pub(crate) fn proposal_slots(
-        snapshot: &Snapshot,
-        base_total_size: usize,
-        max_block_bytes: usize,
-    ) -> Option<usize> {
-        let available = max_block_bytes.checked_sub(base_total_size)?;
-        let by_bytes = available.checked_div(ProposalShortId::serialized_size())?;
-        let by_consensus =
-            usize::try_from(snapshot.consensus().max_block_proposals_limit()).unwrap_or(usize::MAX);
-        Some(by_bytes.min(by_consensus))
-    }
-
     /// Fit the sole driver's optional content. Proposal liveness has byte priority; only
     /// the selected prefix participates in uncle-conflict filtering, then the
     /// ordered compatible uncle prefix consumes the remainder. Returning
     /// `None` means the mandatory cellbase and extension base already exceeds
     /// the consensus byte limit.
+    #[cfg(test)]
     pub(crate) fn fit_optional_content(
         snapshot: &Snapshot,
         mut proposals: Vec<ProposalShortId>,
@@ -195,23 +244,9 @@ impl BlockAssembler {
         base_total_size: usize,
         max_block_bytes: usize,
     ) -> Option<FittedOptionalContent> {
-        let available = max_block_bytes.checked_sub(base_total_size)?;
-        let proposal_bytes = ProposalShortId::serialized_size();
-        proposals.truncate(available.checked_div(proposal_bytes)?);
-        let used = base_total_size.saturating_add(proposals.len().saturating_mul(proposal_bytes));
-
-        // Uncle proposal payloads do not count toward the canonical byte size.
-        let uncle_bytes = UncleBlockView::serialized_size_in_block();
-        let slots = max_block_bytes
-            .saturating_sub(used)
-            .checked_div(uncle_bytes)?;
-        let uncles = Self::fit_uncles(snapshot, prepared_uncles, &proposals, slots);
-        let total_size = used.saturating_add(uncles.len().saturating_mul(uncle_bytes));
-        Some(FittedOptionalContent {
-            proposals,
-            uncles,
-            total_size,
-        })
+        let budget = OptionalContentBudget::new(snapshot, base_total_size, max_block_bytes)?;
+        proposals.truncate(budget.proposal_slots());
+        budget.fit_uncles(snapshot, proposals, prepared_uncles)
     }
 
     pub(crate) fn build_cellbase_witness(

@@ -70,10 +70,18 @@ pub(crate) fn sort_by_dependencies_with_cell_data<T>(
     // placing that source and marking the destination complete as we go. The
     // final source is already in place after the preceding swaps. No item is
     // cloned, dropped or temporarily removed from the caller's slice.
+    debug_assert_eq!(sorted.len(), items.len());
     for start in 0..sorted.len() {
         let mut destination = start;
-        while let Some(slot) = sorted.get_mut(destination) {
-            let source = std::mem::replace(slot, destination);
+        loop {
+            #[cfg_attr(
+                not(test),
+                expect(
+                    clippy::indexing_slicing,
+                    reason = "kahn_topological_order returns a permutation of 0..items.len()"
+                )
+            )]
+            let source = std::mem::replace(&mut sorted[destination], destination);
             if source == start {
                 break;
             }
@@ -81,9 +89,7 @@ pub(crate) fn sort_by_dependencies_with_cell_data<T>(
                 source, destination,
                 "topological order revisited a completed index"
             );
-            if destination < items.len() && source < items.len() {
-                items.swap(destination, source);
-            }
+            items.swap(destination, source);
             destination = source;
         }
     }
@@ -212,17 +218,28 @@ fn kahn_topological_order(
         .map_err(|_| DependencySortError::Allocation("sorted indexes"))?;
     while let Some(Reverse(index)) = ready.pop() {
         sorted.push(index);
-        if let Some(next) = children.get(index) {
-            for &child in next {
-                if let Some(degree) = in_degree.get_mut(child) {
-                    debug_assert!(*degree > 0, "edge count exceeded recorded in-degree");
-                    if let Some(next_degree) = degree.checked_sub(1) {
-                        *degree = next_degree;
-                        if next_degree == 0 {
-                            ready.push(Reverse(child));
-                        }
-                    }
-                }
+        #[cfg_attr(
+            not(test),
+            expect(
+                clippy::indexing_slicing,
+                reason = "index and every child edge come from 0..in_degree.len()"
+            )
+        )]
+        for &child in &children[index] {
+            let degree = &mut in_degree[child];
+            debug_assert!(*degree > 0, "edge count exceeded recorded in-degree");
+            #[cfg_attr(
+                not(test),
+                expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "every child edge incremented in_degree[child] once in register_edge"
+                )
+            )]
+            {
+                *degree -= 1;
+            }
+            if *degree == 0 {
+                ready.push(Reverse(child));
             }
         }
     }

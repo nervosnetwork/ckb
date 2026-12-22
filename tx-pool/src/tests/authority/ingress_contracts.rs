@@ -138,7 +138,7 @@ fn refusal_and_preview_rejection_preserve_incumbents_and_outbox_bounds() {
             Some(Arc::clone(&owner)),
             &verified,
             &config(),
-            membership::Admission::Preview
+            Admission::Preview
         ),
         Err(Error::Stale)
     ));
