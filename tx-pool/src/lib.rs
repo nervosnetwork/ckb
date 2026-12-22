@@ -17,28 +17,48 @@
 //!
 //! # Reading map
 //!
-//! Start from the five ownership boundaries below to trace any request end-to-end:
+//! Trace any external operation from entry to its completion boundary along the
+//! four primary routes below (wired by [`TxPoolServiceBuilder::new`] and owned
+//! through startup, serving, drain, and persistence by `RunningGeneration` in
+//! `service::builder`):
 //!
-//! 1. **Assembly & lifecycle** — [`TxPoolServiceBuilder::new`] wires the pool,
-//!    [`TxPoolController`], and [`service::TxVerificationResultReceiver`];
-//!    `RunningGeneration` inside `service::builder` owns startup replay,
-//!    background tasks, graceful draining, and final persistence.
-//! 2. **External entry** — [`TxPoolController`] exposes all RPC, P2P, mining,
-//!    and chain-control operations directly against `Weak<Pool>` under
-//!    `RequestGate` backpressure and a single ordered `ChainControl` lane.
-//! 3. **Runtime & off-lock compute** — `authority::pool::Pool` coordinates
-//!    workers, scoped verification pauses, and queries, while `compute::ComputePool`
-//!    runs bounded OS compute workers (`TxPoolCpu-*`) and `verification` executes
-//!    canonical VM verification through the 64-shard `TxVerificationCache`.
-//! 4. **Domain policy & atomic state** — `authority::{ingress, membership, eviction,
-//!    waiting, chain, packing}` evaluate live rules and commit atomically through
-//!    `Store`'s single-writer `RwLock<AuthorityState>` (preemptible by `ReorgGate`).
-//! 5. **Ordered publication** — `authority::notice::Outbox` and its dedicated
-//!    `TxPoolPublisher` thread deliver callbacks, relay updates, `RecentReject`,
-//!    and fee-estimator effects strictly after unlock (cooperatively draining pure
-//!    non-blocking prefixes inline on local fast-path admissions).
+//! 1. **Local RPC submission** — [`TxPoolController::submit_local_tx_async`] ->
+//!    `service::controller::local` (`LocalSubmission`) -> `authority::pool`
+//!    (`try_execute_local_fast` / `submit_local`) -> `Store` -> `Outbox`.
+//!    Completes once verification, atomic admission/rejection, and ordered
+//!    publication finish; dropping the caller future abandons only the reply.
+//! 2. **Remote P2P ingress** — [`TxPoolController::submit_remote_txs`] ->
+//!    `DirectContext::submit_remote_batch` -> `authority::pool` -> `ingress` /
+//!    `jobs`. Completes its caller future with the processed ingress prefix;
+//!    asynchronous verification and final relay outcomes publish via
+//!    [`service::TxVerificationResultReceiver`].
+//! 3. **Chain reconciliation** — [`TxPoolController::update_tx_pool_for_reorg`]
+//!    -> capacity-1 `ChainControl` lane -> `authority::pool` (`reconcile`) ->
+//!    `chain` (`ReorgGate`-prioritized `Store` commit) -> `Outbox`. Completes
+//!    when state updates and ordered notifications finish.
+//! 4. **Mining templates** — [`TxPoolController::get_block_template`] ->
+//!    `TemplateRequest` -> `authority::template::Driver` (`packing` + DAO
+//!    cache). Returns a valid template or explicit deadline timeout while
+//!    retaining its `RequestPermit` until background refresh exits.
 //!
-//! # Lock & fault invariants
+//! # Ownership & lock boundaries
+//!
+//! - **External entry** (`service`): [`TxPoolController`] holds `Weak<Pool>`
+//!   under `RequestGate` backpressure; every direct path drops `Arc<Pool>`
+//!   before releasing its `RequestPermit`, keeping `gate.wait_drained()` a
+//!   strong-reference shutdown barrier.
+//! - **Runtime & off-lock compute** (`authority::pool`, `compute`,
+//!   `verification`): `Pool` coordinates workers, scoped pauses, and queries;
+//!   `ComputePool` runs bounded `TxPoolCpu-*` workers; `verification` runs
+//!   canonical VM checks against the 64-shard `TxVerificationCache`.
+//! - **Domain policy & single-writer state** (`authority::{ingress, membership,
+//!   eviction, waiting, chain, packing}`, `store`, `state`): live rules commit
+//!   atomically under `Store`'s single-writer `RwLock<AuthorityState>`
+//!   (preemptible by `ReorgGate`).
+//! - **Ordered publication** (`authority::notice`): `Outbox` and
+//!   `TxPoolPublisher` deliver callbacks, relay updates, `RecentReject`, and
+//!   fee-estimator effects strictly after unlock (cooperatively draining pure
+//!   non-blocking prefixes inline on local fast-path admissions).
 //!
 //! Concurrency gates (`Pool::rank_rebuild`, `Pool::reads`) stay strictly outside
 //! `Store.state`, `Store.state` stays above leaf bookkeeping mutexes (`queues`

@@ -2,12 +2,12 @@
 //! committed atomically against `AuthorityState`.
 
 use super::{
-    jobs::Resolution,
+    jobs::{Job, Resolution},
     model::{
         Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Resolved, Source, hash_key,
         proposal_key,
     },
-    notice::{Batch, Effect, RelayRejectPolicy},
+    notice::{Batch, Effect, PreparedBatch, RelayRejectPolicy},
     state::{AuthorityState, OwnerEdit},
     store::{Commit, Store},
 };
@@ -293,132 +293,100 @@ pub(super) fn commit_ingress(
     Ok(batch)
 }
 
-/// Off-lock prepared state transition for one background resolution outcome,
-/// built once before `commit_attempt` so `state.write()` does no owner sizing,
-/// `Premises` cloning, or waiting-effect `HashSet` allocation.
-pub(super) enum PreparedResolution {
-    Ready {
-        view: u64,
-        before: Arc<Entry>,
+/// Off-lock prepared state change for one background resolution outcome.
+///
+/// Holds only the resolution-specific artifacts; [`Job`] supplies the single
+/// authoritative `(store, entry, view)` context at commit time. Waiting notices
+/// stay inside `PreparedBatch` until outbox quota reservation succeeds so retries
+/// neither rebuild nor drop `HashSet<Byte32>` inside `state.write()`.
+pub(super) enum ResolutionChange {
+    Verify {
         after: Arc<Entry>,
         resolved: Arc<Resolved>,
     },
-    Waiting {
-        view: u64,
-        before: Arc<Entry>,
+    Wait {
         after: Arc<Entry>,
         premises: Premises,
-        waiting_effects: Option<Vec<Effect>>,
+        notice: Option<PreparedBatch>,
     },
-    Rejected {
-        view: u64,
-        before: Arc<Entry>,
-        premises: Premises,
+    Reject {
         reject: Reject,
+        premises: Premises,
     },
 }
 
-fn check_resolution_target(
-    tx: &Commit<'_>,
-    before: &Arc<Entry>,
-    view: u64,
-    premises: &Premises,
-) -> Result<(), Error> {
-    if !tx.state().is_owner(before) {
-        return Err(Error::Stale);
-    }
-    tx.state().validate_premises(view, premises)
-}
-
-impl PreparedResolution {
-    pub(super) fn prepare(
-        before: &Arc<Entry>,
-        view: u64,
-        result: Resolution,
-    ) -> Result<Self, Error> {
+impl ResolutionChange {
+    pub(super) fn prepare(before: &Arc<Entry>, result: Resolution) -> Result<Self, Error> {
         match result {
-            Resolution::Rejected(reject, premises) => Ok(Self::Rejected {
-                view,
-                before: Arc::clone(before),
-                premises,
-                reject,
-            }),
+            Resolution::Rejected(reject, premises) => Ok(Self::Reject { reject, premises }),
             Resolution::Ready(resolved) => {
                 let after = before.try_with_phase(Phase::Verify(Arc::clone(&resolved)))?;
-                Ok(Self::Ready {
-                    view,
-                    before: Arc::clone(before),
-                    after,
-                    resolved,
-                })
+                Ok(Self::Verify { after, resolved })
             }
             Resolution::Waiting(keys, premises) => {
                 let after = before.try_with_phase(Phase::Waiting(keys))?;
-                let waiting_effects = Some(Effect::waiting(&after).into_iter().collect());
-                Ok(Self::Waiting {
-                    view,
-                    before: Arc::clone(before),
+                let effects = Effect::waiting(&after).into_iter().collect();
+                let notice = PreparedBatch::new(effects, before.source.notice_class())?;
+                Ok(Self::Wait {
                     after,
                     premises,
-                    waiting_effects,
+                    notice,
                 })
             }
         }
     }
 
-    pub(super) fn commit(&mut self, store: &Store) -> Result<Option<Arc<Batch>>, Error> {
+    pub(super) fn commit(&mut self, job: &Job) -> Result<Option<Arc<Batch>>, Error> {
+        self.commit_at(&job.store, &job.entry, job.view)
+    }
+
+    #[cfg(test)]
+    pub(super) fn commit_for_test(
+        &mut self,
+        store: &Store,
+        entry: &Arc<Entry>,
+        view: u64,
+    ) -> Result<Option<Arc<Batch>>, Error> {
+        self.commit_at(store, entry, view)
+    }
+
+    fn commit_at(
+        &mut self,
+        store: &Store,
+        entry: &Arc<Entry>,
+        view: u64,
+    ) -> Result<Option<Arc<Batch>>, Error> {
+        let (_, batch) = store.commit_with(|tx| {
+            if !tx.state().is_owner(entry) {
+                return Err(Error::Stale);
+            }
+            let premises = match self {
+                Self::Verify { resolved, .. } => &resolved.premises,
+                Self::Wait { premises, .. } | Self::Reject { premises, .. } => premises,
+            };
+            tx.state().validate_premises(view, premises)?;
+            match self {
+                Self::Verify { after, .. } => {
+                    let edit = OwnerEdit::replace(Arc::clone(entry), Arc::clone(after))?;
+                    tx.commit_single(edit, Vec::new(), entry.source.notice_class())
+                }
+                Self::Wait { after, notice, .. } => {
+                    let edit = OwnerEdit::replace(Arc::clone(entry), Arc::clone(after))?;
+                    tx.commit_single_prepared(edit, notice)
+                }
+                Self::Reject { reject, .. } => {
+                    commit_rejection_locked(tx, RejectTarget::Current(entry), reject.clone())
+                }
+            }
+        })?;
+        Ok(batch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_notice_ptr(&self) -> Option<*const Batch> {
         match self {
-            Self::Rejected {
-                view,
-                before,
-                premises,
-                reject,
-            } => {
-                let (_, batch) = store.commit_with(|tx| {
-                    check_resolution_target(tx, before, *view, premises)?;
-                    commit_rejection_locked(tx, RejectTarget::Current(before), reject.clone())
-                })?;
-                Ok(batch)
-            }
-            Self::Ready {
-                view,
-                before,
-                after,
-                resolved,
-            } => {
-                let (_, batch) = store.commit_with(|tx| {
-                    check_resolution_target(tx, before, *view, &resolved.premises)?;
-                    let edit = OwnerEdit::replace(Arc::clone(before), Arc::clone(after))?;
-                    tx.commit_single(edit, Vec::new(), before.source.notice_class())
-                })?;
-                Ok(batch)
-            }
-            Self::Waiting {
-                view,
-                before,
-                after,
-                premises,
-                waiting_effects,
-            } => {
-                // Take prebuilt waiting effects off-lock so `state.write()`
-                // performs zero `HashSet` cloning; rebuild off-lock only if an
-                // earlier outbox-full retry already moved them.
-                let mut effects = waiting_effects
-                    .take()
-                    .unwrap_or_else(|| Effect::waiting(after).into_iter().collect());
-                let result = store.commit_with(|tx| {
-                    check_resolution_target(tx, before, *view, premises)?;
-                    let edit = OwnerEdit::replace(Arc::clone(before), Arc::clone(after))?;
-                    tx.commit_single(
-                        edit,
-                        std::mem::take(&mut effects),
-                        before.source.notice_class(),
-                    )
-                });
-                // Drop any unmoved effects strictly outside `state.write()`.
-                drop(effects);
-                result.map(|(_, batch)| batch)
-            }
+            Self::Wait { notice, .. } => notice.as_ref().map(PreparedBatch::batch_ptr),
+            _ => None,
         }
     }
 }

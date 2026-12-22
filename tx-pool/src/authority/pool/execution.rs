@@ -1,7 +1,26 @@
 //! Worker execution and complete job settlement for the single `Pool`.
 
-use super::*;
-use crate::verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL};
+use super::{
+    super::{
+        ingress,
+        jobs::{self, Job, Resolution, Verified},
+        membership,
+        model::{Error, FullReason, Phase, Premises, Resolved, Source},
+        notice::Class,
+        queue::{WorkSelection, WorkStage},
+        state::OwnerEdit,
+    },
+    Pool,
+};
+use crate::{
+    compute::{ComputePermit, PermitLease},
+    error::Reject,
+    verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL},
+};
+use ckb_script::ChunkCommand;
+use ckb_snapshot::Snapshot;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 /// Remote transactions burning at least this much VM CPU trigger work-conserving
 /// soft pacing on their originating peer so honest peers are never starved.
@@ -28,21 +47,13 @@ impl Pool {
     pub(super) async fn requeue(&self, job: &Job) -> Result<(), Error> {
         let after = job.entry.try_with_phase(Phase::Resolve)?;
         while job.current() {
-            let result = self
-                .commit_attempt(|| {
-                    let (_, batch) = self.store.commit_with(|tx| {
-                        if !tx.state().is_owner(&job.entry) {
-                            return Err(Error::Stale);
-                        }
-                        let edit = super::super::state::OwnerEdit::replace(
-                            Arc::clone(&job.entry),
-                            Arc::clone(&after),
-                        )?;
-                        tx.commit_single(edit, Vec::new(), Class::Trusted)
-                    })?;
-                    Ok(batch)
-                })
-                .await;
+            let result = self.store.commit_with(|tx| {
+                if !tx.state().is_owner(&job.entry) {
+                    return Err(Error::Stale);
+                }
+                let edit = OwnerEdit::replace(Arc::clone(&job.entry), Arc::clone(&after))?;
+                tx.commit_single(edit, Vec::new(), Class::Trusted)
+            });
             match result {
                 Ok(_) => return Ok(()),
                 Err(Error::Stale) => tokio::task::yield_now().await,
@@ -56,14 +67,14 @@ impl Pool {
         &self,
         job: &Job,
         reject: Reject,
-        premises: Premises,
+        premises: &Premises,
     ) -> Result<JobSettlement, Error> {
         let result = self
             .commit_attempt(|| {
                 ingress::commit_rejection(
                     &self.store,
                     job.view,
-                    &premises,
+                    premises,
                     ingress::RejectTarget::Current(&job.entry),
                     reject.clone(),
                 )
@@ -81,7 +92,7 @@ impl Pool {
 
     async fn reject_capacity(&self, job: &Job, reason: FullReason) -> Result<(), Error> {
         let _ = self
-            .reject_job(job, Reject::Full(reason.to_string()), Premises::default())
+            .reject_job(job, Reject::Full(reason.to_string()), &Premises::default())
             .await?;
         Ok(())
     }
@@ -114,8 +125,8 @@ impl Pool {
         } else {
             FullPolicy::RejectCapacity
         };
-        let result = match ingress::PreparedResolution::prepare(&job.entry, job.view, resolution) {
-            Ok(mut prepared) => self.commit_attempt(|| prepared.commit(&self.store)).await,
+        let result = match ingress::ResolutionChange::prepare(&job.entry, resolution) {
+            Ok(mut change) => self.commit_attempt(|| change.commit(job)).await,
             Err(error) => Err(error),
         };
         match result {
@@ -127,7 +138,7 @@ impl Pool {
     async fn settle_verification(
         &self,
         job: &Job,
-        resolved: &super::super::model::Resolved,
+        resolved: &Resolved,
         verified: Result<Verified, Error>,
     ) -> Result<(), Error> {
         if self.store.is_stopped() {
@@ -150,9 +161,7 @@ impl Pool {
             }
             Err(Error::Rejected(reject)) => {
                 let is_budget_timeout = matches!(reject, Reject::ExcessiveVerifyTime);
-                if self
-                    .reject_job(job, reject, resolved.premises.clone())
-                    .await?
+                if self.reject_job(job, reject, &resolved.premises).await?
                     == JobSettlement::Committed
                     && is_budget_timeout
                     && let Source::Remote { origin, .. } = job.entry.source
@@ -256,8 +265,8 @@ impl Pool {
     async fn verify_and_settle_job(
         &self,
         job: &Job,
-        resolved: Arc<super::super::model::Resolved>,
-        snapshot: Option<Arc<ckb_snapshot::Snapshot>>,
+        resolved: Arc<Resolved>,
+        snapshot: Option<Arc<Snapshot>>,
         cpu: ComputePermit,
         commands: &mut watch::Receiver<ChunkCommand>,
     ) -> Result<(), Error> {

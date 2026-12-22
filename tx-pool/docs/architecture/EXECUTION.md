@@ -333,10 +333,9 @@ its orderly-stop path. The active reservation is released only when the Job drop
 after its computation results. Owner residency and effect-batch capacity
 have separate lifetimes and are not released by that marker.
 
-[Ingress](../../src/authority/ingress.rs) (`PreparedResolution`) prepares the exhaustive resolution
-result once off-lock before `commit_attempt` (reusing `Resolved::charge()` computed by `Resolved::try_new` in O(1)): Ready validates its original premises and installs Verify;
-Waiting installs its keys and derives any remote parent request from that same
-owner; Rejected validates its premises and commits the rejection. Fresh P2P and
+[Ingress](../../src/authority/ingress.rs) (`ResolutionChange`) prepares the exhaustive resolution
+result once off-lock before `commit_attempt` (reusing `Resolved::charge()` computed by `Resolved::try_new` in O(1), and pre-building any waiting notice inside `PreparedBatch` so retries under `NoticeOutbox` backpressure neither rebuild nor destroy effects inside `state.write()`), then commits against the single `Job` context (`is_owner` + `validate_premises`): `Verify` installs Verify;
+`Wait` installs its keys and reserves the prepared parent request only after quota succeeds; `Reject` commits the rejection. Fresh P2P and
 proposal batches also use `commit_ingress_chunk` to commit conflict-free,
 within-budget prefixes of up to 32 transactions under a single write lock while
 preserving proportional Tokio cooperative yields and exact single-transaction
@@ -423,7 +422,8 @@ displaced `Phase::Verify` `before` owner) and release `ActivePermit` strictly
 before awaiting outbox publication (`await_publication` / service-owned `wait_publish` task).
 Only the request's `RequestGate` permit (held by the service-owned task so an
 unpolled caller future never pins it past shutdown, and reclaimed immediately
-via `reply.closed()` if a `WaitPublish` caller drops its future) and any async-fallback `direct` slot stay held until
+via `reply.closed()` if a `WaitPublish` caller drops its future; `Arc<Pool>` is
+always dropped strictly before releasing `RequestPermit`) and any async-fallback `direct` slot stay held until
 publication finishes. Background jobs likewise release their worker and active
 permit after commit because `Outbox` owns the remaining obligations.
 Reconciliation and publication do not acquire compute slots.

@@ -5,7 +5,7 @@ use super::{BUDGET_COOLDOWN_TTL, Store};
 use crate::authority::{
     budget::Limits,
     model::{Entry, Error, OutPointKey, Source},
-    notice::{Batch, Class, Effect},
+    notice::{Batch, Class, Effect, PreparedBatch},
     state::{AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit},
 };
 use ckb_network::PeerIndex;
@@ -99,23 +99,27 @@ impl Commit<'_> {
         self.now
     }
 
-    fn reserve_effects(&mut self, effects: Vec<Effect>, class: Class) -> Result<(), Error> {
-        if effects.is_empty() {
+    fn reserve_prepared(&mut self, prepared: &mut Option<PreparedBatch>) -> Result<(), Error> {
+        if prepared.is_none() {
             return Ok(());
         }
         if self.batch.is_some() {
             return Err(Error::Fault("duplicate commit notice batch"));
         }
-        self.batch = self.store.outbox.commit(effects, class)?;
+        self.batch = self.store.outbox.commit_prepared(prepared)?;
         Ok(())
     }
 
-    pub(in crate::authority) fn commit_batch(
+    fn reserve_effects(&mut self, effects: Vec<Effect>, class: Class) -> Result<(), Error> {
+        let mut prepared = PreparedBatch::new(effects, class)?;
+        self.reserve_prepared(&mut prepared)
+    }
+
+    fn commit_batch_with_notice(
         &mut self,
         edits: EditBatch,
         wake_keys: Vec<OutPointKey>,
-        effects: Vec<Effect>,
-        class: Class,
+        reserve: impl FnOnce(&mut Self) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let usage = if !edits.is_empty() || !wake_keys.is_empty() {
             Some(self.state.preflight_edits(
@@ -127,7 +131,7 @@ impl Commit<'_> {
         } else {
             None
         };
-        self.reserve_effects(effects, class)?;
+        reserve(self)?;
         if let Some(usage) = usage {
             self.state.apply_edits(
                 edits,
@@ -138,6 +142,26 @@ impl Commit<'_> {
             )?;
         }
         Ok(())
+    }
+
+    pub(in crate::authority) fn commit_batch(
+        &mut self,
+        edits: EditBatch,
+        wake_keys: Vec<OutPointKey>,
+        effects: Vec<Effect>,
+        class: Class,
+    ) -> Result<(), Error> {
+        self.commit_batch_with_notice(edits, wake_keys, |tx| tx.reserve_effects(effects, class))
+    }
+
+    pub(in crate::authority) fn commit_single_prepared(
+        &mut self,
+        edit: OwnerEdit,
+        notice: &mut Option<PreparedBatch>,
+    ) -> Result<(), Error> {
+        self.commit_batch_with_notice(EditBatch::one(edit), Vec::new(), |tx| {
+            tx.reserve_prepared(notice)
+        })
     }
 
     pub(in crate::authority) fn commit_edits(

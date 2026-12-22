@@ -1,9 +1,34 @@
 //! Direct and queued submission, removal and internal fixture admission.
 
-use super::super::model::{Premises, Resolved, hash_key};
-use super::super::store::PublishMode;
-use super::*;
+use super::{
+    super::{
+        budget::ActivePermit,
+        ingress,
+        jobs::{self, Resolution, Verified},
+        membership,
+        model::{Entry, Error, FullReason, Phase, Premises, Resolved, Source, hash_key},
+        notice::{Batch, Class},
+        store::{PublishMode, Store},
+    },
+    FastCapacityError, Pool,
+};
+use crate::{
+    compute::ComputePermit,
+    error::Reject,
+    service::{BoundedTransaction, LocalRemovalCompetingProgress},
+    verification::non_contextual_verify,
+};
+use ckb_app_config::TxPoolConfig;
+use ckb_network::PeerIndex;
+use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
+use ckb_types::{
+    core::{Cycle, TransactionView, error::OutPointError, tx_pool::EntryCompleted},
+    packed::Byte32,
+};
+use ckb_verification::cache::TxVerificationCache;
+use std::sync::Arc;
+use tokio::sync::{RwLock, watch};
 
 // Verification/admission capacity is an ordinary local refusal. Errors from
 // publication keep their service-failure meaning and do not pass this boundary.

@@ -14,13 +14,11 @@ pub(crate) use super::relay::{RelayDrain, RelaySink};
 pub use super::store::VerifyObserverHook;
 use super::{
     budget::ActivePermit,
-    chain, ingress,
-    jobs::{self, Job, Resolution, Verified},
-    membership,
-    model::{Entry, FullReason, Phase, Premises, Source},
-    notice::{Class, Effect},
+    chain, membership,
+    model::{FullReason, Source},
+    notice::Effect,
     query,
-    queue::{WorkSelection, WorkStage},
+    queue::WorkStage,
     relay::production_authority_relay_mailbox,
     store::{ExpiryCursors, Store},
     template::Driver,
@@ -30,25 +28,17 @@ use crate::{
     block_assembler::{BlockAssembler, BoundedCandidateUncle},
     callback::Callbacks,
     component::recent_reject::RecentReject,
-    compute::{
-        ComputeError, ComputePermit, ComputePool, LocalTask, PermitLease, VerificationControl,
-    },
+    compute::{ComputeError, ComputePermit, ComputePool, LocalTask, VerificationControl},
     error::Reject,
     network::TxPoolNetworkHandle,
-    service::{BoundedTransaction, ChainControl, ChainReorgArgs, LocalRemovalCompetingProgress},
+    service::{ChainControl, ChainReorgArgs},
     util::block_offload,
-    verification::non_contextual_verify,
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_async_runtime::Handle;
 use ckb_fee_estimator::FeeEstimator;
-use ckb_network::PeerIndex;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
-use ckb_types::{
-    core::{Cycle, TransactionView, error::OutPointError, tx_pool::EntryCompleted},
-    packed::Byte32,
-};
 use ckb_verification::cache::TxVerificationCache;
 use std::{
     sync::Arc,
@@ -123,6 +113,8 @@ pub(crate) struct Pool {
     // Held from before snapshot capture through the blocking disk write.
     save_gate: Arc<AsyncMutex<()>>,
     stopped: CancellationToken,
+    #[cfg(test)]
+    wait_publish_entered: std::sync::atomic::AtomicUsize,
 }
 
 impl Pool {
@@ -192,6 +184,8 @@ impl Pool {
                 estimator,
                 save_gate: Arc::new(AsyncMutex::new(())),
                 stopped: CancellationToken::new(),
+                #[cfg(test)]
+                wait_publish_entered: std::sync::atomic::AtomicUsize::new(0),
             }),
             relay,
             drain,
@@ -285,6 +279,18 @@ impl Pool {
 
     pub(crate) fn persistence_eligible(&self) -> bool {
         !self.store.is_faulted() && self.store.outbox.drained()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_wait_publish_for_test(&self) {
+        self.wait_publish_entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_publish_entered_for_test(&self) -> usize {
+        self.wait_publish_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn runtime_workers(handle: &Handle) -> Result<usize, Error> {

@@ -237,6 +237,46 @@ impl State {
     }
 }
 
+/// Pre-sized effect batch prepared off-lock so `state.write()` only validates
+/// batch limits and outbox quota before consuming it. On `Error::Full` or
+/// `Error::Stale`, ownership stays with the caller for zero-copy retry and
+/// off-lock drop.
+pub(super) struct PreparedBatch {
+    batch: Arc<Batch>,
+}
+
+impl PreparedBatch {
+    pub(super) fn new(effects: Vec<Effect>, class: Class) -> Result<Option<Self>, Error> {
+        if effects.is_empty() {
+            return Ok(None);
+        }
+        let base = effects
+            .capacity()
+            .checked_mul(size_of::<Effect>())
+            .and_then(|b| b.checked_add(size_of::<Batch>()))
+            .ok_or(Error::Full("notice vector arithmetic".into()))?;
+        let bytes = effects
+            .iter()
+            .try_fold(base, |sum, effect| sum.checked_add(effect.bytes()?))
+            .ok_or(Error::Full("notice byte arithmetic".into()))?;
+        Ok(Some(Self {
+            batch: Arc::new(Batch {
+                effects,
+                charge: Charge { items: 1, bytes },
+                class,
+                ready: AtomicBool::new(false),
+                published: AtomicBool::new(false),
+                completed: Notify::new(),
+            }),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn batch_ptr(&self) -> *const Batch {
+        Arc::as_ptr(&self.batch)
+    }
+}
+
 pub(super) struct Outbox {
     state: Mutex<State>,
     // Only the publisher runs blocking endpoints. Inline activation shares
@@ -358,46 +398,43 @@ impl Outbox {
         }))
     }
 
-    /// Reserve quota and append one indivisible batch under a single outbox lock.
-    /// The caller must activate the returned batch only after releasing its
-    /// authority write lock.
+    /// Validate limits, reserve quota, and consume one pre-built batch under a
+    /// single outbox lock. On any error, `prepared` remains untouched so retry
+    /// or off-lock drop never rebuilds or destroys effects inside `state.write()`.
+    pub(super) fn commit_prepared(
+        self: &Arc<Self>,
+        prepared: &mut Option<PreparedBatch>,
+    ) -> Result<Option<Arc<Batch>>, Error> {
+        let Some(ready) = prepared.as_ref() else {
+            return Ok(None);
+        };
+        let batch_limit = match ready.batch.class {
+            Class::Remote => &self.remote_batch,
+            Class::Trusted => &self.trusted_batch,
+            Class::Critical => &self.critical_batch,
+        };
+        if ready.batch.effects.len() > batch_limit.effects
+            || ready.batch.charge.bytes > batch_limit.bytes
+        {
+            return Err(Error::Full("indivisible notice batch".into()));
+        }
+        let mut state = self.state.lock();
+        state.reserve_quota(ready.batch.charge, ready.batch.class)?;
+        let Some(ready) = prepared.take() else {
+            return Ok(None);
+        };
+        state.append_batch(&ready.batch);
+        Ok(Some(ready.batch))
+    }
+
+    #[cfg(test)]
     pub(super) fn commit(
         self: &Arc<Self>,
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<Option<Arc<Batch>>, Error> {
-        if effects.is_empty() {
-            return Ok(None);
-        }
-        let base = effects
-            .capacity()
-            .checked_mul(size_of::<Effect>())
-            .and_then(|b| b.checked_add(size_of::<Batch>()))
-            .ok_or(Error::Full("notice vector arithmetic".into()))?;
-        let bytes = effects
-            .iter()
-            .try_fold(base, |sum, effect| sum.checked_add(effect.bytes()?))
-            .ok_or(Error::Full("notice byte arithmetic".into()))?;
-        let batch_limit = match class {
-            Class::Remote => &self.remote_batch,
-            Class::Trusted => &self.trusted_batch,
-            Class::Critical => &self.critical_batch,
-        };
-        if effects.len() > batch_limit.effects || bytes > batch_limit.bytes {
-            return Err(Error::Full("indivisible notice batch".into()));
-        }
-        let batch = Arc::new(Batch {
-            effects,
-            charge: Charge { items: 1, bytes },
-            class,
-            ready: AtomicBool::new(false),
-            published: AtomicBool::new(false),
-            completed: Notify::new(),
-        });
-        let mut state = self.state.lock();
-        state.reserve_quota(batch.charge, class)?;
-        state.append_batch(&batch);
-        Ok(Some(batch))
+        let mut prepared = PreparedBatch::new(effects, class)?;
+        self.commit_prepared(&mut prepared)
     }
 
     pub(super) fn pending_reject(&self, hash: &Byte32) -> Option<String> {

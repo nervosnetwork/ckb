@@ -327,9 +327,9 @@ impl<'a> Sequence<'a> {
                         .resolved(),
                     ))
                 };
-                ingress::PreparedResolution::prepare(&owner, view, result)
+                ingress::ResolutionChange::prepare(&owner, result)
                     .unwrap()
-                    .commit(&self.store)
+                    .commit_for_test(&self.store, &owner, view)
                     .unwrap();
             }
             Command::Admit(id) => {

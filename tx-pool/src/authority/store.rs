@@ -33,8 +33,8 @@ use ckb_util::parking_lot::Mutex;
 use ckb_util::parking_lot::{RwLock, RwLockReadGuard};
 use commit::ReorgGate;
 use std::{
-    collections::BTreeSet,
-    ops::Bound::{self, Excluded, Included, Unbounded},
+    collections::{BTreeSet, btree_set},
+    ops::Bound::{Excluded, Included, Unbounded},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -107,57 +107,97 @@ pub(super) struct ExpiryCursors {
     accepted: Option<(u64, [u8; 32])>,
 }
 
-struct ExpiryPager<'a, T> {
-    index: &'a BTreeSet<(T, [u8; 32])>,
-    owners: &'a FastHashMap<[u8; 32], Arc<Entry>>,
-    results: &'a mut Vec<Arc<Entry>>,
+/// Single-pass cyclic iterator over expired keys in one ordered `BTreeSet`
+/// index, starting strictly after the previous cursor and wrapping at most once
+/// to `..=cursor` so every expired entry is visited at most once per tick.
+struct CyclicExpiredIter<'a, T: Copy + Ord, F> {
+    first: btree_set::Range<'a, (T, [u8; 32])>,
+    wrap: Option<btree_set::Range<'a, (T, [u8; 32])>>,
+    is_expired: F,
 }
 
-impl<T: Copy + Ord> ExpiryPager<'_, T> {
-    fn take_page(
-        &mut self,
-        is_expired: impl Fn(T) -> bool,
-        cursor: &mut Option<(T, [u8; 32])>,
-        stop_before: Option<(T, [u8; 32])>,
-        limit: usize,
-    ) -> (usize, Option<(T, [u8; 32])>) {
-        if limit == 0 {
-            return (0, None);
+impl<T: Copy + Ord, F: Fn(T) -> bool> Iterator for CyclicExpiredIter<'_, T, F> {
+    type Item = (T, [u8; 32]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(&key @ (at, _)) = self.first.next()
+            && (self.is_expired)(at)
+        {
+            return Some(key);
         }
-        let mut first = None;
-        let mut last = None;
-        let mut taken = 0usize;
-        let mut scan = |start: Bound<(T, [u8; 32])>, end: Bound<(T, [u8; 32])>| {
-            if taken == limit {
-                return;
+        // Once the tail either ends or hits the first non-expired key, wrap at
+        // most once to `..=cursor`.
+        if let Some(wrap) = self.wrap.take() {
+            self.first = wrap;
+            if let Some(&key @ (at, _)) = self.first.next()
+                && (self.is_expired)(at)
+            {
+                return Some(key);
             }
-            for &key @ (at, hash) in self.index.range((start, end)) {
-                if taken == limit || !is_expired(at) {
-                    break;
-                }
-                if let Some(owner) = self.owners.get(&hash) {
-                    self.results.push(Arc::clone(owner));
-                    first.get_or_insert(key);
-                    last = Some(key);
-                    taken = taken.saturating_add(1);
-                }
-            }
+        }
+        None
+    }
+}
+
+/// Resumable per-index scan holding one cyclic iterator and updating its
+/// persistent cursor on [`Self::finish`] (resetting to `None` only once the
+/// iterator proves every currently expired entry was visited).
+struct ExpiryScan<'a, T: Copy + Ord, F> {
+    cursor: &'a mut Option<(T, [u8; 32])>,
+    iter: CyclicExpiredIter<'a, T, F>,
+    last: Option<(T, [u8; 32])>,
+    exhausted: bool,
+}
+
+impl<'a, T: Copy + Ord, F: Fn(T) -> bool> ExpiryScan<'a, T, F> {
+    fn new(
+        index: &'a BTreeSet<(T, [u8; 32])>,
+        cursor: &'a mut Option<(T, [u8; 32])>,
+        is_expired: F,
+    ) -> Self {
+        let (first, wrap) = match *cursor {
+            Some(key) => (
+                index.range((Excluded(key), Unbounded)),
+                Some(index.range((Unbounded, Included(key)))),
+            ),
+            None => (index.range(..), None),
         };
-        match (*cursor, stop_before) {
-            (None, None) => scan(Unbounded, Unbounded),
-            (Some(cur), None) => {
-                scan(Excluded(cur), Unbounded);
-                scan(Unbounded, Included(cur));
-            }
-            (Some(cur), Some(stop)) if cur < stop => scan(Excluded(cur), Excluded(stop)),
-            (Some(cur), Some(stop)) => {
-                scan(Excluded(cur), Unbounded);
-                scan(Unbounded, Excluded(stop));
-            }
-            (None, Some(stop)) => scan(Unbounded, Excluded(stop)),
+        Self {
+            cursor,
+            iter: CyclicExpiredIter {
+                first,
+                wrap,
+                is_expired,
+            },
+            last: None,
+            exhausted: false,
         }
-        *cursor = (taken == limit).then_some(last).flatten();
-        (taken, first)
+    }
+
+    fn fill(
+        &mut self,
+        owners: &FastHashMap<[u8; 32], Arc<Entry>>,
+        results: &mut Vec<Arc<Entry>>,
+        target: usize,
+    ) {
+        while !self.exhausted && results.len() < target {
+            let Some(key @ (_, hash)) = self.iter.next() else {
+                self.exhausted = true;
+                break;
+            };
+            if let Some(owner) = owners.get(&hash) {
+                results.push(Arc::clone(owner));
+                self.last = Some(key);
+            }
+        }
+    }
+
+    fn finish(self) {
+        if self.exhausted {
+            *self.cursor = None;
+        } else if let Some(last) = self.last {
+            *self.cursor = Some(last);
+        }
     }
 }
 /// Snapshot of one dirty dependency's wake page for off-lock DB checks.
@@ -742,39 +782,16 @@ impl Store {
         }
         let state = self.state.read();
         let mut results = Vec::with_capacity(max.min(32));
-        let accepted_share = max.div_ceil(2);
-        let (taken_accepted, first_accepted) = ExpiryPager {
-            index: &state.accepted_times,
-            owners: &state.owners,
-            results: &mut results,
-        }
-        .take_page(
-            |at| at < accepted_before,
-            &mut cursors.accepted,
-            None,
-            accepted_share,
-        );
-        let remaining = max.saturating_sub(results.len());
-        ExpiryPager {
-            index: &state.deadlines,
-            owners: &state.owners,
-            results: &mut results,
-        }
-        .take_page(|at| at <= now, &mut cursors.deadline, None, remaining);
-        let remaining = max.saturating_sub(results.len());
-        if taken_accepted == accepted_share && remaining > 0 {
-            ExpiryPager {
-                index: &state.accepted_times,
-                owners: &state.owners,
-                results: &mut results,
-            }
-            .take_page(
-                |at| at < accepted_before,
-                &mut cursors.accepted,
-                first_accepted,
-                remaining,
-            );
-        }
+        let mut accepted = ExpiryScan::new(&state.accepted_times, &mut cursors.accepted, |at| {
+            at < accepted_before
+        });
+        let mut deadlines =
+            ExpiryScan::new(&state.deadlines, &mut cursors.deadline, |at| at <= now);
+        accepted.fill(&state.owners, &mut results, max.div_ceil(2));
+        deadlines.fill(&state.owners, &mut results, max);
+        accepted.fill(&state.owners, &mut results, max);
+        accepted.finish();
+        deadlines.finish();
         results
     }
 

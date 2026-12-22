@@ -838,13 +838,13 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
     // 1. Accepting a waited-on parent records `dirty_wakes` before `commit_wake`.
     insert(&store, entry(&store, parent.clone(), local.source));
     insert(&store, entry(&store, child.clone(), remote.source));
-    ingress::PreparedResolution::prepare(
-        &current(&child),
-        store.snapshot().0,
+    let child_owner = current(&child);
+    ingress::ResolutionChange::prepare(
+        &child_owner,
         Resolution::Waiting(op_keys([parent_out.clone()]), Premises::default()),
     )
     .unwrap()
-    .commit(&store)
+    .commit_for_test(&store, &child_owner, store.snapshot().0)
     .unwrap();
     admit(&parent, local, 1_000);
     assert_state(
@@ -865,13 +865,12 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
     // 2. Stale `commit_admission` against a superseded owner rejects without mutating state.
     let stale_child = current(&child);
     let stale_verified = verification_fixture(&store, &stale_child, 1_000, 19, Status::Pending);
-    ingress::PreparedResolution::prepare(
+    ingress::ResolutionChange::prepare(
         &stale_child,
-        store.snapshot().0,
         Resolution::Ready(Arc::clone(stale_verified.resolved())),
     )
     .unwrap()
-    .commit(&store)
+    .commit_for_test(&store, &stale_child, store.snapshot().0)
     .unwrap();
     assert!(matches!(
         commit_verified(

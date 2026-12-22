@@ -1,16 +1,25 @@
 use super::*;
-use crate::authority::chain::ClearScope;
-use crate::authority::model::hash_key;
+use crate::authority::{
+    chain::ClearScope,
+    ingress,
+    jobs::{self, Resolution},
+    model::{Entry, Phase, Premises, Status, hash_key},
+    notice::Class,
+    queue::WorkSelection,
+    state::OwnerEdit,
+    tests::common::*,
+};
 use crate::compute::PauseScope;
 use crate::persisted::PersistenceSnapshot;
-use crate::service::{TxPoolController, TxPoolServiceBuilder};
+use crate::service::{TxPoolController, TxPoolServiceBuilder, TxVerificationResult};
 use crate::{
-    authority::{model::Status, state::OwnerEdit, tests::common::*},
-    callback::Callbacks,
-    service::TxVerificationResult,
-    test_support::DummyTxPoolNetwork,
+    callback::Callbacks, test_support::DummyTxPoolNetwork, verification::non_contextual_verify,
 };
-use ckb_types::{core::tx_pool::TxStatus, packed::OutPoint};
+use ckb_network::PeerIndex;
+use ckb_types::{
+    core::{TransactionView, error::OutPointError, tx_pool::TxStatus},
+    packed::{Byte32, OutPoint},
+};
 use ckb_util::Mutex;
 use ckb_verification::cache::init_cache;
 use futures_util::FutureExt;
@@ -1743,7 +1752,7 @@ async fn claimed_worker_retains_rejection_under_remote_notice_pressure_while_tru
             .reject_job(
                 &job,
                 Reject::Full("retained result".into()),
-                Premises::default(),
+                &Premises::default(),
             )
             .await?;
         job.mark_handled();
@@ -4184,36 +4193,33 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     drop(remote_full);
 }
 
+fn make_expired_remote(nonce: u32, arrival: u64, deadline: Instant) -> (Byte32, Arc<Entry>) {
+    let tx = output_tx(nonce);
+    let hash = tx.hash();
+    let entry = Entry::try_new(
+        Arc::new(tx),
+        arrival,
+        crate::authority::model::Source::Remote {
+            origin: crate::authority::model::RemoteOrigin {
+                peer: 1.into(),
+                deadline,
+            },
+            cycles: Some(1_000),
+        },
+        Phase::Resolve,
+    )
+    .unwrap();
+    (hash, entry)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expiry_cursors_ensure_cross_index_fairness_continuous_arrival_and_intra_index_rotation() {
+async fn expiry_cursors_fixed_backlog_and_single_index_borrowing() {
     use crate::authority::store::ExpiryCursors;
 
     let expired_at = Instant::now()
         .checked_sub(Duration::from_secs(10))
         .unwrap_or_else(Instant::now);
-    let make_expired_remote = |nonce: u32, arrival: u64| {
-        let tx = output_tx(nonce);
-        let hash = tx.hash();
-        let entry = Entry::try_new(
-            Arc::new(tx),
-            arrival,
-            crate::authority::model::Source::Remote {
-                origin: crate::authority::model::RemoteOrigin {
-                    peer: 1.into(),
-                    deadline: expired_at,
-                },
-                cycles: Some(1_000),
-            },
-            Phase::Resolve,
-        )
-        .unwrap();
-        (hash, entry)
-    };
 
-    // 1. Fixed backlog of 31, 32, 33, and 64 permanently blocked Remote entries:
-    //    expired Accepted retires on tick 1 via its guaranteed half-share,
-    //    blocked Remotes stay intact, and once pressure lifts all Remotes drain
-    //    at full 32/tick single-index borrowing and reset the cursors.
     for blocked_remote in [31usize, 32, 33, 64] {
         let cfg = config();
         let store = Store::new(chain_snapshot(), &cfg).unwrap();
@@ -4227,6 +4233,7 @@ async fn expiry_cursors_ensure_cross_index_fairness_continuous_arrival_and_intra
             let (hash, remote) = make_expired_remote(
                 9_200 + u32::try_from(i).unwrap(),
                 u64::try_from(i + 1).unwrap(),
+                expired_at,
             );
             remote_hashes.push(hash);
             insert(&store, remote);
@@ -4269,82 +4276,327 @@ async fn expiry_cursors_ensure_cross_index_fairness_continuous_arrival_and_intra
             "completed empty sweep must reset both cursors"
         );
     }
+}
 
-    // 2. Continuous arrival: 33 newly-expired Remote entries arrive every tick
-    //    (all succeeding without Outbox saturation), while one expired Accepted
-    //    entry is present. Dual cursors must still retire Accepted on tick 1
-    //    and sustain full 32/tick throughput across 60 ticks.
-    {
-        let cfg = config();
-        let store = Store::new(chain_snapshot(), &cfg).unwrap();
-        let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
-        let expired_accepted = output_tx(9_998);
-        let accepted_hash = expired_accepted.hash();
-        store.accept_pending(expired_accepted);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_cursors_continuous_remote_arrival_never_starves_accepted() {
+    use crate::authority::store::ExpiryCursors;
 
-        let mut cursors = ExpiryCursors::default();
-        let mut next_nonce = 10_000u32;
-        let mut next_arrival = 100u64;
-        for tick in 0..60usize {
-            for _ in 0..33 {
-                let (_, remote) = make_expired_remote(next_nonce, next_arrival);
-                next_nonce += 1;
-                next_arrival += 1;
-                insert(&store, remote);
-            }
-            let before_owners = store.capture_all().owners.len();
-            pool.expire_and_publish_metrics(&mut cursors).unwrap();
-            let retired = before_owners - store.capture_all().owners.len();
-            assert_eq!(retired, 32, "tick {tick}: must use full 32-entry budget");
-            if tick == 0 {
-                assert!(
-                    store.owner_of(&accepted_hash).is_none(),
-                    "expired accepted entry must retire on tick 1 under continuous remote arrival"
-                );
-            }
-        }
-    }
+    let expired_at = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(Instant::now);
+    let cfg = config();
+    let store = Store::new(chain_snapshot(), &cfg).unwrap();
+    let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+    let expired_accepted = output_tx(9_998);
+    let accepted_hash = expired_accepted.hash();
+    store.accept_pending(expired_accepted);
 
-    // 3. Intra-index rotation: 64 permanently blocked expired Remote entries
-    //    plus 1 expired Proposal{remote: Some(_)} entry (same `deadlines` index,
-    //    but `Class::Trusted` outbox headroom). The deadline cursor rotates past
-    //    all blocked Remotes and retires the Proposal within 3 ticks.
-    {
-        let cfg = config();
-        let store = Store::new(chain_snapshot(), &cfg).unwrap();
-        let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
-        let remote_full = store
-            .outbox
-            .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
-
-        for i in 0..64u32 {
-            let (_, remote) = make_expired_remote(20_000 + i, u64::from(i + 1));
+    let mut cursors = ExpiryCursors::default();
+    let mut next_nonce = 10_000u32;
+    let mut next_arrival = 100u64;
+    for tick in 0..60usize {
+        for _ in 0..33 {
+            let (_, remote) = make_expired_remote(next_nonce, next_arrival, expired_at);
+            next_nonce += 1;
+            next_arrival += 1;
             insert(&store, remote);
         }
-        let proposal_tx = output_tx(29_999);
-        let proposal_hash = proposal_tx.hash();
-        let proposal_entry = Entry::try_new(
-            Arc::new(proposal_tx),
-            100,
-            crate::authority::model::Source::Proposal {
-                remote: Some(crate::authority::model::RemoteOrigin {
-                    peer: 1.into(),
-                    deadline: expired_at,
-                }),
-            },
-            Phase::Resolve,
-        )
-        .unwrap();
-        insert(&store, proposal_entry);
-
-        let mut cursors = ExpiryCursors::default();
-        for _ in 0..3 {
-            pool.expire_and_publish_metrics(&mut cursors).unwrap();
+        let before_owners = store.capture_all().owners.len();
+        pool.expire_and_publish_metrics(&mut cursors).unwrap();
+        let retired = before_owners - store.capture_all().owners.len();
+        assert_eq!(retired, 32, "tick {tick}: must use full 32-entry budget");
+        if tick == 0 {
+            assert!(
+                store.owner_of(&accepted_hash).is_none(),
+                "expired accepted entry must retire on tick 1 under continuous remote arrival"
+            );
         }
-        assert!(
-            store.owner_of(&proposal_hash).is_none(),
-            "deadline cursor must rotate past 64 blocked Remotes to retire expired Proposal"
-        );
-        drop(remote_full);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_cursors_intra_index_rotation_reaches_third_page() {
+    use crate::authority::store::ExpiryCursors;
+
+    // Place the target Proposal strictly AFTER all 64 blocked Remote entries in
+    // `state.deadlines` (`remote_deadline < proposal_deadline <= now`) so it is
+    // deterministically rank #65 (page 3), never accidentally sorted earlier by
+    // blake2b transaction hash.
+    let proposal_deadline = Instant::now();
+    let remote_deadline = proposal_deadline
+        .checked_sub(Duration::from_millis(1))
+        .expect("process uptime must exceed 1ms");
+    assert!(remote_deadline < proposal_deadline);
+
+    let cfg = config();
+    let store = Store::new(chain_snapshot(), &cfg).unwrap();
+    let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+    let remote_full = store
+        .outbox
+        .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+
+    for i in 0..64u32 {
+        let (_, remote) = make_expired_remote(20_000 + i, u64::from(i + 1), remote_deadline);
+        insert(&store, remote);
+    }
+    let proposal_tx = output_tx(29_999);
+    let proposal_hash = proposal_tx.hash();
+    let proposal_entry = Entry::try_new(
+        Arc::new(proposal_tx),
+        100,
+        crate::authority::model::Source::Proposal {
+            remote: Some(crate::authority::model::RemoteOrigin {
+                peer: 1.into(),
+                deadline: proposal_deadline,
+            }),
+        },
+        Phase::Resolve,
+    )
+    .unwrap();
+    insert(&store, proposal_entry);
+
+    let mut cursors = ExpiryCursors::default();
+    for tick in 1..=2usize {
+        pool.expire_and_publish_metrics(&mut cursors).unwrap();
+        assert!(
+            store.owner_of(&proposal_hash).is_some(),
+            "rank #65 Proposal must still remain unvisited after page {tick}"
+        );
+    }
+    pool.expire_and_publish_metrics(&mut cursors).unwrap();
+    assert!(
+        store.owner_of(&proposal_hash).is_none(),
+        "deadline cursor must reach page 3 and retire rank #65 Proposal on tick 3"
+    );
+    drop(remote_full);
+}
+
+#[test]
+fn expiry_cursors_reverse_borrowing_wrap_around_and_deleted_cursor_target() {
+    use crate::authority::store::ExpiryCursors;
+    use std::collections::{BTreeSet, HashSet};
+
+    // Independent cyclic sorted-set reference oracle verifying zero duplicates,
+    // exact budget adherence, reverse borrowing, wrap-around, and deleted-cursor
+    // continuity.
+    fn ref_step(
+        accepted: &BTreeSet<(u64, [u8; 32])>,
+        deadlines: &BTreeSet<(Instant, [u8; 32])>,
+        now: Instant,
+        accepted_before: u64,
+        max: usize,
+        cur_a: &mut Option<(u64, [u8; 32])>,
+        cur_d: &mut Option<(Instant, [u8; 32])>,
+    ) -> Vec<[u8; 32]> {
+        fn cyclic<T: Copy + Ord>(
+            set: &BTreeSet<(T, [u8; 32])>,
+            cur: Option<(T, [u8; 32])>,
+            pred: impl Fn(T) -> bool,
+        ) -> Vec<(T, [u8; 32])> {
+            let mut out = Vec::new();
+            match cur {
+                None => out.extend(set.iter().copied().take_while(|&(t, _)| pred(t))),
+                Some(k) => {
+                    out.extend(
+                        set.range((std::ops::Bound::Excluded(k), std::ops::Bound::Unbounded))
+                            .copied()
+                            .take_while(|&(t, _)| pred(t)),
+                    );
+                    out.extend(
+                        set.range((std::ops::Bound::Unbounded, std::ops::Bound::Included(k)))
+                            .copied()
+                            .take_while(|&(t, _)| pred(t)),
+                    );
+                }
+            }
+            out
+        }
+        let a_list = cyclic(accepted, *cur_a, |t| t < accepted_before);
+        let d_list = cyclic(deadlines, *cur_d, |t| t <= now);
+        let mut a_idx = 0usize;
+        let mut d_idx = 0usize;
+        let mut res = Vec::new();
+        let take_a1 = a_list.len().min(max.div_ceil(2));
+        for &(_, h) in &a_list[..take_a1] {
+            res.push(h);
+        }
+        a_idx += take_a1;
+        let a_exhausted_1 = a_idx == a_list.len() && res.len() < max.div_ceil(2);
+        let take_d = d_list.len().min(max - res.len());
+        for &(_, h) in &d_list[..take_d] {
+            res.push(h);
+        }
+        d_idx += take_d;
+        let d_exhausted = d_idx == d_list.len() && res.len() < max;
+        let rem = max - res.len();
+        let take_a2 = (a_list.len() - a_idx).min(rem);
+        for &(_, h) in &a_list[a_idx..a_idx + take_a2] {
+            res.push(h);
+        }
+        a_idx += take_a2;
+        let a_exhausted_2 = rem > 0 && a_idx == a_list.len() && res.len() < max;
+        if a_exhausted_1 || a_exhausted_2 {
+            *cur_a = None;
+        } else if a_idx > 0 {
+            *cur_a = Some(a_list[a_idx - 1]);
+        }
+        if d_exhausted {
+            *cur_d = None;
+        } else if d_idx > 0 {
+            *cur_d = Some(d_list[d_idx - 1]);
+        }
+        res
+    }
+
+    // 1. Small budget (`max == 2`, `accepted_share == 1`): covers n in {1, 2, 3}
+    //    reverse borrowing and wrap-around with zero duplicates and clean reset.
+    for count in [1usize, 2, 3] {
+        let cfg = config();
+        let store = Store::new(chain_snapshot(), &cfg).unwrap();
+        let mut ref_a = BTreeSet::new();
+        let ref_d = BTreeSet::new();
+        for i in 0..count {
+            let hash = store.accept_pending(output_tx(30_000 + u32::try_from(i).unwrap()));
+            ref_a.insert((0u64, crate::authority::model::hash_key(&hash)));
+        }
+        let mut cursors = ExpiryCursors::default();
+        let mut cur_a = None;
+        let mut cur_d = None;
+        let now = Instant::now();
+        for _ in 0..4 {
+            let actual: Vec<[u8; 32]> = store
+                .expired(now, 1, 2, &mut cursors)
+                .into_iter()
+                .map(|e| e.hash_bytes())
+                .collect();
+            let expected = ref_step(&ref_a, &ref_d, now, 1, 2, &mut cur_a, &mut cur_d);
+            assert_eq!(actual, expected, "count={count}");
+            let unique: HashSet<_> = actual.iter().copied().collect();
+            assert_eq!(unique.len(), actual.len(), "no duplicates in one tick");
+        }
+    }
+
+    // 2. Reverse borrowing (>16 expired Accepted + 4 expired Remote) + wrap-around
+    //    + deleted cursor target between ticks + symmetric `>= 32` Accepted vs 1 Remote.
+    let cfg = config();
+    let store = Store::new(chain_snapshot(), &cfg).unwrap();
+    let now = Instant::now();
+    let mut ref_a = BTreeSet::new();
+    let mut ref_d = BTreeSet::new();
+    let mut accepted_hashes = Vec::new();
+    for i in 0..40u32 {
+        let hash = store.accept_pending(output_tx(31_000 + i));
+        ref_a.insert((0u64, crate::authority::model::hash_key(&hash)));
+        accepted_hashes.push(hash);
+    }
+    for i in 0..4u32 {
+        let (hash, remote) = make_expired_remote(32_000 + i, u64::from(i + 1), now);
+        ref_d.insert((now, crate::authority::model::hash_key(&hash)));
+        insert(&store, remote);
+    }
+
+    let mut cursors = ExpiryCursors::default();
+    let mut cur_a = None;
+    let mut cur_d = None;
+
+    // Tick 1: takes 16 Accepted + 4 Remote + 12 borrowed Accepted = 32 unique.
+    let page1 = store.expired(now, 1, 32, &mut cursors);
+    let page1_keys: Vec<[u8; 32]> = page1.iter().map(|e| e.hash_bytes()).collect();
+    let exp1 = ref_step(&ref_a, &ref_d, now, 1, 32, &mut cur_a, &mut cur_d);
+    assert_eq!(page1_keys, exp1);
+    assert_eq!(page1.len(), 32);
+    assert_eq!(
+        page1.iter().filter(|e| e.accepted().is_some()).count(),
+        28,
+        "accepted must borrow 12 unused deadline slots"
+    );
+    assert_eq!(
+        page1.iter().filter(|e| e.accepted().is_none()).count(),
+        4,
+        "deadlines must not starve behind 40 expired accepted entries"
+    );
+    assert_eq!(page1_keys.iter().copied().collect::<HashSet<_>>().len(), 32);
+
+    // Delete the exact owner pointed to by `cursors.accepted` before Tick 2.
+    let last_accepted = Arc::clone(page1.last().unwrap());
+    ref_a.remove(&(0u64, last_accepted.hash_bytes()));
+    delete(&store, last_accepted).unwrap();
+
+    // Tick 2 wraps across the deleted cursor target cleanly with zero duplicates.
+    let page2 = store.expired(now, 1, 32, &mut cursors);
+    let page2_keys: Vec<[u8; 32]> = page2.iter().map(|e| e.hash_bytes()).collect();
+    let exp2 = ref_step(&ref_a, &ref_d, now, 1, 32, &mut cur_a, &mut cur_d);
+    assert_eq!(page2_keys, exp2);
+    assert_eq!(
+        page2_keys.iter().copied().collect::<HashSet<_>>().len(),
+        page2_keys.len()
+    );
+
+    // Delete all remaining expired entries and verify empty sweep resets cursors.
+    for entry in store.capture_all().owners {
+        delete(&store, entry).unwrap();
+    }
+    assert!(store.expired(now, 1, 32, &mut cursors).is_empty());
+    assert_eq!(cursors, ExpiryCursors::default());
+}
+
+#[test]
+fn waiting_resolution_prepared_batch_survives_outbox_backpressure_without_rebuild() {
+    let cfg = config();
+    let store = Store::new(chain_snapshot(), &cfg).unwrap();
+    let missing = [
+        OutPoint::new(output_tx(40_001).hash(), 0),
+        OutPoint::new(output_tx(40_002).hash(), 0),
+        OutPoint::new(output_tx(40_003).hash(), 0),
+    ];
+    let remote_tx = spend(40_004, &missing, &[]);
+    let remote_entry = entry(&store, remote_tx, remote(1, 1));
+    insert(&store, remote_entry);
+
+    let mut job = store
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .unwrap();
+    let mut change = ingress::ResolutionChange::prepare(
+        &job.entry,
+        Resolution::Waiting(op_keys(missing), Premises::default()),
+    )
+    .unwrap();
+    let prepared_ptr = change
+        .waiting_notice_ptr()
+        .expect("remote waiting resolution must prebuild its notice batch off-lock");
+
+    // Exhaust `Class::Remote` outbox quota and attempt commit 3 consecutive
+    // times: every failure must keep the exact same `PreparedBatch` intact
+    // (zero rebuild and zero under-lock drop).
+    let remote_full = store
+        .outbox
+        .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+    for attempt in 0..3 {
+        match change.commit(&job) {
+            Err(Error::Full(FullReason::NoticeOutbox)) => {}
+            Ok(_) => panic!("attempt {attempt} unexpectedly succeeded under saturated outbox"),
+            Err(err) => panic!("attempt {attempt} must fail with NoticeOutbox full, got {err:?}"),
+        }
+        assert_eq!(
+            change.waiting_notice_ptr(),
+            Some(prepared_ptr),
+            "attempt {attempt} must retain the exact prebuilt batch without rebuilding or dropping"
+        );
+    }
+
+    // Releasing quota allows the 4th attempt to commit and move the EXACT same
+    // `Arc<Batch>` into `Outbox`.
+    drop(remote_full);
+    let committed = change
+        .commit(&job)
+        .unwrap()
+        .expect("waiting resolution must emit its prepared notice batch");
+    assert_eq!(Arc::as_ptr(&committed), prepared_ptr);
+    assert!(
+        change.waiting_notice_ptr().is_none(),
+        "successful commit must consume the prepared batch"
+    );
+    job.mark_handled();
 }

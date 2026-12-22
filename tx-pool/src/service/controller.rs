@@ -14,7 +14,7 @@ pub(in crate::service) use direct::{DirectContext, reject_callback_mutation};
 use crate::authority::pool::{AcceptedTransactionsWithCycles, Error, Pool};
 use crate::block_assembler::BoundedCandidateUncle;
 use crate::compute::{PauseScope, VerificationControl};
-use crate::error::{Reject, handle_recv_error, handle_send_cmd_error, recv_closed_error};
+use crate::error::{Reject, handle_recv_error, handle_send_cmd_error};
 use crate::service::gate::RequestPermit;
 use crate::service::message::ClearScope;
 use crate::service::{
@@ -338,43 +338,7 @@ impl TxPoolController {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
-        let permit = self.direct.gate.try_admit(AdmissionLane::for_ordinary())?;
-        let lane = permit.lane();
-        if tokio::time::Instant::now() >= deadline {
-            drop(permit);
-            return self.direct.template_timeout_outcome(lane);
-        }
-        let direct = self.direct.clone();
-        let (reply_tx, reply_rx) =
-            tokio::sync::oneshot::channel::<Result<Result<BlockTemplate, AnyError>, AnyError>>();
-        // Run validation, refresh and response construction inside one bounded
-        // task that retains `permit` until work finishes. The caller awaits
-        // `reply_rx` independently against the same absolute `deadline`; if the
-        // caller exits early on timeout, `permit` stays held through completion
-        // (preserving shutdown drain and lane accounting) and the late response
-        // is discarded when `reply_tx.send` sees the receiver closed.
-        self.handle.spawn(async move {
-            let settled = direct.fetch_block_template(deadline, &permit).await;
-            // Release admission/drain accounting before signalling the caller
-            // so callers observing a normal completion see `inflight` reclaimed.
-            drop(permit);
-            let _ = reply_tx.send(settled);
-        });
-        block_on_offload(&self.handle, async move {
-            match tokio::time::timeout_at(deadline, reply_rx).await {
-                Ok(Ok(response)) => {
-                    if response.as_ref().is_ok_and(Result::is_ok)
-                        && tokio::time::Instant::now() >= deadline
-                    {
-                        Ok(Err(Error::Full("template refresh timeout".into()).into()))
-                    } else {
-                        response
-                    }
-                }
-                Ok(Err(_)) => Err(recv_closed_error().into()),
-                Err(_) => self.direct.template_timeout_outcome(lane),
-            }
-        })
+        direct::TemplateRequest::run(&self.direct, &self.handle, deadline)
     }
 
     /// Notify new uncle
@@ -392,7 +356,8 @@ impl TxPoolController {
                 pool.uncle(uncle);
                 Ok::<(), Error>(())
             })?;
-            drop(permit);
+            // Return with LIFO drop order (`pool` before `permit`) so
+            // `gate.wait_drained()` remains a strong-reference barrier.
             return Ok(());
         }
         drop(self.spawn_admitted(permit, move |pool| async move {

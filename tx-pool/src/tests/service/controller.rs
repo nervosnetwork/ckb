@@ -938,136 +938,159 @@ async fn local_commit_drops_displaced_verify_before_owner_prior_to_publication_w
     harness.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_fast_path_wait_publish_caller_drop_releases_permit_publishes_once_and_drains() {
-    use crate::authority::tests::common::{
-        ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
-    };
-    use ckb_types::core::FeeRate;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+struct BlockedPublication {
+    harness: crate::authority::tests::common::ServiceHarness,
+    notified: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Option<tokio::sync::oneshot::Receiver<()>>,
+    release: Option<std::sync::mpsc::Sender<()>>,
+    tx: TransactionView,
+}
 
-    let mut cfg = TxPoolConfig {
-        min_fee_rate: FeeRate::zero(),
-        min_rbf_rate: FeeRate::zero(),
-        max_tx_verify_workers: 1,
-        ..TxPoolConfig::default()
-    };
-    cfg.recent_reject = Default::default();
+impl BlockedPublication {
+    async fn start() -> Self {
+        use crate::authority::tests::common::{
+            ServiceHarness, chain_store, funded_test_genesis, funded_tx,
+        };
+        use ckb_types::core::FeeRate;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let (consensus, funding) = funded_test_genesis(2, 200_000_000_000);
-    let (_chain, snapshot) = chain_store(consensus);
-    let notified = Arc::new(AtomicUsize::new(0));
-    let notified_cb = Arc::clone(&notified);
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let harness = ServiceHarness::start_with(cfg, Arc::clone(&snapshot), None, move |b| {
-        b.register_pending(Box::new(move |_| {
-            notified_cb.fetch_add(1, Ordering::SeqCst);
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            let _ = release_rx.lock().unwrap().recv();
-        }));
-    })
-    .await;
+        let mut cfg = TxPoolConfig {
+            min_fee_rate: FeeRate::zero(),
+            min_rbf_rate: FeeRate::zero(),
+            max_tx_verify_workers: 1,
+            ..TxPoolConfig::default()
+        };
+        cfg.recent_reject = Default::default();
 
-    let tx = funded_tx(OutPoint::new(funding, 0), 199_000_000_000);
-    // Drive the fast path until commit activates the blocked callback AND
-    // releases `ActivePermit` / `Resolved` (proving the worker handed off
-    // `WaitPublish`), then drop the caller future while publication is held.
-    tokio::select! {
-        res = harness.controller.submit_local_tx_async(tx) => {
-            panic!("local submit must block on publication callback, got {res:?}");
+        let (consensus, funding) = funded_test_genesis(2, 200_000_000_000);
+        let (_chain, snapshot) = chain_store(consensus);
+        let notified = Arc::new(AtomicUsize::new(0));
+        let notified_cb = Arc::clone(&notified);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let harness = ServiceHarness::start_with(cfg, Arc::clone(&snapshot), None, move |b| {
+            b.register_pending(Box::new(move |_| {
+                notified_cb.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+            }));
+        })
+        .await;
+        Self {
+            harness,
+            notified,
+            entered: Some(entered_rx),
+            release: Some(release_tx),
+            tx: funded_tx(OutPoint::new(funding, 0), 199_000_000_000),
         }
-        _ = async {
-            entered_rx.await.expect("pending callback must fire after commit");
-            wait_until(|| {
-                harness.pool.active_total_for_test() == 0
-                    && harness.pool.live_resolved_for_test() == 0
-            })
-            .await;
-        } => {}
     }
 
-    // Dropping the `WaitPublish` awaiter releases its `RequestPermit`
-    // immediately while `Outbox` still owns publication and shutdown drain.
-    wait_until(|| harness.controller.direct.gate.inflight() == 0).await;
-    assert_eq!(harness.pool.active_total_for_test(), 0);
-    assert_eq!(harness.pool.live_resolved_for_test(), 0);
+    /// Wait until the pending callback is actively blocked AND the service-owned
+    /// `wait_publish` task has taken ownership of `LocalReply` after releasing
+    /// `ActivePermit` and `Resolved`.
+    async fn wait_service_owns_reply(&mut self) {
+        use crate::authority::tests::common::within;
+        if let Some(entered) = self.entered.take() {
+            within(entered)
+                .await
+                .expect("pending callback must fire after commit");
+        }
+        wait_until(|| {
+            self.harness.pool.wait_publish_entered_for_test() == 1
+                && self.harness.pool.active_total_for_test() == 0
+                && self.harness.pool.live_resolved_for_test() == 0
+        })
+        .await;
+    }
 
-    // Request shutdown and wait for the observable drain boundary: `pool.stop()`
-    // ran, workers drained, and `drain_publisher_and_save` closed `Outbox`.
-    harness.controller.stop();
-    wait_until(|| harness.pool.is_stopped() && harness.pool.outbox_closed_for_test()).await;
+    fn release(&mut self) {
+        if let Some(tx) = self.release.take() {
+            tx.send(()).unwrap();
+        }
+    }
+
+    async fn finish_graceful_shutdown(self, expected_notifications: usize) {
+        use crate::authority::tests::common::within;
+        let notified = Arc::clone(&self.notified);
+        let pool = Arc::clone(&self.harness.pool);
+        within(self.harness.generation).await.unwrap();
+        assert!(!pool.is_faulted());
+        assert!(pool.persistence_eligible());
+        assert_eq!(
+            notified.load(std::sync::atomic::Ordering::SeqCst),
+            expected_notifications
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_fast_path_wait_publish_caller_drop_releases_permit_publishes_once_and_drains() {
+    let mut scenario = BlockedPublication::start().await;
+    let tx = scenario.tx.clone();
+    let controller = scenario.harness.controller.clone();
+    // Drive the fast path until the service-owned `wait_publish` task owns the
+    // reply while the pending callback is blocked, then drop the caller future.
+    tokio::select! {
+        res = controller.submit_local_tx_async(tx) => {
+            panic!("local submit must block on publication callback, got {res:?}");
+        }
+        _ = scenario.wait_service_owns_reply() => {}
+    }
+
+    // Dropping the caller future triggers `reply.closed()` inside the
+    // service-owned `wait_publish` task, releasing `RequestPermit` immediately
+    // while `Outbox` still owns publication and shutdown drain.
+    wait_until(|| scenario.harness.controller.direct.gate.inflight() == 0).await;
+    assert_eq!(scenario.harness.pool.active_total_for_test(), 0);
+    assert_eq!(scenario.harness.pool.live_resolved_for_test(), 0);
+
+    // Request shutdown and verify `drain_publisher_and_save` closes `Outbox`
+    // and waits for the committed batch to finish publishing.
+    scenario.harness.controller.stop();
+    wait_until(|| {
+        scenario.harness.pool.is_stopped() && scenario.harness.pool.outbox_closed_for_test()
+    })
+    .await;
     assert!(
-        !harness.generation.is_finished(),
+        !scenario.harness.generation.is_finished(),
         "shutdown must wait for the committed WaitPublish batch to finish publishing"
     );
 
-    release_tx.send(()).unwrap();
-    within(harness.generation).await.unwrap();
-    assert_eq!(notified.load(Ordering::SeqCst), 1);
+    scenario.release();
+    scenario.finish_graceful_shutdown(1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_fast_path_unpolled_wait_publish_releases_permit_and_drains_cleanly() {
-    use crate::authority::tests::common::{
-        ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
-    };
-    use ckb_types::core::FeeRate;
     use futures_util::FutureExt;
 
-    let mut cfg = TxPoolConfig {
-        min_fee_rate: FeeRate::zero(),
-        min_rbf_rate: FeeRate::zero(),
-        max_tx_verify_workers: 1,
-        ..TxPoolConfig::default()
-    };
-    cfg.recent_reject = Default::default();
-
-    let (consensus, funding) = funded_test_genesis(2, 200_000_000_000);
-    let (_chain, snapshot) = chain_store(consensus);
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_rx = std::sync::Mutex::new(release_rx);
-    let harness = ServiceHarness::start_with(cfg, Arc::clone(&snapshot), None, move |b| {
-        b.register_pending(Box::new(move |_| {
-            if let Some(tx) = entered_tx.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            let _ = release_rx.lock().unwrap().recv();
-        }));
-    })
-    .await;
-
-    let tx = funded_tx(OutPoint::new(funding, 0), 199_000_000_000);
+    let mut scenario = BlockedPublication::start().await;
+    let tx = scenario.tx.clone();
+    let controller = scenario.harness.controller.clone();
     // Poll the fast-path future ONCE so it submits and awaits `reply_rx`, then
     // keep the pinned future alive without polling it again.
-    let mut unpolled = std::pin::pin!(harness.controller.submit_local_tx_async(tx));
+    let mut unpolled = std::pin::pin!(controller.submit_local_tx_async(tx));
     assert!(
         unpolled.as_mut().now_or_never().is_none(),
         "local submit must suspend while publication callback is blocked"
     );
 
-    within(entered_rx).await.unwrap();
-    wait_until(|| {
-        harness.pool.active_total_for_test() == 0 && harness.pool.live_resolved_for_test() == 0
-    })
-    .await;
+    // Wait directly for the service-owned `wait_publish` task before releasing
+    // the callback so the test provably exercises `WaitPublish`, never `Done`.
+    scenario.wait_service_owns_reply().await;
 
     // Release publication; the service-owned `wait_publish` task must release
     // `RequestPermit` on completion even though `unpolled` is never polled again.
-    release_tx.send(()).unwrap();
-    wait_until(|| harness.controller.direct.gate.inflight() == 0).await;
+    scenario.release();
+    wait_until(|| scenario.harness.controller.direct.gate.inflight() == 0).await;
 
     // Graceful shutdown must drain promptly without faulting or skipping persistence.
-    harness.controller.stop();
-    within(harness.generation).await.unwrap();
-    assert!(!harness.pool.is_faulted());
-    assert!(harness.pool.persistence_eligible());
+    scenario.harness.controller.stop();
+    scenario.finish_graceful_shutdown(1).await;
 
     // Keep `unpolled` alive across the entire shutdown and read its buffered result.
     assert!(unpolled.await.unwrap().is_ok());

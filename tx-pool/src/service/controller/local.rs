@@ -64,6 +64,10 @@ impl LocalSubmission {
                         .map(|result| result.map(|_| ()))
                 })
                 .await;
+            // Drop `Arc<Pool>` strictly before releasing `RequestPermit`
+            // inside `reply.complete` so `gate.wait_drained()` remains a
+            // strong-reference barrier past shutdown.
+            drop(pool);
             reply.complete(result);
         });
         LocalStep::Finished
@@ -87,11 +91,18 @@ impl LocalSubmission {
             ..
         } = self;
         handle.spawn(async move {
+            #[cfg(test)]
+            pool.record_wait_publish_for_test();
             let settled = tokio::select! {
-                wait = direct.run_async(&pool, pool.wait_batch(batch)) => wait.map(|()| result),
-                _ = reply.closed() => return,
+                wait = direct.run_async(&pool, pool.wait_batch(batch)) => Some(wait.map(|()| result)),
+                _ = reply.closed() => None,
             };
-            reply.complete(settled);
+            // Drop `Arc<Pool>` strictly before releasing `RequestPermit`
+            // (whether replying or exiting on `reply.closed()`).
+            drop(pool);
+            if let Some(settled) = settled {
+                reply.complete(settled);
+            }
         });
         LocalStep::Finished
     }
@@ -118,6 +129,7 @@ impl LocalSubmission {
                 }
                 Ok(LocalFastOutcome::Done(result)) => {
                     let settled = submission.direct.settle_error(&pool, result);
+                    drop(pool);
                     submission.reply.complete(settled);
                     LocalStep::Finished
                 }
@@ -127,6 +139,7 @@ impl LocalSubmission {
                 Ok(LocalFastOutcome::FallbackAsync) => submission.fallback_async(pool),
                 Err(_) => {
                     let error = submission.direct.fault_on_unwind(&pool);
+                    drop(pool);
                     submission.reply.complete(Err(error));
                     LocalStep::Finished
                 }

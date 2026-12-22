@@ -52,13 +52,12 @@ fn registering_missing_after_availability_rejects_the_old_absence() {
     store.get(&parent.hash(), &mut premises).unwrap();
     store.accept_pending(parent);
     assert!(matches!(
-        ingress::PreparedResolution::prepare(
+        ingress::ResolutionChange::prepare(
             &owner,
-            view,
             Resolution::Waiting(op_keys([point]), premises),
         )
         .unwrap()
-        .commit(&store),
+        .commit_for_test(&store, &owner, view),
         Err(Error::Stale)
     ));
     assert!(matches!(
