@@ -103,12 +103,13 @@ fn recovery_transactions(mut owners: Vec<Arc<Entry>>, snapshot: &Snapshot) -> Ve
         let declared = tx
             .input_pts_iter()
             .chain(tx.cell_deps_iter().map(|dep| dep.out_point()))
-            .filter(|point| !keys.contains(point));
-        for point in keys.iter().cloned().chain(declared) {
-            if snapshot.have_cell(&point) {
+            .map(|point| crate::util::OutPointKey::from_out_point(&point))
+            .filter(|key| !keys.contains(key));
+        for key in keys.iter().copied().chain(declared) {
+            if snapshot.have_cell(&key.to_out_point()) {
                 continue;
             }
-            let producer = point.tx_hash();
+            let producer = ckb_types::packed::Byte32::new(*key.tx_hash());
             if snapshot.transaction_exists(&producer) {
                 lost.push(tx.hash_ref());
                 break;

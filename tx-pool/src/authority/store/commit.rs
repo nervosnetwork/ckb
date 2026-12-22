@@ -1,16 +1,12 @@
 //! Single-writer commit boundary, `ReorgGate` priority preemption, and
 //! post-lock effect activation for [`Store`].
 
-use super::{BUDGET_COOLDOWN_TTL, CooldownKey, Store};
-use crate::{
-    authority::{
-        budget::{Limits, UsageTransition},
-        model::{Entry, Error, OutPointKey, Status, hash_key},
-        notice::{Batch, Class, Effect, Outbox},
-        queue::Queues,
-        state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
-    },
-    util::DeadlineCache,
+use super::{BUDGET_COOLDOWN_TTL, Store};
+use crate::authority::{
+    budget::{Limits, UsageTransition},
+    model::{Entry, Error, OutPointKey, Status},
+    notice::{Batch, Class, Effect},
+    state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
 };
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
@@ -76,19 +72,36 @@ impl Drop for ReorgPriorityGuard<'_> {
 }
 
 /// Exclusive single-writer transaction context inside [`Store::commit_with`].
-/// Enforces `preflight_edits -> outbox.commit -> apply_edits` on every mutation.
+///
+/// `state` stays private so every mutation passes through a verified capability
+/// method (`preflight_edits -> outbox.commit -> apply_edits`), making bypassed
+/// preflight or unlogged index writes unrepresentable outside this module.
 pub(in crate::authority) struct Commit<'a> {
-    pub(in crate::authority) state: &'a mut AuthorityState,
-    pub(in crate::authority) limits: &'a Limits,
-    pub(in crate::authority) now: Instant,
-    queues: &'a Queues,
-    outbox: &'a Arc<Outbox>,
-    budget_cooldown: &'a DeadlineCache<CooldownKey>,
+    store: &'a Store,
+    state: &'a mut AuthorityState,
+    now: Instant,
     batch: Option<Arc<Batch>>,
     outcome: CommitOutcome,
 }
 
 impl Commit<'_> {
+    pub(in crate::authority) fn state(&self) -> &AuthorityState {
+        self.state
+    }
+
+    #[cfg(test)]
+    pub(in crate::authority) fn state_mut(&mut self) -> &mut AuthorityState {
+        self.state
+    }
+
+    pub(in crate::authority) fn limits(&self) -> &Limits {
+        &self.store.budget.limits
+    }
+
+    pub(in crate::authority) fn now(&self) -> Instant {
+        self.now
+    }
+
     fn reserve_effects(&mut self, effects: Vec<Effect>, class: Class) -> Result<(), Error> {
         if effects.is_empty() {
             return Ok(());
@@ -96,7 +109,7 @@ impl Commit<'_> {
         if self.batch.is_some() {
             return Err(Error::Fault("duplicate commit notice batch"));
         }
-        self.batch = self.outbox.commit(effects, class)?;
+        self.batch = self.store.outbox.commit(effects, class)?;
         Ok(())
     }
 
@@ -108,17 +121,24 @@ impl Commit<'_> {
         class: Class,
     ) -> Result<(), Error> {
         let usage = if !edits.is_empty() || !wake_keys.is_empty() {
-            Some(
-                self.state
-                    .preflight_edits(edits.as_slice(), self.limits, self.now, &wake_keys)?,
-            )
+            Some(self.state.preflight_edits(
+                edits.as_slice(),
+                self.limits(),
+                self.now,
+                &wake_keys,
+            )?)
         } else {
             None
         };
         self.reserve_effects(effects, class)?;
         if let Some(usage) = usage {
-            self.state
-                .apply_edits(edits, wake_keys, usage, self.queues, &mut self.outcome)?;
+            self.state.apply_edits(
+                edits,
+                wake_keys,
+                usage,
+                &self.store.queues,
+                &mut self.outcome,
+            )?;
         }
         Ok(())
     }
@@ -150,20 +170,19 @@ impl Commit<'_> {
             EditBatch::many(edits),
             Vec::new(),
             usage,
-            self.queues,
+            &self.store.queues,
             &mut self.outcome,
         )
     }
 
     pub(in crate::authority) fn commit_single(
         &mut self,
-        hash: [u8; 32],
         before: Option<Arc<Entry>>,
         after: Option<Arc<Entry>>,
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        match OwnerEdit::from_pair(hash, before, after)? {
+        match OwnerEdit::from_pair(before, after)? {
             Some(edit) => self.commit_batch(EditBatch::one(edit), Vec::new(), effects, class),
             None => self.commit_effects(effects, class),
         }
@@ -193,8 +212,12 @@ impl Commit<'_> {
     ) -> Result<(), Error> {
         let next_view = self.state.next_view()?;
         self.reserve_effects(vec![Effect::reset()], Class::Critical)?;
-        self.state
-            .replace_generation(next_snapshot, next_view, self.queues, &mut self.outcome);
+        self.state.replace_generation(
+            next_snapshot,
+            next_view,
+            &self.store.queues,
+            &mut self.outcome,
+        );
         Ok(())
     }
 
@@ -217,17 +240,14 @@ impl Commit<'_> {
         witness_hash: [u8; 32],
     ) {
         if let Some(deadline) = self.now.checked_add(BUDGET_COOLDOWN_TTL) {
-            self.budget_cooldown
+            self.store
+                .budget_cooldown
                 .record((tx_hash, witness_hash), deadline);
         }
     }
 
     pub(in crate::authority) fn is_tx_budget_cooled_down(&self, tx: &TransactionView) -> bool {
-        self.budget_cooldown.has_active(self.now)
-            && self.budget_cooldown.is_active(
-                &(hash_key(tx.hash_ref()), hash_key(&tx.witness_hash())),
-                self.now,
-            )
+        self.store.is_tx_budget_cooled_down(tx, self.now)
     }
 }
 
@@ -354,12 +374,9 @@ impl Store {
                 return Err(Error::Fault("closed generation"));
             }
             let mut tx = Commit {
+                store: self,
                 state: &mut state,
-                limits: &self.budget.limits,
                 now,
-                queues: &self.queues,
-                outbox: &self.outbox,
-                budget_cooldown: &self.budget_cooldown,
                 batch: None,
                 outcome: CommitOutcome::default(),
             };

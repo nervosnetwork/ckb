@@ -150,18 +150,18 @@ pub(super) fn commit_ingress_chunk(
         return Ok(0);
     }
     let (committed, _) = store.commit_with(|tx| {
-        let mut usage = UsageTransition::unchanged(&tx.state.usage);
+        let mut usage = UsageTransition::unchanged(&tx.state().usage);
         let mut edits = Vec::with_capacity(prepared.len());
         // Pre-screening already proved `prepared` has distinct hashes and proposal IDs.
         for (hash, entry) in prepared {
             if (matches!(entry.source, Source::Remote { .. })
                 && tx.is_tx_budget_cooled_down(&entry.transaction))
-                || !is_fresh_in_state(tx.state, tx.now, entry.preaccepted_peer(), hash)
-                || !usage.try_stage_insert(&tx.state.usage, &entry, tx.limits)
+                || !is_fresh_in_state(tx.state(), tx.now(), entry.preaccepted_peer(), hash)
+                || !usage.try_stage_insert(&tx.state().usage, &entry, tx.limits())
             {
                 break;
             }
-            edits.push(OwnerEdit::insert(hash, entry));
+            edits.push(OwnerEdit::insert(entry));
         }
         let count = edits.len();
         if count > 0 {
@@ -206,13 +206,13 @@ pub(super) fn commit_ingress(
 
     let (_, batch) = store.commit_with(|tx| {
         if let Source::Remote { origin, .. } = source {
-            let banned = tx.state.is_peer_banned(origin.peer, tx.now);
+            let banned = tx.state().is_peer_banned(origin.peer, tx.now());
             let cooled_down = !banned && tx.is_tx_budget_cooled_down(&transaction);
             if cooled_down {
                 crate::metrics::record_verify_budget_cooldown_hit();
             }
             if banned || cooled_down {
-                if candidate_relay_policy(tx.state, &hash_bytes, false)
+                if candidate_relay_policy(tx.state(), &hash_bytes, false)
                     == RelayRejectPolicy::Suppress
                 {
                     return Ok(());
@@ -223,7 +223,7 @@ pub(super) fn commit_ingress(
         if let Err(reject) = validity {
             return commit_rejection_locked(tx, None, &hash, source, reject);
         }
-        let current = tx.state.owner(&hash_bytes).cloned();
+        let current = tx.state().owner(&hash_bytes).cloned();
         let (next_source, phase) = match (current.as_deref(), source) {
             (Some(old), _) if old.can_resubmit() => (source, Phase::Resolve),
             (Some(old), Source::Remote { origin, .. }) => {
@@ -244,7 +244,7 @@ pub(super) fn commit_ingress(
                     return Ok(());
                 }
                 let phase = match &old.phase {
-                    Phase::Verify(resolved) if resolved.view == tx.state.view => {
+                    Phase::Verify(resolved) if resolved.view == tx.state().view => {
                         Phase::Verify(Arc::clone(resolved))
                     }
                     _ => Phase::Resolve,
@@ -259,8 +259,8 @@ pub(super) fn commit_ingress(
             None => store.next_arrival()?,
         };
         let after = Entry::try_new(transaction, arrival, next_source, phase)?;
-        tx.limits.fits_per_job(&after)?;
-        tx.commit_single(hash_bytes, current, Some(after), Vec::new(), effect_class)
+        tx.limits().fits_per_job(&after)?;
+        tx.commit_single(current, Some(after), Vec::new(), effect_class)
     })?;
     Ok(batch)
 }
@@ -273,14 +273,13 @@ pub(super) fn commit_resolution(
     result: &Resolution,
 ) -> Result<Option<Arc<Batch>>, Error> {
     let hash = before.hash();
-    let hash_bytes = before.hash_bytes();
     let (_, batch) = store.commit_with(|tx| {
-        if !tx.state.is_owner(before) {
+        if !tx.state().is_owner(before) {
             return Err(Error::Stale);
         }
         match result {
             Resolution::Rejected(reject, premises) => {
-                tx.state.validate_premises(view, premises)?;
+                tx.state().validate_premises(view, premises)?;
                 commit_rejection_locked(
                     tx,
                     Some(Arc::clone(before)),
@@ -290,10 +289,9 @@ pub(super) fn commit_resolution(
                 )
             }
             Resolution::Ready(resolved) => {
-                tx.state.validate_premises(view, &resolved.premises)?;
+                tx.state().validate_premises(view, &resolved.premises)?;
                 let after = before.try_with_phase(Phase::Verify(Arc::clone(resolved)))?;
                 tx.commit_single(
-                    hash_bytes,
                     Some(Arc::clone(before)),
                     Some(after),
                     Vec::new(),
@@ -301,11 +299,10 @@ pub(super) fn commit_resolution(
                 )
             }
             Resolution::Waiting(keys, premises) => {
-                tx.state.validate_premises(view, premises)?;
+                tx.state().validate_premises(view, premises)?;
                 let after = before.try_with_phase(Phase::Waiting(keys.clone()))?;
                 let effects: Vec<Effect> = Effect::waiting(&after).into_iter().collect();
                 tx.commit_single(
-                    hash_bytes,
                     Some(Arc::clone(before)),
                     Some(after),
                     effects,
@@ -326,13 +323,13 @@ pub(super) fn commit_capacity_refusal(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let hash_bytes = hash_key(hash);
     let (_, batch) = store.commit_with(|tx| {
-        let relay_policy = candidate_relay_policy(tx.state, &hash_bytes, false);
+        let relay_policy = candidate_relay_policy(tx.state(), &hash_bytes, false);
         let effect = Effect::capacity_refused(
             hash,
             reason,
             source,
-            &tx.state.usage,
-            tx.limits,
+            &tx.state().usage,
+            tx.limits(),
             relay_policy,
         );
         tx.commit_effects(vec![effect], source.notice_class())
@@ -361,9 +358,9 @@ pub(super) fn commit_rejection(
     })
     .flatten();
     let (_, batch) = store.commit_with(|tx| {
-        tx.state.validate_premises(view, premises)?;
+        tx.state().validate_premises(view, premises)?;
         if let Some(expected) = &before
-            && !tx.state.is_owner(expected)
+            && !tx.state().is_owner(expected)
         {
             return Err(Error::Stale);
         }
@@ -388,13 +385,13 @@ fn ban_malformed_peer_locked(
     effect_class: super::notice::Class,
 ) -> Result<(), Error> {
     let peer_hashes: Vec<[u8; 32]> = tx
-        .state
+        .state()
         .peer_members
         .get(&peer)
         .map(|members| members.iter().copied().collect())
         .unwrap_or_default();
     let deadline = tx
-        .now
+        .now()
         .checked_add(Duration::from_secs(
             crate::constants::MALFORMED_TX_BAN_SECONDS,
         ))
@@ -402,7 +399,7 @@ fn ban_malformed_peer_locked(
     let hash_bytes = hash_key(hash);
     // An ingress failure can precede ownership. Leave a different owner's
     // relay state intact, including an already accepted witness.
-    let unowned = tx.state.owner(&hash_bytes).is_none();
+    let unowned = tx.state().owner(&hash_bytes).is_none();
     let individual_effect_count = peer_hashes
         .len()
         .saturating_add(usize::from(unowned))
@@ -429,7 +426,7 @@ fn ban_malformed_peer_locked(
     let mut edits = Vec::with_capacity(peer_hashes.len());
     for member_hash in peer_hashes {
         let entry = tx
-            .state
+            .state()
             .owner(&member_hash)
             .filter(|entry| entry.preaccepted_peer() == Some(peer))
             .cloned()
@@ -437,7 +434,7 @@ fn ban_malformed_peer_locked(
         if individual_relay_effects {
             effects.push(Effect::relay_reject(member_hash));
         }
-        edits.push(OwnerEdit::remove(member_hash, entry));
+        edits.push(OwnerEdit::remove(entry));
     }
     tx.commit_edits(edits, Vec::new(), effects, effect_class)?;
     tx.apply_ban(peer, deadline);
@@ -463,24 +460,18 @@ pub(super) fn commit_rejection_locked(
         return ban_malformed_peer_locked(tx, origin.peer, hash, reject, effect_class);
     }
 
-    let relay_policy = candidate_relay_policy(tx.state, &hash_key(hash), before.is_some());
+    let relay_policy = candidate_relay_policy(tx.state(), &hash_key(hash), before.is_some());
     let effect = Effect::candidate_rejected(
         hash,
         reject,
         source,
         before.as_deref(),
-        &tx.state.usage,
-        tx.limits,
+        &tx.state().usage,
+        tx.limits(),
         relay_policy,
     )?;
     match before {
-        Some(before) => tx.commit_single(
-            before.hash_bytes(),
-            Some(before),
-            None,
-            vec![effect],
-            effect_class,
-        ),
+        Some(before) => tx.commit_single(Some(before), None, vec![effect], effect_class),
         None => tx.commit_effects(vec![effect], effect_class),
     }
 }

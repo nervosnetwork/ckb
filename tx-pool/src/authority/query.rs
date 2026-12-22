@@ -2,8 +2,10 @@
 //! called only while a service read slot owns their bounded scratch lifetime.
 use super::{
     budget::Amount,
-    membership::{self, Aggregate, NeighborhoodTotals},
-    model::{Accepted, Entry, Error, OutPointKey, Phase, Status, hash_key},
+    membership,
+    model::{
+        Accepted, Aggregate, Entry, Error, NeighborhoodTotals, OutPointKey, Phase, Status, hash_key,
+    },
     packing::Selection,
     ranks::{self, RankedPriorities},
     state::AuthorityState,

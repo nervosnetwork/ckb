@@ -142,8 +142,28 @@ pub(crate) fn fast_hash_set<K>(capacity: usize) -> FastHashSet<K> {
 /// Compact stack-owned 36-byte outpoint key (`tx_hash[0..32] || index_le[32..36]`).
 ///
 /// Owns all bytes inline without retaining any transaction or block `Bytes` buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// [`Ord`] matches [`ckb_types::packed::OutPoint::cmp`] (`tx_hash` bytes, then
+/// numeric `u32` index) rather than raw little-endian byte order so ordered
+/// collections (`missing`, `Waiting`, `pool_cells`, `dirty_wakes`) preserve
+/// identical external error selection and traversal order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct OutPointKey([u8; OutPoint::TOTAL_SIZE]);
+
+impl Ord for OutPointKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.tx_hash()
+            .cmp(other.tx_hash())
+            .then_with(|| self.index().cmp(&other.index()))
+    }
+}
+
+impl PartialOrd for OutPointKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 impl OutPointKey {
     #[inline]

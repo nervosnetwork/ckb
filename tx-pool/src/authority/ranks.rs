@@ -8,8 +8,8 @@
 //! duplicate priority structs in memory.
 
 use super::{
-    membership::{self, Aggregate},
-    model::{Accepted, Entry, Error, Status},
+    membership,
+    model::{Accepted, Aggregate, Entry, Error, Status},
 };
 use crate::component::sort_key::{AncestorRank, AncestorsScoreSortKey, TransactionPriority};
 use crate::util::{FastHashMap, fast_hash_map};

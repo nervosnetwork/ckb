@@ -15,8 +15,10 @@ pub(super) use waiters::{WAKE_PAGE, WaitRow};
 use super::{
     budget::AccountUsage,
     eviction::EvictionKey,
-    membership::Aggregate,
-    model::{Accepted, Entry, Error, OutPointKey, Premises, Status, matches_weak, proposal_key},
+    model::{
+        Accepted, Aggregate, Entry, Error, OutPointKey, Premises, Status, matches_weak,
+        proposal_key,
+    },
     queue::{Queues, RetiredQueues},
     ranks::RankedPriorities,
 };
@@ -404,12 +406,12 @@ impl AuthorityState {
         if self.view != view {
             return Err(Error::Stale);
         }
-        for (hash, expected) in &premises.owners {
+        for (hash, expected) in premises.owners() {
             if !matches_weak(expected, self.owners.get(hash)) {
                 return Err(Error::Stale);
             }
         }
-        for (point, expected) in &premises.spenders {
+        for (point, expected) in premises.spenders() {
             if self.spenders.get(point).copied() != *expected {
                 return Err(Error::Stale);
             }

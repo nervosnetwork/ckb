@@ -760,11 +760,10 @@ impl Pool {
                     } else {
                         let hash = entry.hash_bytes();
                         let (_, batch) = self.store.commit_with(|tx| {
-                            if !tx.state.is_owner(&entry) {
+                            if !tx.state().is_owner(&entry) {
                                 return Err(Error::Stale);
                             }
                             tx.commit_single(
-                                hash,
                                 Some(Arc::clone(&entry)),
                                 None,
                                 vec![Effect::relay_reject(hash)],

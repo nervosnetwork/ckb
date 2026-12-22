@@ -3,7 +3,6 @@
 
 use super::{AuthorityState, CommitOutcome, OwnerEdit};
 use crate::authority::model::{Entry, Error, OutPointKey, Phase};
-use ckb_types::packed::OutPoint;
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::Entry as MapEntry},
     ops::Bound::{Excluded, Unbounded},
@@ -112,14 +111,13 @@ impl AuthorityState {
             for (hash, entry) in new_wait_entries {
                 match &entry.phase {
                     Phase::Waiting(keys) => {
-                        for key in keys {
-                            self.add_waiter(OutPointKey::from_out_point(key), hash, false)?;
+                        for &key in keys {
+                            self.add_waiter(key, hash, false)?;
                             had_waiters = true;
                         }
                     }
                     Phase::Replaced(triggers) => {
-                        for key in triggers.keys() {
-                            let point_key = OutPointKey::from_out_point(key);
+                        for &point_key in triggers.keys() {
                             let spent = self.spenders.contains_key(&point_key);
                             let deferred = extra_wake_keys.binary_search(&point_key).is_ok()
                                 && triggers.defer_creation_event(spent);
@@ -171,9 +169,8 @@ impl AuthorityState {
         Ok(())
     }
 
-    pub(super) fn remove_waiter_keys(&mut self, hash: &[u8; 32], keys: &BTreeSet<OutPoint>) {
-        for key in keys {
-            let point_key = OutPointKey::from_out_point(key);
+    pub(super) fn remove_waiter_keys(&mut self, hash: &[u8; 32], keys: &BTreeSet<OutPointKey>) {
+        for &point_key in keys {
             if let MapEntry::Occupied(mut entry) = self.waiters.entry(point_key) {
                 let row = entry.get_mut();
                 row.waiters.remove(hash);

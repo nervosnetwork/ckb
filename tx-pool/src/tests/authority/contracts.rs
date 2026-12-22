@@ -358,8 +358,11 @@ fn phase_edge_charges_match_owner_dependencies() {
             }),
             5,
         ),
-        (Phase::Waiting(missing.clone()), 4),
-        (Phase::Replaced(RecoveryTriggers::RetryInputs(missing)), 4),
+        (Phase::Waiting(op_keys(missing.clone())), 4),
+        (
+            Phase::Replaced(RecoveryTriggers::RetryInputs(op_keys(missing))),
+            4,
+        ),
     ];
     for (phase, edges) in phases {
         assert_eq!(owner.with_phase(phase).charge().edges, edges);
@@ -570,10 +573,7 @@ fn preflight_edits_faults_on_before_mismatch_and_duplicate_hash() {
     // 1. Inserting over an existing owner without matching `before` faults before mutation.
     let result = s.commit_with(|tx| {
         tx.commit_edits(
-            vec![OwnerEdit::insert(
-                existing.hash_bytes(),
-                Arc::clone(&existing),
-            )],
+            vec![OwnerEdit::insert(Arc::clone(&existing))],
             Vec::new(),
             Vec::new(),
             Class::Trusted,
@@ -590,8 +590,8 @@ fn preflight_edits_faults_on_before_mismatch_and_duplicate_hash() {
     let result = s.commit_with(|tx| {
         tx.commit_edits(
             vec![
-                OwnerEdit::insert(other.hash_bytes(), Arc::clone(&other)),
-                OwnerEdit::insert(other.hash_bytes(), Arc::clone(&other)),
+                OwnerEdit::insert(Arc::clone(&other)),
+                OwnerEdit::insert(Arc::clone(&other)),
             ],
             Vec::new(),
             Vec::new(),

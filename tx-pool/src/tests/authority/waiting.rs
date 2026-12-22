@@ -56,7 +56,7 @@ fn registering_missing_after_availability_rejects_the_old_absence() {
             &store,
             view,
             &owner,
-            &Resolution::Waiting(BTreeSet::from([point]), premises),
+            &Resolution::Waiting(op_keys([point]), premises),
         ),
         Err(Error::Stale)
     ));
@@ -76,7 +76,7 @@ fn availability_commits_wake_only_matching_waiters() {
         &store,
         30_502,
         remote(1, 1),
-        Phase::Waiting([out(&tx(30_503).hash())].into()),
+        Phase::Waiting(op_keys([out(&tx(30_503).hash())])),
     );
     let mut changed = NotifiedProbe::new(&store.changed);
     let mut template = NotifiedProbe::new(&store.template_changed);
@@ -105,7 +105,7 @@ fn availability_commits_wake_only_matching_waiters() {
             &store,
             30_510 + idx,
             remote(1, 1),
-            Phase::Waiting([OutPoint::new(multi.hash(), idx)].into()),
+            Phase::Waiting(op_keys([OutPoint::new(multi.hash(), idx)])),
         )
     });
     let mut changed = NotifiedProbe::new(&store.changed);
@@ -130,13 +130,13 @@ fn wake_selection_rotates_after_a_cursor_advance_before_retrying_its_key() {
         &store,
         6122,
         remote(1, 1),
-        Phase::Waiting([first_key.clone()].into()),
+        Phase::Waiting(op_keys([first_key.clone()])),
     );
     let second_waiter = insert_waiter(
         &store,
         6123,
         remote(2, 1),
-        Phase::Waiting([second_key.clone()].into()),
+        Phase::Waiting(op_keys([second_key.clone()])),
     );
     store.accept_pending(first);
     store.accept_pending(second);
@@ -181,7 +181,7 @@ fn trusted_waiter_retires_when_any_known_producer_terminalizes() {
             spend(9011, std::slice::from_ref(&point), &[]),
             source,
         )
-        .with_phase(Phase::Waiting([point].into()));
+        .with_phase(Phase::Waiting(op_keys([point])));
         insert(&store, Arc::clone(&child));
         assert_eq!(drain_wakes(&store), 0);
         delete(&store, parent).unwrap();
@@ -200,7 +200,7 @@ fn trusted_waiter_retires_when_any_known_producer_terminalizes() {
         &store,
         7702,
         Source::Recovery,
-        Phase::Waiting([first_key, last_key].into()),
+        Phase::Waiting(op_keys([first_key, last_key])),
     );
     delete(&store, last).unwrap();
     assert!(store.owner_of(&first.hash()).is_some());
@@ -225,7 +225,7 @@ fn replacement_history_skips_its_blocked_creation_event_and_observes_the_next_ch
                 Status::Pending,
             );
             let waiter = entry(&store, tx(6403), remote(1, 1))
-                .with_phase(Phase::Waiting([point.clone()].into()));
+                .with_phase(Phase::Waiting(op_keys([point.clone()])));
             if existing_waiter {
                 insert(&store, Arc::clone(&waiter));
             }
@@ -290,7 +290,7 @@ fn replacement_history_creation_without_a_spender_preserves_all_and_policy_only_
         let parent = store.accept_pending(output_tx(6410));
         let point = OutPoint::new(parent, 0);
         let old = store.accept_pending(spend(6411, std::slice::from_ref(&point), &[]));
-        let keys = BTreeSet::from([point.clone()]);
+        let keys = op_keys([point.clone()]);
         let triggers = if all {
             RecoveryTriggers::BlockedDependencies(keys)
         } else {
@@ -314,7 +314,7 @@ fn replacement_history_creation_without_a_spender_preserves_all_and_policy_only_
 fn wake_cursor_excludes_a_removed_boundary_and_waiters_added_during_its_pass() {
     let store = store();
     let (first, second) = (output_tx(6450), output_tx(6451));
-    let keys = BTreeSet::from([out(&first.hash()), out(&second.hash())]);
+    let keys = op_keys([out(&first.hash()), out(&second.hash())]);
     let mut expected: Vec<_> = (6500..6570)
         .map(|n| insert_waiter(&store, n, remote(1, 1), Phase::Waiting(keys.clone())).hash())
         .collect();
@@ -395,7 +395,7 @@ fn wake_evaluates_live_spender_and_producer_state_atomically() {
                 &store,
                 n,
                 remote(1, 1),
-                Phase::Waiting([point.clone()].into()),
+                Phase::Waiting(op_keys([point.clone()])),
             )
         });
         let parent = store.accept_pending(parent);
@@ -421,7 +421,7 @@ fn blocked_waiters_require_all_dependencies_while_retry_wakes_on_any() {
     for replaced in [false, true] {
         let store = store();
         let [(first_key, first), (trigger_key, trigger)] = sorted_parents(7810, 7811);
-        let keys = BTreeSet::from([first_key, trigger_key]);
+        let keys = op_keys([first_key, trigger_key]);
         let waiters = [7812, 7813].map(|n| {
             let phase = if replaced {
                 Phase::Replaced(RecoveryTriggers::BlockedDependencies(keys.clone()))
@@ -453,7 +453,7 @@ fn blocked_waiters_require_all_dependencies_while_retry_wakes_on_any() {
         if preaccept_first {
             store.accept_pending(first);
         }
-        let keys = BTreeSet::from([first_key, trigger_key]);
+        let keys = op_keys([first_key, trigger_key]);
         let histories = [7822, 7823].map(|n| {
             insert_waiter(
                 &store,
@@ -483,15 +483,24 @@ fn wake_probes_decisive_keys_skips_reregistered_owners_and_bounds_page_edges() {
         &store,
         7833,
         remote(1, 1),
-        Phase::Waiting([trigger.clone(), missing[0].clone(), missing[1].clone()].into()),
+        Phase::Waiting(op_keys([
+            trigger.clone(),
+            missing[0].clone(),
+            missing[1].clone(),
+        ])),
     );
     let ready = insert_waiter(
         &store,
         7834,
         remote(1, 1),
-        Phase::Waiting([trigger.clone()].into()),
+        Phase::Waiting(op_keys([trigger.clone()])),
     );
-    let changed = insert_waiter(&store, 7835, remote(1, 1), Phase::Waiting([trigger].into()));
+    let changed = insert_waiter(
+        &store,
+        7835,
+        remote(1, 1),
+        Phase::Waiting(op_keys([trigger])),
+    );
     store.accept_pending(parent);
     let page = store.wake_page(&mut None).unwrap();
     let mut probes = Vec::new();
@@ -519,7 +528,7 @@ fn wake_probes_decisive_keys_skips_reregistered_owners_and_bounds_page_edges() {
     let trigger = out(&parent.hash());
     let count = store.budget.limits.per_job.edges / 2 + 1;
     let keys: BTreeSet<_> = (0..count)
-        .map(|i| OutPoint::new(trigger.tx_hash(), i as u32))
+        .map(|i| op_key(&OutPoint::new(trigger.tx_hash(), i as u32)))
         .collect();
     for n in [7851, 7852] {
         insert_waiter(&store, n, Source::Recovery, Phase::Waiting(keys.clone()));
@@ -540,13 +549,13 @@ fn waiter_wake_handles_competing_pool_spenders_for_cell_deps_and_recovery() {
         spend(7861, &[], std::slice::from_ref(&point)),
         remote(1, 1),
     )
-    .with_phase(Phase::Waiting([point.clone()].into()));
+    .with_phase(Phase::Waiting(op_keys([point.clone()])));
     let input_waiter = entry(
         &store,
         spend(7862, std::slice::from_ref(&point), &[]),
         remote(1, 1),
     )
-    .with_phase(Phase::Waiting([point.clone()].into()));
+    .with_phase(Phase::Waiting(op_keys([point.clone()])));
     insert(&store, Arc::clone(&dep_waiter));
     insert(&store, Arc::clone(&input_waiter));
     store.accept_pending(parent);
@@ -571,7 +580,7 @@ fn waiter_wake_handles_competing_pool_spenders_for_cell_deps_and_recovery() {
         spend(7871, std::slice::from_ref(&point), &[]),
         Source::Recovery,
     )
-    .with_phase(Phase::Waiting([point.clone()].into()));
+    .with_phase(Phase::Waiting(op_keys([point.clone()])));
     insert(&store, Arc::clone(&recovery_child));
     store.accept_fee(parent, 10, Status::Pending);
     store.accept_pending(spend(7872, std::slice::from_ref(&point), &[]));

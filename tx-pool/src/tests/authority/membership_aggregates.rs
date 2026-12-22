@@ -1,7 +1,10 @@
 //! Full-graph totals agree with independent per-owner closure calculations.
 use super::super::{
-    membership::{self, NeighborhoodTotals},
-    model::{Accepted, Entry, Error, Phase, Source, Status, VerifiedScripts, hash_key},
+    membership,
+    model::{
+        Accepted, Entry, Error, NeighborhoodTotals, Phase, Source, Status, VerifiedScripts,
+        hash_key,
+    },
     state::OwnerEdit,
     store::Store,
 };
@@ -76,7 +79,7 @@ fn reset_walks(pool: &Store) -> usize {
 fn confirm_parent_for_children(pool: &Store, parent: &Byte32, children: &[Byte32]) {
     let pk = hash_key(parent);
     let mut edits = Vec::with_capacity(1 + children.len());
-    edits.push(OwnerEdit::remove(pk, pool.must_owner(parent)));
+    edits.push(OwnerEdit::remove(pool.must_owner(parent)));
     for child in children {
         let old = pool.must_owner(child);
         let mut parents = old.accepted().unwrap().parents.clone();
@@ -338,8 +341,8 @@ fn rank_invalidation_preserves_isolated_and_descendant_closed_edits_and_invalida
     commit_edits(
         &pool,
         vec![
-            OwnerEdit::remove(hash_key(&c), pool.must_owner(&c)),
-            OwnerEdit::remove(hash_key(&b), pool.must_owner(&b)),
+            OwnerEdit::remove(pool.must_owner(&c)),
+            OwnerEdit::remove(pool.must_owner(&b)),
         ],
         Vec::new(),
     )
@@ -364,9 +367,9 @@ fn rank_invalidation_preserves_isolated_and_descendant_closed_edits_and_invalida
     commit_edits(
         &pool,
         vec![
-            OwnerEdit::remove(hash_key(&d), pool.must_owner(&d)),
+            OwnerEdit::remove(pool.must_owner(&d)),
             OwnerEdit::update_accepted_parents(old_e, e_parents).unwrap(),
-            OwnerEdit::remove(hash_key(&other), pool.must_owner(&other)),
+            OwnerEdit::remove(pool.must_owner(&other)),
         ],
         Vec::new(),
     )
@@ -489,7 +492,7 @@ fn ancestor_closed_batch_removal_and_multi_edit_admission_skip_extra_walks() {
     let _ = reset_walks(&pool);
     let mut edits: Vec<_> = chain[..15]
         .iter()
-        .map(|h| OwnerEdit::remove(hash_key(h), pool.must_owner(h)))
+        .map(|h| OwnerEdit::remove(pool.must_owner(h)))
         .collect();
     edits.push(strip(&chain[15], &[hash_key(&chain[14])]));
     commit_edits(&pool, edits, Vec::new()).unwrap();
@@ -500,8 +503,8 @@ fn ancestor_closed_batch_removal_and_multi_edit_admission_skip_extra_walks() {
     commit_edits(
         &pool,
         vec![
-            OwnerEdit::remove(hash_key(&r), pool.must_owner(&r)),
-            OwnerEdit::remove(hash_key(&l), pool.must_owner(&l)),
+            OwnerEdit::remove(pool.must_owner(&r)),
+            OwnerEdit::remove(pool.must_owner(&l)),
             strip(&m, &[hash_key(&r)]),
             strip(&j, &[hash_key(&l)]),
         ],
@@ -515,8 +518,8 @@ fn ancestor_closed_batch_removal_and_multi_edit_admission_skip_extra_walks() {
     commit_edits(
         &pool,
         vec![
-            OwnerEdit::remove(hash_key(&mid), pool.must_owner(&mid)),
-            OwnerEdit::remove(hash_key(&leaf), pool.must_owner(&leaf)),
+            OwnerEdit::remove(pool.must_owner(&mid)),
+            OwnerEdit::remove(pool.must_owner(&leaf)),
         ],
         Vec::new(),
     )
@@ -529,7 +532,7 @@ fn ancestor_closed_batch_removal_and_multi_edit_admission_skip_extra_walks() {
         &pool,
         chain[15..]
             .iter()
-            .map(|h| OwnerEdit::remove(hash_key(h), pool.must_owner(h)))
+            .map(|h| OwnerEdit::remove(pool.must_owner(h)))
             .collect(),
         Vec::new(),
     )

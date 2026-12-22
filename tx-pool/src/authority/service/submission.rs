@@ -107,11 +107,14 @@ fn prepare_local_with(
                 }
                 Resolution::Waiting(keys, mut premises) => {
                     premises.observe_owner(hash, obs.before.as_ref())?;
-                    let point = keys
+                    let key = keys
                         .into_iter()
                         .next()
                         .ok_or(Error::Fault("missing cell condition"))?;
-                    Err((Reject::Resolve(OutPointError::Unknown(point)), premises))
+                    Err((
+                        Reject::Resolve(OutPointError::Unknown(key.to_out_point())),
+                        premises,
+                    ))
                 }
                 Resolution::Rejected(reject, mut premises) => {
                     premises.observe_owner(hash, obs.before.as_ref())?;
@@ -699,15 +702,15 @@ impl Pool {
             .commit_attempt(|| {
                 self.open()?;
                 let (_, batch) = self.store.commit_with(|tx| {
-                    tx.state
+                    tx.state()
                         .validate_premises(resolved.view, &resolved.premises)?;
-                    if tx.state.owner(&hash).is_some() {
+                    if tx.state().owner(&hash).is_some() {
                         return Err(Error::Stale);
                     }
                     let after = ctx
                         .candidate
                         .try_with_phase(Phase::Verify(Arc::clone(&resolved)))?;
-                    tx.commit_single(hash, None, Some(after), Vec::new(), Class::Trusted)
+                    tx.commit_single(None, Some(after), Vec::new(), Class::Trusted)
                 })?;
                 Ok(batch)
             })

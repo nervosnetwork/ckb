@@ -5,7 +5,7 @@
 //! one short write guard before requeuing ready owners and advancing the cursor.
 
 use super::{
-    model::{Entry, Error, OutPointKey, Phase, Source, hash_key},
+    model::{Entry, Error, OutPointKey, Phase, Source},
     notice::{Batch, Class, Effect},
     state::{AuthorityState, OwnerEdit},
     store::{Store, WakePageSnapshot},
@@ -26,10 +26,9 @@ use std::sync::Arc;
 
 /// A trusted missing input can wait only for a known, not-yet-accepted
 /// producer with that exact output. Absence is terminal on its current cut.
-pub(super) fn pending_producer(owner: Option<&Entry>, point: &OutPoint) -> bool {
-    let index: u32 = point.index().into();
+pub(super) fn pending_producer(owner: Option<&Entry>, key: OutPointKey) -> bool {
     owner.is_some_and(|owner| {
-        owner.preaccepted() && (index as usize) < owner.transaction.outputs().len()
+        owner.preaccepted() && (key.index() as usize) < owner.transaction.outputs().len()
     })
 }
 
@@ -70,7 +69,7 @@ impl PointSnapshot {
         }
     }
 
-    fn pool_available(self, entry: &Entry, point: &OutPoint, key: OutPointKey) -> Option<bool> {
+    fn pool_available(self, entry: &Entry, key: OutPointKey) -> Option<bool> {
         // Untrusted remote waiters and `Phase::Replaced` history wait until a
         // competing pool spender leaves so they never spin the wake loop. Trusted
         // `Phase::Waiting` entries (`Recovery` / `Local`) must still distinguish a
@@ -82,7 +81,10 @@ impl PointSnapshot {
         if !trusted_waiter
             && self.spent
             && (entry.transaction.cell_deps().is_empty()
-                || entry.transaction.input_pts_iter().any(|p| p == *point))
+                || entry
+                    .transaction
+                    .input_pts_iter()
+                    .any(|p| OutPointKey::from_out_point(&p) == key))
         {
             return Some(false);
         }
@@ -102,36 +104,35 @@ impl PointSnapshot {
 /// Only inputs require exclusive use; pure `cell_dep` / expanded `dep_group`
 /// references follow CKB's symmetric read-before-spend rule for both `Waiting`
 /// and `Replaced`.
-fn pool_available(state: &AuthorityState, entry: &Entry, point: &OutPoint) -> Option<bool> {
-    let key = OutPointKey::from_out_point(point);
-    PointSnapshot::capture(state, key).pool_available(entry, point, key)
+fn pool_available(state: &AuthorityState, entry: &Entry, key: OutPointKey) -> Option<bool> {
+    PointSnapshot::capture(state, key).pool_available(entry, key)
 }
 
 enum Wake {
     Wait,
     Resolve(Source),
-    Lost(OutPoint),
+    Lost(OutPointKey),
 }
 
 /// Planning and commit stop at the same decisive fact. A trusted waiter
 /// must still check for a lost producer after a merely pending one.
 fn readiness(
     entry: &Entry,
-    mut available: impl FnMut(&OutPoint) -> Result<bool, Error>,
-    pending: impl Fn(&OutPoint) -> bool,
+    mut available: impl FnMut(OutPointKey) -> Result<bool, Error>,
+    pending: impl Fn(OutPointKey) -> bool,
 ) -> Result<Wake, Error> {
     match &entry.phase {
         Phase::Waiting(keys) => {
             let mut action = Wake::Resolve(entry.source);
-            for point in keys {
-                if available(point)? {
+            for &key in keys {
+                if available(key)? {
                     continue;
                 }
                 if !entry.source.requires_known_producer() {
                     return Ok(Wake::Wait);
                 }
-                if !pending(point) {
-                    return Ok(Wake::Lost(point.clone()));
+                if !pending(key) {
+                    return Ok(Wake::Lost(key));
                 }
                 action = Wake::Wait;
             }
@@ -144,11 +145,8 @@ fn readiness(
     }
 }
 
-fn has_pending_producer(state: &AuthorityState, point: &OutPoint) -> bool {
-    pending_producer(
-        state.owner(&hash_key(&point.tx_hash())).map(Arc::as_ref),
-        point,
-    )
+fn has_pending_producer(state: &AuthorityState, key: OutPointKey) -> bool {
+    pending_producer(state.owner(key.tx_hash()).map(Arc::as_ref), key)
 }
 
 /// Process one dirty dependency page. Returns `Ok(false)` when no dirty wake
@@ -183,8 +181,7 @@ pub(super) fn commit_page(
         let mut points: OutPointMap<OutPointKey, PointSnapshot> = OutPointMap::default();
         for entry in &entries {
             if let Some(keys) = entry.wait_keys() {
-                for point in keys {
-                    let point_key = OutPointKey::from_out_point(point);
+                for &point_key in keys {
                     points
                         .entry(point_key)
                         .or_insert_with(|| PointSnapshot::capture(&state, point_key));
@@ -197,19 +194,17 @@ pub(super) fn commit_page(
     for entry in &entries {
         readiness(
             entry,
-            |point| {
-                let point_key = OutPointKey::from_out_point(point);
+            |point_key| {
                 let live = pool_points
                     .get(&point_key)
-                    .and_then(|snap| snap.pool_available(entry, point, point_key));
+                    .and_then(|snap| snap.pool_available(entry, point_key));
                 Ok(live.unwrap_or_else(|| {
                     *cells
                         .entry(point_key)
-                        .or_insert_with(|| lookup(&snapshot, point))
+                        .or_insert_with(|| lookup(&snapshot, &point_key.to_out_point()))
                 }))
             },
-            |point| {
-                let point_key = OutPointKey::from_out_point(point);
+            |point_key| {
                 pool_points
                     .get(&point_key)
                     .is_some_and(|snap| snap.has_pending_producer(point_key))
@@ -218,10 +213,10 @@ pub(super) fn commit_page(
     }
 
     let (_, batch) = store.commit_with(|tx| {
-        if tx.state.view != view {
+        if tx.state().view != view {
             return Err(Error::Stale);
         }
-        let Some(row) = tx.state.waiters.get(&key) else {
+        let Some(row) = tx.state().waiters.get(&key) else {
             return Err(Error::Stale);
         };
         if row.wake.as_ref().is_none_or(|wake| wake.pass != pass) {
@@ -231,32 +226,31 @@ pub(super) fn commit_page(
         let mut edits = Vec::new();
         let mut effects = Vec::new();
         for original in &entries {
-            let hash = original.hash_bytes();
             // Re-registration records the current pass as its lower bound.
             // A replacement cannot belong to the page we are advancing.
-            if !tx.state.is_owner(original) {
+            if !tx.state().is_owner(original) {
                 continue;
             }
             let action = readiness(
                 original,
-                |point| {
+                |point_key| {
                     // A concurrent change can expose a previously unvisited key.
                     // Never infer absence from a missing probe.
-                    pool_available(tx.state, original, point)
-                        .or_else(|| cells.get(&OutPointKey::from_out_point(point)).copied())
+                    pool_available(tx.state(), original, point_key)
+                        .or_else(|| cells.get(&point_key).copied())
                         .ok_or(Error::Stale)
                 },
-                |point| has_pending_producer(tx.state, point),
+                |point_key| has_pending_producer(tx.state(), point_key),
             )?;
             match action {
                 Wake::Wait => {}
-                Wake::Lost(point) => {
+                Wake::Lost(point_key) => {
                     effects.push(Effect::removed(
                         original,
-                        Reject::Resolve(OutPointError::Unknown(point)),
+                        Reject::Resolve(OutPointError::Unknown(point_key.to_out_point())),
                         None,
                     )?);
-                    edits.push(OwnerEdit::remove(hash, Arc::clone(original)));
+                    edits.push(OwnerEdit::remove(Arc::clone(original)));
                 }
                 Wake::Resolve(source) => {
                     let next = Entry::try_new(
@@ -265,7 +259,7 @@ pub(super) fn commit_page(
                         source,
                         Phase::Resolve,
                     )?;
-                    edits.push(OwnerEdit::replace(hash, Arc::clone(original), next)?);
+                    edits.push(OwnerEdit::replace(Arc::clone(original), next)?);
                 }
             }
         }

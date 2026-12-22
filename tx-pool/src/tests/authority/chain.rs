@@ -460,7 +460,7 @@ fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
             premises: Premises::default(),
             pool_cells: BTreeSet::new(),
         })));
-        let keys = BTreeSet::from([expanded.clone()]);
+        let keys = op_keys([expanded.clone()]);
         let waiting = make(5019).with_phase(Phase::Waiting(keys.clone()));
         let history = make(5025).with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs(keys)));
         let owners = [resolve, verify, waiting, history];
@@ -474,7 +474,7 @@ fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
                 .unwrap();
         for (o, exp) in owners.iter().zip(expected) {
             let det = if o.preaccepted() {
-                o.find_spent_preaccepted(&facts.spent)
+                o.first_spent(&facts.spent)
             } else {
                 None
             };
@@ -887,7 +887,7 @@ fn recovery_plans_preserve_bounds_proposal_windows_ordering_and_stale_retries() 
     insert(
         &s,
         entry(&s, loser.clone(), Source::Recovery).with_phase(Phase::Replaced(
-            RecoveryTriggers::RetryInputs([shared].into()),
+            RecoveryTriggers::RetryInputs(op_keys([shared])),
         )),
     );
     s.accept_fee(winner.clone(), 10_000, Status::Pending);
@@ -923,10 +923,7 @@ fn recovery_plans_preserve_bounds_proposal_windows_ordering_and_stale_retries() 
             writer
                 .commit_reorg(|tx| {
                     tx.commit_edits(
-                        vec![OwnerEdit::remove(
-                            removed.hash_bytes(),
-                            Arc::clone(&removed),
-                        )],
+                        vec![OwnerEdit::remove(Arc::clone(&removed))],
                         vec![],
                         vec![],
                         Class::Critical,
@@ -1049,7 +1046,7 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
                 eviction::EvictionCandidate {
                     entry: &cand,
                     status: ca.status(&cand.transaction, &st.snapshot),
-                    own: crate::authority::membership::Aggregate::one(ca),
+                    own: crate::authority::model::Aggregate::one(ca),
                     ancestors: &ancestors,
                 },
                 &crate::util::FastHashMap::default(),
@@ -1496,15 +1493,15 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                 );
                 s.commit_with(|tx| {
                     let changes: Option<Vec<_>> = tx
-                        .state
+                        .state()
                         .snapshot
                         .proposals()
-                        .status_changes_raw(next.proposals(), tx.state.usage.accepted.items)
+                        .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
                         .map(Iterator::collect);
                     tx.commit_edits(
                         vec![
-                            OwnerEdit::remove(old.hash_bytes(), Arc::clone(&old)),
-                            OwnerEdit::insert(new.hash_bytes(), Arc::clone(&new)),
+                            OwnerEdit::remove(Arc::clone(&old)),
+                            OwnerEdit::insert(Arc::clone(&new)),
                         ],
                         Vec::new(),
                         Vec::new(),
@@ -1546,7 +1543,7 @@ fn chain_wakes_cover_owner_removals_and_canonical_only_transactions() {
             .enumerate()
         {
             let hist = entry(&s, output_tx(8730 + i as u32), Source::Recovery).with_phase(
-                Phase::Replaced(RecoveryTriggers::RetryInputs([pt.clone()].into())),
+                Phase::Replaced(RecoveryTriggers::RetryInputs(op_keys([pt.clone()]))),
             );
             assert!(expected.insert(pt, hist.hash()).is_none());
             insert(&s, hist);
@@ -1752,8 +1749,9 @@ fn reorg_priority_gate_escalation_and_recent_leaf_plan_reuse() {
             let pt = out(&output_tx(seed).hash());
             insert(
                 &s,
-                entry(&s, tx(11_100), Source::Recovery)
-                    .with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs([pt].into()))),
+                entry(&s, tx(11_100), Source::Recovery).with_phase(Phase::Replaced(
+                    RecoveryTriggers::RetryInputs(op_keys([pt])),
+                )),
             );
         }
         let (att_tx, solo_tx) = (output_tx(8820), output_tx(8821));

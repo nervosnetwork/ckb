@@ -2,7 +2,9 @@
 //! through admission/discard. Selection does not rewrite the immutable owner.
 use super::{
     budget::ActivePermit,
-    model::{Entry, Error, Premises, Resolved, Source, Status, VerifiedScripts, status},
+    model::{
+        Entry, Error, OutPointKey, Premises, Resolved, Source, Status, VerifiedScripts, status,
+    },
     store::Store,
 };
 use crate::{
@@ -14,7 +16,6 @@ use crate::{
 use ckb_app_config::TxPoolConfig;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
-use ckb_types::packed::OutPoint;
 use ckb_verification::{TxVerifyEnv, cache::TxVerificationCache};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::{RwLock, watch};
@@ -69,7 +70,7 @@ impl Drop for Job {
 
 pub(super) enum Resolution {
     Ready(Arc<Resolved>),
-    Waiting(BTreeSet<OutPoint>, Premises),
+    Waiting(BTreeSet<OutPointKey>, Premises),
     Rejected(Reject, Premises),
 }
 

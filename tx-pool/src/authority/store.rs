@@ -413,6 +413,7 @@ impl Store {
         materialize_pool_cell(&owner, point, key.index(), byte_limit)
     }
 
+    #[cfg(test)]
     pub(super) fn check_premises(&self, view: u64, premises: &Premises) -> Result<(), Error> {
         self.open_state_read()?.validate_premises(view, premises)
     }
@@ -424,7 +425,7 @@ impl Store {
     ) -> Result<(), Error> {
         #[cfg(test)]
         self.run_before_commit();
-        self.check_premises(view, premises)
+        self.open_state_read()?.validate_premises(view, premises)
     }
 
     pub(super) fn snapshot_checked(
@@ -478,14 +479,6 @@ impl Store {
             }
         }
         Ok(publish())
-    }
-
-    pub(super) fn read_template<R>(
-        &self,
-        source: &TemplateSource,
-        publish: impl FnOnce() -> R,
-    ) -> Result<R, Error> {
-        self.read_template_at(source, None, publish)
     }
 
     pub(super) fn capture_all(&self) -> Captured {

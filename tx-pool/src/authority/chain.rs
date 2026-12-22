@@ -21,7 +21,7 @@ use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
     service::{BoundedTransaction, ChainReorgArgs},
-    util::{FastHashMap, FastHashSet, OutPointSet, compact_packed, fast_hash_set, out_point_set},
+    util::{FastHashMap, FastHashSet, OutPointSet, fast_hash_set, out_point_set},
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;
@@ -262,18 +262,6 @@ fn script_rules(snapshot: &Snapshot) -> ScriptVerificationRules {
     )
 }
 
-fn first_spent_accepted(entry: &Entry, spent: &OutPointSet<OutPointKey>) -> Option<OutPoint> {
-    let value = entry.accepted()?;
-    value
-        .resolution
-        .inputs
-        .iter()
-        .map(|cell| OutPointKey::from_out_point(&cell.out_point))
-        .chain(value.dep_keys())
-        .find(|key| spent.contains(key))
-        .map(OutPointKey::to_out_point)
-}
-
 fn owner_needs_recovery(entry: &Entry, value: &super::model::Accepted, facts: &ChainFacts) -> bool {
     value.context_sensitive
         || value.resolution.inputs.iter().any(|cell| {
@@ -357,7 +345,7 @@ fn reconcile_existing_owner(
     next_snapshot: &Snapshot,
 ) -> Result<Option<OwnerEdit>, Error> {
     if attached.contains(&hash) {
-        return Ok(Some(OwnerEdit::remove(hash, entry)));
+        return Ok(Some(OwnerEdit::remove(entry)));
     }
     if let Some(value) = entry.accepted() {
         if !recovery.contains(&hash) {
@@ -374,10 +362,10 @@ fn reconcile_existing_owner(
             Source::Recovery,
             Phase::Resolve,
         )?;
-        return Ok(Some(OwnerEdit::replace(hash, entry, next)?));
+        return Ok(Some(OwnerEdit::replace(entry, next)?));
     }
     let Some(next_source) = current_source(&entry, previous, next_snapshot) else {
-        return Ok(Some(OwnerEdit::remove(hash, entry)));
+        return Ok(Some(OwnerEdit::remove(entry)));
     };
     if next_source == entry.source && !matches!(entry.phase, Phase::Verify(_)) {
         return Ok(None);
@@ -388,7 +376,7 @@ fn reconcile_existing_owner(
         next_source,
         Phase::Resolve,
     )?;
-    Ok(Some(OwnerEdit::replace(hash, entry, next)?))
+    Ok(Some(OwnerEdit::replace(entry, next)?))
 }
 
 struct ReconcilePlan {
@@ -426,7 +414,7 @@ impl ReconcilePlan {
             if facts.attached.contains(hash)
                 || accepted.status(&entry.transaction, &state.snapshot)
                     != accepted.status(&entry.transaction, snapshot)
-                || first_spent_accepted(entry, &facts.spent).is_some()
+                || entry.first_spent(&facts.spent).is_some()
             {
                 return Err(Error::Stale);
             }
@@ -452,9 +440,9 @@ fn collect_conflicts_and_recovery(
         for hash in &state.preaccepted_owners {
             if !facts.attached.contains(hash)
                 && let Some(entry) = state.owner(hash)
-                && let Some(point) = entry.find_spent_preaccepted(&facts.spent)
+                && let Some(point) = entry.first_spent(&facts.spent)
             {
-                conflicts.insert(*hash, compact_packed(&point));
+                conflicts.insert(*hash, point);
             }
         }
         for point in &facts.spent {
@@ -462,7 +450,7 @@ fn collect_conflicts_and_recovery(
                 if !facts.attached.contains(&hash)
                     && !conflicts.contains_key(&hash)
                     && let Some(entry) = state.owner(&hash)
-                    && let Some(first_point) = first_spent_accepted(entry, &facts.spent)
+                    && let Some(first_point) = entry.first_spent(&facts.spent)
                 {
                     conflicts.insert(hash, first_point);
                 }
@@ -645,9 +633,9 @@ fn reconcile_touched_owners(
             )?);
         }
         let edit = if impacts.conflicts.contains_key(&hash) {
-            Some(OwnerEdit::remove(hash, entry))
+            Some(OwnerEdit::remove(entry))
         } else if let Some(detached) = detached {
-            OwnerEdit::from_pair(hash, Some(entry), Some(detached))?
+            OwnerEdit::from_pair(Some(entry), Some(detached))?
         } else {
             reconcile_existing_owner(
                 hash,
@@ -673,8 +661,8 @@ fn reconcile_touched_owners(
     } else {
         effects.extend(demoted_accepted.into_iter().map(Effect::withdrawn));
     }
-    for (hash, entry) in detached_entries {
-        edits.push(OwnerEdit::insert(hash, entry));
+    for entry in detached_entries.into_values() {
+        edits.push(OwnerEdit::insert(entry));
     }
     Ok((edits, effects))
 }
@@ -768,7 +756,7 @@ pub(super) fn commit_reconcile(
             plan_reconcile(&state, store, &ctx, &mut detached_arrivals)
         },
         |tx, plan| {
-            plan.validate(tx.state, &facts, snapshot)?;
+            plan.validate(tx.state(), &facts, snapshot)?;
             tx.commit_edits(plan.edits, plan.wake_keys, plan.effects, Class::Critical)?;
             tx.apply_lifecycle(
                 Arc::clone(snapshot),

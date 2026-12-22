@@ -479,9 +479,9 @@ fn capacity_history_accepts_fresh_submissions_but_blocked_history_waits() {
             let input = OutPoint::new(funded_parent(8261, 20_000_000_000).hash(), 0);
             let t = funded_tx(input.clone(), 19_999_999_000);
             let triggers = if blocked {
-                RecoveryTriggers::BlockedDependencies([input].into())
+                RecoveryTriggers::BlockedDependencies(op_keys([input]))
             } else {
-                RecoveryTriggers::RetryInputs([input].into())
+                RecoveryTriggers::RetryInputs(op_keys([input]))
             };
             let history =
                 entry(&store, t.clone(), Source::Recovery).with_phase(Phase::Replaced(triggers));

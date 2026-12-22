@@ -11,17 +11,15 @@ const PEER_PACING_MAX_DELAY: Duration = Duration::from_secs(2);
 
 impl Pool {
     pub(super) async fn requeue(&self, job: &Job) -> Result<(), Error> {
-        let hash = job.entry.hash_bytes();
         while job.current() {
             let result = self
                 .commit_attempt(|| {
                     let (_, batch) = self.store.commit_with(|tx| {
-                        if !tx.state.is_owner(&job.entry) {
+                        if !tx.state().is_owner(&job.entry) {
                             return Err(Error::Stale);
                         }
                         let after = job.entry.try_with_phase(Phase::Resolve)?;
                         tx.commit_single(
-                            hash,
                             Some(Arc::clone(&job.entry)),
                             Some(after),
                             Vec::new(),

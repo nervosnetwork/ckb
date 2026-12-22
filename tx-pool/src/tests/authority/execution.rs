@@ -634,7 +634,11 @@ async fn relay_reset_and_batch_drain_rebuild_missing_levels_in_order_with_page_b
         ingress::remote_source(peer, 0).unwrap(),
     );
     insert(&pool.store, Arc::clone(&first));
-    let first = replace(&pool.store, first, Phase::Waiting([missing.clone()].into()));
+    let first = replace(
+        &pool.store,
+        first,
+        Phase::Waiting(op_keys([missing.clone()])),
+    );
     let second = entry(
         &pool.store,
         tx(4005),
@@ -644,7 +648,7 @@ async fn relay_reset_and_batch_drain_rebuild_missing_levels_in_order_with_page_b
     replace(
         &pool.store,
         second,
-        Phase::Waiting([missing.clone()].into()),
+        Phase::Waiting(op_keys([missing.clone()])),
     );
     sink.publish(TxVerificationResult::GenerationReset);
     assert!(matches!(
@@ -665,7 +669,7 @@ async fn relay_reset_and_batch_drain_rebuild_missing_levels_in_order_with_page_b
         insert(
             &pool.store,
             entry(&pool.store, tx(8131), remote(61, 1))
-                .with_phase(Phase::Waiting([out(&missing)].into())),
+                .with_phase(Phase::Waiting(op_keys([out(&missing)]))),
         );
         sink.publish(TxVerificationResult::GenerationReset);
         sink.publish(TxVerificationResult::Reject {
@@ -694,7 +698,7 @@ async fn relay_reset_and_batch_drain_rebuild_missing_levels_in_order_with_page_b
             insert(
                 &pool.store,
                 entry(&pool.store, tx(8300 + i), remote(62, 1))
-                    .with_phase(Phase::Waiting([out(&h)].into())),
+                    .with_phase(Phase::Waiting(op_keys([out(&h)]))),
             );
             h
         })
@@ -763,7 +767,7 @@ async fn relay_overflow_rechecks_accepted_owners_and_parent_pressure_preserves_a
     insert(
         &pool.store,
         entry(&pool.store, tx(8131), remote(61, 1))
-            .with_phase(Phase::Waiting([out(&missing)].into())),
+            .with_phase(Phase::Waiting(op_keys([out(&missing)]))),
     );
     for byte in [1, 2] {
         sink.publish(TxVerificationResult::Ok {
@@ -1273,7 +1277,9 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                                 r.premises.clone()
                             }
                             Resolution::Waiting(k, p) if terminal == "waiting" => {
-                                assert!(k.contains(&transaction.input_pts_iter().next().unwrap()));
+                                assert!(k.contains(&op_key(
+                                    &transaction.input_pts_iter().next().unwrap()
+                                )));
                                 p
                             }
                             Resolution::Rejected(Reject::Resolve(OutPointError::Unknown(_)), p)
@@ -1322,10 +1328,9 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                             _ => false,
                         });
                         let view = pool.store.snapshot().0;
-                        let edit =
-                            OwnerEdit::from_pair(next.hash_bytes(), cur, Some(Arc::clone(&next)))
-                                .unwrap()
-                                .unwrap();
+                        let edit = OwnerEdit::from_pair(cur, Some(Arc::clone(&next)))
+                            .unwrap()
+                            .unwrap();
                         commit_edits(&pool.store, vec![edit], Vec::new()).unwrap();
                         if let Some(p) = &res_premises {
                             pool.store.check_premises(view, p).unwrap();
@@ -2144,7 +2149,7 @@ async fn requeue_handles_view_change_concurrent_reconcile_stop_successor_and_rem
         let succ = (!remove).then(|| orig.with_source(Source::Recovery));
         let (o, next) = (Arc::clone(&orig), succ.clone());
         arm_once_before_commit(&pool, move |p| {
-            let edit = OwnerEdit::from_pair(o.hash_bytes(), Some(Arc::clone(&o)), next.clone())
+            let edit = OwnerEdit::from_pair(Some(Arc::clone(&o)), next.clone())
                 .unwrap()
                 .unwrap();
             commit_edits(&p.store, vec![edit], Vec::new()).unwrap();
@@ -2478,7 +2483,7 @@ async fn missing_parent_wait_and_request_commit_together_after_notice_pressure()
     within(settle).await.unwrap();
     job.mark_handled();
     assert!(
-        matches!(&pool.store.must_owner(&transaction.hash()).phase, Phase::Waiting(k) if k == &BTreeSet::from([missing.clone()]))
+        matches!(&pool.store.must_owner(&transaction.hash()).phase, Phase::Waiting(k) if k == &op_keys([missing.clone()]))
     );
     drop(job);
     assert!(pool.store.budget.active(source).is_ok());
@@ -2659,7 +2664,7 @@ async fn saved_replacement_history_and_chain_spent_filtering_replay_cleanly() {
         replace(
             &pool.store,
             o,
-            Phase::Replaced(RecoveryTriggers::BlockedDependencies([inp].into())),
+            Phase::Replaced(RecoveryTriggers::BlockedDependencies(op_keys([inp]))),
         )
     };
     let old = history(6404, point.clone());
@@ -2678,7 +2683,7 @@ async fn saved_replacement_history_and_chain_spent_filtering_replay_cleanly() {
         replace(
             &pool.store,
             o,
-            Phase::Replaced(RecoveryTriggers::BlockedDependencies([member].into())),
+            Phase::Replaced(RecoveryTriggers::BlockedDependencies(op_keys([member]))),
         )
     };
     let reader = group_reader(6407, point.clone());
@@ -2925,7 +2930,7 @@ async fn public_queries_expose_acceptance_and_count_remaining_verification_work(
     let waiting = replace(
         &pool.store,
         cand,
-        Phase::Waiting([out(&tx(7351).hash())].into()),
+        Phase::Waiting(op_keys([out(&tx(7351).hash())])),
     );
     let s = pool.pool_info().await.unwrap();
     assert_eq!((s.orphan_size, s.verify_queue_size), (1, 0));
@@ -2984,7 +2989,7 @@ fn maintenance_retries_refused_notice_page_on_refund_and_ignores_refunds_when_id
         clock_rt.block_on(async {
             let parent = entry(&pool.store, output_tx(6127), Source::Local);
             let pt = out(&parent.hash());
-            let child = entry(&pool.store, spend(6128, std::slice::from_ref(&pt), &[]), Source::Recovery).with_phase(Phase::Waiting([pt].into()));
+            let child = entry(&pool.store, spend(6128, std::slice::from_ref(&pt), &[]), Source::Recovery).with_phase(Phase::Waiting(op_keys([pt])));
             insert(&pool.store, Arc::clone(&parent));
             insert(&pool.store, Arc::clone(&child));
             delete(&pool.store, parent).unwrap();
@@ -3051,9 +3056,8 @@ fn maintenance_expires_accepted_work_while_wake_pages_remain() {
         for nonce in 6200..6360 {
             insert(
                 &pool.store,
-                entry(&pool.store, tx(nonce), remote(1, 1)).with_phase(Phase::Waiting(
-                    BTreeSet::from([ready.clone(), missing.clone()]),
-                )),
+                entry(&pool.store, tx(nonce), remote(1, 1))
+                    .with_phase(Phase::Waiting(op_keys([ready.clone(), missing.clone()]))),
             );
         }
         accept_live(&pool.store, parent.clone(), 1, 1, Status::Pending);

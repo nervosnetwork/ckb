@@ -120,7 +120,7 @@ use tokio::sync::{RwLock as AsyncRwLock, mpsc};
 fn start_wake(store: &Store, key: OutPointKey) {
     store
         .commit_with(|tx| {
-            tx.state.start_wake(&key)?;
+            tx.state_mut().start_wake(&key)?;
             Ok(())
         })
         .unwrap();
@@ -381,7 +381,8 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
     commit_pairs(&s, readers.iter().map(|r| (s.owner_of(r), None)).collect()).unwrap();
     assert!(!s.state_read().cell_deps.contains_key(&key));
 
-    let waiter = entry(&s, tx(7716), Source::Local).with_phase(Phase::Waiting([pt.clone()].into()));
+    let waiter =
+        entry(&s, tx(7716), Source::Local).with_phase(Phase::Waiting(op_keys([pt.clone()])));
     insert(&s, Arc::clone(&waiter));
     start_wake(&s, key);
     delete(&s, waiter).unwrap();
@@ -399,14 +400,14 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
 
     insert(
         &s,
-        entry(&s, tx(30_303), remote(1, 1)).with_phase(Phase::Waiting([pt.clone()].into())),
+        entry(&s, tx(30_303), remote(1, 1)).with_phase(Phase::Waiting(op_keys([pt.clone()]))),
     );
     start_wake(&s, key);
     chain::commit_clear(&s, ClearScope::All).unwrap();
     assert!(s.state_read().dirty_wakes.is_empty() && s.state_read().waiters.is_empty());
     insert(
         &s,
-        entry(&s, tx(30_304), remote(1, 1)).with_phase(Phase::Waiting([pt].into())),
+        entry(&s, tx(30_304), remote(1, 1)).with_phase(Phase::Waiting(op_keys([pt]))),
     );
     start_wake(&s, key);
     assert!(s.state_read().dirty_wakes.len() == 1 && s.wake_page(&mut None).unwrap().key() == key);
@@ -417,7 +418,7 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
         let parent = output_tx(nonce);
         let k = out(&parent.hash());
         let w = entry(&s, tx(nonce + 100), Source::Recovery)
-            .with_phase(Phase::Waiting([k.clone()].into()));
+            .with_phase(Phase::Waiting(op_keys([k.clone()])));
         insert(&s, Arc::clone(&w));
         let prod = s.accept_pending(parent);
         assert_eq!(s.state_read().dirty_wakes.len(), 1);
@@ -438,7 +439,7 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
     let s = store();
     let parent = output_tx(30_200);
     let k = out(&parent.hash());
-    let w = entry(&s, tx(30_201), remote(1, 1)).with_phase(Phase::Waiting([k.clone()].into()));
+    let w = entry(&s, tx(30_201), remote(1, 1)).with_phase(Phase::Waiting(op_keys([k.clone()])));
     insert(&s, Arc::clone(&w));
     let prod = s.accept_pending(parent.clone());
     let old_page = s.wake_page(&mut None).unwrap();
@@ -455,7 +456,7 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
     replace(
         &s,
         s.must_owner(&w.hash()),
-        Phase::Waiting([k.clone()].into()),
+        Phase::Waiting(op_keys([k.clone()])),
     );
     s.accept_pending(parent);
     s.commit_with(|tx| {
@@ -476,7 +477,7 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
     let key_op = OutPointKey::from_out_point(&k);
     insert(
         &s,
-        entry(&s, tx(30_401), remote(1, 1)).with_phase(Phase::Waiting([k].into())),
+        entry(&s, tx(30_401), remote(1, 1)).with_phase(Phase::Waiting(op_keys([k]))),
     );
     start_wake(&s, key_op);
     let first = s.wake_page(&mut None).unwrap();
@@ -699,8 +700,7 @@ fn ban_deadlines_never_shorten_and_saturation_discards_only_the_oldest_marker() 
     let now = Instant::now();
     let ban = |peer: usize, secs: u64| {
         s.commit_with(|tx| {
-            tx.state
-                .apply_ban(peer.into(), now + Duration::from_secs(secs), now);
+            tx.apply_ban(peer.into(), now + Duration::from_secs(secs));
             Ok(())
         })
         .unwrap()
@@ -744,7 +744,8 @@ fn remaining_counter_exhaustion_and_concurrent_arrival_preserve_invariants() {
         let key = out(&tx(6401).hash());
         insert(
             &s,
-            entry(&s, tx(6402), Source::Recovery).with_phase(Phase::Waiting([key.clone()].into())),
+            entry(&s, tx(6402), Source::Recovery)
+                .with_phase(Phase::Waiting(op_keys([key.clone()]))),
         );
         let key_op = OutPointKey::from_out_point(&key);
         {
@@ -769,7 +770,6 @@ fn remaining_counter_exhaustion_and_concurrent_arrival_preserve_invariants() {
         } else {
             s.commit_with(|tx| {
                 let edits = vec![OwnerEdit::replace(
-                    owner.hash_bytes(),
                     Arc::clone(&owner),
                     owner.with_phase(Phase::Resolve),
                 )?];
@@ -858,12 +858,7 @@ fn full_query_waits_for_an_atomic_commit_and_conflicting_inputs_admit_one_winner
             .into_iter()
             .map(|h| {
                 let before = s.must_owner(h);
-                OwnerEdit::replace(
-                    before.hash_bytes(),
-                    Arc::clone(&before),
-                    before.with_phase(Phase::Resolve),
-                )
-                .unwrap()
+                OwnerEdit::replace(Arc::clone(&before), before.with_phase(Phase::Resolve)).unwrap()
             })
             .collect();
         let ((entered, ready), (release, wait)) =
@@ -1019,7 +1014,7 @@ fn expiry_tracks_phase_source_metadata_and_bounded_captures() {
     commit_edits(
         &s,
         vec![
-            OwnerEdit::remove(hash_key(&parent), s.must_owner(&parent)),
+            OwnerEdit::remove(s.must_owner(&parent)),
             OwnerEdit::update_accepted_parents(owner, BTreeSet::new()).unwrap(),
         ],
         Vec::new(),
@@ -1150,14 +1145,13 @@ fn transient_wake_views_release_payload_and_ranks_cannot_cross_clear() {
     );
     drop((cand, ver));
     assert_eq!(backing.strong_count(), 1);
-    let waiter =
-        entry(&s, tx(30_072), Source::Recovery).with_phase(Phase::Waiting([input.clone()].into()));
+    let waiter = entry(&s, tx(30_072), Source::Recovery)
+        .with_phase(Phase::Waiting(op_keys([input.clone()])));
     insert(&s, Arc::clone(&waiter));
     let accepted = s.must_owner(&hash);
     let batch = s
         .commit_with(|tx| {
             tx.commit_single(
-                accepted.hash_bytes(),
                 Some(Arc::clone(&accepted)),
                 None,
                 vec![Effect::reset()],

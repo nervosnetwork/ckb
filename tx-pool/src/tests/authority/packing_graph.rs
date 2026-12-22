@@ -516,7 +516,7 @@ fn live_eviction_ranks(
     let mut state = AuthorityState::new(Arc::clone(snap));
     let edits: Vec<_> = owners
         .iter()
-        .map(|o| OwnerEdit::insert(o.hash_bytes(), Arc::clone(o)))
+        .map(|o| OwnerEdit::insert(Arc::clone(o)))
         .collect();
     let cfg = crate::authority::tests::common::config();
     let limits = crate::authority::budget::Limits::new(&cfg, snap.consensus())?;
@@ -634,7 +634,7 @@ fn live_eviction_ranks_match_independent_descendant_sets_and_clamp_overflow() {
             });
         }
         Selection::new(&owners, &snap, 3).unwrap();
-        use crate::authority::membership::Aggregate;
+        use crate::authority::model::Aggregate;
         assert!(
             owners
                 .iter()

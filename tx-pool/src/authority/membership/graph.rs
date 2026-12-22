@@ -3,7 +3,7 @@
 
 use crate::{
     authority::{
-        model::{Accepted, Entry, Error},
+        model::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals},
         state::AuthorityState,
     },
     component::entry::TxEntrySnapshot,
@@ -12,21 +12,6 @@ use crate::{
 };
 use ckb_types::{core::Capacity, packed::Byte32};
 use std::{collections::BTreeSet, ops::Deref, sync::Arc};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::authority) struct Aggregate {
-    pub(in crate::authority) count: usize,
-    pub(in crate::authority) bytes: usize,
-    pub(in crate::authority) cycles: u64,
-    pub(in crate::authority) fee: u128,
-}
-
-/// Both neighborhoods include the accepted owner itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::authority) struct NeighborhoodTotals {
-    pub(in crate::authority) ancestors: Aggregate,
-    pub(in crate::authority) descendants: Aggregate,
-}
 
 pub(super) fn overflow() -> Error {
     Reject::Full("accepted pool aggregate capacity overflow".into()).into()
@@ -41,39 +26,6 @@ pub(super) fn causal_cycle(hash: &Byte32) -> Error {
         "candidate would create a causal cycle through {hash:?}"
     ))
     .into()
-}
-
-impl Aggregate {
-    pub(in crate::authority) fn one(entry: &Accepted) -> Self {
-        Self {
-            count: 1,
-            bytes: entry.size,
-            cycles: entry.scripts.cycles(),
-            fee: u128::from(entry.fee.as_u64()),
-        }
-    }
-
-    pub(in crate::authority) fn checked_add(self, rhs: Self) -> Option<Self> {
-        Some(Self {
-            count: self.count.checked_add(rhs.count)?,
-            bytes: self.bytes.checked_add(rhs.bytes)?,
-            cycles: self.cycles.checked_add(rhs.cycles)?,
-            fee: self.fee.checked_add(rhs.fee)?,
-        })
-    }
-
-    pub(in crate::authority) fn checked_sub(self, rhs: Self) -> Option<Self> {
-        Some(Self {
-            count: self.count.checked_sub(rhs.count)?,
-            bytes: self.bytes.checked_sub(rhs.bytes)?,
-            cycles: self.cycles.checked_sub(rhs.cycles)?,
-            fee: self.fee.checked_sub(rhs.fee)?,
-        })
-    }
-
-    pub(in crate::authority) fn fee(self) -> Capacity {
-        Capacity::shannons(self.fee.min(u128::from(u64::MAX)) as u64)
-    }
 }
 
 /// Visit each owner with its distinct ancestors, including itself.
@@ -239,7 +191,7 @@ pub(super) fn state_ancestors(
     limit: usize,
 ) -> Result<FastHashSet<[u8; 32]>, Error> {
     walk_ancestor_keys(roots, excluded, limit, |hash| {
-        Ok(&accepted(state.owner(hash).ok_or(Error::Stale)?)?.parents)
+        Ok(&state.accepted_owner(hash).ok_or(Error::Stale)?.parents)
     })
 }
 

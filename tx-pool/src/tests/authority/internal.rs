@@ -3,7 +3,7 @@
 
 use super::super::{
     jobs::Verified,
-    model::{self, Error, Premises, Resolved, Status, VerifiedScripts},
+    model::{self, Error, OutPointKey, Premises, Resolved, Status, VerifiedScripts},
     packing::{BlockSelection, PackingError, Selection, TemplatePackingLimits},
     store::{DependencyFacts, Store},
 };
@@ -12,7 +12,7 @@ use ckb_snapshot::Snapshot;
 use ckb_types::{
     bytes::Bytes,
     core::{TransactionView, cell::ResolvedTransaction},
-    packed::{Byte32, CellOutput, OutPoint},
+    packed::{Byte32, CellOutput},
     prelude::Entity,
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -20,7 +20,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 #[cfg(feature = "internal")]
 use super::super::{
     membership::{self, Admission},
-    model::{Entry, OutPointKey, Phase, Source},
+    model::{Entry, Phase, Source},
     store::Captured,
 };
 #[cfg(feature = "internal")]
@@ -62,7 +62,7 @@ pub(in crate::authority) fn verified_fixture(
     entry: &TxEntry,
     transaction: Arc<TransactionView>,
     premises: Premises,
-    pool_cells: BTreeSet<OutPoint>,
+    pool_cells: BTreeSet<OutPointKey>,
     status: Option<Status>,
 ) -> Verified {
     let mut resolved = entry.rtx.as_ref().clone();
@@ -193,17 +193,13 @@ impl Pool {
             let transaction = BoundedTransaction::try_new(entry.transaction().clone())
                 .map_err(|_| Error::Full("internal transaction materialization".into()))?
                 .into_transaction();
-            let cell_points: Vec<_> = entry
+            let point_keys: Vec<_> = entry
                 .rtx
                 .resolved_inputs
                 .iter()
                 .chain(&entry.rtx.resolved_cell_deps)
                 .chain(&entry.rtx.resolved_dep_groups)
-                .map(|cell| cell.out_point.clone())
-                .collect();
-            let point_keys: Vec<_> = cell_points
-                .iter()
-                .map(OutPointKey::from_out_point)
+                .map(|cell| OutPointKey::from_out_point(&cell.out_point))
                 .collect();
             loop {
                 let (_, _memory) = self.direct_capacity().await?;
@@ -221,11 +217,10 @@ impl Pool {
                         "internal insertion would displace an owner".into(),
                     ));
                 }
-                let pool_cells: BTreeSet<_> = cell_points
+                let pool_cells: BTreeSet<_> = point_keys
                     .iter()
-                    .zip(&point_keys)
-                    .filter(|(_, key)| obs.pool_owners.contains_key(key.tx_hash()))
-                    .map(|(point, _)| point.clone())
+                    .copied()
+                    .filter(|key| obs.pool_owners.contains_key(key.tx_hash()))
                     .collect();
                 let verified = verified_fixture(
                     obs.view,

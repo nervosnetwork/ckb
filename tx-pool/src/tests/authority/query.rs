@@ -144,11 +144,7 @@ fn detail_ranks_track_shared_ancestors_proposal_windows_ties_and_cold_hot_counte
         };
         commit_edits(
             &s,
-            vec![
-                OwnerEdit::remove(root_key, old),
-                prune(&left),
-                prune(&right),
-            ],
+            vec![OwnerEdit::remove(old), prune(&left), prune(&right)],
             Vec::new(),
         )
         .unwrap();
@@ -240,18 +236,8 @@ fn detail_ranks_track_shared_ancestors_proposal_windows_ties_and_cold_hot_counte
                 old.phase.clone(),
             )
             .unwrap();
-            commit_edits(
-                &s,
-                vec![OwnerEdit::remove(old.hash_bytes(), old)],
-                Vec::new(),
-            )
-            .unwrap();
-            commit_edits(
-                &s,
-                vec![OwnerEdit::insert(after.hash_bytes(), after)],
-                Vec::new(),
-            )
-            .unwrap();
+            commit_edits(&s, vec![OwnerEdit::remove(old)], Vec::new()).unwrap();
+            commit_edits(&s, vec![OwnerEdit::insert(after)], Vec::new()).unwrap();
         };
         for (arr, h) in children.iter().enumerate() {
             set_arrival(h, arr as u64);
@@ -515,7 +501,7 @@ fn visibility_proposals_live_cells_compact_lookup_and_orphans_preserve_phase_bou
         verification_fixture(&s, &verifying_base, 1, 1, Status::Pending).resolved(),
     )));
     let waiting = entry(&s, tx(6605), Source::Local)
-        .with_phase(Phase::Waiting([out(&tx(6606).hash())].into()));
+        .with_phase(Phase::Waiting(op_keys([out(&tx(6606).hash())])));
     let replaced = entry(&s, tx(6607), Source::Local).with_phase(Phase::Replaced(
         RecoveryTriggers::BlockedDependencies(BTreeSet::new()),
     ));
@@ -776,7 +762,7 @@ fn summary_and_entry_info_track_phase_snapshot_and_dag_aggregates() {
             .timestamp(88),
     ));
     let waiting = entry(&s, tx(6492), Source::Local)
-        .with_phase(Phase::Waiting([out(&tx(6493).hash())].into()));
+        .with_phase(Phase::Waiting(op_keys([out(&tx(6493).hash())])));
     insert(&s, Arc::clone(&waiting));
     let bytes = a.accepted().unwrap().size + b.accepted().unwrap().size;
     let info = summary(&s, &config()).unwrap();

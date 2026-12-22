@@ -16,7 +16,6 @@ use ckb_types::{
 };
 use std::{
     any::Any,
-    collections::BTreeSet,
     io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
 };
@@ -278,7 +277,7 @@ impl<'a> Sequence<'a> {
                         )
                     } else {
                         self.expected[id].as_mut().unwrap().shape = Shape::Waiting;
-                        Resolution::Waiting(BTreeSet::from([self.corpus.input(id)]), premises)
+                        Resolution::Waiting(op_keys([self.corpus.input(id)]), premises)
                     }
                 } else {
                     self.expected[id].as_mut().unwrap().shape = Shape::Verify;

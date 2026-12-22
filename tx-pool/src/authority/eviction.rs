@@ -5,8 +5,8 @@
 
 use super::{
     budget::Amount,
-    membership::{Aggregate, affected_count},
-    model::{Accepted, Entry, Error, Status},
+    membership::affected_count,
+    model::{Accepted, Aggregate, Entry, Error, Status},
     state::{AuthorityState, OwnerEdit},
 };
 use crate::{
@@ -258,9 +258,9 @@ impl<'a> EvictionPlanner<'a> {
     }
 
     fn add_owner(&self, total: Aggregate, hash: &[u8; 32]) -> Result<Aggregate, Error> {
-        let entry = self.state.owners.get(hash).ok_or(Error::Stale)?;
+        let accepted = self.state.accepted_owner(hash).ok_or(Error::Stale)?;
         total
-            .checked_add(Aggregate::one(entry.accepted().ok_or(Error::Stale)?))
+            .checked_add(Aggregate::one(accepted))
             .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))
     }
 
@@ -296,34 +296,26 @@ impl<'a> EvictionPlanner<'a> {
     }
 
     fn account_initial_removals_and_late_descendants(&mut self) -> Result<(), Error> {
-        // RBF victims and any prior owner of this hash are absent from both
-        // the proposal counts and the protected ancestors' virtual families.
+        debug_assert!(
+            self.state.accepted_owner(&self.candidate_hash).is_none(),
+            "eviction candidate cannot already be accepted"
+        );
+        // RBF victims are absent from both the proposal counts and the
+        // protected ancestors' virtual families.
         let snapshot = self.state.snapshot.as_ref();
-        if !self.all_pending || !self.protected_totals.is_empty() || !self.removed.is_empty() {
-            let previous = (!self.removed.contains(&self.candidate_hash)
-                && self
-                    .state
-                    .owner(&self.candidate_hash)
-                    .and_then(|entry| entry.accepted())
-                    .is_some())
-            .then_some(self.candidate_hash);
-            if previous.is_some() || !self.removed.is_empty() {
-                let initial: Vec<[u8; 32]> = previous
-                    .into_iter()
-                    .chain(self.removed.iter().copied())
-                    .collect();
-                for hash in initial {
-                    let Some(entry) = self.state.owner(&hash) else {
-                        continue;
-                    };
-                    let Some(old) = entry.accepted() else {
-                        continue;
-                    };
-                    if !self.all_pending {
-                        self.decrement_status(old.status(&entry.transaction, snapshot))?;
-                    }
-                    self.invalidate_ancestors(&hash, Aggregate::one(old), true)?;
+        if !self.removed.is_empty() {
+            let initial: Vec<[u8; 32]> = self.removed.iter().copied().collect();
+            for hash in initial {
+                let Some(entry) = self.state.owner(&hash) else {
+                    continue;
+                };
+                let Some(old) = entry.accepted() else {
+                    continue;
+                };
+                if !self.all_pending {
+                    self.decrement_status(old.status(&entry.transaction, snapshot))?;
                 }
+                self.invalidate_ancestors(&hash, Aggregate::one(old), true)?;
             }
         }
         if !self.protected_totals.is_empty() {
@@ -331,14 +323,7 @@ impl<'a> EvictionPlanner<'a> {
                 if self.removed.contains(desc) || *desc == self.candidate_hash {
                     continue;
                 }
-                let desc_own = Aggregate::one(
-                    self.state
-                        .owners
-                        .get(desc)
-                        .ok_or(Error::Stale)?
-                        .accepted()
-                        .ok_or(Error::Stale)?,
-                );
+                let desc_own = Aggregate::one(self.state.accepted_owner(desc).ok_or(Error::Stale)?);
                 self.state.strict_ancestors_into(
                     desc,
                     &mut self.anc_scratch,

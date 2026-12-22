@@ -144,8 +144,8 @@ fn pool_cell_materialization_detaches_backing_reuses_cache_and_tracks_spender() 
     assert!(provider.materialize(&point, true).unwrap().is_live());
     let premises = provider.observed.into_inner().premises;
     assert_eq!(
-        premises.spenders.get(&OutPointKey::from_out_point(&point)),
-        Some(&Some(consumer.unpack()))
+        premises.observed_spender(&OutPointKey::from_out_point(&point)),
+        Some(Some(consumer.unpack()))
     );
     delete(&store, store.must_owner(&consumer)).unwrap();
     assert!(matches!(
@@ -512,5 +512,5 @@ fn observe_resolution_dedupes_pool_owners_and_skips_system_cell_meta_clone() {
             .get(&key)
             .is_some_and(|(cell, bytes)| cell.is_none() && *bytes > 0)
     );
-    assert!(observed.premises.spenders.contains_key(&key));
+    assert!(observed.premises.observed_spender(&key).is_some());
 }

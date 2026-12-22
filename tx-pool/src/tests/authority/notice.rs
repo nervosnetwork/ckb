@@ -818,7 +818,7 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
     replace(&s, Arc::clone(&owner), Phase::Resolve);
     let stale = s.commit_with(|tx| {
         if !tx
-            .state
+            .state()
             .owner(&owner.hash_bytes())
             .is_some_and(|c| Arc::ptr_eq(c, &owner))
         {
@@ -828,17 +828,11 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
             &hash,
             FullReason::Other("peer pipeline"),
             source,
-            &tx.state.usage,
-            tx.limits,
+            &tx.state().usage,
+            tx.limits(),
             super::RelayRejectPolicy::EmitIfRemote,
         );
-        tx.commit_single(
-            owner.hash_bytes(),
-            Some(Arc::clone(&owner)),
-            None,
-            vec![eff],
-            Class::Remote,
-        )
+        tx.commit_single(Some(Arc::clone(&owner)), None, vec![eff], Class::Remote)
     });
     assert!(matches!(stale, Err(Error::Stale)));
     assert!(

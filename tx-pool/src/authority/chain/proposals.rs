@@ -2,8 +2,8 @@
 
 use crate::{
     authority::{
-        membership::{self, Aggregate, NeighborhoodTotals},
-        model::{Accepted, Entry, Error, Status},
+        membership,
+        model::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals, Status},
         notice::Effect,
         state::{AuthorityState, OwnerEdit},
     },

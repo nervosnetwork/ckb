@@ -220,6 +220,19 @@ pub(in crate::authority) fn entry(
     .unwrap()
 }
 
+pub(in crate::authority) fn op_key(point: &OutPoint) -> OutPointKey {
+    OutPointKey::from_out_point(point)
+}
+
+pub(in crate::authority) fn op_keys(
+    points: impl IntoIterator<Item = OutPoint>,
+) -> BTreeSet<OutPointKey> {
+    points
+        .into_iter()
+        .map(|p| OutPointKey::from_out_point(&p))
+        .collect()
+}
+
 pub(in crate::authority) fn commit_edits(
     store: &Store,
     edits: Vec<OwnerEdit>,
@@ -227,7 +240,7 @@ pub(in crate::authority) fn commit_edits(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let (_, batch) = store.commit_with(|tx| {
         for edit in &edits {
-            let current = tx.state.owner(&edit.hash);
+            let current = tx.state().owner(&edit.hash);
             let matches = match (edit.before_arc(), current) {
                 (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
                 (None, None) => true,
@@ -263,7 +276,7 @@ pub(in crate::authority) fn commit_pairs(
         checks.push((hash, before.clone()));
         let edit = match (before, after) {
             (Some(old), Some(new)) if Arc::ptr_eq(&old, &new) => None,
-            (before, after) => OwnerEdit::from_pair(hash, before, after)?,
+            (before, after) => OwnerEdit::from_pair(before, after)?,
         };
         if let Some(edit) = edit {
             edits.push(edit);
@@ -271,7 +284,7 @@ pub(in crate::authority) fn commit_pairs(
     }
     let (_, batch) = store.commit_with(|tx| {
         for (hash, expected) in &checks {
-            let matches = match (expected.as_ref(), tx.state.owner(hash)) {
+            let matches = match (expected.as_ref(), tx.state().owner(hash)) {
                 (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
                 (None, None) => true,
                 _ => false,
@@ -286,12 +299,7 @@ pub(in crate::authority) fn commit_pairs(
 }
 
 pub(in crate::authority) fn insert(store: &Store, entry: Arc<Entry>) {
-    commit_edits(
-        store,
-        vec![OwnerEdit::insert(entry.hash_bytes(), entry)],
-        Vec::new(),
-    )
-    .unwrap();
+    commit_edits(store, vec![OwnerEdit::insert(entry)], Vec::new()).unwrap();
 }
 
 pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Phase) -> Arc<Entry> {
@@ -302,10 +310,10 @@ pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Ph
             !store.state_read().children.contains_key(&hash),
             "test fixture accepted rewrite requires a leaf owner"
         );
-        commit_edits(store, vec![OwnerEdit::remove(hash, before)], Vec::new()).unwrap();
+        commit_edits(store, vec![OwnerEdit::remove(before)], Vec::new()).unwrap();
         commit_edits(
             store,
-            vec![OwnerEdit::insert(hash, Arc::clone(&after))],
+            vec![OwnerEdit::insert(Arc::clone(&after))],
             Vec::new(),
         )
         .unwrap();
@@ -313,7 +321,7 @@ pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Ph
     }
     commit_edits(
         store,
-        vec![OwnerEdit::replace(hash, before, Arc::clone(&after)).unwrap()],
+        vec![OwnerEdit::replace(before, Arc::clone(&after)).unwrap()],
         Vec::new(),
     )
     .unwrap();
@@ -327,10 +335,10 @@ pub(in crate::authority) fn install_snapshot(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let (_, batch) = store.commit_with(|tx| {
         let proposals: Option<Vec<_>> = tx
-            .state
+            .state()
             .snapshot
             .proposals()
-            .status_changes_raw(next.proposals(), tx.state.usage.accepted.items)
+            .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
             .map(Iterator::collect);
         tx.apply_lifecycle(next, proposals.as_deref(), &attached_blocks)
     })?;
@@ -409,7 +417,7 @@ pub(in crate::authority) fn verification_fixture_spec(
             .unwrap()
             .is_some_and(|entry| entry.accepted().is_some())
         {
-            pool_cells.insert(point.clone());
+            pool_cells.insert(OutPointKey::from_out_point(&point));
         }
         CellMeta {
             out_point: point,
@@ -728,11 +736,7 @@ pub(in crate::authority) fn delete(
     store: &Store,
     entry: Arc<Entry>,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    commit_edits(
-        store,
-        vec![OwnerEdit::remove(entry.hash_bytes(), entry)],
-        Vec::new(),
-    )
+    commit_edits(store, vec![OwnerEdit::remove(entry)], Vec::new())
 }
 
 pub(in crate::authority) fn queued(

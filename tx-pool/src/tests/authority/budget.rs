@@ -75,7 +75,7 @@ fn inline_account_usage_and_fault_signaling_track_exact_owner_release() {
 
     // Releasing an uncharged owner fails with a structural fault; store.fault() wakes active waiters.
     let uncharged = entry(&store, tx(13), Source::Local);
-    let edit = OwnerEdit::remove(uncharged.hash_bytes(), uncharged);
+    let edit = OwnerEdit::remove(uncharged);
     assert!(matches!(
         AccountUsage::default().plan_edits(&[edit], &store.budget.limits),
         Err(Error::Fault("quota counter"))
@@ -275,23 +275,17 @@ fn plan_edits_and_apply_transition_handles_local_single_peer_multi_peer_and_unde
     // 1. Local insert; 2. Single-peer insert; 3. Equal-charge same-peer swap (no capacity returned).
     assert!(!apply(
         &mut usage,
-        &[OwnerEdit::insert(
-            e_local.hash_bytes(),
-            Arc::clone(&e_local)
-        )]
+        &[OwnerEdit::insert(Arc::clone(&e_local))]
     ));
     assert_eq!(usage.pipeline, e_local.charge());
     assert!(usage.peers.is_empty());
-    assert!(!apply(
-        &mut usage,
-        &[OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1))]
-    ));
+    assert!(!apply(&mut usage, &[OwnerEdit::insert(Arc::clone(&e_p1))]));
     assert_eq!(usage.get(Account::Peer(p1)), e_p1.charge());
     assert!(!apply(
         &mut usage,
         &[
-            OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
-            OwnerEdit::insert(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
+            OwnerEdit::remove(Arc::clone(&e_p1)),
+            OwnerEdit::insert(Arc::clone(&e_p1_eq)),
         ]
     ));
 
@@ -299,8 +293,8 @@ fn plan_edits_and_apply_transition_handles_local_single_peer_multi_peer_and_unde
     assert!(apply(
         &mut usage,
         &[
-            OwnerEdit::remove(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
-            OwnerEdit::insert(e_p2.hash_bytes(), Arc::clone(&e_p2)),
+            OwnerEdit::remove(Arc::clone(&e_p1_eq)),
+            OwnerEdit::insert(Arc::clone(&e_p2)),
         ]
     ));
     assert!(!usage.peers.contains_key(&p1) && usage.get(Account::Peer(p2)) == e_p2.charge());
@@ -309,28 +303,23 @@ fn plan_edits_and_apply_transition_handles_local_single_peer_multi_peer_and_unde
     assert!(!apply(
         &mut usage,
         &[
-            OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1)),
-            OwnerEdit::insert(e_p3.hash_bytes(), Arc::clone(&e_p3)),
+            OwnerEdit::insert(Arc::clone(&e_p1)),
+            OwnerEdit::insert(Arc::clone(&e_p3)),
         ]
     ));
     assert_eq!(usage.peers.len(), 3);
     assert!(apply(
         &mut usage,
         &[
-            OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
-            OwnerEdit::insert(e_p1_small.hash_bytes(), Arc::clone(&e_p1_small)),
+            OwnerEdit::remove(Arc::clone(&e_p1)),
+            OwnerEdit::insert(Arc::clone(&e_p1_small)),
         ]
     ));
     assert_eq!(usage.get(Account::Peer(p1)), e_p1_small.charge());
 
     // 6. Strict raw-deduction underflow check even when old == new.
     let underflow = AccountUsage::default().plan_edits(
-        &[OwnerEdit::replace(
-            e_local.hash_bytes(),
-            Arc::clone(&e_local),
-            e_local.with_phase(Phase::Resolve),
-        )
-        .unwrap()],
+        &[OwnerEdit::replace(Arc::clone(&e_local), e_local.with_phase(Phase::Resolve)).unwrap()],
         &limits,
     );
     assert!(matches!(underflow, Err(Error::Fault("quota counter"))));

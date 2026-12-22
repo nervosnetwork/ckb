@@ -324,11 +324,13 @@ impl AccountUsage {
         transition.returned_capacity
     }
 
-    /// A submission can release its own pipeline and history reservations.
-    /// Retiring a prior recovery record offsets both charges equally.
+    /// A submission can release its own pipeline and history reservations, and
+    /// retiring older recovery records releases their exact charges from both
+    /// `History` and `Pipeline` before adding the new history records.
     pub(in crate::authority) fn history_fits(
         &self,
         added: Amount,
+        released_history: Amount,
         before: Option<&Entry>,
         limits: &Limits,
     ) -> bool {
@@ -336,11 +338,14 @@ impl AccountUsage {
         [Account::History, Account::Pipeline]
             .into_iter()
             .all(|account| {
-                let credit = released
+                let before_credit = released
                     .iter()
                     .flatten()
                     .find(|(key, _)| *key == account)
                     .map_or(Amount::default(), |(_, amount)| *amount);
+                let Some(credit) = before_credit.checked_add(released_history) else {
+                    return false;
+                };
                 self.get(account)
                     .checked_sub(credit)
                     .and_then(|used| used.checked_add(added))

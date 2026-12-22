@@ -19,6 +19,55 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Inclusive causal-closure resource totals for an accepted transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::authority) struct Aggregate {
+    pub(in crate::authority) count: usize,
+    pub(in crate::authority) bytes: usize,
+    pub(in crate::authority) cycles: u64,
+    pub(in crate::authority) fee: u128,
+}
+
+/// Both neighborhoods include the accepted owner itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::authority) struct NeighborhoodTotals {
+    pub(in crate::authority) ancestors: Aggregate,
+    pub(in crate::authority) descendants: Aggregate,
+}
+
+impl Aggregate {
+    pub(in crate::authority) fn one(entry: &Accepted) -> Self {
+        Self {
+            count: 1,
+            bytes: entry.size,
+            cycles: entry.scripts.cycles(),
+            fee: u128::from(entry.fee.as_u64()),
+        }
+    }
+
+    pub(in crate::authority) fn checked_add(self, rhs: Self) -> Option<Self> {
+        Some(Self {
+            count: self.count.checked_add(rhs.count)?,
+            bytes: self.bytes.checked_add(rhs.bytes)?,
+            cycles: self.cycles.checked_add(rhs.cycles)?,
+            fee: self.fee.checked_add(rhs.fee)?,
+        })
+    }
+
+    pub(in crate::authority) fn checked_sub(self, rhs: Self) -> Option<Self> {
+        Some(Self {
+            count: self.count.checked_sub(rhs.count)?,
+            bytes: self.bytes.checked_sub(rhs.bytes)?,
+            cycles: self.cycles.checked_sub(rhs.cycles)?,
+            fee: self.fee.checked_sub(rhs.fee)?,
+        })
+    }
+
+    pub(in crate::authority) fn fee(self) -> Capacity {
+        Capacity::shannons(self.fee.min(u128::from(u64::MAX)) as u64)
+    }
+}
+
 /// Resource failures that select distinct retry policies have named reasons.
 /// Other limits carry diagnostic text; wording never selects control flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,8 +276,8 @@ pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<
 /// eviction read the live AuthorityState directly under one write guard.
 #[derive(Clone, Debug, Default)]
 pub(in crate::authority) struct Premises {
-    pub(super) owners: FastHashMap<[u8; 32], Option<Weak<Entry>>>,
-    pub(super) spenders: OutPointMap<OutPointKey, Option<[u8; 32]>>,
+    owners: FastHashMap<[u8; 32], Option<Weak<Entry>>>,
+    spenders: OutPointMap<OutPointKey, Option<[u8; 32]>>,
     has_spent: bool,
 }
 
@@ -241,6 +290,19 @@ impl Premises {
     #[inline]
     pub(super) fn has_spent(&self) -> bool {
         self.has_spent
+    }
+
+    pub(super) fn owners(&self) -> impl Iterator<Item = (&[u8; 32], &Option<Weak<Entry>>)> {
+        self.owners.iter()
+    }
+
+    pub(super) fn spenders(&self) -> impl Iterator<Item = (&OutPointKey, &Option<[u8; 32]>)> {
+        self.spenders.iter()
+    }
+
+    #[cfg(test)]
+    pub(super) fn observed_spender(&self, key: &OutPointKey) -> Option<Option<[u8; 32]>> {
+        self.spenders.get(key).copied()
     }
 
     pub(super) fn observe_owner_key(
@@ -309,7 +371,7 @@ pub(super) struct Resolved {
     pub(super) fee: Capacity,
     pub(super) view: u64,
     pub(super) premises: Premises,
-    pub(super) pool_cells: BTreeSet<OutPoint>,
+    pub(super) pool_cells: BTreeSet<OutPointKey>,
 }
 
 /// Retain the canonical script proof for the lifetime of an accepted owner.
@@ -380,13 +442,13 @@ impl Accepted {
 #[derive(Clone, Debug)]
 pub(super) enum RecoveryTriggers {
     /// Every recorded dependency must be available again after replacement.
-    BlockedDependencies(BTreeSet<OutPoint>),
+    BlockedDependencies(BTreeSet<OutPointKey>),
     /// Policy-only eviction retries when any original input becomes available.
-    RetryInputs(BTreeSet<OutPoint>),
+    RetryInputs(BTreeSet<OutPointKey>),
 }
 
 impl RecoveryTriggers {
-    pub(super) fn keys(&self) -> &BTreeSet<OutPoint> {
+    pub(super) fn keys(&self) -> &BTreeSet<OutPointKey> {
         match self {
             Self::BlockedDependencies(keys) | Self::RetryInputs(keys) => keys,
         }
@@ -394,13 +456,13 @@ impl RecoveryTriggers {
 
     pub(super) fn is_ready(
         &self,
-        mut available: impl FnMut(&OutPoint) -> Result<bool, Error>,
+        mut available: impl FnMut(OutPointKey) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
         let (keys, require_all) = match self {
             Self::BlockedDependencies(keys) => (keys, true),
             Self::RetryInputs(keys) => (keys, false),
         };
-        for key in keys {
+        for &key in keys {
             if available(key)? != require_all {
                 return Ok(!require_all);
             }
@@ -424,7 +486,7 @@ impl RecoveryTriggers {
 pub(super) enum Phase {
     Resolve,
     Verify(Arc<Resolved>),
-    Waiting(BTreeSet<OutPoint>),
+    Waiting(BTreeSet<OutPointKey>),
     Accepted(Accepted),
     Replaced(RecoveryTriggers),
 }
@@ -484,14 +546,24 @@ impl Entry {
     }
 
     /// Construct an accepted successor with an updated live pool parent set in
-    /// O(1), preserving every other field and its resolved cell charge.
+    /// O(1), preserving every other field and its resolved cell charge without
+    /// cloning the previous parent set.
     pub(super) fn try_with_parents(&self, parents: BTreeSet<[u8; 32]>) -> Result<Arc<Self>, Error> {
         let accepted = self
             .accepted()
             .ok_or(Error::Fault("parent update requires accepted owner"))?;
         let charge = adjust_parent_charge(self.charge, accepted.parents.len(), parents.len())?;
-        let mut next = accepted.clone();
-        next.parents = parents;
+        let next = Accepted {
+            resolution: Arc::clone(&accepted.resolution),
+            scripts: accepted.scripts,
+            fee: accepted.fee,
+            size: accepted.size,
+            timestamp: accepted.timestamp,
+            parents,
+            context_sensitive: accepted.context_sensitive,
+            #[cfg(any(test, feature = "internal"))]
+            forced_status: accepted.forced_status,
+        };
         Ok(Arc::new(Self {
             transaction: Arc::clone(&self.transaction),
             arrival: self.arrival,
@@ -564,7 +636,7 @@ impl Entry {
         self.preaccepted().then(|| self.source.deadline()).flatten()
     }
 
-    pub(super) fn wait_keys(&self) -> Option<&BTreeSet<OutPoint>> {
+    pub(super) fn wait_keys(&self) -> Option<&BTreeSet<OutPointKey>> {
         match &self.phase {
             Phase::Waiting(keys) => Some(keys),
             Phase::Replaced(triggers) => Some(triggers.keys()),
@@ -572,35 +644,47 @@ impl Entry {
         }
     }
 
-    /// Find the first cell dependency of a preaccepted owner that appears in `spent`.
-    /// Declared inputs/cell-deps are checked first, followed by expanded Verify or Waiting keys.
-    pub(super) fn find_spent_preaccepted(
-        &self,
-        spent: &OutPointSet<OutPointKey>,
-    ) -> Option<OutPoint> {
-        if let Some(point) = self
-            .transaction
-            .input_pts_iter()
-            .chain(self.transaction.cell_deps_iter().map(|dep| dep.out_point()))
-            .find(|point| spent.contains(&OutPointKey::from_out_point(point)))
-        {
-            return Some(point);
-        }
+    /// Find the first cell dependency of a live owner that appears in `spent`,
+    /// returning a compact `OutPoint` suitable for rejection diagnostics.
+    pub(super) fn first_spent(&self, spent: &OutPointSet<OutPointKey>) -> Option<OutPoint> {
         match &self.phase {
-            // Declared inputs and dep-group containers were already checked
-            // above; `resolved_cell_deps` covers expanded dep-group members.
-            Phase::Verify(resolved) => resolved
-                .transaction
-                .resolved_cell_deps
+            Phase::Accepted(value) => value
+                .resolution
+                .inputs
                 .iter()
-                .map(|cell| &cell.out_point)
-                .find(|point| spent.contains(&OutPointKey::from_out_point(point)))
-                .cloned(),
-            Phase::Waiting(keys) => keys
-                .iter()
-                .find(|point| spent.contains(&OutPointKey::from_out_point(point)))
-                .cloned(),
-            _ => None,
+                .map(|cell| OutPointKey::from_out_point(&cell.out_point))
+                .chain(value.dep_keys())
+                .find(|key| spent.contains(key))
+                .map(OutPointKey::to_out_point),
+            Phase::Replaced(_) => None,
+            Phase::Resolve | Phase::Verify(_) | Phase::Waiting(_) => {
+                if let Some(key) = self
+                    .transaction
+                    .input_pts_iter()
+                    .chain(self.transaction.cell_deps_iter().map(|dep| dep.out_point()))
+                    .map(|point| OutPointKey::from_out_point(&point))
+                    .find(|key| spent.contains(key))
+                {
+                    return Some(key.to_out_point());
+                }
+                match &self.phase {
+                    // Declared inputs and dep-group containers were checked above;
+                    // `resolved_cell_deps` covers expanded dep-group members.
+                    Phase::Verify(resolved) => resolved
+                        .transaction
+                        .resolved_cell_deps
+                        .iter()
+                        .map(|cell| OutPointKey::from_out_point(&cell.out_point))
+                        .find(|key| spent.contains(key))
+                        .map(OutPointKey::to_out_point),
+                    Phase::Waiting(keys) => keys
+                        .iter()
+                        .copied()
+                        .find(|key| spent.contains(key))
+                        .map(OutPointKey::to_out_point),
+                    _ => None,
+                }
+            }
         }
     }
 }

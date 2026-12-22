@@ -402,7 +402,7 @@ impl Driver {
             }
         }
         let retired: Result<_, CandidateUnclePrune> =
-            self.store.read_template(&current.source, || {
+            self.store.read_template_at(&current.source, None, || {
                 let mut uncles = self.assembler.candidate_uncles.lock();
                 let pruned = uncles.try_prune(prune)?;
                 // Cache pruning and output replacement are both internal bounded

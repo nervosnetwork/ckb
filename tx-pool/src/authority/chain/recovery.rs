@@ -23,18 +23,18 @@ pub(in crate::authority) fn commit_clear(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let _priority = store.enter_reorg_priority();
     let (_, batch) = store.commit_reorg(|tx| {
-        tx.state.next_view()?;
+        tx.state().next_view()?;
         match scope {
-            ClearScope::All => tx.replace_generation(Arc::clone(&tx.state.snapshot)),
+            ClearScope::All => tx.replace_generation(Arc::clone(&tx.state().snapshot)),
             ClearScope::ResetTo(snapshot) => tx.replace_generation(snapshot),
             ClearScope::Unaccepted => {
-                let next_snapshot = Arc::clone(&tx.state.snapshot);
+                let next_snapshot = Arc::clone(&tx.state().snapshot);
                 let edits: Vec<OwnerEdit> = tx
-                    .state
+                    .state()
                     .owners
-                    .iter()
-                    .filter(|(_, entry)| entry.accepted().is_none())
-                    .map(|(hash, entry)| OwnerEdit::remove(*hash, Arc::clone(entry)))
+                    .values()
+                    .filter(|entry| entry.accepted().is_none())
+                    .map(|entry| OwnerEdit::remove(Arc::clone(entry)))
                     .collect();
                 tx.commit_edits(edits, Vec::new(), vec![Effect::reset()], Class::Critical)?;
                 tx.apply_lifecycle(next_snapshot, Some(&[]), &[])
@@ -142,7 +142,7 @@ fn commit_recovery_candidates(
 ) -> Result<(), Error> {
     // A writer already past the priority gate can invalidate the plan.
     // Allocate arrivals and evaluate expiring peer bans at commit time.
-    if (tx.state.view, tx.state.mutation_epoch()) != version {
+    if (tx.state().view, tx.state().mutation_epoch()) != version {
         return Err(Error::Stale);
     }
     let mut entries = Vec::with_capacity(candidates.len());
@@ -163,24 +163,22 @@ fn commit_recovery_candidates(
     entries.retain(|entry| {
         !entry
             .preaccepted_peer()
-            .is_some_and(|peer| tx.state.is_peer_banned(peer, tx.now))
+            .is_some_and(|peer| tx.state().is_peer_banned(peer, tx.now()))
             && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
     });
-    tx.limits.retain_fitting(&mut entries)?;
+    tx.limits().retain_fitting(&mut entries)?;
 
     let mut retained: FastHashMap<[u8; 32], Arc<Entry>> = fast_hash_map(entries.len());
     for entry in entries {
         retained.insert(entry.hash_bytes(), entry);
     }
-    let mut edits = Vec::with_capacity(tx.state.owners.len().saturating_add(retained.len()));
-    for (hash, entry) in &tx.state.owners {
-        if let Some(edit) =
-            OwnerEdit::from_pair(*hash, Some(Arc::clone(entry)), retained.remove(hash))?
-        {
+    let mut edits = Vec::with_capacity(tx.state().owners.len().saturating_add(retained.len()));
+    for (hash, entry) in &tx.state().owners {
+        if let Some(edit) = OwnerEdit::from_pair(Some(Arc::clone(entry)), retained.remove(hash))? {
             edits.push(edit);
         }
     }
-    edits.extend(retained.into_iter().map(|(h, e)| OwnerEdit::insert(h, e)));
+    edits.extend(retained.into_values().map(OwnerEdit::insert));
     let mut effects = vec![Effect::reset()];
     if !attached_views.is_empty() {
         effects.push(Effect::blocks(attached_views.to_vec()));

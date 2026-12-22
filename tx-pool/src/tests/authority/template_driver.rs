@@ -224,7 +224,7 @@ async fn initial_reader_waits_and_published_template_tracks_selected_owner_lifec
     assert!(
         resolved.upgrade().is_none()
             && matches!(
-                driver.store.read_template(&cur.source, || ()),
+                driver.store.read_template_at(&cur.source, None, || ()),
                 Err(Error::Stale)
             )
             && cur.json == exp
@@ -251,13 +251,13 @@ async fn initial_reader_waits_and_published_template_tracks_selected_owner_lifec
     .unwrap();
     driver.store.accept_pending(t1.clone());
     assert!(matches!(
-        driver.store.read_template(&prepared.source, || ()),
+        driver.store.read_template_at(&prepared.source, None, || ()),
         Err(Error::Stale)
     ));
     let replacement = driver.prepare(&mut cache).unwrap().current;
     driver
         .store
-        .read_template(&replacement.source, || ())
+        .read_template_at(&replacement.source, None, || ())
         .unwrap();
     assert_eq!(
         replacement.json.proposals,
@@ -277,7 +277,7 @@ async fn initial_reader_waits_and_published_template_tracks_selected_owner_lifec
     )
     .unwrap();
     assert!(matches!(
-        driver.store.read_template(&old.source, || ()),
+        driver.store.read_template_at(&old.source, None, || ()),
         Err(Error::Stale)
     ));
     let task = tokio::spawn(Arc::clone(&driver).run());
@@ -323,7 +323,7 @@ async fn missing_parent_clear_and_failed_build_preserve_template_safety() {
     let old = selected(&driver);
     chain::commit_clear(&driver.store, ClearScope::All).unwrap();
     assert!(matches!(
-        driver.store.read_template(&old.source, || ()),
+        driver.store.read_template_at(&old.source, None, || ()),
         Err(Error::Stale)
     ));
     let (task, notify) = (
@@ -384,7 +384,7 @@ fn uncle_retry_mandatory_limits_gap_reproposal_and_view_payload_reuse() {
         .uncle(crate::block_assembler::BoundedCandidateUncle::try_new(uncle, usize::MAX).unwrap());
     driver
         .store
-        .read_template(&prepared.current.source, || ())
+        .read_template_at(&prepared.current.source, None, || ())
         .unwrap();
     assert!(
         matches!(driver.publish(prepared), Err(Error::Stale))
@@ -875,7 +875,7 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
                 (expected_proofs[idx].key(), expected_proofs[idx].cycles())
             );
         }
-        assert!(driver.store.read_template(&src, || ()).is_ok());
+        assert!(driver.store.read_template_at(&src, None, || ()).is_ok());
     }
 
     let unaccepted =
@@ -907,15 +907,20 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
     let (prop_only_src, _) =
         TemplateSource::from_selected(view, removal_rev, [&prop_owner], &[Arc::clone(&owners[0])]);
     delete(&driver.store, Arc::clone(&owners[2])).unwrap();
-    assert!(driver.store.read_template(&filtered_src, || ()).is_ok());
+    assert!(
+        driver
+            .store
+            .read_template_at(&filtered_src, None, || ())
+            .is_ok()
+    );
     delete(&driver.store, Arc::clone(&owners[4])).unwrap();
     assert!(matches!(
-        driver.store.read_template(&filtered_src, || ()),
+        driver.store.read_template_at(&filtered_src, None, || ()),
         Err(Error::Stale)
     ));
     delete(&driver.store, prop_owner).unwrap();
     assert!(matches!(
-        driver.store.read_template(&prop_only_src, || ()),
+        driver.store.read_template_at(&prop_only_src, None, || ()),
         Err(Error::Stale)
     ));
 }

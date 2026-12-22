@@ -7,7 +7,7 @@
 
 use super::{
     component_limit,
-    graph::{accepted, overflow, state_ancestors},
+    graph::{overflow, state_ancestors},
 };
 use crate::{
     authority::{
@@ -91,7 +91,7 @@ fn validate_rbf_topology(
     let mut producers = FastHashSet::default();
     for point in candidate.transaction.input_pts_iter() {
         let key = OutPointKey::from_out_point(&point);
-        if verified.resolved().pool_cells.contains(&point) && !conflict_inputs.contains(&key) {
+        if verified.resolved().pool_cells.contains(&key) && !conflict_inputs.contains(&key) {
             return Err(Reject::RBFRejected("new Tx contains unconfirmed inputs".into()).into());
         }
         let producer = *key.tx_hash();
@@ -101,10 +101,7 @@ fn validate_rbf_topology(
             )
             .into());
         }
-        if state
-            .owner(&producer)
-            .is_some_and(|e| e.accepted().is_some())
-        {
+        if state.accepted_owner(&producer).is_some() {
             producers.insert(producer);
         }
     }
@@ -145,7 +142,7 @@ fn validate_rbf_fee(
         ))
     };
     let total = removed.iter().try_fold(Capacity::zero(), |sum, hash| {
-        sum.safe_add(accepted(state.owner(hash).ok_or(Error::Stale)?)?.fee)
+        sum.safe_add(state.accepted_owner(hash).ok_or(Error::Stale)?.fee)
             .map_err(|_| fee_error())
     })?;
     let weight = get_transaction_weight(verified.serialized_size(), verified.cycles());
@@ -217,15 +214,12 @@ pub(super) fn resolve_pool_parents(
     removed: &FastHashSet<[u8; 32]>,
 ) -> Result<BTreeSet<[u8; 32]>, Error> {
     let mut parents = BTreeSet::new();
-    for point in &verified.resolved().pool_cells {
-        let producer = *OutPointKey::from_out_point(point).tx_hash();
+    for &key in &verified.resolved().pool_cells {
+        let producer = *key.tx_hash();
         if !removed.is_empty() && removed.contains(&producer) {
-            return Err(Reject::Resolve(OutPointError::Dead(point.clone())).into());
+            return Err(Reject::Resolve(OutPointError::Dead(key.to_out_point())).into());
         }
-        if state
-            .owner(&producer)
-            .is_some_and(|e| e.accepted().is_some())
-        {
+        if state.accepted_owner(&producer).is_some() {
             parents.insert(producer);
         }
     }
@@ -269,7 +263,7 @@ pub(super) fn validate_read_before_spend_backing(
         // becomes a strict causal ancestor of `late_desc` and cannot spend a
         // cell that `late_desc` reads as a `cell_dep`.
         for anc_hash in candidate_ancestors {
-            let anc_accepted = accepted(state.owner(anc_hash).ok_or(Error::Stale)?)?;
+            let anc_accepted = state.accepted_owner(anc_hash).ok_or(Error::Stale)?;
             check_inputs_against_late_readers(
                 state,
                 &anc_accepted.resolution.inputs,
@@ -339,7 +333,7 @@ pub(super) fn validate_family_budget(
     // least one surviving causal root's family, so checking only surviving
     // roots is both necessary and sufficient.
     for root in ancestors {
-        let root_accepted = accepted(state.owner(root).ok_or(Error::Stale)?)?;
+        let root_accepted = state.accepted_owner(root).ok_or(Error::Stale)?;
         let is_surviving_root = if removed.is_empty() {
             root_accepted.parents.is_empty()
         } else {

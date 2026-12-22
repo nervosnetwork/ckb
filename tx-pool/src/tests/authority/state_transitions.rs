@@ -4,16 +4,15 @@ use super::*;
 use crate::authority::{
     budget::{Amount, OwnerUsage},
     eviction::EvictionKey,
-    membership::Aggregate,
     model::{
-        Accepted, Phase, Premises, RecoveryTriggers, RemoteOrigin, Source, Status, VerifiedScripts,
-        hash_key,
+        Accepted, Aggregate, Phase, Premises, RecoveryTriggers, RemoteOrigin, Source, Status,
+        VerifiedScripts, hash_key,
     },
     residency::AcceptedResolution,
     state::OwnerEdit,
     tests::common::{
-        commit_admission, commit_pairs, commit_verified, config, delete, entry, insert, output_tx,
-        spend, store, store_with_pipeline_limit, verification_fixture,
+        commit_admission, commit_pairs, commit_verified, config, delete, entry, insert, op_keys,
+        output_tx, spend, store, store_with_pipeline_limit, verification_fixture,
     },
 };
 use ckb_network::PeerIndex;
@@ -216,9 +215,9 @@ impl Fixture {
             Shape::Verify => Phase::Verify(Arc::clone(
                 verification_fixture(s, original, 11, 19, Status::Pending).resolved(),
             )),
-            Shape::Waiting => Phase::Waiting(BTreeSet::from([self.dependency.clone()])),
+            Shape::Waiting => Phase::Waiting(op_keys([self.dependency.clone()])),
             Shape::HistoryAll | Shape::HistoryAny => {
-                let keys = BTreeSet::from([self.input.clone(), self.dependency.clone()]);
+                let keys = op_keys([self.input.clone(), self.dependency.clone()]);
                 Phase::Replaced(if shape == Shape::HistoryAll {
                     RecoveryTriggers::BlockedDependencies(keys)
                 } else {
@@ -672,7 +671,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
     mutated.fee = Capacity::shannons(99);
     let fake_after = orig.with_phase(Phase::Accepted(mutated));
     assert!(matches!(
-        OwnerEdit::replace(orig.hash_bytes(), Arc::clone(&orig), fake_after),
+        OwnerEdit::replace(Arc::clone(&orig), fake_after),
         Err(Error::Fault("illegal accepted-to-accepted replacement"))
     ));
 
@@ -728,7 +727,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
             BTreeSet::from([hash_key(&p1)]),
         )
         .unwrap();
-        let conflict_edit = OwnerEdit::insert(rival.hash_bytes(), Arc::clone(&rival));
+        let conflict_edit = OwnerEdit::insert(Arc::clone(&rival));
         let batch = if update_first {
             vec![parent_edit, conflict_edit]
         } else {
@@ -753,7 +752,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
     commit_edits(
         &store,
         vec![
-            OwnerEdit::remove(hash_key(&p2), store.must_owner(&p2)),
+            OwnerEdit::remove(store.must_owner(&p2)),
             OwnerEdit::update_accepted_parents(
                 Arc::clone(&updated),
                 BTreeSet::from([hash_key(&p1)]),
@@ -831,7 +830,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
         &store,
         store.snapshot().0,
         &current(&child),
-        &Resolution::Waiting(BTreeSet::from([parent_out.clone()]), Premises::default()),
+        &Resolution::Waiting(op_keys([parent_out.clone()]), Premises::default()),
     )
     .unwrap();
     admit(&parent, local, 1_000);

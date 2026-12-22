@@ -398,7 +398,7 @@ fn resolution_rejects_low_fee_and_shares_one_detached_cell_across_roles() {
     assert!(!range.contains(&(input.cell_output.as_slice().as_ptr() as usize)));
     assert!(!range.contains(&(input_data.as_ptr() as usize)));
     assert_eq!(backing.fee, Capacity::shannons(1000));
-    assert!(backing.pool_cells.contains(&point));
+    assert!(backing.pool_cells.contains(&op_key(&point)));
     store
         .check_premises(backing.view, &backing.premises)
         .unwrap();
@@ -498,7 +498,7 @@ fn missing_frontiers_cover_dep_groups_trusted_bounds_network_sources_and_envelop
         let Resolution::Waiting(keys, premises) = resolve(&store, &cand, &config()).unwrap() else {
             panic!("missing expanded member must wait");
         };
-        assert_eq!(keys, BTreeSet::from([missing]));
+        assert_eq!(keys, op_keys([missing]));
         let before = store.must_owner(&group_hash);
         replace(&store, Arc::clone(&before), before.phase.clone());
         assert!(matches!(
@@ -569,7 +569,7 @@ fn missing_frontiers_cover_dep_groups_trusted_bounds_network_sources_and_envelop
                 else {
                     panic!("network missing frontier must wait");
                 };
-                assert_eq!(keys, BTreeSet::from([absent.clone()]));
+                assert_eq!(keys, op_keys([absent.clone()]));
             }
         }
     }
@@ -734,10 +734,10 @@ async fn canonical_conflicting_input_obeys_replacement_policy_and_preserves_reso
         let Resolution::Waiting(keys, premises) = resolve(&store, &cand, &config()).unwrap() else {
             panic!("missing input must remain wakeable");
         };
-        assert_eq!(keys, BTreeSet::from([absent.clone()]));
+        assert_eq!(keys, op_keys([absent.clone()]));
         assert_eq!(
-            premises.spenders.get(&OutPointKey::from_out_point(&input)),
-            Some(&Some(incumbent.unpack()))
+            premises.observed_spender(&OutPointKey::from_out_point(&input)),
+            Some(Some(incumbent.unpack()))
         );
     }
     let dup = entry(

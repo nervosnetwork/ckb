@@ -2,8 +2,9 @@
 //! across authority graph, aggregate, eviction, ranking, and packing tests.
 use super::super::{
     eviction::EvictionKey,
-    membership::{Aggregate, NeighborhoodTotals},
-    model::{Accepted, Entry, Phase, Source, Status, VerifiedScripts},
+    model::{
+        Accepted, Aggregate, Entry, NeighborhoodTotals, Phase, Source, Status, VerifiedScripts,
+    },
     residency::AcceptedResolution,
     store::Store,
 };

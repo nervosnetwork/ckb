@@ -131,11 +131,10 @@ impl OwnerQueue {
 }
 
 /// Drained queue lanes kept alive until post-lock drop frees their `BTreeMap`s.
-#[allow(
-    dead_code,
-    reason = "Owned solely to defer deallocating drained lane maps until after lock release."
-)]
-pub(super) struct RetiredQueues(Lane, Lane);
+pub(super) struct RetiredQueues {
+    _resolve: Lane,
+    _verify: Lane,
+}
 
 struct Placement {
     stage: WorkStage,
@@ -151,19 +150,22 @@ struct Lane {
 }
 
 impl Lane {
+    fn insert(&mut self, placement: &Placement, entry: &Arc<Entry>) -> bool {
+        self.owners
+            .entry(placement.owner)
+            .or_default()
+            .entries_mut(placement.size)
+            .insert(placement.key, Arc::downgrade(entry))
+            .is_none()
+    }
+
     /// Remove an exact entry by key and settle its owner row.
-    fn remove(
-        &mut self,
-        owner: WorkOwner,
-        size: SizeClass,
-        key: &Key,
-        expected: &Arc<Entry>,
-    ) -> bool {
-        let BTreeEntry::Occupied(mut owner_entry) = self.owners.entry(owner) else {
+    fn remove(&mut self, placement: &Placement, expected: &Arc<Entry>) -> bool {
+        let BTreeEntry::Occupied(mut owner_entry) = self.owners.entry(placement.owner) else {
             return false;
         };
-        let entries = owner_entry.get_mut().entries_mut(size);
-        let removed = match entries.entry(*key) {
+        let entries = owner_entry.get_mut().entries_mut(placement.size);
+        let removed = match entries.entry(placement.key) {
             BTreeEntry::Occupied(entry)
                 if std::ptr::eq(entry.get().as_ptr(), Arc::as_ptr(expected)) =>
             {
@@ -215,10 +217,26 @@ impl Queues {
         self.paced_peers.record_max(peer, deadline);
     }
 
+    fn increment_len(&self, stage: WorkStage) {
+        // Publish `verify_len` before `total_len` so any caller observing
+        // non-empty work via `total_len` also sees `has_verify_work()`.
+        if stage == WorkStage::Verify {
+            self.verify_len.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+        self.total_len.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
     fn decrement_len(&self, stage: WorkStage) {
         self.total_len.fetch_sub(1, AtomicOrdering::AcqRel);
         if stage == WorkStage::Verify {
             self.verify_len.fetch_sub(1, AtomicOrdering::AcqRel);
+        }
+    }
+
+    fn stage_non_empty(&self, stage: WorkStage) -> bool {
+        match stage {
+            WorkStage::Resolve => !self.is_empty(),
+            WorkStage::Verify => self.has_verify_work(),
         }
     }
 
@@ -243,7 +261,10 @@ impl Queues {
         self.total_len.store(0, AtomicOrdering::Release);
         self.verify_len.store(0, AtomicOrdering::Release);
         self.paced_peers.clear();
-        RetiredQueues(taken_resolve, taken_verify)
+        RetiredQueues {
+            _resolve: taken_resolve,
+            _verify: taken_verify,
+        }
     }
 
     fn lane(&self, stage: WorkStage) -> &Mutex<Lane> {
@@ -289,40 +310,75 @@ impl Queues {
     }
 
     pub(super) fn insert(&self, entry: &Arc<Entry>) {
-        let Some(Placement {
-            stage,
-            size,
-            owner,
-            key,
-        }) = self.placement(entry)
-        else {
+        let Some(placement) = self.placement(entry) else {
             return;
         };
-        let mut lane = self.lane(stage).lock();
-        let queue = lane.owners.entry(owner).or_default();
-        let entries = queue.entries_mut(size);
-        if entries.insert(key, Arc::downgrade(entry)).is_none() {
-            // Publish `verify_len` before `total_len` so any caller observing
-            // non-empty work via `total_len` also sees `has_verify_work()`.
-            if stage == WorkStage::Verify {
-                self.verify_len.fetch_add(1, AtomicOrdering::AcqRel);
-            }
-            self.total_len.fetch_add(1, AtomicOrdering::AcqRel);
+        let mut lane = self.lane(placement.stage).lock();
+        if lane.insert(&placement, entry) {
+            self.increment_len(placement.stage);
         }
     }
 
     pub(super) fn remove(&self, entry: &Arc<Entry>) {
-        let Some(Placement {
-            stage,
-            size,
-            owner,
-            key,
-        }) = self.placement(entry)
-        else {
+        let Some(stage) = WorkStage::for_phase(&entry.phase) else {
             return;
         };
-        if self.lane(stage).lock().remove(owner, size, &key, entry) {
+        if !self.stage_non_empty(stage) {
+            return;
+        }
+        let Some(placement) = self.placement(entry) else {
+            return;
+        };
+        let mut lane = self.lane(stage).lock();
+        if lane.remove(&placement, entry) {
             self.decrement_len(stage);
+        }
+    }
+
+    /// Synchronize queue membership across one owner transition, returning
+    /// `true` iff `after` entered a runnable work stage.
+    ///
+    /// Skips key construction and lane locking when the old stage is already
+    /// empty, and reuses a single lane mutex when `before` and `after` occupy
+    /// the same work stage.
+    pub(super) fn transition(
+        &self,
+        before: Option<&Arc<Entry>>,
+        after: Option<&Arc<Entry>>,
+    ) -> bool {
+        let old_stage = before.and_then(|entry| WorkStage::for_phase(&entry.phase));
+        let new_stage = after.and_then(|entry| WorkStage::for_phase(&entry.phase));
+        match (before.zip(old_stage), after.zip(new_stage)) {
+            (Some((old, stage)), Some((new, next_stage))) if stage == next_stage => {
+                let remove_placement = self
+                    .stage_non_empty(stage)
+                    .then(|| self.placement(old))
+                    .flatten();
+                let insert_placement = self.placement(new);
+                let mut lane = self.lane(stage).lock();
+                if let Some(placement) = remove_placement
+                    && lane.remove(&placement, old)
+                {
+                    self.decrement_len(stage);
+                }
+                if let Some(placement) = insert_placement
+                    && lane.insert(&placement, new)
+                {
+                    self.increment_len(stage);
+                }
+                true
+            }
+            (old, new) => {
+                if let Some((old, _)) = old {
+                    self.remove(old);
+                }
+                if let Some((new, _)) = new {
+                    self.insert(new);
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 

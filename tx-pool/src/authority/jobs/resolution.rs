@@ -125,15 +125,14 @@ fn handle_missing_cells(
     match missing {
         Ok(keys) if !keys.is_empty() => {
             if entry.source.requires_known_producer() {
-                for point in &keys {
+                for &key in &keys {
+                    let tx_hash = ckb_types::packed::Byte32::new(*key.tx_hash());
                     if !pending_producer(
-                        store
-                            .get(&point.tx_hash(), &mut observed.premises)?
-                            .as_deref(),
-                        point,
+                        store.get(&tx_hash, &mut observed.premises)?.as_deref(),
+                        key,
                     ) {
                         return Ok(Resolution::Rejected(
-                            Reject::Resolve(OutPointError::Unknown(point.clone())),
+                            Reject::Resolve(OutPointError::Unknown(key.to_out_point())),
                             observed.premises,
                         ));
                     }
@@ -208,7 +207,7 @@ struct Observed {
     /// `Some(cell)` for cells materialized via `CellProvider::cell`, or `None`
     /// for post-resolution `SYSTEM_CELL` accounting (avoiding dead `CellMeta` clones).
     cells: OutPointMap<OutPointKey, (Option<CellMeta>, usize)>,
-    pool: BTreeSet<OutPoint>,
+    pool: BTreeSet<OutPointKey>,
     bytes: usize,
     error: Option<Error>,
 }
@@ -299,7 +298,7 @@ impl<'a> Provider<'a> {
         let bytes = cell_charge_bytes(cell.cell_output.total_size(), 0)?;
         state.charge_bytes(0, bytes, self.max_bytes)?;
         if in_pool {
-            state.pool.insert(compact_packed(&cell.out_point));
+            state.pool.insert(key);
         }
         state.cells.insert(key, (None, bytes));
         Ok(())
@@ -338,7 +337,7 @@ impl<'a> Provider<'a> {
     fn finish_missing(
         self,
         transaction: &TransactionView,
-    ) -> Result<(Result<BTreeSet<OutPoint>, Reject>, Observed), Error> {
+    ) -> Result<(Result<BTreeSet<OutPointKey>, Reject>, Observed), Error> {
         let missing = missing(transaction, &self);
         let mut observed = self.observed.into_inner();
         if let Some(error) = observed.error.take() {
@@ -455,7 +454,7 @@ impl<'a> Provider<'a> {
         let charged = state.charge_bytes(old_bytes, bytes, self.max_bytes)?;
         if pool {
             // Store supplied data, exact length metadata and detached backing.
-            state.pool.insert(cell.out_point.clone());
+            state.pool.insert(key);
         } else if eager {
             self.load_chain_cell_data(point, &mut cell, data_bytes)?;
         }
@@ -480,15 +479,15 @@ impl CellProvider for Provider<'_> {
     }
 }
 
-fn missing(tx: &TransactionView, provider: &Provider<'_>) -> Result<BTreeSet<OutPoint>, Reject> {
+fn missing(tx: &TransactionView, provider: &Provider<'_>) -> Result<BTreeSet<OutPointKey>, Reject> {
     fn inspect(
         status: CellStatus,
         point: OutPoint,
-        keys: &mut BTreeSet<OutPoint>,
+        keys: &mut BTreeSet<OutPointKey>,
     ) -> Result<Option<CellMeta>, Reject> {
         match status {
             CellStatus::Unknown => {
-                keys.insert(compact_packed(&point));
+                keys.insert(OutPointKey::from_out_point(&point));
                 Ok(None)
             }
             CellStatus::Dead => Err(Reject::Resolve(OutPointError::Dead(point))),

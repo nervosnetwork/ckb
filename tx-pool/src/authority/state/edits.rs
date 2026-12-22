@@ -8,9 +8,8 @@ use crate::{
     authority::{
         budget::{Limits, UsageTransition},
         eviction::EvictionKey,
-        membership::Aggregate,
-        model::{Accepted, Entry, Error, OutPointKey, Phase, Status, proposal_key},
-        queue::{Queues, WorkStage},
+        model::{Accepted, Aggregate, Entry, Error, OutPointKey, Phase, Status, proposal_key},
+        queue::Queues,
     },
     util::{FastHashMap, FastHashSet, OutPointMap, fast_hash_map},
 };
@@ -25,12 +24,14 @@ enum OwnerTransition {
         after: Arc<Entry>,
     },
     /// Promote `None` or a non-`Accepted` owner into `Accepted` with its
-    /// precomputed inclusive ancestor aggregate and proposal status.
+    /// precomputed inclusive ancestor aggregate, proposal status, and optional
+    /// precomputed strict live ancestors for O(A) descendant updates.
     Admit {
         before: Option<Arc<Entry>>,
         after: Arc<Entry>,
         ancestors: Aggregate,
         status: Status,
+        strict_ancestors: Option<FastHashSet<[u8; 32]>>,
     },
     /// The sole legal `Accepted -> Accepted` transition: adjust live pool
     /// parents while keeping transaction, arrival, source, resolution, fee,
@@ -43,34 +44,37 @@ enum OwnerTransition {
 
 /// One validated owner transition passed into `AuthorityState::apply_edits`.
 ///
-/// Sealed constructors make arbitrary `Accepted -> Accepted` drift
-/// unrepresentable: accepted owners can only adjust live pool parents via
-/// [`OwnerEdit::update_accepted_parents`].
+/// Sealed constructors derive the owner hash directly from the entries and make
+/// arbitrary `Accepted -> Accepted` drift unrepresentable: accepted owners can
+/// only adjust live pool parents via [`OwnerEdit::update_accepted_parents`].
 pub(in crate::authority) struct OwnerEdit {
     pub(in crate::authority) hash: [u8; 32],
     transition: OwnerTransition,
 }
 
 impl OwnerEdit {
-    pub(in crate::authority) fn insert(hash: [u8; 32], after: Arc<Entry>) -> Self {
+    pub(in crate::authority) fn insert(after: Arc<Entry>) -> Self {
         Self {
-            hash,
+            hash: after.hash_bytes(),
             transition: OwnerTransition::Insert(after),
         }
     }
 
-    pub(in crate::authority) fn remove(hash: [u8; 32], before: Arc<Entry>) -> Self {
+    pub(in crate::authority) fn remove(before: Arc<Entry>) -> Self {
         Self {
-            hash,
+            hash: before.hash_bytes(),
             transition: OwnerTransition::Remove(before),
         }
     }
 
     pub(in crate::authority) fn replace(
-        hash: [u8; 32],
         before: Arc<Entry>,
         after: Arc<Entry>,
     ) -> Result<Self, Error> {
+        let hash = before.hash_bytes();
+        if hash != after.hash_bytes() {
+            return Err(Error::Fault("edit hash mismatch"));
+        }
         if before.accepted().is_some() && after.accepted().is_some() {
             return Err(Error::Fault("illegal accepted-to-accepted replacement"));
         }
@@ -81,26 +85,29 @@ impl OwnerEdit {
     }
 
     pub(in crate::authority) fn from_pair(
-        hash: [u8; 32],
         before: Option<Arc<Entry>>,
         after: Option<Arc<Entry>>,
     ) -> Result<Option<Self>, Error> {
         match (before, after) {
             (None, None) => Ok(None),
-            (None, Some(after)) => Ok(Some(Self::insert(hash, after))),
-            (Some(before), None) => Ok(Some(Self::remove(hash, before))),
+            (None, Some(after)) => Ok(Some(Self::insert(after))),
+            (Some(before), None) => Ok(Some(Self::remove(before))),
             (Some(before), Some(after)) if Arc::ptr_eq(&before, &after) => Ok(None),
-            (Some(before), Some(after)) => Self::replace(hash, before, after).map(Some),
+            (Some(before), Some(after)) => Self::replace(before, after).map(Some),
         }
     }
 
     pub(in crate::authority) fn admit(
-        hash: [u8; 32],
         before: Option<Arc<Entry>>,
         after: Arc<Entry>,
         ancestors: Aggregate,
         status: Status,
+        strict_ancestors: Option<FastHashSet<[u8; 32]>>,
     ) -> Result<Self, Error> {
+        let hash = after.hash_bytes();
+        if before.as_ref().is_some_and(|b| b.hash_bytes() != hash) {
+            return Err(Error::Fault("edit hash mismatch"));
+        }
         if before.as_deref().and_then(Entry::accepted).is_some() || after.accepted().is_none() {
             return Err(Error::Fault("illegal admission transition"));
         }
@@ -111,6 +118,7 @@ impl OwnerEdit {
                 after,
                 ancestors,
                 status,
+                strict_ancestors: strict_ancestors.filter(|set| !set.is_empty()),
             },
         })
     }
@@ -124,33 +132,6 @@ impl OwnerEdit {
             hash: before.hash_bytes(),
             transition: OwnerTransition::UpdateAcceptedParents { before, after },
         })
-    }
-
-    /// Upgrade an accepted removal into replacement-history retention.
-    pub(in crate::authority) fn retain_as_history(
-        &mut self,
-        record: Arc<Entry>,
-    ) -> Result<(), Error> {
-        if !matches!(record.phase, Phase::Replaced(_)) {
-            return Err(Error::Fault("history record must be replaced"));
-        }
-        let prev = std::mem::replace(
-            &mut self.transition,
-            OwnerTransition::Insert(Arc::clone(&record)),
-        );
-        match prev {
-            OwnerTransition::Remove(before) => {
-                self.transition = OwnerTransition::Replace {
-                    before,
-                    after: record,
-                };
-                Ok(())
-            }
-            other => {
-                self.transition = other;
-                Err(Error::Fault("history retention requires removal edit"))
-            }
-        }
     }
 
     pub(in crate::authority) fn before_arc(&self) -> Option<&Arc<Entry>> {
@@ -200,6 +181,15 @@ impl OwnerEdit {
         }
     }
 
+    pub(super) fn take_strict_ancestors(&mut self) -> Option<FastHashSet<[u8; 32]>> {
+        match &mut self.transition {
+            OwnerTransition::Admit {
+                strict_ancestors, ..
+            } => strict_ancestors.take(),
+            _ => None,
+        }
+    }
+
     pub(in crate::authority) fn is_parent_update(&self) -> bool {
         matches!(
             self.transition,
@@ -210,88 +200,54 @@ impl OwnerEdit {
     pub(in crate::authority) fn retires_accepted(&self) -> bool {
         self.before_accepted().is_some() && self.after_accepted().is_none()
     }
-
-    pub(in crate::authority) fn is_simple_accepted_add(&self) -> bool {
-        self.before_accepted().is_none() && self.after_accepted().is_some()
-    }
 }
 
-/// Stack-first batch of owner edits carrying optional eviction boundary hints
-/// and precomputed candidate ancestors. Keeping `One` and `Many` as disjoint
-/// enum variants keeps `EditBatch` compact on the single-owner fast path with
-/// zero heap allocation.
+/// Stack-first batch of owner edits carrying an optional eviction boundary hint.
+/// Keeping `One` and `Many` as disjoint enum variants keeps `EditBatch` compact
+/// on the single-owner fast path with zero heap allocation.
 pub(in crate::authority) enum EditBatch {
-    One {
-        edit: OwnerEdit,
-        precomputed_ancestors: Option<FastHashSet<[u8; 32]>>,
-    },
+    One(OwnerEdit),
     Many {
         edits: Vec<OwnerEdit>,
         first_pending: Option<EvictionKey>,
-        precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     },
 }
 
 impl EditBatch {
     pub(in crate::authority) fn one(edit: OwnerEdit) -> Self {
-        Self::One {
-            edit,
-            precomputed_ancestors: None,
-        }
-    }
-
-    pub(in crate::authority) fn one_with_ancestors(
-        edit: OwnerEdit,
-        ancestors: FastHashSet<[u8; 32]>,
-    ) -> Self {
-        let precomputed_ancestors =
-            (edit.is_simple_accepted_add() && !ancestors.is_empty()).then_some(ancestors);
-        Self::One {
-            edit,
-            precomputed_ancestors,
-        }
+        Self::One(edit)
     }
 
     pub(in crate::authority) fn many(edits: Vec<OwnerEdit>) -> Self {
-        Self::many_with_plan(edits, None, None)
+        Self::many_with_first_pending(edits, None)
     }
 
-    pub(in crate::authority) fn many_with_plan(
+    pub(in crate::authority) fn many_with_first_pending(
         edits: Vec<OwnerEdit>,
         first_pending: Option<EvictionKey>,
-        precomputed_ancestors: Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     ) -> Self {
         Self::Many {
             edits,
             first_pending,
-            precomputed_ancestors,
         }
     }
 
     pub(in crate::authority) fn as_slice(&self) -> &[OwnerEdit] {
         match self {
-            Self::One { edit, .. } => std::slice::from_ref(edit),
+            Self::One(edit) => std::slice::from_ref(edit),
+            Self::Many { edits, .. } => edits,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [OwnerEdit] {
+        match self {
+            Self::One(edit) => std::slice::from_mut(edit),
             Self::Many { edits, .. } => edits,
         }
     }
 
     pub(in crate::authority) fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
-    }
-
-    fn take_precomputed_ancestors(&mut self) -> Option<([u8; 32], FastHashSet<[u8; 32]>)> {
-        match self {
-            Self::One {
-                edit,
-                precomputed_ancestors,
-            } => precomputed_ancestors
-                .take()
-                .map(|ancestors| (edit.hash, ancestors)),
-            Self::Many {
-                precomputed_ancestors,
-                ..
-            } => precomputed_ancestors.take(),
-        }
     }
 }
 
@@ -302,15 +258,6 @@ struct RevisionFlags {
     touches_accepted: bool,
     detaches_accepted: bool,
     touches_proposed: bool,
-}
-
-#[derive(Clone, Copy)]
-struct EditFlags {
-    is_new: bool,
-    removing: bool,
-    same_preaccepted: bool,
-    same_deadline: bool,
-    same_peer: bool,
 }
 
 impl AuthorityState {
@@ -467,19 +414,17 @@ impl AuthorityState {
         queues: &Queues,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
-        let precomputed_ancestors = batch.take_precomputed_ancestors();
-        let edit_slice = batch.as_slice();
         let had_waiters = !self.waiters.is_empty();
-        self.collect_derived_wake_keys(edit_slice, had_waiters, &mut extra_wake_keys);
+        self.collect_derived_wake_keys(batch.as_slice(), had_waiters, &mut extra_wake_keys);
 
         let PreparedGraphUpdate {
             descendants: descendants_update,
             invalidates_ranks,
-        } = self.prepare_descendants_update(edit_slice, precomputed_ancestors)?;
+        } = self.prepare_descendants_update(batch.as_mut_slice())?;
         // Unrelated history may outlive many blocks. Only a matching wake
         // key couples an otherwise independent insert to the waiter index.
         let pure_leaf_insert = if extra_wake_keys.is_empty() {
-            match edit_slice {
+            match batch.as_slice() {
                 [edit]
                     if edit.before().is_none()
                         && edit.after_accepted().is_some_and(|v| v.parents.is_empty()) =>
@@ -495,14 +440,12 @@ impl AuthorityState {
         if invalidates_ranks {
             self.invalidate_ranks(&mut outcome.retired.ranks);
         }
-        let skip_rank_updates = self.unproposed_ranks.is_none();
 
         let (first_pending, one, many) = match batch {
-            EditBatch::One { edit, .. } => (None, Some(edit), Vec::new().into_iter()),
+            EditBatch::One(edit) => (None, Some(edit), Vec::new().into_iter()),
             EditBatch::Many {
                 edits,
                 first_pending,
-                ..
             } => (first_pending, None, edits.into_iter()),
         };
         // Remember the pre-edit boundary first. Attaching a cheaper
@@ -513,14 +456,7 @@ impl AuthorityState {
         let mut new_wait_entries = Vec::new();
         let mut revisions = RevisionFlags::default();
         for edit in one.into_iter().chain(many) {
-            self.apply_one_edit(
-                edit,
-                queues,
-                skip_rank_updates,
-                &mut new_wait_entries,
-                &mut revisions,
-                outcome,
-            )?;
+            self.apply_one_edit(edit, queues, &mut new_wait_entries, &mut revisions, outcome)?;
         }
 
         if let Some(update) = descendants_update {
@@ -559,26 +495,115 @@ impl AuthorityState {
         Ok(())
     }
 
+    fn settle_accepted_metadata(
+        &mut self,
+        before: Option<(&Entry, Status)>,
+        after: Option<(&Entry, Status)>,
+        ancestors: Option<Aggregate>,
+        revisions: &mut RevisionFlags,
+        outcome: &mut CommitOutcome,
+    ) {
+        if before.is_none() && after.is_none() {
+            return;
+        }
+        revisions.touches_accepted = true;
+        revisions.detaches_accepted |= before.is_some();
+        revisions.touches_proposed |= before.is_some_and(|(_, s)| s == Status::Proposed)
+            || after.is_some_and(|(_, s)| s == Status::Proposed);
+        outcome.template_changed = true;
+        if let Some(ranks) = &mut self.unproposed_ranks
+            && !ranks.update(before, after, ancestors)
+        {
+            self.invalidate_ranks(&mut outcome.retired.ranks);
+        }
+    }
+
+    fn sync_common_indexes(
+        &mut self,
+        hash: [u8; 32],
+        before: Option<&Arc<Entry>>,
+        after: Option<&Arc<Entry>>,
+        queues: &Queues,
+        outcome: &mut CommitOutcome,
+    ) {
+        let old_preaccepted = before.is_some_and(|entry| entry.preaccepted());
+        let new_preaccepted = after.is_some_and(|entry| entry.preaccepted());
+        match (old_preaccepted, new_preaccepted) {
+            (true, false) => {
+                self.preaccepted_owners.remove(&hash);
+            }
+            (false, true) => {
+                self.preaccepted_owners.insert(hash);
+            }
+            _ => {}
+        }
+
+        let old_waiting = before.is_some_and(|entry| matches!(entry.phase, Phase::Waiting(_)));
+        let new_waiting = after.is_some_and(|entry| matches!(entry.phase, Phase::Waiting(_)));
+        match (old_waiting, new_waiting) {
+            (true, false) => {
+                self.waiting_owners.remove(&hash);
+            }
+            (false, true) => {
+                self.waiting_owners.insert(hash);
+            }
+            _ => {}
+        }
+
+        let old_deadline = before.and_then(|entry| entry.preaccepted_deadline());
+        let new_deadline = after.and_then(|entry| entry.preaccepted_deadline());
+        if old_deadline != new_deadline {
+            if let Some(deadline) = old_deadline {
+                self.deadlines.remove(&(deadline, hash));
+            }
+            if let Some(deadline) = new_deadline {
+                self.deadlines.insert((deadline, hash));
+            }
+        }
+
+        let old_peer = before.and_then(|entry| entry.preaccepted_peer());
+        let new_peer = after.and_then(|entry| entry.preaccepted_peer());
+        if old_peer != new_peer {
+            if let Some(peer) = old_peer
+                && let Some(members) = self.peer_members.get_mut(&peer)
+            {
+                members.remove(&hash);
+                if members.is_empty() {
+                    self.peer_members.remove(&peer);
+                }
+            }
+            if let Some(peer) = new_peer {
+                self.peer_members.entry(peer).or_default().insert(hash);
+            }
+        }
+
+        match (before.is_some(), after.is_some()) {
+            (true, false) => {
+                clear_if_owner(&mut self.proposals, proposal_key(&hash), hash);
+            }
+            (false, true) => {
+                self.proposals.insert(proposal_key(&hash), hash);
+            }
+            _ => {}
+        }
+
+        if queues.transition(before, after) {
+            outcome.work_ready = true;
+        }
+    }
+
     fn apply_one_edit(
         &mut self,
         edit: OwnerEdit,
         queues: &Queues,
-        skip_rank_updates: bool,
-        new_wait_entries: &mut Vec<([u8; 32], Arc<Entry>)>,
+        new_wait_entries: &mut Vec<WaiterEntry>,
         revisions: &mut RevisionFlags,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
         let hash = edit.hash;
         let (before, after, ancestors, after_status_hint) = match edit.transition {
             OwnerTransition::UpdateAcceptedParents { before, after } => {
-                self.apply_parent_update(
-                    hash,
-                    before,
-                    after,
-                    skip_rank_updates,
-                    revisions,
-                    outcome,
-                );
+                self.apply_parent_update(hash, before, after, revisions, outcome);
                 return Ok(());
             }
             OwnerTransition::Insert(after) => (None, Some(after), None, None),
@@ -589,6 +614,7 @@ impl AuthorityState {
                 after,
                 ancestors,
                 status,
+                strict_ancestors: _,
             } => (before, Some(after), Some(ancestors), Some(status)),
         };
 
@@ -603,52 +629,27 @@ impl AuthorityState {
                     .unwrap_or_else(|| accepted.status(&entry.transaction, &self.snapshot))
             })
         });
-        let had_accepted = before_status.is_some();
-        let has_accepted = after_status.is_some();
-        let affects_accepted = had_accepted || has_accepted;
-        revisions.touches_accepted |= affects_accepted;
-        revisions.detaches_accepted |= had_accepted;
-        revisions.touches_proposed |=
-            before_status == Some(Status::Proposed) || after_status == Some(Status::Proposed);
+        self.settle_accepted_metadata(
+            before.as_deref().zip(before_status),
+            after.as_deref().zip(after_status),
+            ancestors,
+            revisions,
+            outcome,
+        );
+        self.sync_common_indexes(hash, before.as_ref(), after.as_ref(), queues, outcome);
 
-        if affects_accepted {
-            outcome.template_changed = true;
-            if !skip_rank_updates
-                && let Some(ranks) = &mut self.unproposed_ranks
-                && !ranks.update(
-                    before.as_deref().zip(before_status),
-                    after.as_deref().zip(after_status),
-                    ancestors,
-                )
-            {
-                self.invalidate_ranks(&mut outcome.retired.ranks);
-            }
-        }
-        if after
-            .as_ref()
-            .is_some_and(|e| WorkStage::for_phase(&e.phase).is_some())
-        {
-            outcome.work_ready = true;
-        }
-
-        let flags = EditFlags {
-            is_new: before.is_none(),
-            removing: after.is_none(),
-            same_preaccepted: before.as_deref().is_some_and(Entry::preaccepted)
-                && after.as_deref().is_some_and(Entry::preaccepted),
-            same_deadline: before.as_deref().and_then(Entry::preaccepted_deadline)
-                == after.as_deref().and_then(Entry::preaccepted_deadline),
-            same_peer: before.as_deref().and_then(Entry::preaccepted_peer)
-                == after.as_deref().and_then(Entry::preaccepted_peer),
-        };
         if let Some(old) = &before {
-            self.detach_owner(hash, old, before_status, flags, queues, outcome)?;
+            self.detach_phase(hash, old, before_status)?;
         }
-        if let Some(new) = after
-            && let Some(waiter) =
-                self.attach_owner(hash, new, after_status, flags, queues, outcome)?
-        {
-            new_wait_entries.push(waiter);
+        if let Some(new) = after {
+            if let Some(waiter) = self.attach_phase(hash, &new, after_status)? {
+                new_wait_entries.push(waiter);
+            }
+            if let Some(retired) = self.owners.insert(hash, new) {
+                outcome.retired.owners.push(retired);
+            }
+        } else if let Some(retired) = self.owners.remove(&hash) {
+            outcome.retired.owners.push(retired);
         }
         Ok(())
     }
@@ -658,7 +659,6 @@ impl AuthorityState {
         hash: [u8; 32],
         before: Arc<Entry>,
         after: Arc<Entry>,
-        skip_rank_updates: bool,
         revisions: &mut RevisionFlags,
         outcome: &mut CommitOutcome,
     ) {
@@ -666,16 +666,13 @@ impl AuthorityState {
             return;
         };
         let status = before_acc.status(&before.transaction, &self.snapshot);
-        revisions.touches_accepted = true;
-        revisions.detaches_accepted = true;
-        revisions.touches_proposed |= status == Status::Proposed;
-        outcome.template_changed = true;
-        if !skip_rank_updates
-            && let Some(ranks) = &mut self.unproposed_ranks
-            && !ranks.update(Some((&before, status)), Some((&after, status)), None)
-        {
-            self.invalidate_ranks(&mut outcome.retired.ranks);
-        }
+        self.settle_accepted_metadata(
+            Some((&before, status)),
+            Some((&after, status)),
+            None,
+            revisions,
+            outcome,
+        );
         for &parent in &before_acc.parents {
             if !after_acc.parents.contains(&parent) {
                 remove_reader(&mut self.children, parent, &hash);
@@ -691,38 +688,12 @@ impl AuthorityState {
         }
     }
 
-    fn detach_owner(
+    fn detach_phase(
         &mut self,
         hash: [u8; 32],
-        old: &Arc<Entry>,
+        old: &Entry,
         before_status: Option<Status>,
-        flags: EditFlags,
-        queues: &Queues,
-        outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
-        if WorkStage::for_phase(&old.phase).is_some() {
-            queues.remove(old);
-        }
-        if !flags.same_preaccepted && old.preaccepted() {
-            self.preaccepted_owners.remove(&hash);
-        }
-        if matches!(old.phase, Phase::Waiting(_)) {
-            self.waiting_owners.remove(&hash);
-        }
-        if !flags.same_deadline
-            && let Some(deadline) = old.preaccepted_deadline()
-        {
-            self.deadlines.remove(&(deadline, hash));
-        }
-        if !flags.same_peer
-            && let Some(peer) = old.preaccepted_peer()
-            && let Some(members) = self.peer_members.get_mut(&peer)
-        {
-            members.remove(&hash);
-            if members.is_empty() {
-                self.peer_members.remove(&peer);
-            }
-        }
         match &old.phase {
             Phase::Accepted(accepted) => {
                 if let Some(status) = before_status {
@@ -757,41 +728,15 @@ impl AuthorityState {
             }
             Phase::Resolve | Phase::Verify(_) => {}
         }
-        if flags.removing {
-            clear_if_owner(&mut self.proposals, proposal_key(&hash), hash);
-            if let Some(retired) = self.owners.remove(&hash) {
-                outcome.retired.owners.push(retired);
-            }
-        }
         Ok(())
     }
 
-    fn attach_owner(
+    fn attach_phase(
         &mut self,
         hash: [u8; 32],
-        new: Arc<Entry>,
+        new: &Arc<Entry>,
         after_status: Option<Status>,
-        flags: EditFlags,
-        queues: &Queues,
-        outcome: &mut CommitOutcome,
     ) -> Result<Option<WaiterEntry>, Error> {
-        if !flags.same_preaccepted && new.preaccepted() {
-            self.preaccepted_owners.insert(hash);
-        }
-        if matches!(new.phase, Phase::Waiting(_)) {
-            self.waiting_owners.insert(hash);
-        }
-        if !flags.same_deadline
-            && let Some(deadline) = new.preaccepted_deadline()
-        {
-            self.deadlines.insert((deadline, hash));
-        }
-        if !flags.same_peer
-            && let Some(peer) = new.preaccepted_peer()
-        {
-            self.peer_members.entry(peer).or_default().insert(hash);
-        }
-        let mut new_waiter = None;
         match &new.phase {
             Phase::Accepted(accepted) => {
                 if let Some(status) = after_status {
@@ -822,24 +767,14 @@ impl AuthorityState {
                 for &parent in &accepted.parents {
                     insert_reader(&mut self.children, parent, hash);
                 }
+                Ok(None)
             }
-            Phase::Waiting(_) | Phase::Replaced(_) => {
-                if matches!(new.phase, Phase::Replaced(_)) {
-                    self.history_by_arrival.insert((new.arrival, hash));
-                }
-                new_waiter = Some((hash, Arc::clone(&new)));
+            Phase::Waiting(_) => Ok(Some((hash, Arc::clone(new)))),
+            Phase::Replaced(_) => {
+                self.history_by_arrival.insert((new.arrival, hash));
+                Ok(Some((hash, Arc::clone(new))))
             }
-            Phase::Resolve | Phase::Verify(_) => {}
+            Phase::Resolve | Phase::Verify(_) => Ok(None),
         }
-        if flags.is_new {
-            self.proposals.insert(proposal_key(&hash), hash);
-        }
-        if WorkStage::for_phase(&new.phase).is_some() {
-            queues.insert(&new);
-        }
-        if let Some(retired) = self.owners.insert(hash, new) {
-            outcome.retired.owners.push(retired);
-        }
-        Ok(new_waiter)
     }
 }

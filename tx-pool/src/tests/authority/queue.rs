@@ -10,13 +10,13 @@ impl RetiredQueues {
     }
 
     pub(in crate::authority) fn queued_len(&self) -> usize {
-        Self::count(&self.0).saturating_add(Self::count(&self.1))
+        Self::count(&self._resolve).saturating_add(Self::count(&self._verify))
     }
 
     pub(in crate::authority) fn lane_len(&self, stage: WorkStage) -> usize {
         match stage {
-            WorkStage::Resolve => Self::count(&self.0),
-            WorkStage::Verify => Self::count(&self.1),
+            WorkStage::Resolve => Self::count(&self._resolve),
+            WorkStage::Verify => Self::count(&self._verify),
         }
     }
 }

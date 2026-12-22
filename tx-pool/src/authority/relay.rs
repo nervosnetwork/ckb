@@ -9,7 +9,7 @@ use super::{
     model::{Entry, Phase, hash_key},
     store::Store,
 };
-use crate::{service::TxVerificationResult, util::compact_packed};
+use crate::service::TxVerificationResult;
 use ckb_types::packed::Byte32;
 use ckb_util::Mutex;
 use std::{
@@ -76,10 +76,7 @@ pub(super) fn unknown_parents(entry: &Entry) -> Option<TxVerificationResult> {
     let peer = entry.source.residency_peer()?;
     Some(TxVerificationResult::UnknownParents {
         peer,
-        parents: keys
-            .iter()
-            .map(|point| compact_packed(&point.tx_hash()))
-            .collect(),
+        parents: keys.iter().map(|key| Byte32::new(*key.tx_hash())).collect(),
     })
 }
 
