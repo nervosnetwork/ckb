@@ -131,6 +131,53 @@ impl Rejection {
         Ok(rejection)
     }
 
+    fn with_context(
+        mut self,
+        source: Source,
+        before: Option<&Entry>,
+        usage: &AccountUsage,
+        limits: &Limits,
+    ) -> Self {
+        let peer = source.residency_peer();
+        self.context = Some(Box::new(RejectionContext {
+            stage: match before.map(|entry| &entry.phase) {
+                None if matches!(source, Source::Local) => "direct_submission",
+                None => "ingress",
+                Some(Phase::Resolve) => "resolve",
+                Some(Phase::Verify(_)) => "verify",
+                Some(Phase::Waiting(_)) => "waiting",
+                Some(Phase::Accepted(_)) => "accepted",
+                Some(Phase::Replaced(_)) => "replaced",
+            },
+            source: match source {
+                Source::Remote { .. } => "remote",
+                Source::Proposal { .. } => "proposal",
+                Source::Recovery => "recovery",
+                Source::Local => "local",
+            },
+            peer,
+            accounts: if matches!(self.reason, Reject::Full(_)) {
+                usage.rejection_snapshot(limits, peer)
+            } else {
+                [None; 5]
+            },
+        }));
+        self
+    }
+
+    fn bytes(&self) -> Option<usize> {
+        let mut bytes = REJECTION_OVERHEAD.checked_add(MAX_TX_POOL_REJECT_DESCRIPTION_BYTES)?;
+        if let Some(serialized) = &self.recent {
+            bytes = bytes.checked_add(serialized.capacity())?;
+        }
+        if self.context.is_some() {
+            bytes = bytes
+                .checked_add(size_of::<RejectionContext>())?
+                .checked_add(REJECTION_CONTEXT_OVERHEAD)?;
+        }
+        Some(bytes)
+    }
+
     pub(super) fn log(&self) {
         if !ckb_logger::log_enabled_target!("ckb_tx_pool::rejection", ckb_logger::Level::Debug) {
             return;
@@ -260,21 +307,30 @@ impl Effect {
         }
     }
 
-    /// Retire an existing owner. Accepted removals always reconcile relay
-    /// announcements (`Reject` when re-relayable, `Withdraw` otherwise);
-    /// unaccepted removals emit relay `Reject` only when backed by a remote
-    /// origin. Supply a callback snapshot if and only if the removed owner is
-    /// accepted.
-    pub(in crate::authority) fn removed(
+    /// Retire an accepted owner with its pre-removal callback snapshot.
+    /// Accepted removals always reconcile relay announcements (`Reject` when
+    /// re-relayable, `Withdraw` otherwise).
+    pub(in crate::authority) fn removed_accepted(
         entry: &Entry,
         reject: Reject,
-        accepted: Option<TxEntrySnapshot>,
+        snapshot: TxEntrySnapshot,
     ) -> Result<Self, Error> {
+        debug_assert!(entry.accepted().is_some());
+        Self::rejected(entry.transaction.hash_ref(), reject, Some(snapshot), true)
+    }
+
+    /// Retire a preaccepted (non-accepted) owner. Emits relay `Reject` only
+    /// when backed by a remote origin and carries no accepted callback.
+    pub(in crate::authority) fn removed_preaccepted(
+        entry: &Entry,
+        reject: Reject,
+    ) -> Result<Self, Error> {
+        debug_assert!(entry.accepted().is_none());
         Self::rejected(
             entry.transaction.hash_ref(),
             reject,
-            accepted,
-            entry.accepted().is_some() || entry.source.residency_peer().is_some(),
+            None,
+            entry.source.residency_peer().is_some(),
         )
     }
 
@@ -284,10 +340,23 @@ impl Effect {
         accepted: Option<TxEntrySnapshot>,
         relay: bool,
     ) -> Result<Self, Error> {
+        Self::rejected_with_context(hash, reject, accepted, relay, None)
+    }
+
+    fn rejected_with_context(
+        hash: &Byte32,
+        reject: Reject,
+        accepted: Option<TxEntrySnapshot>,
+        relay: bool,
+        context: Option<(Source, Option<&Entry>, &AccountUsage, &Limits)>,
+    ) -> Result<Self, Error> {
         // Preserve policy bits before detaching dynamically owned diagnostics.
         let allow_relay = reject.is_allowed_relay() && !matches!(reject, Reject::Duplicated(_));
         let log_diagnostic = !(accepted.is_some() && matches!(reject, Reject::RBFRejected(_)));
-        let rejection = Rejection::with_recent(hash, reject)?;
+        let mut rejection = Rejection::with_recent(hash, reject)?;
+        if let Some((source, before, usage, limits)) = context {
+            rejection = rejection.with_context(source, before, usage, limits);
+        }
         let relay_result = if !relay {
             None
         } else if allow_relay {
@@ -321,8 +390,13 @@ impl Effect {
     ) -> Result<Self, Error> {
         let emit_relay =
             relay_policy == RelayRejectPolicy::EmitIfRemote && source.residency_peer().is_some();
-        Ok(Self::rejected(hash, reject, None, emit_relay)?
-            .with_rejection_context(source, before, usage, limits))
+        Self::rejected_with_context(
+            hash,
+            reject,
+            None,
+            emit_relay,
+            Some((source, before, usage, limits)),
+        )
     }
 
     /// Refusing ingress does not decide transaction validity or retire an owner.
@@ -338,7 +412,8 @@ impl Effect {
     ) -> Self {
         let emit_relay =
             relay_policy == RelayRejectPolicy::EmitIfRemote && source.residency_peer().is_some();
-        let rejection = Rejection::new(hash, Reject::Full(reason.to_string()));
+        let rejection = Rejection::new(hash, Reject::Full(reason.to_string()))
+            .with_context(source, None, usage, limits);
         let relay = emit_relay.then(|| TxVerificationResult::Reject {
             tx_hash: rejection.hash.clone(),
         });
@@ -348,43 +423,6 @@ impl Effect {
             relay,
             log_diagnostic: true,
         }))
-        .with_rejection_context(source, None, usage, limits)
-    }
-
-    fn with_rejection_context(
-        mut self,
-        source: Source,
-        before: Option<&Entry>,
-        usage: &AccountUsage,
-        limits: &Limits,
-    ) -> Self {
-        let peer = source.residency_peer();
-        if let Self::Rejected(rejected) = &mut self {
-            rejected.rejection.context = Some(Box::new(RejectionContext {
-                stage: match before.map(|entry| &entry.phase) {
-                    None if matches!(source, Source::Local) => "direct_submission",
-                    None => "ingress",
-                    Some(Phase::Resolve) => "resolve",
-                    Some(Phase::Verify(_)) => "verify",
-                    Some(Phase::Waiting(_)) => "waiting",
-                    Some(Phase::Accepted(_)) => "accepted",
-                    Some(Phase::Replaced(_)) => "replaced",
-                },
-                source: match source {
-                    Source::Remote { .. } => "remote",
-                    Source::Proposal { .. } => "proposal",
-                    Source::Recovery => "recovery",
-                    Source::Local => "local",
-                },
-                peer,
-                accounts: if matches!(rejected.rejection.reason, Reject::Full(_)) {
-                    usage.rejection_snapshot(limits, peer)
-                } else {
-                    [None; 5]
-                },
-            }));
-        }
-        self
     }
 
     fn rejection(&self) -> Option<&Rejection> {
@@ -395,6 +433,7 @@ impl Effect {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::authority) fn relay_result(&self) -> Option<&TxVerificationResult> {
         match self {
             Self::Accepted { relay, .. } | Self::Relay(relay) => Some(relay),
@@ -418,54 +457,58 @@ impl Effect {
     pub(super) fn bytes(&self) -> Option<usize> {
         const CALLBACK_METADATA_BYTES: usize =
             size_of::<CallbackEvent>() + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES;
-        let mut bytes = size_of::<Self>().checked_add(EFFECT_BASE_OVERHEAD)?;
-        match self {
-            Self::Rejected(_) => {
-                bytes = bytes.checked_add(size_of::<RejectedEffect>())?;
-            }
-            Self::PeerBanned(_) => {
-                bytes = bytes.checked_add(size_of::<PeerBannedEffect>())?;
-            }
-            _ => {}
-        }
-        if let Some(rejection) = self.rejection() {
-            bytes = bytes.checked_add(REJECTION_OVERHEAD + MAX_TX_POOL_REJECT_DESCRIPTION_BYTES)?;
-            if let Some(serialized) = &rejection.recent {
-                bytes = bytes.checked_add(serialized.capacity())?;
-            }
-            if rejection.context.is_some() {
-                bytes = bytes
-                    .checked_add(size_of::<RejectionContext>())?
-                    .checked_add(REJECTION_CONTEXT_OVERHEAD)?;
-            }
-        }
-        if let Some(event) = self.callback() {
+        let callback_bytes = |event: &CallbackEvent| -> Option<usize> {
             let entry = match event {
                 CallbackEvent::Pending(e)
                 | CallbackEvent::Proposed(e)
                 | CallbackEvent::Reject(e, _) => e,
             };
-            bytes = bytes
-                .checked_add(entry.transaction.data().total_size())?
-                .checked_add(CALLBACK_METADATA_BYTES)?;
-        }
-        if let Some(TxVerificationResult::UnknownParents { parents, .. }) = self.relay_result() {
-            bytes = bytes.checked_add(parents.capacity().checked_mul(UNKNOWN_PARENT_OVERHEAD)?)?;
-        }
+            entry
+                .transaction
+                .data()
+                .total_size()
+                .checked_add(CALLBACK_METADATA_BYTES)
+        };
+        let relay_bytes = |relay: &TxVerificationResult| -> Option<usize> {
+            match relay {
+                TxVerificationResult::UnknownParents { parents, .. } => {
+                    parents.capacity().checked_mul(UNKNOWN_PARENT_OVERHEAD)
+                }
+                _ => Some(0),
+            }
+        };
+        let base = size_of::<Self>().checked_add(EFFECT_BASE_OVERHEAD)?;
         match self {
+            Self::Accepted { callback, relay } => base
+                .checked_add(callback_bytes(callback)?)?
+                .checked_add(relay_bytes(relay)?),
+            Self::Projected(callback) => base.checked_add(callback_bytes(callback)?),
+            Self::Relay(relay) => base.checked_add(relay_bytes(relay)?),
             Self::Blocks(blocks) => {
-                bytes = bytes
-                    .checked_add(blocks.capacity().checked_mul(size_of::<Arc<BlockView>>())?)?;
+                let mut bytes =
+                    base.checked_add(blocks.capacity().checked_mul(size_of::<Arc<BlockView>>())?)?;
                 for block in blocks {
                     bytes = bytes.checked_add(block.data().total_size())?;
                 }
+                Some(bytes)
             }
-            Self::PeerBanned(banned) => {
-                bytes = bytes.checked_add(banned.reason.capacity())?;
+            Self::Rejected(rejected) => {
+                let mut bytes = base
+                    .checked_add(size_of::<RejectedEffect>())?
+                    .checked_add(rejected.rejection.bytes()?)?;
+                if let Some(callback) = &rejected.callback {
+                    bytes = bytes.checked_add(callback_bytes(callback)?)?;
+                }
+                if let Some(relay) = &rejected.relay {
+                    bytes = bytes.checked_add(relay_bytes(relay)?)?;
+                }
+                Some(bytes)
             }
-            _ => {}
+            Self::PeerBanned(banned) => base
+                .checked_add(size_of::<PeerBannedEffect>())?
+                .checked_add(banned.rejection.bytes()?)?
+                .checked_add(banned.reason.capacity()),
         }
-        Some(bytes)
     }
 }
 

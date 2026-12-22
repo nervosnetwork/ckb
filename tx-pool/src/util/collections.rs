@@ -127,6 +127,21 @@ pub(crate) type FastHashMap<K, V> = HashMap<K, V, HashKeyBuildHasher>;
 /// Fast per-process-seeded `HashSet` keyed by cryptographic digests or proposal prefixes.
 pub(crate) type FastHashSet<K> = HashSet<K, HashKeyBuildHasher>;
 
+/// Conservative upper bound on `std::collections::HashSet` capacity for `len`
+/// items under hashbrown's 7/8 load factor without allocating a temporary set.
+#[inline]
+pub(crate) fn hash_set_max_capacity(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    let buckets = len
+        .checked_mul(8)?
+        .div_ceil(7)
+        .max(4)
+        .checked_next_power_of_two()?;
+    Some(buckets.saturating_sub(buckets / 8))
+}
+
 /// Allocate a [`FastHashMap`] with pre-reserved `capacity`.
 #[inline]
 pub(crate) fn fast_hash_map<K, V>(capacity: usize) -> FastHashMap<K, V> {

@@ -260,10 +260,13 @@ fn removal_notices_follow_owner_phase_and_origin() {
                 Phase::Resolve
             };
             let owner = accepted.with_source_and_phase(source, phase);
-            let snap = was_accepted.then(|| {
-                super::super::membership::entry_snapshot(&owner, Default::default()).unwrap()
-            });
-            let eff = Effect::removed(&owner, Reject::Expiry(0), snap).unwrap();
+            let eff = if was_accepted {
+                let snap =
+                    super::super::membership::entry_snapshot(&owner, Default::default()).unwrap();
+                Effect::removed_accepted(&owner, Reject::Expiry(0), snap).unwrap()
+            } else {
+                Effect::removed_preaccepted(&owner, Reject::Expiry(0)).unwrap()
+            };
             assert_eq!(
                 eff.relay_result().is_some(),
                 was_accepted || remote,
@@ -1436,10 +1439,10 @@ fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_
     let hash = accept(&s, output_tx(971), 100, 10, Status::Pending);
     let owner = s.must_owner(&hash);
     let make_rej = || {
-        Effect::removed(
+        Effect::removed_accepted(
             &owner,
             Reject::RBFRejected("replaced".into()),
-            Some(super::super::membership::entry_snapshot(&owner, Default::default()).unwrap()),
+            super::super::membership::entry_snapshot(&owner, Default::default()).unwrap(),
         )
         .unwrap()
     };

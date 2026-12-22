@@ -35,6 +35,23 @@ use std::{
 
 pub(super) const COMMITTED_HASH_CACHE_CAPACITY: usize = 100_000;
 pub(super) type CommittedHashes = lru::LruCache<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>;
+pub(in crate::authority) type RawProposalChange =
+    ([u8; ProposalShortId::TOTAL_SIZE], Status, Status);
+
+/// Precomputed proposal-window transitions applied inside `AuthorityState::apply_lifecycle`.
+pub(in crate::authority) enum LifecycleProposals {
+    /// Bounded short-ID delta from `ProposalView::status_changes_raw`, looked up
+    /// against the post-edit `proposals` map (covering short-ID handoffs).
+    Raw(Vec<RawProposalChange>),
+    /// Exact surviving accepted-owner transitions collected under `state.read()`
+    /// when the proposal window jumped beyond the bounded raw delta, avoiding an
+    /// O(N) owner scan under `state.write()`.
+    Owners(Vec<([u8; 32], Status, Status)>),
+}
+
+impl LifecycleProposals {
+    pub(in crate::authority) const EMPTY: Self = Self::Raw(Vec::new());
+}
 
 /// Compact reader/child set: zero heap allocation for the common singleton
 /// case and O(1) insert/remove for heavily shared system cell-deps.
@@ -512,68 +529,85 @@ impl AuthorityState {
         self.record_mutation(None);
     }
 
+    fn apply_proposal_transition(
+        &mut self,
+        hash: [u8; 32],
+        before: Status,
+        after: Status,
+        outcome: &mut CommitOutcome,
+    ) -> Result<(), Error> {
+        let Some(owner) = self.owners.get(&hash) else {
+            return Ok(());
+        };
+        let Some(value) = owner.accepted() else {
+            return Ok(());
+        };
+        let before = value.status_with(|| before);
+        let after = value.status_with(|| after);
+        if before == after {
+            return Ok(());
+        }
+        adjust_proposal_bands(
+            &mut self.gap_count,
+            &mut self.proposed_count,
+            Some(before),
+            Some(after),
+        )?;
+        if before == Status::Proposed {
+            self.invalidate_ranks(&mut outcome.retired.ranks);
+        } else if after == Status::Proposed
+            && let Some(ranks) = &mut self.unproposed_ranks
+            && !ranks.remove(owner)
+        {
+            self.invalidate_ranks(&mut outcome.retired.ranks);
+        }
+        Ok(())
+    }
+
     /// Advance proposal-band counts and pending ranks, install the new snapshot,
     /// and cache committed hashes as one lifecycle cut.
     pub(super) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
-        proposals: Option<&[([u8; ProposalShortId::TOTAL_SIZE], Status, Status)]>,
+        proposals: Option<&LifecycleProposals>,
         attached_blocks: &[Arc<BlockView>],
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
         let next_view = self.next_view()?;
         self.pending_eviction_start = None;
-        if let Some(changes) = proposals {
-            for (id, before, after) in changes {
-                let Some(owner) = self
-                    .proposals
-                    .get(id)
-                    .and_then(|hash| self.owners.get(hash))
-                else {
-                    continue;
-                };
-                let Some(value) = owner.accepted() else {
-                    continue;
-                };
-                let before = value.status_with(|| *before);
-                let after = value.status_with(|| *after);
-                if before == after {
-                    continue;
-                }
-                adjust_proposal_bands(
-                    &mut self.gap_count,
-                    &mut self.proposed_count,
-                    Some(before),
-                    Some(after),
-                )?;
-                if before == Status::Proposed {
-                    self.invalidate_ranks(&mut outcome.retired.ranks);
-                } else if after == Status::Proposed
-                    && let Some(ranks) = &mut self.unproposed_ranks
-                    && !ranks.remove(owner)
-                {
-                    self.invalidate_ranks(&mut outcome.retired.ranks);
-                }
-            }
-        } else {
-            self.gap_count = 0;
-            self.proposed_count = 0;
-            let mut gap_count = 0usize;
-            let mut proposed_count = 0usize;
-            for owner in self.owners.values() {
-                if let Some(accepted) = owner.accepted() {
-                    match accepted.status(&owner.transaction, &next_snapshot) {
-                        Status::Gap => checked_inc(&mut gap_count, "proposal band count")?,
-                        Status::Proposed => {
-                            checked_inc(&mut proposed_count, "proposal band count")?
-                        }
-                        Status::Pending => {}
+        match proposals {
+            Some(LifecycleProposals::Raw(changes)) => {
+                for &(id, before, after) in changes {
+                    if let Some(&hash) = self.proposals.get(&id) {
+                        self.apply_proposal_transition(hash, before, after, outcome)?;
                     }
                 }
             }
-            self.gap_count = gap_count;
-            self.proposed_count = proposed_count;
-            self.invalidate_ranks(&mut outcome.retired.ranks);
+            Some(LifecycleProposals::Owners(changes)) => {
+                for &(hash, before, after) in changes {
+                    self.apply_proposal_transition(hash, before, after, outcome)?;
+                }
+            }
+            None => {
+                self.gap_count = 0;
+                self.proposed_count = 0;
+                let mut gap_count = 0usize;
+                let mut proposed_count = 0usize;
+                for owner in self.owners.values() {
+                    if let Some(accepted) = owner.accepted() {
+                        match accepted.status(&owner.transaction, &next_snapshot) {
+                            Status::Gap => checked_inc(&mut gap_count, "proposal band count")?,
+                            Status::Proposed => {
+                                checked_inc(&mut proposed_count, "proposal band count")?
+                            }
+                            Status::Pending => {}
+                        }
+                    }
+                }
+                self.gap_count = gap_count;
+                self.proposed_count = proposed_count;
+                self.invalidate_ranks(&mut outcome.retired.ranks);
+            }
         }
         outcome.retired.snapshot = Some(std::mem::replace(&mut self.snapshot, next_snapshot));
         self.view = next_view;

@@ -245,10 +245,9 @@ pub(super) fn commit_page(
             match action {
                 Wake::Wait => {}
                 Wake::Lost(point_key) => {
-                    effects.push(Effect::removed(
+                    effects.push(Effect::removed_preaccepted(
                         original,
                         Reject::Resolve(OutPointError::Unknown(point_key.to_out_point())),
-                        None,
                     )?);
                     edits.push(OwnerEdit::remove(Arc::clone(original)));
                 }

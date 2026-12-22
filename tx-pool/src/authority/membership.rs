@@ -539,7 +539,7 @@ fn build_removal_edits(
                     &mut stack,
                 )?;
                 let snap = entry_snapshot(old, totals)?;
-                effects.push(Effect::removed(old, reason, Some(snap))?);
+                effects.push(Effect::removed_accepted(old, reason, snap)?);
             }
             RemovalEffect::WithdrawAnnouncement => {
                 if old.accepted().is_some() {
@@ -842,7 +842,7 @@ pub(super) fn commit_removal(
                         descendants: Aggregate::one(value),
                     };
                     let snap = entry_snapshot(root, totals)?;
-                    vec![Effect::removed(root, reason.clone(), Some(snap))?]
+                    vec![Effect::removed_accepted(root, reason.clone(), snap)?]
                 }
                 (None, Some(_)) => vec![Effect::withdrawn(root_hash)],
                 _ => Vec::new(),

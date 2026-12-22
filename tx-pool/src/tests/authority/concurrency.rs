@@ -773,10 +773,9 @@ fn remaining_counter_exhaustion_and_concurrent_arrival_preserve_invariants() {
                     Arc::clone(&owner),
                     owner.with_phase(Phase::Resolve),
                 )?];
-                let eff = Effect::removed(
-                    &owner,
+                let eff = Effect::removed_preaccepted(
+                    &owner.with_phase(Phase::Resolve),
                     crate::error::Reject::Malformed("counter fixture".into(), String::new()),
-                    None,
                 )?;
                 tx.commit_edits(edits, vec![key_op], vec![eff], Class::Trusted)
             })

@@ -6,7 +6,7 @@ use crate::{
     authority::{
         model::{Entry, Error, Phase, Source, hash_key, proposal_key},
         notice::{Batch, Class, Effect},
-        state::{AuthorityState, OwnerEdit},
+        state::{AuthorityState, LifecycleProposals, OwnerEdit},
         store::Store,
     },
     service::{ChainReorgArgs, message::ClearScope},
@@ -37,7 +37,7 @@ pub(in crate::authority) fn commit_clear(
                     .map(|entry| OwnerEdit::remove(Arc::clone(entry)))
                     .collect();
                 tx.commit_edits(edits, Vec::new(), vec![Effect::reset()], Class::Critical)?;
-                tx.apply_lifecycle(next_snapshot, Some(&[]), &[])
+                tx.apply_lifecycle(next_snapshot, Some(&LifecycleProposals::EMPTY), &[])
             }
         }
     })?;
@@ -185,7 +185,11 @@ fn commit_recovery_candidates(
     }
     tx.commit_edits(edits, Vec::new(), effects, Class::Critical)?;
     // Recovery moves every retained owner back to Resolve.
-    tx.apply_lifecycle(Arc::clone(snapshot), Some(&[]), attached_views)
+    tx.apply_lifecycle(
+        Arc::clone(snapshot),
+        Some(&LifecycleProposals::EMPTY),
+        attached_views,
+    )
 }
 
 /// Bounded fallback when detailed reconciliation exceeds pipeline or notice limits.

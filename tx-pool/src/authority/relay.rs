@@ -319,21 +319,9 @@ fn minimum_relay_mailbox_bytes(max_parents: usize) -> Result<usize, RelayMailbox
         .ok_or(RelayMailboxConfigError::ByteLimit)
 }
 
-/// Conservative upper bound on `HashSet<Byte32>` capacity for `max_parents`
-/// matching hashbrown's 7/8 load factor without allocating a temporary set.
 fn relay_parent_frontier_bytes(max_parents: usize) -> Result<usize, RelayMailboxConfigError> {
-    let capacity = if max_parents == 0 {
-        0
-    } else {
-        let buckets = max_parents
-            .checked_mul(8)
-            .ok_or(RelayMailboxConfigError::ByteLimit)?
-            .div_ceil(7)
-            .max(4)
-            .checked_next_power_of_two()
-            .ok_or(RelayMailboxConfigError::ByteLimit)?;
-        buckets.saturating_sub(buckets / 8)
-    };
+    let capacity = crate::util::hash_set_max_capacity(max_parents)
+        .ok_or(RelayMailboxConfigError::ByteLimit)?;
     capacity
         .checked_mul(
             size_of::<Byte32>()

@@ -989,8 +989,12 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
         let last = pool.accept_fee(output_tx(5126), 250, Status::Pending);
         assert_eq!(start(), Some(hash_key(&next_tx)));
         let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
-        let changes = [(id.unpack(), Status::Proposed, Status::Pending)];
-        pool.commit_reorg(|tx| tx.apply_lifecycle(after, incremental.then_some(&changes[..]), &[]))
+        let changes = super::super::state::LifecycleProposals::Raw(vec![(
+            id.unpack(),
+            Status::Proposed,
+            Status::Pending,
+        )]);
+        pool.commit_reorg(|tx| tx.apply_lifecycle(after, incremental.then_some(&changes), &[]))
             .unwrap();
         assert_eq!(start(), None);
         let fresh = pool.accept_fee(output_tx(5127), 120, Status::Pending);
@@ -1027,8 +1031,9 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
             ids(Status::Gap),
             ids(Status::Proposed),
         );
-        let changes = [(id.unpack(), before, after)];
-        s.commit_reorg(|tx| tx.apply_lifecycle(next, incremental.then_some(&changes[..]), &[]))
+        let changes =
+            super::super::state::LifecycleProposals::Raw(vec![(id.unpack(), before, after)]);
+        s.commit_reorg(|tx| tx.apply_lifecycle(next, incremental.then_some(&changes), &[]))
             .unwrap();
         let order = match after {
             Status::Pending => [&hash, &pending, &gap],
@@ -1493,12 +1498,12 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                     band(after, Status::Proposed),
                 );
                 s.commit_with(|tx| {
-                    let changes: Option<Vec<_>> = tx
+                    let changes = tx
                         .state()
                         .snapshot
                         .proposals()
                         .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
-                        .map(Iterator::collect);
+                        .map(|iter| super::super::state::LifecycleProposals::Raw(iter.collect()));
                     tx.commit_edits(
                         vec![
                             OwnerEdit::remove(Arc::clone(&old)),
@@ -1508,7 +1513,7 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                         Vec::new(),
                         Class::Trusted,
                     )?;
-                    tx.apply_lifecycle(Arc::clone(&next), changes.as_deref(), &[])
+                    tx.apply_lifecycle(Arc::clone(&next), changes.as_ref(), &[])
                 })
                 .unwrap();
                 assert!(
@@ -1856,5 +1861,112 @@ fn parallel_filter_map_and_reorg_worker_panic_propagate_atomically() {
         BlockBuilder::default().transaction(tx(43_001)).build(),
         expected,
         false,
+    );
+}
+
+#[test]
+fn ancestor_closed_parent_confirmation_and_large_proposal_jump_emit_exact_callbacks_and_counts() {
+    use crate::callback::CallbackEvent;
+
+    // 1. Parent confirmation (`p -> c -> g`) with warm `unproposed_ranks`:
+    //    `p` confirms in the attached block while `c` and `g` promote to
+    //    `Proposed`. The ancestor-closed fast path must compute post-edit
+    //    ancestor totals via `SurvivingGraph` (excluding confirmed `p`, never
+    //    reading stale `unproposed_ranks`) while reusing live descendants.
+    let s = store();
+    let cfg = config();
+    let p_tx = output_tx(51_001);
+    let p = accept_unforced(&s, p_tx.clone(), 100, 10);
+    let c_tx = spend(51_002, &[OutPoint::new(p.clone(), 0)], &[]);
+    let c = accept_unforced(&s, c_tx.clone(), 200, 20);
+    let g_tx = spend(51_003, &[OutPoint::new(c.clone(), 0)], &[]);
+    let g = accept_unforced(&s, g_tx.clone(), 300, 30);
+
+    // Warm `unproposed_ranks` so pre-edit ancestor sums (including `p`) exist.
+    let _ = s
+        .rebuild_detail_permitted(&g, cfg.max_ancestors_count)
+        .unwrap();
+    assert!(s.state_read().unproposed_ranks.is_some());
+
+    let att = BlockBuilder::default()
+        .transaction(tx(51_000))
+        .transaction(p_tx)
+        .build();
+    let proposed = HashSet::from([c_tx.proposal_short_id(), g_tx.proposal_short_id()]);
+    let next = snapshot(&s.snapshot().1, &att, HashSet::new(), proposed);
+    let args = ChainReorgArgs::for_test(VecDeque::new(), [att].into(), next);
+    let batch = commit_reconcile(&s, &args, &cfg).unwrap().unwrap();
+
+    let mut callbacks = std::collections::BTreeMap::new();
+    for effect in batch.effects() {
+        if let Some(CallbackEvent::Proposed(entry)) = effect.callback() {
+            callbacks.insert(
+                entry.transaction.hash(),
+                (
+                    entry.ancestors_count,
+                    entry.ancestors_fee.as_u64(),
+                    entry.descendants_count,
+                    entry.descendants_fee.as_u64(),
+                ),
+            );
+        }
+    }
+    assert_eq!(callbacks.get(&c), Some(&(1, 200, 2, 500)));
+    assert_eq!(callbacks.get(&g), Some(&(2, 500, 1, 300)));
+    assert_eq!(
+        (s.capture_summary().proposed, s.capture_summary().gap),
+        (2, 0)
+    );
+    super::super::tests::oracle::assert_store_invariants(
+        &s,
+        cfg.max_ancestors_count,
+        "ancestor-closed parent confirmation",
+    );
+
+    // 2. Large proposal jump (`status_changes_raw` returns `None`, exercising
+    //    `LifecycleProposals::Owners` without scanning all owners under write lock):
+    //    one tx moves Pending -> Gap, one moves Pending -> Proposed.
+    let s = store();
+    let a_tx = output_tx(51_101);
+    let b_tx = output_tx(51_102);
+    let a = accept_unforced(&s, a_tx.clone(), 100, 10);
+    let b = accept_unforced(&s, b_tx.clone(), 200, 20);
+    let mut gap_set = HashSet::from([a_tx.proposal_short_id()]);
+    let mut prop_set = HashSet::from([b_tx.proposal_short_id()]);
+    // Populate > accepted.items unrelated proposal IDs so `status_changes_raw`
+    // exceeds its delta budget and selects `LifecycleProposals::Owners`.
+    for i in 0..16u32 {
+        gap_set.insert(tx(51_200 + i).proposal_short_id());
+        prop_set.insert(tx(51_300 + i).proposal_short_id());
+    }
+    let att = BlockBuilder::default().transaction(tx(51_100)).build();
+    let next = snapshot(&s.snapshot().1, &att, gap_set, prop_set);
+    assert!(
+        s.state_read()
+            .snapshot
+            .proposals()
+            .status_changes_raw(next.proposals(), s.state_read().usage.accepted.items)
+            .is_none()
+    );
+    let args = ChainReorgArgs::for_test(VecDeque::new(), [att].into(), next);
+    let batch = commit_reconcile(&s, &args, &cfg).unwrap().unwrap();
+    let promoted: Vec<_> = batch
+        .effects()
+        .iter()
+        .filter_map(|e| match e.callback() {
+            Some(CallbackEvent::Proposed(entry)) => Some(entry.transaction.hash()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(promoted, vec![b.clone()]);
+    assert_eq!(
+        (s.capture_summary().proposed, s.capture_summary().gap),
+        (1, 1)
+    );
+    assert!(s.owner_of(&a).is_some() && s.owner_of(&b).is_some());
+    super::super::tests::oracle::assert_store_invariants(
+        &s,
+        cfg.max_ancestors_count,
+        "large proposal jump Owners delta",
     );
 }

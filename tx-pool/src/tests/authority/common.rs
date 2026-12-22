@@ -334,13 +334,13 @@ pub(in crate::authority) fn install_snapshot(
     attached_blocks: Vec<Arc<ckb_types::core::BlockView>>,
 ) -> Result<Option<Arc<Batch>>, Error> {
     let (_, batch) = store.commit_with(|tx| {
-        let proposals: Option<Vec<_>> = tx
+        let proposals = tx
             .state()
             .snapshot
             .proposals()
             .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
-            .map(Iterator::collect);
-        tx.apply_lifecycle(next, proposals.as_deref(), &attached_blocks)
+            .map(|iter| super::super::state::LifecycleProposals::Raw(iter.collect()));
+        tx.apply_lifecycle(next, proposals.as_ref(), &attached_blocks)
     })?;
     Ok(batch)
 }

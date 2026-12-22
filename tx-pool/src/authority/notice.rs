@@ -264,14 +264,7 @@ impl Outbox {
                 .checked_add(limits.max_block_bytes)?
                 .checked_add(all_effects.checked_mul(effect::PER_EFFECT_BUDGET_BYTES)?)?
                 .max(MIN_BATCH_BUDGET_BYTES);
-            // `HashSet<Byte32>` rounds capacity up to a power-of-two table load bound
-            // (at most `2 * len + 3` including small tables), so size the parent-hint
-            // budget for the worst-case `parents.capacity()`.
-            let parents = limits
-                .per_job
-                .edges
-                .checked_mul(2)?
-                .checked_add(3)?
+            let parents = crate::util::hash_set_max_capacity(limits.per_job.edges)?
                 .checked_mul(effect::UNKNOWN_PARENT_OVERHEAD)?
                 .checked_add(effect::PER_EFFECT_BUDGET_BYTES)?;
             let remote_bytes = limits
@@ -519,7 +512,7 @@ impl Outbox {
             .front()
             .filter(|batch| batch.ready.load(Ordering::SeqCst))
         else {
-            return (None, !nonblocking_only && !can_continue && state.closed);
+            return (None, false);
         };
         if !can_continue {
             return (None, true);

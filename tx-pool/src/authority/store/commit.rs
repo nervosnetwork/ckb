@@ -4,16 +4,13 @@
 use super::{BUDGET_COOLDOWN_TTL, Store};
 use crate::authority::{
     budget::Limits,
-    model::{Entry, Error, OutPointKey, Source, Status},
+    model::{Entry, Error, OutPointKey, Source},
     notice::{Batch, Class, Effect},
-    state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
+    state::{AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit},
 };
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
-use ckb_types::{
-    core::{BlockView, TransactionView},
-    packed::ProposalShortId,
-};
+use ckb_types::core::{BlockView, TransactionView};
 use ckb_util::parking_lot::{Condvar, Mutex};
 use std::{
     sync::{
@@ -199,7 +196,7 @@ impl Commit<'_> {
     pub(in crate::authority) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
-        proposals: Option<&[([u8; ProposalShortId::TOTAL_SIZE], Status, Status)]>,
+        proposals: Option<&LifecycleProposals>,
         attached_blocks: &[Arc<BlockView>],
     ) -> Result<(), Error> {
         self.state

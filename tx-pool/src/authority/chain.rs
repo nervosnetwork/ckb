@@ -14,7 +14,7 @@ use super::{
     membership,
     model::{Entry, Error, OutPointKey, Phase, Source, Status, hash_key},
     notice::{Batch, Class, Effect},
-    state::{AuthorityState, OwnerEdit},
+    state::{AuthorityState, LifecycleProposals, OwnerEdit},
     store::Store,
 };
 use crate::{
@@ -30,7 +30,7 @@ use ckb_types::{
     packed::OutPoint,
 };
 use ckb_verification::cache::ScriptVerificationRules;
-use proposals::{RawProposalChange, append_proposal_callbacks, proposal_status_changes};
+use proposals::prepare_proposal_updates;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -336,6 +336,15 @@ fn propagate_accepted_descendants<T>(
     }
 }
 
+fn preaccepted_needs_reconcile(
+    entry: &Entry,
+    previous: &Snapshot,
+    next_snapshot: &Snapshot,
+) -> bool {
+    matches!(entry.phase, Phase::Verify(_))
+        || current_source(entry, previous, next_snapshot) != Some(entry.source)
+}
+
 fn reconcile_existing_owner(
     hash: [u8; 32],
     entry: Arc<Entry>,
@@ -344,9 +353,6 @@ fn reconcile_existing_owner(
     previous: &Snapshot,
     next_snapshot: &Snapshot,
 ) -> Result<Option<OwnerEdit>, Error> {
-    if attached.contains(&hash) {
-        return Ok(Some(OwnerEdit::remove(entry)));
-    }
     if let Some(value) = entry.accepted() {
         if !recovery.contains(&hash) {
             if value.parents.iter().any(|parent| attached.contains(parent)) {
@@ -386,7 +392,7 @@ struct ReconcilePlan {
     edits: Vec<OwnerEdit>,
     wake_keys: Vec<OutPointKey>,
     effects: Vec<Effect>,
-    proposals: Option<Vec<RawProposalChange>>,
+    proposals: LifecycleProposals,
 }
 
 impl ReconcilePlan {
@@ -568,6 +574,7 @@ fn collect_touched_owners(
     attached: &FastHashSet<[u8; 32]>,
     impacts: &ReorgImpacts,
     detached_entries: &BTreeMap<[u8; 32], Arc<Entry>>,
+    next_snapshot: &Snapshot,
 ) -> BTreeSet<[u8; 32]> {
     let mut touched = BTreeSet::new();
     for hash in attached {
@@ -580,7 +587,13 @@ fn collect_touched_owners(
     }
     touched.extend(impacts.conflicts.keys().copied());
     touched.extend(impacts.recovery.iter().copied());
-    touched.extend(state.preaccepted_owners.iter().copied());
+    for &hash in &state.preaccepted_owners {
+        if let Some(entry) = state.owner(&hash)
+            && preaccepted_needs_reconcile(entry, &state.snapshot, next_snapshot)
+        {
+            touched.insert(hash);
+        }
+    }
     touched.extend(
         detached_entries
             .keys()
@@ -611,49 +624,46 @@ fn reconcile_touched_owners(
             if let Some(peer) = entry.preaccepted_peer() {
                 effects.push(Effect::relay_ok(Some(peer), hash));
             }
+            edits.push(OwnerEdit::remove(entry));
         } else if let Some(point) = impacts.conflicts.get(&hash) {
-            let callback = entry
-                .accepted()
-                .is_some()
-                .then(|| {
-                    let totals = state.live_total_with_scratch(
-                        &hash,
-                        &entry,
-                        ctx.config.max_ancestors_count,
-                        &mut anc_seen,
-                        &mut anc_stack,
-                    )?;
-                    membership::entry_snapshot(&entry, totals)
-                })
-                .transpose()?;
-            effects.push(Effect::removed(
-                &entry,
-                Reject::Resolve(OutPointError::Dead(point.clone())),
-                callback,
-            )?);
-        }
-        let edit = if impacts.conflicts.contains_key(&hash) {
-            Some(OwnerEdit::remove(entry))
-        } else if let Some(detached) = detached {
-            OwnerEdit::from_pair(Some(entry), Some(detached))?
+            let reject = Reject::Resolve(OutPointError::Dead(point.clone()));
+            let effect = if entry.accepted().is_some() {
+                let totals = state.live_total_with_scratch(
+                    &hash,
+                    &entry,
+                    ctx.config.max_ancestors_count,
+                    &mut anc_seen,
+                    &mut anc_stack,
+                )?;
+                Effect::removed_accepted(
+                    &entry,
+                    reject,
+                    membership::entry_snapshot(&entry, totals)?,
+                )?
+            } else {
+                Effect::removed_preaccepted(&entry, reject)?
+            };
+            effects.push(effect);
+            edits.push(OwnerEdit::remove(entry));
         } else {
-            reconcile_existing_owner(
-                hash,
-                entry,
-                &ctx.facts.attached,
-                &impacts.recovery,
-                &state.snapshot,
-                ctx.snapshot,
-            )?
-        };
-        if let Some(edit) = edit {
-            if !ctx.facts.attached.contains(&hash)
-                && !impacts.conflicts.contains_key(&hash)
-                && edit.retires_accepted()
-            {
-                demoted_accepted.push(hash);
+            let edit = if let Some(detached) = detached {
+                OwnerEdit::from_pair(Some(entry), Some(detached))?
+            } else {
+                reconcile_existing_owner(
+                    hash,
+                    entry,
+                    &ctx.facts.attached,
+                    &impacts.recovery,
+                    &state.snapshot,
+                    ctx.snapshot,
+                )?
+            };
+            if let Some(edit) = edit {
+                if edit.retires_accepted() {
+                    demoted_accepted.push(hash);
+                }
+                edits.push(edit);
             }
-            edits.push(edit);
         }
     }
     if demoted_accepted.len() > MAX_POOL_MUTATION_CANDIDATES {
@@ -676,7 +686,6 @@ fn plan_reconcile(
     detached_arrivals: &mut FastHashMap<[u8; 32], u64>,
 ) -> Result<ReconcilePlan, Error> {
     state.next_view()?;
-    let proposals = proposal_status_changes(state, ctx.snapshot);
     let rules_changed = script_rules(&state.snapshot) != *ctx.next_rules;
     let can_tolerate_disjoint_leaves =
         ctx.detached_blocks.is_empty() && !rules_changed && state.preaccepted_owners.is_empty();
@@ -684,14 +693,19 @@ fn plan_reconcile(
     let impacts = collect_conflicts_and_recovery(state, ctx.facts, rules_changed)?;
     let detached_entries =
         build_detached_entries(state, store, &ctx.facts.detached, detached_arrivals)?;
-    let touched = collect_touched_owners(state, &ctx.facts.attached, &impacts, &detached_entries);
+    let touched = collect_touched_owners(
+        state,
+        &ctx.facts.attached,
+        &impacts,
+        &detached_entries,
+        ctx.snapshot,
+    );
     let (edits, mut effects) =
         reconcile_touched_owners(state, ctx, touched, &impacts, detached_entries)?;
 
-    append_proposal_callbacks(
+    let proposals = prepare_proposal_updates(
         state,
         &edits,
-        proposals.as_deref(),
         ctx.snapshot,
         ctx.config.max_ancestors_count,
         &mut effects,
@@ -758,11 +772,7 @@ pub(super) fn commit_reconcile(
         |tx, plan| {
             plan.validate(tx.state(), &facts, snapshot)?;
             tx.commit_edits(plan.edits, plan.wake_keys, plan.effects, Class::Critical)?;
-            tx.apply_lifecycle(
-                Arc::clone(snapshot),
-                plan.proposals.as_deref(),
-                &attached_views,
-            )?;
+            tx.apply_lifecycle(Arc::clone(snapshot), Some(&plan.proposals), &attached_views)?;
             Ok(())
         },
     )?;
