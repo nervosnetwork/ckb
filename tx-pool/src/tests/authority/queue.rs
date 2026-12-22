@@ -430,3 +430,57 @@ fn peer_pacing_prefers_unpaced_peers_while_remaining_work_conserving() {
     drop(permit);
     assert_eq!(queues.queued_len(), 0);
 }
+
+#[test]
+fn concurrent_insert_pop_transition_and_remove_preserve_queue_len() {
+    let store = store();
+    let queues = Arc::new(Queues::new(VerifyOrdering::ArrivalTime, 100));
+    let entries: Vec<_> = (0..64u32)
+        .map(|i| entry(&store, tx(9500 + i), Source::Local))
+        .collect();
+    std::thread::scope(|scope| {
+        let q_prod = Arc::clone(&queues);
+        let prod_entries = &entries;
+        let producer = scope.spawn(move || {
+            for round in 0..40usize {
+                for entry in prod_entries {
+                    q_prod.insert(entry);
+                    if round % 3 == 0 {
+                        let replaced = entry.with_phase(entry.phase.clone());
+                        q_prod.transition(Some(entry), Some(&replaced));
+                        q_prod.remove(&replaced);
+                    }
+                }
+            }
+        });
+        let consumers: Vec<_> = (0..2)
+            .map(|_| {
+                let q = Arc::clone(&queues);
+                let budget = Arc::clone(&store.budget);
+                scope.spawn(move || {
+                    for _ in 0..4_000 {
+                        let len = q.queued_len();
+                        assert!(
+                            len <= 128,
+                            "queue length underflowed/wrapped under concurrent pop: {len}"
+                        );
+                        if let Ok(Some((_, permit))) =
+                            q.pop(WorkStage::Resolve, WorkSelection::Any, &budget)
+                        {
+                            drop(permit);
+                        }
+                    }
+                })
+            })
+            .collect();
+        producer.join().unwrap();
+        for c in consumers {
+            c.join().unwrap();
+        }
+    });
+    let actual = queues.queued_owners()[0].len() + queues.queued_owners()[1].len();
+    assert_eq!(queues.queued_len(), actual);
+    let retired = queues.take();
+    assert_eq!(retired.queued_len(), actual);
+    assert_eq!(queues.queued_len(), 0);
+}

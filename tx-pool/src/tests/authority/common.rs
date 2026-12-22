@@ -757,6 +757,7 @@ pub(in crate::authority) fn queued(
         view: store.snapshot().0,
         premises: Premises::default(),
         pool_cells: BTreeSet::new(),
+        _live_guard: None,
     })))
 }
 
@@ -1048,11 +1049,6 @@ impl<T> Drop for Gate<T> {
 pub(crate) struct CallbackGate(Gate<()>);
 
 impl CallbackGate {
-    pub(crate) fn pending() -> (Self, crate::callback::PendingCallback) {
-        let (gate, arrive) = Gate::pair();
-        (Self(gate), Box::new(move |_| arrive(())))
-    }
-
     pub(in crate::authority) fn on_pending(callbacks: &mut Callbacks) -> Self {
         Self::on_pending_when(callbacks, |_| true)
     }

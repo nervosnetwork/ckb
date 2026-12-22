@@ -662,6 +662,73 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
                 &cold,
                 &format!("{scenario} step {step} limits={limits:?}"),
             );
+            if scenario == "rbs_and_cycles" && step == 0 {
+                // Independently verify real mutual Proposed RBS pairs exist,
+                // cycle breaking drops members, and the final packed order
+                // obeys every causal and read-before-spend constraint.
+                let proposed: Vec<_> = captured
+                    .owners
+                    .iter()
+                    .filter(|e| {
+                        e.accepted().is_some_and(|a| {
+                            a.status(&e.transaction, &captured.snapshot) == Status::Proposed
+                        })
+                    })
+                    .collect();
+                let mut spender_of = std::collections::BTreeMap::new();
+                for e in &proposed {
+                    for pt in e.transaction.input_pts_iter() {
+                        spender_of.insert(pt, e.hash());
+                    }
+                }
+                let mut rbs_edges = std::collections::BTreeSet::new();
+                for e in &proposed {
+                    for dep in e.transaction.cell_deps_iter() {
+                        if let Some(spender) = spender_of.get(&dep.out_point())
+                            && *spender != e.hash()
+                        {
+                            rbs_edges.insert((e.hash(), spender.clone()));
+                        }
+                    }
+                }
+                let mutual_pairs = rbs_edges
+                    .iter()
+                    .filter(|(a, b)| a < b && rbs_edges.contains(&(b.clone(), a.clone())))
+                    .count();
+                assert!(
+                    mutual_pairs >= 4,
+                    "rbs_and_cycles must construct real mutual Proposed RBS cycles, got {mutual_pairs}"
+                );
+                assert!(
+                    warm.len() < proposed.len(),
+                    "cycle breaking must drop at least one Proposed cycle member"
+                );
+                let pos: std::collections::BTreeMap<_, _> = warm
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| (e.hash(), idx))
+                    .collect();
+                for (idx, e) in warm.iter().enumerate() {
+                    for pt in e.transaction.input_pts_iter() {
+                        if let Some(&parent_pos) = pos.get(&pt.tx_hash()) {
+                            assert!(parent_pos < idx, "causal input parent must precede child");
+                        }
+                    }
+                    for dep in e.transaction.cell_deps_iter() {
+                        if let Some(&parent_pos) = pos.get(&dep.out_point().tx_hash()) {
+                            assert!(parent_pos < idx, "causal dep parent must precede child");
+                        }
+                        if let Some(spender) = spender_of.get(&dep.out_point())
+                            && let Some(&spender_pos) = pos.get(spender)
+                        {
+                            assert!(
+                                idx < spender_pos,
+                                "read-before-spend reader must precede spender"
+                            );
+                        }
+                    }
+                }
+            }
             if step == 0 && used_bytes > 0 && used_cycles > 0 {
                 assert!(
                     cache

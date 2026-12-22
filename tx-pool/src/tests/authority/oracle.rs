@@ -101,25 +101,74 @@ pub(in crate::authority) fn dag_entries(
 }
 
 /// Independent brute-force ancestor/descendant neighborhood totals oracle over
-/// arbitrary accepted owners without calling any production graph algorithm.
+/// arbitrary accepted owners without calling production parent/aggregate logic.
+///
+/// Reconstructs pool parent edges directly from each transaction's inputs and
+/// cell deps (plus resolved dep-group members) intersected with the accepted
+/// member set, verifies stored `accepted.parents` agrees, and sums `(count,
+/// bytes, cycles, fee)` with plain Rust checked arithmetic.
 pub(in crate::authority) fn reference_totals_iter<'a>(
     entries: impl IntoIterator<Item = &'a Arc<Entry>>,
     max_ancestors: usize,
 ) -> FastHashMap<[u8; 32], NeighborhoodTotals> {
-    let members: BTreeMap<[u8; 32], &'a Accepted> = entries
+    let members: BTreeMap<[u8; 32], (&'a Entry, &'a Accepted)> = entries
         .into_iter()
-        .map(|entry| (entry.hash_bytes(), entry.accepted().unwrap()))
+        .map(|entry| {
+            (
+                entry.hash_bytes(),
+                (entry.as_ref(), entry.accepted().unwrap()),
+            )
+        })
         .collect();
+    let mut parents: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut children: BTreeMap<[u8; 32], Vec<[u8; 32]>> = BTreeMap::new();
-    for (&hash, accepted) in &members {
-        for &parent in &accepted.parents {
+    for (&hash, &(entry, accepted)) in &members {
+        let mut derived = BTreeSet::new();
+        for pt in entry.transaction.input_pts_iter() {
+            let mut tx_hash = [0u8; 32];
+            tx_hash.copy_from_slice(pt.tx_hash().as_slice());
+            if tx_hash != hash && members.contains_key(&tx_hash) {
+                derived.insert(tx_hash);
+            }
+        }
+        for dep in entry.transaction.cell_deps_iter() {
+            let mut tx_hash = [0u8; 32];
+            tx_hash.copy_from_slice(dep.out_point().tx_hash().as_slice());
+            if tx_hash != hash && members.contains_key(&tx_hash) {
+                derived.insert(tx_hash);
+            }
+        }
+        for key in accepted.dep_keys() {
+            let tx_hash = *key.tx_hash();
+            if tx_hash != hash && members.contains_key(&tx_hash) {
+                derived.insert(tx_hash);
+            }
+        }
+        let stored: BTreeSet<[u8; 32]> = accepted.parents.iter().copied().collect();
+        assert_eq!(
+            stored, derived,
+            "stored accepted.parents diverged from raw transaction dependencies"
+        );
+        for &parent in &derived {
             children.entry(parent).or_default().push(hash);
         }
+        parents.insert(hash, derived);
     }
-    let sum = |set: &BTreeSet<[u8; 32]>| {
-        set.iter().fold(Aggregate::default(), |acc, hash| {
-            acc.checked_add(Aggregate::one(members[hash])).unwrap()
-        })
+    let sum = |set: &BTreeSet<[u8; 32]>| -> Aggregate {
+        let (mut count, mut bytes, mut cycles, mut fee) = (0usize, 0usize, 0u64, 0u128);
+        for hash in set {
+            let (_, acc) = members[hash];
+            count = count.checked_add(1).unwrap();
+            bytes = bytes.checked_add(acc.size).unwrap();
+            cycles = cycles.checked_add(acc.scripts.cycles()).unwrap();
+            fee = fee.checked_add(u128::from(acc.fee.as_u64())).unwrap();
+        }
+        Aggregate {
+            count,
+            bytes,
+            cycles,
+            fee,
+        }
     };
     members
         .keys()
@@ -128,7 +177,7 @@ pub(in crate::authority) fn reference_totals_iter<'a>(
             while let Some(cur) = stack.pop() {
                 if anc.insert(cur) {
                     assert!(anc.len() <= max_ancestors);
-                    stack.extend(members[&cur].parents.iter().copied());
+                    stack.extend(parents[&cur].iter().copied());
                 }
             }
             let (mut desc, mut stack) = (BTreeSet::new(), vec![hash]);

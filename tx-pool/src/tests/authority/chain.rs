@@ -459,6 +459,7 @@ fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
             view: s.snapshot().0,
             premises: Premises::default(),
             pool_cells: BTreeSet::new(),
+            _live_guard: None,
         })));
         let keys = op_keys([expanded.clone()]);
         let waiting = make(5019).with_phase(Phase::Waiting(keys.clone()));

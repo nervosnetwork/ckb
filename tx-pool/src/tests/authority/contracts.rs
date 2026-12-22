@@ -340,6 +340,7 @@ fn phase_edge_charges_match_owner_dependencies() {
                 view: store.snapshot().0,
                 premises: Premises::default(),
                 pool_cells: BTreeSet::new(),
+                _live_guard: None,
             })),
             4,
         ),
@@ -600,4 +601,50 @@ fn preflight_edits_faults_on_before_mismatch_and_duplicate_hash() {
     });
     assert!(matches!(result, Err(Error::Fault("duplicate edit hash"))));
     assert!(s.is_faulted() && s.owner_of(&other.hash()).is_none());
+}
+
+#[test]
+fn store_fault_priority_and_commit_fault_under_lock() {
+    use super::super::notice::{Class, Effect};
+    use std::task::{Context, Waker};
+
+    // 1. Fault always takes precedence over stop across both check_open_with
+    //    and should_continue, including when allow_stopped = true.
+    let s = store();
+    s.stop();
+    assert!(matches!(s.check_open(false), Err(Error::Closed)));
+    assert!(s.check_open(true).is_ok());
+    assert!(!s.should_continue("ctx").unwrap());
+    s.fault();
+    assert!(matches!(s.check_open(false), Err(Error::Fault(_))));
+    assert!(matches!(s.check_open(true), Err(Error::Fault(_))));
+    assert!(matches!(s.should_continue("ctx"), Err(Error::Fault("ctx"))));
+
+    // 2. When a commit reserves an outbox batch and then faults inside the
+    //    write lock, `faulted` is published before releasing `state.write()`,
+    //    blocking readers from seeing partial state and waking outbox waiters.
+    let s = store();
+    let mut failed = std::pin::pin!(s.outbox.failed.notified());
+    assert!(
+        failed
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    let result: Result<((), _), Error> = s.commit_with(|tx| {
+        tx.commit_effects(vec![Effect::reset()], Class::Critical)?;
+        Err(Error::Fault("injected post-reserve fault"))
+    });
+    assert!(matches!(
+        result,
+        Err(Error::Fault("injected post-reserve fault"))
+    ));
+    assert!(s.is_faulted());
+    assert!(matches!(s.open_state_read(), Err(Error::Fault(_))));
+    assert!(
+        failed
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    );
 }

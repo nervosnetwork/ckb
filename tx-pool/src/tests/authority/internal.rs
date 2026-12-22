@@ -74,6 +74,8 @@ pub(in crate::authority) fn verified_fixture(
             view,
             premises,
             pool_cells,
+            #[cfg(test)]
+            _live_guard: None,
         }),
         scripts: VerifiedScripts::Fixture(entry.cycles),
         timestamp: entry.timestamp,
@@ -276,5 +278,27 @@ impl super::Pool {
         &self,
     ) -> Arc<tokio::sync::RwLock<ckb_verification::cache::TxVerificationCache>> {
         Arc::clone(&self.cache)
+    }
+
+    pub(crate) fn exhaust_trusted_outbox_for_test(&self) -> impl Drop + use<> {
+        self.store
+            .outbox
+            .exhaust_quota_for_test(super::super::notice::Class::Trusted)
+    }
+
+    pub(crate) fn accepted_arrival_for_test(&self, hash: &Byte32) -> Option<u64> {
+        self.store
+            .state_read()
+            .owner(&model::hash_key(hash))
+            .filter(|entry| entry.accepted().is_some())
+            .map(|entry| entry.arrival)
+    }
+
+    pub(crate) fn arrival_counter_for_test(&self) -> u64 {
+        self.store.arrival_counter_for_test()
+    }
+
+    pub(crate) fn live_resolved_for_test(&self) -> usize {
+        self.store.live_resolved_for_test()
     }
 }

@@ -417,13 +417,26 @@ impl Pool {
     /// thread without `GlobalRt` task spawns or `block_in_place`. Falls back
     /// cleanly to budgeted async execution if verification is paused, the proof
     /// cache is write-locked, the outbox is full, or views churn repeatedly.
-    pub(crate) fn try_execute_local_fast(&self, tx: &BoundedTransaction) -> LocalFastOutcome {
+    ///
+    /// Preserves the request's first allocated `arrival` across `RetryCapacity`
+    /// and `FallbackAsync` so fallback never perturbs equal-fee-rate ordering.
+    pub(crate) fn try_execute_local_fast(
+        &self,
+        tx: &BoundedTransaction,
+        arrival: &mut Option<u64>,
+    ) -> LocalFastOutcome {
         if let Err(error) = self.open() {
             return LocalFastOutcome::Done(Err(error));
         }
-        let arrival = match self.store.next_arrival() {
-            Ok(arrival) => arrival,
-            Err(error) => return LocalFastOutcome::Done(Err(error)),
+        let arrival = match *arrival {
+            Some(existing) => existing,
+            None => match self.store.next_arrival() {
+                Ok(assigned) => {
+                    *arrival = Some(assigned);
+                    assigned
+                }
+                Err(error) => return LocalFastOutcome::Done(Err(error)),
+            },
         };
         for _ in 0..=LOCAL_FAST_STALE_RETRIES {
             if let Some(outcome) = self.try_execute_local_fast_once(tx.as_transaction(), arrival) {
@@ -467,8 +480,21 @@ impl Pool {
         &self,
         transaction: BoundedTransaction,
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
+        self.submit_local_with_arrival(transaction, None).await
+    }
+
+    /// Reply after verification, admission and publication complete, preserving
+    /// a pre-assigned `arrival` when falling back from the synchronous fast path.
+    pub(crate) async fn submit_local_with_arrival(
+        &self,
+        transaction: BoundedTransaction,
+        arrival: Option<u64>,
+    ) -> Result<Result<EntryCompleted, Reject>, Error> {
         let transaction = transaction.into_transaction();
-        let arrival = self.store.next_arrival()?;
+        let arrival = match arrival {
+            Some(existing) => existing,
+            None => self.store.next_arrival()?,
+        };
         self.run_local_direct(false, || self.attempt_local(&transaction, arrival, false))
             .await
     }

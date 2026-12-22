@@ -190,6 +190,8 @@ pub(in crate::authority) fn resolve_prefetched(
                 view: obs.view,
                 premises: observed.premises,
                 pool_cells: observed.pool,
+                #[cfg(test)]
+                _live_guard: Some(store.track_live_resolved()),
             });
             Ok(Resolution::Ready(resolved))
         }

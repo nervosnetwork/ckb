@@ -363,6 +363,35 @@ impl Premises {
     }
 }
 
+/// Test-only RAII counter tracking live off-lock [`Resolved`] allocations for
+/// one [`super::store::Store`] generation so fallback tests can prove heavy
+/// payloads never queue unbudgeted across wait boundaries.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct LiveResolvedGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl LiveResolvedGuard {
+    pub(super) fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(test)]
+impl Clone for LiveResolvedGuard {
+    fn clone(&self) -> Self {
+        Self::new(&self.0)
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveResolvedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Resolution retains compact cell content and weak producer observations.
 /// The snapshot is held only by bounded active work, never by queued entries.
 #[derive(Clone, Debug)]
@@ -372,6 +401,8 @@ pub(super) struct Resolved {
     pub(super) view: u64,
     pub(super) premises: Premises,
     pub(super) pool_cells: BTreeSet<OutPointKey>,
+    #[cfg(test)]
+    pub(super) _live_guard: Option<LiveResolvedGuard>,
 }
 
 /// Retain the canonical script proof for the lifetime of an accepted owner.

@@ -88,6 +88,29 @@ impl Outbox {
         }
     }
 
+    pub(in crate::authority) fn exhaust_quota_for_test(
+        self: &Arc<Self>,
+        class: Class,
+    ) -> impl Drop + use<> {
+        let mut state = self.state.lock();
+        let remaining_items = state
+            .budget
+            .charged_by(class)
+            .map(|quota| quota.limit.items.saturating_sub(quota.used.items))
+            .min()
+            .unwrap_or(0);
+        let charge = Charge {
+            items: remaining_items,
+            bytes: 0,
+        };
+        state.reserve_quota(charge, class).unwrap();
+        OutboxQuotaHold {
+            outbox: Arc::clone(self),
+            class,
+            charge,
+        }
+    }
+
     fn publish_ready(&self, endpoints: &mut Endpoints) -> Result<bool, Error> {
         match self.drain_ready(endpoints, false)? {
             DrainOutcome::Idle { progress } | DrainOutcome::WakeBackground { progress } => {

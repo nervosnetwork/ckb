@@ -220,9 +220,9 @@ fn build_local_fast_task(
     direct: DirectContext,
     handle: Handle,
 ) -> LocalTask {
-    let mut pending = Some((tx, permit, reply_tx, direct, handle));
+    let mut pending = Some((tx, None::<u64>, permit, reply_tx, direct, handle));
     Box::new(move || {
-        let Some((tx, permit, reply_tx, direct, handle)) = pending.take() else {
+        let Some((tx, mut arrival, permit, reply_tx, direct, handle)) = pending.take() else {
             return LocalStep::Finished;
         };
         // A queued retry must not keep its own compute pool alive.
@@ -234,10 +234,11 @@ fn build_local_fast_task(
                 return LocalStep::Finished;
             }
         };
-        match std::panic::catch_unwind(AssertUnwindSafe(|| worker_pool.try_execute_local_fast(&tx)))
-        {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            worker_pool.try_execute_local_fast(&tx, &mut arrival)
+        })) {
             Ok(LocalFastOutcome::RetryCapacity) => {
-                pending = Some((tx, permit, reply_tx, direct, handle));
+                pending = Some((tx, arrival, permit, reply_tx, direct, handle));
                 LocalStep::RetryOnCapacity
             }
             Ok(LocalFastOutcome::Done(result)) => {
@@ -264,7 +265,7 @@ fn build_local_fast_task(
                         .guard()
                         .run_async(&worker_pool, async {
                             worker_pool
-                                .submit_local(tx)
+                                .submit_local_with_arrival(tx, arrival)
                                 .await
                                 .map(|result| result.map(|_| ()))
                         })

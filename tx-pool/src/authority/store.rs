@@ -171,6 +171,8 @@ pub(super) struct Store {
     pub(super) preview_observer: Mutex<Option<VerifyObserverHook>>,
     #[cfg(test)]
     pub(super) rank_rebuild_observer: Mutex<Option<RankRebuildObserverHook>>,
+    #[cfg(test)]
+    live_resolved: Arc<std::sync::atomic::AtomicUsize>,
     state: RwLock<AuthorityState>,
     reorg: ReorgGate,
     arrival: AtomicU64,
@@ -214,6 +216,8 @@ impl Store {
             preview_observer: Mutex::new(None),
             #[cfg(test)]
             rank_rebuild_observer: Mutex::new(None),
+            #[cfg(test)]
+            live_resolved: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             state: RwLock::new(AuthorityState::new(snapshot)),
             reorg: ReorgGate::default(),
             arrival: AtomicU64::new(0),
@@ -243,9 +247,12 @@ impl Store {
         allow_stopped: bool,
         fault_context: &'static str,
     ) -> Result<(), Error> {
+        // Sample `stopped` before `faulted` so `Pool::fault()` (`faulted = true`
+        // followed by `stopped = true`) can never be observed as a clean stop.
+        let stopped = self.is_stopped();
         if self.is_faulted() {
             Err(Error::Fault(fault_context))
-        } else if !allow_stopped && self.is_stopped() {
+        } else if !allow_stopped && stopped {
             Err(Error::Closed)
         } else {
             Ok(())
@@ -257,10 +264,11 @@ impl Store {
     }
 
     pub(super) fn should_continue(&self, fault_context: &'static str) -> Result<bool, Error> {
+        let stopped = self.is_stopped();
         if self.is_faulted() {
             Err(Error::Fault(fault_context))
         } else {
-            Ok(!self.is_stopped())
+            Ok(!stopped)
         }
     }
 
@@ -316,10 +324,16 @@ impl Store {
         }
     }
 
-    pub(super) fn fault(&self) {
+    /// Publish the terminal fault flag synchronously (safe to call while
+    /// holding `state.write()` before releasing the lock).
+    pub(super) fn mark_faulted(&self) {
         if !self.faulted.swap(true, Ordering::SeqCst) {
             crate::metrics::record_failure(crate::metrics::FailureBoundary::TypedFault);
         }
+    }
+
+    pub(super) fn fault(&self) {
+        self.mark_faulted();
         self.changed.notify_waiters();
         self.template_changed.notify_waiters();
         self.template_updated.notify_waiters();
@@ -328,6 +342,21 @@ impl Store {
         self.outbox.room.notify_waiters();
         self.outbox.notify_publisher();
         self.budget.active_changed.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(super) fn arrival_counter_for_test(&self) -> u64 {
+        self.arrival.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn track_live_resolved(&self) -> super::model::LiveResolvedGuard {
+        super::model::LiveResolvedGuard::new(&self.live_resolved)
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_resolved_for_test(&self) -> usize {
+        self.live_resolved.load(Ordering::SeqCst)
     }
 
     pub(super) fn is_faulted(&self) -> bool {

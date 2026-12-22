@@ -381,6 +381,11 @@ impl Store {
                 outcome: CommitOutcome::default(),
             };
             let committed = operation(&mut tx).map(|value| (value, tx.batch, tx.outcome));
+            if matches!(committed, Err(Error::Fault(_))) {
+                // Publish `faulted` before releasing `state.write()` so no
+                // concurrent reader or writer can observe partially mutated state.
+                self.mark_faulted();
+            }
             if mode == CommitMode::Reorg && committed.is_ok() {
                 // Clear cooldown inside `state.write()` so view transitions and
                 // same-view cooldown writes serialize atomically.
