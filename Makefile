@@ -78,7 +78,9 @@ test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
 	cargo test -p ckb-network --features turmoil-transport --lib peer_registry::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib services::outbound_peer::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib simulated_seed_repeats_address_selection -- --test-threads=1
-	cargo test -p ckb-sync --lib -- --test-threads=1 $(DST_SYNC) synchronizer::block_fetch_cmd_tests::simulated_fetch_breaks_ties_by_peer_index $(foreach t,$(DST_EXPLORE) $(DST_REPLAY) $(DST_TRACES) $(DST_SERVICE) $(DST_EXPERIMENT),--skip $(DST_SYNC)$(t))
+	cargo test -p ckb-sync --lib -- --test-threads=1 $(DST_SYNC) \
+		synchronizer::block_fetch_cmd_tests:: tests::types::inflight_noops_do_not_read_the_clock \
+		$(foreach t,$(DST_EXPLORE) $(DST_REPLAY) $(DST_TRACES) $(DST_SERVICE) $(DST_EXPERIMENT),--skip $(DST_SYNC)$(t))
 	cargo test -p ckb-sync --features simulation --test simulation_api
 	cargo test -p ckb-dst --test runner -- standalone_runner_rejects_invalid checkpoints_ runner_failure_requires_comparable_evidence
 
