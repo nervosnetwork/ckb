@@ -1,8 +1,9 @@
 //! Shared pure-math DAG generators, closure helpers, and invariant oracles used
 //! across authority graph, aggregate, eviction, ranking, and packing tests.
 use super::super::{
-    membership::{self, Aggregate, NeighborhoodTotals},
-    model::{Accepted, Entry, Phase, Source, Status, VerifiedScripts, hash_key},
+    eviction::EvictionKey,
+    membership::{Aggregate, NeighborhoodTotals},
+    model::{Accepted, Entry, Phase, Source, Status, VerifiedScripts},
     residency::AcceptedResolution,
     store::Store,
 };
@@ -98,54 +99,47 @@ pub(in crate::authority) fn dag_entries(
     owners
 }
 
-/// Independent brute-force ancestor/descendant neighborhood totals oracle.
-pub(in crate::authority) fn reference_totals(
-    members: &BTreeMap<Byte32, Arc<Entry>>,
+/// Independent brute-force ancestor/descendant neighborhood totals oracle over
+/// arbitrary accepted owners without calling any production graph algorithm.
+pub(in crate::authority) fn reference_totals_iter<'a>(
+    entries: impl IntoIterator<Item = &'a Arc<Entry>>,
     max_ancestors: usize,
 ) -> FastHashMap<[u8; 32], NeighborhoodTotals> {
-    let mut children: BTreeMap<Byte32, Vec<Byte32>> = BTreeMap::new();
-    for (hash, entry) in members {
-        for &parent in &entry.accepted().unwrap().parents {
-            children
-                .entry(Byte32::new(parent))
-                .or_default()
-                .push(hash.clone());
+    let members: BTreeMap<[u8; 32], &'a Accepted> = entries
+        .into_iter()
+        .map(|entry| (entry.hash_bytes(), entry.accepted().unwrap()))
+        .collect();
+    let mut children: BTreeMap<[u8; 32], Vec<[u8; 32]>> = BTreeMap::new();
+    for (&hash, accepted) in &members {
+        for &parent in &accepted.parents {
+            children.entry(parent).or_default().push(hash);
         }
     }
-    let sum = |set: &BTreeSet<Byte32>| {
+    let sum = |set: &BTreeSet<[u8; 32]>| {
         set.iter().fold(Aggregate::default(), |acc, hash| {
-            acc.checked_add(Aggregate::one(members[hash].accepted().unwrap()))
-                .unwrap()
+            acc.checked_add(Aggregate::one(members[hash])).unwrap()
         })
     };
     members
         .keys()
-        .map(|hash| {
-            let (mut anc, mut stack) = (BTreeSet::new(), vec![hash.clone()]);
+        .map(|&hash| {
+            let (mut anc, mut stack) = (BTreeSet::new(), vec![hash]);
             while let Some(cur) = stack.pop() {
-                if anc.insert(cur.clone()) {
+                if anc.insert(cur) {
                     assert!(anc.len() <= max_ancestors);
-                    stack.extend(
-                        members[&cur]
-                            .accepted()
-                            .unwrap()
-                            .parents
-                            .iter()
-                            .copied()
-                            .map(Byte32::new),
-                    );
+                    stack.extend(members[&cur].parents.iter().copied());
                 }
             }
-            let (mut desc, mut stack) = (BTreeSet::new(), vec![hash.clone()]);
+            let (mut desc, mut stack) = (BTreeSet::new(), vec![hash]);
             while let Some(cur) = stack.pop() {
-                if desc.insert(cur.clone())
+                if desc.insert(cur)
                     && let Some(kids) = children.get(&cur)
                 {
-                    stack.extend(kids.iter().cloned());
+                    stack.extend(kids.iter().copied());
                 }
             }
             (
-                hash_key(hash),
+                hash,
                 NeighborhoodTotals {
                     ancestors: sum(&anc),
                     descendants: sum(&desc),
@@ -155,7 +149,16 @@ pub(in crate::authority) fn reference_totals(
         .collect()
 }
 
-/// Verify every accepted owner's stored descendant aggregate agrees with full recomputation.
+/// Independent brute-force ancestor/descendant neighborhood totals oracle.
+pub(in crate::authority) fn reference_totals(
+    members: &BTreeMap<Byte32, Arc<Entry>>,
+    max_ancestors: usize,
+) -> FastHashMap<[u8; 32], NeighborhoodTotals> {
+    reference_totals_iter(members.values(), max_ancestors)
+}
+
+/// Verify every accepted owner's stored descendant aggregate agrees with the
+/// pure set-based independent oracle.
 pub(in crate::authority) fn assert_descendants_oracle(
     store: &Store,
     max_ancestors: usize,
@@ -167,7 +170,7 @@ pub(in crate::authority) fn assert_descendants_oracle(
         .values()
         .filter(|entry| entry.accepted().is_some())
         .collect();
-    let expected = membership::aggregates(accepted.iter().copied(), max_ancestors).unwrap();
+    let expected = reference_totals_iter(accepted.iter().copied(), max_ancestors);
     for entry in accepted {
         let hash = entry.hash_bytes();
         assert_eq!(
@@ -176,4 +179,77 @@ pub(in crate::authority) fn assert_descendants_oracle(
             "{label}"
         );
     }
+}
+
+/// Verify all core `AuthorityState` derived indexes (proposals, eviction bounds,
+/// band counts, `spent_deps_count`, and descendant aggregates) against pure
+/// independent set computations.
+pub(in crate::authority) fn assert_store_invariants(
+    store: &Store,
+    max_ancestors: usize,
+    label: &str,
+) {
+    let state = store.state_read();
+    assert_eq!(
+        state.owners.len(),
+        state.proposals.len(),
+        "{label}: owners/proposals mismatch"
+    );
+    let accepted: Vec<&Arc<Entry>> = state
+        .owners
+        .values()
+        .filter(|e| e.accepted().is_some())
+        .collect();
+    assert_eq!(state.usage.accepted.items, accepted.len(), "{label}");
+    assert_eq!(state.eviction_bounds.len(), accepted.len(), "{label}");
+    let (mut gap, mut proposed) = (0usize, 0usize);
+    for entry in &accepted {
+        let acc = entry.accepted().unwrap();
+        assert!(
+            state.eviction_bounds.contains(&EvictionKey::new(
+                acc,
+                entry.arrival,
+                entry.hash_bytes()
+            )),
+            "{label}: missing eviction bound"
+        );
+        let status = acc.status(&entry.transaction, &state.snapshot);
+        gap += usize::from(status == Status::Gap);
+        proposed += usize::from(status == Status::Proposed);
+    }
+    assert_eq!(
+        (state.gap_count, state.proposed_count),
+        (gap, proposed),
+        "{label}: band counts"
+    );
+    let expected_spent = state
+        .cell_deps
+        .keys()
+        .filter(|k| state.spenders.contains_key(*k))
+        .count();
+    assert_eq!(
+        state.spent_deps_count, expected_spent,
+        "{label}: spent_deps_count"
+    );
+    let expected = reference_totals_iter(accepted.iter().copied(), max_ancestors);
+    for (hash, totals) in &expected {
+        assert_eq!(
+            state.descendant_aggregate(hash).unwrap(),
+            totals.descendants,
+            "{label}: descendant aggregate"
+        );
+        assert_eq!(
+            state.descendants.contains_key(hash),
+            totals.descendants.count > 1,
+            "{label}: sparse leaf omission"
+        );
+    }
+    assert_eq!(
+        state.descendants.len(),
+        expected
+            .values()
+            .filter(|t| t.descendants.count > 1)
+            .count(),
+        "{label}: descendants table size"
+    );
 }

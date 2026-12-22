@@ -483,14 +483,21 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         .iter()
         .filter(|(h, o)| o.accepted().is_some() && children.contains_key(*h))
         .map(|(&hash, _)| {
-            let total = state
-                .descendants_unbounded(&hash, None)
-                .unwrap()
-                .into_iter()
-                .fold(Aggregate::default(), |acc, m| {
-                    acc.checked_add(Aggregate::one(owners[&m].accepted().unwrap()))
-                        .unwrap()
-                });
+            let mut visited = BTreeSet::from([hash]);
+            let mut stack = vec![hash];
+            while let Some(cur) = stack.pop() {
+                if let Some(kids) = children.get(&cur) {
+                    for &kid in kids {
+                        if visited.insert(kid) {
+                            stack.push(kid);
+                        }
+                    }
+                }
+            }
+            let total = visited.into_iter().fold(Aggregate::default(), |acc, m| {
+                acc.checked_add(Aggregate::one(owners[&m].accepted().unwrap()))
+                    .unwrap()
+            });
             (hash, total)
         })
         .collect();

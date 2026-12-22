@@ -89,57 +89,10 @@ impl Pool {
     }
 
     pub(crate) fn assert_state_invariants_for_test(&self) {
-        use super::super::eviction::EvictionKey;
-        let state = self.store.state_read();
-        assert_eq!(
-            state.owners.len(),
-            state.proposals.len(),
-            "owners/proposals mismatch"
-        );
-        let accepted: Vec<&Arc<Entry>> = state
-            .owners
-            .values()
-            .filter(|e| e.accepted().is_some())
-            .collect();
-        assert_eq!(state.usage.accepted.items, accepted.len());
-        assert_eq!(state.eviction_bounds.len(), accepted.len());
-        let (mut gap, mut proposed) = (0usize, 0usize);
-        for entry in &accepted {
-            let acc = entry.accepted().unwrap();
-            assert!(state.eviction_bounds.contains(&EvictionKey::new(
-                acc,
-                entry.arrival,
-                entry.hash_bytes()
-            )));
-            let status = acc.status(&entry.transaction, &state.snapshot);
-            gap += usize::from(status == Status::Gap);
-            proposed += usize::from(status == Status::Proposed);
-        }
-        assert_eq!((state.gap_count, state.proposed_count), (gap, proposed));
-        let expected_spent = state
-            .cell_deps
-            .keys()
-            .filter(|k| state.spenders.contains_key(*k))
-            .count();
-        assert_eq!(state.spent_deps_count, expected_spent);
-        let recomputed =
-            membership::aggregates(accepted.into_iter(), self.config.max_ancestors_count).unwrap();
-        for (hash, totals) in &recomputed {
-            assert_eq!(
-                state.descendant_aggregate(hash).unwrap(),
-                totals.descendants
-            );
-            assert_eq!(
-                state.descendants.contains_key(hash),
-                totals.descendants.count > 1
-            );
-        }
-        assert_eq!(
-            state.descendants.len(),
-            recomputed
-                .values()
-                .filter(|t| t.descendants.count > 1)
-                .count()
+        super::super::tests::oracle::assert_store_invariants(
+            &self.store,
+            self.config.max_ancestors_count,
+            "pool invariants",
         );
     }
 }

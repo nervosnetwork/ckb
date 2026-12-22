@@ -7,7 +7,7 @@ use crate::authority::{
     ranks,
     state::OwnerEdit,
     store::Captured,
-    tests::common::*,
+    tests::{common::*, oracle},
 };
 use ckb_proposal_table::ProposalView;
 use ckb_types::{
@@ -262,8 +262,7 @@ fn detail_ranks_track_shared_ancestors_proposal_windows_ties_and_cold_hot_counte
             .into_iter()
             .map(|e| (e.hash(), e))
             .collect();
-        let totals =
-            membership::aggregates(members.values(), config().max_ancestors_count).unwrap();
+        let totals = oracle::reference_totals(&members, config().max_ancestors_count);
         let keys: Vec<_> = children
             .iter()
             .map(|h| {
@@ -764,20 +763,18 @@ fn fee_samples_estimates_and_canonical_storage_fallback_enforce_boundaries() {
 fn summary_and_entry_info_track_phase_snapshot_and_dag_aggregates() {
     // 1. Summary tracks phase, timestamp maximum release, and ClearScope::All.
     let s = store();
-    let a = accept_unforced(&s, tx(6490), 1, 7);
-    let a = {
-        let o = s.must_owner(&a);
-        let mut acc = o.accepted().unwrap().clone();
-        acc.timestamp = 77;
-        replace(&s, o, Phase::Accepted(acc))
-    };
-    let b = accept(&s, tx(6491), 1, 11, Status::Proposed);
-    let b = {
-        let o = s.must_owner(&b);
-        let mut acc = o.accepted().unwrap().clone();
-        acc.timestamp = 88;
-        replace(&s, o, Phase::Accepted(acc))
-    };
+    let a = s.must_owner(&accept_spec(
+        &s,
+        tx(6490),
+        AcceptSpec::new(1, 7).unforced().timestamp(77),
+    ));
+    let b = s.must_owner(&accept_spec(
+        &s,
+        tx(6491),
+        AcceptSpec::new(1, 11)
+            .status(Status::Proposed)
+            .timestamp(88),
+    ));
     let waiting = entry(&s, tx(6492), Source::Local)
         .with_phase(Phase::Waiting([out(&tx(6493).hash())].into()));
     insert(&s, Arc::clone(&waiting));
@@ -870,8 +867,7 @@ fn summary_and_entry_info_track_phase_snapshot_and_dag_aggregates() {
             .iter()
             .filter(|e| e.accepted().is_some())
             .collect();
-        let expected =
-            membership::aggregates(acc.iter().copied(), cfg.max_ancestors_count).unwrap();
+        let expected = oracle::reference_totals_iter(acc.iter().copied(), cfg.max_ancestors_count);
         assert_eq!(
             info.pending.len() + info.proposed.len(),
             acc.len(),

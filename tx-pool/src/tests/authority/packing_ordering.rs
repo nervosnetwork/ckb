@@ -785,18 +785,52 @@ fn lazy_selected_conditional_ordering_matches_full_pool_oracle_across_limits() {
         }
         let mut active: Vec<bool> = positions.iter().map(|&p| p != usize::MAX).collect();
         let expected_indices = loop {
-            let ord =
-                TopologicalOrder::from_active(&active, &full_graph, |idx| Reverse(positions[idx]))
-                    .unwrap();
-            if ord.complete {
-                break ord.ordered;
+            // Standalone priority-Kahn oracle independent of production `TopologicalOrder`.
+            let n = active.len();
+            let mut indeg = vec![0usize; n];
+            let mut active_count = 0usize;
+            for u in 0..n {
+                if !active[u] {
+                    continue;
+                }
+                active_count += 1;
+                for &v in &full_graph[u] {
+                    if active[v] {
+                        indeg[v] += 1;
+                    }
+                }
             }
-            let roots: Vec<_> = oracle_sccs(&active, &full_graph)
+            let mut ready: std::collections::BinaryHeap<(Reverse<usize>, usize)> = (0..n)
+                .filter(|&u| active[u] && indeg[u] == 0)
+                .map(|u| (Reverse(positions[u]), u))
+                .collect();
+            let mut ordered = Vec::with_capacity(active_count);
+            while let Some((_, u)) = ready.pop() {
+                ordered.push(u);
+                for &v in &full_graph[u] {
+                    if active[v] {
+                        indeg[v] -= 1;
+                        if indeg[v] == 0 {
+                            ready.push((Reverse(positions[v]), v));
+                        }
+                    }
+                }
+            }
+            if ordered.len() == active_count {
+                break ordered;
+            }
+            let mut drop_stack: Vec<_> = oracle_sccs(&active, &full_graph)
                 .into_iter()
                 .filter(|m| m.len() > 1)
                 .map(|c| c.into_iter().max_by_key(|&i| positions[i]).unwrap())
                 .collect();
-            drop_package_descendants(&mut active, roots, &sel.dag().unwrap().children).unwrap();
+            let causal = &sel.dag().unwrap().children;
+            while let Some(u) = drop_stack.pop() {
+                if active[u] {
+                    active[u] = false;
+                    drop_stack.extend(causal[u].iter().copied());
+                }
+            }
         };
         let expected: Vec<Byte32> = expected_indices
             .into_iter()

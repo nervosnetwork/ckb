@@ -519,24 +519,28 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
                     }
                 }
                 "rbs_and_cycles" => {
-                    // Pair transactions on external cells to create read-before-spend
-                    // edges and occasional mutual read/spend cycles.
-                    let cell_a = OutPoint::new(Byte32::new([(i % 5 + 1) as u8; 32]), 0);
-                    let cell_b = OutPoint::new(Byte32::new([((i + 1) % 5 + 1) as u8; 32]), 0);
+                    // Pair transactions on disjoint external cells so inputs never
+                    // double-spend while creating genuine mutual read-before-spend
+                    // cycles (`a <-> b`) and one-way read-before-spend links.
+                    let pair = (i / 4) as u8;
+                    let cell_a = OutPoint::new(Byte32::new([0xa0 + pair; 32]), 0);
+                    let cell_b = OutPoint::new(Byte32::new([0xb0 + pair; 32]), 0);
                     if i % 4 == 0 {
                         builder = builder
-                            .input(CellInput::new(
-                                OutPoint::new(Byte32::new([0xa0 + i as u8; 32]), 0),
-                                0,
-                            ))
-                            .cell_dep(CellDep::new_builder().out_point(cell_a).build());
+                            .input(CellInput::new(cell_a, 0))
+                            .cell_dep(CellDep::new_builder().out_point(cell_b).build());
                     } else if i % 4 == 1 {
                         builder = builder
-                            .input(CellInput::new(
-                                OutPoint::new(Byte32::new([0xb0 + i as u8; 32]), 0),
-                                0,
-                            ))
-                            .cell_dep(CellDep::new_builder().out_point(cell_b).build());
+                            .input(CellInput::new(cell_b, 0))
+                            .cell_dep(CellDep::new_builder().out_point(cell_a).build());
+                    } else if i % 4 == 2 {
+                        builder =
+                            builder.cell_dep(CellDep::new_builder().out_point(cell_a).build());
+                        if !produced.is_empty() {
+                            let p = &produced[(next_u64() as usize) % produced.len()];
+                            builder = builder
+                                .cell_dep(CellDep::new_builder().out_point(p.clone()).build());
+                        }
                     } else if !produced.is_empty() {
                         let p = &produced[(next_u64() as usize) % produced.len()];
                         builder =
@@ -551,6 +555,12 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
                 produced.push(OutPoint::new(hash.clone(), 0));
             }
             accepted_hashes.push(hash);
+        }
+        if scenario == "rbs_and_cycles" {
+            assert!(
+                !authority.capture_accepted().dependencies.no_spent_deps,
+                "rbs_and_cycles scenario must contain real spent cell_dep edges"
+            );
         }
 
         // Sweep mixed byte/cycle limit trajectories, Pending churn, Proposed mutation,

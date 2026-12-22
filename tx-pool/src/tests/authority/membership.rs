@@ -179,9 +179,11 @@ fn replacement_checks_late_descendant_limits_after_removing_overlapping_victims(
                 s.outbox.pending_reject(&victim).is_some()
                     && s.outbox.pending_reject(&desc).is_some()
             );
-            let totals =
-                membership::aggregates(s.capture_accepted().owners.iter(), cfg.max_ancestors_count)
-                    .unwrap();
+            let captured = s.capture_accepted();
+            let totals = super::oracle::reference_totals_iter(
+                captured.owners.iter(),
+                cfg.max_ancestors_count,
+            );
             assert_eq!(
                 (
                     totals[&cand.hash_bytes()].ancestors.count,

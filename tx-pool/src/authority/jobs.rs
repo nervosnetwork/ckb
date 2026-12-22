@@ -80,10 +80,10 @@ pub(super) struct Verified {
     pub(super) scripts: VerifiedScripts,
     pub(super) timestamp: u64,
     pub(super) spent_cpu: Duration,
-    // Trusted internal fixtures supply status and serialized size before policy
-    // planning; live verification derives both from the chain/transaction.
+    // Trusted internal fixtures supply optional status override and serialized
+    // size before policy planning; live verification derives both from the chain.
     #[cfg(any(test, feature = "internal"))]
-    pub(super) fixture: Option<(Status, usize)>,
+    pub(super) fixture: Option<(Option<Status>, usize)>,
 }
 impl Verified {
     pub(super) fn resolved(&self) -> &Arc<Resolved> {
@@ -104,7 +104,7 @@ impl Verified {
 
     #[cfg(any(test, feature = "internal"))]
     pub(super) fn forced_status(&self) -> Option<Status> {
-        self.fixture.map(|(status, _)| status)
+        self.fixture.and_then(|(status, _)| status)
     }
 
     pub(super) fn serialized_size(&self) -> usize {

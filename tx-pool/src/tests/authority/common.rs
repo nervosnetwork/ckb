@@ -6,10 +6,7 @@
 use super::super::{
     jobs::Verified,
     membership::{self, Admission},
-    model::{
-        Accepted, Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source,
-        Status,
-    },
+    model::{Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status},
     notice::{Batch, Class, Endpoints},
     relay::{RelayDrain, RelayReceiver, RelaySink},
     service::{BackgroundHandles, Pool},
@@ -251,22 +248,6 @@ pub(in crate::authority) fn commit_edits(
 
 pub(in crate::authority) type OwnerTransition = (Option<Arc<Entry>>, Option<Arc<Entry>>);
 
-fn is_parent_only_change(before: &Entry, after: &Entry) -> bool {
-    let (Some(old), Some(new)) = (before.accepted(), after.accepted()) else {
-        return false;
-    };
-    Arc::ptr_eq(&before.transaction, &after.transaction)
-        && before.arrival == after.arrival
-        && before.source == after.source
-        && Arc::ptr_eq(&old.resolution, &new.resolution)
-        && old.scripts.cycles() == new.scripts.cycles()
-        && old.fee == new.fee
-        && old.size == new.size
-        && old.timestamp == new.timestamp
-        && old.context_sensitive == new.context_sensitive
-        && old.forced_status == new.forced_status
-}
-
 pub(in crate::authority) fn commit_pairs(
     store: &Store,
     pairs: Vec<OwnerTransition>,
@@ -282,10 +263,6 @@ pub(in crate::authority) fn commit_pairs(
         checks.push((hash, before.clone()));
         let edit = match (before, after) {
             (Some(old), Some(new)) if Arc::ptr_eq(&old, &new) => None,
-            (Some(old), Some(new)) if is_parent_only_change(&old, &new) => {
-                let parents = new.accepted().unwrap().parents.clone();
-                Some(OwnerEdit::update_accepted_parents(old, parents)?)
-            }
             (before, after) => OwnerEdit::from_pair(hash, before, after)?,
         };
         if let Some(edit) = edit {
@@ -320,16 +297,6 @@ pub(in crate::authority) fn insert(store: &Store, entry: Arc<Entry>) {
 pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Phase) -> Arc<Entry> {
     let hash = before.hash_bytes();
     let after = before.with_phase(phase);
-    if is_parent_only_change(&before, &after) {
-        let parents = after.accepted().unwrap().parents.clone();
-        commit_edits(
-            store,
-            vec![OwnerEdit::update_accepted_parents(before, parents).unwrap()],
-            Vec::new(),
-        )
-        .unwrap();
-        return store.point(&after.hash()).1.unwrap();
-    }
     if before.accepted().is_some() && after.accepted().is_some() {
         assert!(
             !store.state_read().children.contains_key(&hash),
@@ -370,14 +337,66 @@ pub(in crate::authority) fn install_snapshot(
     Ok(batch)
 }
 
-/// Supply cells, fees and cycles for owner-state tests without running resolution
-/// or script verification. Canonical verification tests use real chain cells.
-pub(in crate::authority) fn verification_fixture(
+/// Declarative target-state parameters for direct single-commit test admission.
+#[derive(Clone, Copy)]
+pub(in crate::authority) struct AcceptSpec {
+    pub(in crate::authority) fee: u64,
+    pub(in crate::authority) cycles: u64,
+    pub(in crate::authority) status: Option<Status>,
+    pub(in crate::authority) size: Option<usize>,
+    pub(in crate::authority) timestamp: u64,
+    pub(in crate::authority) source: Source,
+}
+
+impl AcceptSpec {
+    pub(in crate::authority) fn new(fee: u64, cycles: u64) -> Self {
+        Self {
+            fee,
+            cycles,
+            status: Some(Status::Pending),
+            size: None,
+            timestamp: 0,
+            source: Source::Local,
+        }
+    }
+
+    pub(in crate::authority) fn status(mut self, status: Status) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    pub(in crate::authority) fn forced(mut self, status: Option<Status>) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub(in crate::authority) fn unforced(mut self) -> Self {
+        self.status = None;
+        self
+    }
+
+    pub(in crate::authority) fn live(mut self) -> Self {
+        self.timestamp = ckb_systemtime::unix_time_as_millis();
+        self
+    }
+
+    pub(in crate::authority) fn size(mut self, size: usize) -> Self {
+        self.size = Some(size);
+        self
+    }
+
+    pub(in crate::authority) fn timestamp(mut self, timestamp: u64) -> Self {
+        self.timestamp = timestamp;
+        self
+    }
+}
+
+/// Supply cells, fees, cycles, timestamp, size, and optional status override
+/// directly on `Verified` without post-commit rewrites.
+pub(in crate::authority) fn verification_fixture_spec(
     store: &Store,
     candidate: &Entry,
-    fee: u64,
-    cycles: u64,
-    status: Status,
+    spec: AcceptSpec,
 ) -> Verified {
     let mut premises = Premises::default();
     let mut pool_cells = BTreeSet::new();
@@ -412,17 +431,64 @@ pub(in crate::authority) fn verification_fixture(
             .collect(),
         resolved_dep_groups: Vec::new(),
     };
-    let size = candidate.transaction.data().serialized_size_in_block();
-    let projection =
-        TxEntry::new_with_timestamp(Arc::new(resolved), cycles, Capacity::shannons(fee), size, 0);
+    let size = spec
+        .size
+        .unwrap_or_else(|| candidate.transaction.data().serialized_size_in_block());
+    let projection = TxEntry::new_with_timestamp(
+        Arc::new(resolved),
+        spec.cycles,
+        Capacity::shannons(spec.fee),
+        size,
+        spec.timestamp,
+    );
     super::super::service::internal::verified_fixture(
         store.snapshot().0,
         &projection,
         Arc::clone(&candidate.transaction),
         premises,
         pool_cells,
-        status,
+        spec.status,
     )
+}
+
+/// Supply cells, fees and cycles for owner-state tests without running resolution
+/// or script verification. Canonical verification tests use real chain cells.
+pub(in crate::authority) fn verification_fixture(
+    store: &Store,
+    candidate: &Entry,
+    fee: u64,
+    cycles: u64,
+    status: Status,
+) -> Verified {
+    verification_fixture_spec(
+        store,
+        candidate,
+        AcceptSpec::new(fee, cycles).status(status),
+    )
+}
+
+/// Seed accepted ownership with exact target metadata in one single commit.
+pub(in crate::authority) fn accept_spec(
+    store: &Store,
+    transaction: TransactionView,
+    spec: AcceptSpec,
+) -> Byte32 {
+    let arrival = store.next_arrival().unwrap();
+    let candidate =
+        Entry::try_new(Arc::new(transaction), arrival, spec.source, Phase::Resolve).unwrap();
+    let before = store.point(&candidate.hash()).1;
+    let verified = verification_fixture_spec(store, &candidate, spec);
+    let (_, reject) = membership::PreparedAdmissionInput::new(
+        &candidate,
+        &verified,
+        &config(),
+        Admission::Commit,
+    )
+    .unwrap()
+    .commit(store, before)
+    .unwrap();
+    assert!(reject.is_none(), "fixture admission rejected: {reject:?}");
+    candidate.hash()
 }
 
 /// Commit admission with synthetic verification; membership policy is production code.
@@ -713,8 +779,8 @@ pub(in crate::authority) fn parents_of(store: &Store, hash: &Byte32) -> BTreeSet
         .collect()
 }
 
-/// Seed an accepted transaction stamped with the current wall-clock timestamp so
-/// maintenance expiry tasks treat it as live.
+/// Seed an accepted transaction stamped with the current wall-clock timestamp
+/// in one single commit so maintenance expiry tasks treat it as live.
 pub(in crate::authority) fn accept_live(
     store: &Store,
     transaction: TransactionView,
@@ -722,18 +788,11 @@ pub(in crate::authority) fn accept_live(
     cycles: u64,
     status: Status,
 ) -> Byte32 {
-    let hash = accept(store, transaction, fee, cycles, status);
-    mutate_accepted(store, &hash, |accepted| {
-        accepted.timestamp = ckb_systemtime::unix_time_as_millis();
-    });
-    hash
-}
-
-/// Clear `forced_status` on an accepted fixture so its phase follows the live `ProposalView`.
-pub(in crate::authority) fn clear_forced_status(store: &Store, hash: &Byte32) -> Arc<Entry> {
-    mutate_accepted(store, hash, |accepted| {
-        accepted.forced_status = None;
-    })
+    accept_spec(
+        store,
+        transaction,
+        AcceptSpec::new(fee, cycles).status(status).live(),
+    )
 }
 
 /// Install a new `ProposalView` on the current tip header.
@@ -750,16 +809,15 @@ pub(in crate::authority) fn install_proposals(
     .unwrap();
 }
 
-/// Accept a fixture transaction whose proposal status follows the live `ProposalView`.
+/// Accept a fixture transaction in one commit whose proposal status follows the
+/// live `ProposalView` (no forced status override).
 pub(in crate::authority) fn accept_unforced(
     store: &Store,
     transaction: TransactionView,
     fee: u64,
     cycles: u64,
 ) -> Byte32 {
-    let hash = accept(store, transaction, fee, cycles, Status::Pending);
-    clear_forced_status(store, &hash);
-    hash
+    accept_spec(store, transaction, AcceptSpec::new(fee, cycles).unforced())
 }
 
 pub(in crate::authority) fn bounded(tx: TransactionView) -> BoundedTransaction {
@@ -1242,17 +1300,6 @@ pub(in crate::authority) fn assert_relayed_rejects(receiver: &RelayReceiver, exp
         }
     }
     assert_eq!(actual, expected);
-}
-
-pub(in crate::authority) fn mutate_accepted(
-    store: &Store,
-    hash: &Byte32,
-    update: impl FnOnce(&mut Accepted),
-) -> Arc<Entry> {
-    let owner = store.point(hash).1.unwrap();
-    let mut accepted = owner.accepted().unwrap().clone();
-    update(&mut accepted);
-    replace(store, owner, Phase::Accepted(accepted))
 }
 
 pub(in crate::authority) fn arm_once_before_commit(

@@ -1242,9 +1242,8 @@ fn proposal_callbacks_and_phase_counts_follow_reorg_transitions_overrides_and_fi
         ] {
             let t = output_tx(6600 + u32::from(prefix)).fake_hash(Byte32::new([prefix; 32]));
             ids.insert(t.proposal_short_id());
-            let h = s.accept_fee(t, 20, forced.unwrap_or(Status::Pending));
+            let h = accept_spec(&s, t, AcceptSpec::new(20, 1).forced(forced));
             if forced.is_none() {
-                clear_forced_status(&s, &h);
                 canonical.push(h);
             }
         }

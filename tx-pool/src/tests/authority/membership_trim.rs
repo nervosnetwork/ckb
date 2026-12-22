@@ -5,7 +5,7 @@ use super::*;
 use crate::authority::{
     eviction::{self, EvictionKey, EvictionRank, own_fee_rate},
     model::{Phase, Status, hash_key},
-    tests::common::{self, accept, delete, replace, spend, store},
+    tests::common::{self, delete, replace, spend, store},
 };
 use crate::util::{FastHashMap, FastHashSet};
 use ckb_snapshot::Snapshot;
@@ -60,11 +60,14 @@ fn ranked_member(store: &Store, nonce: u32, fee: u64, parents: &[Byte32]) -> Arc
         .iter()
         .map(|h| OutPoint::new(h.clone(), 0))
         .collect();
-    let hash = accept(store, spend(nonce, &[], &deps), fee, 1, Status::Pending);
-    let owner = store.must_owner(&hash);
-    let mut value = owner.accepted().unwrap().clone();
-    value.size = 100;
-    replace(store, owner, Phase::Accepted(value))
+    let hash = common::accept_spec(
+        store,
+        spend(nonce, &[], &deps),
+        common::AcceptSpec::new(fee, 1)
+            .status(Status::Pending)
+            .size(100),
+    );
+    store.must_owner(&hash)
 }
 
 fn select_victims_simple(

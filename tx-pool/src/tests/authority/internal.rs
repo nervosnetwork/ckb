@@ -63,7 +63,7 @@ pub(in crate::authority) fn verified_fixture(
     transaction: Arc<TransactionView>,
     premises: Premises,
     pool_cells: BTreeSet<OutPoint>,
-    status: Status,
+    status: Option<Status>,
 ) -> Verified {
     let mut resolved = entry.rtx.as_ref().clone();
     resolved.transaction = transaction.as_ref().clone();
@@ -233,7 +233,7 @@ impl Pool {
                     Arc::clone(&transaction),
                     premises,
                     pool_cells,
-                    status,
+                    Some(status),
                 );
                 let candidate = Entry::try_new(
                     Arc::clone(&transaction),

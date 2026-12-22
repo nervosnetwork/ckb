@@ -1015,11 +1015,14 @@ fn expiry_tracks_phase_source_metadata_and_bounded_captures() {
     check_exp(1, Some(&owner));
     let mut acc = owner.accepted().unwrap().clone();
     acc.parents.clear();
-    let after = owner.with_phase(Phase::Accepted(acc.clone()));
     let prev = Arc::clone(&owner);
-    commit_pairs(
+    commit_edits(
         &s,
-        vec![(s.owner_of(&parent), None), (Some(owner), Some(after))],
+        vec![
+            OwnerEdit::remove(hash_key(&parent), s.must_owner(&parent)),
+            OwnerEdit::update_accepted_parents(owner, BTreeSet::new()).unwrap(),
+        ],
+        Vec::new(),
     )
     .unwrap();
     let owner = s.must_owner(&hash);
