@@ -12,7 +12,7 @@ use super::super::{
 use super::Resolution;
 use crate::{
     error::Reject,
-    util::{FastHashMap, OutPointMap, compact_packed},
+    util::{FastHashMap, compact_packed},
     verification::check_tx_fee_with_min_fee_rate,
 };
 use ckb_app_config::TxPoolConfig;
@@ -160,8 +160,10 @@ pub(in crate::authority) fn resolve_prefetched(
         store,
         &obs.snapshot,
         premises,
-        prefetched_points,
-        Some(&obs.pool_owners),
+        Some(Prefetched {
+            points: prefetched_points,
+            pool_owners: &obs.pool_owners,
+        }),
     );
     let result = provider.resolve_transaction(&entry.transaction)?;
     match result {
@@ -208,7 +210,7 @@ struct Observed {
     premises: Premises,
     /// `Some(cell)` for cells materialized via `CellProvider::cell`, or `None`
     /// for post-resolution `SYSTEM_CELL` accounting (avoiding dead `CellMeta` clones).
-    cells: OutPointMap<OutPointKey, (Option<CellMeta>, usize)>,
+    cells: FastHashMap<OutPointKey, (Option<CellMeta>, usize)>,
     pool: BTreeSet<OutPointKey>,
     bytes: usize,
     error: Option<Error>,
@@ -235,11 +237,16 @@ impl Observed {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Prefetched<'a> {
+    points: &'a [OutPointKey],
+    pool_owners: &'a FastHashMap<[u8; 32], Arc<Entry>>,
+}
+
 struct Provider<'a> {
     store: &'a Store,
     snapshot: &'a Snapshot,
-    prefetched_points: &'a [OutPointKey],
-    pool_owners: Option<&'a FastHashMap<[u8; 32], Arc<Entry>>>,
+    prefetched: Option<Prefetched<'a>>,
     observed: RefCell<Observed>,
     max_bytes: usize,
     max_edges: usize,
@@ -250,14 +257,12 @@ impl<'a> Provider<'a> {
         store: &'a Store,
         snapshot: &'a Snapshot,
         premises: Premises,
-        prefetched_points: &'a [OutPointKey],
-        pool_owners: Option<&'a FastHashMap<[u8; 32], Arc<Entry>>>,
+        prefetched: Option<Prefetched<'a>>,
     ) -> Self {
         Self {
             store,
             snapshot,
-            prefetched_points,
-            pool_owners,
+            prefetched,
             observed: RefCell::new(Observed {
                 premises,
                 ..Observed::default()
@@ -267,8 +272,15 @@ impl<'a> Provider<'a> {
         }
     }
 
-    fn is_prefetched(&self, key: OutPointKey) -> bool {
-        self.prefetched_points.binary_search(&key).is_ok()
+    /// Return `Some(owner)` when `key` was covered by the initial single-lock
+    /// prefetch, or `None` when the caller must query `self.store` live.
+    fn prefetched_owner(&self, key: OutPointKey) -> Option<Option<&'a Arc<Entry>>> {
+        let prefetched = self.prefetched?;
+        prefetched
+            .points
+            .binary_search(&key)
+            .ok()
+            .map(|_| prefetched.pool_owners.get(key.tx_hash()))
     }
 
     /// Observe and charge a cell supplied directly by the `SYSTEM_CELL` cache
@@ -287,15 +299,13 @@ impl<'a> Provider<'a> {
         }
         let owner_has_output =
             |owner: &Entry| (key.index() as usize) < owner.transaction.outputs().len();
-        let in_pool = if self.is_prefetched(key) {
-            self.pool_owners
-                .and_then(|owners| owners.get(key.tx_hash()))
-                .is_some_and(|owner| owner_has_output(owner))
-        } else {
-            self.store
+        let in_pool = match self.prefetched_owner(key) {
+            Some(owner) => owner.is_some_and(|owner| owner_has_output(owner)),
+            None => self
+                .store
                 .observe_point_premises(key, &mut state.premises)?
                 .as_deref()
-                .is_some_and(owner_has_output)
+                .is_some_and(owner_has_output),
         };
         let bytes = cell_charge_bytes(cell.cell_output.total_size(), 0)?;
         state.charge_bytes(0, bytes, self.max_bytes)?;
@@ -358,17 +368,12 @@ impl<'a> Provider<'a> {
     ) -> Result<Option<(CellMeta, bool)>, Error> {
         // Reuse the single-lock prefetched observation when available; fall back
         // to a per-point lookup only for dynamically expanded dep groups.
-        let pool_cell = if self.is_prefetched(key) {
-            match self
-                .pool_owners
-                .and_then(|owners| owners.get(key.tx_hash()))
-            {
-                Some(owner) => materialize_pool_cell(owner, point, key.index(), payload_limit)?,
-                None => None,
-            }
-        } else {
-            self.store
-                .resolve_pool_cell(point, payload_limit, premises)?
+        let pool_cell = match self.prefetched_owner(key) {
+            Some(Some(owner)) => materialize_pool_cell(owner, point, key.index(), payload_limit)?,
+            Some(None) => None,
+            None => self
+                .store
+                .resolve_pool_cell(point, payload_limit, premises)?,
         };
         if let Some(cell) = pool_cell {
             return Ok(Some((cell, true)));

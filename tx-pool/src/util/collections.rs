@@ -1,12 +1,11 @@
 //! Fast keyed hash collections for cryptographic digests and outpoints, plus
 //! bounded TTL deadline caches.
 //!
-//! - [`FastHashMap`] / [`FastHashSet`] and [`OutPointMap`] / [`OutPointSet`]
-//!   share [`HashKeyBuildHasher`], mixing up to 128 bits of digest/prefix bytes
-//!   (and Fibonacci-multiplied output indices for 36-byte outpoints) with a
-//!   per-process CSPRNG-initialized key via 128-bit folded multiplication so
-//!   offline cross-node collision grinding cannot target either unverified wire
-//!   maps or accepted pool indexes.
+//! - [`FastHashMap`] and [`FastHashSet`] use [`HashKeyBuildHasher`], mixing up
+//!   to 128 bits of digest/prefix bytes (and Fibonacci-multiplied output
+//!   indices for 36-byte [`OutPointKey`]s) with a per-process CSPRNG-initialized
+//!   key via 128-bit folded multiplication so offline cross-node collision
+//!   grinding cannot target either unverified wire maps or accepted pool indexes.
 //! - [`DeadlineCache`] pairs a bounded `LruCache<K, Instant>` with a lock-free
 //!   maximum-deadline horizon (`AtomicU64`) so expired entries never keep
 //!   hot callers pinned on the mutex slow path.
@@ -121,10 +120,10 @@ impl Hasher for HashKeyHasher {
     }
 }
 
-/// Fast per-process-seeded `HashMap` keyed by cryptographic digests or proposal prefixes.
+/// Fast per-process-seeded `HashMap` keyed by digests, proposal prefixes, or [`OutPointKey`]s.
 pub(crate) type FastHashMap<K, V> = HashMap<K, V, HashKeyBuildHasher>;
 
-/// Fast per-process-seeded `HashSet` keyed by cryptographic digests or proposal prefixes.
+/// Fast per-process-seeded `HashSet` keyed by digests, proposal prefixes, or [`OutPointKey`]s.
 pub(crate) type FastHashSet<K> = HashSet<K, HashKeyBuildHasher>;
 
 /// Conservative upper bound on `std::collections::HashSet` capacity for `len`
@@ -216,24 +215,6 @@ impl OutPointKey {
         // `self.0` was captured directly from validated `OutPoint` bytes or parts.
         OutPoint::new_unchecked(ckb_types::bytes::Bytes::copy_from_slice(&self.0))
     }
-}
-
-/// Fast per-process-seeded `HashMap` keyed by packed `OutPointKey`s.
-pub(crate) type OutPointMap<K, V> = FastHashMap<K, V>;
-
-/// Fast per-process-seeded `HashSet` keyed by packed `OutPointKey`s.
-pub(crate) type OutPointSet<K> = FastHashSet<K>;
-
-/// Allocate an [`OutPointMap`] with pre-reserved `capacity`.
-#[inline]
-pub(crate) fn out_point_map<K, V>(capacity: usize) -> OutPointMap<K, V> {
-    fast_hash_map(capacity)
-}
-
-/// Allocate an [`OutPointSet`] with pre-reserved `capacity`.
-#[inline]
-pub(crate) fn out_point_set<K>(capacity: usize) -> OutPointSet<K> {
-    fast_hash_set(capacity)
 }
 
 /// Bounded, non-persistent TTL cache with a lock-free expiry horizon fast path.

@@ -70,14 +70,10 @@ pub(crate) fn sort_by_dependencies_with_cell_data<T>(
     // placing that source and marking the destination complete as we go. The
     // final source is already in place after the preceding swaps. No item is
     // cloned, dropped or temporarily removed from the caller's slice.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "A complete topological order is a permutation of the item indices, each emitted once."
-    )]
     for start in 0..sorted.len() {
         let mut destination = start;
-        loop {
-            let source = std::mem::replace(&mut sorted[destination], destination);
+        while let Some(slot) = sorted.get_mut(destination) {
+            let source = std::mem::replace(slot, destination);
             if source == start {
                 break;
             }
@@ -85,7 +81,9 @@ pub(crate) fn sort_by_dependencies_with_cell_data<T>(
                 source, destination,
                 "topological order revisited a completed index"
             );
-            items.swap(destination, source);
+            if destination < items.len() && source < items.len() {
+                items.swap(destination, source);
+            }
             destination = source;
         }
     }
@@ -194,10 +192,6 @@ fn build_dependency_graph<T>(
     Ok(graph)
 }
 
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "Each edge decrements `in_degree[child]` once, matching its earlier increment."
-)]
 fn kahn_topological_order(
     mut in_degree: Vec<usize>,
     children: &[Vec<usize>],
@@ -221,9 +215,12 @@ fn kahn_topological_order(
         if let Some(next) = children.get(index) {
             for &child in next {
                 if let Some(degree) = in_degree.get_mut(child) {
-                    *degree -= 1;
-                    if *degree == 0 {
-                        ready.push(Reverse(child));
+                    debug_assert!(*degree > 0, "edge count exceeded recorded in-degree");
+                    if let Some(next_degree) = degree.checked_sub(1) {
+                        *degree = next_degree;
+                        if next_degree == 0 {
+                            ready.push(Reverse(child));
+                        }
                     }
                 }
             }
@@ -233,10 +230,6 @@ fn kahn_topological_order(
     Ok((sorted.len() == in_degree.len()).then_some(sorted))
 }
 
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "In-degree equals the exact number of pushed child edges, bounded by available memory."
-)]
 fn register_edge(
     graph: &mut Option<DependencyGraph>,
     len: usize,
@@ -269,11 +262,14 @@ fn register_edge(
         graph.children.get_mut(parent),
         graph.in_degree.get_mut(child),
     ) {
+        let next_degree = degree
+            .checked_add(1)
+            .ok_or(DependencySortError::Allocation("indegree overflow"))?;
         children
             .try_reserve(1)
             .map_err(|_| DependencySortError::Allocation("child-list growth"))?;
         children.push(child);
-        *degree += 1;
+        *degree = next_degree;
     }
     Ok(())
 }

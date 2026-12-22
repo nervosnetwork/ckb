@@ -236,11 +236,7 @@ impl RankedPriorities {
         let mut pending = Vec::with_capacity(pending_count);
         let mut by_hash = fast_hash_map(pending_count);
         let mut target_ancestors = None;
-        membership::visit_ancestors(owners, limit, |root, _, sum| {
-            let Some(owner) = owners.get(root) else {
-                return Err(Error::Fault("rank rebuild ordinal"));
-            };
-            let value = owner.accepted().ok_or(Error::Stale)?;
+        membership::visit_ancestors(owners, limit, |_, owner, value, _, sum| {
             longest = longest.max(sum.count);
             if owner.hash_bytes() == *target {
                 target_ancestors = Some(sum);

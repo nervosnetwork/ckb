@@ -5,7 +5,7 @@ use super::{
     Accepted, Graph, Links, PackingError, Selection, SplitLinks, Status, package_order_key,
 };
 use crate::authority::model::OutPointKey;
-use crate::util::{fast_hash_map, out_point_map};
+use crate::util::fast_hash_map;
 use ckb_types::core::TransactionView;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -59,7 +59,7 @@ fn conditional_edges<'a>(
             .checked_add(entry.resolution.inputs.len())
             .ok_or(PackingError::Arithmetic)
     })?;
-    let mut spenders = out_point_map(inputs);
+    let mut spenders = fast_hash_map(inputs);
     for (index, entry) in members.clone() {
         // Accepted resolution preserves every input's outpoint and order.
         for input in &entry.resolution.inputs {

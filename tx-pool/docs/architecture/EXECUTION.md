@@ -49,25 +49,28 @@ continue asynchronously. Completed verification releases it on the worker.
 Both paths use `normalize_local_verification` to bind a rejection to the
 original owner before choosing a preview or a commit.
 
-[Pool::process_local](../../src/authority/service/submission.rs) decides whether
-the caller may wait for capacity (blocking direct submissions acquire a FIFO
-direct slot and wait, while `preview` uses non-waiting `try_direct_capacity`),
-and carries already-completed preparation or verification across fast-to-async
-boundaries in a permit-free `LocalHandoff`. [Admission](../../src/authority/membership.rs)
-governs the membership policy (`Commit`, `Preview`, or internal `Plug`), while
-[CommitMode](../../src/authority/store/commit.rs) governs write execution and
-publication (`Ordinary(PublishMode::Standard | PublishMode::Inline)` or `Reorg`).
-`Preview` runs preflight under a read guard. `Commit` allows replacement history
-and reserves effects, and `CommitMode::Ordinary(PublishMode::Inline)` settles
-callback-free batches inline after unlock. Internal `Plug` inserts without
-displacement, history or publication.
+[Pool::try_execute_local_fast](../../src/authority/service/submission.rs)
+attempts immediate synchronous preparation, proof verification and non-blocking
+inline publication without queuing; when contended or forced onto async VM
+execution, it releases all heavy payloads and active memory before handing the
+lightweight `(transaction, arrival)` identity to
+[Pool::submit_local_with_arrival](../../src/authority/service/submission.rs) so
+no unbudgeted payload crosses the async boundary and the request preserves its
+original arrival order across retries and fallback. `preview` uses non-waiting
+`try_direct_capacity`. [PreparedAdmissionInput](../../src/authority/membership.rs)
+exposes explicit verbs (`preview`, `commit`, `commit_with_publish`, and internal
+`plug`), while [PublishMode](../../src/authority/store/commit.rs) governs
+post-lock publication (`Standard` vs `Inline`). `preview` runs preflight under a
+read guard; `commit_with_publish(..., PublishMode::Inline)` settles non-blocking
+batches inline after unlock; internal `plug` inserts without displacement,
+history or publication.
 
 Local preparation retains its initial own-hash identity directly and checks it
 against successful resolution before verification. This check adds no premise to
 the verification reads. Preparation rejections consume the resolution reads and
 add that same initial owner; Waiting checks the owner before selecting its missing
 cell rejection. Admission observes the initial owner inside
-`PreparedAdmissionInput::commit_with_mode`; a verification rejection combines it
+`PreparedAdmissionInput::commit_with_publish`; a verification rejection combines it
 with the resolved reads only when committing the rejection. Queued local
 submission records the original absence when installing Verify.
 
@@ -494,11 +497,14 @@ the edits (sharing ancestor scratch buffers with no intermediate map). Proposal
 callbacks use `SurvivingGraph`, which borrows the planned edits so a child whose
 parent commits sees the correct ancestor count. Independent transactions need
 only their own totals. Connected owners reuse `live_total_with_scratch` inline
-against the live descendant index if the accepted graph is unchanged and the
-ancestor limit is proven. Every strict ancestor has a child, so the number of
-non-leaves plus one is an upper bound. A current rank index supplies another
-bound. Otherwise the planner checks the affected surviving components, including
-unchanged owners, before emitting callbacks in full transaction hash order.
+against the live O(1) descendant index whenever the removed set is ancestor-closed
+(including ordinary parent confirmation where children remain in the pool,
+walking `SurvivingGraph` parents directly without relying on stale rank caches)
+and the ancestor limit is proven. Every strict ancestor has a child, so the
+number of non-leaves plus one is an upper bound. A current rank index supplies
+another bound when no parent edges changed. Otherwise the planner checks the
+affected surviving components, including unchanged owners, before emitting
+callbacks in full transaction hash order.
 
 Pending and Gap share the public pending callback, so moving between them emits
 no second notification or fee-estimator sample. Entering or leaving Proposed
@@ -507,11 +513,12 @@ detached-backing checks, while VM activation is compared once between the
 previous and next snapshots regardless of proposal phase.
 
 `ProposalView::status_changes` supplies a bounded delta when available.
-Reconciliation shares it between callbacks and `apply_lifecycle`. Larger
-transitions fall back to per-owner lookup. The writer installs edits against
-the old view first, then advances Gap and Proposed counts in the final owner
-table before installing the new view. This covers a proposal short ID passing
-to a successor in the same commit.
+Reconciliation passes `LifecycleProposals` (`Raw` for bounded deltas, `Owners`
+for large jumps) directly to `apply_lifecycle` so the writer never scans all
+owners under `state.write()`. The writer installs edits against the old view
+first, then advances Gap and Proposed counts against the final owner table
+before installing the new view. This covers a proposal short ID passing to a
+successor in the same commit.
 
 Reorg invalidates a cell when its recorded block leaves the chain, even if
 the producer is reattached at a new location. A cell resolved from the pool
@@ -871,13 +878,13 @@ The sole template loop caches three independent layers in
     `CacheHit(state, limits) == FreshPacking(state, limits)`).
   Packing produces only ordered candidate positions (`PackedIndices`), so no
   `TxEntry` or `ResolvedTransaction` is allocated during selection. When
-  `BlockAssembler::calc_dao` retains all packed transactions
-  (`DaoResult.filtered.is_none()`), `CachedPacked` also records `ValidatedDao {
-  cellbase_hash, dao }` so subsequent `Pending`-only refreshes or unchanged
-  cellbase rebuilds skip redundant `TransactionsChecker` and `DaoCalculator`
-  work without retaining retired transactions. `TemplateSource::from_selected`
-  records selected owners and script proofs directly from the final `&[Arc<Entry>]`
-  slice without cloning the full accepted pool or hash-scanning owners.
+  in-place `BlockAssembler::calc_dao` retains all packed transactions,
+  `CachedPacked` also records `ValidatedDao { cellbase_hash, dao }` so
+  subsequent `Pending`-only refreshes or unchanged cellbase rebuilds skip
+  redundant `TransactionsChecker` and `DaoCalculator` work without retaining
+  retired transactions. `TemplateSource::from_selected` records selected owners
+  and script proofs directly from the final `&[Arc<Entry>]` slice without
+  cloning the full accepted pool or hash-scanning owners.
 
 Proposal phases come from the new snapshot on every call, and publication still
 validates original selected owners, lifecycle (`accepted_detach_revision` O(1)
@@ -940,7 +947,7 @@ slot while the runtime is running. Normal runtime destruction waits for any
 entered callback to release its endpoints, even if the wait never polled.
 A callback that never returns can therefore delay runtime destruction.
 
-A submitter can borrow the publisher lease only to drain a callback-free
+A submitter can borrow the publisher lease only to drain a non-blocking
 in-memory prefix. If the dedicated thread cannot start, the fallback task
 signals cancellation before reclaiming the lease on an abnormal exit.
 

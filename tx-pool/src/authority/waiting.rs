@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     error::Reject,
-    util::{OutPointMap, out_point_map},
+    util::{FastHashMap, fast_hash_map},
 };
 use ckb_snapshot::Snapshot;
 use ckb_types::{
@@ -178,7 +178,7 @@ pub(super) fn commit_page(
     // lookup closure (preserving exact short-circuiting) before committing.
     let pool_points = {
         let state = store.state_read();
-        let mut points: OutPointMap<OutPointKey, PointSnapshot> = OutPointMap::default();
+        let mut points: FastHashMap<OutPointKey, PointSnapshot> = FastHashMap::default();
         for entry in &entries {
             if let Some(keys) = entry.wait_keys() {
                 for &point_key in keys {
@@ -190,7 +190,7 @@ pub(super) fn commit_page(
         }
         points
     };
-    let mut cells = out_point_map(pool_points.len());
+    let mut cells = fast_hash_map(pool_points.len());
     for entry in &entries {
         readiness(
             entry,

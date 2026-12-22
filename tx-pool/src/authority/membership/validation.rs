@@ -18,7 +18,7 @@ use crate::{
     },
     constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
-    util::{FastHashSet, OutPointSet},
+    util::FastHashSet,
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_types::{
@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 /// replacement recovery; descendants can lose a producer without sharing an input.
 #[derive(Default)]
 pub(super) struct RbfConflicts {
-    pub(super) inputs: OutPointSet<OutPointKey>,
+    pub(super) inputs: FastHashSet<OutPointKey>,
     pub(super) victims: FastHashSet<[u8; 32]>,
 }
 
@@ -61,11 +61,11 @@ fn find_direct_conflicts(
     candidate: &Entry,
 ) -> (
     FastHashSet<[u8; 32]>,
-    OutPointSet<OutPointKey>,
+    FastHashSet<OutPointKey>,
     Option<OutPoint>,
 ) {
     let mut direct = FastHashSet::default();
-    let mut inputs = OutPointSet::default();
+    let mut inputs = FastHashSet::default();
     let mut first_point = None;
     for point in candidate.transaction.input_pts_iter() {
         let key = OutPointKey::from_out_point(&point);
@@ -83,7 +83,7 @@ fn validate_rbf_topology(
     candidate: &Entry,
     verified: &Verified,
     direct: &FastHashSet<[u8; 32]>,
-    conflict_inputs: &OutPointSet<OutPointKey>,
+    conflict_inputs: &FastHashSet<OutPointKey>,
     removed: &FastHashSet<[u8; 32]>,
     max_ancestors_count: usize,
 ) -> Result<(), Error> {

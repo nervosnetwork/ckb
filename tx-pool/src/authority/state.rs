@@ -22,7 +22,7 @@ use super::{
     queue::{Queues, RetiredQueues},
     ranks::RankedPriorities,
 };
-use crate::util::{FastHashMap, FastHashSet, OutPointMap, fast_hash_set};
+use crate::util::{FastHashMap, FastHashSet, fast_hash_set};
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{core::BlockView, packed::ProposalShortId, prelude::*};
@@ -215,8 +215,8 @@ pub(super) struct AuthorityState {
     recent_leaf_inserts: VecDeque<[u8; 32]>,
     pub(super) owners: FastHashMap<[u8; 32], Arc<Entry>>,
     pub(super) proposals: FastHashMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>,
-    pub(super) spenders: OutPointMap<OutPointKey, [u8; 32]>,
-    pub(super) cell_deps: OutPointMap<OutPointKey, ReaderSet>,
+    pub(super) spenders: FastHashMap<OutPointKey, [u8; 32]>,
+    pub(super) cell_deps: FastHashMap<OutPointKey, ReaderSet>,
     /// Exact cardinality of `spenders.keys() ∩ cell_deps.keys()`, maintained in
     /// O(1) so template packing skips read-before-spend scanning whenever zero.
     pub(super) spent_deps_count: usize,
@@ -224,7 +224,7 @@ pub(super) struct AuthorityState {
     /// Live descendant closure aggregates for accepted owners with at least one
     /// accepted child (`count > 1`). Leaves are omitted (`Aggregate::one`).
     pub(super) descendants: FastHashMap<[u8; 32], Aggregate>,
-    pub(super) waiters: OutPointMap<OutPointKey, WaitRow>,
+    pub(super) waiters: FastHashMap<OutPointKey, WaitRow>,
     pub(super) dirty_wakes: BTreeSet<OutPointKey>,
     /// Monotonic high-water mark across retired `WaitRow` lifetimes so a newly
     /// recreated row never aliases an in-flight wake page's pass number.
@@ -264,12 +264,12 @@ impl AuthorityState {
             recent_leaf_inserts: VecDeque::new(),
             owners: FastHashMap::default(),
             proposals: FastHashMap::default(),
-            spenders: OutPointMap::default(),
-            cell_deps: OutPointMap::default(),
+            spenders: FastHashMap::default(),
+            cell_deps: FastHashMap::default(),
             spent_deps_count: 0,
             children: FastHashMap::default(),
             descendants: FastHashMap::default(),
-            waiters: OutPointMap::default(),
+            waiters: FastHashMap::default(),
             dirty_wakes: BTreeSet::new(),
             wake_epoch: 0,
             waiting_owners: BTreeSet::new(),

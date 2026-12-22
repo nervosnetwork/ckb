@@ -28,7 +28,7 @@ use super::{
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
-    util::{FastHashMap, FastHashSet, OutPointSet, compact_packed, fast_hash_map},
+    util::{FastHashMap, FastHashSet, compact_packed, fast_hash_map},
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_types::packed::Byte32;
@@ -57,7 +57,7 @@ fn updated_usage(usage: Amount, released: Amount, added: Amount) -> Result<Amoun
 
 fn build_history_entry(
     old: &Entry,
-    shared_inputs: &OutPointSet<OutPointKey>,
+    shared_inputs: &FastHashSet<OutPointKey>,
     removed: &FastHashSet<[u8; 32]>,
 ) -> Result<Option<Arc<Entry>>, Error> {
     let accepted = accepted(old)?;

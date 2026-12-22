@@ -29,14 +29,10 @@ pub(super) fn causal_cycle(hash: &Byte32) -> Error {
 }
 
 /// Visit each owner with its distinct ancestors, including itself.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "Positions, traversal marks and totals use ordinals from the same entry slice."
-)]
 pub(in crate::authority) fn visit_ancestors<T: Deref<Target = Entry>>(
     entries: &[T],
     max_ancestors: usize,
-    mut visit: impl FnMut(usize, &[usize], Aggregate) -> Result<(), Error>,
+    mut visit: impl FnMut(usize, &Entry, &Accepted, &[usize], Aggregate) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut traversal = None;
     let mut ancestors = Vec::new();
@@ -49,7 +45,13 @@ pub(in crate::authority) fn visit_ancestors<T: Deref<Target = Entry>>(
             if max_ancestors == 0 {
                 return Err(Reject::ExceededMaximumAncestorsCount.into());
             }
-            visit(root, std::slice::from_ref(&root), Aggregate::one(own))?;
+            visit(
+                root,
+                entry,
+                own,
+                std::slice::from_ref(&root),
+                Aggregate::one(own),
+            )?;
             continue;
         }
         if own.parents.contains(&hash) {
@@ -66,7 +68,9 @@ pub(in crate::authority) fn visit_ancestors<T: Deref<Target = Entry>>(
                 .collect();
             (positions, vec![usize::MAX; entries.len()])
         });
-        seen[root] = root;
+        if let Some(slot) = seen.get_mut(root) {
+            *slot = root;
+        }
         ancestors.clear();
         ancestors.push(root);
         let mut sum = Aggregate::one(own);
@@ -76,45 +80,41 @@ pub(in crate::authority) fn visit_ancestors<T: Deref<Target = Entry>>(
                 return Err(causal_cycle(entry.transaction.hash_ref()));
             }
             let index = positions.get(parent).copied();
-            if index.is_some_and(|index| seen[index] == root) {
+            if index.is_some_and(|index| seen.get(index) == Some(&root)) {
                 continue;
             }
             if ancestors.len() >= max_ancestors {
                 return Err(Reject::ExceededMaximumAncestorsCount.into());
             }
             let index = index.ok_or(Error::Stale)?;
-            let parent_acc = accepted(&entries[index])?;
+            let parent_acc = accepted(entries.get(index).ok_or(Error::Stale)?)?;
             sum = sum
                 .checked_add(Aggregate::one(parent_acc))
                 .ok_or_else(overflow)?;
-            seen[index] = root;
+            if let Some(slot) = seen.get_mut(index) {
+                *slot = root;
+            }
             ancestors.push(index);
             stack.extend(parent_acc.parents.iter());
         }
-        visit(root, &ancestors, sum)?;
+        visit(root, entry, own, &ancestors, sum)?;
     }
     Ok(())
 }
 
 /// Both neighborhoods aligned by ordinal with `entries`, avoiding a full-pool
 /// hash map when callers iterate members in slice order.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "The visitor supplies ordinals from entries."
-)]
 pub(in crate::authority) fn aggregates_slice<T: Deref<Target = Entry>>(
     entries: &[T],
     max_ancestors: usize,
 ) -> Result<Vec<NeighborhoodTotals>, Error> {
     let mut totals = vec![NeighborhoodTotals::default(); entries.len()];
-    visit_ancestors(entries, max_ancestors, |root, ancestors, sum| {
-        totals[root].ancestors = sum;
-        let own = Aggregate::one(accepted(&entries[root])?);
+    visit_ancestors(entries, max_ancestors, |root, _, own, ancestors, sum| {
+        totals.get_mut(root).ok_or(Error::Stale)?.ancestors = sum;
+        let own_agg = Aggregate::one(own);
         for &index in ancestors {
-            totals[index].descendants = totals[index]
-                .descendants
-                .checked_add(own)
-                .ok_or_else(overflow)?;
+            let cell = totals.get_mut(index).ok_or(Error::Stale)?;
+            cell.descendants = cell.descendants.checked_add(own_agg).ok_or_else(overflow)?;
         }
         Ok(())
     })?;

@@ -3,8 +3,8 @@
 mod collections;
 
 pub(crate) use collections::{
-    DeadlineCache, FastHashMap, FastHashSet, HashKeyBuildHasher, OutPointKey, OutPointMap,
-    OutPointSet, fast_hash_map, fast_hash_set, hash_set_max_capacity, out_point_map, out_point_set,
+    DeadlineCache, FastHashMap, FastHashSet, HashKeyBuildHasher, OutPointKey, fast_hash_map,
+    fast_hash_set, hash_set_max_capacity,
 };
 
 use ckb_types::{

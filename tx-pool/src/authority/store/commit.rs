@@ -256,7 +256,7 @@ impl Commit<'_> {
 pub(in crate::authority) enum PublishMode {
     /// Activate outbox via the background publisher.
     Standard,
-    /// Settle callback-free batches inline on the submitting thread.
+    /// Settle non-blocking batches inline on the submitting thread.
     Inline,
 }
 

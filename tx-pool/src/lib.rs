@@ -38,7 +38,7 @@
 //! ordinary writes race with the optimistic read phase). One dedicated
 //! publisher thread (`TxPoolPublisher`) invokes callbacks, relay, recent-reject,
 //! and estimator endpoints strictly after the commit lock opens, while local
-//! fast-path admissions cooperatively drain callback-free prefixes inline. One
+//! fast-path admissions cooperatively drain non-blocking prefixes inline. One
 //! template driver builds outside locks, pre-converts `JsonBlockTemplate`, and
 //! publishes after O(1) `accepted_detach_revision` or selected-owner validation. `TxPoolController` executes reads and mutations
 //! directly against `Weak<Pool>` under `RequestGate` backpressure and drain

@@ -6,7 +6,7 @@ use crate::authority::{
 
 impl<'a> Provider<'a> {
     fn new(store: &'a Store, snapshot: &'a Snapshot) -> Self {
-        Self::with_prefetched(store, snapshot, Premises::default(), &[], None)
+        Self::with_prefetched(store, snapshot, Premises::default(), None)
     }
 }
 use ckb_types::{
@@ -107,8 +107,7 @@ fn pool_cell_materialization_detaches_backing_reuses_cache_and_tracks_spender() 
     let mut provider = Provider {
         store: &store,
         snapshot: &snapshot,
-        prefetched_points: &[],
-        pool_owners: None,
+        prefetched: None,
         observed: RefCell::new(Observed::default()),
         max_bytes: 100_000,
         max_edges: 4,

@@ -3,7 +3,7 @@ use super::notice::Class;
 use super::residency::AcceptedResolution;
 use crate::error::Reject;
 pub(super) use crate::util::OutPointKey;
-use crate::util::{FastHashMap, OutPointMap, OutPointSet};
+use crate::util::{FastHashMap, FastHashSet};
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
@@ -277,7 +277,7 @@ pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<
 #[derive(Clone, Debug, Default)]
 pub(in crate::authority) struct Premises {
     owners: FastHashMap<[u8; 32], Option<Weak<Entry>>>,
-    spenders: OutPointMap<OutPointKey, Option<[u8; 32]>>,
+    spenders: FastHashMap<OutPointKey, Option<[u8; 32]>>,
     has_spent: bool,
 }
 
@@ -677,7 +677,7 @@ impl Entry {
 
     /// Find the first cell dependency of a live owner that appears in `spent`,
     /// returning a compact `OutPoint` suitable for rejection diagnostics.
-    pub(super) fn first_spent(&self, spent: &OutPointSet<OutPointKey>) -> Option<OutPoint> {
+    pub(super) fn first_spent(&self, spent: &FastHashSet<OutPointKey>) -> Option<OutPoint> {
         match &self.phase {
             Phase::Accepted(value) => value
                 .resolution

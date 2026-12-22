@@ -21,7 +21,7 @@ use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
     service::{BoundedTransaction, ChainReorgArgs},
-    util::{FastHashMap, FastHashSet, OutPointSet, fast_hash_set, out_point_set},
+    util::{FastHashMap, FastHashSet, fast_hash_set},
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;
@@ -202,7 +202,7 @@ fn extract_detached_txs(
 /// Canonical facts extracted off-lock from a fork transition.
 struct ChainFacts {
     attached: FastHashSet<[u8; 32]>,
-    spent: OutPointSet<OutPointKey>,
+    spent: FastHashSet<OutPointKey>,
     detached_headers: FastHashSet<[u8; 32]>,
     detached_transactions: FastHashSet<[u8; 32]>,
     detached: Vec<Arc<TransactionView>>,
@@ -219,7 +219,7 @@ impl ChainFacts {
             .map(|block| block.transactions_iter().len())
             .sum();
         let mut attached = fast_hash_set(tx_count);
-        let mut spent = out_point_set(tx_count);
+        let mut spent = fast_hash_set(tx_count);
         for block in attached_blocks {
             for (index, tx) in block.transactions_iter().enumerate() {
                 attached.insert(hash_key(tx.hash_ref()));

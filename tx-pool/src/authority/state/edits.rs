@@ -11,7 +11,7 @@ use crate::{
         model::{Accepted, Aggregate, Entry, Error, OutPointKey, Phase, Status, proposal_key},
         queue::Queues,
     },
-    util::{FastHashMap, FastHashSet, OutPointMap, fast_hash_map},
+    util::{FastHashMap, FastHashSet, fast_hash_map},
 };
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
@@ -347,7 +347,7 @@ impl AuthorityState {
         } else {
             FastHashMap::default()
         };
-        let mut new_spenders = OutPointMap::default();
+        let mut new_spenders = FastHashMap::default();
         for edit in edits {
             if edit.is_parent_update() {
                 continue;

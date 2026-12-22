@@ -225,7 +225,7 @@ impl State {
 pub(super) struct Outbox {
     state: Mutex<State>,
     // Only the publisher runs blocking endpoints. Inline activation shares
-    // this lease solely to drain a callback-free, in-memory prefix.
+    // this lease solely to drain a non-blocking, in-memory prefix.
     publisher: Mutex<Option<Endpoints>>,
     // Set when a caller sees `publisher` busy so the current holder wakes the
     // background owner upon release even if the queue looked empty earlier.

@@ -38,24 +38,23 @@ off-lock observations first. Once they hold, policy decisions (`membership`,
 `AuthorityState` directly—there is no second multi-shard read-set cache or
 optimistic conflict-retry loop for in-memory relations.
 
-Indexes over locally computed transaction digests and their proposal IDs use
-`FastHashMap` / `FastHashSet` (`HashKeyBuildHasher`). Verified live/committed
-outpoints (`AuthorityState::spenders`, `AuthorityState::cell_deps`, and
-internal membership/packing lookup tables) use `OutPointMap` / `OutPointSet`
-(`OutPointBuildHasher`), which mixes the unforgeable 64-bit blake2b digest
-prefix with a bijective Fibonacci-multiplied 32-bit output index over the owned
-36-byte `OutPointKey`. Unverified or attacker-chosen wire inputs (such as
-`AuthorityState::waiters` and off-lock `Premises`) retain the standard
-randomized `HashMap` / `HashSet`. Neither representation retains the
-transaction buffer. Resolution batches initial
-inputs, cell deps and static `SYSTEM_CELL` members under a single
+Indexes over transaction digests, proposal short IDs, and stack-owned 36-byte
+`OutPointKey`s (`AuthorityState::spenders`, `cell_deps`, `waiters`, off-lock
+`Premises`, and internal membership/packing lookup tables) share `FastHashMap` /
+`FastHashSet` (`HashKeyBuildHasher`), which mixes up to 128 bits of key bytes
+(plus Fibonacci-multiplied 32-bit output indices for 36-byte outpoints) with a
+per-process CSPRNG-initialized key via 128-bit folded multiplication so offline
+cross-node collision grinding cannot target either wire inputs or accepted
+indexes. Neither representation retains any transaction buffer. Resolution
+batches initial inputs, cell deps and static `SYSTEM_CELL` members under a single
 `Store::observe_resolution` read lock (skipping redundant RocksDB lookups on
 cached system cells and copying all pool cell payloads off-lock), and admission
 precomputes accepted base charges and compact relay hashes off-lock before
 entering `Store::commit_with`. Single-owner commits pass through stack-allocated
-`EditBatch::One` and zero-allocation `AccountUsage::check_single`, while P2P and
-proposal batches commit fresh prefixes in chunks of up to 32 transactions
-(`INGRESS_BATCH_CHUNK`) under a single write lock.
+`EditBatch::One` and `AccountUsage::plan_edits` (`UsageTransition`), while P2P
+and proposal batches commit fresh prefixes in chunks of up to 32 transactions
+(`INGRESS_BATCH_CHUNK`) under a single write lock via
+`Commit::commit_fresh_resolve_prefix`.
 
 ## Reorganization planning and commit
 
@@ -63,7 +62,7 @@ proposal batches commit fresh prefixes in chunks of up to 32 transactions
 (`pending: AtomicUsize` + `Mutex<()>` + `Condvar`). Normal writes
 (`commit_with`), heavy full-pool captures (`capture`) and rank installs yield
 before contending for `state` whenever `reorg.pending > 0`, while fast point
-reads (`point`, `observe_resolution`, `read_template`, `capture_summary`,
+reads (`point`, `observe_resolution`, `read_template_at`, `capture_summary`,
 `live_cell`, `compact_lookup`) never block on `ReorgGate`.
 
 `chain::commit_reconcile` runs in three phases:
@@ -100,7 +99,7 @@ and compact `AcceptedResolution::from_resolved` off-lock. Inside `Store::commit_
 
 1. `state.validate_premises` confirms the chain view, observed owners and spenders still match.
 2. `evaluate_admission` inspects live `state.spenders`, `state.children` and `state.cell_deps` to compute the complete RBF victim closure `{A, C}`, validate backing, check producer ancestry and late-producer readers, and run unified capacity eviction if needed.
-3. `retain_replacement_history` fits the whole group against history and pipeline capacity, crediting the previous candidate reservation. It retires older records only if the new group fits within the remaining mutation budget.
+3. `plan_replacement_history` fits the whole group against history and pipeline capacity, crediting the previous candidate reservation. It retires older records only if the new group fits within the remaining mutation budget.
 4. `state.preflight_edits` checks revision arithmetic, proposal short-ID uniqueness, peer bans, accepted-spender uniqueness, exact inline `AccountUsage` quotas and wake-pass bounds.
 5. `outbox.commit` reserves the complete ordered notice batch.
 6. `state.apply_edits` updates ownership, indexes, queues and resource charges together.
@@ -165,9 +164,10 @@ Allocation follows Rust's abort-on-OOM contract.
 
 For lifecycle transitions (`apply_lifecycle`), owner edits install against the
 old view first, then `gap_count` and `proposed_count` advance against the new
-snapshot using the final owner table (bounded by `ProposalView` deltas when the
-window is small, or full scan when large), and committed transaction hashes
-record into the bounded LRU cache keyed by proposal short ID.
+snapshot using `LifecycleProposals` (either bounded `ProposalView` raw deltas or
+the pre-collected changed owner subset, never scanning all owners under the
+write lock), and committed transaction hashes record into the bounded LRU cache
+keyed by proposal short ID.
 
 ## Dependency, replacement and eviction decisions
 
