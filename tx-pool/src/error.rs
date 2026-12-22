@@ -35,6 +35,10 @@ pub(crate) fn handle_recv_error(error: RecvError) -> OtherError {
     OtherError::new(format!("RecvError {error}"))
 }
 
+pub(crate) fn recv_closed_error() -> OtherError {
+    handle_recv_error(RecvError)
+}
+
 pub(crate) fn handle_send_cmd_error<T: fmt::Debug>(error: SendError<T>) -> OtherError {
     OtherError::new(format!("send command fails: {error:?}"))
 }

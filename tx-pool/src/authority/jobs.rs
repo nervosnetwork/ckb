@@ -177,34 +177,20 @@ pub(super) fn try_verify_local_sync(
     })
 }
 
-pub(super) async fn verify_with_compute(
+/// Verify `resolved` against `snapshot` (or check `resolved.premises` to
+/// capture the paired snapshot when `snapshot` is `None`).
+pub(super) async fn verify(
     store: &Store,
+    snapshot: Option<Arc<Snapshot>>,
     entry: &Entry,
     resolved: Arc<Resolved>,
     config: &TxPoolConfig,
     runtime: VerifyRuntime<'_>,
 ) -> Result<Verified, Error> {
-    let snapshot = store.snapshot_checked(resolved.view, &resolved.premises)?;
-    verify_with_snapshot(
-        #[cfg(any(test, feature = "internal"))]
-        store,
-        snapshot,
-        entry,
-        resolved,
-        config,
-        runtime,
-    )
-    .await
-}
-
-pub(super) async fn verify_with_snapshot(
-    #[cfg(any(test, feature = "internal"))] store: &Store,
-    snapshot: Arc<Snapshot>,
-    entry: &Entry,
-    resolved: Arc<Resolved>,
-    config: &TxPoolConfig,
-    runtime: VerifyRuntime<'_>,
-) -> Result<Verified, Error> {
+    let snapshot = match snapshot {
+        Some(snapshot) => snapshot,
+        None => store.snapshot_checked(resolved.view, &resolved.premises)?,
+    };
     let cache = runtime.cache;
     #[cfg(any(test, feature = "internal"))]
     let mut runtime = runtime;
@@ -212,6 +198,7 @@ pub(super) async fn verify_with_snapshot(
     if runtime.before_prepare.is_none() {
         runtime.before_prepare = store.verify_observer_task(entry.transaction.hash_ref());
     }
+    let _ = store;
     let environment = Arc::new(environment(status(&snapshot, &entry.proposal()), &snapshot));
     let max_cycles = entry
         .source

@@ -2,7 +2,7 @@
 
 use super::super::model::{Premises, Resolved, hash_key};
 use super::super::store::PublishMode;
-use super::{membership::Admission, *};
+use super::*;
 use ckb_snapshot::Snapshot;
 
 // Verification/admission capacity is an ordinary local refusal. Errors from
@@ -218,17 +218,8 @@ impl Pool {
         match decision {
             LocalDecision::Admit(verified) => {
                 self.open()?;
-                membership::PreparedAdmissionInput::new(
-                    &ctx.candidate,
-                    verified,
-                    &self.config,
-                    Admission::Commit,
-                )?
-                .commit_with_publish(
-                    &self.store,
-                    ctx.before.clone(),
-                    PublishMode::Inline,
-                )
+                membership::PreparedAdmissionInput::new(&ctx.candidate, verified, &self.config)?
+                    .commit_with_publish(&self.store, ctx.before.clone(), PublishMode::Inline)
             }
             LocalDecision::Reject(reject, premises) => {
                 let batch = self.commit_local_rejection(
@@ -250,10 +241,9 @@ impl Pool {
         cpu: ComputePermit,
     ) -> Result<LocalDecision, Error> {
         let mut local_commands = self.local_commands.clone();
-        let verified = jobs::verify_with_snapshot(
-            #[cfg(any(test, feature = "internal"))]
+        let verified = jobs::verify(
             &self.store,
-            snapshot,
+            Some(snapshot),
             &ctx.candidate,
             Arc::clone(&resolved),
             &self.config,
@@ -312,18 +302,9 @@ impl Pool {
                     cycles: verified.cycles(),
                     fee: verified.resolved().fee,
                 };
-                let mode = if preview {
-                    Admission::Preview
-                } else {
-                    Admission::Commit
-                };
-                let prepared = membership::PreparedAdmissionInput::new(
-                    &candidate,
-                    &verified,
-                    &self.config,
-                    mode,
-                )
-                .map_err(capacity_rejection)?;
+                let prepared =
+                    membership::PreparedAdmissionInput::new(&candidate, &verified, &self.config)
+                        .map_err(capacity_rejection)?;
                 let (batch, rejection) = if preview {
                     prepared
                         .preview(&self.store, before)

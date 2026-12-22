@@ -7,7 +7,7 @@ use crate::authority::service::{
     VerificationControl,
 };
 use crate::block_assembler::BoundedCandidateUncle;
-use crate::error::{Reject, handle_recv_error, handle_send_cmd_error};
+use crate::error::{Reject, handle_recv_error, handle_send_cmd_error, recv_closed_error};
 use crate::service::gate::RequestPermit;
 use crate::service::message::ClearScope;
 use crate::service::{
@@ -15,7 +15,7 @@ use crate::service::{
     ChainReorgArgs, ChainReorgPayloadLimit, RemoteTxBatchOutcome, RequestGate, bound_fixed_ids,
     bound_notify_txs, bound_remote_txs,
 };
-use crate::util::block_offload;
+use crate::util::{block_offload, block_on_offload};
 use ckb_async_runtime::Handle;
 use ckb_channel::oneshot;
 use ckb_error::{AnyError, OtherError};
@@ -106,7 +106,7 @@ async fn await_spawned<T>(
     task: tokio::task::JoinHandle<Result<T, AnyError>>,
 ) -> Result<T, AnyError> {
     task.await
-        .map_err(|_| AnyError::from(handle_recv_error(oneshot::RecvError)))?
+        .map_err(|_| AnyError::from(recv_closed_error()))?
 }
 
 /// Zero-clone borrowed fault/unwind guard context shared by `&TxPoolController`
@@ -122,6 +122,12 @@ impl DirectGuard<'_> {
         pool.fault();
         self.gate.close();
         self.signal.cancel();
+    }
+
+    fn escalate_if_fault(self, pool: &Pool, error: &Error) {
+        if matches!(error, Error::Fault(_)) {
+            self.escalate_fault(pool);
+        }
     }
 
     fn fault_on_unwind(self, pool: &Pool) -> AnyError {
@@ -339,7 +345,7 @@ impl TxPoolController {
             }
             return Ok(());
         }
-        block_offload(|| self.handle.block_on(self.gate.wait_ready(false)))
+        block_on_offload(&self.handle, self.gate.wait_ready(false))
     }
 
     fn run_read_sync_nested<T, E: Into<AnyError>>(
@@ -384,9 +390,8 @@ impl TxPoolController {
     {
         let _permit = self.gate.try_admit(lane)?;
         let direct = self.direct_context();
-        block_offload(|| {
-            self.handle
-                .block_on(async move { direct.execute_async(allow_prestart, operation).await })
+        block_on_offload(&self.handle, async move {
+            direct.execute_async(allow_prestart, operation).await
         })
     }
 
@@ -420,11 +425,9 @@ impl TxPoolController {
         // Chain completion must remain available while transaction operations
         // await Resume. Backpressure preserves every ordered control, even
         // when the bounded lane is occupied by an earlier transition.
-        block_offload(|| {
-            self.handle
-                .block_on(self.chain_control_sender.send(command))
-        })
-        .map_err(|error| OtherError::new(format!("send ordered chain control fails: {error}")))?;
+        block_on_offload(&self.handle, self.chain_control_sender.send(command)).map_err(
+            |error| OtherError::new(format!("send ordered chain control fails: {error}")),
+        )?;
         block_offload(|| response.recv())
             .map_err(handle_recv_error)
             .map_err(Into::into)
@@ -507,17 +510,20 @@ impl TxPoolController {
             drop(permit);
             let _ = reply_tx.send(settled);
         });
-        block_offload(|| {
-            self.handle.block_on(async move {
-                match tokio::time::timeout_at(deadline, reply_rx).await {
-                    Ok(Ok(Ok(Ok(_)))) if tokio::time::Instant::now() >= deadline => {
+        block_on_offload(&self.handle, async move {
+            match tokio::time::timeout_at(deadline, reply_rx).await {
+                Ok(Ok(response)) => {
+                    if response.as_ref().is_ok_and(Result::is_ok)
+                        && tokio::time::Instant::now() >= deadline
+                    {
                         Ok(Err(Error::Full("template refresh timeout".into()).into()))
+                    } else {
+                        response
                     }
-                    Ok(Ok(response)) => response,
-                    Ok(Err(_)) => Err(handle_recv_error(oneshot::RecvError).into()),
-                    Err(_) => template_timeout_outcome(callback, &self.gate),
                 }
-            })
+                Ok(Err(_)) => Err(recv_closed_error().into()),
+                Err(_) => template_timeout_outcome(callback, &self.gate),
+            }
         })
     }
 
@@ -573,7 +579,7 @@ impl TxPoolController {
         // admitted operation whose response is still pending needs to wait.
         match submission.as_mut().now_or_never() {
             Some(result) => result,
-            None => block_offload(|| self.handle.block_on(submission)),
+            None => block_on_offload(&self.handle, submission),
         }
     }
 
@@ -604,7 +610,7 @@ impl TxPoolController {
                         .settle_error(&pool, pool.wait_batch(batch).await)?;
                     Ok(result)
                 }
-                Err(_) => Err(AnyError::from(handle_recv_error(oneshot::RecvError))),
+                Err(_) => Err(AnyError::from(recv_closed_error())),
             },
             Err((PushErrorKind::Closed, job)) => {
                 drop(job);
@@ -723,9 +729,7 @@ impl TxPoolController {
                 {
                     Ok(Ok(())) => Ok(RemoteTxBatchOutcome::complete(offered)),
                     Ok(Err((completed, error))) => {
-                        if matches!(error, Error::Fault(_)) {
-                            direct.guard().escalate_fault(&pool);
-                        }
+                        direct.guard().escalate_if_fault(&pool, &error);
                         Ok(RemoteTxBatchOutcome::failed(
                             offered,
                             completed,

@@ -43,6 +43,18 @@ where
     }
 }
 
+fn read_changed_command(
+    command: &mut watch::Receiver<ChunkCommand>,
+    changed: Result<(), watch::error::RecvError>,
+) -> ChunkCommand {
+    changed.map_or(ChunkCommand::Stop, |_| command.borrow_and_update().clone())
+}
+
+fn is_consensus_failure(result: &Result<TerminatedResult, Error>) -> bool {
+    matches!(result, Ok(res) if res.exit_code != 0)
+        || matches!(result, Err(err) if *err != Error::Pause)
+}
+
 impl VmRunner<'_> {
     /// A slice returns the scheduler only after it stops. Joining it both
     /// acknowledges suspension and accounts for its CPU time, before any resume.
@@ -65,13 +77,8 @@ impl VmRunner<'_> {
                     if desired == ChunkCommand::Stop {
                         return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
                     }
-                    desired = self
-                        .command
-                        .changed()
-                        .await
-                        .map_or(ChunkCommand::Stop, |_| {
-                            self.command.borrow_and_update().clone()
-                        });
+                    let changed = self.command.changed().await;
+                    desired = read_changed_command(self.command, changed);
                 }
             }
             if let Some(lease) = &mut self.permit
@@ -80,9 +87,7 @@ impl VmRunner<'_> {
                 tokio::select! {
                     biased;
                     changed = self.command.changed() => {
-                        desired = changed.map_or(ChunkCommand::Stop, |_| {
-                            self.command.borrow_and_update().clone()
-                        });
+                        desired = read_changed_command(self.command, changed);
                         continue;
                     }
                     acquired = lease.acquire() => {
@@ -113,23 +118,16 @@ impl VmRunner<'_> {
                 *remaining = remaining.saturating_sub(elapsed);
             }
             let exhausted = self.remaining == Some(Duration::ZERO);
+            // Determined consensus failures must always reach canonical
+            // attribution (and rejection/peer-ban handling), even when
+            // the slice simultaneously exhausted its CPU-time budget.
+            if is_consensus_failure(&result) {
+                return result.map(Some);
+            }
             match result {
-                // Determined consensus failures must always reach canonical
-                // attribution (and rejection/peer-ban handling), even when
-                // the slice simultaneously exhausted its CPU-time budget.
-                Ok(result) if result.exit_code != 0 => return Ok(Some(result)),
-                Err(error) if error != Error::Pause => return Err(error),
-                Ok(result) => {
-                    if exhausted {
-                        return Ok(None);
-                    }
-                    return Ok(Some(result));
-                }
-                Err(_) => {
-                    if exhausted {
-                        return Ok(None);
-                    }
-                }
+                Ok(result) => return Ok((!exhausted).then_some(result)),
+                Err(_) if exhausted => return Ok(None),
+                Err(_) => {}
             }
         }
     }
@@ -195,11 +193,10 @@ fn unmeasured_result(
     result: Result<TerminatedResult, Error>,
     error: io::Error,
 ) -> Result<TerminatedResult, Error> {
-    let interrupted = clock_failure(error);
-    match result {
-        Ok(result) if result.exit_code != 0 => Ok(result),
-        Err(error) if error != Error::Pause => Err(error),
-        _ => Err(interrupted),
+    if is_consensus_failure(&result) {
+        result
+    } else {
+        Err(clock_failure(error))
     }
 }
 
@@ -268,9 +265,7 @@ impl<T> VmTask<T> {
                     self.pause.interrupt();
                 }
                 changed = command.changed(), if *desired != ChunkCommand::Stop => {
-                    *desired = changed.map_or(ChunkCommand::Stop, |_| {
-                        command.borrow_and_update().clone()
-                    });
+                    *desired = read_changed_command(command, changed);
                     if *desired != ChunkCommand::Resume {
                         self.pause.interrupt();
                     }

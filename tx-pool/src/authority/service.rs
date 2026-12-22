@@ -499,6 +499,17 @@ impl Pool {
             .then_some(self.local_headroom_cpu.as_ref())
             .flatten();
         loop {
+            match self.channel_ready(channel) {
+                Ok(()) => {}
+                Err(Error::Full(_)) => {
+                    let mut commands = channel.clone();
+                    self.race_stop(commands.wait_for(|command| *command != ChunkCommand::Suspend))
+                        .await?
+                        .map_err(|_| Error::Closed)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
             let cpu = match headroom {
                 Some(headroom) => tokio::select! {
                     permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,

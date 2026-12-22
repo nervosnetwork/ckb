@@ -135,9 +135,8 @@ pub(super) struct PreparedAdmissionInput<'a> {
     accepted_resolution: Arc<AcceptedResolution>,
     base_charge: Amount,
     context_sensitive: bool,
-    compact_hash: Option<Byte32>,
+    compact_hash: Byte32,
     config: &'a TxPoolConfig,
-    admission: Admission,
 }
 
 impl<'a> PreparedAdmissionInput<'a> {
@@ -145,7 +144,6 @@ impl<'a> PreparedAdmissionInput<'a> {
         candidate: &'a Arc<Entry>,
         verified: &'a Verified,
         config: &'a TxPoolConfig,
-        admission: Admission,
     ) -> Result<Self, Error> {
         let resolved = verified.resolved();
         let accepted_resolution = AcceptedResolution::from_resolved(&resolved.transaction);
@@ -156,9 +154,7 @@ impl<'a> PreparedAdmissionInput<'a> {
             verified.cycles(),
         )?;
         let context_sensitive = transaction_depends_on_time(&resolved.transaction);
-        let compact_hash = admission
-            .is_submission()
-            .then(|| compact_packed(candidate.transaction.hash_ref()));
+        let compact_hash = compact_packed(candidate.transaction.hash_ref());
         Ok(Self {
             candidate,
             verified,
@@ -167,7 +163,6 @@ impl<'a> PreparedAdmissionInput<'a> {
             context_sensitive,
             compact_hash,
             config,
-            admission,
         })
     }
 
@@ -181,7 +176,7 @@ impl<'a> PreparedAdmissionInput<'a> {
         store.preview_with(|state, limits, now| {
             #[cfg(test)]
             store.run_preview_observer(self.candidate.transaction.hash_ref());
-            match plan_admission_transition(state, limits, before, self)? {
+            match plan_admission_transition(state, limits, before, self, Admission::Preview)? {
                 PlannedAdmission::Rejected(reject) => Ok(Some(reject)),
                 PlannedAdmission::Accepted(edits, _) => {
                     state.preflight_edits(edits.as_slice(), limits, now, &[])?;
@@ -207,18 +202,35 @@ impl<'a> PreparedAdmissionInput<'a> {
         before: Option<Arc<Entry>>,
         publish: PublishMode,
     ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-        if self.admission == Admission::Preview {
-            return Ok((None, self.preview(store, before)?));
-        }
+        self.commit_mode(store, before, Admission::Commit, publish)
+    }
+
+    /// Seed an internal fixture without displacing existing owners or emitting effects.
+    #[cfg(any(test, feature = "internal"))]
+    pub(super) fn plug(
+        &self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+    ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
+        self.commit_mode(store, before, Admission::Plug, PublishMode::Standard)
+    }
+
+    fn commit_mode(
+        &self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+        admission: Admission,
+        publish: PublishMode,
+    ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
         let candidate_hash_b32 = self.candidate.hash();
         let (reject, batch) = store.commit_with_publish(publish, |tx| {
             let retire = before
                 .as_ref()
                 .filter(|entry| Arc::ptr_eq(entry, self.candidate))
                 .cloned();
-            match plan_admission_transition(tx.state(), tx.limits(), before, self)? {
+            match plan_admission_transition(tx.state(), tx.limits(), before, self, admission)? {
                 PlannedAdmission::Rejected(reject) => {
-                    if self.admission.is_submission() {
+                    if admission.is_submission() {
                         ingress::commit_rejection_locked(
                             tx,
                             retire,
@@ -398,8 +410,9 @@ fn evaluate_admission(
     state: &AuthorityState,
     limits: &Limits,
     input: &PreparedAdmissionInput<'_>,
+    admission: Admission,
 ) -> Result<PreparedAdmission, Error> {
-    if input.admission.enforces_min_fee_rate() {
+    if admission.enforces_min_fee_rate() {
         enforce_post_verify_min_fee_rate(input.verified, input.config)?;
     }
     let conflicts = rbf(state, input.candidate, input.verified, input.config)?;
@@ -559,14 +572,11 @@ fn build_removal_edits(
 
 fn accepted_effect(
     admitted: &Entry,
-    compact_hash: Option<Byte32>,
+    compact_hash: Byte32,
     ancestors: Aggregate,
     descendants: Aggregate,
     status: Status,
-) -> Result<Option<Effect>, Error> {
-    let Some(compact_hash) = compact_hash else {
-        return Ok(None);
-    };
+) -> Result<Effect, Error> {
     let entry_snap = entry_snapshot(
         admitted,
         NeighborhoodTotals {
@@ -574,12 +584,12 @@ fn accepted_effect(
             descendants,
         },
     )?;
-    Ok(Some(Effect::accepted_with_hash(
+    Ok(Effect::accepted_with_hash(
         entry_snap,
         compact_hash,
         status,
         admitted.source.residency_peer(),
-    )))
+    ))
 }
 
 #[derive(Default)]
@@ -732,6 +742,7 @@ fn plan_admission_transition(
     limits: &Limits,
     before: Option<Arc<Entry>>,
     input: &PreparedAdmissionInput<'_>,
+    admission: Admission,
 ) -> Result<PlannedAdmission, Error> {
     let resolved = input.verified.resolved();
     let candidate_hash = input.candidate.hash_bytes();
@@ -749,16 +760,14 @@ fn plan_admission_transition(
             input.candidate.hash(),
         )));
     }
-    let compact_hash = input.compact_hash.clone();
     let config = input.config;
-    let admission = input.admission;
     #[cfg(any(test, feature = "internal"))]
     if admission == Admission::Plug && before.is_some() {
         return Ok(PlannedAdmission::Rejected(Reject::Full(
             "internal insertion would displace an owner".into(),
         )));
     }
-    let mut prepared = match evaluate_admission(state, limits, input) {
+    let mut prepared = match evaluate_admission(state, limits, input, admission) {
         Ok(prepared) => prepared,
         Err(Error::Rejected(reject)) => return Ok(PlannedAdmission::Rejected(reject)),
         Err(error) => return Err(error),
@@ -782,13 +791,18 @@ fn plan_admission_transition(
             .iter()
             .filter(|h| !prepared.removed.contains(*h)),
     )?;
-    let candidate_effect = accepted_effect(
-        &prepared.admitted,
-        compact_hash,
-        ancestors_agg,
-        descendants_agg,
-        admitted_status,
-    )?;
+    let candidate_effect = admission
+        .is_submission()
+        .then(|| {
+            accepted_effect(
+                &prepared.admitted,
+                input.compact_hash.clone(),
+                ancestors_agg,
+                descendants_agg,
+                admitted_status,
+            )
+        })
+        .transpose()?;
     let strict_ancestors = (prepared.late_entries.is_empty()
         && !prepared.candidate_ancestors.is_empty()
         && prepared

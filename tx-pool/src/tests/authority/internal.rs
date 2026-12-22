@@ -19,7 +19,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 #[cfg(feature = "internal")]
 use super::super::{
-    membership::{self, Admission},
+    membership,
     model::{Entry, Phase, Source},
     store::Captured,
 };
@@ -238,15 +238,11 @@ impl Pool {
                     Source::Local,
                     Phase::Resolve,
                 )?;
-                let prepared = membership::PreparedAdmissionInput::new(
-                    &candidate,
-                    &verified,
-                    &self.config,
-                    Admission::Plug,
-                )?;
+                let prepared =
+                    membership::PreparedAdmissionInput::new(&candidate, &verified, &self.config)?;
                 match self
                     .commit_attempt(|| {
-                        let (batch, reject) = prepared.commit(&self.store, None)?;
+                        let (batch, reject) = prepared.plug(&self.store, None)?;
                         reject.map_or(Ok(batch), |r| Err(Error::Rejected(r)))
                     })
                     .await

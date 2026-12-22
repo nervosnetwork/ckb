@@ -19,8 +19,9 @@ pub(in crate::authority) async fn verify(
     commands: &mut watch::Receiver<ChunkCommand>,
     _compute: &ComputePermit,
 ) -> Result<Verified, Error> {
-    verify_with_compute(
+    super::verify(
         store,
+        None,
         entry,
         resolved,
         config,

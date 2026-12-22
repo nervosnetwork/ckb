@@ -1,6 +1,6 @@
 //! Worker execution and complete job settlement for the single `Pool`.
 
-use super::{membership::Admission, *};
+use super::*;
 use crate::verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL};
 
 /// Remote transactions burning at least this much VM CPU trigger work-conserving
@@ -200,21 +200,17 @@ impl Pool {
         if !job.current() {
             return Ok(false);
         }
-        let result = match membership::PreparedAdmissionInput::new(
-            &job.entry,
-            verified,
-            &self.config,
-            Admission::Commit,
-        ) {
-            Ok(prepared) => {
-                self.commit_attempt(|| {
-                    self.open()?;
-                    prepared.commit(&self.store, Some(Arc::clone(&job.entry)))
-                })
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let result =
+            match membership::PreparedAdmissionInput::new(&job.entry, verified, &self.config) {
+                Ok(prepared) => {
+                    self.commit_attempt(|| {
+                        self.open()?;
+                        prepared.commit(&self.store, Some(Arc::clone(&job.entry)))
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            };
         match result {
             Ok(_) => Ok(true),
             Err(error) => {
@@ -246,30 +242,15 @@ impl Pool {
             .await;
         let runtime = crate::verification::VerifyRuntime::new(&self.cache, commands, &self.compute)
             .with_permit(PermitLease::new(&mut cpu, &self.cpu, self.compute.signal()));
-        let verified = match snapshot {
-            Some(snapshot) => {
-                jobs::verify_with_snapshot(
-                    #[cfg(any(test, feature = "internal"))]
-                    &self.store,
-                    snapshot,
-                    &job.entry,
-                    Arc::clone(&resolved),
-                    &self.config,
-                    runtime,
-                )
-                .await
-            }
-            None => {
-                jobs::verify_with_compute(
-                    &self.store,
-                    &job.entry,
-                    Arc::clone(&resolved),
-                    &self.config,
-                    runtime,
-                )
-                .await
-            }
-        };
+        let verified = jobs::verify(
+            &self.store,
+            snapshot,
+            &job.entry,
+            Arc::clone(&resolved),
+            &self.config,
+            runtime,
+        )
+        .await;
         if !self.store.is_stopped()
             && matches!(verified, Err(Error::Rejected(Reject::ExcessiveVerifyTime)))
         {

@@ -81,6 +81,15 @@ pub(crate) fn block_offload<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Run an async future to completion on `handle` from a synchronous caller,
+/// offloading off Tokio's multi-threaded async worker pool when needed.
+pub(crate) fn block_on_offload<F: std::future::Future>(
+    handle: &ckb_async_runtime::Handle,
+    future: F,
+) -> F::Output {
+    block_offload(|| handle.block_on(future))
+}
+
 /// Lightweight RAII drop guard that runs a cleanup closure unless disarmed.
 pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);
 

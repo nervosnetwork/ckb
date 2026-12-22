@@ -535,10 +535,15 @@ impl DetailMeta {
     }
 }
 
-enum DetailLookup {
+enum DetailProbe {
     Ready(PoolTxDetailInfo),
     NeedsOffload,
-    NeedsRebuild(Option<DetailMeta>),
+    NeedsRebuild,
+}
+
+enum DetailRebuildCheck {
+    Ready(PoolTxDetailInfo),
+    Rebuild(DetailMeta),
 }
 
 pub(super) struct CompactLookup {
@@ -599,37 +604,56 @@ impl Store {
     /// Single authoritative rule for whether `state` can answer `get_tx_detail`
     /// without a full-pool `RankedPriorities::rebuild`.
     ///
-    /// When `allow_walk` is `false` (inline non-blocking probe), returns
-    /// `NeedsOffload` whenever ranking or ancestor aggregation is too large for
-    /// an async worker. Cold queries always return `NeedsRebuild` immediately
-    /// without running `ancestor_sum`.
-    fn lookup_detail_under_read(
+    /// Proposed entries have no pending rank, but still enforce the whole-pool
+    /// ancestor check when the caller supplies an uncertified stricter limit.
+    fn can_answer_detail_without_rebuild(
+        state: &AuthorityState,
+        status: Status,
+        ranks: Option<&RankedPriorities>,
+        limit: usize,
+    ) -> bool {
+        ranks.is_some() || (status == Status::Proposed && state.certifies_ancestor_limit(limit))
+    }
+
+    fn detail_info_under_read(
+        state: &AuthorityState,
+        owner: &Entry,
+        value: &Accepted,
+        status: Status,
+        ranks: Option<&RankedPriorities>,
+        limit: usize,
+    ) -> Result<PoolTxDetailInfo, Error> {
+        let ancestors = state.ancestor_sum(owner, limit)?;
+        DetailMeta::capture(state, owner, value, status).into_info(ancestors, ranks)
+    }
+
+    /// Lightweight `get_tx_detail` probe that skips `DetailMeta::capture` and
+    /// `ancestor_sum` on cold misses.
+    fn probe_detail_under_read(
         state: &AuthorityState,
         key: &[u8; 32],
         limit: usize,
         allow_walk: bool,
-    ) -> Result<DetailLookup, Error> {
+    ) -> Result<DetailProbe, Error> {
         let Some(owner) = state.owners.get(key) else {
-            return Ok(DetailLookup::Ready(PoolTxDetailInfo::with_unknown()));
+            return Ok(DetailProbe::Ready(PoolTxDetailInfo::with_unknown()));
         };
         let Some(value) = owner.accepted() else {
-            return Ok(DetailLookup::Ready(PoolTxDetailInfo::with_unknown()));
+            return Ok(DetailProbe::Ready(PoolTxDetailInfo::with_unknown()));
         };
         let ranks = state.unproposed_ranks(limit);
         let status = value.status(&owner.transaction, &state.snapshot);
-        // Proposed has no pending position, but still enforces the whole-pool
-        // ancestor check when the caller supplies an uncertified stricter limit.
-        if !(ranks.is_some()
-            || (status == Status::Proposed && state.certifies_ancestor_limit(limit)))
-        {
-            let meta = allow_walk.then(|| DetailMeta::capture(state, owner, value, status));
-            return Ok(DetailLookup::NeedsRebuild(meta));
+        if !Self::can_answer_detail_without_rebuild(state, status, ranks, limit) {
+            return Ok(DetailProbe::NeedsRebuild);
         }
-        let ancestors = if allow_walk {
-            state.ancestor_sum(owner, limit)?
-        } else if status == Status::Proposed {
+        if allow_walk {
+            return Ok(DetailProbe::Ready(Self::detail_info_under_read(
+                state, owner, value, status, ranks, limit,
+            )?));
+        }
+        let ancestors = if status == Status::Proposed {
             if !value.parents.is_empty() || limit == 0 {
-                return Ok(DetailLookup::NeedsOffload);
+                return Ok(DetailProbe::NeedsOffload);
             }
             Aggregate::one(value)
         } else if let Some(ranks) = ranks.filter(|ranks| ranks.fits_inline())
@@ -637,11 +661,38 @@ impl Store {
         {
             sum
         } else {
-            return Ok(DetailLookup::NeedsOffload);
+            return Ok(DetailProbe::NeedsOffload);
         };
-        Ok(DetailLookup::Ready(
+        Ok(DetailProbe::Ready(
             DetailMeta::capture(state, owner, value, status).into_info(ancestors, ranks)?,
         ))
+    }
+
+    /// Re-check live state inside the permitted rebuild path, returning either
+    /// an immediately answerable detail or the captured scalar metadata required
+    /// for off-lock `RankedPriorities::rebuild`.
+    fn check_detail_for_rebuild(
+        state: &AuthorityState,
+        key: &[u8; 32],
+        limit: usize,
+    ) -> Result<DetailRebuildCheck, Error> {
+        let Some(owner) = state.owners.get(key) else {
+            return Ok(DetailRebuildCheck::Ready(PoolTxDetailInfo::with_unknown()));
+        };
+        let Some(value) = owner.accepted() else {
+            return Ok(DetailRebuildCheck::Ready(PoolTxDetailInfo::with_unknown()));
+        };
+        let ranks = state.unproposed_ranks(limit);
+        let status = value.status(&owner.transaction, &state.snapshot);
+        if Self::can_answer_detail_without_rebuild(state, status, ranks, limit) {
+            Ok(DetailRebuildCheck::Ready(Self::detail_info_under_read(
+                state, owner, value, status, ranks, limit,
+            )?))
+        } else {
+            Ok(DetailRebuildCheck::Rebuild(DetailMeta::capture(
+                state, owner, value, status,
+            )))
+        }
     }
 
     /// Answer `get_tx_detail` without capturing the full pool or acquiring a
@@ -658,17 +709,17 @@ impl Store {
     ) -> Result<Option<PoolTxDetailInfo>, Error> {
         let key = hash_key(hash);
         if let Some(state) = self.try_state_read() {
-            match Self::lookup_detail_under_read(&state, &key, limit, false)? {
-                DetailLookup::Ready(info) => return Ok(Some(info)),
-                DetailLookup::NeedsRebuild(_) => return Ok(None),
-                DetailLookup::NeedsOffload => {}
+            match Self::probe_detail_under_read(&state, &key, limit, false)? {
+                DetailProbe::Ready(info) => return Ok(Some(info)),
+                DetailProbe::NeedsRebuild => return Ok(None),
+                DetailProbe::NeedsOffload => {}
             }
         }
         crate::util::block_offload(|| {
             let state = self.state_read();
-            match Self::lookup_detail_under_read(&state, &key, limit, true)? {
-                DetailLookup::Ready(info) => Ok(Some(info)),
-                DetailLookup::NeedsRebuild(_) | DetailLookup::NeedsOffload => Ok(None),
+            match Self::probe_detail_under_read(&state, &key, limit, true)? {
+                DetailProbe::Ready(info) => Ok(Some(info)),
+                DetailProbe::NeedsRebuild | DetailProbe::NeedsOffload => Ok(None),
             }
         })
     }
@@ -688,12 +739,9 @@ impl Store {
         let key = hash_key(hash);
         let (view, accepted_revision, snapshot, owners, meta) = {
             let state = self.state_read();
-            let meta = match Self::lookup_detail_under_read(&state, &key, limit, true)? {
-                DetailLookup::Ready(info) => return Ok(info),
-                DetailLookup::NeedsRebuild(Some(meta)) => meta,
-                DetailLookup::NeedsRebuild(None) | DetailLookup::NeedsOffload => {
-                    return Err(Error::Fault("detail rebuild lookup"));
-                }
+            let meta = match Self::check_detail_for_rebuild(&state, &key, limit)? {
+                DetailRebuildCheck::Ready(info) => return Ok(info),
+                DetailRebuildCheck::Rebuild(meta) => meta,
             };
             let owners = state.collect_owners(true);
             (

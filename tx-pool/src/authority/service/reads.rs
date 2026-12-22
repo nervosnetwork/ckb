@@ -1,7 +1,10 @@
 //! Read-only RPC, relay, template, and fee-estimation query facade on `Pool`.
 
 use super::{Error, Pool, query};
-use crate::{block_assembler::BoundedCandidateUncle, util::block_offload};
+use crate::{
+    block_assembler::BoundedCandidateUncle,
+    util::{block_offload, block_on_offload},
+};
 use ckb_async_runtime::Handle;
 use ckb_error::AnyError;
 use ckb_fee_estimator::FeeEstimator;
@@ -33,7 +36,7 @@ impl Pool {
             self.open()?;
             Ok(permit)
         } else {
-            block_offload(|| handle.block_on(slow()))
+            block_on_offload(handle, slow())
         }
     }
 
@@ -63,11 +66,11 @@ impl Pool {
 
     /// Run a bounded read query inline when a read slot is immediately free,
     /// falling back to waiting on `self.reads` without duplicating sync/async paths.
-    fn read_blocking<T>(
+    fn read_blocking<T, E: From<Error>>(
         &self,
         handle: &Handle,
-        query: impl FnOnce() -> Result<T, Error>,
-    ) -> Result<T, Error> {
+        query: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let _permit = self.read_permit_blocking(handle)?;
         block_offload(query)
     }
@@ -228,8 +231,7 @@ impl Pool {
         mode: EstimateMode,
         fallback: bool,
     ) -> Result<ckb_types::core::FeeRate, AnyError> {
-        let _permit = self.read_permit_blocking(handle)?;
-        block_offload(|| {
+        self.read_blocking(handle, || {
             match self
                 .estimator
                 .estimate_fee_rate_with_samples(mode, || query::fee_samples(&self.store))

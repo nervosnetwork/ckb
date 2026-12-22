@@ -152,6 +152,35 @@ where
     }
 }
 
+/// Run DAO script-size verification and contextual script-runner preparation
+/// shared by both synchronous fast-path and async VM verification.
+fn prepare_contextual_tx<DL>(
+    verifier: ContextualTransactionVerifier<DL>,
+    rtx: Arc<ResolvedTransaction>,
+    consensus: Arc<Consensus>,
+    data_loader: DL,
+    max_cycles: Cycle,
+    cache_entry: Option<ckb_verification::cache::ScriptVerificationProof>,
+) -> Result<ckb_verification::PreparedScriptVerification<DL>, Reject>
+where
+    DL: CellDataProvider
+        + HeaderProvider
+        + ExtensionProvider
+        + HeaderFieldsProvider
+        + EpochProvider
+        + Send
+        + Sync
+        + Clone
+        + 'static,
+{
+    DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
+        .verify()
+        .map_err(Reject::Verification)?;
+    verifier
+        .prepare_for_runner(max_cycles, cache_entry)
+        .map_err(Reject::Verification)
+}
+
 /// Synchronous fast path for uncapped local transaction verification when the
 /// sharded proof cache read lock is immediately available and local
 /// verification is running. Returns `None` if the cache lock is contended or
@@ -174,24 +203,26 @@ pub(crate) fn try_verify_rtx_sync(
     }
     let guard = cache.try_read().ok()?;
     let consensus = snapshot.cloned_consensus();
+    let data_loader = snapshot.as_data_loader();
     let verifier = ContextualTransactionVerifier::new(
         Arc::clone(rtx),
         Arc::clone(&consensus),
-        snapshot.as_data_loader(),
+        data_loader.clone(),
         tx_env,
     );
     let cache_entry = guard.lookup(verifier.cache_key());
     drop(guard);
     let timestamp = ckb_systemtime::unix_time_as_millis();
-    if let Err(err) =
-        DaoScriptSizeVerifier::new(Arc::clone(rtx), consensus, snapshot.borrow_as_data_loader())
-            .verify()
-    {
-        return Some(Err(Reject::Verification(err)));
-    }
-    let prepared = match verifier.prepare_for_runner(max_cycles, cache_entry) {
+    let prepared = match prepare_contextual_tx(
+        verifier,
+        Arc::clone(rtx),
+        consensus,
+        data_loader,
+        max_cycles,
+        cache_entry,
+    ) {
         Ok(prepared) => prepared,
-        Err(err) => return Some(Err(Reject::Verification(err))),
+        Err(reject) => return Some(Err(reject)),
     };
     let mut runner = SyncPauseRunner { pause };
     let outcome = match prepared.verify_with_runner(&mut runner).now_or_never()? {
@@ -319,12 +350,14 @@ where
             if let Some(hook) = before_prepare {
                 hook();
             }
-            DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
-                .verify()
-                .map_err(Reject::Verification)?;
-            verifier
-                .prepare_for_runner(max_cycles, cache_entry)
-                .map_err(Reject::Verification)
+            prepare_contextual_tx(
+                verifier,
+                rtx,
+                consensus,
+                data_loader,
+                max_cycles,
+                cache_entry,
+            )
         })
         .await
         .map_err(map_compute_dispatch_error)??;
