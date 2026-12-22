@@ -24,31 +24,24 @@ use std::collections::HashSet;
 use std::iter;
 use std::sync::Arc;
 
-/// Computed block DAO field and optional filtered owner subsequence.
-pub(crate) struct DaoResult {
-    pub(crate) dao: Byte32,
-    /// `None` when every input owner was retained; `Some(kept)` when any failed liveness.
-    pub(crate) filtered: Option<Vec<Arc<Entry>>>,
-}
-
 impl BlockAssembler {
-    /// Validate packed accepted owners in block order and compute the block DAO
-    /// field.
+    /// Validate packed accepted owners in block order, compact `owners` in
+    /// place to the order-preserving subsequence that passed liveness checks,
+    /// and compute the block DAO field.
     ///
     /// Materializes [`ResolvedTransaction`] transiently only for this check and
     /// DAO calculation, avoiding persistent resolved projections in the packing
-    /// cache.
+    /// cache and allocating zero extra owner vectors even when candidates fail.
     pub(crate) fn calc_dao(
         snapshot: &Snapshot,
         current_epoch: &EpochExt,
         cellbase: TransactionView,
-        owners: &[Arc<Entry>],
+        owners: &mut Vec<Arc<Entry>>,
         memo: &Mutex<CellLivenessMemo>,
-    ) -> Result<DaoResult, AnyError> {
+    ) -> Result<Byte32, AnyError> {
         let tip_header = snapshot.tip_header();
         let consensus = snapshot.consensus();
         let mut kept_rtx = Vec::with_capacity(owners.len());
-        let mut filtered: Option<Vec<Arc<Entry>>> = None;
 
         if !owners.is_empty() {
             let mut seen_inputs = HashSet::with_capacity(owners.len());
@@ -57,10 +50,15 @@ impl BlockAssembler {
             memo_guard.prepare_tip(snapshot);
             let memo_cell = RefCell::new(&mut *memo_guard);
 
-            for (index, owner) in owners.iter().enumerate() {
-                let rtx = owner.resolved_for_template().ok_or_else(|| {
-                    InternalErrorKind::Other.other("selected template transaction is not accepted")
-                })?;
+            let mut kept = 0usize;
+            for read in 0..owners.len() {
+                let rtx = owners
+                    .get(read)
+                    .and_then(|owner| owner.resolved_for_template())
+                    .ok_or_else(|| {
+                        InternalErrorKind::Other
+                            .other("selected template transaction is not accepted")
+                    })?;
                 // The chain-snapshot fallback goes through the per-tip memo;
                 // only the in-block overlay is rebuilt per entry.
                 let checker = MemoizedChecker {
@@ -80,19 +78,16 @@ impl BlockAssembler {
                         rtx.transaction.hash_ref(),
                         err
                     );
-                    if filtered.is_none() {
-                        let mut retained = Vec::with_capacity(owners.len().saturating_sub(1));
-                        retained.extend(owners.iter().take(index).cloned());
-                        filtered = Some(retained);
-                    }
                 } else {
                     transactions_checker.insert(&rtx.transaction);
                     kept_rtx.push(rtx);
-                    if let Some(retained) = &mut filtered {
-                        retained.push(Arc::clone(owner));
+                    if kept != read {
+                        owners.swap(kept, read);
                     }
+                    kept = kept.saturating_add(1);
                 }
             }
+            owners.truncate(kept);
         }
 
         let cellbase = ResolvedTransaction::dummy_resolve(cellbase);
@@ -100,6 +95,6 @@ impl BlockAssembler {
         let dao = DaoCalculator::new(consensus, &snapshot.borrow_as_data_loader())
             .dao_field_with_current_epoch(entries_iter, tip_header, current_epoch)?;
 
-        Ok(DaoResult { dao, filtered })
+        Ok(dao)
     }
 }

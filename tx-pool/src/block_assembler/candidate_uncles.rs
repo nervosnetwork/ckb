@@ -213,27 +213,21 @@ impl CandidateUncles {
         &mut self,
         uncle: &UncleBlockView,
     ) -> Result<bool, CandidateUncleMutationError> {
-        let number: BlockNumber = uncle.header().number();
-        let Entry::Occupied(mut entry) = self.map.entry(number) else {
-            return Ok(false);
-        };
-        if !entry.get().contains(uncle) {
+        if !self.contains(uncle) {
             return Ok(false);
         }
         let next_version = self
             .source_version
             .checked_add(1)
             .ok_or(CandidateUncleMutationError::SourceVersionExhausted)?;
-        let set = entry.get_mut();
-        set.remove(uncle);
-        if set.is_empty() {
-            entry.remove();
+        let removed = self.remove_entry(uncle);
+        if removed {
+            self.source_version = next_version;
         }
-        self.source_version = next_version;
-        Ok(true)
+        Ok(removed)
     }
 
-    fn remove_without_version(&mut self, uncle: &UncleBlockView) -> bool {
+    fn remove_entry(&mut self, uncle: &UncleBlockView) -> bool {
         let number: BlockNumber = uncle.header().number();
         if let Entry::Occupied(mut entry) = self.map.entry(number) {
             let set = entry.get_mut();
@@ -259,7 +253,7 @@ impl CandidateUncles {
             return Err(plan);
         }
         for uncle in &plan.stale {
-            self.remove_without_version(uncle);
+            self.remove_entry(uncle);
         }
         Ok(plan.stale)
     }

@@ -14,7 +14,6 @@ use crate::{
 use ckb_error::{AnyError, prelude::thiserror};
 use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
 use ckb_snapshot::Snapshot;
-use ckb_store::ChainStore;
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{core::TransactionView, packed::Bytes as PackedBytes};
 use ckb_verification::cache::{ScriptVerificationProof, TxVerificationCache};
@@ -277,11 +276,7 @@ impl Driver {
         let captured = self.store.capture_accepted();
         let selection = packing.selection_captured(&captured, self.max_ancestors)?;
         let snapshot = &captured.snapshot;
-        let epoch = snapshot
-            .consensus()
-            .next_epoch_ext(snapshot.tip_header(), &snapshot.borrow_as_data_loader())
-            .ok_or(BlockAssemblerError::MissingTipEpoch)?
-            .epoch();
+        let epoch = BlockAssembler::next_epoch(snapshot)?;
         let (prepared_uncles, prune) =
             self.assembler
                 .prepare_uncles(snapshot, &epoch)
@@ -317,31 +312,31 @@ impl Driver {
                 .ok_or(BlockAssemblerError::Overflow)?,
             snapshot.consensus().max_block_cycles(),
         );
-        let (packed_owners, validated_dao) =
+        let (mut packed_owners, validated_dao) =
             packing.pack_owners(&selection, &captured, self.max_ancestors, limits)?;
         let cellbase_hash = hash_key(&mandatory.cellbase.witness_hash());
         // Compute DAO only when not already validated for this exact
         // `(view, proposed_revision, cellbase, selected)` cut.
-        let (dao, filtered) = match validated_dao
+        let dao = match validated_dao
             .as_ref()
             .and_then(|cached| cached.dao_for(cellbase_hash))
         {
-            Some(dao) => (dao, None),
+            Some(dao) => dao,
             None => {
-                let result = BlockAssembler::calc_dao(
+                let original_len = packed_owners.len();
+                let dao = BlockAssembler::calc_dao(
                     snapshot,
                     &epoch,
                     mandatory.cellbase.clone(),
-                    &packed_owners,
+                    &mut packed_owners,
                     &self.assembler.cell_liveness_memo,
                 )?;
-                if result.filtered.is_none() {
-                    *validated_dao = Some(ValidatedDao::new(cellbase_hash, result.dao.clone()));
+                if packed_owners.len() == original_len {
+                    *validated_dao = Some(ValidatedDao::new(cellbase_hash, dao.clone()));
                 }
-                (result.dao, result.filtered)
+                dao
             }
         };
-        let final_owners = filtered.as_deref().unwrap_or(&packed_owners);
         let candidates = selection.candidates();
         let proposal_owners = proposal_indices
             .iter()
@@ -351,7 +346,7 @@ impl Driver {
             captured.view,
             captured.accepted_detach_revision,
             proposal_owners,
-            final_owners,
+            &packed_owners,
         );
         // Work IDs and timestamp belong to this publication attempt, not the
         // reused mandatory parts.
@@ -366,7 +361,7 @@ impl Driver {
                 dao,
                 current_time: unix_time_as_millis(),
             },
-            final_owners,
+            &packed_owners,
             &optional,
             source,
         )?;
@@ -403,14 +398,7 @@ impl Driver {
         }
         let retired: Result<_, CandidateUnclePrune> =
             self.store.read_template_at(&current.source, None, || {
-                let mut uncles = self.assembler.candidate_uncles.lock();
-                let pruned = uncles.try_prune(prune)?;
-                // Cache pruning and output replacement are both internal bounded
-                // synchronous mutations. Payload destruction follows guard release.
-                Ok((
-                    pruned,
-                    self.assembler.current.write().replace(Arc::clone(&current)),
-                ))
+                self.assembler.publish_template(prune, &current)
             })?;
         // A stale plan also owns uncle payloads; discard it only after the
         // selected-source guards have opened.

@@ -881,18 +881,15 @@ async fn template_source_from_selected_subsequence_merge_and_boundaries() {
     let unaccepted =
         Entry::try_new(Arc::new(output_tx(7_599)), 1, Source::Local, Phase::Resolve).unwrap();
     let (_, snapshot) = driver.store.snapshot();
-    let epoch = snapshot
-        .consensus()
-        .next_epoch_ext(snapshot.tip_header(), &snapshot.borrow_as_data_loader())
-        .unwrap()
-        .epoch();
+    let epoch = BlockAssembler::next_epoch(&snapshot).unwrap();
     let cellbase = BlockAssembler::build_cellbase(&driver.assembler.config, &snapshot).unwrap();
+    let mut unaccepted_list = vec![unaccepted];
     assert!(
         BlockAssembler::calc_dao(
             &snapshot,
             &epoch,
             cellbase,
-            &[unaccepted],
+            &mut unaccepted_list,
             &driver.assembler.cell_liveness_memo,
         )
         .is_err()

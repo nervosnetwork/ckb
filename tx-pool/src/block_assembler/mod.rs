@@ -84,15 +84,18 @@ impl BlockAssembler {
             .map_err(|_| BlockAssemblerError::Overflow)
     }
 
+    pub(crate) fn next_epoch(snapshot: &Snapshot) -> Result<EpochExt, BlockAssemblerError> {
+        snapshot
+            .consensus()
+            .next_epoch_ext(snapshot.tip_header(), &snapshot.borrow_as_data_loader())
+            .map(|ext| ext.epoch())
+            .ok_or(BlockAssemblerError::MissingTipEpoch)
+    }
+
     /// Construct new block generator
     pub fn new(config: BlockAssemblerConfig, snapshot: Arc<Snapshot>) -> Result<Self, AnyError> {
         block_offload(|| {
-            let consensus = snapshot.consensus();
-            let tip_header = snapshot.tip_header();
-            let current_epoch = consensus
-                .next_epoch_ext(tip_header, &snapshot.borrow_as_data_loader())
-                .ok_or(BlockAssemblerError::MissingTipEpoch)?
-                .epoch();
+            let current_epoch = Self::next_epoch(&snapshot)?;
 
             let work_id = AtomicU64::new(0);
             let cell_liveness_memo = Arc::new(Mutex::new(CellLivenessMemo::for_block_bytes(
@@ -140,10 +143,22 @@ impl BlockAssembler {
             return Err(BlockAssemblerError::Overflow.into());
         }
 
-        let _ = Self::calc_dao(&snapshot, current_epoch, cellbase, &[], memo)?;
+        let mut empty = Vec::new();
+        let _ = Self::calc_dao(&snapshot, current_epoch, cellbase, &mut empty, memo)?;
         let _ = Self::next_work_id(work_id)?;
         let _ = CurrentTemplate::header_bounds(&snapshot, unix_time_as_millis())?;
         Ok(())
+    }
+
+    pub(crate) fn publish_template(
+        &self,
+        prune: CandidateUnclePrune,
+        current: &Arc<CurrentTemplate>,
+    ) -> Result<(Vec<UncleBlockView>, Option<Arc<CurrentTemplate>>), CandidateUnclePrune> {
+        // Lock order: `candidate_uncles -> current`. Returned payloads drop after unlock.
+        let mut uncles = self.candidate_uncles.lock();
+        let pruned = uncles.try_prune(prune)?;
+        Ok((pruned, self.current.write().replace(Arc::clone(current))))
     }
 
     pub(crate) fn next_work_id(work_id: &AtomicU64) -> Result<u64, BlockAssemblerError> {

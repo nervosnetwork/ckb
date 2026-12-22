@@ -13,11 +13,6 @@ pub(super) struct Links {
     edges: Vec<usize>,
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "Endpoints are validated against len; prefix sums, cursors, and private offsets delimit exactly the allocated edge array."
-)]
 impl Links {
     pub(super) fn is_empty(&self) -> bool {
         self.edges.is_empty()
@@ -27,11 +22,20 @@ impl Links {
         self.offsets.len().saturating_sub(1)
     }
 
+    /// Build compact CSR adjacency directly in place using `offsets` as write
+    /// cursors and shifting them right by one slot once filled, avoiding a
+    /// temporary `cursors` buffer and third rewind pass. When `second` is
+    /// non-empty, snapshots the exact split boundary after writing `first`.
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "Endpoints are validated against len; prefix sums and in-place cursors stay strictly within offsets[..=len] and values[..total]."
+    )]
     fn build_csr(
         len: usize,
         first: &[(usize, usize)],
         second: &[(usize, usize)],
-    ) -> Result<(Self, Vec<usize>), PackingError> {
+    ) -> Result<(Self, Option<Vec<usize>>), PackingError> {
         let mut offsets = vec![0usize; len.checked_add(1).ok_or(PackingError::Arithmetic)?];
         for &(from, to) in first.iter().chain(second.iter()) {
             if from >= len || to >= len {
@@ -46,25 +50,26 @@ impl Links {
                 .checked_add(offsets[index])
                 .ok_or(PackingError::Arithmetic)?;
         }
-        let mut cursors = offsets[..len].to_vec();
         let mut values = vec![0usize; offsets[len]];
         for &(from, to) in first {
-            values[cursors[from]] = to;
-            cursors[from] += 1;
+            values[offsets[from]] = to;
+            offsets[from] += 1;
         }
+        let split = (!second.is_empty()).then(|| offsets[..len].to_vec());
         for &(from, to) in second {
-            values[cursors[from]] = to;
-            cursors[from] += 1;
+            values[offsets[from]] = to;
+            offsets[from] += 1;
         }
-        for &(from, _) in second {
-            cursors[from] -= 1;
+        if len > 0 {
+            offsets.copy_within(0..len, 1);
+            offsets[0] = 0;
         }
         Ok((
             Self {
                 offsets,
                 edges: values,
             },
-            cursors,
+            split,
         ))
     }
 
@@ -73,9 +78,13 @@ impl Links {
     }
 
     /// Transpose row slices `(parent, children)` into compact adjacency of size
-    /// `len`, keeping targets accepted by `include`. Using row slices avoids
-    /// `FlatMap` state-machine overhead in the hot inner loop while sharing the
-    /// CSR build between `reversed` and `reversed_subset`.
+    /// `len`, keeping targets accepted by `include`. Reuses `offsets` as write
+    /// cursors and shifts right on completion, avoiding a temporary cursor vector.
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "All row indices and targets come from validated 0..len endpoints; prefix sums match emitted edges exactly."
+    )]
     fn transpose_rows<'a>(
         len: usize,
         child_counts: impl Iterator<Item = usize>,
@@ -89,15 +98,18 @@ impl Links {
         for index in 0..len {
             offsets[index + 1] += offsets[index];
         }
-        let mut cursors = offsets[..len].to_vec();
         let mut values = vec![0; offsets[len]];
         for (parent, children) in rows {
             for &child in children {
                 if include(child) {
-                    values[cursors[child]] = parent;
-                    cursors[child] += 1;
+                    values[offsets[child]] = parent;
+                    offsets[child] += 1;
                 }
             }
+        }
+        if len > 0 {
+            offsets.copy_within(0..len, 1);
+            offsets[0] = 0;
         }
         Self {
             offsets,
@@ -120,6 +132,10 @@ impl Links {
     /// whose target `v` is active in `in_subset`. Offset tables stay `O(len)`
     /// for direct local-index addressing while edge scanning and storage scale
     /// with `|E(subset)|`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "in_subset.len() == len and every node in nodes is validated < len before indexing."
+    )]
     pub(super) fn reversed_subset(
         &self,
         in_subset: &[bool],
@@ -172,9 +188,10 @@ impl Links {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &[usize]> + Clone {
-        self.offsets
-            .windows(2)
-            .map(|bounds| &self.edges[bounds[0]..bounds[1]])
+        self.offsets.windows(2).map(|bounds| match bounds {
+            [start, end] => self.edges.get(*start..*end).unwrap_or(&[]),
+            _ => &[],
+        })
     }
 }
 
@@ -186,32 +203,27 @@ pub(super) struct SplitLinks {
     causal_starts: Option<Vec<usize>>,
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    reason = "Endpoints are validated against len; offsets and causal_starts delimit valid row suffixes within links.edges."
-)]
 impl SplitLinks {
     pub(super) fn from_parts(
         len: usize,
         conditional: &[(usize, usize)],
         causal: &[(usize, usize)],
     ) -> Result<Self, PackingError> {
-        if causal.is_empty() {
-            return Ok(Self {
-                links: Links::from_edges(len, conditional)?,
-                causal_starts: None,
-            });
-        }
-        // `build_csr` writes conditional then causal edges per row and steps
-        // its cursors back across causal edges, yielding each row's exact split.
         let (links, causal_starts) = Links::build_csr(len, conditional, causal)?;
-        debug_assert!(causal_starts.iter().enumerate().all(|(node, &start)| {
-            links.offsets[node] <= start && start <= links.offsets[node + 1]
+        debug_assert!(causal_starts.as_ref().is_none_or(|starts| {
+            starts.iter().enumerate().all(|(node, &start)| {
+                links.offsets.get(node).copied().unwrap_or(0) <= start
+                    && start
+                        <= links
+                            .offsets
+                            .get(node.saturating_add(1))
+                            .copied()
+                            .unwrap_or(0)
+            })
         }));
         Ok(Self {
             links,
-            causal_starts: Some(causal_starts),
+            causal_starts,
         })
     }
 
@@ -219,6 +231,11 @@ impl SplitLinks {
         &self.links
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "node is a validated graph index; causal_starts and offsets delimit a valid suffix of links.edges."
+    )]
     pub(super) fn causal_children(&self, node: usize) -> &[usize] {
         let Some(starts) = &self.causal_starts else {
             return &[];
