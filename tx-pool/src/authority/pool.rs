@@ -22,7 +22,7 @@ use super::{
     query,
     queue::{WorkSelection, WorkStage},
     relay::production_authority_relay_mailbox,
-    store::Store,
+    store::{ExpiryCursor, Store},
     template::Driver,
     waiting,
 };
@@ -31,7 +31,7 @@ use crate::{
     callback::Callbacks,
     component::recent_reject::RecentReject,
     compute::{
-        ComputePermit, ComputePool, LocalTask, PermitLease, PushErrorKind, VerificationControl,
+        ComputeError, ComputePermit, ComputePool, LocalTask, PermitLease, VerificationControl,
     },
     error::Reject,
     network::TxPoolNetworkHandle,
@@ -458,10 +458,7 @@ impl Pool {
         }
     }
 
-    pub(crate) fn push_local_fast(
-        &self,
-        task: LocalTask,
-    ) -> Result<(), (PushErrorKind, LocalTask)> {
+    pub(crate) fn push_local_fast(&self, task: LocalTask) -> Result<(), (ComputeError, LocalTask)> {
         self.compute.push_local(task)
     }
 
@@ -570,14 +567,20 @@ impl Pool {
         }
     }
 
-    fn expire_and_publish_metrics(&self) -> Result<(), Error> {
+    fn expire_and_publish_metrics(
+        &self,
+        expiry_cursor: &mut Option<ExpiryCursor>,
+    ) -> Result<(), Error> {
         self.store.publish_metrics();
         self.store.outbox.publish_metrics();
         let age = u64::from(self.config.expiry_hours)
             .checked_mul(MILLIS_PER_HOUR)
             .ok_or(Error::Fault("expiry configuration"))?;
         let before = ckb_systemtime::unix_time_as_millis().saturating_sub(age);
-        for entry in self.store.expired(Instant::now(), before, EXPIRY_PAGE_SIZE) {
+        for entry in self
+            .store
+            .expired(Instant::now(), before, EXPIRY_PAGE_SIZE, expiry_cursor)
+        {
             if !self.store.should_continue("maintenance generation")? {
                 return Ok(());
             }
@@ -618,6 +621,7 @@ impl Pool {
         let mut expiry = tokio::time::interval(Duration::from_secs(1));
         expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut wake_cursor = None;
+        let mut expiry_cursor = None;
         loop {
             let changed = self.store.changed.notified();
             let room = self.store.outbox.room.notified();
@@ -635,7 +639,7 @@ impl Pool {
                 biased;
                 _ = self.stopped.cancelled() => return Ok(()),
                 _ = expiry.tick() => {
-                    self.expire_and_publish_metrics()?;
+                    self.expire_and_publish_metrics(&mut expiry_cursor)?;
                     tokio::task::yield_now().await;
                 },
                 _ = tokio::task::yield_now(), if wake_result == Ok(true) => {},

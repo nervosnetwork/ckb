@@ -411,6 +411,7 @@ pub(super) struct Resolved {
     pub(super) view: u64,
     pub(super) premises: Premises,
     pub(super) pool_cells: BTreeSet<OutPointKey>,
+    pub(super) charge: Amount,
     #[cfg(test)]
     pub(super) _live_guard: Option<LiveResolvedGuard>,
 }

@@ -109,21 +109,18 @@ impl Pool {
     }
 
     async fn settle_resolution(&self, job: &Job, resolution: Resolution) -> Result<(), Error> {
-        let result = self
-            .commit_attempt(|| {
-                ingress::commit_resolution(&self.store, job.view, &job.entry, &resolution)
-            })
-            .await;
+        let full_policy = if matches!(resolution, Resolution::Rejected(..)) {
+            FullPolicy::Propagate
+        } else {
+            FullPolicy::RejectCapacity
+        };
+        let result = match ingress::PreparedResolution::prepare(&job.entry, job.view, resolution) {
+            Ok(prepared) => self.commit_attempt(|| prepared.commit(&self.store)).await,
+            Err(error) => Err(error),
+        };
         match result {
             Ok(_) => Ok(()),
-            Err(error) => {
-                let full_policy = if matches!(resolution, Resolution::Rejected(..)) {
-                    FullPolicy::Propagate
-                } else {
-                    FullPolicy::RejectCapacity
-                };
-                self.settle_job_error(job, error, full_policy).await
-            }
+            Err(error) => self.settle_job_error(job, error, full_policy).await,
         }
     }
 

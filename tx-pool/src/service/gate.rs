@@ -28,20 +28,26 @@ pub(crate) enum AdmissionLane {
 }
 
 impl AdmissionLane {
-    pub(crate) fn for_read(in_callback: bool) -> Self {
-        if in_callback {
+    pub(crate) fn for_read() -> Self {
+        if crate::callback::in_callback() {
             Self::CallbackRead
         } else {
             Self::Read
         }
     }
 
-    pub(crate) fn for_ordinary(in_callback: bool) -> Self {
-        if in_callback {
+    pub(crate) fn for_ordinary() -> Self {
+        if crate::callback::in_callback() {
             Self::CallbackRead
         } else {
             Self::Ordinary
         }
+    }
+
+    /// Nested replay/publication callbacks may execute read-only work before
+    /// external intake opens; external lanes always wait for `STATE_OPEN`.
+    pub(crate) fn allows_prestart(self) -> bool {
+        matches!(self, Self::CallbackRead)
     }
 }
 
@@ -63,6 +69,12 @@ pub(crate) struct RequestGate {
 pub(crate) struct RequestPermit {
     gate: Arc<RequestGate>,
     lane: AdmissionLane,
+}
+
+impl RequestPermit {
+    pub(crate) fn lane(&self) -> AdmissionLane {
+        self.lane
+    }
 }
 
 impl Drop for RequestPermit {
@@ -196,8 +208,9 @@ impl RequestGate {
     }
 
     /// Wait until the service has finished startup replay (or immediately
-    /// proceed when `allow_prestart` is true for nested replay callbacks).
-    pub(crate) async fn wait_ready(&self, allow_prestart: bool) -> Result<(), AnyError> {
+    /// proceed when `lane.allows_prestart()` holds for nested replay callbacks).
+    pub(crate) async fn wait_ready(&self, lane: AdmissionLane) -> Result<(), AnyError> {
+        let allow_prestart = lane.allows_prestart();
         loop {
             let notified = self.state_changed.notified();
             match self.state.load(Ordering::SeqCst) {

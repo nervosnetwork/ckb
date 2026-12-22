@@ -4,7 +4,7 @@ use super::graph_tests::{change, closure, dag, fixture};
 use super::*;
 use crate::authority::model::Phase;
 use crate::authority::tests::common;
-use crate::block_assembler::BlockAssembler;
+use crate::block_assembler::OptionalContentBudget;
 use ckb_chain_spec::consensus::ProposalWindow;
 use ckb_proposal_table::{ProposalTable, ProposalView};
 use ckb_test_chain_utils::MockStore;
@@ -132,20 +132,24 @@ fn proposal_byte_prefix_does_not_depend_on_an_uncle_that_may_be_filtered() {
         2 * proposal_bytes - 1,
         3 * proposal_bytes + ckb_types::core::UncleBlockView::serialized_size_in_block(),
     ] {
-        let fitted = BlockAssembler::fit_optional_content(
-            &snapshot,
-            block.proposal_short_ids(3),
-            vec![uncle.clone()],
-            base,
-            base + bytes,
-        )
-        .unwrap();
+        let budget = OptionalContentBudget::new(&snapshot, base, base + bytes).unwrap();
+        let selected = block.proposal_short_ids(u64::try_from(budget.proposal_slots()).unwrap());
+        let fitted = budget
+            .fit_uncles(&snapshot, selected, vec![uncle.clone()])
+            .unwrap();
         assert_eq!(fitted.proposals[0], root);
         assert!(
             fitted.uncles.is_empty(),
             "a main proposal conflict removes the tentative uncle"
         );
         assert_eq!(fitted.proposals.len(), (bytes / proposal_bytes).min(3));
+        if budget.proposal_slots() < 3 {
+            assert!(
+                budget
+                    .fit_uncles(&snapshot, block.proposal_short_ids(3), vec![uncle.clone()])
+                    .is_none()
+            );
+        }
     }
 }
 

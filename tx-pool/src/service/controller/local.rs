@@ -1,8 +1,8 @@
 //! Whole-request ownership and reply handoff for fast-path local submissions.
 
 use super::direct::DirectContext;
-use crate::authority::pool::{Batch, Error, LocalFastOutcome, Pool};
-use crate::compute::{LocalStep, LocalTask, PushErrorKind};
+use crate::authority::pool::{Batch, LocalFastOutcome, Pool};
+use crate::compute::{ComputeError, LocalStep, LocalTask};
 use crate::error::{Reject, recv_closed_error};
 use crate::service::BoundedTransaction;
 use crate::service::gate::RequestPermit;
@@ -27,49 +27,47 @@ enum LocalFastReply {
     },
 }
 
+/// Owned reply-and-permit pair enforcing exact permit-release ordering by type:
+/// [`Self::complete`] always drops `permit` before signalling the caller, while
+/// [`Self::wait_publish`] transfers `permit` alongside the reserved batch.
+struct LocalReply {
+    permit: RequestPermit,
+    sender: oneshot::Sender<LocalFastReply>,
+}
+
+impl LocalReply {
+    fn complete(self, result: Result<Result<(), Reject>, AnyError>) {
+        drop(self.permit);
+        let _ = self.sender.send(LocalFastReply::Done(result));
+    }
+
+    fn wait_publish(self, result: Result<(), Reject>, batch: Arc<Batch>) {
+        let _ = self.sender.send(LocalFastReply::WaitPublish {
+            result,
+            batch,
+            permit: self.permit,
+        });
+    }
+}
+
 /// One admitted local RPC submission with its first-assigned `arrival`,
-/// `RequestPermit`, and reply channel.
+/// `LocalReply` (`RequestPermit` + oneshot), and weak `DirectContext`.
 ///
 /// Retains only `Weak<Pool>` inside `direct`, never `Arc<Pool>`, so queued
-/// retries cannot pin the compute pool alive past shutdown. Consuming methods
-/// transfer ownership cleanly per [`LocalFastOutcome`].
+/// retries cannot pin the compute pool alive past shutdown.
 struct LocalSubmission {
     tx: BoundedTransaction,
     arrival: Option<u64>,
-    permit: RequestPermit,
-    reply: oneshot::Sender<LocalFastReply>,
+    reply: LocalReply,
     direct: DirectContext,
     handle: Handle,
 }
 
 impl LocalSubmission {
-    fn finish_error(self, error: AnyError) -> LocalStep {
-        drop(self.permit);
-        let _ = self.reply.send(LocalFastReply::Done(Err(error)));
-        LocalStep::Finished
-    }
-
-    fn finish_done(self, pool: &Pool, result: Result<Result<(), Reject>, Error>) -> LocalStep {
-        let settled = self.direct.settle_error(pool, result);
-        drop(self.permit);
-        let _ = self.reply.send(LocalFastReply::Done(settled));
-        LocalStep::Finished
-    }
-
-    fn finish_wait_publish(self, result: Result<(), Reject>, batch: Arc<Batch>) -> LocalStep {
-        let _ = self.reply.send(LocalFastReply::WaitPublish {
-            result,
-            batch,
-            permit: self.permit,
-        });
-        LocalStep::Finished
-    }
-
     fn fallback_async(self, pool: Arc<Pool>) -> LocalStep {
         let Self {
             tx,
             arrival,
-            permit,
             reply,
             direct,
             handle,
@@ -82,17 +80,9 @@ impl LocalSubmission {
                         .map(|result| result.map(|_| ()))
                 })
                 .await;
-            // Release admission accounting before signalling the caller so
-            // normal completions immediately observe `inflight` freed.
-            drop(permit);
-            let _ = reply.send(LocalFastReply::Done(result));
+            reply.complete(result);
         });
         LocalStep::Finished
-    }
-
-    fn finish_unwind(self, pool: &Pool) -> LocalStep {
-        let error = self.direct.fault_on_unwind(pool);
-        self.finish_error(error)
     }
 
     fn into_fast_task(self) -> LocalTask {
@@ -103,7 +93,10 @@ impl LocalSubmission {
             };
             let pool = match submission.direct.upgrade() {
                 Ok(pool) => pool,
-                Err(error) => return submission.finish_error(error),
+                Err(error) => {
+                    submission.reply.complete(Err(error));
+                    return LocalStep::Finished;
+                }
             };
             match std::panic::catch_unwind(AssertUnwindSafe(|| {
                 pool.try_execute_local_fast(&submission.tx, &mut submission.arrival)
@@ -112,12 +105,21 @@ impl LocalSubmission {
                     pending = Some(submission);
                     LocalStep::RetryOnCapacity
                 }
-                Ok(LocalFastOutcome::Done(result)) => submission.finish_done(&pool, result),
+                Ok(LocalFastOutcome::Done(result)) => {
+                    let settled = submission.direct.settle_error(&pool, result);
+                    submission.reply.complete(settled);
+                    LocalStep::Finished
+                }
                 Ok(LocalFastOutcome::WaitPublish { result, batch }) => {
-                    submission.finish_wait_publish(result, batch)
+                    submission.reply.wait_publish(result, batch);
+                    LocalStep::Finished
                 }
                 Ok(LocalFastOutcome::FallbackAsync) => submission.fallback_async(pool),
-                Err(_) => submission.finish_unwind(&pool),
+                Err(_) => {
+                    let error = submission.direct.fault_on_unwind(&pool);
+                    submission.reply.complete(Err(error));
+                    LocalStep::Finished
+                }
             }
         })
     }
@@ -130,17 +132,21 @@ pub(super) async fn submit_local_fast(
     tx: BoundedTransaction,
     permit: RequestPermit,
 ) -> Result<Result<(), Reject>, AnyError> {
-    let (reply_tx, reply_rx) = oneshot::channel::<LocalFastReply>();
+    let (sender, reply_rx) = oneshot::channel::<LocalFastReply>();
     let job = LocalSubmission {
         tx,
         arrival: None,
-        permit,
-        reply: reply_tx,
+        reply: LocalReply { permit, sender },
         direct: direct.clone(),
         handle: handle.clone(),
     }
     .into_fast_task();
-    match pool.push_local_fast(job) {
+    let pushed = pool.push_local_fast(job);
+    // Drop `Arc<Pool>` strictly before awaiting `reply_rx` so an unpolled or
+    // timed-out caller future never pins `Pool` and its `ComputePool` threads
+    // past generation shutdown.
+    drop(pool);
+    match pushed {
         Ok(()) => match reply_rx.await {
             Ok(LocalFastReply::Done(result)) => result,
             Ok(LocalFastReply::WaitPublish {
@@ -149,16 +155,17 @@ pub(super) async fn submit_local_fast(
                 permit,
             }) => {
                 let _permit = permit;
+                let pool = direct.upgrade()?;
                 direct.settle_error(&pool, pool.wait_batch(batch).await)?;
                 Ok(result)
             }
             Err(_) => Err(AnyError::from(recv_closed_error())),
         },
-        Err((PushErrorKind::Closed, job)) => {
+        Err((ComputeError::Closed, job)) => {
             drop(job);
             Err(crate::service::gate::closed_gate_error())
         }
-        Err((PushErrorKind::WorkerSpawnFailed, job)) => {
+        Err((ComputeError::WorkerSpawnFailed, job)) => {
             drop(job);
             Ok(Err(Reject::Full("compute worker unavailable".into())))
         }

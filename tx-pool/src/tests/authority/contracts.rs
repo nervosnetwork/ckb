@@ -340,6 +340,11 @@ fn phase_edge_charges_match_owner_dependencies() {
                 view: store.snapshot().0,
                 premises: Premises::default(),
                 pool_cells: BTreeSet::new(),
+                charge: crate::authority::budget::compute_resolved_amount(
+                    &owner.transaction,
+                    &resolved,
+                )
+                .unwrap(),
                 _live_guard: None,
             })),
             4,

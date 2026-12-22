@@ -184,14 +184,15 @@ pub(in crate::authority) fn resolve_prefetched(
                 Ok(fee) => fee,
                 Err(reject) => return Ok(Resolution::Rejected(reject, observed.premises)),
             };
-            let amount = compute_resolved_amount(&entry.transaction, &transaction)?;
-            store.budget.limits.amount_fits_per_job(amount)?;
+            let charge = compute_resolved_amount(&entry.transaction, &transaction)?;
+            store.budget.limits.amount_fits_per_job(charge)?;
             let resolved = Arc::new(Resolved {
                 transaction,
                 fee,
                 view: obs.view,
                 premises: observed.premises,
                 pool_cells: observed.pool,
+                charge,
                 #[cfg(test)]
                 _live_guard: Some(store.track_live_resolved()),
             });

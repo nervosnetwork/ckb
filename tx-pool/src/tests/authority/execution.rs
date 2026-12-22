@@ -4163,7 +4163,8 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     let maintain = tokio::spawn(Arc::clone(&pool).maintain());
     // Directly exercise the synchronous expiry pass under Remote saturation;
     // it must return immediately without blocking on Remote outbox room.
-    pool.expire_and_publish_metrics().unwrap();
+    let mut expiry_cursor = None;
+    pool.expire_and_publish_metrics(&mut expiry_cursor).unwrap();
 
     // Now admit `parent_tx` so `maintain()` wakes the `Class::Trusted` waiter
     // even while `Class::Remote` outbox remains completely full.
@@ -4180,4 +4181,84 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     pool.stop();
     within(maintain).await.unwrap().unwrap();
     drop(remote_full);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_cursor_prevents_remote_head_of_line_blocking_of_expired_accepted_entries() {
+    // Across 31, 32, 33, and 64 permanently blocked expired Remote entries, an
+    // expired Accepted entry (which has independent `Class::Trusted` headroom)
+    // must be expired within `ceil((blocked_remote + 1) / 32)` ticks rather than
+    // starving forever behind the first 32 Remote entries.
+    for (blocked_remote, expected_tick) in [(31usize, 1usize), (32, 2), (33, 2), (64, 3)] {
+        let cfg = config();
+        let store = Store::new(chain_snapshot(), &cfg).unwrap();
+        let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+        let remote_full = store
+            .outbox
+            .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+
+        let expired_at = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        let mut remote_hashes = Vec::with_capacity(blocked_remote);
+        for i in 0..blocked_remote {
+            let tx = output_tx(9_200 + u32::try_from(i).unwrap());
+            remote_hashes.push(tx.hash());
+            let remote = Entry::try_new(
+                Arc::new(tx),
+                u64::try_from(i + 1).unwrap(),
+                crate::authority::model::Source::Remote {
+                    origin: crate::authority::model::RemoteOrigin {
+                        peer: 1.into(),
+                        deadline: expired_at + Duration::from_millis(u64::try_from(i).unwrap()),
+                    },
+                    cycles: Some(1_000),
+                },
+                Phase::Resolve,
+            )
+            .unwrap();
+            insert(&store, remote);
+        }
+
+        // Seed one expired Accepted entry with timestamp = 0 (strictly older
+        // than `now - expiry_hours`).
+        let expired_accepted = output_tx(9_999);
+        let accepted_hash = expired_accepted.hash();
+        store.accept_pending(expired_accepted);
+
+        let mut cursor = None;
+        for tick in 1..=expected_tick {
+            pool.expire_and_publish_metrics(&mut cursor).unwrap();
+            if tick < expected_tick {
+                assert!(
+                    store.owner_of(&accepted_hash).is_some(),
+                    "blocked_remote={blocked_remote}: unexpected early expiry on tick {tick}"
+                );
+            }
+        }
+        assert!(
+            store.owner_of(&accepted_hash).is_none(),
+            "blocked_remote={blocked_remote}: expired accepted entry must retire by tick {expected_tick}"
+        );
+        // All blocked Remote entries remain intact while Class::Remote is saturated.
+        assert_eq!(
+            remote_hashes
+                .iter()
+                .filter(|h| store.owner_of(h).is_some())
+                .count(),
+            blocked_remote
+        );
+
+        // Once Class::Remote pressure lifts, subsequent bounded ticks drain all
+        // remaining expired Remote entries cleanly.
+        drop(remote_full);
+        for _ in 0..=expected_tick {
+            pool.expire_and_publish_metrics(&mut cursor).unwrap();
+        }
+        assert!(
+            remote_hashes.iter().all(|h| store.owner_of(h).is_none()),
+            "blocked_remote={blocked_remote}: all expired remote entries must drain once pressure lifts"
+        );
+        assert!(cursor.is_none(), "completed empty sweep must reset cursor");
+    }
 }

@@ -114,18 +114,15 @@ impl TxPoolController {
             Ok(tx) => tx,
             Err(reason) => return Ok(Err(reason)),
         };
-        let callback = crate::callback::in_callback();
-        self.run_blocking_async(
-            AdmissionLane::for_ordinary(callback),
-            callback,
-            move |pool| async move { pool.test_accept(tx).await },
-        )
+        self.run_blocking_async(AdmissionLane::for_ordinary(), move |pool| async move {
+            pool.test_accept(tx).await
+        })
     }
 
     /// Remove tx from tx-pool
     pub fn remove_local_tx(&self, tx_hash: Byte32) -> Result<bool, AnyError> {
         reject_callback_mutation("remove_local_tx")?;
-        self.run_blocking_async(AdmissionLane::Ordinary, false, move |pool| async move {
+        self.run_blocking_async(AdmissionLane::Ordinary, move |pool| async move {
             pool.remove_local(&tx_hash)
                 .await
                 .map_err(AnyError::from)
@@ -175,7 +172,7 @@ impl TxPoolController {
             let direct = self.direct.clone();
             Some(self.handle.spawn(async move {
                 let _permit = permit;
-                direct.gate.wait_ready(false).await?;
+                direct.gate.wait_ready(AdmissionLane::Ordinary).await?;
                 let pool = direct.upgrade()?;
                 let offered = submissions.len();
                 match AssertUnwindSafe(pool.submit_remote_batch(peer, submissions))
@@ -234,7 +231,7 @@ impl TxPoolController {
             Ok(tx) => tx,
             Err(reason) => return Ok(Err(reason)),
         };
-        self.run_blocking_async(AdmissionLane::Ordinary, false, move |pool| async move {
+        self.run_blocking_async(AdmissionLane::Ordinary, move |pool| async move {
             pool.enqueue_local_test(tx).await
         })
     }
@@ -362,14 +359,11 @@ impl TxPoolController {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
-        let callback = crate::callback::in_callback();
-        let permit = self
-            .direct
-            .gate
-            .try_admit(AdmissionLane::for_ordinary(callback))?;
+        let permit = self.direct.gate.try_admit(AdmissionLane::for_ordinary())?;
+        let lane = permit.lane();
         if tokio::time::Instant::now() >= deadline {
             drop(permit);
-            return self.direct.template_timeout_outcome(callback);
+            return self.direct.template_timeout_outcome(lane);
         }
         let direct = self.direct.clone();
         let (reply_tx, reply_rx) =
@@ -381,7 +375,7 @@ impl TxPoolController {
         // (preserving shutdown drain and lane accounting) and the late response
         // is discarded when `reply_tx.send` sees the receiver closed.
         self.handle.spawn(async move {
-            let settled = direct.fetch_block_template(deadline, callback).await;
+            let settled = direct.fetch_block_template(deadline, lane).await;
             // Release admission/drain accounting before signalling the caller
             // so callers observing a normal completion see `inflight` reclaimed.
             drop(permit);
@@ -399,7 +393,7 @@ impl TxPoolController {
                     }
                 }
                 Ok(Err(_)) => Err(recv_closed_error().into()),
-                Err(_) => self.direct.template_timeout_outcome(callback),
+                Err(_) => self.direct.template_timeout_outcome(lane),
             }
         })
     }
@@ -500,9 +494,10 @@ impl TxPoolController {
     pub fn save_pool(&self) -> Result<(), AnyError> {
         reject_callback_mutation("save_pool")?;
         info!("Please be patient, tx-pool are saving data into disk ...");
-        self.run_blocking_async(AdmissionLane::Ordinary, false, |pool| async move {
-            pool.save().await
-        })
+        self.run_blocking_async(
+            AdmissionLane::Ordinary,
+            |pool| async move { pool.save().await },
+        )
     }
 
     /// Pause new pool computation and request suspension of running pool VMs.
@@ -545,12 +540,9 @@ impl TxPoolController {
         &self,
         operation: impl FnOnce(&Pool) -> Result<T, E>,
     ) -> Result<Result<T, AnyError>, AnyError> {
-        let callback = crate::callback::in_callback();
-        let _permit = self
-            .direct
-            .gate
-            .try_admit(AdmissionLane::for_read(callback))?;
-        self.direct.wait_ready_blocking(&self.handle, callback)?;
+        let permit = self.direct.gate.try_admit(AdmissionLane::for_read())?;
+        self.direct
+            .wait_ready_blocking(&self.handle, permit.lane())?;
         let pool = self.direct.upgrade()?;
         Ok(self.direct.run_sync(&pool, || operation(&pool)))
     }
@@ -566,12 +558,8 @@ impl TxPoolController {
         &self,
         operation: impl FnOnce(&Pool) -> Result<T, E>,
     ) -> Result<T, AnyError> {
-        let callback = crate::callback::in_callback();
-        let _permit = self
-            .direct
-            .gate
-            .try_admit(AdmissionLane::for_read(callback))?;
-        self.direct.gate.wait_ready(callback).await?;
+        let permit = self.direct.gate.try_admit(AdmissionLane::for_read())?;
+        self.direct.gate.wait_ready(permit.lane()).await?;
         let pool = self.direct.upgrade()?;
         self.direct.run_sync(&pool, || operation(&pool))
     }
@@ -579,7 +567,6 @@ impl TxPoolController {
     pub(in crate::service) fn run_blocking_async<T, E, F, Fut>(
         &self,
         lane: AdmissionLane,
-        allow_prestart: bool,
         operation: F,
     ) -> Result<T, AnyError>
     where
@@ -587,10 +574,11 @@ impl TxPoolController {
         F: FnOnce(Arc<Pool>) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        let _permit = self.direct.gate.try_admit(lane)?;
+        let permit = self.direct.gate.try_admit(lane)?;
+        let lane = permit.lane();
         let direct = self.direct.clone();
         block_on_offload(&self.handle, async move {
-            direct.execute_async(allow_prestart, operation).await
+            direct.execute_async(lane, operation).await
         })
     }
 
@@ -610,8 +598,9 @@ impl TxPoolController {
     {
         let direct = self.direct.clone();
         self.handle.spawn(async move {
+            let lane = permit.lane();
             let _permit = permit;
-            direct.execute_async(false, operation).await
+            direct.execute_async(lane, operation).await
         })
     }
 

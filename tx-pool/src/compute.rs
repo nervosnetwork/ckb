@@ -20,7 +20,11 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-/// Failure dispatching synchronous compute work onto [`ComputePool`].
+/// Failure dispatching or executing synchronous compute work on [`ComputePool`].
+///
+/// Queue insertion returns `Result<(), (ComputeError, T)>` so callers reclaim
+/// unqueued tasks intact; [`ComputePool::run_permitted`] returns
+/// `Result<T, ComputeError>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComputeError {
     /// The compute pool has already closed for shutdown.
@@ -294,16 +298,6 @@ impl PoolTask for LocalTask {
     }
 }
 
-/// Why a task could not be accepted into [`ComputePool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PushErrorKind {
-    /// The pool has already closed for shutdown.
-    Closed,
-    /// Starting the first required OS worker thread failed; the caller's exact
-    /// task is returned without modifying queue state so later calls can retry.
-    WorkerSpawnFailed,
-}
-
 struct Queue {
     /// Callers that already hold a `ComputePermit` (background workers and
     /// async local fallback retries). Always drained before `local` so
@@ -495,7 +489,7 @@ impl ComputePool {
     /// Cold-start path: establish the first live OS worker and commit `task`
     /// inside one `queue` transition so no caller is acknowledged before a live
     /// worker exists, and spawn failure returns only this caller's exact task.
-    fn push_cold<T: PoolTask>(&self, task: T) -> Result<(), (PushErrorKind, T)> {
+    fn push_cold<T: PoolTask>(&self, task: T) -> Result<(), (ComputeError, T)> {
         let _startup = self.first_worker.lock();
         if self.shared.has_worker.load(Ordering::SeqCst) {
             drop(_startup);
@@ -504,21 +498,21 @@ impl ComputePool {
         let (id, slot) = {
             let mut q = self.shared.queue.lock();
             if q.closed {
-                return Err((PushErrorKind::Closed, task));
+                return Err((ComputeError::Closed, task));
             }
             debug_assert_eq!(q.live_workers, 0);
             let Some(slot) = q.free_pause_slots.pop() else {
-                return Err((PushErrorKind::WorkerSpawnFailed, task));
+                return Err((ComputeError::WorkerSpawnFailed, task));
             };
             q.next_worker_id = q.next_worker_id.saturating_add(1);
             (q.next_worker_id, slot)
         };
         let Ok(mut q) = self.spawn_registered_worker(id, slot) else {
-            return Err((PushErrorKind::WorkerSpawnFailed, task));
+            return Err((ComputeError::WorkerSpawnFailed, task));
         };
         if q.closed {
             self.shared.work_ready.notify_all();
-            return Err((PushErrorKind::Closed, task));
+            return Err((ComputeError::Closed, task));
         }
         self.shared.has_worker.store(true, Ordering::SeqCst);
         task.enqueue(&mut q, &self.shared);
@@ -528,11 +522,11 @@ impl ComputePool {
         Ok(())
     }
 
-    fn push_warm<T: PoolTask>(&self, task: T) -> Result<(), (PushErrorKind, T)> {
+    fn push_warm<T: PoolTask>(&self, task: T) -> Result<(), (ComputeError, T)> {
         let need_spawn = {
             let mut q = self.shared.queue.lock();
             if q.closed {
-                return Err((PushErrorKind::Closed, task));
+                return Err((ComputeError::Closed, task));
             }
             task.enqueue(&mut q, &self.shared);
             if q.work_idle > 0 {
@@ -551,7 +545,7 @@ impl ComputePool {
         Ok(())
     }
 
-    fn push_task<T: PoolTask>(&self, task: T) -> Result<(), (PushErrorKind, T)> {
+    fn push_task<T: PoolTask>(&self, task: T) -> Result<(), (ComputeError, T)> {
         if !self.shared.has_worker.load(Ordering::SeqCst) {
             self.push_cold(task)
         } else {
@@ -562,11 +556,11 @@ impl ComputePool {
     pub(crate) fn push_permitted(
         &self,
         task: ComputeTask,
-    ) -> Result<(), (PushErrorKind, ComputeTask)> {
+    ) -> Result<(), (ComputeError, ComputeTask)> {
         self.push_task(task)
     }
 
-    pub(crate) fn push_local(&self, task: LocalTask) -> Result<(), (PushErrorKind, LocalTask)> {
+    pub(crate) fn push_local(&self, task: LocalTask) -> Result<(), (ComputeError, LocalTask)> {
         self.push_task(task)
     }
 
@@ -580,12 +574,9 @@ impl ComputePool {
         let task: ComputeTask = Box::new(move || {
             let _ = tx.send(std::panic::catch_unwind(AssertUnwindSafe(operation)));
         });
-        if let Err((kind, task)) = self.push_permitted(task) {
+        if let Err((error, task)) = self.push_permitted(task) {
             drop(task);
-            return Err(match kind {
-                PushErrorKind::Closed => ComputeError::Closed,
-                PushErrorKind::WorkerSpawnFailed => ComputeError::WorkerSpawnFailed,
-            });
+            return Err(error);
         }
         match rx.await {
             Ok(Ok(value)) => Ok(value),

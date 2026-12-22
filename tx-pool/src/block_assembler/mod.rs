@@ -231,24 +231,6 @@ impl BlockAssembler {
             .map_err(|_| BlockAssemblerError::CounterExhausted("work id"))
     }
 
-    /// Fit the sole driver's optional content. Proposal liveness has byte priority; only
-    /// the selected prefix participates in uncle-conflict filtering, then the
-    /// ordered compatible uncle prefix consumes the remainder. Returning
-    /// `None` means the mandatory cellbase and extension base already exceeds
-    /// the consensus byte limit.
-    #[cfg(test)]
-    pub(crate) fn fit_optional_content(
-        snapshot: &Snapshot,
-        mut proposals: Vec<ProposalShortId>,
-        prepared_uncles: Vec<UncleBlockView>,
-        base_total_size: usize,
-        max_block_bytes: usize,
-    ) -> Option<FittedOptionalContent> {
-        let budget = OptionalContentBudget::new(snapshot, base_total_size, max_block_bytes)?;
-        proposals.truncate(budget.proposal_slots());
-        budget.fit_uncles(snapshot, proposals, prepared_uncles)
-    }
-
     pub(crate) fn build_cellbase_witness(
         config: &BlockAssemblerConfig,
         snapshot: &Snapshot,

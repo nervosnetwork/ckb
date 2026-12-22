@@ -34,19 +34,16 @@ impl TxPoolController {
     /// Plug tx-pool entry to tx-pool, skip verification. only for test
     pub fn plug_entry(&self, entries: Vec<TxEntry>, target: PlugTarget) -> Result<(), AnyError> {
         reject_callback_mutation("plug_entry")?;
-        self.run_blocking_async(AdmissionLane::Ordinary, false, move |pool| async move {
+        self.run_blocking_async(AdmissionLane::Ordinary, move |pool| async move {
             pool.plug(entries, target).await
         })
     }
 
     /// Package txs with specified bytes_limit. for test
     pub fn package_txs(&self, bytes_limit: Option<u64>) -> Result<Vec<TxEntry>, AnyError> {
-        let callback = crate::callback::in_callback();
-        self.run_blocking_async(
-            AdmissionLane::for_ordinary(callback),
-            callback,
-            move |pool| async move { pool.package_transactions(bytes_limit).await },
-        )
+        self.run_blocking_async(AdmissionLane::for_ordinary(), move |pool| async move {
+            pool.package_transactions(bytes_limit).await
+        })
     }
 
     /// Install or clear a verification observer hook for cross-crate ordering tests.

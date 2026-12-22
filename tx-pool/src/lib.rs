@@ -15,41 +15,39 @@
     )
 )]
 //!
-//! # Authority and lock hierarchy
+//! # Reading map
 //!
-//! The private `Store` owns immutable transaction entries, derived indexes,
-//! inline account budgets, `RankedPriorities`, and the paired chain view inside
-//! one short-hold `RwLock<AuthorityState>` guarded by `ReorgGate` priority
-//! preemption. Workers resolve, verify through the 64-shard
-//! `TxVerificationCache`, and compact payloads outside authority locks; idle
-//! `Verify` workers fuse `Resolve -> Verify -> Accept` directly when no
-//! resolved backlog is queued, local RPCs fuse resolution with synchronous
-//! verification, and network/proposal batches commit fresh prefixes in chunks.
-//! A commit validates off-lock premises, evaluates membership/eviction policy
-//! directly on live state, preflights invariants, reserves its ordered `Outbox`
-//! batch, and commits atomically under a strict acyclic lock hierarchy
-//! (`Pool::rank_rebuild` / `Pool::reads` concurrency gates strictly outside
-//! `Store.state`, `Store.state` above leaf queue/outbox/cooldown mutexes, and
-//! queue lanes above `ActiveBudget` and `paced_peers`).
+//! Start from the five ownership boundaries below to trace any request end-to-end:
 //!
-//! Reconciliation runs off-lock block preparation and read-phase parallel
-//! planning without blocking concurrent RPC reads, then cuts over atomically
-//! through `Store::commit_reorg_retry` (escalating via `ReorgGate` if
-//! ordinary writes race with the optimistic read phase). One dedicated
-//! publisher thread (`TxPoolPublisher`) invokes callbacks, relay, recent-reject,
-//! and estimator endpoints strictly after the commit lock opens, while local
-//! fast-path admissions cooperatively drain non-blocking prefixes inline. One
-//! template driver builds outside locks, pre-converts `JsonBlockTemplate`, and
-//! publishes after O(1) `accepted_detach_revision` or selected-owner validation. `TxPoolController` executes reads and mutations
-//! directly against `Weak<Pool>` under `RequestGate` backpressure and drain
-//! control, reserving a single ordered `ChainControl` channel for causal chain
-//! and administration transitions. Chain changes invalidate earlier work;
-//! detached transactions re-enter the charged recovery queue.
+//! 1. **Assembly & lifecycle** — [`TxPoolServiceBuilder::new`] wires the pool,
+//!    [`TxPoolController`], and [`service::TxVerificationResultReceiver`];
+//!    `RunningGeneration` inside [`service::builder`] owns startup replay,
+//!    background tasks, graceful draining, and final persistence.
+//! 2. **External entry** — [`TxPoolController`] exposes all RPC, P2P, mining,
+//!    and chain-control operations directly against `Weak<Pool>` under
+//!    `RequestGate` backpressure and a single ordered `ChainControl` lane.
+//! 3. **Runtime & off-lock compute** — `authority::pool::Pool` coordinates
+//!    workers, scoped verification pauses, and queries, while `compute::ComputePool`
+//!    runs bounded OS compute workers (`TxPoolCpu-*`) and `verification` executes
+//!    canonical VM verification through the 64-shard `TxVerificationCache`.
+//! 4. **Domain policy & atomic state** — `authority::{ingress, membership, eviction,
+//!    waiting, chain, packing}` evaluate live rules and commit atomically through
+//!    `Store`'s single-writer `RwLock<AuthorityState>` (preemptible by `ReorgGate`).
+//! 5. **Ordered publication** — `authority::notice::Outbox` and its dedicated
+//!    `TxPoolPublisher` thread deliver callbacks, relay updates, `RecentReject`,
+//!    and fee-estimator effects strictly after unlock (cooperatively draining pure
+//!    non-blocking prefixes inline on local fast-path admissions).
 //!
-//! Resource pressure, rejection, and stale work return ordinary errors. A
+//! # Lock & fault invariants
+//!
+//! Concurrency gates (`Pool::rank_rebuild`, `Pool::reads`) stay strictly outside
+//! `Store.state`, `Store.state` stays above leaf bookkeeping mutexes (`queues`
+//! with `resolve -> verify` above `ActiveBudget` / `paced_peers`, `outbox.state`,
+//! `budget_cooldown`, and `BlockAssembler`'s `candidate_uncles -> current`).
+//! Resource pressure, rejection, and stale work return ordinary errors; a
 //! structural contradiction faults the generation, wakes blocked work, and
-//! prevents persistence. No authority lock crosses an await, I/O, VM execution,
-//! callback, or displaced-payload drop.
+//! prevents persistence. No authority lock crosses `.await`, I/O, VM execution,
+//! callback invocation, or displaced-payload destruction.
 
 // Public service boundary & external integration contracts
 mod callback;

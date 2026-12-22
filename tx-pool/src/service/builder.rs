@@ -1,5 +1,8 @@
-//! Construction and joined ownership of the pool's background tasks and direct
-//! request lifecycle gate.
+//! Construction and joined ownership of one tx-pool service generation.
+//!
+//! [`TxPoolServiceBuilder::new`] wires the pool, controller, and relay
+//! receiver. [`RunningGeneration`] owns all background tasks, the publisher,
+//! the request gate, and both normal shutdown and cancellation cleanup.
 
 use crate::{
     authority::pool::{BackgroundHandles, Error, Pool, RelaySink},
@@ -32,7 +35,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 /// Closes the shared `RequestGate` if an unstarted `TxPoolServiceBuilder` is
-/// dropped before `start()` transfers ownership into `GenerationGuard`.
+/// dropped before `start()` transfers ownership into [`RunningGeneration`].
 struct PrestartGate(Option<Arc<RequestGate>>);
 
 impl PrestartGate {
@@ -45,36 +48,6 @@ impl Drop for PrestartGate {
     fn drop(&mut self) {
         if let Some(gate) = self.0.take() {
             gate.close();
-        }
-    }
-}
-
-/// Cancellation of the generation future must also close request intake and
-/// reach tasks inside synchronous work that cannot observe JoinSet abort yet.
-struct GenerationGuard<'a> {
-    pool: &'a Pool,
-    signal: &'a CancellationToken,
-    gate: &'a RequestGate,
-    handle: &'a Handle,
-    publisher_exit: Option<oneshot::Receiver<()>>,
-    completed: bool,
-}
-
-impl Drop for GenerationGuard<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.gate.close();
-            self.signal.cancel();
-            self.pool.fault();
-            self.pool.close_outbox();
-        }
-        if let Some(mut exit) = self.publisher_exit.take()
-            && matches!(exit.try_recv(), Err(oneshot::error::TryRecvError::Empty))
-        {
-            // A cancelled generation can leave a native callback in flight.
-            // Give the runtime the final wait after closing request intake.
-            let pending = PublisherExit(Some(exit));
-            drop(self.handle.spawn(pending.wait()));
         }
     }
 }
@@ -97,6 +70,195 @@ impl Drop for PublisherExit {
     fn drop(&mut self) {
         if let Some(exit) = self.0.take() {
             let _ = crate::util::block_offload(|| exit.blocking_recv());
+        }
+    }
+}
+
+/// Sole runtime owner of one live tx-pool generation: holds the `Pool`,
+/// `RequestGate`, background worker `JoinSet`, and dedicated publisher handle,
+/// unifying normal startup/shutdown with cancellation/abort cleanup.
+struct RunningGeneration {
+    pool: Arc<Pool>,
+    gate: Arc<RequestGate>,
+    signal: CancellationToken,
+    handle: Handle,
+    background: JoinSet<Result<(), Error>>,
+    publisher: Option<JoinHandle<Result<(), Error>>>,
+    publisher_exit: Option<oneshot::Receiver<()>>,
+    startup_complete: bool,
+    completed: bool,
+}
+
+impl RunningGeneration {
+    fn new(
+        pool: Arc<Pool>,
+        gate: Arc<RequestGate>,
+        signal: CancellationToken,
+        handle: Handle,
+    ) -> Self {
+        Self {
+            pool,
+            gate,
+            signal,
+            handle,
+            background: JoinSet::new(),
+            publisher: None,
+            publisher_exit: None,
+            startup_complete: false,
+            completed: false,
+        }
+    }
+
+    fn start_background(
+        &mut self,
+        network: TxPoolNetworkHandle,
+        relay: RelaySink,
+        callbacks: Callbacks,
+        chain_receiver: mpsc::Receiver<ChainControl>,
+    ) {
+        let endpoints = self
+            .pool
+            .build_endpoints(network, relay, Arc::new(callbacks));
+        let BackgroundHandles {
+            workers,
+            publisher,
+            publisher_exit,
+        } = self
+            .pool
+            .start_background(&self.handle, endpoints, chain_receiver, &self.signal);
+        self.background = workers;
+        self.publisher = Some(publisher);
+        self.publisher_exit = Some(publisher_exit);
+    }
+
+    async fn serve(&mut self, persisted: PreparedReplay) {
+        // Completion releases replay immediately; leaving this scope on
+        // cancellation also drops its remaining payloads before draining.
+        let replay = self.pool.replay(persisted).fuse();
+        tokio::pin!(replay);
+        // Nested replay callbacks execute directly against `Pool` via the
+        // reserved read lane. External requests wait until `gate.open()`.
+        loop {
+            tokio::select! {
+                result = &mut replay, if !self.startup_complete => {
+                    match result {
+                        Ok((loaded, rejected)) => {
+                            info!("Persistent tx-pool data loaded: {loaded} accepted, {rejected} rejected");
+                            self.startup_complete = true;
+                            if self.signal.is_cancelled() || self.pool.is_faulted() {
+                                break;
+                            }
+                            self.gate.open();
+                        }
+                        Err(error) => {
+                            error!("tx-pool persistence replay failed: {error}");
+                            self.pool.fault();
+                            break;
+                        }
+                    }
+                },
+                _ = self.signal.cancelled() => break,
+                result = publisher_wait(&mut self.publisher) => {
+                    error!("tx-pool publisher exited before drain: {result:?}");
+                    self.pool.fault();
+                    break;
+                },
+                result = self.background.join_next() => {
+                    if !self.startup_complete || !self.pool.is_stopped() {
+                        crate::metrics::record_failure(crate::metrics::FailureBoundary::WorkerExit);
+                        error!("tx-pool background task exited: {result:?}");
+                        self.pool.fault();
+                    } else if !matches!(result, Some(Ok(Ok(())))) {
+                        self.pool.fault();
+                    }
+                    break;
+                },
+            }
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.gate.close();
+        self.signal.cancel();
+        self.pool.stop();
+        let timeout = Duration::from_secs(PIPELINE_SHUTDOWN_TIMEOUT_SECONDS);
+        self.drain_workers(timeout).await;
+        self.drain_publisher_and_save(timeout).await;
+        info!("TxPool service exited");
+        self.completed = true;
+    }
+
+    async fn drain_workers(&mut self, timeout: Duration) {
+        let drain = async {
+            let drained = self.gate.wait_drained().fuse();
+            tokio::pin!(drained);
+            let mut requests_drained = false;
+            while !requests_drained || !self.background.is_empty() {
+                tokio::select! {
+                    _ = &mut drained, if !requests_drained => {
+                        requests_drained = true;
+                    }
+                    result = self.background.join_next(), if !self.background.is_empty() => {
+                        if !matches!(result, Some(Ok(Ok(())))) {
+                            error!("tx-pool task failed while joining: {result:?}");
+                            self.pool.fault();
+                        }
+                    }
+                }
+            }
+        };
+        if tokio::time::timeout(timeout, drain).await.is_err() {
+            self.pool.fault();
+            self.background.abort_all();
+            while self.background.join_next().await.is_some() {}
+        }
+    }
+
+    async fn drain_publisher_and_save(&mut self, timeout: Duration) {
+        self.pool.close_outbox();
+        if self.publisher.is_some() {
+            match tokio::time::timeout(timeout, publisher_wait(&mut self.publisher)).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(result) => {
+                    error!("tx-pool publisher failed while draining: {result:?}");
+                    self.pool.fault();
+                }
+                Err(_) => {
+                    self.pool.fault();
+                    if let Some(handle) = self.publisher.as_ref() {
+                        handle.abort();
+                    }
+                    let _ = publisher_wait(&mut self.publisher).await;
+                }
+            }
+        }
+        if self.startup_complete && self.pool.persistence_eligible() {
+            if let Err(error) = self.pool.save().await {
+                error!("failed to save tx-pool: {error}");
+            }
+        } else {
+            warn!(
+                "TxPool did not reach a complete state and publication boundary; skipping persistence"
+            );
+        }
+    }
+}
+
+impl Drop for RunningGeneration {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.gate.close();
+            self.signal.cancel();
+            self.pool.fault();
+            self.pool.close_outbox();
+        }
+        if let Some(mut exit) = self.publisher_exit.take()
+            && matches!(exit.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        {
+            // A cancelled generation can leave a native callback in flight.
+            // Give the runtime the final wait after closing request intake.
+            let pending = PublisherExit(Some(exit));
+            drop(self.handle.spawn(pending.wait()));
         }
     }
 }
@@ -264,48 +426,22 @@ impl TxPoolServiceBuilder {
             callbacks,
             gate,
             chain_receiver,
-            signal_receiver: signal,
+            signal_receiver,
             handle,
         } = self;
-        let gate = gate.into_gate();
-        let mut generation = GenerationGuard {
-            pool: &pool,
-            signal: &signal,
-            gate: &gate,
-            handle: &handle,
-            publisher_exit: None,
-            completed: false,
-        };
-        let Some(persisted) =
-            load_persisted_replay(Arc::clone(&pool.config), pool.current_snapshot()).await
+        let mut generation =
+            RunningGeneration::new(pool, gate.into_gate(), signal_receiver, handle);
+        let Some(persisted) = load_persisted_replay(
+            Arc::clone(&generation.pool.config),
+            generation.pool.current_snapshot(),
+        )
+        .await
         else {
             return;
         };
-        let endpoints = pool.build_endpoints(network, relay, Arc::new(callbacks));
-        let BackgroundHandles {
-            workers: mut background,
-            publisher,
-            publisher_exit,
-        } = pool.start_background(&handle, endpoints, chain_receiver, &signal);
-        generation.publisher_exit = Some(publisher_exit);
-        let mut publisher = Some(publisher);
-        let startup_complete = serve_until_shutdown(
-            &pool,
-            &gate,
-            &signal,
-            persisted,
-            &mut background,
-            &mut publisher,
-        )
-        .await;
-        gate.close();
-        signal.cancel();
-        pool.stop();
-        let timeout = Duration::from_secs(PIPELINE_SHUTDOWN_TIMEOUT_SECONDS);
-        drain_workers(&pool, &gate, &mut background, timeout).await;
-        drain_publisher_and_save(&pool, &mut publisher, startup_complete, timeout).await;
-        info!("TxPool service exited");
-        generation.completed = true;
+        generation.start_background(network, relay, callbacks, chain_receiver);
+        generation.serve(persisted).await;
+        generation.shutdown().await;
     }
 }
 
@@ -328,126 +464,6 @@ async fn load_persisted_replay(
             error!("persistence loader failed to join: {error}");
             None
         }
-    }
-}
-
-async fn serve_until_shutdown(
-    pool: &Pool,
-    gate: &RequestGate,
-    signal: &CancellationToken,
-    persisted: PreparedReplay,
-    background: &mut JoinSet<Result<(), Error>>,
-    publisher: &mut Option<JoinHandle<Result<(), Error>>>,
-) -> bool {
-    let mut startup_complete = false;
-    // Completion releases replay immediately; leaving this scope on
-    // cancellation also drops its remaining payloads before draining.
-    let replay = pool.replay(persisted).fuse();
-    tokio::pin!(replay);
-    // Nested replay callbacks execute directly against `Pool` via the
-    // reserved read lane. External requests wait until `gate.open()`.
-    loop {
-        tokio::select! {
-            result = &mut replay, if !startup_complete => {
-                match result {
-                    Ok((loaded, rejected)) => {
-                        info!("Persistent tx-pool data loaded: {loaded} accepted, {rejected} rejected");
-                        startup_complete = true;
-                        if signal.is_cancelled() || pool.is_faulted() {
-                            break;
-                        }
-                        gate.open();
-                    }
-                    Err(error) => {
-                        error!("tx-pool persistence replay failed: {error}");
-                        pool.fault();
-                        break;
-                    }
-                }
-            },
-            _ = signal.cancelled() => break,
-            result = publisher_wait(publisher) => {
-                error!("tx-pool publisher exited before drain: {result:?}");
-                pool.fault();
-                break;
-            },
-            result = background.join_next() => {
-                if !startup_complete || !pool.is_stopped() {
-                    crate::metrics::record_failure(crate::metrics::FailureBoundary::WorkerExit);
-                    error!("tx-pool background task exited: {result:?}");
-                    pool.fault();
-                } else if !matches!(result, Some(Ok(Ok(())))) {
-                    pool.fault();
-                }
-                break;
-            },
-        }
-    }
-    startup_complete
-}
-
-async fn drain_workers(
-    pool: &Pool,
-    gate: &RequestGate,
-    background: &mut JoinSet<Result<(), Error>>,
-    timeout: Duration,
-) {
-    let drain = async {
-        let drained = gate.wait_drained().fuse();
-        tokio::pin!(drained);
-        let mut requests_drained = false;
-        while !requests_drained || !background.is_empty() {
-            tokio::select! {
-                _ = &mut drained, if !requests_drained => {
-                    requests_drained = true;
-                }
-                result = background.join_next(), if !background.is_empty() => {
-                    if !matches!(result, Some(Ok(Ok(())))) {
-                        error!("tx-pool task failed while joining: {result:?}");
-                        pool.fault();
-                    }
-                }
-            }
-        }
-    };
-    if tokio::time::timeout(timeout, drain).await.is_err() {
-        pool.fault();
-        background.abort_all();
-        while background.join_next().await.is_some() {}
-    }
-}
-
-async fn drain_publisher_and_save(
-    pool: &Pool,
-    publisher: &mut Option<JoinHandle<Result<(), Error>>>,
-    startup_complete: bool,
-    timeout: Duration,
-) {
-    pool.close_outbox();
-    if publisher.is_some() {
-        match tokio::time::timeout(timeout, publisher_wait(publisher)).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(result) => {
-                error!("tx-pool publisher failed while draining: {result:?}");
-                pool.fault();
-            }
-            Err(_) => {
-                pool.fault();
-                if let Some(handle) = publisher.as_ref() {
-                    handle.abort();
-                }
-                let _ = publisher_wait(publisher).await;
-            }
-        }
-    }
-    if startup_complete && pool.persistence_eligible() {
-        if let Err(error) = pool.save().await {
-            error!("failed to save tx-pool: {error}");
-        }
-    } else {
-        warn!(
-            "TxPool did not reach a complete state and publication boundary; skipping persistence"
-        );
     }
 }
 

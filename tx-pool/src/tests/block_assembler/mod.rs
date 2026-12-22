@@ -252,14 +252,15 @@ fn optional_content_uses_one_budget_and_filters_only_published_conflicts() {
     let expected_uncle_size = ckb_types::core::UncleBlockView::serialized_size_in_block();
     let max = base + ProposalShortId::serialized_size() + expected_uncle_size;
 
-    let fitted = super::BlockAssembler::fit_optional_content(
-        &snapshot,
-        vec![proposal.clone()],
-        vec![conflicting, independent.clone()],
-        base,
-        max,
-    )
-    .expect("mandatory template content fits");
+    let budget = super::OptionalContentBudget::new(&snapshot, base, max)
+        .expect("mandatory template content fits");
+    let fitted = budget
+        .fit_uncles(
+            &snapshot,
+            vec![proposal.clone()],
+            vec![conflicting, independent.clone()],
+        )
+        .expect("proposal count fits slot budget");
 
     assert_eq!(fitted.proposals, vec![proposal]);
     assert_eq!(fitted.uncles, vec![independent]);
@@ -320,14 +321,15 @@ fn optional_prefixes_follow_canonical_byte_boundaries() {
         (all_proposals + 2 * uncle_bytes - 1, 3, 1),
         (all_proposals + 2 * uncle_bytes, 3, 2),
     ] {
-        let fitted = super::BlockAssembler::fit_optional_content(
-            &snapshot,
-            proposals.clone(),
-            uncles.clone(),
-            base,
-            base + available,
-        )
-        .unwrap();
+        let budget = super::OptionalContentBudget::new(&snapshot, base, base + available).unwrap();
+        let selected: Vec<_> = proposals
+            .iter()
+            .take(budget.proposal_slots())
+            .cloned()
+            .collect();
+        let fitted = budget
+            .fit_uncles(&snapshot, selected, uncles.clone())
+            .unwrap();
         assert_eq!(fitted.proposals, proposals[..proposal_count]);
         assert_eq!(fitted.uncles, uncles[..uncle_count]);
         let canonical = super::BlockAssembler::basic_block_size(
@@ -338,20 +340,30 @@ fn optional_prefixes_follow_canonical_byte_boundaries() {
         );
         assert_eq!(fitted.total_size, canonical);
         assert!(canonical <= base + available);
+        if proposals.len() > budget.proposal_slots() {
+            assert!(
+                budget
+                    .fit_uncles(&snapshot, proposals.clone(), uncles.clone())
+                    .is_none(),
+                "fit_uncles must reject oversized proposal lists instead of truncating"
+            );
+        }
     }
-    let maximum = super::BlockAssembler::fit_optional_content(
-        &snapshot,
-        proposals.clone(),
-        uncles.clone(),
-        usize::MAX - proposal_bytes,
-        usize::MAX,
-    )
-    .unwrap();
+    let max_budget =
+        super::OptionalContentBudget::new(&snapshot, usize::MAX - proposal_bytes, usize::MAX)
+            .unwrap();
+    assert_eq!(max_budget.proposal_slots(), 1);
+    assert!(
+        max_budget
+            .fit_uncles(&snapshot, proposals.clone(), uncles.clone())
+            .is_none(),
+        "passing 3 proposals into a 1-slot budget must fail loudly"
+    );
+    let maximum = max_budget
+        .fit_uncles(&snapshot, proposals[..1].to_vec(), uncles.clone())
+        .unwrap();
     assert_eq!(maximum.proposals, proposals[..1]);
     assert!(maximum.uncles.is_empty());
     assert_eq!(maximum.total_size, usize::MAX);
-    assert!(
-        super::BlockAssembler::fit_optional_content(&snapshot, proposals, uncles, base, base - 1,)
-            .is_none()
-    );
+    assert!(super::OptionalContentBudget::new(&snapshot, base, base - 1).is_none());
 }

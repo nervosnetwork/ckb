@@ -94,6 +94,14 @@ pub(super) struct DependencyFacts {
     pub(super) no_spent_deps: bool,
 }
 
+/// Rotating cursor across the two expiry-ordered `AuthorityState` indexes so a
+/// burst of capacity-blocked remote expiries cannot starve expired accepted
+/// transactions that have independent `Trusted` outbox headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExpiryCursor {
+    Deadline((Instant, [u8; 32])),
+    Accepted((u64, [u8; 32])),
+}
 /// Snapshot of one dirty dependency's wake page for off-lock DB checks.
 pub(super) struct WakePageSnapshot {
     pub(super) view: u64,
@@ -669,27 +677,67 @@ impl Store {
         now: Instant,
         accepted_before: u64,
         max: usize,
+        cursor: &mut Option<ExpiryCursor>,
     ) -> Vec<Arc<Entry>> {
+        use std::ops::Bound::{self, Excluded, Included, Unbounded};
+
         if max == 0 {
             return Vec::new();
         }
         let state = self.state.read();
-        let hashes = state
-            .deadlines
-            .iter()
-            .take_while(|(at, _)| *at <= now)
-            .map(|(_, hash)| hash)
-            .chain(
-                state
-                    .accepted_times
-                    .iter()
-                    .take_while(|(at, _)| *at < accepted_before)
-                    .map(|(_, hash)| hash),
-            );
-        hashes
-            .filter_map(|hash| state.owners.get(hash).cloned())
-            .take(max)
-            .collect()
+        let mut results = Vec::with_capacity(max.min(32));
+        let mut last = None;
+
+        let take_deadlines = |results: &mut Vec<Arc<Entry>>,
+                              last: &mut Option<ExpiryCursor>,
+                              start: Bound<(Instant, [u8; 32])>,
+                              end: Bound<(Instant, [u8; 32])>| {
+            for &key @ (at, hash) in state.deadlines.range((start, end)) {
+                if at > now || results.len() == max {
+                    break;
+                }
+                if let Some(owner) = state.owners.get(&hash) {
+                    results.push(Arc::clone(owner));
+                    *last = Some(ExpiryCursor::Deadline(key));
+                }
+            }
+        };
+        let take_accepted = |results: &mut Vec<Arc<Entry>>,
+                             last: &mut Option<ExpiryCursor>,
+                             start: Bound<(u64, [u8; 32])>,
+                             end: Bound<(u64, [u8; 32])>| {
+            for &key @ (at, hash) in state.accepted_times.range((start, end)) {
+                if at >= accepted_before || results.len() == max {
+                    break;
+                }
+                if let Some(owner) = state.owners.get(&hash) {
+                    results.push(Arc::clone(owner));
+                    *last = Some(ExpiryCursor::Accepted(key));
+                }
+            }
+        };
+
+        match *cursor {
+            None => {
+                take_deadlines(&mut results, &mut last, Unbounded, Unbounded);
+                take_accepted(&mut results, &mut last, Unbounded, Unbounded);
+            }
+            Some(ExpiryCursor::Deadline(key)) => {
+                take_deadlines(&mut results, &mut last, Excluded(key), Unbounded);
+                take_accepted(&mut results, &mut last, Unbounded, Unbounded);
+                take_deadlines(&mut results, &mut last, Unbounded, Included(key));
+            }
+            Some(ExpiryCursor::Accepted(key)) => {
+                take_accepted(&mut results, &mut last, Excluded(key), Unbounded);
+                take_deadlines(&mut results, &mut last, Unbounded, Unbounded);
+                take_accepted(&mut results, &mut last, Unbounded, Included(key));
+            }
+        }
+
+        // Advance the cursor only when the page filled `max`; a shorter full
+        // sweep already covered every currently expired entry.
+        *cursor = (results.len() == max).then_some(last).flatten();
+        results
     }
 
     #[cfg(test)]

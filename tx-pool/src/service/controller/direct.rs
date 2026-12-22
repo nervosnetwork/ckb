@@ -3,7 +3,7 @@
 
 use crate::authority::pool::{Error, Pool};
 use crate::error::recv_closed_error;
-use crate::service::{BoundedTransaction, BoundedTransactionError, RequestGate};
+use crate::service::{AdmissionLane, BoundedTransaction, BoundedTransactionError, RequestGate};
 use crate::util::block_on_offload;
 use ckb_async_runtime::Handle;
 use ckb_error::{AnyError, OtherError};
@@ -89,7 +89,7 @@ impl DirectContext {
 
     pub(super) async fn execute_async<T, E, F, Fut>(
         &self,
-        allow_prestart: bool,
+        lane: AdmissionLane,
         operation: F,
     ) -> Result<T, AnyError>
     where
@@ -97,7 +97,7 @@ impl DirectContext {
         F: FnOnce(Arc<Pool>) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        self.gate.wait_ready(allow_prestart).await?;
+        self.gate.wait_ready(lane).await?;
         let pool = self.upgrade()?;
         self.run_async(&pool, operation(Arc::clone(&pool))).await
     }
@@ -105,22 +105,22 @@ impl DirectContext {
     pub(super) fn wait_ready_blocking(
         &self,
         handle: &Handle,
-        allow_prestart: bool,
+        lane: AdmissionLane,
     ) -> Result<(), AnyError> {
-        if allow_prestart || self.gate.is_open() {
+        if lane.allows_prestart() || self.gate.is_open() {
             if self.gate.is_closed() {
                 return Err(crate::service::gate::closed_gate_error());
             }
             return Ok(());
         }
-        block_on_offload(handle, self.gate.wait_ready(false))
+        block_on_offload(handle, self.gate.wait_ready(lane))
     }
 
     pub(super) fn template_timeout_outcome(
         &self,
-        callback: bool,
+        lane: AdmissionLane,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
-        if !callback && !self.gate.is_open() {
+        if !lane.allows_prestart() && !self.gate.is_open() {
             Err(OtherError::new("block template response unavailable: timed out".to_owned()).into())
         } else {
             Ok(Err(Error::Full("template refresh timeout".into()).into()))
@@ -130,9 +130,9 @@ impl DirectContext {
     pub(super) async fn fetch_block_template(
         &self,
         deadline: tokio::time::Instant,
-        callback: bool,
+        lane: AdmissionLane,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
-        match tokio::time::timeout_at(deadline, self.gate.wait_ready(callback)).await {
+        match tokio::time::timeout_at(deadline, self.gate.wait_ready(lane)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {

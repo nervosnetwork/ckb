@@ -924,10 +924,14 @@ async fn local_commit_drops_displaced_verify_before_owner_prior_to_publication_w
     let submit_task = tokio::spawn(async move { submit_pool.submit_local(bounded).await });
     within(entered_rx).await.unwrap();
 
-    // While publication is still blocked, both `ActivePermit` and the displaced
-    // `Phase::Verify` `before` owner (and its `Arc<Resolved>`) must be dropped.
-    assert_eq!(harness.pool.active_total_for_test(), 0);
-    assert_eq!(harness.pool.live_resolved_for_test(), 0);
+    // Wait for `submit_task` to finish its post-commit drop sequence while the
+    // publication callback remains blocked: both `ActivePermit` and the displaced
+    // `Phase::Verify` `before` owner (and its `Arc<Resolved>`) must drop before
+    // publication completes.
+    wait_until(|| {
+        harness.pool.active_total_for_test() == 0 && harness.pool.live_resolved_for_test() == 0
+    })
+    .await;
 
     release_tx.send(()).unwrap();
     within(submit_task).await.unwrap().unwrap().unwrap();
@@ -970,15 +974,21 @@ async fn local_fast_path_wait_publish_caller_drop_releases_permit_publishes_once
     .await;
 
     let tx = funded_tx(OutPoint::new(funding, 0), 199_000_000_000);
-    // Cancel the caller future once the fast path has committed and entered
-    // `LocalFastReply::WaitPublish` behind the blocked pending callback.
+    // Drive the fast path until commit activates the blocked callback AND
+    // releases `ActivePermit` / `Resolved` (proving the worker handed off
+    // `WaitPublish`), then drop the caller future while publication is held.
     tokio::select! {
         res = harness.controller.submit_local_tx_async(tx) => {
             panic!("local submit must block on publication callback, got {res:?}");
         }
-        res = entered_rx => {
-            res.expect("pending callback must fire after commit");
-        }
+        _ = async {
+            entered_rx.await.expect("pending callback must fire after commit");
+            wait_until(|| {
+                harness.pool.active_total_for_test() == 0
+                    && harness.pool.live_resolved_for_test() == 0
+            })
+            .await;
+        } => {}
     }
 
     // Dropping the `WaitPublish` awaiter releases its `RequestPermit`
@@ -987,8 +997,10 @@ async fn local_fast_path_wait_publish_caller_drop_releases_permit_publishes_once
     assert_eq!(harness.pool.active_total_for_test(), 0);
     assert_eq!(harness.pool.live_resolved_for_test(), 0);
 
+    // Request shutdown and wait for the observable drain boundary: `pool.stop()`
+    // ran, workers drained, and `drain_publisher_and_save` closed `Outbox`.
     harness.controller.stop();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    wait_until(|| harness.pool.is_stopped() && harness.pool.outbox_closed_for_test()).await;
     assert!(
         !harness.generation.is_finished(),
         "shutdown must wait for the committed WaitPublish batch to finish publishing"

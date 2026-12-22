@@ -67,13 +67,17 @@ pub(in crate::authority) fn verified_fixture(
 ) -> Verified {
     let mut resolved = entry.rtx.as_ref().clone();
     resolved.transaction = transaction.as_ref().clone();
+    let compact = compact_fixture_resolution(resolved);
+    let charge =
+        super::super::budget::compute_resolved_amount(&transaction, &compact).unwrap_or_default();
     Verified {
         resolved: Arc::new(Resolved {
-            transaction: compact_fixture_resolution(resolved),
+            transaction: compact,
             fee: entry.fee,
             view,
             premises,
             pool_cells,
+            charge,
             #[cfg(test)]
             _live_guard: None,
         }),
@@ -299,5 +303,9 @@ impl super::Pool {
 
     pub(crate) fn live_resolved_for_test(&self) -> usize {
         self.store.live_resolved_for_test()
+    }
+
+    pub(crate) fn outbox_closed_for_test(&self) -> bool {
+        self.store.outbox.is_closed()
     }
 }

@@ -149,7 +149,7 @@ fn cold_start_failure_preserves_caller_identity_permits_and_recovers_on_both_que
 
         release_tx.send(()).unwrap();
         let (kind, returned_a) = thread_a.join().unwrap().expect_err("caller A fails");
-        assert_eq!(kind, PushErrorKind::WorkerSpawnFailed);
+        assert_eq!(kind, ComputeError::WorkerSpawnFailed);
         assert!(b_ack_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         assert!(thread_b.join().unwrap().is_ok());
         let (ran_id, worker_name) = reply_b_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -272,7 +272,7 @@ fn cold_start_failure_preserves_caller_identity_permits_and_recovers_on_both_que
                     LocalStep::Finished
                 }))
                 .expect_err("spawn must fail");
-            assert_eq!(err.0, PushErrorKind::WorkerSpawnFailed);
+            assert_eq!(err.0, ComputeError::WorkerSpawnFailed);
             drop(err.1);
         }
         assert_eq!(

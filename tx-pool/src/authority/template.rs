@@ -293,9 +293,6 @@ impl Driver {
             std::iter::empty(),
             mandatory.extension.as_ref(),
         );
-        if fixed_size > maximum {
-            return Err(BlockAssemblerError::Overflow.into());
-        }
         let budget =
             crate::block_assembler::OptionalContentBudget::new(snapshot, fixed_size, maximum)
                 .ok_or(BlockAssemblerError::Overflow)?;

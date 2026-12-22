@@ -463,6 +463,11 @@ impl Outbox {
         state.closed && state.queue.is_empty() && state.budget.total.used.items == 0
     }
 
+    #[cfg(test)]
+    pub(in crate::authority) fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
     fn publication_failed(&self) {
         crate::metrics::record_failure(crate::metrics::FailureBoundary::EffectPublisher);
         self.faulted.store(true, Ordering::SeqCst);

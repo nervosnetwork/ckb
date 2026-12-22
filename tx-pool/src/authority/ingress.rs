@@ -292,47 +292,95 @@ pub(super) fn commit_ingress(
     Ok(batch)
 }
 
-/// Commit a background worker's resolution outcome (Verify, Waiting, or Rejected).
-pub(super) fn commit_resolution(
-    store: &Store,
-    view: u64,
-    before: &Arc<Entry>,
-    result: &Resolution,
-) -> Result<Option<Arc<Batch>>, Error> {
-    // Build next owner and any waiting effect off-lock so `state.write()` does
-    // no payload sizing or hash-set allocation, and stale cuts drop off-lock.
-    let mut prepared = match result {
-        Resolution::Rejected(_, _) => None,
-        Resolution::Ready(resolved) => {
-            let after = before.try_with_phase(Phase::Verify(Arc::clone(resolved)))?;
-            let edit = OwnerEdit::replace(Arc::clone(before), after)?;
-            Some((edit, Vec::new()))
-        }
-        Resolution::Waiting(keys, _) => {
-            let after = before.try_with_phase(Phase::Waiting(keys.clone()))?;
-            let effects: Vec<Effect> = Effect::waiting(&after).into_iter().collect();
-            let edit = OwnerEdit::replace(Arc::clone(before), after)?;
-            Some((edit, effects))
-        }
-    };
-    let (_, batch) = store.commit_with(|tx| {
-        if !tx.state().is_owner(before) {
-            return Err(Error::Stale);
-        }
-        tx.state().validate_premises(view, result.premises())?;
+/// Off-lock prepared state transition for one background resolution outcome,
+/// built once before `commit_attempt` so outbox-full retries never recompute
+/// owner charges, clone wait keys, or re-allocate waiting effects.
+pub(super) enum PreparedResolution {
+    Transition {
+        view: u64,
+        before: Arc<Entry>,
+        after: Arc<Entry>,
+        premises: Premises,
+        waiting_effect: Option<Effect>,
+    },
+    Rejected {
+        view: u64,
+        before: Arc<Entry>,
+        premises: Premises,
+        reject: Reject,
+    },
+}
+
+impl PreparedResolution {
+    pub(super) fn prepare(
+        before: &Arc<Entry>,
+        view: u64,
+        result: Resolution,
+    ) -> Result<Self, Error> {
         match result {
-            Resolution::Rejected(reject, _) => {
+            Resolution::Rejected(reject, premises) => Ok(Self::Rejected {
+                view,
+                before: Arc::clone(before),
+                premises,
+                reject,
+            }),
+            Resolution::Ready(resolved) => {
+                let premises = resolved.premises.clone();
+                let after = before.try_with_phase(Phase::Verify(resolved))?;
+                Ok(Self::Transition {
+                    view,
+                    before: Arc::clone(before),
+                    after,
+                    premises,
+                    waiting_effect: None,
+                })
+            }
+            Resolution::Waiting(keys, premises) => {
+                let after = before.try_with_phase(Phase::Waiting(keys))?;
+                let waiting_effect = Effect::waiting(&after);
+                Ok(Self::Transition {
+                    view,
+                    before: Arc::clone(before),
+                    after,
+                    premises,
+                    waiting_effect,
+                })
+            }
+        }
+    }
+
+    pub(super) fn commit(&self, store: &Store) -> Result<Option<Arc<Batch>>, Error> {
+        let (_, batch) = store.commit_with(|tx| match self {
+            Self::Rejected {
+                view,
+                before,
+                premises,
+                reject,
+            } => {
+                if !tx.state().is_owner(before) {
+                    return Err(Error::Stale);
+                }
+                tx.state().validate_premises(*view, premises)?;
                 commit_rejection_locked(tx, RejectTarget::Current(before), reject.clone())
             }
-            Resolution::Ready(_) | Resolution::Waiting(_, _) => {
-                let (edit, effects) = prepared
-                    .take()
-                    .ok_or(Error::Fault("missing prepared resolution edit"))?;
+            Self::Transition {
+                view,
+                before,
+                after,
+                premises,
+                waiting_effect,
+            } => {
+                if !tx.state().is_owner(before) {
+                    return Err(Error::Stale);
+                }
+                tx.state().validate_premises(*view, premises)?;
+                let edit = OwnerEdit::replace(Arc::clone(before), Arc::clone(after))?;
+                let effects = waiting_effect.iter().cloned().collect();
                 tx.commit_single(edit, effects, before.source.notice_class())
             }
-        }
-    })?;
-    Ok(batch)
+        })?;
+        Ok(batch)
+    }
 }
 
 /// Record a capacity refusal without removing any existing owner.

@@ -129,7 +129,7 @@ fn clear_pipeline_replacement_history_and_tip_mismatch_contracts() {
         );
         let history = s.must_owner(&old_h);
         assert!(history.source == Source::Recovery && matches!(history.phase, Phase::Replaced(_)));
-        let expired = s.expired(std::time::Instant::now(), u64::MAX, 32);
+        let expired = s.expired(std::time::Instant::now(), u64::MAX, 32, &mut None);
         assert!(
             expired.iter().any(|e| e.hash() == parent)
                 && !expired.iter().any(|e| e.hash() == old_h)
@@ -448,17 +448,24 @@ fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
         };
         let resolve = make(5017);
         let verify_base = make(5018);
+        let verify_rtx = Arc::new(ResolvedTransaction {
+            transaction: verify_base.transaction.as_ref().clone(),
+            resolved_inputs: vec![cell(input)],
+            resolved_cell_deps: vec![cell(expanded)],
+            resolved_dep_groups: vec![cell(group)],
+        });
+        let verify_charge = crate::authority::budget::compute_resolved_amount(
+            &verify_base.transaction,
+            &verify_rtx,
+        )
+        .unwrap();
         let verify = verify_base.with_phase(Phase::Verify(Arc::new(Resolved {
-            transaction: Arc::new(ResolvedTransaction {
-                transaction: verify_base.transaction.as_ref().clone(),
-                resolved_inputs: vec![cell(input)],
-                resolved_cell_deps: vec![cell(expanded)],
-                resolved_dep_groups: vec![cell(group)],
-            }),
+            transaction: verify_rtx,
             fee: Capacity::shannons(1),
             view: s.snapshot().0,
             premises: Premises::default(),
             pool_cells: BTreeSet::new(),
+            charge: verify_charge,
             _live_guard: None,
         })));
         let keys = op_keys([expanded.clone()]);

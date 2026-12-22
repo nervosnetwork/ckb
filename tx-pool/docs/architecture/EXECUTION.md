@@ -333,8 +333,8 @@ its orderly-stop path. The active reservation is released only when the Job drop
 after its computation results. Owner residency and effect-batch capacity
 have separate lifetimes and are not released by that marker.
 
-[Ingress](../../src/authority/ingress.rs) commits the exhaustive resolution
-result atomically: Ready validates its original premises and installs Verify;
+[Ingress](../../src/authority/ingress.rs) (`PreparedResolution`) prepares the exhaustive resolution
+result once off-lock before `commit_attempt` (reusing `Resolved.charge` in O(1)): Ready validates its original premises and installs Verify;
 Waiting installs its keys and derives any remote parent request from that same
 owner; Rejected validates its premises and commits the rejection. Fresh P2P and
 proposal batches also use `commit_ingress_chunk` to commit conflict-free,
@@ -917,7 +917,7 @@ flowchart TB
     F --> G["Save eligible, fully drained generation"]
 ```
 
-[Builder](../../src/service/builder.rs) owns both drain phases. Each has a 30-second
+[Builder](../../src/service/builder.rs) (`RunningGeneration`) owns startup replay, serving, and both drain phases. Each has a 30-second
 grace period; expiry faults the generation, aborts and joins service tasks, and
 skips save. Dropping a worker interrupts its VM slice, but a slice already inside
 synchronous provider work may outlive these joins and retains its own resources

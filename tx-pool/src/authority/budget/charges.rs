@@ -208,7 +208,7 @@ pub(in crate::authority) fn compute_owner_amount(
             )?;
             finish_accepted_amount(base, accepted.parents.len())
         }
-        Phase::Verify(resolved) => compute_resolved_amount(tx, &resolved.transaction),
+        Phase::Verify(resolved) => Ok(resolved.charge),
         Phase::Waiting(keys) => compute_unresolved_amount(tx, keys.len()),
         Phase::Replaced(triggers) => compute_unresolved_amount(tx, triggers.keys().len()),
         Phase::Resolve => compute_unresolved_amount(tx, 0),

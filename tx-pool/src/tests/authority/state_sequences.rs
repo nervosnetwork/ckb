@@ -327,7 +327,10 @@ impl<'a> Sequence<'a> {
                         .resolved(),
                     ))
                 };
-                ingress::commit_resolution(&self.store, view, &owner, &result).unwrap();
+                ingress::PreparedResolution::prepare(&owner, view, result)
+                    .unwrap()
+                    .commit(&self.store)
+                    .unwrap();
             }
             Command::Admit(id) => {
                 let conflict = (0..TRANSACTIONS).find(|other| {

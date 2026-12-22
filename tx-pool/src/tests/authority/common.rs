@@ -783,17 +783,20 @@ pub(in crate::authority) fn queued(
     fee: u64,
 ) -> Arc<Entry> {
     let owner = entry(store, tx(nonce), source);
+    let rtx = Arc::new(ResolvedTransaction {
+        transaction: owner.transaction.as_ref().clone(),
+        resolved_inputs: vec![],
+        resolved_cell_deps: vec![],
+        resolved_dep_groups: vec![],
+    });
+    let charge = super::super::budget::compute_resolved_amount(&owner.transaction, &rtx).unwrap();
     owner.with_phase(Phase::Verify(Arc::new(Resolved {
-        transaction: Arc::new(ResolvedTransaction {
-            transaction: owner.transaction.as_ref().clone(),
-            resolved_inputs: vec![],
-            resolved_cell_deps: vec![],
-            resolved_dep_groups: vec![],
-        }),
+        transaction: rtx,
         fee: Capacity::shannons(fee),
         view: store.snapshot().0,
         premises: Premises::default(),
         pool_cells: BTreeSet::new(),
+        charge,
         _live_guard: None,
     })))
 }
