@@ -73,10 +73,7 @@ fn out_point_key_ordering_matches_packed_out_point_across_byte_boundaries() {
             OutPoint::new(hash_a.clone(), u32::MAX - 1),
             OutPoint::new(hash_a.clone(), u32::MAX),
         ),
-        (
-            OutPoint::new(hash_a.clone(), 256),
-            OutPoint::new(hash_b.clone(), 1),
-        ),
+        (OutPoint::new(hash_a.clone(), 256), OutPoint::new(hash_b, 1)),
     ] {
         let key_l = OutPointKey::from_out_point(&left);
         let key_r = OutPointKey::from_out_point(&right);

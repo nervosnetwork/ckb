@@ -4,6 +4,7 @@
 //! Enforces fail-fast backpressure, callback read isolation, pre-start waiting,
 //! and graceful shutdown draining across every `TxPoolController` clone.
 
+use ckb_async_runtime::Handle;
 use ckb_error::{AnyError, OtherError};
 use std::sync::{
     Arc,
@@ -74,6 +75,20 @@ pub(crate) struct RequestPermit {
 impl RequestPermit {
     pub(crate) fn lane(&self) -> AdmissionLane {
         self.lane
+    }
+
+    pub(crate) async fn wait_ready(&self) -> Result<(), AnyError> {
+        self.gate.wait_ready(self.lane).await
+    }
+
+    pub(crate) fn wait_ready_blocking(&self, handle: &Handle) -> Result<(), AnyError> {
+        if self.lane.allows_prestart() || self.gate.is_open() {
+            if self.gate.is_closed() {
+                return Err(closed_gate_error());
+            }
+            return Ok(());
+        }
+        crate::util::block_on_offload(handle, self.gate.wait_ready(self.lane))
     }
 }
 

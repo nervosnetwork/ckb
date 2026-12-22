@@ -64,28 +64,26 @@ pub(in crate::authority) fn verified_fixture(
     premises: Premises,
     pool_cells: BTreeSet<OutPointKey>,
     status: Option<Status>,
-) -> Verified {
+) -> Result<Verified, Error> {
     let mut resolved = entry.rtx.as_ref().clone();
     resolved.transaction = transaction.as_ref().clone();
     let compact = compact_fixture_resolution(resolved);
-    let charge =
-        super::super::budget::compute_resolved_amount(&transaction, &compact).unwrap_or_default();
-    Verified {
-        resolved: Arc::new(Resolved {
-            transaction: compact,
-            fee: entry.fee,
-            view,
-            premises,
-            pool_cells,
-            charge,
-            #[cfg(test)]
-            _live_guard: None,
-        }),
+    let resolved = Resolved::try_new(
+        compact,
+        entry.fee,
+        view,
+        premises,
+        pool_cells,
+        #[cfg(test)]
+        None,
+    )?;
+    Ok(Verified {
+        resolved,
         scripts: VerifiedScripts::Fixture(entry.cycles),
         timestamp: entry.timestamp,
         spent_cpu: Duration::ZERO,
         fixture: Some((status, entry.size)),
-    }
+    })
 }
 
 impl Store {
@@ -235,7 +233,7 @@ impl Pool {
                     premises,
                     pool_cells,
                     Some(status),
-                );
+                )?;
                 let candidate = Entry::try_new(
                     Arc::clone(&transaction),
                     self.store.next_arrival()?,

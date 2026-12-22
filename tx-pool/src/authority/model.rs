@@ -402,8 +402,9 @@ impl Drop for LiveResolvedGuard {
     }
 }
 
-/// Resolution retains compact cell content and weak producer observations.
-/// The snapshot is held only by bounded active work, never by queued entries.
+/// Resolution retains compact cell content, precomputed resident charge, and
+/// weak producer observations. The snapshot is held only by bounded active
+/// work, never by queued entries.
 #[derive(Clone, Debug)]
 pub(super) struct Resolved {
     pub(super) transaction: Arc<ResolvedTransaction>,
@@ -411,9 +412,37 @@ pub(super) struct Resolved {
     pub(super) view: u64,
     pub(super) premises: Premises,
     pub(super) pool_cells: BTreeSet<OutPointKey>,
-    pub(super) charge: Amount,
+    charge: Amount,
     #[cfg(test)]
-    pub(super) _live_guard: Option<LiveResolvedGuard>,
+    _live_guard: Option<LiveResolvedGuard>,
+}
+
+impl Resolved {
+    pub(super) fn try_new(
+        transaction: Arc<ResolvedTransaction>,
+        fee: Capacity,
+        view: u64,
+        premises: Premises,
+        pool_cells: BTreeSet<OutPointKey>,
+        #[cfg(test)] live_guard: Option<LiveResolvedGuard>,
+    ) -> Result<Arc<Self>, Error> {
+        let charge =
+            super::budget::compute_resolved_amount(&transaction.transaction, &transaction)?;
+        Ok(Arc::new(Self {
+            transaction,
+            fee,
+            view,
+            premises,
+            pool_cells,
+            charge,
+            #[cfg(test)]
+            _live_guard: live_guard,
+        }))
+    }
+
+    pub(super) fn charge(&self) -> Amount {
+        self.charge
+    }
 }
 
 /// Retain the canonical script proof for the lifetime of an accepted owner.

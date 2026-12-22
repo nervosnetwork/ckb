@@ -957,16 +957,28 @@ fn expiry_tracks_phase_source_metadata_and_bounded_captures() {
         };
         lookup(&ver);
         assert!(
-            s.expired(due - Duration::from_nanos(1), 0, 10, &mut None)
-                .is_empty()
+            s.expired(
+                due - Duration::from_nanos(1),
+                0,
+                10,
+                &mut ExpiryCursors::default()
+            )
+            .is_empty()
         );
-        assert!(Arc::ptr_eq(&s.expired(due, 0, 10, &mut None)[0], &ver));
+        assert!(Arc::ptr_eq(
+            &s.expired(due, 0, 10, &mut ExpiryCursors::default())[0],
+            &ver
+        ));
         let ext = ver.with_source(rem(later));
         commit_pairs(&s, vec![(Some(Arc::clone(&ver)), Some(Arc::clone(&ext)))]).unwrap();
         lookup(&ext);
         assert!(
-            s.expired(due, 0, 10, &mut None).is_empty()
-                && Arc::ptr_eq(&s.expired(later, 0, 10, &mut None)[0], &ext)
+            s.expired(due, 0, 10, &mut ExpiryCursors::default())
+                .is_empty()
+                && Arc::ptr_eq(
+                    &s.expired(later, 0, 10, &mut ExpiryCursors::default())[0],
+                    &ext
+                )
         );
         assert!(matches!(
             commit_pairs(&s, vec![(Some(ver), None)]),
@@ -986,11 +998,15 @@ fn expiry_tracks_phase_source_metadata_and_bounded_captures() {
             loc
         };
         lookup(&fin);
-        assert!(s.expired(later, 0, 10, &mut None).is_empty());
+        assert!(
+            s.expired(later, 0, 10, &mut ExpiryCursors::default())
+                .is_empty()
+        );
         chain::commit_clear(&s, ClearScope::All).unwrap();
         assert!(
             s.compact_lookup(&[proposal]).live.is_empty()
-                && s.expired(later, 0, 10, &mut None).is_empty()
+                && s.expired(later, 0, 10, &mut ExpiryCursors::default())
+                    .is_empty()
                 && !s.is_faulted()
         );
     }
@@ -1001,7 +1017,7 @@ fn expiry_tracks_phase_source_metadata_and_bounded_captures() {
     let hash = s.accept_pending(spend_in(6891, &[&parent]));
     let check_exp = |before, exp: Option<&Arc<Entry>>| {
         let found: Vec<_> = s
-            .expired(Instant::now(), before, 10, &mut None)
+            .expired(Instant::now(), before, 10, &mut ExpiryCursors::default())
             .into_iter()
             .filter(|e| e.hash() == hash)
             .collect();
@@ -1089,8 +1105,11 @@ fn expiry_tracks_phase_source_metadata_and_bounded_captures() {
     insert(&s, Arc::clone(&future));
     s.accept_pending(output_tx(6901));
     let (before, charge) = (s.capture_all().owners, s.accepted_usage());
-    assert!(s.expired(now, 0, 0, &mut None).is_empty());
-    let first = s.expired(now, 0, 32, &mut None);
+    assert!(
+        s.expired(now, 0, 0, &mut ExpiryCursors::default())
+            .is_empty()
+    );
+    let first = s.expired(now, 0, 32, &mut ExpiryCursors::default());
     assert!(first.len() == 32 && first.iter().all(|e| due.contains(&e.hash())));
     s.publish_metrics();
     s.outbox.publish_metrics();
@@ -1105,7 +1124,7 @@ fn expiry_tracks_phase_source_metadata_and_bounded_captures() {
         delete(&s, o).unwrap();
     }
     let rem_h: BTreeSet<_> = s
-        .expired(now, 0, 100, &mut None)
+        .expired(now, 0, 100, &mut ExpiryCursors::default())
         .iter()
         .map(|e| e.hash())
         .collect();

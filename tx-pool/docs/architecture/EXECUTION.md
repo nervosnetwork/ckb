@@ -334,7 +334,7 @@ after its computation results. Owner residency and effect-batch capacity
 have separate lifetimes and are not released by that marker.
 
 [Ingress](../../src/authority/ingress.rs) (`PreparedResolution`) prepares the exhaustive resolution
-result once off-lock before `commit_attempt` (reusing `Resolved.charge` in O(1)): Ready validates its original premises and installs Verify;
+result once off-lock before `commit_attempt` (reusing `Resolved::charge()` computed by `Resolved::try_new` in O(1)): Ready validates its original premises and installs Verify;
 Waiting installs its keys and derives any remote parent request from that same
 owner; Rejected validates its premises and commits the rejection. Fresh P2P and
 proposal batches also use `commit_ingress_chunk` to commit conflict-free,
@@ -420,9 +420,10 @@ chain-blocked pages ignore refunds that cannot release their gate.
 Both fast-path and async direct local requests drop their heavy off-lock
 payloads (including `PreparedAdmissionInput`, `Verified`, `candidate`, any
 displaced `Phase::Verify` `before` owner) and release `ActivePermit` strictly
-before awaiting outbox publication (`await_publication` / `LocalFastReply::WaitPublish`).
-Only the caller's `RequestGate` permit (reclaimed immediately if a `WaitPublish`
-caller drops its future) and any async-fallback `direct` slot stay held until
+before awaiting outbox publication (`await_publication` / service-owned `wait_publish` task).
+Only the request's `RequestGate` permit (held by the service-owned task so an
+unpolled caller future never pins it past shutdown, and reclaimed immediately
+via `reply.closed()` if a `WaitPublish` caller drops its future) and any async-fallback `direct` slot stay held until
 publication finishes. Background jobs likewise release their worker and active
 permit after commit because `Outbox` owns the remaining obligations.
 Reconciliation and publication do not acquire compute slots.
@@ -932,11 +933,11 @@ external reads (16) and callback reads (16). It handles startup readiness and
 graceful shutdown draining directly on caller tasks without intermediate
 `Message` channels or dedicated `RequestWorker` OS threads. Before startup
 replay finishes, nested publisher reads use the callback lane while external
-requests wait on `gate.wait_ready(false)`. Every direct
+requests wait on `permit.wait_ready()`. Every direct
 request runs inside unwind containment (`catch_unwind`), so a handler panic
 records `HandlerUnwind`, faults the generation, closes `RequestGate` and cancels
 the service signal. Dropping an unstarted builder closes `RequestGate` through
-`PrestartGate`. During normal shutdown, the builder closes `RequestGate`,
+`ClosingGate`. During normal shutdown, the builder closes `RequestGate`,
 cancels the service signal, stops `Pool`, awaits both `gate.wait_drained()` and
 all `background` task joins, then closes and joins the publisher before saving
 persistence. The publisher runs callbacks and waits for them to return.

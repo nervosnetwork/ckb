@@ -4163,12 +4163,13 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     let maintain = tokio::spawn(Arc::clone(&pool).maintain());
     // Directly exercise the synchronous expiry pass under Remote saturation;
     // it must return immediately without blocking on Remote outbox room.
-    let mut expiry_cursor = None;
-    pool.expire_and_publish_metrics(&mut expiry_cursor).unwrap();
+    let mut expiry_cursors = crate::authority::store::ExpiryCursors::default();
+    pool.expire_and_publish_metrics(&mut expiry_cursors)
+        .unwrap();
 
-    // Now admit `parent_tx` so `maintain()` wakes the `Class::Trusted` waiter
-    // even while `Class::Remote` outbox remains completely full.
-    accept(&store, parent_tx, 10_000, 1_000, Status::Pending);
+    // Now admit `parent_tx` with a live wall-clock timestamp so `maintain()`
+    // wakes the `Class::Trusted` waiter without racing with accepted expiry.
+    accept_live(&store, parent_tx, 10_000, 1_000, Status::Pending);
     wait_until(|| {
         store
             .owner_of(&waiter_hash)
@@ -4184,12 +4185,36 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expiry_cursor_prevents_remote_head_of_line_blocking_of_expired_accepted_entries() {
-    // Across 31, 32, 33, and 64 permanently blocked expired Remote entries, an
-    // expired Accepted entry (which has independent `Class::Trusted` headroom)
-    // must be expired within `ceil((blocked_remote + 1) / 32)` ticks rather than
-    // starving forever behind the first 32 Remote entries.
-    for (blocked_remote, expected_tick) in [(31usize, 1usize), (32, 2), (33, 2), (64, 3)] {
+async fn expiry_cursors_ensure_cross_index_fairness_continuous_arrival_and_intra_index_rotation() {
+    use crate::authority::store::ExpiryCursors;
+
+    let expired_at = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(Instant::now);
+    let make_expired_remote = |nonce: u32, arrival: u64| {
+        let tx = output_tx(nonce);
+        let hash = tx.hash();
+        let entry = Entry::try_new(
+            Arc::new(tx),
+            arrival,
+            crate::authority::model::Source::Remote {
+                origin: crate::authority::model::RemoteOrigin {
+                    peer: 1.into(),
+                    deadline: expired_at,
+                },
+                cycles: Some(1_000),
+            },
+            Phase::Resolve,
+        )
+        .unwrap();
+        (hash, entry)
+    };
+
+    // 1. Fixed backlog of 31, 32, 33, and 64 permanently blocked Remote entries:
+    //    expired Accepted retires on tick 1 via its guaranteed half-share,
+    //    blocked Remotes stay intact, and once pressure lifts all Remotes drain
+    //    at full 32/tick single-index borrowing and reset the cursors.
+    for blocked_remote in [31usize, 32, 33, 64] {
         let cfg = config();
         let store = Store::new(chain_snapshot(), &cfg).unwrap();
         let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
@@ -4197,50 +4222,26 @@ async fn expiry_cursor_prevents_remote_head_of_line_blocking_of_expired_accepted
             .outbox
             .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
 
-        let expired_at = Instant::now()
-            .checked_sub(Duration::from_secs(10))
-            .unwrap_or_else(Instant::now);
         let mut remote_hashes = Vec::with_capacity(blocked_remote);
         for i in 0..blocked_remote {
-            let tx = output_tx(9_200 + u32::try_from(i).unwrap());
-            remote_hashes.push(tx.hash());
-            let remote = Entry::try_new(
-                Arc::new(tx),
+            let (hash, remote) = make_expired_remote(
+                9_200 + u32::try_from(i).unwrap(),
                 u64::try_from(i + 1).unwrap(),
-                crate::authority::model::Source::Remote {
-                    origin: crate::authority::model::RemoteOrigin {
-                        peer: 1.into(),
-                        deadline: expired_at + Duration::from_millis(u64::try_from(i).unwrap()),
-                    },
-                    cycles: Some(1_000),
-                },
-                Phase::Resolve,
-            )
-            .unwrap();
+            );
+            remote_hashes.push(hash);
             insert(&store, remote);
         }
 
-        // Seed one expired Accepted entry with timestamp = 0 (strictly older
-        // than `now - expiry_hours`).
         let expired_accepted = output_tx(9_999);
         let accepted_hash = expired_accepted.hash();
         store.accept_pending(expired_accepted);
 
-        let mut cursor = None;
-        for tick in 1..=expected_tick {
-            pool.expire_and_publish_metrics(&mut cursor).unwrap();
-            if tick < expected_tick {
-                assert!(
-                    store.owner_of(&accepted_hash).is_some(),
-                    "blocked_remote={blocked_remote}: unexpected early expiry on tick {tick}"
-                );
-            }
-        }
+        let mut cursors = ExpiryCursors::default();
+        pool.expire_and_publish_metrics(&mut cursors).unwrap();
         assert!(
             store.owner_of(&accepted_hash).is_none(),
-            "blocked_remote={blocked_remote}: expired accepted entry must retire by tick {expected_tick}"
+            "blocked_remote={blocked_remote}: expired accepted entry must retire on tick 1"
         );
-        // All blocked Remote entries remain intact while Class::Remote is saturated.
         assert_eq!(
             remote_hashes
                 .iter()
@@ -4249,16 +4250,101 @@ async fn expiry_cursor_prevents_remote_head_of_line_blocking_of_expired_accepted
             blocked_remote
         );
 
-        // Once Class::Remote pressure lifts, subsequent bounded ticks drain all
-        // remaining expired Remote entries cleanly.
+        // Once Class::Remote pressure lifts, single-index borrowing drains at
+        // the full 32/tick budget (`ceil(blocked_remote / 32)` ticks) plus one
+        // empty sweep to reset cursors.
         drop(remote_full);
-        for _ in 0..=expected_tick {
-            pool.expire_and_publish_metrics(&mut cursor).unwrap();
+        let drain_ticks = blocked_remote.div_ceil(32);
+        for _ in 0..drain_ticks {
+            pool.expire_and_publish_metrics(&mut cursors).unwrap();
         }
         assert!(
             remote_hashes.iter().all(|h| store.owner_of(h).is_none()),
-            "blocked_remote={blocked_remote}: all expired remote entries must drain once pressure lifts"
+            "blocked_remote={blocked_remote}: all expired remotes must drain in {drain_ticks} ticks"
         );
-        assert!(cursor.is_none(), "completed empty sweep must reset cursor");
+        pool.expire_and_publish_metrics(&mut cursors).unwrap();
+        assert_eq!(
+            cursors,
+            ExpiryCursors::default(),
+            "completed empty sweep must reset both cursors"
+        );
+    }
+
+    // 2. Continuous arrival: 33 newly-expired Remote entries arrive every tick
+    //    (all succeeding without Outbox saturation), while one expired Accepted
+    //    entry is present. Dual cursors must still retire Accepted on tick 1
+    //    and sustain full 32/tick throughput across 60 ticks.
+    {
+        let cfg = config();
+        let store = Store::new(chain_snapshot(), &cfg).unwrap();
+        let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+        let expired_accepted = output_tx(9_998);
+        let accepted_hash = expired_accepted.hash();
+        store.accept_pending(expired_accepted);
+
+        let mut cursors = ExpiryCursors::default();
+        let mut next_nonce = 10_000u32;
+        let mut next_arrival = 100u64;
+        for tick in 0..60usize {
+            for _ in 0..33 {
+                let (_, remote) = make_expired_remote(next_nonce, next_arrival);
+                next_nonce += 1;
+                next_arrival += 1;
+                insert(&store, remote);
+            }
+            let before_owners = store.capture_all().owners.len();
+            pool.expire_and_publish_metrics(&mut cursors).unwrap();
+            let retired = before_owners - store.capture_all().owners.len();
+            assert_eq!(retired, 32, "tick {tick}: must use full 32-entry budget");
+            if tick == 0 {
+                assert!(
+                    store.owner_of(&accepted_hash).is_none(),
+                    "expired accepted entry must retire on tick 1 under continuous remote arrival"
+                );
+            }
+        }
+    }
+
+    // 3. Intra-index rotation: 64 permanently blocked expired Remote entries
+    //    plus 1 expired Proposal{remote: Some(_)} entry (same `deadlines` index,
+    //    but `Class::Trusted` outbox headroom). The deadline cursor rotates past
+    //    all blocked Remotes and retires the Proposal within 3 ticks.
+    {
+        let cfg = config();
+        let store = Store::new(chain_snapshot(), &cfg).unwrap();
+        let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+        let remote_full = store
+            .outbox
+            .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+
+        for i in 0..64u32 {
+            let (_, remote) = make_expired_remote(20_000 + i, u64::from(i + 1));
+            insert(&store, remote);
+        }
+        let proposal_tx = output_tx(29_999);
+        let proposal_hash = proposal_tx.hash();
+        let proposal_entry = Entry::try_new(
+            Arc::new(proposal_tx),
+            100,
+            crate::authority::model::Source::Proposal {
+                remote: Some(crate::authority::model::RemoteOrigin {
+                    peer: 1.into(),
+                    deadline: expired_at,
+                }),
+            },
+            Phase::Resolve,
+        )
+        .unwrap();
+        insert(&store, proposal_entry);
+
+        let mut cursors = ExpiryCursors::default();
+        for _ in 0..3 {
+            pool.expire_and_publish_metrics(&mut cursors).unwrap();
+        }
+        assert!(
+            store.owner_of(&proposal_hash).is_none(),
+            "deadline cursor must rotate past 64 blocked Remotes to retire expired Proposal"
+        );
+        drop(remote_full);
     }
 }

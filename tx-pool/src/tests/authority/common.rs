@@ -476,6 +476,7 @@ pub(in crate::authority) fn verification_fixture_spec(
         pool_cells,
         spec.status,
     )
+    .unwrap()
 }
 
 /// Supply cells, fees and cycles for owner-state tests without running resolution
@@ -789,16 +790,16 @@ pub(in crate::authority) fn queued(
         resolved_cell_deps: vec![],
         resolved_dep_groups: vec![],
     });
-    let charge = super::super::budget::compute_resolved_amount(&owner.transaction, &rtx).unwrap();
-    owner.with_phase(Phase::Verify(Arc::new(Resolved {
-        transaction: rtx,
-        fee: Capacity::shannons(fee),
-        view: store.snapshot().0,
-        premises: Premises::default(),
-        pool_cells: BTreeSet::new(),
-        charge,
-        _live_guard: None,
-    })))
+    let resolved = Resolved::try_new(
+        rtx,
+        Capacity::shannons(fee),
+        store.snapshot().0,
+        Premises::default(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    owner.with_phase(Phase::Verify(resolved))
 }
 
 pub(in crate::authority) fn accepted_hashes(store: &Store) -> BTreeSet<Byte32> {

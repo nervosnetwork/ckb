@@ -129,7 +129,12 @@ fn clear_pipeline_replacement_history_and_tip_mismatch_contracts() {
         );
         let history = s.must_owner(&old_h);
         assert!(history.source == Source::Recovery && matches!(history.phase, Phase::Replaced(_)));
-        let expired = s.expired(std::time::Instant::now(), u64::MAX, 32, &mut None);
+        let expired = s.expired(
+            std::time::Instant::now(),
+            u64::MAX,
+            32,
+            &mut crate::authority::store::ExpiryCursors::default(),
+        );
         assert!(
             expired.iter().any(|e| e.hash() == parent)
                 && !expired.iter().any(|e| e.hash() == old_h)
@@ -454,20 +459,17 @@ fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
             resolved_cell_deps: vec![cell(expanded)],
             resolved_dep_groups: vec![cell(group)],
         });
-        let verify_charge = crate::authority::budget::compute_resolved_amount(
-            &verify_base.transaction,
-            &verify_rtx,
-        )
-        .unwrap();
-        let verify = verify_base.with_phase(Phase::Verify(Arc::new(Resolved {
-            transaction: verify_rtx,
-            fee: Capacity::shannons(1),
-            view: s.snapshot().0,
-            premises: Premises::default(),
-            pool_cells: BTreeSet::new(),
-            charge: verify_charge,
-            _live_guard: None,
-        })));
+        let verify = verify_base.with_phase(Phase::Verify(
+            Resolved::try_new(
+                verify_rtx,
+                Capacity::shannons(1),
+                s.snapshot().0,
+                Premises::default(),
+                BTreeSet::new(),
+                None,
+            )
+            .unwrap(),
+        ));
         let keys = op_keys([expanded.clone()]);
         let waiting = make(5019).with_phase(Phase::Waiting(keys.clone()));
         let history = make(5025).with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs(keys)));
@@ -1898,7 +1900,7 @@ fn ancestor_closed_parent_confirmation_and_large_proposal_jump_emit_exact_callba
     let cfg = config();
     let p_tx = output_tx(51_001);
     let p = accept_unforced(&s, p_tx.clone(), 100, 10);
-    let c_tx = spend(51_002, &[OutPoint::new(p.clone(), 0)], &[]);
+    let c_tx = spend(51_002, &[OutPoint::new(p, 0)], &[]);
     let c = accept_unforced(&s, c_tx.clone(), 200, 20);
     let g_tx = spend(51_003, &[OutPoint::new(c.clone(), 0)], &[]);
     let g = accept_unforced(&s, g_tx.clone(), 300, 30);

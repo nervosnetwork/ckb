@@ -3,12 +3,14 @@
 
 use crate::authority::pool::{Error, Pool};
 use crate::error::recv_closed_error;
-use crate::service::{AdmissionLane, BoundedTransaction, BoundedTransactionError, RequestGate};
-use crate::util::block_on_offload;
-use ckb_async_runtime::Handle;
+use crate::service::gate::RequestPermit;
+use crate::service::{
+    AdmissionLane, BoundedTransaction, BoundedTransactionError, RemoteTxBatchOutcome, RequestGate,
+};
 use ckb_error::{AnyError, OtherError};
 use ckb_jsonrpc_types::BlockTemplate;
-use ckb_types::core::TransactionView;
+use ckb_network::PeerIndex;
+use ckb_types::core::{Cycle, TransactionView};
 use futures_util::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -89,7 +91,7 @@ impl DirectContext {
 
     pub(super) async fn execute_async<T, E, F, Fut>(
         &self,
-        lane: AdmissionLane,
+        permit: &RequestPermit,
         operation: F,
     ) -> Result<T, AnyError>
     where
@@ -97,23 +99,38 @@ impl DirectContext {
         F: FnOnce(Arc<Pool>) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        self.gate.wait_ready(lane).await?;
+        permit.wait_ready().await?;
         let pool = self.upgrade()?;
         self.run_async(&pool, operation(Arc::clone(&pool))).await
     }
 
-    pub(super) fn wait_ready_blocking(
+    pub(super) async fn submit_remote_batch(
         &self,
-        handle: &Handle,
-        lane: AdmissionLane,
-    ) -> Result<(), AnyError> {
-        if lane.allows_prestart() || self.gate.is_open() {
-            if self.gate.is_closed() {
-                return Err(crate::service::gate::closed_gate_error());
+        permit: &RequestPermit,
+        peer: PeerIndex,
+        submissions: Vec<(BoundedTransaction, Cycle)>,
+    ) -> Result<RemoteTxBatchOutcome, AnyError> {
+        permit.wait_ready().await?;
+        let pool = self.upgrade()?;
+        let offered = submissions.len();
+        match AssertUnwindSafe(pool.submit_remote_batch(peer, submissions))
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(())) => Ok(RemoteTxBatchOutcome::complete(offered)),
+            Ok(Err((completed, error))) => {
+                self.escalate_if_fault(&pool, &error);
+                Ok(RemoteTxBatchOutcome::failed(
+                    offered,
+                    completed,
+                    error.into(),
+                ))
             }
-            return Ok(());
+            Err(_) => {
+                let error = self.fault_on_unwind(&pool);
+                Ok(RemoteTxBatchOutcome::failed(offered, 0, error))
+            }
         }
-        block_on_offload(handle, self.gate.wait_ready(lane))
     }
 
     pub(super) fn template_timeout_outcome(
@@ -130,9 +147,9 @@ impl DirectContext {
     pub(super) async fn fetch_block_template(
         &self,
         deadline: tokio::time::Instant,
-        lane: AdmissionLane,
+        permit: &RequestPermit,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
-        match tokio::time::timeout_at(deadline, self.gate.wait_ready(lane)).await {
+        match tokio::time::timeout_at(deadline, permit.wait_ready()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {

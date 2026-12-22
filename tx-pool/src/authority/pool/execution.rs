@@ -115,7 +115,7 @@ impl Pool {
             FullPolicy::RejectCapacity
         };
         let result = match ingress::PreparedResolution::prepare(&job.entry, job.view, resolution) {
-            Ok(prepared) => self.commit_attempt(|| prepared.commit(&self.store)).await,
+            Ok(mut prepared) => self.commit_attempt(|| prepared.commit(&self.store)).await,
             Err(error) => Err(error),
         };
         match result {

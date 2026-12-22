@@ -27,28 +27,200 @@ use ckb_snapshot::Snapshot;
 use ckb_stop_handler::new_tokio_exit_rx;
 use ckb_verification::cache::TxVerificationCache;
 use futures_util::FutureExt;
-use std::{sync::Arc, time::Duration};
+use std::{ops::Deref, sync::Arc, time::Duration};
 use tokio::{
     sync::{RwLock, mpsc, oneshot},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
-/// Closes the shared `RequestGate` if an unstarted `TxPoolServiceBuilder` is
-/// dropped before `start()` transfers ownership into [`RunningGeneration`].
-struct PrestartGate(Option<Arc<RequestGate>>);
+/// Configures and starts the bounded transaction-pool service.
+pub struct TxPoolServiceBuilder {
+    pool: Arc<Pool>,
+    relay: RelaySink,
+    callbacks: Callbacks,
+    gate: ClosingGate,
+    chain_receiver: mpsc::Receiver<ChainControl>,
+    pub(crate) signal_receiver: CancellationToken,
+    pub(crate) handle: Handle,
+}
 
-impl PrestartGate {
-    fn into_gate(mut self) -> Arc<RequestGate> {
-        self.0.take().unwrap_or_else(|| RequestGate::new(0, 0))
+impl TxPoolServiceBuilder {
+    /// Construct the bounded controller and sole committed relay receiver.
+    pub fn new(
+        config: TxPoolConfig,
+        snapshot: Arc<Snapshot>,
+        assembler: Option<BlockAssemblerConfig>,
+        cache: Arc<RwLock<TxVerificationCache>>,
+        handle: &Handle,
+        estimator: FeeEstimator,
+    ) -> Result<(Self, TxPoolController, TxVerificationResultReceiver), AnyError> {
+        let (chain_control_sender, chain_receiver) = mpsc::channel(CHAIN_CONTROL_CHANNEL_SIZE);
+        let signal_receiver = new_tokio_exit_rx().child_token();
+        let gate = RequestGate::new(ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY);
+        let candidate_uncle_payload_limit =
+            BoundedCandidateUncle::payload_limit(snapshot.consensus().max_block_bytes())
+                .ok_or_else(|| {
+                    OtherError::new("uncle residency bound is not representable".to_owned())
+                })?;
+        let chain_reorg_payload_limit =
+            ChainReorgPayloadLimit::from_config(&config).ok_or_else(|| {
+                OtherError::new("reorg residency bound is not representable".to_owned())
+            })?;
+        let assembler = assembler.and_then(|config| {
+            BlockAssembler::new(config, Arc::clone(&snapshot))
+                .inspect_err(|error| error!("failed to initialize block assembler: {error}"))
+                .ok()
+        });
+        let recent_reject = Self::build_recent_reject(&config).map(Arc::new);
+        let (pool, relay, drain) = Pool::new(
+            config,
+            snapshot,
+            handle,
+            cache,
+            assembler,
+            recent_reject,
+            estimator,
+        )?;
+        let controller = TxPoolController {
+            direct: DirectContext {
+                pool: Arc::downgrade(&pool),
+                gate: Arc::clone(&gate),
+                signal: signal_receiver.clone(),
+            },
+            chain_control_sender,
+            verification_command: pool.verification.clone(),
+            handle: handle.clone(),
+            administration_gate: AdministrationGate::new(),
+            chain_reorg_payload_limit,
+            candidate_uncle_payload_limit,
+        };
+        Ok((
+            Self {
+                pool,
+                relay,
+                callbacks: Callbacks::new(),
+                gate: ClosingGate(gate),
+                chain_receiver,
+                signal_receiver,
+                handle: handle.clone(),
+            },
+            controller,
+            TxVerificationResultReceiver::from_authority(drain),
+        ))
+    }
+
+    /// Register notification of committed pending transactions.
+    ///
+    /// The callback must follow the `Callbacks` contract and return promptly.
+    pub fn register_pending(&mut self, callback: PendingCallback) {
+        self.callbacks.register_pending(callback);
+    }
+
+    /// Register notification of committed proposed transactions.
+    ///
+    /// The callback must follow the `Callbacks` contract and return promptly.
+    pub fn register_proposed(&mut self, callback: ProposedCallback) {
+        self.callbacks.register_proposed(callback);
+    }
+
+    /// Register notification of committed transaction rejection.
+    ///
+    /// The callback must follow the `Callbacks` contract and return promptly.
+    pub fn register_reject(&mut self, callback: RejectCallback) {
+        self.callbacks.register_reject(callback);
+    }
+
+    /// Register strictly non-blocking notification callbacks (such as
+    /// best-effort `try_send` fan-out).
+    ///
+    /// Unlike [`Self::register_pending`], [`Self::register_proposed`], and
+    /// [`Self::register_reject`], these callbacks must never block, perform I/O,
+    /// or reenter the controller, allowing ordered outbox batches that contain
+    /// only non-blocking effects to publish inline without waking the dedicated
+    /// publisher thread.
+    pub fn register_nonblocking_callbacks(
+        &mut self,
+        pending: Option<PendingCallback>,
+        proposed: Option<ProposedCallback>,
+        reject: Option<RejectCallback>,
+    ) {
+        self.callbacks
+            .register_nonblocking(pending, proposed, reject);
+    }
+
+    /// Return the optional recent rejection database.
+    pub fn recent_reject(&self) -> Option<Arc<RecentReject>> {
+        self.pool.recent_reject_db()
+    }
+
+    pub(crate) fn build_recent_reject(config: &TxPoolConfig) -> Option<RecentReject> {
+        if config.recent_reject.as_os_str().is_empty() {
+            warn!("Recent reject database is disabled!");
+            return None;
+        }
+        let ttl =
+            i32::from(config.keep_rejected_tx_hashes_days.max(1)).saturating_mul(SECONDS_PER_DAY);
+        RecentReject::new(
+            &config.recent_reject,
+            config.keep_rejected_tx_hashes_count,
+            ttl,
+        )
+        .inspect_err(|error| {
+            error!(
+                "Failed to open recent reject database {:?}: {error}",
+                config.recent_reject
+            )
+        })
+        .ok()
+    }
+
+    /// Start the service; its generation task joins all owned workers on stop.
+    pub fn start<N: TxPoolNetwork>(self, network: N) {
+        drop(self.start_inner(network));
+    }
+
+    pub(in crate::service) fn start_inner<N: TxPoolNetwork>(
+        self,
+        network: N,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::verification::calibration::initialize();
+        let handle = self.handle.clone();
+        let network: TxPoolNetworkHandle = Arc::new(network);
+        handle.spawn(self.run(network))
+    }
+
+    async fn run(self, network: TxPoolNetworkHandle) {
+        let Some(persisted) =
+            load_persisted_replay(Arc::clone(&self.pool.config), self.pool.current_snapshot())
+                .await
+        else {
+            self.signal_receiver.cancel();
+            self.pool.fault();
+            self.pool.close_outbox();
+            return;
+        };
+        let mut generation = RunningGeneration::start(self, network);
+        generation.serve(persisted).await;
+        generation.shutdown().await;
     }
 }
 
-impl Drop for PrestartGate {
+/// Owns the generation's `RequestGate` and closes intake automatically when
+/// dropped (covering both an unstarted builder and an aborted generation).
+struct ClosingGate(Arc<RequestGate>);
+
+impl Deref for ClosingGate {
+    type Target = RequestGate;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ClosingGate {
     fn drop(&mut self) {
-        if let Some(gate) = self.0.take() {
-            gate.close();
-        }
+        self.0.close();
     }
 }
 
@@ -75,11 +247,11 @@ impl Drop for PublisherExit {
 }
 
 /// Sole runtime owner of one live tx-pool generation: holds the `Pool`,
-/// `RequestGate`, background worker `JoinSet`, and dedicated publisher handle,
+/// `ClosingGate`, background worker `JoinSet`, and dedicated publisher handle,
 /// unifying normal startup/shutdown with cancellation/abort cleanup.
 struct RunningGeneration {
     pool: Arc<Pool>,
-    gate: Arc<RequestGate>,
+    gate: ClosingGate,
     signal: CancellationToken,
     handle: Handle,
     background: JoinSet<Result<(), Error>>,
@@ -90,45 +262,33 @@ struct RunningGeneration {
 }
 
 impl RunningGeneration {
-    fn new(
-        pool: Arc<Pool>,
-        gate: Arc<RequestGate>,
-        signal: CancellationToken,
-        handle: Handle,
-    ) -> Self {
+    fn start(builder: TxPoolServiceBuilder, network: TxPoolNetworkHandle) -> Self {
+        let TxPoolServiceBuilder {
+            pool,
+            relay,
+            callbacks,
+            gate,
+            chain_receiver,
+            signal_receiver: signal,
+            handle,
+        } = builder;
+        let endpoints = pool.build_endpoints(network, relay, Arc::new(callbacks));
+        let BackgroundHandles {
+            workers: background,
+            publisher,
+            publisher_exit,
+        } = pool.start_background(&handle, endpoints, chain_receiver, &signal);
         Self {
             pool,
             gate,
             signal,
             handle,
-            background: JoinSet::new(),
-            publisher: None,
-            publisher_exit: None,
+            background,
+            publisher: Some(publisher),
+            publisher_exit: Some(publisher_exit),
             startup_complete: false,
             completed: false,
         }
-    }
-
-    fn start_background(
-        &mut self,
-        network: TxPoolNetworkHandle,
-        relay: RelaySink,
-        callbacks: Callbacks,
-        chain_receiver: mpsc::Receiver<ChainControl>,
-    ) {
-        let endpoints = self
-            .pool
-            .build_endpoints(network, relay, Arc::new(callbacks));
-        let BackgroundHandles {
-            workers,
-            publisher,
-            publisher_exit,
-        } = self
-            .pool
-            .start_background(&self.handle, endpoints, chain_receiver, &self.signal);
-        self.background = workers;
-        self.publisher = Some(publisher);
-        self.publisher_exit = Some(publisher_exit);
     }
 
     async fn serve(&mut self, persisted: PreparedReplay) {
@@ -260,188 +420,6 @@ impl Drop for RunningGeneration {
             let pending = PublisherExit(Some(exit));
             drop(self.handle.spawn(pending.wait()));
         }
-    }
-}
-
-/// Configures and starts the bounded transaction-pool service.
-pub struct TxPoolServiceBuilder {
-    pool: Arc<Pool>,
-    relay: RelaySink,
-    callbacks: Callbacks,
-    gate: PrestartGate,
-    chain_receiver: mpsc::Receiver<ChainControl>,
-    pub(crate) signal_receiver: CancellationToken,
-    pub(crate) handle: Handle,
-}
-
-impl TxPoolServiceBuilder {
-    /// Construct the bounded controller and sole committed relay receiver.
-    pub fn new(
-        config: TxPoolConfig,
-        snapshot: Arc<Snapshot>,
-        assembler: Option<BlockAssemblerConfig>,
-        cache: Arc<RwLock<TxVerificationCache>>,
-        handle: &Handle,
-        estimator: FeeEstimator,
-    ) -> Result<(Self, TxPoolController, TxVerificationResultReceiver), AnyError> {
-        let (chain_control_sender, chain_receiver) = mpsc::channel(CHAIN_CONTROL_CHANNEL_SIZE);
-        let signal_receiver = new_tokio_exit_rx().child_token();
-        let gate = RequestGate::new(ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY);
-        let candidate_uncle_payload_limit =
-            BoundedCandidateUncle::payload_limit(snapshot.consensus().max_block_bytes())
-                .ok_or_else(|| {
-                    OtherError::new("uncle residency bound is not representable".to_owned())
-                })?;
-        let chain_reorg_payload_limit =
-            ChainReorgPayloadLimit::from_config(&config).ok_or_else(|| {
-                OtherError::new("reorg residency bound is not representable".to_owned())
-            })?;
-        let assembler = assembler.and_then(|config| {
-            BlockAssembler::new(config, Arc::clone(&snapshot))
-                .inspect_err(|error| error!("failed to initialize block assembler: {error}"))
-                .ok()
-        });
-        let recent_reject = Self::build_recent_reject(&config).map(Arc::new);
-        let (pool, relay, drain) = Pool::new(
-            config,
-            snapshot,
-            handle,
-            cache,
-            assembler,
-            recent_reject,
-            estimator,
-        )?;
-        let controller = TxPoolController {
-            direct: DirectContext {
-                pool: Arc::downgrade(&pool),
-                gate: Arc::clone(&gate),
-                signal: signal_receiver.clone(),
-            },
-            chain_control_sender,
-            verification_command: pool.verification.clone(),
-            handle: handle.clone(),
-            administration_gate: AdministrationGate::new(),
-            chain_reorg_payload_limit,
-            candidate_uncle_payload_limit,
-        };
-        Ok((
-            Self {
-                pool,
-                relay,
-                callbacks: Callbacks::new(),
-                gate: PrestartGate(Some(gate)),
-                chain_receiver,
-                signal_receiver,
-                handle: handle.clone(),
-            },
-            controller,
-            TxVerificationResultReceiver::from_authority(drain),
-        ))
-    }
-
-    /// Register notification of committed pending transactions.
-    ///
-    /// The callback must follow the [Callbacks] contract and return promptly.
-    pub fn register_pending(&mut self, callback: PendingCallback) {
-        self.callbacks.register_pending(callback);
-    }
-
-    /// Register notification of committed proposed transactions.
-    ///
-    /// The callback must follow the [Callbacks] contract and return promptly.
-    pub fn register_proposed(&mut self, callback: ProposedCallback) {
-        self.callbacks.register_proposed(callback);
-    }
-
-    /// Register notification of committed transaction rejection.
-    ///
-    /// The callback must follow the [Callbacks] contract and return promptly.
-    pub fn register_reject(&mut self, callback: RejectCallback) {
-        self.callbacks.register_reject(callback);
-    }
-
-    /// Register strictly non-blocking notification callbacks (such as
-    /// best-effort `try_send` fan-out).
-    ///
-    /// Unlike [`Self::register_pending`], [`Self::register_proposed`], and
-    /// [`Self::register_reject`], these callbacks must never block, perform I/O,
-    /// or reenter the controller, allowing ordered outbox batches that contain
-    /// only non-blocking effects to publish inline without waking the dedicated
-    /// publisher thread.
-    pub fn register_nonblocking_callbacks(
-        &mut self,
-        pending: Option<PendingCallback>,
-        proposed: Option<ProposedCallback>,
-        reject: Option<RejectCallback>,
-    ) {
-        self.callbacks
-            .register_nonblocking(pending, proposed, reject);
-    }
-
-    /// Return the optional recent rejection database.
-    pub fn recent_reject(&self) -> Option<Arc<RecentReject>> {
-        self.pool.recent_reject_db()
-    }
-
-    pub(crate) fn build_recent_reject(config: &TxPoolConfig) -> Option<RecentReject> {
-        if config.recent_reject.as_os_str().is_empty() {
-            warn!("Recent reject database is disabled!");
-            return None;
-        }
-        let ttl =
-            i32::from(config.keep_rejected_tx_hashes_days.max(1)).saturating_mul(SECONDS_PER_DAY);
-        RecentReject::new(
-            &config.recent_reject,
-            config.keep_rejected_tx_hashes_count,
-            ttl,
-        )
-        .inspect_err(|error| {
-            error!(
-                "Failed to open recent reject database {:?}: {error}",
-                config.recent_reject
-            )
-        })
-        .ok()
-    }
-
-    /// Start the service; its generation task joins all owned workers on stop.
-    pub fn start<N: TxPoolNetwork>(self, network: N) {
-        drop(self.start_inner(network));
-    }
-
-    pub(in crate::service) fn start_inner<N: TxPoolNetwork>(
-        self,
-        network: N,
-    ) -> tokio::task::JoinHandle<()> {
-        crate::verification::calibration::initialize();
-        let handle = self.handle.clone();
-        let network: TxPoolNetworkHandle = Arc::new(network);
-        handle.spawn(self.run(network))
-    }
-
-    async fn run(self, network: TxPoolNetworkHandle) {
-        let Self {
-            pool,
-            relay,
-            callbacks,
-            gate,
-            chain_receiver,
-            signal_receiver,
-            handle,
-        } = self;
-        let mut generation =
-            RunningGeneration::new(pool, gate.into_gate(), signal_receiver, handle);
-        let Some(persisted) = load_persisted_replay(
-            Arc::clone(&generation.pool.config),
-            generation.pool.current_snapshot(),
-        )
-        .await
-        else {
-            return;
-        };
-        generation.start_background(network, relay, callbacks, chain_receiver);
-        generation.serve(persisted).await;
-        generation.shutdown().await;
     }
 }
 

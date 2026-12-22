@@ -1010,3 +1010,65 @@ async fn local_fast_path_wait_publish_caller_drop_releases_permit_publishes_once
     within(harness.generation).await.unwrap();
     assert_eq!(notified.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_fast_path_unpolled_wait_publish_releases_permit_and_drains_cleanly() {
+    use crate::authority::tests::common::{
+        ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
+    };
+    use ckb_types::core::FeeRate;
+    use futures_util::FutureExt;
+
+    let mut cfg = TxPoolConfig {
+        min_fee_rate: FeeRate::zero(),
+        min_rbf_rate: FeeRate::zero(),
+        max_tx_verify_workers: 1,
+        ..TxPoolConfig::default()
+    };
+    cfg.recent_reject = Default::default();
+
+    let (consensus, funding) = funded_test_genesis(2, 200_000_000_000);
+    let (_chain, snapshot) = chain_store(consensus);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let harness = ServiceHarness::start_with(cfg, Arc::clone(&snapshot), None, move |b| {
+        b.register_pending(Box::new(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+    })
+    .await;
+
+    let tx = funded_tx(OutPoint::new(funding, 0), 199_000_000_000);
+    // Poll the fast-path future ONCE so it submits and awaits `reply_rx`, then
+    // keep the pinned future alive without polling it again.
+    let mut unpolled = std::pin::pin!(harness.controller.submit_local_tx_async(tx));
+    assert!(
+        unpolled.as_mut().now_or_never().is_none(),
+        "local submit must suspend while publication callback is blocked"
+    );
+
+    within(entered_rx).await.unwrap();
+    wait_until(|| {
+        harness.pool.active_total_for_test() == 0 && harness.pool.live_resolved_for_test() == 0
+    })
+    .await;
+
+    // Release publication; the service-owned `wait_publish` task must release
+    // `RequestPermit` on completion even though `unpolled` is never polled again.
+    release_tx.send(()).unwrap();
+    wait_until(|| harness.controller.direct.gate.inflight() == 0).await;
+
+    // Graceful shutdown must drain promptly without faulting or skipping persistence.
+    harness.controller.stop();
+    within(harness.generation).await.unwrap();
+    assert!(!harness.pool.is_faulted());
+    assert!(harness.pool.persistence_eligible());
+
+    // Keep `unpolled` alive across the entire shutdown and read its buffered result.
+    assert!(unpolled.await.unwrap().is_ok());
+}

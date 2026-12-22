@@ -360,7 +360,7 @@ fn optional_prefixes_follow_canonical_byte_boundaries() {
         "passing 3 proposals into a 1-slot budget must fail loudly"
     );
     let maximum = max_budget
-        .fit_uncles(&snapshot, proposals[..1].to_vec(), uncles.clone())
+        .fit_uncles(&snapshot, proposals[..1].to_vec(), uncles)
         .unwrap();
     assert_eq!(maximum.proposals, proposals[..1]);
     assert!(maximum.uncles.is_empty());

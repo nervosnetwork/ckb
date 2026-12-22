@@ -4,7 +4,8 @@
 use super::{
     jobs::Resolution,
     model::{
-        Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Source, hash_key, proposal_key,
+        Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Resolved, Source, hash_key,
+        proposal_key,
     },
     notice::{Batch, Effect, RelayRejectPolicy},
     state::{AuthorityState, OwnerEdit},
@@ -293,15 +294,21 @@ pub(super) fn commit_ingress(
 }
 
 /// Off-lock prepared state transition for one background resolution outcome,
-/// built once before `commit_attempt` so outbox-full retries never recompute
-/// owner charges, clone wait keys, or re-allocate waiting effects.
+/// built once before `commit_attempt` so `state.write()` does no owner sizing,
+/// `Premises` cloning, or waiting-effect `HashSet` allocation.
 pub(super) enum PreparedResolution {
-    Transition {
+    Ready {
+        view: u64,
+        before: Arc<Entry>,
+        after: Arc<Entry>,
+        resolved: Arc<Resolved>,
+    },
+    Waiting {
         view: u64,
         before: Arc<Entry>,
         after: Arc<Entry>,
         premises: Premises,
-        waiting_effect: Option<Effect>,
+        waiting_effects: Option<Vec<Effect>>,
     },
     Rejected {
         view: u64,
@@ -309,6 +316,18 @@ pub(super) enum PreparedResolution {
         premises: Premises,
         reject: Reject,
     },
+}
+
+fn check_resolution_target(
+    tx: &Commit<'_>,
+    before: &Arc<Entry>,
+    view: u64,
+    premises: &Premises,
+) -> Result<(), Error> {
+    if !tx.state().is_owner(before) {
+        return Err(Error::Stale);
+    }
+    tx.state().validate_premises(view, premises)
 }
 
 impl PreparedResolution {
@@ -325,61 +344,82 @@ impl PreparedResolution {
                 reject,
             }),
             Resolution::Ready(resolved) => {
-                let premises = resolved.premises.clone();
-                let after = before.try_with_phase(Phase::Verify(resolved))?;
-                Ok(Self::Transition {
+                let after = before.try_with_phase(Phase::Verify(Arc::clone(&resolved)))?;
+                Ok(Self::Ready {
                     view,
                     before: Arc::clone(before),
                     after,
-                    premises,
-                    waiting_effect: None,
+                    resolved,
                 })
             }
             Resolution::Waiting(keys, premises) => {
                 let after = before.try_with_phase(Phase::Waiting(keys))?;
-                let waiting_effect = Effect::waiting(&after);
-                Ok(Self::Transition {
+                let waiting_effects = Some(Effect::waiting(&after).into_iter().collect());
+                Ok(Self::Waiting {
                     view,
                     before: Arc::clone(before),
                     after,
                     premises,
-                    waiting_effect,
+                    waiting_effects,
                 })
             }
         }
     }
 
-    pub(super) fn commit(&self, store: &Store) -> Result<Option<Arc<Batch>>, Error> {
-        let (_, batch) = store.commit_with(|tx| match self {
+    pub(super) fn commit(&mut self, store: &Store) -> Result<Option<Arc<Batch>>, Error> {
+        match self {
             Self::Rejected {
                 view,
                 before,
                 premises,
                 reject,
             } => {
-                if !tx.state().is_owner(before) {
-                    return Err(Error::Stale);
-                }
-                tx.state().validate_premises(*view, premises)?;
-                commit_rejection_locked(tx, RejectTarget::Current(before), reject.clone())
+                let (_, batch) = store.commit_with(|tx| {
+                    check_resolution_target(tx, before, *view, premises)?;
+                    commit_rejection_locked(tx, RejectTarget::Current(before), reject.clone())
+                })?;
+                Ok(batch)
             }
-            Self::Transition {
+            Self::Ready {
+                view,
+                before,
+                after,
+                resolved,
+            } => {
+                let (_, batch) = store.commit_with(|tx| {
+                    check_resolution_target(tx, before, *view, &resolved.premises)?;
+                    let edit = OwnerEdit::replace(Arc::clone(before), Arc::clone(after))?;
+                    tx.commit_single(edit, Vec::new(), before.source.notice_class())
+                })?;
+                Ok(batch)
+            }
+            Self::Waiting {
                 view,
                 before,
                 after,
                 premises,
-                waiting_effect,
+                waiting_effects,
             } => {
-                if !tx.state().is_owner(before) {
-                    return Err(Error::Stale);
-                }
-                tx.state().validate_premises(*view, premises)?;
-                let edit = OwnerEdit::replace(Arc::clone(before), Arc::clone(after))?;
-                let effects = waiting_effect.iter().cloned().collect();
-                tx.commit_single(edit, effects, before.source.notice_class())
+                // Take prebuilt waiting effects off-lock so `state.write()`
+                // performs zero `HashSet` cloning; rebuild off-lock only if an
+                // earlier outbox-full retry already moved them.
+                let mut effects = waiting_effects
+                    .take()
+                    .unwrap_or_else(|| Effect::waiting(after).into_iter().collect());
+                let result = store.commit_with(|tx| {
+                    check_resolution_target(tx, before, *view, premises)?;
+                    let edit = OwnerEdit::replace(Arc::clone(before), Arc::clone(after))?;
+                    tx.commit_single(
+                        edit,
+                        std::mem::take(&mut effects),
+                        before.source.notice_class(),
+                    )
+                });
+                // Drop any unmoved effects strictly outside `state.write()`.
+                drop(effects);
+                result.map(|(_, batch)| batch)
             }
-        })?;
-        Ok(batch)
+        }
     }
 }
 

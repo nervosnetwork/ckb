@@ -334,19 +334,17 @@ fn phase_edge_charges_match_owner_dependencies() {
     let phases = [
         (Phase::Resolve, 4),
         (
-            Phase::Verify(Arc::new(Resolved {
-                transaction: Arc::clone(&resolved),
-                fee: Capacity::shannons(1),
-                view: store.snapshot().0,
-                premises: Premises::default(),
-                pool_cells: BTreeSet::new(),
-                charge: crate::authority::budget::compute_resolved_amount(
-                    &owner.transaction,
-                    &resolved,
+            Phase::Verify(
+                Resolved::try_new(
+                    Arc::clone(&resolved),
+                    Capacity::shannons(1),
+                    store.snapshot().0,
+                    Premises::default(),
+                    BTreeSet::new(),
+                    None,
                 )
                 .unwrap(),
-                _live_guard: None,
-            })),
+            ),
             4,
         ),
         (

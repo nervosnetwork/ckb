@@ -3,7 +3,7 @@
 //! them through the canonical CellProvider interface.
 
 use super::super::{
-    budget::{compute_resolved_amount, compute_unresolved_amount},
+    budget::compute_unresolved_amount,
     model::{Entry, Error, OutPointKey, Premises, Resolved},
     residency::materialize_pool_cell,
     store::{ResolutionObservation, Store},
@@ -184,18 +184,16 @@ pub(in crate::authority) fn resolve_prefetched(
                 Ok(fee) => fee,
                 Err(reject) => return Ok(Resolution::Rejected(reject, observed.premises)),
             };
-            let charge = compute_resolved_amount(&entry.transaction, &transaction)?;
-            store.budget.limits.amount_fits_per_job(charge)?;
-            let resolved = Arc::new(Resolved {
+            let resolved = Resolved::try_new(
                 transaction,
                 fee,
-                view: obs.view,
-                premises: observed.premises,
-                pool_cells: observed.pool,
-                charge,
+                obs.view,
+                observed.premises,
+                observed.pool,
                 #[cfg(test)]
-                _live_guard: Some(store.track_live_resolved()),
-            });
+                Some(store.track_live_resolved()),
+            )?;
+            store.budget.limits.amount_fits_per_job(resolved.charge())?;
             Ok(Resolution::Ready(resolved))
         }
         Err(OutPointError::Unknown(_)) => handle_missing_cells(store, entry, provider),

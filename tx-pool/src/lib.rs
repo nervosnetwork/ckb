@@ -21,7 +21,7 @@
 //!
 //! 1. **Assembly & lifecycle** — [`TxPoolServiceBuilder::new`] wires the pool,
 //!    [`TxPoolController`], and [`service::TxVerificationResultReceiver`];
-//!    `RunningGeneration` inside [`service::builder`] owns startup replay,
+//!    `RunningGeneration` inside `service::builder` owns startup replay,
 //!    background tasks, graceful draining, and final persistence.
 //! 2. **External entry** — [`TxPoolController`] exposes all RPC, P2P, mining,
 //!    and chain-control operations directly against `Weak<Pool>` under

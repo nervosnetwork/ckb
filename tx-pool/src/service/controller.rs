@@ -44,7 +44,6 @@ use direct::{await_spawned, bounded_direct_transaction};
 use futures_util::FutureExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -164,37 +163,17 @@ impl TxPoolController {
         AnyError,
     > {
         reject_callback_mutation("submit_remote_txs")?;
-        let task = if submissions.is_empty() {
-            None
-        } else {
-            let submissions = bound_remote_txs(submissions)?;
-            let permit = self.direct.gate.try_admit(AdmissionLane::Ordinary)?;
-            let direct = self.direct.clone();
-            Some(self.handle.spawn(async move {
-                let _permit = permit;
-                direct.gate.wait_ready(AdmissionLane::Ordinary).await?;
-                let pool = direct.upgrade()?;
-                let offered = submissions.len();
-                match AssertUnwindSafe(pool.submit_remote_batch(peer, submissions))
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(Ok(())) => Ok(RemoteTxBatchOutcome::complete(offered)),
-                    Ok(Err((completed, error))) => {
-                        direct.escalate_if_fault(&pool, &error);
-                        Ok(RemoteTxBatchOutcome::failed(
-                            offered,
-                            completed,
-                            error.into(),
-                        ))
-                    }
-                    Err(_) => {
-                        let error = direct.fault_on_unwind(&pool);
-                        Ok(RemoteTxBatchOutcome::failed(offered, 0, error))
-                    }
-                }
-            }))
-        };
+        let task =
+            if submissions.is_empty() {
+                None
+            } else {
+                let submissions = bound_remote_txs(submissions)?;
+                let permit = self.direct.gate.try_admit(AdmissionLane::Ordinary)?;
+                let direct = self.direct.clone();
+                Some(self.handle.spawn(async move {
+                    direct.submit_remote_batch(&permit, peer, submissions).await
+                }))
+            };
         Ok(async move {
             match task {
                 Some(task) => await_spawned(task).await,
@@ -375,7 +354,7 @@ impl TxPoolController {
         // (preserving shutdown drain and lane accounting) and the late response
         // is discarded when `reply_tx.send` sees the receiver closed.
         self.handle.spawn(async move {
-            let settled = direct.fetch_block_template(deadline, lane).await;
+            let settled = direct.fetch_block_template(deadline, &permit).await;
             // Release admission/drain accounting before signalling the caller
             // so callers observing a normal completion see `inflight` reclaimed.
             drop(permit);
@@ -541,8 +520,7 @@ impl TxPoolController {
         operation: impl FnOnce(&Pool) -> Result<T, E>,
     ) -> Result<Result<T, AnyError>, AnyError> {
         let permit = self.direct.gate.try_admit(AdmissionLane::for_read())?;
-        self.direct
-            .wait_ready_blocking(&self.handle, permit.lane())?;
+        permit.wait_ready_blocking(&self.handle)?;
         let pool = self.direct.upgrade()?;
         Ok(self.direct.run_sync(&pool, || operation(&pool)))
     }
@@ -559,7 +537,7 @@ impl TxPoolController {
         operation: impl FnOnce(&Pool) -> Result<T, E>,
     ) -> Result<T, AnyError> {
         let permit = self.direct.gate.try_admit(AdmissionLane::for_read())?;
-        self.direct.gate.wait_ready(permit.lane()).await?;
+        permit.wait_ready().await?;
         let pool = self.direct.upgrade()?;
         self.direct.run_sync(&pool, || operation(&pool))
     }
@@ -575,11 +553,7 @@ impl TxPoolController {
         Fut: Future<Output = Result<T, E>>,
     {
         let permit = self.direct.gate.try_admit(lane)?;
-        let lane = permit.lane();
-        let direct = self.direct.clone();
-        block_on_offload(&self.handle, async move {
-            direct.execute_async(lane, operation).await
-        })
+        block_on_offload(&self.handle, self.direct.execute_async(&permit, operation))
     }
 
     /// Spawn an already-admitted async operation whose lifetime and `permit`
@@ -597,11 +571,8 @@ impl TxPoolController {
         Fut: Future<Output = Result<T, E>> + Send + 'static,
     {
         let direct = self.direct.clone();
-        self.handle.spawn(async move {
-            let lane = permit.lane();
-            let _permit = permit;
-            direct.execute_async(lane, operation).await
-        })
+        self.handle
+            .spawn(async move { direct.execute_async(&permit, operation).await })
     }
 
     fn send_chain_control(

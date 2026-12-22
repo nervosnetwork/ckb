@@ -12,41 +12,25 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// Remaining completion work returned from the compute worker to the awaiting
-/// caller. Distinct from [`LocalFastOutcome`], which expresses scheduling.
-enum LocalFastReply {
-    /// Request settled completely (permit already released before signalling).
-    Done(Result<Result<(), Reject>, AnyError>),
-    /// Authority commit succeeded and reserved an outbox batch; caller now owns
-    /// `permit` while awaiting ordered publication (dropping `reply_rx` on
-    /// timeout releases `permit` immediately while `batch` still publishes).
-    WaitPublish {
-        result: Result<(), Reject>,
-        batch: Arc<Batch>,
-        permit: RequestPermit,
-    },
-}
+type LocalResult = Result<Result<(), Reject>, AnyError>;
 
 /// Owned reply-and-permit pair enforcing exact permit-release ordering by type:
-/// [`Self::complete`] always drops `permit` before signalling the caller, while
-/// [`Self::wait_publish`] transfers `permit` alongside the reserved batch.
+/// [`Self::complete`] always drops `permit` before signalling the caller, and
+/// [`Self::closed`] detects caller cancellation so a detached publication wait
+/// releases `permit` immediately without waiting for `Outbox` completion.
 struct LocalReply {
     permit: RequestPermit,
-    sender: oneshot::Sender<LocalFastReply>,
+    sender: oneshot::Sender<LocalResult>,
 }
 
 impl LocalReply {
-    fn complete(self, result: Result<Result<(), Reject>, AnyError>) {
+    fn complete(self, result: LocalResult) {
         drop(self.permit);
-        let _ = self.sender.send(LocalFastReply::Done(result));
+        let _ = self.sender.send(result);
     }
 
-    fn wait_publish(self, result: Result<(), Reject>, batch: Arc<Batch>) {
-        let _ = self.sender.send(LocalFastReply::WaitPublish {
-            result,
-            batch,
-            permit: self.permit,
-        });
+    async fn closed(&mut self) {
+        self.sender.closed().await;
     }
 }
 
@@ -85,6 +69,33 @@ impl LocalSubmission {
         LocalStep::Finished
     }
 
+    /// Await ordered outbox publication on a service-owned task rather than
+    /// sending `RequestPermit` through the caller oneshot: if the caller stops
+    /// polling without dropping the future, `permit` still releases as soon as
+    /// `batch` finishes publishing; if the caller drops the future, `closed()`
+    /// releases `permit` immediately while `Outbox` completes publication.
+    fn wait_publish(
+        self,
+        pool: Arc<Pool>,
+        result: Result<(), Reject>,
+        batch: Arc<Batch>,
+    ) -> LocalStep {
+        let Self {
+            mut reply,
+            direct,
+            handle,
+            ..
+        } = self;
+        handle.spawn(async move {
+            let settled = tokio::select! {
+                wait = direct.run_async(&pool, pool.wait_batch(batch)) => wait.map(|()| result),
+                _ = reply.closed() => return,
+            };
+            reply.complete(settled);
+        });
+        LocalStep::Finished
+    }
+
     fn into_fast_task(self) -> LocalTask {
         let mut pending = Some(self);
         Box::new(move || {
@@ -111,8 +122,7 @@ impl LocalSubmission {
                     LocalStep::Finished
                 }
                 Ok(LocalFastOutcome::WaitPublish { result, batch }) => {
-                    submission.reply.wait_publish(result, batch);
-                    LocalStep::Finished
+                    submission.wait_publish(pool, result, batch)
                 }
                 Ok(LocalFastOutcome::FallbackAsync) => submission.fallback_async(pool),
                 Err(_) => {
@@ -131,8 +141,8 @@ pub(super) async fn submit_local_fast(
     pool: Arc<Pool>,
     tx: BoundedTransaction,
     permit: RequestPermit,
-) -> Result<Result<(), Reject>, AnyError> {
-    let (sender, reply_rx) = oneshot::channel::<LocalFastReply>();
+) -> LocalResult {
+    let (sender, reply_rx) = oneshot::channel();
     let job = LocalSubmission {
         tx,
         arrival: None,
@@ -147,20 +157,9 @@ pub(super) async fn submit_local_fast(
     // past generation shutdown.
     drop(pool);
     match pushed {
-        Ok(()) => match reply_rx.await {
-            Ok(LocalFastReply::Done(result)) => result,
-            Ok(LocalFastReply::WaitPublish {
-                result,
-                batch,
-                permit,
-            }) => {
-                let _permit = permit;
-                let pool = direct.upgrade()?;
-                direct.settle_error(&pool, pool.wait_batch(batch).await)?;
-                Ok(result)
-            }
-            Err(_) => Err(AnyError::from(recv_closed_error())),
-        },
+        Ok(()) => reply_rx
+            .await
+            .unwrap_or_else(|_| Err(AnyError::from(recv_closed_error()))),
         Err((ComputeError::Closed, job)) => {
             drop(job);
             Err(crate::service::gate::closed_gate_error())
