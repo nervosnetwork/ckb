@@ -319,6 +319,11 @@ impl TxPool {
                     }
                     callbacks.call_reject(self, &entry, reject);
                 }
+            } else {
+                // No entries left to evict, but pool size still exceeds limit?
+                // This situation should not normally happen,
+                // as we expect to be able to evict entries to reduce the pool size.
+                break;
             }
         }
         self.pool_map.entries.shrink_to_fit();
