@@ -428,6 +428,8 @@ mod administration {
     /// An ordered public command that owns the sole admission capability.
     #[must_use = "an admitted administration must be consumed by the ordered driver"]
     pub(crate) struct AdmittedAdministration<R> {
+        // Declared before `request` so dropping an unexecuted command on
+        // shutdown releases the gate before waking the caller's responder.
         admission: AdminAdmission,
         request: R,
     }

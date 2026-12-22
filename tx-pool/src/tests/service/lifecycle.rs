@@ -1386,3 +1386,46 @@ max_committed_txs_hash_cache_size = 100_000\n\n\
     within(gen2).await.unwrap();
     assert!(!pool2.is_faulted());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sequential_public_administrations_observe_released_gate_before_return() {
+    let directory = tempfile::tempdir().unwrap();
+    let handle = Handle::new(tokio::runtime::Handle::current(), None);
+    let (builder, controller, _relay) = TxPoolServiceBuilder::new(
+        TxPoolConfig {
+            persisted_data: directory.path().join("pool"),
+            recent_reject: directory.path().join("recent_reject"),
+            ..TxPoolConfig::default()
+        },
+        genesis_snapshot(),
+        None,
+        Arc::new(RwLock::new(init_cache())),
+        &handle,
+        FeeEstimator::new_dummy(),
+    )
+    .unwrap();
+    let task = builder.start_with_handle(DummyTxPoolNetwork);
+    started(&controller).await;
+
+    // Back-to-back sequential clears on a running service must never race with
+    // `chain_loop` releasing `AdminAdmission` after waking the caller.
+    let client = controller.clone();
+    within(tokio::task::spawn_blocking(move || {
+        for round in 0..64 {
+            if round % 2 == 0 {
+                client
+                    .clear_verify_queue()
+                    .expect("sequential clear_verify_queue must see free administration gate");
+            } else {
+                client
+                    .clear_current_pool()
+                    .expect("sequential clear_current_pool must see free administration gate");
+            }
+        }
+    }))
+    .await
+    .unwrap();
+
+    controller.stop();
+    within(task).await.unwrap();
+}

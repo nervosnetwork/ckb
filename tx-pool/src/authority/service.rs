@@ -757,17 +757,17 @@ impl Pool {
                 while receiver.try_recv().is_ok() {}
                 return Ok(());
             };
-            let (result, responder, _admission) = match command {
+            let (result, responder) = match command {
                 ChainControl::Reconcile(Request {
                     arguments,
                     responder,
-                }) => (self.reconcile(&arguments).await, responder, None),
+                }) => (self.reconcile(&arguments).await, responder),
                 ChainControl::UpdateIBDState(Request {
                     arguments,
                     responder,
                 }) => {
                     block_offload(|| self.estimator.update_ibd_state(arguments));
-                    (Ok(()), responder, None)
+                    (Ok(()), responder)
                 }
                 ChainControl::Clear(command) => {
                     let (
@@ -777,7 +777,12 @@ impl Pool {
                             responder,
                         },
                     ) = command.into_parts();
-                    (self.clear(arguments).await, responder, Some(admission))
+                    let result = self.clear(arguments).await;
+                    // Release the exclusive administration slot before completing
+                    // or dropping `responder` so any sequential caller woken by
+                    // this response always observes the gate already free.
+                    drop(admission);
+                    (result, responder)
                 }
             };
             match result {
