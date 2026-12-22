@@ -16,8 +16,7 @@ use crate::component::sort_key::{AncestorRank, TransactionPriority};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{Capacity, Cycle, TransactionView},
-    packed::{Byte32, ProposalShortId, ProposalShortIdReader},
-    prelude::Reader,
+    packed::{Byte32, ProposalShortIdReader},
 };
 use graph::{Graph, Links, SplitLinks};
 use ordering::CausalOrder;
@@ -41,7 +40,6 @@ impl From<PackingError> for Error {
 
 pub(super) struct Candidate<'a> {
     hash: &'a Byte32,
-    proposal: ProposalShortIdReader<'a>,
     status: Status,
     arrival: u64,
     owner: &'a Arc<model::Entry>,
@@ -61,11 +59,10 @@ impl<'a> Candidate<'a> {
             .iter()
             .filter_map(|owner| {
                 owner.accepted().map(|accepted| {
-                    let proposal = owner.transaction.proposal_short_id_reader();
-                    let phase = accepted.status_with(|| status(proposal));
+                    let phase = accepted
+                        .status_with(|| status(owner.transaction.proposal_short_id_reader()));
                     Candidate {
                         hash: owner.transaction.hash_ref(),
-                        proposal,
                         status: phase,
                         arrival: owner.arrival,
                         owner,
@@ -198,20 +195,16 @@ impl<'a> Selection<'a> {
         })
     }
 
-    /// Emit each Pending prerequisite before its consumer along with the
-    /// candidate indices of the emitted proposals. Every prefix remains
-    /// closed over Pending prerequisites, including after optional byte fitting.
+    /// Select up to `limit` Pending owners in dependency-first order, emitting
+    /// each Pending prerequisite before its consumer so every prefix stays
+    /// causally closed over Pending prerequisites.
     #[expect(
         clippy::indexing_slicing,
         reason = "Priority and prerequisite indices belong to this captured population."
     )]
-    pub(super) fn proposal_short_ids_with_indices(
-        &self,
-        limit: u64,
-    ) -> (Vec<ProposalShortId>, Vec<usize>) {
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    pub(super) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
         if limit == 0 {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
         if self.is_independent() {
             let mut pending: Vec<_> = self
@@ -222,30 +215,25 @@ impl<'a> Selection<'a> {
                 .map(|(index, candidate)| leaf_order_key(index, candidate))
                 .collect();
             if pending.is_empty() {
-                return (Vec::new(), Vec::new());
+                return Vec::new();
             }
             if pending.len() > limit {
                 pending.select_nth_unstable_by(limit, |a, b| b.cmp(a));
                 pending.truncate(limit);
             }
             pending.sort_unstable_by(|a, b| b.cmp(a));
-            let mut proposals = Vec::with_capacity(pending.len());
-            let mut indices = Vec::with_capacity(pending.len());
-            for (_, Reverse(index)) in pending {
-                proposals.push(self.candidates[index].proposal.to_entity());
-                indices.push(index);
-            }
-            return (proposals, indices);
+            return pending
+                .into_iter()
+                .map(|(_, Reverse(index))| self.candidates[index].owner)
+                .collect();
         }
         let Some(graph) = self.dag() else {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         };
         let mut priority = self.priority(Some(Status::Pending));
-        let cap = limit.min(priority.len());
-        let mut proposals = Vec::with_capacity(cap);
-        let mut indices = Vec::with_capacity(cap);
+        let mut selected = Vec::with_capacity(limit.min(priority.len()));
         if priority.is_empty() {
-            return (proposals, indices);
+            return selected;
         }
         let mut visited = vec![false; self.candidates.len()];
         let mut stack = Vec::new();
@@ -269,16 +257,15 @@ impl<'a> Selection<'a> {
                     // prerequisites must still be visited. Marks are shared
                     // across roots; each node and edge is traversed at most once.
                     if candidate.status == Status::Pending {
-                        proposals.push(candidate.proposal.to_entity());
-                        indices.push(node);
-                        if proposals.len() == limit {
-                            return (proposals, indices);
+                        selected.push(candidate.owner);
+                        if selected.len() == limit {
+                            return selected;
                         }
                     }
                 }
             }
         }
-        (proposals, indices)
+        selected
     }
 
     /// Prepare block-packing causal order when the captured population has

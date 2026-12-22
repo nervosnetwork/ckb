@@ -218,6 +218,15 @@ impl Rejection {
     }
 }
 
+/// Single mapping from proposal-window status to public callback event:
+/// `Pending` and `Gap` share the public `Pending` notification.
+fn callback_for_status(entry: TxEntrySnapshot, status: Status) -> CallbackEvent {
+    match status {
+        Status::Proposed => CallbackEvent::Proposed(entry),
+        Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
+    }
+}
+
 impl Effect {
     pub(in crate::authority) fn accepted_with_hash(
         entry: TxEntrySnapshot,
@@ -225,12 +234,8 @@ impl Effect {
         status: Status,
         peer: Option<PeerIndex>,
     ) -> Self {
-        let callback = match status {
-            Status::Proposed => CallbackEvent::Proposed(entry),
-            Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
-        };
         Self::Accepted {
-            callback: Box::new(callback),
+            callback: Box::new(callback_for_status(entry, status)),
             relay: TxVerificationResult::Ok {
                 original_peer: peer,
                 tx_hash: compact_hash,
@@ -239,10 +244,7 @@ impl Effect {
     }
 
     pub(in crate::authority) fn projected(entry: TxEntrySnapshot, status: Status) -> Self {
-        Self::Projected(Box::new(match status {
-            Status::Proposed => CallbackEvent::Proposed(entry),
-            Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
-        }))
+        Self::Projected(Box::new(callback_for_status(entry, status)))
     }
 
     /// Emit a compact relay acceptance acknowledgement using an owned 32-byte

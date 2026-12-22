@@ -126,7 +126,7 @@ fn proposal_byte_prefix_does_not_depend_on_an_uncle_that_may_be_filtered() {
         .build()
         .as_uncle();
     let base = 1_000;
-    let proposal_bytes = ProposalShortId::serialized_size();
+    let proposal_bytes = ckb_types::packed::ProposalShortId::serialized_size();
     for bytes in [
         proposal_bytes,
         2 * proposal_bytes - 1,

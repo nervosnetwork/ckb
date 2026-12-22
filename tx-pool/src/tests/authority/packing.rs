@@ -21,7 +21,12 @@ impl super::BlockSelection<'_, '_> {
         &self,
         limit: u64,
     ) -> Vec<ckb_types::packed::ProposalShortId> {
-        self.selection.proposal_short_ids_with_indices(limit).0
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        self.selection
+            .proposals(limit)
+            .into_iter()
+            .map(|owner| owner.transaction.proposal_short_id_reader().to_entity())
+            .collect()
     }
 
     pub(in crate::authority::packing) fn pack_transactions_with_failure_bound(

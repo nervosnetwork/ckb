@@ -634,10 +634,17 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
         general.read_before_spend().unwrap()
     );
     for limit in [0, 1, 2, 4, 8, 100] {
-        assert_eq!(
-            fast.proposal_short_ids_with_indices(limit),
-            general.proposal_short_ids_with_indices(limit)
-        );
+        let fast_ids: Vec<_> = fast
+            .proposals(limit)
+            .into_iter()
+            .map(|owner| owner.hash_bytes())
+            .collect();
+        let general_ids: Vec<_> = general
+            .proposals(limit)
+            .into_iter()
+            .map(|owner| owner.hash_bytes())
+            .collect();
+        assert_eq!(fast_ids, general_ids);
     }
     for byte_limit in [0, 200, 600, 2_000, usize::MAX] {
         for cycle_limit in [0, 1_500, 5_000, 100_000, u64::MAX] {

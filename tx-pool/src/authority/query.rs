@@ -472,7 +472,9 @@ pub(super) struct Summary {
 struct DetailMeta {
     timestamp: u64,
     status: Status,
-    pending_count: usize,
+    /// Accepted owners outside `Status::Proposed` (`Pending + Gap`), matching
+    /// JSON-RPC `PoolTxDetailInfo::pending_count` and `unproposed_ranks`.
+    unproposed_count: usize,
     proposed_count: usize,
     descendants_count: usize,
     hash: [u8; 32],
@@ -485,12 +487,11 @@ struct DetailMeta {
 impl DetailMeta {
     fn capture(state: &AuthorityState, owner: &Entry, value: &Accepted, status: Status) -> Self {
         let hash = owner.hash_bytes();
-        let proposed_count = state.proposed_count;
         Self {
             timestamp: value.timestamp,
             status,
-            pending_count: state.usage.accepted.items.saturating_sub(proposed_count),
-            proposed_count,
+            unproposed_count: state.unproposed_count(),
+            proposed_count: state.proposed_count,
             descendants_count: state.descendant_count_for(&hash),
             hash,
             arrival: owner.arrival,
@@ -526,12 +527,60 @@ impl DetailMeta {
             }
             .to_owned(),
             rank_in_pending,
-            pending_count: self.pending_count,
+            pending_count: self.unproposed_count,
             proposed_count: self.proposed_count,
             descendants_count: self.descendants_count,
             ancestors_count,
             score_sortkey: score.into(),
         })
+    }
+}
+
+/// Short-lived borrowed view of one accepted owner under `state.read()`,
+/// sharing lookup, status classification, and rebuild eligibility across both
+/// lightweight probes and post-permit rebuild re-checks.
+struct DetailView<'a> {
+    state: &'a AuthorityState,
+    owner: &'a Entry,
+    value: &'a Accepted,
+    status: Status,
+    ranks: Option<&'a RankedPriorities>,
+    limit: usize,
+}
+
+impl<'a> DetailView<'a> {
+    fn lookup(state: &'a AuthorityState, key: &[u8; 32], limit: usize) -> Option<Self> {
+        let owner = state.owners.get(key)?;
+        let value = owner.accepted()?;
+        let ranks = state.unproposed_ranks(limit);
+        let status = value.status(&owner.transaction, &state.snapshot);
+        Some(Self {
+            state,
+            owner,
+            value,
+            status,
+            ranks,
+            limit,
+        })
+    }
+
+    /// Single authoritative rule for whether `state` can answer `get_tx_detail`
+    /// without a full-pool `RankedPriorities::rebuild`.
+    ///
+    /// Proposed entries have no pending rank, but still enforce the whole-pool
+    /// ancestor check when the caller supplies an uncertified stricter limit.
+    fn can_answer_without_rebuild(&self) -> bool {
+        self.ranks.is_some()
+            || (self.status == Status::Proposed && self.state.certifies_ancestor_limit(self.limit))
+    }
+
+    fn capture_meta(&self) -> DetailMeta {
+        DetailMeta::capture(self.state, self.owner, self.value, self.status)
+    }
+
+    fn info_with_walk(&self) -> Result<PoolTxDetailInfo, Error> {
+        let ancestors = self.state.ancestor_sum(self.owner, self.limit)?;
+        self.capture_meta().into_info(ancestors, self.ranks)
     }
 }
 
@@ -601,32 +650,6 @@ impl Store {
         }
     }
 
-    /// Single authoritative rule for whether `state` can answer `get_tx_detail`
-    /// without a full-pool `RankedPriorities::rebuild`.
-    ///
-    /// Proposed entries have no pending rank, but still enforce the whole-pool
-    /// ancestor check when the caller supplies an uncertified stricter limit.
-    fn can_answer_detail_without_rebuild(
-        state: &AuthorityState,
-        status: Status,
-        ranks: Option<&RankedPriorities>,
-        limit: usize,
-    ) -> bool {
-        ranks.is_some() || (status == Status::Proposed && state.certifies_ancestor_limit(limit))
-    }
-
-    fn detail_info_under_read(
-        state: &AuthorityState,
-        owner: &Entry,
-        value: &Accepted,
-        status: Status,
-        ranks: Option<&RankedPriorities>,
-        limit: usize,
-    ) -> Result<PoolTxDetailInfo, Error> {
-        let ancestors = state.ancestor_sum(owner, limit)?;
-        DetailMeta::capture(state, owner, value, status).into_info(ancestors, ranks)
-    }
-
     /// Lightweight `get_tx_detail` probe that skips `DetailMeta::capture` and
     /// `ancestor_sum` on cold misses.
     fn probe_detail_under_read(
@@ -635,28 +658,21 @@ impl Store {
         limit: usize,
         allow_walk: bool,
     ) -> Result<DetailProbe, Error> {
-        let Some(owner) = state.owners.get(key) else {
+        let Some(view) = DetailView::lookup(state, key, limit) else {
             return Ok(DetailProbe::Ready(PoolTxDetailInfo::with_unknown()));
         };
-        let Some(value) = owner.accepted() else {
-            return Ok(DetailProbe::Ready(PoolTxDetailInfo::with_unknown()));
-        };
-        let ranks = state.unproposed_ranks(limit);
-        let status = value.status(&owner.transaction, &state.snapshot);
-        if !Self::can_answer_detail_without_rebuild(state, status, ranks, limit) {
+        if !view.can_answer_without_rebuild() {
             return Ok(DetailProbe::NeedsRebuild);
         }
         if allow_walk {
-            return Ok(DetailProbe::Ready(Self::detail_info_under_read(
-                state, owner, value, status, ranks, limit,
-            )?));
+            return Ok(DetailProbe::Ready(view.info_with_walk()?));
         }
-        let ancestors = if status == Status::Proposed {
-            if !value.parents.is_empty() || limit == 0 {
+        let ancestors = if view.status == Status::Proposed {
+            if !view.value.parents.is_empty() || limit == 0 {
                 return Ok(DetailProbe::NeedsOffload);
             }
-            Aggregate::one(value)
-        } else if let Some(ranks) = ranks.filter(|ranks| ranks.fits_inline())
+            Aggregate::one(view.value)
+        } else if let Some(ranks) = view.ranks.filter(|ranks| ranks.fits_inline())
             && let Some(sum) = ranks.ancestors(limit, key)
         {
             sum
@@ -664,7 +680,7 @@ impl Store {
             return Ok(DetailProbe::NeedsOffload);
         };
         Ok(DetailProbe::Ready(
-            DetailMeta::capture(state, owner, value, status).into_info(ancestors, ranks)?,
+            view.capture_meta().into_info(ancestors, view.ranks)?,
         ))
     }
 
@@ -676,22 +692,13 @@ impl Store {
         key: &[u8; 32],
         limit: usize,
     ) -> Result<DetailRebuildCheck, Error> {
-        let Some(owner) = state.owners.get(key) else {
+        let Some(view) = DetailView::lookup(state, key, limit) else {
             return Ok(DetailRebuildCheck::Ready(PoolTxDetailInfo::with_unknown()));
         };
-        let Some(value) = owner.accepted() else {
-            return Ok(DetailRebuildCheck::Ready(PoolTxDetailInfo::with_unknown()));
-        };
-        let ranks = state.unproposed_ranks(limit);
-        let status = value.status(&owner.transaction, &state.snapshot);
-        if Self::can_answer_detail_without_rebuild(state, status, ranks, limit) {
-            Ok(DetailRebuildCheck::Ready(Self::detail_info_under_read(
-                state, owner, value, status, ranks, limit,
-            )?))
+        if view.can_answer_without_rebuild() {
+            Ok(DetailRebuildCheck::Ready(view.info_with_walk()?))
         } else {
-            Ok(DetailRebuildCheck::Rebuild(DetailMeta::capture(
-                state, owner, value, status,
-            )))
+            Ok(DetailRebuildCheck::Rebuild(view.capture_meta()))
         }
     }
 
@@ -757,7 +764,7 @@ impl Store {
             observer(owners.len());
         }
         let (ranks, ancestors) =
-            RankedPriorities::rebuild(&owners, &snapshot, limit, meta.pending_count, &key)?;
+            RankedPriorities::rebuild(&owners, &snapshot, limit, meta.unproposed_count, &key)?;
         let info = meta.into_info(ancestors, Some(&ranks))?;
         self.install_unproposed_ranks(view, accepted_revision, ranks);
         Ok(info)

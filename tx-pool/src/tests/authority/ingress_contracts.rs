@@ -21,13 +21,15 @@ fn malformed() -> Reject {
 
 fn ban_peer(store: &Store, peer: usize) {
     let source = ingress::remote_source(peer.into(), 1).unwrap();
+    let hash = tx(90_000 + peer as u32).hash();
     ingress::commit_rejection(
         store,
         store.snapshot().0,
         &Premises::default(),
-        None,
-        &tx(90_000 + peer as u32).hash(),
-        source,
+        ingress::RejectTarget::Incoming {
+            hash: &hash,
+            source,
+        },
         malformed(),
     )
     .unwrap();
@@ -170,9 +172,7 @@ fn malformed_peer_ban_revokes_atomically_respects_promotion_and_survives_clears(
         &store,
         store.snapshot().0,
         &Premises::default(),
-        Some(Arc::clone(&culprit)),
-        &culprit.hash(),
-        source,
+        ingress::RejectTarget::Current(&culprit),
         malformed(),
     )
     .unwrap()
@@ -215,9 +215,7 @@ fn malformed_peer_ban_revokes_atomically_respects_promotion_and_survives_clears(
             &store,
             view,
             &Premises::default(),
-            Some(Arc::clone(&culprit)),
-            &culprit.hash(),
-            source,
+            ingress::RejectTarget::Current(&culprit),
             malformed()
         ),
         Err(Error::Stale)
@@ -385,9 +383,7 @@ async fn proposal_promotion_reuses_valid_resolution_rechecks_producers_and_guard
                 &store,
                 obsolete_view,
                 &Premises::default(),
-                Some(Arc::clone(&verifying)),
-                &verifying.hash(),
-                source,
+                ingress::RejectTarget::Current(&verifying),
                 malformed()
             ),
             Err(Error::Stale)
@@ -537,9 +533,10 @@ fn rejected_duplicate_remote_requests_never_emit_relay_reject_for_accepted_owner
         &store,
         store.snapshot().0,
         &Premises::default(),
-        None,
-        &hash,
-        remote(98, 1),
+        ingress::RejectTarget::Incoming {
+            hash: &hash,
+            source: remote(98, 1),
+        },
         Reject::LowFeeRate(ckb_types::core::FeeRate::from_u64(1_000), 100, 10),
     )
     .unwrap()

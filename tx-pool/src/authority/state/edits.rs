@@ -518,16 +518,17 @@ impl AuthorityState {
         }
     }
 
-    fn sync_common_indexes(
+    /// Single authoritative update for non-phase-specific owner indexes
+    /// (`preaccepted_owners`, `waiting_owners`, `deadlines`, `peer_members`,
+    /// `proposals`), shared by general edits and fresh resolve-prefix batches.
+    pub(super) fn sync_owner_common_indexes(
         &mut self,
         hash: [u8; 32],
-        before: Option<&Arc<Entry>>,
-        after: Option<&Arc<Entry>>,
-        queues: &Queues,
-        outcome: &mut CommitOutcome,
+        before: Option<&Entry>,
+        after: Option<&Entry>,
     ) {
-        let old_preaccepted = before.is_some_and(|entry| entry.preaccepted());
-        let new_preaccepted = after.is_some_and(|entry| entry.preaccepted());
+        let old_preaccepted = before.is_some_and(Entry::preaccepted);
+        let new_preaccepted = after.is_some_and(Entry::preaccepted);
         match (old_preaccepted, new_preaccepted) {
             (true, false) => {
                 self.preaccepted_owners.remove(&hash);
@@ -550,8 +551,8 @@ impl AuthorityState {
             _ => {}
         }
 
-        let old_deadline = before.and_then(|entry| entry.preaccepted_deadline());
-        let new_deadline = after.and_then(|entry| entry.preaccepted_deadline());
+        let old_deadline = before.and_then(Entry::preaccepted_deadline);
+        let new_deadline = after.and_then(Entry::preaccepted_deadline);
         if old_deadline != new_deadline {
             if let Some(deadline) = old_deadline {
                 self.deadlines.remove(&(deadline, hash));
@@ -561,8 +562,8 @@ impl AuthorityState {
             }
         }
 
-        let old_peer = before.and_then(|entry| entry.preaccepted_peer());
-        let new_peer = after.and_then(|entry| entry.preaccepted_peer());
+        let old_peer = before.and_then(Entry::preaccepted_peer);
+        let new_peer = after.and_then(Entry::preaccepted_peer);
         if old_peer != new_peer {
             if let Some(peer) = old_peer
                 && let Some(members) = self.peer_members.get_mut(&peer)
@@ -586,7 +587,17 @@ impl AuthorityState {
             }
             _ => {}
         }
+    }
 
+    fn sync_common_indexes(
+        &mut self,
+        hash: [u8; 32],
+        before: Option<&Arc<Entry>>,
+        after: Option<&Arc<Entry>>,
+        queues: &Queues,
+        outcome: &mut CommitOutcome,
+    ) {
+        self.sync_owner_common_indexes(hash, before.map(Arc::as_ref), after.map(Arc::as_ref));
         if queues.transition(before, after) {
             outcome.work_ready = true;
         }

@@ -242,8 +242,11 @@ impl Pool {
                     membership::PreparedAdmissionInput::new(&candidate, &verified, &self.config)?;
                 match self
                     .commit_attempt(|| {
-                        let (batch, reject) = prepared.plug(&self.store, None)?;
-                        reject.map_or(Ok(batch), |r| Err(Error::Rejected(r)))
+                        let receipt = prepared.plug(&self.store, None)?;
+                        receipt
+                            .verdict
+                            .map(|()| receipt.notice)
+                            .map_err(Error::Rejected)
                     })
                     .await
                 {

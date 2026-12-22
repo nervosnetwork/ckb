@@ -647,7 +647,7 @@ fn reconcile_touched_owners(
             edits.push(OwnerEdit::remove(entry));
         } else {
             let edit = if let Some(detached) = detached {
-                OwnerEdit::from_pair(Some(entry), Some(detached))?
+                Some(OwnerEdit::replace(entry, detached)?)
             } else {
                 reconcile_existing_owner(
                     hash,

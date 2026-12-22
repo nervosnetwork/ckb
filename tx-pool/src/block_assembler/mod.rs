@@ -169,6 +169,20 @@ impl BlockAssembler {
             .map_err(|_| BlockAssemblerError::CounterExhausted("work id"))
     }
 
+    /// Maximum top-level proposal slots allowed by both remaining block bytes
+    /// and consensus `max_block_proposals_limit`.
+    pub(crate) fn proposal_slots(
+        snapshot: &Snapshot,
+        base_total_size: usize,
+        max_block_bytes: usize,
+    ) -> Option<usize> {
+        let available = max_block_bytes.checked_sub(base_total_size)?;
+        let by_bytes = available.checked_div(ProposalShortId::serialized_size())?;
+        let by_consensus =
+            usize::try_from(snapshot.consensus().max_block_proposals_limit()).unwrap_or(usize::MAX);
+        Some(by_bytes.min(by_consensus))
+    }
+
     /// Fit the sole driver's optional content. Proposal liveness has byte priority; only
     /// the selected prefix participates in uncle-conflict filtering, then the
     /// ordered compatible uncle prefix consumes the remainder. Returning

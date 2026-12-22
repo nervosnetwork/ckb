@@ -486,11 +486,15 @@ pub(in crate::authority) fn accept_spec(
         Entry::try_new(Arc::new(transaction), arrival, spec.source, Phase::Resolve).unwrap();
     let before = store.point(&candidate.hash()).1;
     let verified = verification_fixture_spec(store, &candidate, spec);
-    let (_, reject) = membership::PreparedAdmissionInput::new(&candidate, &verified, &config())
+    let receipt = membership::PreparedAdmissionInput::new(&candidate, &verified, &config())
         .unwrap()
         .commit(store, before)
         .unwrap();
-    assert!(reject.is_none(), "fixture admission rejected: {reject:?}");
+    assert!(
+        receipt.verdict.is_ok(),
+        "fixture admission rejected: {:?}",
+        receipt.verdict.err()
+    );
     candidate.hash()
 }
 
@@ -505,7 +509,9 @@ pub(in crate::authority) fn commit_admission(
 ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
     let before = store.point(&candidate.hash()).1;
     let verified = verification_fixture(store, candidate, fee, cycles, status);
-    membership::PreparedAdmissionInput::new(candidate, &verified, config)?.commit(store, before)
+    let receipt = membership::PreparedAdmissionInput::new(candidate, &verified, config)?
+        .commit(store, before)?;
+    Ok((receipt.notice, receipt.verdict.err()))
 }
 
 /// Commit or preview an already-verified candidate in one shot.
@@ -517,11 +523,17 @@ pub(in crate::authority) fn commit_verified(
     config: &TxPoolConfig,
     admission: Admission,
 ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-    let prepared = membership::PreparedAdmissionInput::new(candidate, verified, config)?;
+    let mut prepared = membership::PreparedAdmissionInput::new(candidate, verified, config)?;
     match admission {
-        Admission::Commit => prepared.commit(store, before),
-        Admission::Preview => Ok((None, prepared.preview(store, before)?)),
-        Admission::Plug => prepared.plug(store, before),
+        Admission::Commit => {
+            let receipt = prepared.commit(store, before)?;
+            Ok((receipt.notice, receipt.verdict.err()))
+        }
+        Admission::Preview => Ok((None, prepared.preview(store, before)?.err())),
+        Admission::Plug => {
+            let receipt = prepared.plug(store, before)?;
+            Ok((receipt.notice, receipt.verdict.err()))
+        }
     }
 }
 

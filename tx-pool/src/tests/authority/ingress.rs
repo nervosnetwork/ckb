@@ -177,9 +177,7 @@ fn malformed_peer_ban_with_over_100_preaccepted_members_resets_without_faulting(
                 &store,
                 view,
                 &Premises::default(),
-                Some(target),
-                owned[0].hash_ref(),
-                source,
+                RejectTarget::Current(&target),
                 reject,
             )
             .expect("verify-stage ban with >100 peer members must not overflow remote_batch")
@@ -190,9 +188,10 @@ fn malformed_peer_ban_with_over_100_preaccepted_members_resets_without_faulting(
                 &store,
                 view,
                 &Premises::default(),
-                None,
-                unowned.hash_ref(),
-                source,
+                RejectTarget::Incoming {
+                    hash: unowned.hash_ref(),
+                    source,
+                },
                 reject,
             )
             .expect("ingress-stage ban with >100 peer members must not overflow remote_batch")

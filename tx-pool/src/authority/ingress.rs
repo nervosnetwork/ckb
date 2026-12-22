@@ -141,6 +141,49 @@ pub(super) fn commit_ingress_chunk(
     Ok(committed)
 }
 
+/// Rejection authority boundary distinguishing an unowned candidate refusal
+/// from retiring a live pool owner.
+///
+/// Encoding ownership directly makes mismatched `(owner, hash, source)` pairs
+/// and accidental removal of an incumbent owner unrepresentable at compile time.
+#[derive(Clone, Copy)]
+pub(super) enum RejectTarget<'a> {
+    /// Reject an incoming submission or direct request without removing any owner.
+    Incoming { hash: &'a Byte32, source: Source },
+    /// Retire the exact live pool owner (`Arc::ptr_eq` checked inside the lock).
+    Current(&'a Arc<Entry>),
+}
+
+impl<'a> RejectTarget<'a> {
+    fn hash(self) -> &'a Byte32 {
+        match self {
+            Self::Incoming { hash, .. } => hash,
+            Self::Current(owner) => owner.transaction.hash_ref(),
+        }
+    }
+
+    fn hash_bytes(self) -> [u8; 32] {
+        match self {
+            Self::Incoming { hash, .. } => hash_key(hash),
+            Self::Current(owner) => owner.hash_bytes(),
+        }
+    }
+
+    fn source(self) -> Source {
+        match self {
+            Self::Incoming { source, .. } => source,
+            Self::Current(owner) => owner.source,
+        }
+    }
+
+    fn owner(self) -> Option<&'a Arc<Entry>> {
+        match self {
+            Self::Incoming { .. } => None,
+            Self::Current(owner) => Some(owner),
+        }
+    }
+}
+
 /// Determine whether a candidate refusal or rejection may emit a hash-keyed
 /// relay `Reject`. Suppress emission whenever a live accepted owner remains at
 /// `hash` so duplicate remote requests never revoke its pending announcement.
@@ -190,7 +233,14 @@ pub(super) fn commit_ingress(
             }
         }
         if let Err(reject) = validity {
-            return commit_rejection_locked(tx, None, &hash, source, reject);
+            return commit_rejection_locked(
+                tx,
+                RejectTarget::Incoming {
+                    hash: &hash,
+                    source,
+                },
+                reject,
+            );
         }
         let current = tx.state().owner(&hash_bytes).cloned();
         let (next_source, phase) = match (current.as_deref(), source) {
@@ -229,7 +279,11 @@ pub(super) fn commit_ingress(
         };
         let after = Entry::try_new(transaction, arrival, next_source, phase)?;
         tx.limits().fits_per_job(&after)?;
-        tx.commit_single(current, Some(after), Vec::new(), effect_class)
+        let edit = match current {
+            Some(before) => OwnerEdit::replace(before, after)?,
+            None => OwnerEdit::insert(after),
+        };
+        tx.commit_single(edit, Vec::new(), effect_class)
     })?;
     Ok(batch)
 }
@@ -241,44 +295,22 @@ pub(super) fn commit_resolution(
     before: &Arc<Entry>,
     result: &Resolution,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    let hash = before.hash();
     let (_, batch) = store.commit_with(|tx| {
         if !tx.state().is_owner(before) {
             return Err(Error::Stale);
         }
-        match result {
-            Resolution::Rejected(reject, premises) => {
-                tx.state().validate_premises(view, premises)?;
-                commit_rejection_locked(
-                    tx,
-                    Some(Arc::clone(before)),
-                    &hash,
-                    before.source,
-                    reject.clone(),
-                )
+        tx.state().validate_premises(view, result.premises())?;
+        let phase = match result {
+            Resolution::Rejected(reject, _) => {
+                return commit_rejection_locked(tx, RejectTarget::Current(before), reject.clone());
             }
-            Resolution::Ready(resolved) => {
-                tx.state().validate_premises(view, &resolved.premises)?;
-                let after = before.try_with_phase(Phase::Verify(Arc::clone(resolved)))?;
-                tx.commit_single(
-                    Some(Arc::clone(before)),
-                    Some(after),
-                    Vec::new(),
-                    before.source.notice_class(),
-                )
-            }
-            Resolution::Waiting(keys, premises) => {
-                tx.state().validate_premises(view, premises)?;
-                let after = before.try_with_phase(Phase::Waiting(keys.clone()))?;
-                let effects: Vec<Effect> = Effect::waiting(&after).into_iter().collect();
-                tx.commit_single(
-                    Some(Arc::clone(before)),
-                    Some(after),
-                    effects,
-                    before.source.notice_class(),
-                )
-            }
-        }
+            Resolution::Ready(resolved) => Phase::Verify(Arc::clone(resolved)),
+            Resolution::Waiting(keys, _) => Phase::Waiting(keys.clone()),
+        };
+        let after = before.try_with_phase(phase)?;
+        let effects: Vec<Effect> = Effect::waiting(&after).into_iter().collect();
+        let edit = OwnerEdit::replace(Arc::clone(before), after)?;
+        tx.commit_single(edit, effects, before.source.notice_class())
     })?;
     Ok(batch)
 }
@@ -306,34 +338,32 @@ pub(super) fn commit_capacity_refusal(
     Ok(batch)
 }
 
-/// Validate premises and commit a rejection (retiring `before` if present, or
+/// Validate premises and commit a rejection (retiring `Current` if owned, or
 /// revoking the entire preaccepted peer cohort on a remote malformed tx).
 pub(super) fn commit_rejection(
     store: &Store,
     view: u64,
     premises: &Premises,
-    before: Option<Arc<Entry>>,
-    hash: &Byte32,
-    source: Source,
+    target: RejectTarget<'_>,
     reject: Reject,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    let hash_bytes = hash_key(hash);
+    let hash_bytes = target.hash_bytes();
     let cooldown_witness = (matches!(reject, Reject::ExcessiveVerifyTime)
-        && matches!(source, Source::Remote { .. }))
+        && matches!(target.source(), Source::Remote { .. }))
     .then(|| {
-        before
-            .as_ref()
+        target
+            .owner()
             .map(|entry| hash_key(&entry.transaction.witness_hash()))
     })
     .flatten();
     let (_, batch) = store.commit_with(|tx| {
         tx.state().validate_premises(view, premises)?;
-        if let Some(expected) = &before
+        if let RejectTarget::Current(expected) = target
             && !tx.state().is_owner(expected)
         {
             return Err(Error::Stale);
         }
-        commit_rejection_locked(tx, before, hash, source, reject)?;
+        commit_rejection_locked(tx, target, reject)?;
         // Record remote CPU-budget cooldown only after view/premises/owner
         // validation and rejection commit all succeed in the same write lock,
         // so stale verification results from a previous view can never pollute
@@ -414,11 +444,11 @@ fn ban_malformed_peer_locked(
 /// and membership admission rejections.
 pub(super) fn commit_rejection_locked(
     tx: &mut Commit<'_>,
-    before: Option<Arc<Entry>>,
-    hash: &Byte32,
-    source: Source,
+    target: RejectTarget<'_>,
     reject: Reject,
 ) -> Result<(), Error> {
+    let source = target.source();
+    let hash = target.hash();
     let effect_class = source.notice_class();
     if reject.is_malformed_tx()
         && let Source::Remote {
@@ -429,19 +459,24 @@ pub(super) fn commit_rejection_locked(
         return ban_malformed_peer_locked(tx, origin.peer, hash, reject, effect_class);
     }
 
-    let relay_policy = candidate_relay_policy(tx.state(), &hash_key(hash), before.is_some());
+    let relay_policy =
+        candidate_relay_policy(tx.state(), &target.hash_bytes(), target.owner().is_some());
     let effect = Effect::candidate_rejected(
         hash,
         reject,
         source,
-        before.as_deref(),
+        target.owner().map(Arc::as_ref),
         &tx.state().usage,
         tx.limits(),
         relay_policy,
     )?;
-    match before {
-        Some(before) => tx.commit_single(Some(before), None, vec![effect], effect_class),
-        None => tx.commit_effects(vec![effect], effect_class),
+    match target {
+        RejectTarget::Current(before) => tx.commit_single(
+            OwnerEdit::remove(Arc::clone(before)),
+            vec![effect],
+            effect_class,
+        ),
+        RejectTarget::Incoming { .. } => tx.commit_effects(vec![effect], effect_class),
     }
 }
 

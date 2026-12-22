@@ -150,6 +150,16 @@ struct EvictionPlanner<'a> {
     stack_scratch: Vec<[u8; 32]>,
 }
 
+fn lowest_present_status(pending: usize, gap: usize) -> Status {
+    if pending > 0 {
+        Status::Pending
+    } else if gap > 0 {
+        Status::Gap
+    } else {
+        Status::Proposed
+    }
+}
+
 impl<'a> EvictionPlanner<'a> {
     fn new(
         state: &'a AuthorityState,
@@ -164,18 +174,11 @@ impl<'a> EvictionPlanner<'a> {
         let candidate_status = candidate.status;
         let candidate_own = candidate.own;
         let remaining_pending = state
-            .pending_count()
+            .pending_only_count()
             .ok_or(Error::Fault("inconsistent proposal counts"))?;
         let remaining_gap = state.gap_count;
-        let min_status = if remaining_pending > 0 {
-            Status::Pending
-        } else if remaining_gap > 0 {
-            Status::Gap
-        } else {
-            Status::Proposed
-        };
         // Replacements can only raise the minimum. Reject before building families.
-        if candidate_status < min_status {
+        if candidate_status < lowest_present_status(remaining_pending, remaining_gap) {
             return Err(capacity_rejection(candidate_accepted).into());
         }
         let candidate_bound =
@@ -232,13 +235,7 @@ impl<'a> EvictionPlanner<'a> {
     }
 
     fn minimum_status(&self) -> Status {
-        if self.remaining_pending > 0 {
-            Status::Pending
-        } else if self.remaining_gap > 0 {
-            Status::Gap
-        } else {
-            Status::Proposed
-        }
+        lowest_present_status(self.remaining_pending, self.remaining_gap)
     }
 
     fn decrement_status(&mut self, status: Status) -> Result<(), Error> {

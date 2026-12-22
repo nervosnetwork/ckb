@@ -74,6 +74,15 @@ pub(super) enum Resolution {
     Rejected(Reject, Premises),
 }
 
+impl Resolution {
+    pub(super) fn premises(&self) -> &Premises {
+        match self {
+            Self::Ready(resolved) => &resolved.premises,
+            Self::Waiting(_, premises) | Self::Rejected(_, premises) => premises,
+        }
+    }
+}
+
 /// Only canonical contextual/VM verification constructs a successful result.
 #[derive(Clone)]
 pub(super) struct Verified {

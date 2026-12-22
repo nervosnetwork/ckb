@@ -119,12 +119,27 @@ struct BatchLimit {
     bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrainOutcome {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainMode {
+    /// Dedicated background publisher draining a bounded ready FIFO prefix.
+    Background,
+    /// Inline fast-path submitter draining only non-blocking in-memory batches.
+    InlineNonBlocking,
+}
+
+enum PublishStep {
+    /// Publish this ready FIFO head next.
+    Publish(Arc<Batch>),
     /// No ready work remains at the FIFO head (queue empty or head unready).
-    Idle { progress: bool },
+    Idle,
     /// Remaining ready work, blocking head, shutdown close, or pass limit needs the publisher.
-    WakeBackground { progress: bool },
+    WakeBackground,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrainOutcome {
+    progress: bool,
+    wake_background: bool,
 }
 
 pub(crate) struct Batch {
@@ -501,57 +516,61 @@ impl Outbox {
     fn next_ready_head(
         state: &State,
         endpoints: &Endpoints,
-        nonblocking_only: bool,
+        mode: DrainMode,
         can_continue: bool,
-    ) -> (Option<Arc<Batch>>, bool) {
-        if nonblocking_only && state.closed {
-            return (None, true);
+    ) -> PublishStep {
+        let inline = mode == DrainMode::InlineNonBlocking;
+        if inline && state.closed {
+            return PublishStep::WakeBackground;
         }
         let Some(head) = state
             .queue
             .front()
             .filter(|batch| batch.ready.load(Ordering::SeqCst))
         else {
-            return (None, false);
+            return PublishStep::Idle;
         };
-        if !can_continue {
-            return (None, true);
+        if !can_continue || (inline && !endpoints.batch_is_nonblocking(head)) {
+            return PublishStep::WakeBackground;
         }
-        if nonblocking_only && !endpoints.batch_is_nonblocking(head) {
-            return (None, true);
-        }
-        (Some(Arc::clone(head)), false)
+        PublishStep::Publish(Arc::clone(head))
     }
 
     /// Drain a bounded leading ready FIFO prefix under the held `publisher`
-    /// lease. When `nonblocking_only` is true, stops before any blocking batch,
-    /// shutdown close, or `PUBLISH_BATCH_LIMIT`.
+    /// lease. Under [`DrainMode::InlineNonBlocking`], stops before any blocking
+    /// batch, shutdown close, or `PUBLISH_BATCH_LIMIT`.
     fn drain_ready(
         &self,
         endpoints: &mut Endpoints,
-        nonblocking_only: bool,
+        mode: DrainMode,
     ) -> Result<DrainOutcome, Error> {
         let (mut next, limit, offload) = {
             let state = self.state.lock();
-            let (head, wake) = Self::next_ready_head(&state, endpoints, nonblocking_only, true);
-            let Some(head) = head else {
-                return Ok(if wake {
-                    DrainOutcome::WakeBackground { progress: false }
-                } else {
-                    DrainOutcome::Idle { progress: false }
-                });
+            let head = match Self::next_ready_head(&state, endpoints, mode, true) {
+                PublishStep::Publish(head) => head,
+                PublishStep::Idle => {
+                    return Ok(DrainOutcome {
+                        progress: false,
+                        wake_background: false,
+                    });
+                }
+                PublishStep::WakeBackground => {
+                    return Ok(DrainOutcome {
+                        progress: false,
+                        wake_background: true,
+                    });
+                }
             };
-            let limit = if nonblocking_only {
-                PUBLISH_BATCH_LIMIT
-            } else {
-                state
+            let limit = match mode {
+                DrainMode::InlineNonBlocking => PUBLISH_BATCH_LIMIT,
+                DrainMode::Background => state
                     .queue
                     .iter()
                     .take(PUBLISH_BATCH_LIMIT)
                     .take_while(|batch| batch.ready.load(Ordering::SeqCst))
-                    .count()
+                    .count(),
             };
-            let offload = !nonblocking_only
+            let offload = mode == DrainMode::Background
                 && limit > 1
                 && head
                     .effects
@@ -561,36 +580,31 @@ impl Outbox {
             (head, limit, offload)
         };
         let run = || -> Result<bool, Error> {
-            let mut wake_background = false;
             for drained in 1..=limit {
                 let batch = next;
-                let (following, wake) =
-                    self.settle_batch(endpoints, &batch, |state, endpoints| {
-                        if !nonblocking_only && drained == limit {
-                            (None, state.closed || !state.queue.is_empty())
+                let step = self.settle_batch(endpoints, &batch, |state, endpoints| {
+                    if mode == DrainMode::Background && drained == limit {
+                        if state.closed || !state.queue.is_empty() {
+                            PublishStep::WakeBackground
                         } else {
-                            Self::next_ready_head(
-                                state,
-                                endpoints,
-                                nonblocking_only,
-                                drained < limit,
-                            )
+                            PublishStep::Idle
                         }
-                    })?;
-                wake_background = wake;
-                if let Some(following) = following {
-                    next = following;
-                } else {
-                    break;
+                    } else {
+                        Self::next_ready_head(state, endpoints, mode, drained < limit)
+                    }
+                })?;
+                match step {
+                    PublishStep::Publish(following) => next = following,
+                    PublishStep::Idle => return Ok(false),
+                    PublishStep::WakeBackground => return Ok(true),
                 }
             }
-            Ok(wake_background)
+            Ok(false)
         };
         let wake_background = if offload { block_offload(run)? } else { run()? };
-        Ok(if wake_background {
-            DrainOutcome::WakeBackground { progress: true }
-        } else {
-            DrainOutcome::Idle { progress: true }
+        Ok(DrainOutcome {
+            progress: true,
+            wake_background,
         })
     }
 
@@ -620,17 +634,13 @@ impl Outbox {
             return Ok(false);
         };
         let mut fault_guard = OnDrop::new(|| self.publication_failed());
-        let outcome = self.drain_ready(endpoints, false)?;
+        let outcome = self.drain_ready(endpoints, DrainMode::Background)?;
         fault_guard.disarm();
         drop(publisher);
-        let (progress, wake) = match outcome {
-            DrainOutcome::WakeBackground { progress } => (progress, true),
-            DrainOutcome::Idle { progress } => (progress, false),
-        };
-        if wake || self.publisher_contended.swap(false, Ordering::SeqCst) {
+        if outcome.wake_background || self.publisher_contended.swap(false, Ordering::SeqCst) {
             self.notify_publisher();
         }
-        Ok(progress)
+        Ok(outcome.progress)
     }
 
     /// Borrow the exclusive publisher without blocking and drain a leading
@@ -651,18 +661,24 @@ impl Outbox {
             };
             self.publisher_contended.store(false, Ordering::SeqCst);
             let mut fault_guard = OnDrop::new(|| self.publication_failed());
-            let outcome = self.drain_ready(endpoints, true);
+            let outcome = self.drain_ready(endpoints, DrainMode::InlineNonBlocking);
             if outcome.is_ok() {
                 fault_guard.disarm();
             }
             drop(fault_guard);
             drop(publisher);
             match outcome {
-                Ok(DrainOutcome::WakeBackground { .. }) => {
+                Ok(DrainOutcome {
+                    wake_background: true,
+                    ..
+                }) => {
                     self.notify_publisher();
                     return;
                 }
-                Ok(DrainOutcome::Idle { .. }) => {
+                Ok(DrainOutcome {
+                    wake_background: false,
+                    ..
+                }) => {
                     if !self.publisher_contended.swap(false, Ordering::SeqCst) {
                         return;
                     }

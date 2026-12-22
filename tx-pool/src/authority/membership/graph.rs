@@ -196,14 +196,17 @@ pub(super) fn state_ancestors(
 }
 
 /// Descendant-before-parent topological order over a descendant-closed `removed`
-/// set, using `state.children` counts directly and breaking ties by smallest
-/// full hash so removal callbacks remain deterministic.
-pub(in crate::authority) fn removal_order(
-    state: &AuthorityState,
+/// set, returning borrowed owners directly using `state.children` counts and
+/// breaking ties by smallest full hash so removal callbacks stay deterministic.
+pub(in crate::authority) fn removal_order<'a>(
+    state: &'a AuthorityState,
     removed: &FastHashSet<[u8; 32]>,
-) -> Result<Vec<[u8; 32]>, Error> {
+) -> Result<Vec<&'a Arc<Entry>>, Error> {
     if removed.len() <= 1 {
-        return Ok(removed.iter().copied().collect());
+        return removed
+            .iter()
+            .map(|hash| state.owner(hash).ok_or(Error::Stale))
+            .collect();
     }
     let mut counts: FastHashMap<[u8; 32], usize> = FastHashMap::default();
     let mut leaves = BTreeSet::new();
@@ -233,7 +236,7 @@ pub(in crate::authority) fn removal_order(
                 }
             }
         }
-        order.push(hash);
+        order.push(entry);
     }
     if order.len() != removed.len() {
         return Err(Error::Fault("accepted parent cycle"));

@@ -296,8 +296,15 @@ impl Driver {
         if fixed_size > maximum {
             return Err(BlockAssemblerError::Overflow.into());
         }
-        let (proposals, proposal_indices) = selection
-            .proposal_short_ids_with_indices(snapshot.consensus().max_block_proposals_limit());
+        let proposal_slots = BlockAssembler::proposal_slots(snapshot, fixed_size, maximum)
+            .ok_or(BlockAssemblerError::Overflow)?;
+        let selected_proposals = selection.proposals(proposal_slots);
+        let proposals = selected_proposals
+            .iter()
+            .map(|owner| {
+                ckb_types::prelude::Reader::to_entity(&owner.transaction.proposal_short_id_reader())
+            })
+            .collect();
         let optional = BlockAssembler::fit_optional_content(
             snapshot,
             proposals,
@@ -337,15 +344,10 @@ impl Driver {
                 dao
             }
         };
-        let candidates = selection.candidates();
-        let proposal_owners = proposal_indices
-            .iter()
-            .take(optional.proposals.len())
-            .filter_map(|&idx| candidates.get(idx).map(|c| c.owner()));
         let (source, proofs) = TemplateSource::from_selected(
             captured.view,
             captured.accepted_detach_revision,
-            proposal_owners,
+            selected_proposals.iter().copied(),
             &packed_owners,
         );
         // Work IDs and timestamp belong to this publication attempt, not the

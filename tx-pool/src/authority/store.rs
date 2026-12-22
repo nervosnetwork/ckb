@@ -567,7 +567,7 @@ impl Store {
         let (pending, gap, proposed, accepted, pipeline, remote, history) = {
             let state = self.state.read();
             (
-                state.pending_count(),
+                state.pending_only_count(),
                 state.gap_count,
                 state.proposed_count,
                 state.usage.accepted.items,

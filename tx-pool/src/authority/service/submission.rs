@@ -190,6 +190,12 @@ fn prepare_and_verify_local_with(
     Ok((ctx, stage))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalMode {
+    Commit,
+    Preview,
+}
+
 impl Pool {
     fn commit_local_rejection(
         &self,
@@ -203,9 +209,10 @@ impl Pool {
             &self.store,
             view,
             premises,
-            None,
-            hash,
-            Source::Local,
+            ingress::RejectTarget::Incoming {
+                hash,
+                source: Source::Local,
+            },
             reject.clone(),
         )
     }
@@ -214,7 +221,7 @@ impl Pool {
         &self,
         ctx: &LocalCommitContext,
         decision: &LocalDecision,
-    ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
+    ) -> Result<membership::AdmissionReceipt, Error> {
         match decision {
             LocalDecision::Admit(verified) => {
                 self.open()?;
@@ -222,13 +229,16 @@ impl Pool {
                     .commit_with_publish(&self.store, ctx.before.clone(), PublishMode::Inline)
             }
             LocalDecision::Reject(reject, premises) => {
-                let batch = self.commit_local_rejection(
+                let notice = self.commit_local_rejection(
                     ctx.view,
                     ctx.candidate.transaction.hash_ref(),
                     reject,
                     premises,
                 )?;
-                Ok((batch, Some(reject.clone())))
+                Ok(membership::AdmissionReceipt {
+                    verdict: Err(reject.clone()),
+                    notice,
+                })
             }
         }
     }
@@ -265,15 +275,16 @@ impl Pool {
         hash: &Byte32,
         reject: Reject,
         premises: Premises,
-        preview: bool,
+        mode: LocalMode,
     ) -> Result<T, Error> {
-        if preview {
-            self.store.validate_preview_premises(view, &premises)?;
-        } else {
-            let batch = self
-                .commit_attempt(|| self.commit_local_rejection(view, hash, &reject, &premises))
-                .await?;
-            self.published(batch).await?;
+        match mode {
+            LocalMode::Preview => self.store.validate_preview_premises(view, &premises)?,
+            LocalMode::Commit => {
+                let batch = self
+                    .commit_attempt(|| self.commit_local_rejection(view, hash, &reject, &premises))
+                    .await?;
+                self.published(batch).await?;
+            }
         }
         Err(Error::Rejected(reject))
     }
@@ -283,14 +294,14 @@ impl Pool {
         ctx: LocalCommitContext,
         decision: LocalDecision,
         memory: ActivePermit,
-        preview: bool,
+        mode: LocalMode,
     ) -> Result<EntryCompleted, Error> {
         match decision {
             LocalDecision::Reject(reject, premises) => {
                 let view = ctx.view;
                 let hash = ctx.candidate.transaction.hash();
                 drop((ctx, memory));
-                self.settle_local_rejection(view, &hash, reject, premises, preview)
+                self.settle_local_rejection(view, &hash, reject, premises, mode)
                     .await
             }
             LocalDecision::Admit(verified) => {
@@ -302,31 +313,31 @@ impl Pool {
                     cycles: verified.cycles(),
                     fee: verified.resolved().fee,
                 };
-                let prepared =
+                let mut prepared =
                     membership::PreparedAdmissionInput::new(&candidate, &verified, &self.config)
                         .map_err(capacity_rejection)?;
-                let (batch, rejection) = if preview {
-                    prepared
-                        .preview(&self.store, before)
-                        .map(|reject| (None, reject))
-                } else {
-                    self.commit_attempt(|| {
-                        self.open()?;
-                        prepared.commit(&self.store, before.clone())
-                    })
-                    .await
-                }
-                .map_err(capacity_rejection)?;
+                let receipt = match mode {
+                    LocalMode::Preview => membership::AdmissionReceipt {
+                        verdict: prepared
+                            .preview(&self.store, before)
+                            .map_err(capacity_rejection)?,
+                        notice: None,
+                    },
+                    LocalMode::Commit => self
+                        .commit_attempt(|| {
+                            self.open()?;
+                            prepared.commit(&self.store, before.clone())
+                        })
+                        .await
+                        .map_err(capacity_rejection)?,
+                };
                 // Drop heavy off-lock payloads strictly before releasing `ActivePermit`
                 // and before awaiting outbox publication.
                 drop(prepared);
                 drop((verified, candidate));
                 drop(memory);
-                self.published(batch).await?;
-                match rejection {
-                    Some(reject) => Err(Error::Rejected(reject)),
-                    None => Ok(completed),
-                }
+                self.published(receipt.notice).await?;
+                receipt.verdict.map(|()| completed).map_err(Error::Rejected)
             }
         }
     }
@@ -379,15 +390,13 @@ impl Pool {
         drop((decision, ctx));
         drop(memory);
         match commit {
-            Ok((batch, rejection)) => {
-                let result = rejection.map_or(Ok(()), Err);
-                Some(match batch {
-                    Some(batch) if !batch.is_published() => {
-                        LocalFastOutcome::WaitPublish { result, batch }
-                    }
-                    _ => LocalFastOutcome::Done(Ok(result)),
-                })
-            }
+            Ok(membership::AdmissionReceipt { verdict, notice }) => Some(match notice {
+                Some(batch) if !batch.is_published() => LocalFastOutcome::WaitPublish {
+                    result: verdict,
+                    batch,
+                },
+                _ => LocalFastOutcome::Done(Ok(verdict)),
+            }),
             Err(Error::Full(FullReason::NoticeOutbox)) => Some(LocalFastOutcome::FallbackAsync),
             Err(Error::Stale) => None,
             Err(error) => Some(fast_error(error)),
@@ -429,7 +438,7 @@ impl Pool {
 
     async fn run_local_direct<T, Fut>(
         &self,
-        preview: bool,
+        mode: LocalMode,
         mut attempt: impl FnMut() -> Fut,
     ) -> Result<Result<T, Reject>, Error>
     where
@@ -438,13 +447,14 @@ impl Pool {
         // `_direct` outlives `memory` inside `attempt`, guaranteeing the next
         // FIFO waiter wakes strictly after this submission's `ActivePermit`
         // has been released.
-        let _direct = if preview {
-            None
-        } else {
-            match self.acquire_direct_slot().await.map_err(capacity_rejection) {
-                Ok(slot) => Some(slot),
-                Err(Error::Rejected(reject)) => return Ok(Err(reject)),
-                Err(error) => return Err(error),
+        let _direct = match mode {
+            LocalMode::Preview => None,
+            LocalMode::Commit => {
+                match self.acquire_direct_slot().await.map_err(capacity_rejection) {
+                    Ok(slot) => Some(slot),
+                    Err(Error::Rejected(reject)) => return Ok(Err(reject)),
+                    Err(error) => return Err(error),
+                }
             }
         };
         loop {
@@ -476,8 +486,10 @@ impl Pool {
             Some(existing) => existing,
             None => self.store.next_arrival()?,
         };
-        self.run_local_direct(false, || self.attempt_local(&transaction, arrival, false))
-            .await
+        self.run_local_direct(LocalMode::Commit, || {
+            self.attempt_local(&transaction, arrival, LocalMode::Commit)
+        })
+        .await
     }
 
     /// Verify admission without changing membership or waiting for capacity.
@@ -487,21 +499,22 @@ impl Pool {
     ) -> Result<Result<EntryCompleted, Reject>, Error> {
         let transaction = transaction.into_transaction();
         let arrival = self.store.next_arrival()?;
-        self.run_local_direct(true, || self.attempt_local(&transaction, arrival, true))
-            .await
+        self.run_local_direct(LocalMode::Preview, || {
+            self.attempt_local(&transaction, arrival, LocalMode::Preview)
+        })
+        .await
     }
 
     async fn attempt_local(
         &self,
         transaction: &Arc<TransactionView>,
         arrival: u64,
-        preview: bool,
+        mode: LocalMode,
     ) -> Result<EntryCompleted, Error> {
         self.open()?;
-        let capacity = if preview {
-            self.try_direct_capacity()
-        } else {
-            self.direct_capacity().await
+        let capacity = match mode {
+            LocalMode::Preview => self.try_direct_capacity(),
+            LocalMode::Commit => self.direct_capacity().await,
         };
         let (cpu, memory) = capacity.map_err(capacity_rejection)?;
         let store = Arc::clone(&self.store);
@@ -535,7 +548,7 @@ impl Pool {
                     .await?
             }
         };
-        self.settle_local_decision(ctx, decision, memory, preview)
+        self.settle_local_decision(ctx, decision, memory, mode)
             .await
     }
 
@@ -661,7 +674,7 @@ impl Pool {
     ) -> Result<Result<(), Reject>, Error> {
         let transaction = transaction.into_transaction();
         let arrival = self.store.next_arrival()?;
-        self.run_local_direct(false, || {
+        self.run_local_direct(LocalMode::Commit, || {
             self.attempt_local_enqueue_prepared(&transaction, arrival)
         })
         .await
@@ -700,7 +713,13 @@ impl Pool {
                 let view = ctx.view;
                 drop((ctx, memory));
                 return self
-                    .settle_local_rejection(view, transaction.hash_ref(), reject, premises, false)
+                    .settle_local_rejection(
+                        view,
+                        transaction.hash_ref(),
+                        reject,
+                        premises,
+                        LocalMode::Commit,
+                    )
                     .await;
             }
         };
@@ -717,7 +736,11 @@ impl Pool {
                     let after = ctx
                         .candidate
                         .try_with_phase(Phase::Verify(Arc::clone(&resolved)))?;
-                    tx.commit_single(None, Some(after), Vec::new(), Class::Trusted)
+                    tx.commit_single(
+                        super::super::state::OwnerEdit::insert(after),
+                        Vec::new(),
+                        Class::Trusted,
+                    )
                 })?;
                 Ok(batch)
             })

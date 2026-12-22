@@ -174,15 +174,11 @@ impl Commit<'_> {
 
     pub(in crate::authority) fn commit_single(
         &mut self,
-        before: Option<Arc<Entry>>,
-        after: Option<Arc<Entry>>,
+        edit: OwnerEdit,
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        match OwnerEdit::from_pair(before, after)? {
-            Some(edit) => self.commit_batch(EditBatch::one(edit), Vec::new(), effects, class),
-            None => self.commit_effects(effects, class),
-        }
+        self.commit_batch(EditBatch::one(edit), Vec::new(), effects, class)
     }
 
     pub(in crate::authority) fn commit_effects(

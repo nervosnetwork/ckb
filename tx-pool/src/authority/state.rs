@@ -407,12 +407,22 @@ impl AuthorityState {
         }
     }
 
-    pub(super) fn pending_count(&self) -> Option<usize> {
+    /// Accepted owners strictly in `Status::Pending` (excluding `Gap` and `Proposed`).
+    pub(super) fn pending_only_count(&self) -> Option<usize> {
         self.usage
             .accepted
             .items
             .checked_sub(self.gap_count)
             .and_then(|count| count.checked_sub(self.proposed_count))
+    }
+
+    /// Accepted owners not yet `Status::Proposed` (`Pending + Gap`, matching
+    /// RPC `PoolTxDetailInfo::pending_count` and `unproposed_ranks`).
+    pub(super) fn unproposed_count(&self) -> usize {
+        self.usage
+            .accepted
+            .items
+            .saturating_sub(self.proposed_count)
     }
 
     pub(super) fn is_peer_banned(&self, peer: PeerIndex, now: Instant) -> bool {
@@ -454,14 +464,7 @@ impl AuthorityState {
             {
                 break;
             }
-            self.preaccepted_owners.insert(hash);
-            if let Some(deadline) = entry.preaccepted_deadline() {
-                self.deadlines.insert((deadline, hash));
-            }
-            if let Some(peer) = entry.preaccepted_peer() {
-                self.peer_members.entry(peer).or_default().insert(hash);
-            }
-            self.proposals.insert(proposal_key(&hash), hash);
+            self.sync_owner_common_indexes(hash, None, Some(entry));
             self.owners.insert(hash, Arc::clone(entry));
             count = count.saturating_add(1);
         }

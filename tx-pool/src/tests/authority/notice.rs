@@ -112,11 +112,7 @@ impl Outbox {
     }
 
     fn publish_ready(&self, endpoints: &mut Endpoints) -> Result<bool, Error> {
-        match self.drain_ready(endpoints, false)? {
-            DrainOutcome::Idle { progress } | DrainOutcome::WakeBackground { progress } => {
-                Ok(progress)
-            }
-        }
+        Ok(self.drain_ready(endpoints, DrainMode::Background)?.progress)
     }
 
     pub(in crate::authority) async fn run(
@@ -858,7 +854,11 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
             tx.limits(),
             super::RelayRejectPolicy::EmitIfRemote,
         );
-        tx.commit_single(Some(Arc::clone(&owner)), None, vec![eff], Class::Remote)
+        tx.commit_single(
+            crate::authority::state::OwnerEdit::remove(Arc::clone(&owner)),
+            vec![eff],
+            Class::Remote,
+        )
     });
     assert!(matches!(stale, Err(Error::Stale)));
     assert!(

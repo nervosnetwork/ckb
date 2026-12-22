@@ -1151,8 +1151,7 @@ fn transient_wake_views_release_payload_and_ranks_cannot_cross_clear() {
     let batch = s
         .commit_with(|tx| {
             tx.commit_single(
-                Some(Arc::clone(&accepted)),
-                None,
+                OwnerEdit::remove(Arc::clone(&accepted)),
                 vec![Effect::reset()],
                 Class::Trusted,
             )

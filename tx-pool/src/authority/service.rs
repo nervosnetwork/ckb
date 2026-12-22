@@ -775,8 +775,7 @@ impl Pool {
                                 return Err(Error::Stale);
                             }
                             tx.commit_single(
-                                Some(Arc::clone(&entry)),
-                                None,
+                                super::state::OwnerEdit::remove(Arc::clone(&entry)),
                                 vec![Effect::relay_reject(hash)],
                                 entry.source.notice_class(),
                             )
