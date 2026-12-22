@@ -44,7 +44,7 @@ pub(in crate::authority) fn exported_entries() -> [i64; 3] {
 }
 
 fn assert_entries(store: &Store, expected: [i64; 3]) {
-    store.publish_entry_metrics();
+    store.publish_metrics();
     assert_eq!(exported_entries(), expected);
 }
 

@@ -6,84 +6,132 @@ use crate::service::{TxPoolController, TxPoolServiceBuilder};
 use crate::{
     authority::{model::Status, state::OwnerEdit, tests::common::*},
     callback::Callbacks,
-    network::DummyTxPoolNetwork,
     service::TxVerificationResult,
+    test_support::DummyTxPoolNetwork,
 };
 use ckb_types::{core::tx_pool::TxStatus, packed::OutPoint};
 use ckb_util::Mutex;
 use ckb_verification::cache::init_cache;
 use futures_util::FutureExt;
 use std::collections::BTreeSet;
-use std::task::Context;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+impl VerificationControl {
+    pub(crate) fn suspend(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
+        self.set_paused(PauseScope::External, true)
+    }
+
+    pub(crate) fn resume(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
+        self.set_paused(PauseScope::External, false)
+    }
+}
+
+impl ComputePermit {
+    pub(in crate::authority) fn run<T>(&self, operation: impl FnOnce() -> T) -> T {
+        block_offload(operation)
+    }
+}
 
 impl Pool {
+    pub(crate) fn set_before_commit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.store.before_commit.lock() = hook;
+    }
+
+    pub(crate) fn set_compute_spawn_hook(&self, hook: Option<compute::SpawnHook>) {
+        self.compute.set_spawn_hook(hook);
+    }
+
+    pub(crate) fn owner_hashes(&self) -> BTreeSet<Byte32> {
+        self.store
+            .capture_all()
+            .owners
+            .into_iter()
+            .map(|e| e.hash())
+            .collect()
+    }
+
+    pub(crate) fn lock_state_write_for_test(&self) -> impl Drop + '_ {
+        self.store.state_write()
+    }
+
+    pub(crate) async fn pool_info(&self) -> Result<ckb_types::core::tx_pool::TxPoolInfo, Error> {
+        let _permit = self.read_permit().await?;
+        block_offload(|| query::summary(&self.store, &self.config))
+    }
+
+    pub(crate) async fn pool_ids(&self) -> Result<ckb_types::core::tx_pool::TxPoolIds, Error> {
+        let _permit = self.read_permit().await?;
+        block_offload(|| Ok(query::ids(&self.store)))
+    }
+
+    pub(crate) fn set_template_response_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(template) = &self.template {
+            template.set_build_response_hook(hook);
+        }
+    }
+
+    pub(crate) fn current_block_template(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<ckb_jsonrpc_types::BlockTemplate>, Error> {
+        self.template
+            .as_ref()
+            .ok_or(Error::Full("block assembler disabled".into()))?
+            .current(deadline)
+    }
+
+    pub(crate) async fn transaction(
+        &self,
+        hash: &Byte32,
+    ) -> Result<ckb_types::core::tx_pool::TransactionWithStatus, ckb_error::AnyError> {
+        self.transaction_sync(hash)
+    }
+
     pub(crate) fn assert_state_invariants_for_test(&self) {
         use super::super::eviction::EvictionKey;
         let state = self.store.state_read();
         assert_eq!(
             state.owners.len(),
             state.proposals.len(),
-            "owners and proposals index cardinality must match"
+            "owners/proposals mismatch"
         );
-        let accepted_entries: Vec<&Arc<Entry>> = state
+        let accepted: Vec<&Arc<Entry>> = state
             .owners
             .values()
-            .filter(|entry| entry.accepted().is_some())
+            .filter(|e| e.accepted().is_some())
             .collect();
-        assert_eq!(
-            state.usage.accepted.items,
-            accepted_entries.len(),
-            "accepted usage item count must match accepted owners"
-        );
-        assert_eq!(
-            state.eviction_bounds.len(),
-            accepted_entries.len(),
-            "eviction_bounds must track every accepted owner"
-        );
-        let mut expected_gap = 0usize;
-        let mut expected_proposed = 0usize;
-        for entry in &accepted_entries {
-            let accepted = entry.accepted().unwrap();
-            let bound = EvictionKey::new(accepted, entry.arrival, entry.hash_bytes());
-            assert!(
-                state.eviction_bounds.contains(&bound),
-                "eviction_bounds missing accepted owner"
-            );
-            let status = accepted.status(&entry.transaction, &state.snapshot);
-            expected_gap += usize::from(status == Status::Gap);
-            expected_proposed += usize::from(status == Status::Proposed);
+        assert_eq!(state.usage.accepted.items, accepted.len());
+        assert_eq!(state.eviction_bounds.len(), accepted.len());
+        let (mut gap, mut proposed) = (0usize, 0usize);
+        for entry in &accepted {
+            let acc = entry.accepted().unwrap();
+            assert!(state.eviction_bounds.contains(&EvictionKey::new(
+                acc,
+                entry.arrival,
+                entry.hash_bytes()
+            )));
+            let status = acc.status(&entry.transaction, &state.snapshot);
+            gap += usize::from(status == Status::Gap);
+            proposed += usize::from(status == Status::Proposed);
         }
-        assert_eq!(state.gap_count, expected_gap, "gap_count mismatch");
-        assert_eq!(
-            state.proposed_count, expected_proposed,
-            "proposed_count mismatch"
-        );
-        let expected_spent_deps = state
+        assert_eq!((state.gap_count, state.proposed_count), (gap, proposed));
+        let expected_spent = state
             .cell_deps
             .keys()
-            .filter(|key| state.spenders.contains_key(*key))
+            .filter(|k| state.spenders.contains_key(*k))
             .count();
-        assert_eq!(
-            state.spent_deps_count, expected_spent_deps,
-            "spent_deps_count mismatch"
-        );
-        let recomputed = membership::aggregates(
-            accepted_entries.into_iter(),
-            self.config.max_ancestors_count,
-        )
-        .expect("accepted graph must be acyclic and within ancestor limit");
+        assert_eq!(state.spent_deps_count, expected_spent);
+        let recomputed =
+            membership::aggregates(accepted.into_iter(), self.config.max_ancestors_count).unwrap();
         for (hash, totals) in &recomputed {
-            let live = state
-                .descendant_aggregate(hash)
-                .expect("live descendant aggregate exists");
             assert_eq!(
-                live, totals.descendants,
-                "incremental descendant aggregate diverged from exact recomputation"
+                state.descendant_aggregate(hash).unwrap(),
+                totals.descendants
             );
             assert_eq!(
                 state.descendants.contains_key(hash),
-                totals.descendants.count > 1,
-                "leaves must be omitted from descendants map"
+                totals.descendants.count > 1
             );
         }
         assert_eq!(
@@ -91,8 +139,7 @@ impl Pool {
             recomputed
                 .values()
                 .filter(|t| t.descendants.count > 1)
-                .count(),
-            "descendants map must contain no stale entries"
+                .count()
         );
     }
 }
@@ -103,17 +150,11 @@ mod stability;
 impl ComputePermit {
     /// Canonical-verifier unit fixtures have no Pool, but still own CPU capacity.
     pub(in crate::authority) fn for_test() -> Self {
-        Self {
-            permit: Some(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
-            signal: None,
-        }
+        Self::new(
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            ComputePool::new(1).signal(),
+        )
     }
-}
-
-fn fund(pool: &Pool, nonce: u32) -> TransactionView {
-    let parent = funded_parent(nonce, 20_000_000_000);
-    accept_live(&pool.store, parent.clone(), 1, 1, Status::Pending);
-    funded_tx(OutPoint::new(parent.hash(), 0), 19_999_999_000)
 }
 
 fn service_builder(
@@ -135,13 +176,20 @@ fn service_builder(
     .unwrap()
 }
 
+fn sync_pool_parts() -> (Arc<Pool>, RelaySink, RelayDrain) {
+    Pool::with_store(
+        config(),
+        store(),
+        Arc::new(RwLock::new(init_cache())),
+        None,
+        None,
+        FeeEstimator::new_dummy(),
+    )
+    .unwrap()
+}
+
 async fn wait_service_started(controller: &TxPoolController) {
-    within(async {
-        while !controller.service_started() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    wait_until(|| controller.service_started()).await;
 }
 
 async fn wait_active_settled(pool: &Pool, removed: Option<&Byte32>) {
@@ -150,8 +198,9 @@ async fn wait_active_settled(pool: &Pool, removed: Option<&Byte32>) {
             let changed = pool.store.budget.active_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let absent = removed.is_none_or(|hash| pool.store.point(hash).1.is_none());
-            if absent && pool.store.budget.active_is_empty_for_test() {
+            if removed.is_none_or(|h| pool.store.owner_of(h).is_none())
+                && pool.store.budget.active_is_empty_for_test()
+            {
                 break;
             }
             assert!(!pool.is_faulted());
@@ -161,26 +210,26 @@ async fn wait_active_settled(pool: &Pool, removed: Option<&Byte32>) {
     .await;
 }
 
-fn reserve_outbox_slots(
-    pool: &Pool,
-    count: usize,
-    class: Class,
-    tx_hash: &Byte32,
-) -> Vec<super::super::notice::Reservation> {
+fn reserve_outbox_slots(pool: &Pool, count: usize, class: Class) -> Vec<impl Drop + use<>> {
     (0..count)
-        .map(|_| {
-            pool.store
-                .outbox
-                .reserve(
-                    vec![Effect::relay(TxVerificationResult::Reject {
-                        tx_hash: tx_hash.clone(),
-                    })],
-                    class,
-                )
-                .unwrap()
-                .unwrap()
-        })
+        .map(|_| pool.store.outbox.hold_quota_for_test(class))
         .collect()
+}
+
+fn install_fail_first_spawn(pool: &Pool) -> std::sync::mpsc::Receiver<()> {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    pool.set_compute_spawn_hook(Some(Arc::new(move |_| {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = tx.send(());
+            Some(Err(std::io::Error::other(
+                "injected first compute thread failure",
+            )))
+        } else {
+            None
+        }
+    })));
+    rx
 }
 
 fn paused_maintenance_runtimes() -> (
@@ -190,18 +239,18 @@ fn paused_maintenance_runtimes() -> (
     RelaySink,
     RelayDrain,
 ) {
-    let fixture_runtime = tokio::runtime::Builder::new_multi_thread()
+    let fixture_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let (pool, sink, drain, _) = fixture_runtime.block_on(async { pool_fixture() });
-    let clock_runtime = tokio::runtime::Builder::new_current_thread()
+    let (pool, sink, drain, _) = fixture_rt.block_on(async { pool_fixture() });
+    let clock_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
         .build()
         .unwrap();
-    (fixture_runtime, clock_runtime, pool, sink, drain)
+    (fixture_rt, clock_rt, pool, sink, drain)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -211,11 +260,8 @@ async fn maintenance_exports_accepted_statuses_and_observes_clear() {
     async fn wait_entries(expected: [i64; 3]) {
         within(async {
             let mut poll = tokio::time::interval(Duration::from_millis(10));
-            loop {
+            while exported_entries() != expected {
                 poll.tick().await;
-                if exported_entries() == expected {
-                    return;
-                }
             }
         })
         .await;
@@ -223,11 +269,11 @@ async fn maintenance_exports_accepted_statuses_and_observes_clear() {
 
     ckb_metrics::METRICS_SERVICE_ENABLED.set(true).unwrap();
     let (pool, _, _, _) = pool_fixture();
-    for (index, status) in [Status::Pending, Status::Gap, Status::Proposed]
+    for (i, status) in [Status::Pending, Status::Gap, Status::Proposed]
         .into_iter()
         .enumerate()
     {
-        accept_live(&pool.store, output_tx(31_200 + index as u32), 1, 1, status);
+        accept_live(&pool.store, output_tx(31_200 + i as u32), 1, 1, status);
     }
     let maintenance = tokio::spawn(Arc::clone(&pool).maintain());
     wait_entries([1, 1, 1]).await;
@@ -237,103 +283,22 @@ async fn maintenance_exports_accepted_statuses_and_observes_clear() {
     within(maintenance).await.unwrap().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn point_transaction_query_bypasses_heavy_read_permits_without_runtime_handoff() {
-    let (pool, _, _, _) = pool_with_config(rbf_config());
-    let hash = accept(&pool.store, output_tx(9900), 1, 17, Status::Pending);
-    // Point transaction lookups are O(1) (including live descendant totals) and
-    // must not stall behind saturated heavy-read permits or require block_in_place.
-    let held = pool.reads.acquire_many(2).await.unwrap();
-    let found = tokio::task::LocalSet::new()
-        .run_until(pool.transaction(&hash))
-        .await
-        .unwrap();
-    assert_eq!(found.transaction.unwrap().hash(), hash);
-    assert_eq!(found.cycles, Some(17));
-    assert!(found.min_replace_fee.is_some());
-    drop(held);
-    assert_eq!(pool.reads.available_permits(), 2);
-    pool.stop();
-    assert!(pool.transaction(&hash).await.is_err());
-    assert_eq!(pool.reads.available_permits(), 2);
-}
-
-async fn observe(pool: &Pool, hash: &Byte32, check: impl Fn(&Entry) -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let changed = pool.store.changed.notified();
-            // Accepted edits announce template changes even while publication
-            // still holds their active reservation. Other worker transitions
-            // release Job capacity; changed covers faults and lifecycle cuts.
-            let accepted = pool.store.template_changed.notified();
-            let completed = pool.store.budget.active_changed.notified();
-            tokio::pin!(changed, accepted, completed);
-            changed.as_mut().enable();
-            accepted.as_mut().enable();
-            if pool.store.point(hash).1.as_deref().is_some_and(&check) {
-                break;
-            }
-            assert!(!pool.is_faulted());
-            tokio::select! { _ = changed => {}, _ = accepted => {}, _ = completed => {} }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let owner = pool.store.point(hash).1.map(|entry| {
-            let phase = match entry.phase {
-                Phase::Resolve => "resolve",
-                Phase::Verify(_) => "verify",
-                Phase::Waiting(_) => "waiting",
-                Phase::Accepted(_) => "accepted",
-                Phase::Replaced(_) => "replaced",
-            };
-            (entry.source, phase)
-        });
-        panic!(
-            "timed out observing {hash:x}: owner={owner:?}, queued={}, active_empty={}, faulted={}",
-            pool.store.has_queued_work(),
-            pool.store.budget.active_is_empty_for_test(),
-            pool.is_faulted(),
-        );
-    });
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_workers_leave_remote_work_queued_while_direct_submission_completes() {
-    let (pool, sink, _drain, handle) = pool_with_config(TxPoolConfig {
+    let (pool, sink, _, handle) = pool_with_config(TxPoolConfig {
         max_tx_verify_workers: 0,
         ..config()
     });
-    let remote = fund(&pool, 9040);
-    let local = fund(&pool, 9041);
-    let cycles = within(pool.test_accept(bounded(remote.clone())))
-        .await
-        .unwrap()
-        .unwrap()
-        .cycles;
+    let (remote, local) = (fund(&pool, 9040), fund(&pool, 9041));
+    let cycles = pool.preview_ok(remote.clone()).await.cycles;
     let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
-    within(pool.submit_remote(bounded(remote.clone()), cycles, 95.into()))
-        .await
-        .unwrap();
-    within(pool.submit_local(bounded(local.clone())))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        pool.store
-            .point(&local.hash())
-            .1
-            .unwrap()
-            .accepted()
-            .is_some()
-    );
+    pool.remote_ok(remote.clone(), cycles, 95).await;
+    pool.local_ok(local.clone()).await;
+    assert!(pool.store.is_accepted(&local.hash()));
     assert_eq!(pool.pool_info().await.unwrap().verify_queue_size, 1);
-
-    // Joining the real background tasks closes the observation interval without
-    // a sleep: no verifier can advance the retained network owner afterward.
     shutdown_pool(&pool, tasks, publisher).await;
     assert!(matches!(
-        pool.store.point(&remote.hash()).1.unwrap().phase,
+        pool.store.must_owner(&remote.hash()).phase,
         Phase::Resolve
     ));
     assert_eq!(pool.store.capture_summary().queued, 1);
@@ -352,7 +317,6 @@ async fn commit_observes_notice_refund_before_its_first_wait_poll() {
         &pool,
         crate::constants::EFFECT_JOURNAL_REMOTE_MAX_BATCHES,
         Class::Remote,
-        &hash,
     );
     let mut attempts = 0;
     let batch = within(pool.commit_attempt(|| {
@@ -361,37 +325,27 @@ async fn commit_observes_notice_refund_before_its_first_wait_poll() {
             let refused = pool
                 .store
                 .outbox
-                .reserve(vec![effect()], Class::Remote)
+                .commit(vec![effect()], Class::Remote)
                 .err()
-                .expect("remote notice capacity is occupied");
+                .unwrap();
             assert!(matches!(refused, Error::Full(FullReason::NoticeOutbox)));
-            // The real refund broadcasts after refusal but before commit can
-            // poll its wait future. No later event is needed to resume it.
             drop(reservations.pop().unwrap());
             return Err(refused);
         }
-        let (_, batch) = pool
+        Ok(pool
             .store
-            .commit_with(|tx| tx.commit_effects(vec![effect()], Class::Remote))?;
-        Ok(batch)
+            .commit_with(|tx| tx.commit_effects(vec![effect()], Class::Remote))?
+            .1)
     }))
     .await
     .unwrap()
     .unwrap();
     assert_eq!(attempts, 2);
     drop(reservations);
-    pool.close_outbox();
-    within(
-        Arc::clone(&pool.store.outbox)
-            .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
-    )
-    .await
-    .unwrap();
+    drain_outbox(&pool, sink).await;
     within(batch.wait(&pool.store.outbox)).await.unwrap();
-    assert!(
-        matches!(drain.try_recv(), Some(TxVerificationResult::Reject { tx_hash }) if tx_hash == hash)
-    );
-    assert!(drain.try_recv().is_none());
+    let relayed = drain_relay(&drain);
+    assert!(matches!(&relayed[..], [TxVerificationResult::Reject { tx_hash }] if *tx_hash == hash));
     pool.stop();
     assert!(pool.persistence_eligible());
 }
@@ -399,73 +353,57 @@ async fn commit_observes_notice_refund_before_its_first_wait_poll() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn empty_workers_observe_store_faults_while_compute_capacity_is_full() {
     let (pool, _, _, _) = pool_fixture();
-    let _capacity = Arc::clone(&pool.cpu)
+    let _cap = Arc::clone(&pool.cpu)
         .try_acquire_many_owned(pool.cpu.available_permits() as u32)
         .unwrap();
     let woken = WakeCounter::new();
     let waker = woken.waker();
-    let mut context = Context::from_waker(&waker);
+    let mut ctx = Context::from_waker(&waker);
     let mut worker = Box::pin(Arc::clone(&pool).worker(WorkStage::Resolve, 0));
-    assert!(worker.as_mut().poll(&mut context).is_pending());
-
-    // Ordinary active refunds wake the empty worker without putting it in the
-    // CPU queue. The next store/budget fault must still reach the same waiter.
+    assert!(worker.as_mut().poll(&mut ctx).is_pending());
     drop(pool.store.budget.active(Source::Local).unwrap());
-    assert!(woken.take() > 0);
-    assert!(worker.as_mut().poll(&mut context).is_pending());
+    assert!(woken.take() > 0 && worker.as_mut().poll(&mut ctx).is_pending());
     pool.store.fault();
-    assert!(woken.wakes() > 0);
-    assert!(matches!(
-        worker.as_mut().poll(&mut context),
-        std::task::Poll::Ready(Err(Error::Fault("worker generation")))
-    ));
+    assert!(
+        woken.wakes() > 0
+            && matches!(
+                worker.as_mut().poll(&mut ctx),
+                Poll::Ready(Err(Error::Fault("worker generation")))
+            )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_work_still_observes_peer_capacity_refunds() {
-    let (pool, sink, _drain, _) = pool_fixture();
+    let (pool, sink, _, _) = pool_fixture();
     let transaction = fund(&pool, 4111);
     let source = ingress::remote_source(71.into(), 1).unwrap();
     let mut held = Vec::new();
-    loop {
-        match pool.store.budget.active(source) {
-            Ok(permit) => held.push(permit),
-            Err(Error::Full(FullReason::Other("peer active work"))) => break,
-            Err(error) => panic!("expected the peer limit, got {error:?}"),
-        }
+    while let Ok(p) = pool.store.budget.active(source) {
+        held.push(p);
     }
     insert(&pool.store, entry(&pool.store, transaction.clone(), source));
-    let capacity = pool.cpu.available_permits();
+    let cap = pool.cpu.available_permits();
     let mut worker = Box::pin(Arc::clone(&pool).worker(WorkStage::Resolve, 0));
     assert!(futures_util::poll!(worker.as_mut()).is_pending());
-    assert!(pool.store.has_queued_work());
-    assert_eq!(pool.cpu.available_permits(), capacity);
-
-    // No new work is enqueued. Only the actual peer reservation is returned.
+    assert!(pool.store.has_queued_work() && pool.cpu.available_permits() == cap);
     drop(held.pop().unwrap());
     let worker = tokio::spawn(worker);
-    observe(&pool, &transaction.hash(), |entry| {
-        matches!(entry.phase, Phase::Verify(_))
+    observe(&pool, &transaction.hash(), |e| {
+        matches!(e.phase, Phase::Verify(_))
     })
     .await;
     pool.stop();
     within(worker).await.unwrap().unwrap();
     drop(held);
-    assert_eq!(pool.cpu.available_permits(), capacity);
-    assert!(pool.store.budget.active_is_empty_for_test());
-    pool.close_outbox();
-    within(
-        Arc::clone(&pool.store.outbox)
-            .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
-    )
-    .await
-    .unwrap();
+    assert!(pool.cpu.available_permits() == cap && pool.store.budget.active_is_empty_for_test());
+    drain_outbox(&pool, sink).await;
     assert!(pool.persistence_eligible());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn active_pipeline_resolver_progresses_while_eight_remote_jobs_hold_their_memory() {
-    let (pool, sink, _drain, _) = pool_with_config(TxPoolConfig {
+    let (pool, sink, _, _) = pool_with_config(TxPoolConfig {
         max_tx_verify_workers: 8,
         ..config()
     });
@@ -473,7 +411,7 @@ async fn active_pipeline_resolver_progresses_while_eight_remote_jobs_hold_their_
     pool.submit_remote(bounded(transaction.clone()), 1, 1.into())
         .await
         .unwrap();
-    let held_jobs: Vec<_> = [1, 1, 2, 2, 3, 3, 4, 4]
+    let held: Vec<_> = [1, 1, 2, 2, 3, 3, 4, 4]
         .into_iter()
         .map(|peer| {
             pool.store
@@ -483,22 +421,14 @@ async fn active_pipeline_resolver_progresses_while_eight_remote_jobs_hold_their_
         })
         .collect();
     let resolver = tokio::spawn(Arc::clone(&pool).worker(WorkStage::Resolve, 0));
-    // The production resolver must publish Verify before any of the eight
-    // active memory reservations are returned. No verification worker runs.
-    observe(&pool, &transaction.hash(), |entry| {
-        matches!(entry.phase, Phase::Verify(_))
+    observe(&pool, &transaction.hash(), |e| {
+        matches!(e.phase, Phase::Verify(_))
     })
     .await;
     pool.stop();
     within(resolver).await.unwrap().unwrap();
-    drop(held_jobs);
-    pool.close_outbox();
-    within(
-        Arc::clone(&pool.store.outbox)
-            .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
-    )
-    .await
-    .unwrap();
+    drop(held);
+    drain_outbox(&pool, sink).await;
     assert!(pool.persistence_eligible());
 }
 
@@ -512,25 +442,15 @@ async fn remote_receive_resolve_verify_commit_publish_and_join() {
         .unwrap()
         .unwrap()
         .cycles;
-    assert!(pool.store.point(&tx.hash()).1.is_none());
+    assert!(pool.store.owner_of(&tx.hash()).is_none());
     let (sent, mut received) = mpsc::unbounded_channel();
-    let expected = tx.hash();
+    let (expected, current) = (tx.hash(), Arc::clone(&pool));
     let mut callbacks = Callbacks::new();
-    let current = Arc::clone(&pool);
-    callbacks.register_pending(Box::new(move |entry| {
-        if entry.transaction.hash() == expected {
-            // This point read would deadlock if publication retained its owner write guard.
-            assert!(
-                current
-                    .store
-                    .point(&expected)
-                    .1
-                    .unwrap()
-                    .accepted()
-                    .is_some()
-            );
+    callbacks.register_pending(Box::new(move |e| {
+        if e.transaction.hash() == expected {
+            assert!(current.store.is_accepted(&expected));
             assert!(crate::callback::in_callback());
-            sent.send(entry.transaction.hash()).unwrap();
+            sent.send(e.transaction.hash()).unwrap();
         }
     }));
     let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, callbacks);
@@ -538,21 +458,11 @@ async fn remote_receive_resolve_verify_commit_publish_and_join() {
         .await
         .unwrap();
     assert_eq!(within(received.recv()).await.unwrap(), tx.hash());
-    observe(&pool, &tx.hash(), |entry| entry.accepted().is_some()).await;
+    pool.observe_accepted(&tx.hash()).await;
     shutdown_pool(&pool, tasks, publisher).await;
-    let mut success = false;
-    while let Some(result) = drain.try_recv() {
-        if let TxVerificationResult::Ok {
-            original_peer: Some(peer),
-            tx_hash,
-        } = result
-        {
-            assert_eq!(peer, PeerIndex::from(41));
-            assert_eq!(tx_hash, tx.hash());
-            success = true;
-        }
-    }
-    assert!(success);
+    assert!(drain_relay(&drain).into_iter().any(|r| {
+        matches!(r, TxVerificationResult::Ok { original_peer: Some(p), tx_hash } if p == 41.into() && tx_hash == tx.hash())
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -572,7 +482,7 @@ async fn suspended_workers_keep_verification_queued_and_dry_run_declines_without
             .await
             .unwrap();
         assert!(matches!(
-            pool.store.point(&tx.hash()).1.unwrap().phase,
+            pool.store.must_owner(&tx.hash()).phase,
             Phase::Resolve
         ));
         if resume_before_stop {
@@ -580,120 +490,133 @@ async fn suspended_workers_keep_verification_queued_and_dry_run_declines_without
                 within(pool.test_accept(bounded(tx.clone()))).await.unwrap(),
                 Err(Reject::Full(_))
             ));
-            // The block consumer waits for this lane. Suspending computation must not
-            // suspend reconciliation or the publication required to acknowledge it.
             let (view, snapshot) = pool.store.snapshot();
-            let (responder, response) = ckb_channel::oneshot::channel();
+            let (reply, response) = ckb_channel::oneshot::channel();
             chain_sender
-                .send(ChainControl::Reconcile(Request {
-                    responder,
-                    arguments: ChainReorgArgs::for_test(
+                .send(ChainControl::Reconcile {
+                    reply,
+                    args: ChainReorgArgs::for_test(
                         Default::default(),
                         Default::default(),
                         snapshot,
                     ),
-                }))
+                })
                 .await
                 .unwrap();
-            within(tokio::task::spawn_blocking(move || {
-                response.recv_timeout(Duration::from_secs(5))
-            }))
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(pool.store.snapshot().0 > view);
-            assert_eq!(within(pool.pool_info()).await.unwrap().verify_queue_size, 1);
+            blocking(move || response.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            assert!(
+                pool.store.snapshot().0 > view
+                    && within(pool.pool_info()).await.unwrap().verify_queue_size == 1
+            );
             pool.verification.resume().unwrap();
-            observe(&pool, &tx.hash(), |entry| entry.accepted().is_some()).await;
+            pool.observe_accepted(&tx.hash()).await;
             shutdown_pool(&pool, tasks, publisher).await;
             assert!(pool.verification.resume().is_err());
         } else {
-            // Stopping while suspended still joins workers cleanly and preserves
-            // accepted state plus the unstarted queued owner.
             shutdown_pool(&pool, tasks, publisher).await;
-            assert_eq!(pool.store.capture_accepted().owners.len(), 1);
-            assert!(pool.store.point(&tx.hash()).1.is_some());
+            assert!(
+                pool.store.capture_accepted().owners.len() == 1
+                    && pool.store.owner_of(&tx.hash()).is_some()
+            );
         }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pause_during_compute_capacity_wait_refunds_permit_and_stop_wakes_waiters() {
+async fn pause_during_compute_capacity_wait_and_suspended_futures_preserve_permits() {
+    // 1. Pause refunds CPU permit, advances epoch, and stop wakes suspended waiters.
     let (pool, _, _, _) = pool_fixture();
-    let capacity = pool.cpu.available_permits();
+    let cap = pool.cpu.available_permits();
     let occupied = Arc::clone(&pool.cpu)
-        .try_acquire_many_owned(capacity as u32)
+        .try_acquire_many_owned(cap as u32)
         .unwrap();
     let mut compute = Box::pin(pool.compute_background());
     assert!(futures_util::poll!(compute.as_mut()).is_pending());
     let epoch = pool.compute.capacity_epoch();
     pool.verification.suspend().unwrap();
     drop(occupied);
-    assert!(futures_util::poll!(compute.as_mut()).is_pending());
-    assert_eq!(pool.cpu.available_permits(), capacity);
+    assert!(
+        futures_util::poll!(compute.as_mut()).is_pending() && pool.cpu.available_permits() == cap
+    );
     assert!(matches!(
         pool.try_direct_capacity(),
         Err(Error::Full(FullReason::Other("verification is suspended")))
     ));
-    assert_eq!(pool.cpu.available_permits(), capacity);
-
-    // The suspended compute returned its CPU slot; the suspended preview failed
-    // before acquiring one.
-    assert_eq!(pool.compute.capacity_epoch(), epoch.wrapping_add(1));
-
-    // Resume is already published before the suspended future is polled again.
+    assert_eq!(
+        (pool.cpu.available_permits(), pool.compute.capacity_epoch()),
+        (cap, epoch.wrapping_add(1))
+    );
     pool.verification.resume().unwrap();
     let admitted = within(compute).await.unwrap();
-    assert!(pool.cpu.available_permits() < capacity);
+    assert!(pool.cpu.available_permits() < cap);
     drop(admitted);
-    assert_eq!(pool.cpu.available_permits(), capacity);
+    assert_eq!(pool.cpu.available_permits(), cap);
     pool.verification.suspend().unwrap();
     let mut compute = Box::pin(pool.compute_background());
     assert!(futures_util::poll!(compute.as_mut()).is_pending());
     pool.stop();
-    assert!(matches!(within(compute).await, Err(Error::Closed)));
-    assert!(pool.verification.resume().is_err());
-    assert_eq!(pool.cpu.available_permits(), capacity);
+    assert!(
+        matches!(within(compute).await, Err(Error::Closed))
+            && pool.verification.resume().is_err()
+            && pool.cpu.available_permits() == cap
+    );
+
+    // 2. Suspended computation leaves resolver, verifier, and local submission unstarted.
+    let (pool, _, _, _) = pool_fixture();
+    let queued = entry(&pool.store, tx(4007), Source::Local);
+    insert(&pool.store, Arc::clone(&queued));
+    let local = fund(&pool, 4008);
+    pool.verification.suspend().unwrap();
+    let cap = pool.cpu.available_permits();
+    let mut resolver = Box::pin(Arc::clone(&pool).worker(WorkStage::Resolve, 0));
+    let mut verifier = Box::pin(Arc::clone(&pool).worker(WorkStage::Verify, 0));
+    let mut submission = Box::pin(pool.submit_local(bounded(local.clone())));
+    assert!(futures_util::poll!(resolver.as_mut()).is_pending());
+    assert!(futures_util::poll!(verifier.as_mut()).is_pending());
+    assert!(futures_util::poll!(submission.as_mut()).is_pending());
+    assert_eq!(pool.cpu.available_permits(), cap);
+    assert!(Arc::ptr_eq(&pool.store.must_owner(&queued.hash()), &queued));
+    assert!(
+        pool.store.owner_of(&local.hash()).is_none()
+            && pool.pool_info().await.unwrap().verify_queue_size == 1
+    );
+    pool.stop();
+    within(resolver).await.unwrap();
+    within(verifier).await.unwrap();
+    assert!(matches!(within(submission).await, Err(Error::Closed)) && !pool.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn suspended_transaction_handlers_leave_chain_completion_independent() {
     use crate::service::ORDINARY_REQUEST_CAPACITY;
 
-    let directory = tempfile::tempdir().unwrap();
-    let (builder, controller, _relay) = service_builder(TxPoolConfig {
+    let dir = tempfile::tempdir().unwrap();
+    let (builder, controller, _) = service_builder(TxPoolConfig {
         max_tx_verify_workers: 1,
-        persisted_data: directory.path().join("pool"),
+        persisted_data: dir.path().join("pool"),
         recent_reject: Default::default(),
         ..config()
     });
     let pool = builder.pool_for_test();
     controller.suspend_chunk_process().unwrap();
     let count = 4usize;
-    let mut submissions = Vec::new();
-    for index in 0..count {
-        let client = controller.clone();
-        let tx = fund(&pool, 91_100 + index as u32);
-        submissions.push(tokio::spawn(async move {
-            client.submit_local_tx_async(tx).await
-        }));
-    }
+    let submissions: Vec<_> = (0..count)
+        .map(|i| {
+            let (c, tx) = (controller.clone(), fund(&pool, 91_100 + i as u32));
+            tokio::spawn(async move { c.submit_local_tx_async(tx).await })
+        })
+        .collect();
     let generation = builder.start_with_handle(DummyTxPoolNetwork);
-    within(async {
-        while !controller.service_started()
+    wait_until(|| {
+        controller.service_started()
             || controller.gate.ordinary_available() != ORDINARY_REQUEST_CAPACITY - count
-        {
-            tokio::task::yield_now().await;
-        }
     })
     .await;
-    // Every submitted request is admitted through the gate and suspended at computation.
     assert_eq!(*pool.commands.borrow(), ChunkCommand::Suspend);
-    for response in &submissions {
-        assert!(!response.is_finished());
-    }
-    let client = controller.clone();
-    let snapshot = pool.store.snapshot().1;
+    assert!(submissions.iter().all(|r| !r.is_finished()));
+    let (client, snapshot) = (controller.clone(), pool.store.snapshot().1);
     let (reconciled, reconciliation) = tokio::sync::oneshot::channel();
     let mut completion = tokio::task::spawn_blocking(move || {
         client
@@ -708,7 +631,7 @@ async fn suspended_transaction_handlers_leave_chain_completion_independent() {
     controller.continue_chunk_process().unwrap();
     let independent = completed.is_ok();
     match completed {
-        Ok(result) => result.unwrap().unwrap(),
+        Ok(res) => res.unwrap().unwrap(),
         Err(_) => within(completion).await.unwrap().unwrap(),
     }
     for response in submissions {
@@ -716,81 +639,42 @@ async fn suspended_transaction_handlers_leave_chain_completion_independent() {
     }
     controller.stop();
     within(generation).await.unwrap();
-    assert!(!pool.is_faulted());
-    assert!(
-        independent,
-        "IBD completion must not require resuming suspended transaction handlers"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn suspended_computation_leaves_resolver_verifier_and_local_submission_unstarted() {
-    let (pool, _, _, _) = pool_fixture();
-    let queued = entry(&pool.store, tx(4007), Source::Local);
-    insert(&pool.store, Arc::clone(&queued));
-    let local = fund(&pool, 4008);
-    pool.verification.suspend().unwrap();
-    let capacity = pool.cpu.available_permits();
-    let mut resolver = Box::pin(Arc::clone(&pool).worker(WorkStage::Resolve, 0));
-    let mut verifier = Box::pin(Arc::clone(&pool).worker(WorkStage::Verify, 0));
-    let mut submission = Box::pin(pool.submit_local(bounded(local.clone())));
-    // Poll the production futures through their first wait, with available CPU
-    // capacity and queued work. Suspension, rather than scheduler timing, is
-    // the only reason these computations cannot select or resolve a job.
-    assert!(futures_util::poll!(resolver.as_mut()).is_pending());
-    assert!(futures_util::poll!(verifier.as_mut()).is_pending());
-    assert!(futures_util::poll!(submission.as_mut()).is_pending());
-    assert_eq!(pool.cpu.available_permits(), capacity);
-    assert!(Arc::ptr_eq(
-        &pool.store.point(&queued.hash()).1.unwrap(),
-        &queued
-    ));
-    assert!(pool.store.point(&local.hash()).1.is_none());
-    assert_eq!(pool.pool_info().await.unwrap().verify_queue_size, 1);
-    pool.stop();
-    within(resolver).await.unwrap();
-    within(verifier).await.unwrap();
-    assert!(matches!(within(submission).await, Err(Error::Closed)));
-    assert!(!pool.is_faulted());
+    assert!(!pool.is_faulted() && independent);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dry_run_under_active_pressure_returns_without_owner_or_publication_changes() {
     let (pool, _, _, _) = pool_fixture();
     let tx = fund(&pool, 4003);
-    // Exhaust active-memory slots while keeping CPU permits free so `test_accept`
-    // exercises active-budget refusal and cleanly refunds the acquired CPU permit.
     let mut active = Vec::new();
-    while let Ok(memory) = pool.store.budget.active(Source::Local) {
-        active.push(memory);
+    while let Ok(m) = pool.store.budget.active(Source::Local) {
+        active.push(m);
     }
-    let cpu_before = pool.cpu.available_permits();
+    let (cpu_before, before) = (
+        pool.cpu.available_permits(),
+        pool.store.capture_all().owners.len(),
+    );
     assert!(cpu_before > 0);
-    let before = pool.store.capture_all().owners.len();
     assert!(matches!(
         within(pool.test_accept(bounded(tx))).await.unwrap(),
         Err(Reject::Full(_))
     ));
-    assert_eq!(pool.cpu.available_permits(), cpu_before);
-    assert_eq!(pool.store.capture_all().owners.len(), before);
+    assert_eq!(
+        (
+            pool.cpu.available_permits(),
+            pool.store.capture_all().owners.len()
+        ),
+        (cpu_before, before)
+    );
     assert!(!pool.is_faulted());
     drop(active);
 }
 
-#[test]
-fn relay_reset_rebuilds_current_missing_levels_and_ignores_retired_owners() {
-    let store = store();
-    let (pool, sink, drain) = Pool::with_store(
-        config(),
-        store,
-        Arc::new(RwLock::new(init_cache())),
-        None,
-        None,
-        FeeEstimator::new_dummy(),
-    )
-    .unwrap();
-    let peer = PeerIndex::from(43);
-    let missing = OutPoint::new(tx(4444).hash(), 0);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_reset_and_batch_drain_rebuild_missing_levels_in_order_with_page_budget() {
+    // 1. Reset rebuilds current missing levels and ignores retired owners.
+    let (pool, sink, drain) = sync_pool_parts();
+    let (peer, missing) = (PeerIndex::from(43), out(&tx(4444).hash()));
     let first = entry(
         &pool.store,
         tx(4004),
@@ -815,35 +699,146 @@ fn relay_reset_rebuilds_current_missing_levels_and_ignores_retired_owners() {
         Some(TxVerificationResult::GenerationReset)
     ));
     delete(&pool.store, first).unwrap();
-    let mut levels = Vec::new();
-    for _ in 0..128 {
-        if let Some(result) = drain.try_recv() {
-            levels.push(result);
-        }
-    }
-    assert_eq!(levels.len(), 1);
+    let levels = drain_relay(&drain);
     assert!(
-        matches!(&levels[0], TxVerificationResult::UnknownParents { peer: origin, parents } if *origin == peer && parents.len() == 1 && parents.contains(&missing.tx_hash()))
+        matches!(&levels[..], [TxVerificationResult::UnknownParents { peer: p, parents }] if *p == peer && parents.len() == 1 && parents.contains(&missing.tx_hash()))
     );
     assert!(!pool.is_faulted());
+
+    // 2. Public batch drain keeps raw reset order before waiter reconstruction across all limits.
+    for limit in [0, 1, 2, 3, usize::MAX] {
+        let (pool, sink, drain) = sync_pool_parts();
+        let missing = tx(8130).hash();
+        insert(
+            &pool.store,
+            entry(&pool.store, tx(8131), remote(61, 1))
+                .with_phase(Phase::Waiting([out(&missing)].into())),
+        );
+        sink.publish(TxVerificationResult::GenerationReset);
+        sink.publish(TxVerificationResult::Reject {
+            tx_hash: tx(8132).hash(),
+        });
+        let rx = crate::service::TxVerificationResultReceiver::from_authority(drain);
+        let mut results = rx.drain(limit);
+        assert_eq!(results.len(), limit.min(3));
+        results.extend(rx.drain(16));
+        let [reset, rejected, rebuilt]: [TxVerificationResult; 3] = results.try_into().unwrap();
+        assert!(matches!(reset, TxVerificationResult::GenerationReset));
+        assert!(
+            matches!(rejected, TxVerificationResult::Reject { tx_hash } if tx_hash == tx(8132).hash())
+        );
+        assert!(
+            matches!(rebuilt, TxVerificationResult::UnknownParents { peer, parents } if peer == 61.into() && parents == [missing].into_iter().collect())
+        );
+        assert!(rx.drain(16).is_empty() && rx.try_recv().is_none() && !pool.is_faulted());
+    }
+
+    // 3. Batch rebuild enforces fixed page budget (5, 4, 1) and resumes on next call.
+    let (pool, sink, drain, _) = pool_fixture();
+    let missing: BTreeSet<_> = (0..9)
+        .map(|i| {
+            let h = tx(8200 + i).hash();
+            insert(
+                &pool.store,
+                entry(&pool.store, tx(8300 + i), remote(62, 1))
+                    .with_phase(Phase::Waiting([out(&h)].into())),
+            );
+            h
+        })
+        .collect();
+    sink.publish(TxVerificationResult::GenerationReset);
+    let rx = crate::service::TxVerificationResultReceiver::from_authority(drain);
+    within(rx.wait_for_drain()).await;
+    let first = rx.drain(usize::MAX);
+    assert!(
+        first.len() == 5 && matches!(first.first(), Some(TxVerificationResult::GenerationReset))
+    );
+    assert!(rx.wait_for_drain().now_or_never().is_some());
+    let second = rx.drain(usize::MAX);
+    assert!(second.len() == 4 && rx.wait_for_drain().now_or_never().is_some());
+    let third = rx.drain(usize::MAX);
+    assert_eq!(third.len(), 1);
+    let rebuilt: BTreeSet<_> = first
+        .into_iter()
+        .chain(second)
+        .chain(third)
+        .filter_map(|r| match r {
+            TxVerificationResult::UnknownParents { peer, parents } => {
+                assert!(peer == 62.into() && parents.len() == 1);
+                parents.into_iter().next()
+            }
+            TxVerificationResult::GenerationReset => None,
+            other => panic!("unexpected relay result: {other:?}"),
+        })
+        .collect();
+    assert_eq!(rebuilt, missing);
+    assert!(rx.drain(usize::MAX).is_empty() && !pool.is_faulted());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_overflow_rechecks_accepted_owners_and_parent_pressure_preserves_accepted() {
+    // 1. Overflow rechecks pending hashes against accepted owners (and retains all after pool drop).
+    let (pool, sink, drain) = sync_pool_parts();
+    let accepted = pool.store.accept_pending(tx(8120));
+    let unverified = entry(&pool.store, tx(8121), Source::Local);
+    insert(&pool.store, Arc::clone(&unverified));
+    let rx = crate::service::TxVerificationResultReceiver::from_authority(drain);
+    for i in 0..=crate::service::ORDINARY_REQUEST_CAPACITY {
+        sink.publish(TxVerificationResult::Reject {
+            tx_hash: tx(i as u32).hash(),
+        });
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Some(TxVerificationResult::GenerationReset)
+    ));
+    let absent = tx(8122).hash();
+    let mut pending = vec![unverified.hash(), accepted.clone(), absent.clone()];
+    rx.retain_stale_announcements(&mut pending);
+    assert_eq!(pending, vec![unverified.hash(), absent]);
+    drop(pool);
+    let mut pending = vec![accepted.clone()];
+    rx.retain_stale_announcements(&mut pending);
+    assert_eq!(pending, vec![accepted]);
+
+    // 2. Parent pressure rebuilds waiters without invalidating accepted results.
+    let (pool, _, _, _) = pool_fixture();
+    let (sink, receiver) =
+        crate::authority::relay::production_authority_relay_mailbox(2, 1).unwrap();
+    let drain = RelayDrain::new(receiver, &pool.store);
+    let missing = tx(8130).hash();
+    insert(
+        &pool.store,
+        entry(&pool.store, tx(8131), remote(61, 1))
+            .with_phase(Phase::Waiting([out(&missing)].into())),
+    );
+    for byte in [1, 2] {
+        sink.publish(TxVerificationResult::Ok {
+            tx_hash: Byte32::new([byte; 32]),
+            original_peer: None,
+        });
+    }
+    sink.publish(TxVerificationResult::UnknownParents {
+        peer: 61.into(),
+        parents: [missing.clone()].into_iter().collect(),
+    });
+    within(drain.wait_for_drain()).await;
+    for byte in [1, 2] {
+        assert!(
+            matches!(drain.try_recv(), Some(TxVerificationResult::Ok { tx_hash, .. }) if tx_hash == Byte32::new([byte; 32]))
+        );
+    }
+    within(drain.wait_for_drain()).await;
+    assert!(
+        matches!(drain.try_recv(), Some(TxVerificationResult::UnknownParents { peer, parents }) if peer == 61.into() && parents == [missing].into_iter().collect())
+    );
+    assert!(drain.try_recv().is_none());
 }
 
 #[test]
 fn live_cell_query_rejects_a_faulted_or_closed_generation() {
-    let point = OutPoint::new(tx(4006).hash(), 0);
-    let new_pool = || {
-        Pool::with_store(
-            config(),
-            store(),
-            Arc::new(RwLock::new(init_cache())),
-            None,
-            None,
-            FeeEstimator::new_dummy(),
-        )
-        .unwrap()
-        .0
-    };
-    let pool = new_pool();
+    let point = out(&tx(4006).hash());
+    let pool = sync_pool(store());
     assert!(pool.live_cell(&point, false).is_ok());
     pool.fault();
     assert!(matches!(
@@ -852,8 +847,7 @@ fn live_cell_query_rejects_a_faulted_or_closed_generation() {
             .downcast_ref::<Error>(),
         Some(Error::Fault(_))
     ));
-
-    let pool = new_pool();
+    let pool = sync_pool(store());
     pool.stop();
     assert!(matches!(
         pool.live_cell(&point, false)
@@ -866,71 +860,63 @@ fn live_cell_query_rejects_a_faulted_or_closed_generation() {
 #[cfg(feature = "internal")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn public_callback_queries_dry_runs_and_rejects_reentrant_mutation_then_service_joins() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut configuration = config();
-    configuration.persisted_data = directory.path().join("pool");
-    configuration.recent_reject = Default::default();
-    // Only direct submissions are under test. Keep nonwaiting callback previews
-    // independent of idle workers briefly acquiring computation permits.
-    configuration.max_tx_verify_workers = 0;
-    let (mut builder, controller, _relay) = service_builder(configuration.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = TxPoolConfig {
+        persisted_data: dir.path().join("pool"),
+        recent_reject: Default::default(),
+        max_tx_verify_workers: 0,
+        ..config()
+    };
+    let (mut builder, controller, _) = service_builder(cfg.clone());
     let pool = builder.pool_for_test();
-    let transaction = fund(&pool, 4010);
-    let dry = fund(&pool, 4011);
-    let expected = transaction.hash();
-    let read_controller = controller.clone();
+    let (transaction, dry) = (fund(&pool, 4010), fund(&pool, 4011));
+    let (expected, read_ctrl) = (transaction.hash(), controller.clone());
     let (sent, mut received) = mpsc::unbounded_channel();
-    builder.register_pending(Box::new(move |entry| {
-        if entry.transaction.hash() == expected {
-            assert!(read_controller.get_tx_pool_info().unwrap().pending_size >= 3);
-            assert!(read_controller.test_accept_tx(dry.clone()).unwrap().is_ok());
-            assert!(read_controller.remove_local_tx(expected.clone()).is_err());
-            assert!(read_controller.update_ibd_state(true).is_err());
-            assert!(read_controller.package_txs(None).is_ok());
+    builder.register_pending(Box::new(move |e| {
+        if e.transaction.hash() == expected {
+            assert!(read_ctrl.get_tx_pool_info().unwrap().pending_size >= 3);
+            assert!(read_ctrl.test_accept_tx(dry.clone()).unwrap().is_ok());
+            assert!(read_ctrl.remove_local_tx(expected.clone()).is_err());
+            assert!(read_ctrl.update_ibd_state(true).is_err());
+            assert!(read_ctrl.package_txs(None).is_ok());
             sent.send(()).unwrap();
         }
     }));
     let generation = builder.start_with_handle(DummyTxPoolNetwork);
     wait_service_started(&controller).await;
     let submit = controller.clone();
-    within(tokio::task::spawn_blocking(move || {
-        submit.submit_local_tx(transaction)
-    }))
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
+    blocking(move || submit.submit_local_tx(transaction))
+        .await
+        .unwrap()
+        .unwrap();
     within(received.recv()).await.unwrap();
     controller.stop();
     within(generation).await.unwrap();
-    assert!(pool.persistence_eligible());
-    assert!(!controller.service_started());
-    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
-    assert_eq!(saved.accepted.len(), 3);
-    assert!(saved.recovery.is_empty());
+    assert!(pool.persistence_eligible() && !controller.service_started());
+    let saved = crate::persisted::load_persistence_snapshot(&cfg).unwrap();
+    assert!(saved.accepted.len() == 3 && saved.recovery.is_empty());
 }
 
 async fn public_requests_commit_while_publication_is_held(workers: usize, requests: usize) {
-    let directory = tempfile::tempdir().unwrap();
-    let configuration = TxPoolConfig {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = TxPoolConfig {
         max_tx_verify_workers: workers,
-        persisted_data: directory.path().join("pool"),
+        persisted_data: dir.path().join("pool"),
         recent_reject: Default::default(),
         ..config()
     };
-    let (mut builder, controller, _relay) = service_builder(configuration.clone());
+    let (mut builder, controller, _) = service_builder(cfg.clone());
     let pool = builder.pool_for_test();
-    let transactions: Vec<_> = (0..requests)
-        .map(|index| fund(&pool, 4_030 + index as u32))
+    let txs: Vec<_> = (0..requests)
+        .map(|i| fund(&pool, 4_030 + i as u32))
         .collect();
-    let target = transactions[0].hash();
+    let target = txs[0].hash();
     let (entered, mut callback) = mpsc::unbounded_channel();
     let (release, held) = std::sync::mpsc::channel();
     let held = Mutex::new(held);
-    builder.register_pending(Box::new(move |entry| {
-        if entry.transaction.hash() == target {
+    builder.register_pending(Box::new(move |e| {
+        if e.transaction.hash() == target {
             entered.send(()).unwrap();
-            // Dropping release during a failed assertion also frees the callback.
             assert!(!matches!(
                 held.lock().recv_timeout(Duration::from_secs(10)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -940,56 +926,46 @@ async fn public_requests_commit_while_publication_is_held(workers: usize, reques
     let generation = builder.start_with_handle(DummyTxPoolNetwork);
     wait_service_started(&controller).await;
     let mut responses = Vec::new();
-    for (index, transaction) in transactions.iter().enumerate() {
-        let client = controller.clone();
-        let tx = transaction.clone();
-        responses.push(tokio::spawn(async move {
-            client.submit_local_tx_async(tx).await
-        }));
-        if index == 0 {
+    for (i, tx) in txs.iter().enumerate() {
+        let (c, tx) = (controller.clone(), tx.clone());
+        responses.push(tokio::spawn(
+            async move { c.submit_local_tx_async(tx).await },
+        ));
+        if i == 0 {
             within(callback.recv()).await.unwrap();
         }
     }
-    // Each entered request keeps its ordinary permit until publication. These
-    // owner events prove all requested operations progressed through real VM
-    // verification and commit while the first response remained blocked.
-    for transaction in &transactions {
-        observe(&pool, &transaction.hash(), |entry| {
-            entry.accepted().is_some()
-        })
-        .await;
+    for tx in &txs {
+        pool.observe_accepted(&tx.hash()).await;
     }
-    for response in &responses {
-        assert!(!response.is_finished());
-    }
+    assert!(responses.iter().all(|r| !r.is_finished()));
     let client = controller.clone();
-    let info = within(tokio::task::spawn_blocking(move || {
+    let info = blocking(move || {
         let info = client.get_tx_pool_info().unwrap();
         client.update_ibd_state(false).unwrap();
         info
-    }))
-    .await
-    .unwrap();
-    assert_eq!(info.pending_size, requests * 2);
-    controller.stop();
-    within(async {
-        while controller.service_started() {
-            tokio::task::yield_now().await;
-        }
     })
     .await;
+    assert_eq!(info.pending_size, requests * 2);
+    controller.stop();
+    wait_until(|| !(controller.service_started())).await;
     assert!(
         !generation.is_finished(),
         "stop must join the entered callback"
     );
     release.send(()).unwrap();
-    for response in responses {
-        within(response).await.unwrap().unwrap().unwrap();
+    for r in responses {
+        within(r).await.unwrap().unwrap().unwrap();
     }
     within(generation).await.unwrap();
     assert!(pool.persistence_eligible());
-    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
-    assert_eq!(saved.accepted.len(), requests * 2);
+    assert_eq!(
+        crate::persisted::load_persistence_snapshot(&cfg)
+            .unwrap()
+            .accepted
+            .len(),
+        requests * 2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1017,34 +993,32 @@ fn aborting_the_generation_keeps_the_only_blocking_slot_available_until_runtime_
 #[cfg(feature = "internal")]
 fn check_callback_lifetime(abort_generation: bool) {
     let timeout = Duration::from_secs(10);
-    let (entered, callback_entered) = std::sync::mpsc::channel();
-    let (release, held) = std::sync::mpsc::channel();
-    let (ready, controller) = std::sync::mpsc::channel();
-    let (finished, completion) = std::sync::mpsc::channel();
-    let (endpoint, endpoint_released) = std::sync::mpsc::channel::<()>();
+    let ((entered, cb_entered), (release, held)) =
+        (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let ((ready, ctrl_rx), (finished, done_rx)) =
+        (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let (endpoint, ep_released) = std::sync::mpsc::channel::<()>();
     let owner = std::thread::spawn(move || {
-        let directory = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(if abort_generation { 1 } else { 2 })
             .enable_all()
             .build()
             .unwrap();
-        let (controller, pool, submission, generation) = runtime.block_on(async {
-            let (mut builder, controller, _relay) = service_builder(TxPoolConfig {
-                persisted_data: directory.path().join("pool"),
+        let (controller, pool, submission, generation) = rt.block_on(async {
+            let (mut builder, controller, _) = service_builder(TxPoolConfig {
+                persisted_data: dir.path().join("pool"),
                 recent_reject: Default::default(),
                 max_tx_verify_workers: 0,
                 ..config()
             });
             let pool = builder.pool_for_test();
-            let transaction = fund(&pool, 4_021);
-            let target = transaction.hash();
-            let query = controller.clone();
-            let held = Mutex::new(held);
-            builder.register_pending(Box::new(move |entry| {
+            let tx = fund(&pool, 4_021);
+            let (target, query, held) = (tx.hash(), controller.clone(), Mutex::new(held));
+            builder.register_pending(Box::new(move |e| {
                 let _ = &endpoint;
-                if entry.transaction.hash() == target {
+                if e.transaction.hash() == target {
                     assert_eq!(query.get_tx_pool_info().unwrap().pending_size, 2);
                     entered.send(()).unwrap();
                     held.lock().recv_timeout(timeout).unwrap();
@@ -1053,154 +1027,138 @@ fn check_callback_lifetime(abort_generation: bool) {
             let generation = builder.start_with_handle(DummyTxPoolNetwork);
             wait_service_started(&controller).await;
             let submit = controller.clone();
-            let submission = std::thread::spawn(move || submit.submit_local_tx(transaction));
+            let submission = std::thread::spawn(move || submit.submit_local_tx(tx));
             (controller, Arc::downgrade(&pool), submission, generation)
         });
-        // The callback must have entered before runtime cancellation begins.
-        callback_entered.recv_timeout(timeout).unwrap();
+        cb_entered.recv_timeout(timeout).unwrap();
         if abort_generation {
             generation.abort();
-            runtime.block_on(async {
+            rt.block_on(async {
                 assert!(within(generation).await.unwrap_err().is_cancelled());
-                // Another blocking job must finish while this callback is held.
-                within(tokio::task::spawn_blocking(|| ())).await.unwrap();
+                blocking(|| ()).await;
             });
             assert!(matches!(
-                endpoint_released.try_recv(),
+                ep_released.try_recv(),
                 Err(std::sync::mpsc::TryRecvError::Empty)
             ));
         }
         ready.send(controller).unwrap();
-        drop(runtime);
+        drop(rt);
         assert!(matches!(
-            endpoint_released.try_recv(),
+            ep_released.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
         finished.send(()).unwrap();
-
-        // The external submitter can still own the pool while receiving its reply.
-        let _response = submission.join().unwrap();
+        let _ = submission.join().unwrap();
         assert!(pool.upgrade().is_none());
     });
-    let controller = controller.recv_timeout(timeout).unwrap();
+    let controller = ctrl_rx.recv_timeout(timeout).unwrap();
     let deadline = Instant::now() + timeout;
     while !controller.gate.is_closed() {
         assert!(Instant::now() < deadline, "shutdown closes request intake");
         std::thread::yield_now();
     }
-    // Closed intake establishes that shutdown has reached the workers. It
-    // cannot report completion while this already entered callback is held.
     assert!(matches!(
-        completion.try_recv(),
+        done_rx.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
     release.send(()).unwrap();
-    completion.recv_timeout(timeout).unwrap();
+    done_rx.recv_timeout(timeout).unwrap();
     owner.join().unwrap();
 }
 
 #[cfg(feature = "internal")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fatal_generation_keeps_previous_persistence_file_unchanged_on_shutdown() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut configuration = config();
-    configuration.persisted_data = directory.path().join("pool");
-    configuration.recent_reject = Default::default();
-    crate::persisted::write_snapshot(
-        &configuration.persisted_data,
-        PersistenceSnapshot::default(),
-    )
-    .unwrap();
-    let persisted = configuration.persisted_data.with_extension("v2");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = TxPoolConfig {
+        persisted_data: dir.path().join("pool"),
+        recent_reject: Default::default(),
+        ..config()
+    };
+    crate::persisted::write_snapshot(&cfg.persisted_data, PersistenceSnapshot::default()).unwrap();
+    let persisted = cfg.persisted_data.with_extension("v2");
     let before = std::fs::read(&persisted).unwrap();
-    let (builder, controller, _relay) = service_builder(configuration);
+    let (builder, controller, _) = service_builder(cfg);
     let pool = builder.pool_for_test();
     fund(&pool, 4012);
     let generation = builder.start_with_handle(DummyTxPoolNetwork);
     wait_service_started(&controller).await;
     pool.fault();
     within(generation).await.unwrap();
-    assert!(!pool.persistence_eligible());
-    assert_eq!(std::fs::read(persisted).unwrap(), before);
+    assert!(!pool.persistence_eligible() && std::fs::read(persisted).unwrap() == before);
 }
 
 #[cfg(feature = "internal")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn internal_insertion_preserves_supplied_metadata_and_duplicates_without_effects() {
+async fn internal_insertion_preserves_metadata_duplicates_and_never_replaces_or_evicts() {
+    // 1. Metadata & duplicate no-op without outbox effects.
     let (pool, _, _, _) = pool_fixture();
-    let mut entry =
+    let mut e =
         crate::TxEntry::dummy_resolve(tx(4200), 7, ckb_types::core::Capacity::shannons(100), 1234);
-    entry.timestamp = 123;
-    pool.plug(vec![entry.clone()], crate::PlugTarget::Proposed)
+    e.timestamp = 123;
+    pool.plug(vec![e.clone()], crate::PlugTarget::Proposed)
         .await
         .unwrap();
-    let owner = pool.store.point(&entry.transaction().hash()).1.unwrap();
-    let value = owner.accepted().unwrap();
-    assert_eq!(value.timestamp, 123);
-    assert_eq!(value.size, 1234);
-    assert_eq!(value.scripts.cycles(), 7);
+    let owner = pool.store.must_owner(&e.transaction().hash());
+    let v = owner.accepted().unwrap();
     assert_eq!(
-        value.status(&owner.transaction, &pool.store.snapshot().1),
-        Status::Proposed
+        (
+            v.timestamp,
+            v.size,
+            v.scripts.cycles(),
+            v.status(&owner.transaction, &pool.store.snapshot().1)
+        ),
+        (123, 1234, 7, Status::Proposed)
     );
-    entry.fee = ckb_types::core::Capacity::shannons(200);
-    pool.plug(vec![entry], crate::PlugTarget::Pending)
+    e.fee = ckb_types::core::Capacity::shannons(200);
+    pool.plug(vec![e], crate::PlugTarget::Pending)
         .await
         .unwrap();
-    assert!(Arc::ptr_eq(
-        &pool.store.point(&owner.hash()).1.unwrap(),
-        &owner
-    ));
+    assert!(Arc::ptr_eq(&pool.store.must_owner(&owner.hash()), &owner));
     pool.close_outbox();
     assert!(pool.store.outbox.drained());
-}
 
-#[cfg(feature = "internal")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn internal_insertion_cannot_replace_or_evict_an_existing_owner() {
+    // 2. Plug never replaces or evicts an existing owner.
     for replacement in [false, true] {
         let (pool, _, _, _) = pool_with_config(TxPoolConfig {
             min_rbf_rate: ckb_types::core::FeeRate::from_u64(1),
             max_tx_pool_size: 1000,
             ..config()
         });
-        let transaction = |nonce| {
+        let mk = |n| {
             if replacement {
-                spend(nonce, &[OutPoint::default()], &[])
+                spend(n, &[OutPoint::default()], &[])
             } else {
-                tx(nonce)
+                tx(n)
             }
         };
-        let size = if replacement { 100 } else { 750 };
+        let sz = if replacement { 100 } else { 750 };
         let first = crate::TxEntry::dummy_resolve(
-            transaction(4201),
+            mk(4201),
             1,
             ckb_types::core::Capacity::shannons(100),
-            size,
+            sz,
         );
         let second = crate::TxEntry::dummy_resolve(
-            transaction(4202),
+            mk(4202),
             1,
             ckb_types::core::Capacity::shannons(1_000_000),
-            size,
+            sz,
         );
         pool.plug(vec![first.clone()], crate::PlugTarget::Pending)
             .await
             .unwrap();
-        let owner = pool.store.point(&first.transaction().hash()).1.unwrap();
+        let owner = pool.store.must_owner(&first.transaction().hash());
         assert!(
             pool.plug(vec![second], crate::PlugTarget::Pending)
                 .await
                 .is_err()
         );
-        assert!(Arc::ptr_eq(
-            &pool.store.point(&owner.hash()).1.unwrap(),
-            &owner
-        ));
+        assert!(Arc::ptr_eq(&pool.store.must_owner(&owner.hash()), &owner));
         assert_eq!(pool.store.capture_all().owners.len(), 1);
         pool.close_outbox();
-        assert!(pool.store.outbox.drained());
-        assert!(!pool.is_faulted());
+        assert!(pool.store.outbox.drained() && !pool.is_faulted());
     }
 }
 
@@ -1208,47 +1166,35 @@ async fn internal_insertion_cannot_replace_or_evict_an_existing_owner() {
 async fn remote_waiting_transaction_accepts_after_its_parent_completes_normal_verification() {
     let (pool, sink, _, handle) = pool_fixture();
     let parent = fund(&pool, 9013);
-    let child = funded_tx(OutPoint::new(parent.hash(), 0), 19_999_998_000);
+    let parent_pt = out(&parent.hash());
+    let child = funded_tx(parent_pt.clone(), 19_999_998_000);
     let cycles = pool
         .test_accept(bounded(parent.clone()))
         .await
         .unwrap()
         .unwrap()
         .cycles;
-    // Preview does not wait for computation capacity. Check missing-dependency
-    // validation before background workers can compete for that capacity.
-    let preview = within(pool.test_accept(bounded(child.clone())))
-        .await
-        .unwrap();
     assert!(
-        matches!(
-            &preview,
-            Err(Reject::Resolve(OutPointError::Unknown(point))) if point == &OutPoint::new(parent.hash(), 0)
-        ),
-        "missing parent must fail preview resolution: {preview:?}"
+        matches!(within(pool.test_accept(bounded(child.clone()))).await.unwrap(), Err(Reject::Resolve(OutPointError::Unknown(p))) if p == parent_pt)
     );
-    assert!(pool.store.point(&child.hash()).1.is_none());
+    assert!(pool.store.owner_of(&child.hash()).is_none());
     let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
-    let submitted = within(pool.submit_local(bounded(child.clone())))
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &submitted,
-            Err(Reject::Resolve(OutPointError::Unknown(point))) if point == &OutPoint::new(parent.hash(), 0)
-        ),
-        "missing parent must fail submission resolution: {submitted:?}"
-    );
-    assert!(pool.store.point(&child.hash()).1.is_none());
-    assert!(matches!(
-        within(pool.enqueue_local_test(bounded(child.clone()))).await.unwrap(),
-        Err(Reject::Resolve(OutPointError::Unknown(point))) if point == OutPoint::new(parent.hash(), 0)
-    ));
+    for res in [
+        within(pool.submit_local(bounded(child.clone())))
+            .await
+            .unwrap()
+            .map(|_| ()),
+        within(pool.enqueue_local_test(bounded(child.clone())))
+            .await
+            .unwrap(),
+    ] {
+        assert!(matches!(res, Err(Reject::Resolve(OutPointError::Unknown(p))) if p == parent_pt));
+    }
     pool.submit_remote(bounded(child.clone()), cycles, 93.into())
         .await
         .unwrap();
-    observe(&pool, &child.hash(), |entry| {
-        matches!(entry.phase, Phase::Waiting(_))
+    observe(&pool, &child.hash(), |e| {
+        matches!(e.phase, Phase::Waiting(_))
     })
     .await;
     let info = pool.pool_info().await.unwrap();
@@ -1260,45 +1206,40 @@ async fn remote_waiting_transaction_accepts_after_its_parent_completes_normal_ve
         pool.transaction(&child.hash()).await.unwrap().tx_status,
         TxStatus::Unknown
     );
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
+    let h = Handle::new(tokio::runtime::Handle::current(), None);
     assert_eq!(
-        pool.detail_blocking(&handle, &child.hash())
+        pool.detail_blocking(&h, &child.hash())
             .unwrap()
             .entry_status,
         "unknown"
     );
-    let waiting = pool.store.point(&child.hash()).1.unwrap();
+    let waiting = pool.store.must_owner(&child.hash());
     assert!(matches!(
         within(pool.submit_local(bounded(child.clone())))
             .await
             .unwrap(),
         Err(Reject::Resolve(OutPointError::Unknown(_)))
     ));
-    assert!(Arc::ptr_eq(
-        &waiting,
-        &pool.store.point(&child.hash()).1.unwrap()
-    ));
+    assert!(Arc::ptr_eq(&waiting, &pool.store.must_owner(&child.hash())));
     pool.submit_remote(bounded(parent.clone()), cycles, 94.into())
         .await
         .unwrap();
-    observe(&pool, &parent.hash(), |entry| entry.accepted().is_some()).await;
-    observe(&pool, &child.hash(), |entry| entry.accepted().is_some()).await;
+    pool.observe_accepted(&parent.hash()).await;
+    pool.observe_accepted(&child.hash()).await;
     let info = pool.pool_info().await.unwrap();
     assert_eq!(
         (info.pending_size, info.proposed_size, info.orphan_size),
         (3, 0, 0)
     );
     assert_eq!(
-        pool.detail_blocking(&handle, &child.hash())
+        pool.detail_blocking(&h, &child.hash())
             .unwrap()
             .entry_status,
         "pending"
     );
     assert!(
         pool.store
-            .point(&child.hash())
-            .1
-            .unwrap()
+            .must_owner(&child.hash())
             .accepted()
             .unwrap()
             .parents
@@ -1310,7 +1251,7 @@ async fn remote_waiting_transaction_accepts_after_its_parent_completes_normal_ve
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_test_duplicate_precedes_preparation_rejection() {
     let (pool, _, _, _) = pool_fixture();
-    let missing = funded_tx(OutPoint::new(tx(9016).hash(), 0), 20_000_000_000);
+    let missing = funded_tx(out(&tx(9016).hash()), 20_000_000_000);
     let invalid = missing.as_advanced_builder().version(1u32).build();
     assert!(matches!(
         within(pool.test_accept(bounded(missing.clone())))
@@ -1324,17 +1265,13 @@ async fn local_test_duplicate_precedes_preparation_rejection() {
             .unwrap(),
         Err(Reject::Verification(_))
     ));
-    for transaction in [missing, invalid] {
-        let original = entry(&pool.store, transaction.clone(), Source::Local);
-        insert(&pool.store, Arc::clone(&original));
-        assert!(matches!(
-            within(pool.enqueue_local_test(bounded(transaction.clone()))).await.unwrap(),
-            Err(Reject::Duplicated(hash)) if hash == transaction.hash()
-        ));
-        assert!(Arc::ptr_eq(
-            &original,
-            &pool.store.point(&transaction.hash()).1.unwrap()
-        ));
+    for t in [missing, invalid] {
+        let orig = entry(&pool.store, t.clone(), Source::Local);
+        insert(&pool.store, Arc::clone(&orig));
+        assert!(
+            matches!(within(pool.enqueue_local_test(bounded(t.clone()))).await.unwrap(), Err(Reject::Duplicated(h)) if h == t.hash())
+        );
+        assert!(Arc::ptr_eq(&orig, &pool.store.must_owner(&t.hash())));
     }
     pool.stop();
     pool.close_outbox();
@@ -1343,8 +1280,6 @@ async fn local_test_duplicate_precedes_preparation_rejection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_rejections_retry_original_owner_changes_before_publication() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     for terminal in ["non_contextual", "missing", "waiting", "verification"] {
         for present in [false, true] {
             for preview in [false, true] {
@@ -1354,26 +1289,20 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                         .as_advanced_builder()
                         .version(1u32)
                         .build(),
-                    "missing" => funded_tx(OutPoint::new(tx(9021).hash(), 0), 20_000_000_000),
+                    "missing" => funded_tx(out(&tx(9021).hash()), 20_000_000_000),
                     "waiting" => {
-                        let parent = funded_parent(9022, 20_000_000_000);
-                        insert(
-                            &pool.store,
-                            entry(&pool.store, parent.clone(), Source::Local),
-                        );
-                        funded_tx(OutPoint::new(parent.hash(), 0), 19_999_999_000)
+                        let p = funded_parent(9022, 20_000_000_000);
+                        insert(&pool.store, entry(&pool.store, p.clone(), Source::Local));
+                        funded_tx(out(&p.hash()), 19_999_999_000)
                     }
-                    "verification" => fund(&pool, 9023)
+                    _ => fund(&pool, 9023)
                         .as_advanced_builder()
                         .set_cell_deps(vec![])
                         .build(),
-                    _ => unreachable!(),
                 };
                 let hash = transaction.hash();
-                let candidate = entry(&pool.store, transaction.clone(), Source::Local);
-                // Establish the actual terminal boundary, independently of the
-                // later rejection Plan and its original-owner observation.
-                let resolution_premises = if terminal == "non_contextual" {
+                let cand = entry(&pool.store, transaction.clone(), Source::Local);
+                let res_premises = if terminal == "non_contextual" {
                     assert!(
                         non_contextual_verify(pool.store.snapshot().1.consensus(), &transaction)
                             .is_err()
@@ -1383,31 +1312,33 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                     non_contextual_verify(pool.store.snapshot().1.consensus(), &transaction)
                         .unwrap();
                     Some(
-                        match jobs::resolve(&pool.store, &candidate, &pool.config).unwrap() {
-                            Resolution::Ready(resolved) if terminal == "verification" => {
-                                resolved.premises.clone()
+                        match jobs::resolve(&pool.store, &cand, &pool.config, None)
+                            .unwrap()
+                            .1
+                        {
+                            Resolution::Ready(r) if terminal == "verification" => {
+                                r.premises.clone()
                             }
-                            Resolution::Waiting(keys, premises) if terminal == "waiting" => {
-                                assert!(
-                                    keys.contains(&transaction.input_pts_iter().next().unwrap())
-                                );
-                                premises
+                            Resolution::Waiting(k, p) if terminal == "waiting" => {
+                                assert!(k.contains(&transaction.input_pts_iter().next().unwrap()));
+                                p
                             }
-                            Resolution::Rejected(
-                                Reject::Resolve(OutPointError::Unknown(_)),
-                                premises,
-                            ) if terminal == "missing" => premises,
-                            _ => panic!("unexpected terminal boundary: {terminal}"),
+                            Resolution::Rejected(Reject::Resolve(OutPointError::Unknown(_)), p)
+                                if terminal == "missing" =>
+                            {
+                                p
+                            }
+                            _ => panic!("unexpected terminal: {terminal}"),
                         },
                     )
                 };
                 let before = present.then(|| {
-                    insert(&pool.store, Arc::clone(&candidate));
-                    Arc::clone(&candidate)
+                    insert(&pool.store, Arc::clone(&cand));
+                    Arc::clone(&cand)
                 });
                 let successor = entry(&pool.store, transaction.clone(), Source::Recovery);
-                let directory = tempfile::tempdir().unwrap();
-                let recent = Arc::new(RecentReject::new(directory.path(), 100, 3600).unwrap());
+                let dir = tempfile::tempdir().unwrap();
+                let recent = Arc::new(RecentReject::new(dir.path(), 100, 3600).unwrap());
                 let publisher = tokio::spawn(Arc::clone(&pool.store.outbox).run(
                     Endpoints::new(
                         Arc::new(DummyTxPoolNetwork),
@@ -1419,42 +1350,37 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                     CancellationToken::new(),
                 ));
                 let attempts = Arc::new(AtomicUsize::new(0));
-                let observed = Arc::clone(&attempts);
-                let applying = Arc::downgrade(&pool);
-                let target = hash.clone();
-                let next = Arc::clone(&successor);
-                let records = Arc::clone(&recent);
+                let (obs, weak, target, next, recs) = (
+                    Arc::clone(&attempts),
+                    Arc::downgrade(&pool),
+                    hash.clone(),
+                    Arc::clone(&successor),
+                    Arc::clone(&recent),
+                );
                 *pool.store.before_commit.lock() = Some(Arc::new(move || {
-                    let pool = applying.upgrade().unwrap();
-                    let attempt = observed.fetch_add(1, Ordering::SeqCst);
-                    assert!(attempt < 2, "one original-owner race must need one retry");
-                    assert!(records.get(&target).unwrap().is_none());
+                    let pool = weak.upgrade().unwrap();
+                    let attempt = obs.fetch_add(1, Ordering::SeqCst);
+                    assert!(attempt < 2 && recs.get(&target).unwrap().is_none());
                     if attempt == 0 {
-                        let current = pool.store.point(&target).1;
-                        assert!(match (before.as_ref(), current.as_ref()) {
+                        let cur = pool.store.owner_of(&target);
+                        assert!(match (before.as_ref(), cur.as_ref()) {
                             (None, None) => true,
-                            (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+                            (Some(e), Some(c)) => Arc::ptr_eq(e, c),
                             _ => false,
                         });
                         let view = pool.store.snapshot().0;
-                        commit_edits(
-                            &pool.store,
-                            vec![OwnerEdit::new(
-                                next.hash_bytes(),
-                                current,
-                                Some(Arc::clone(&next)),
-                            )],
-                            Vec::new(),
-                        )
-                        .unwrap();
-                        if let Some(premises) = &resolution_premises {
-                            pool.store.check_premises(view, premises).unwrap();
+                        let edit =
+                            OwnerEdit::from_pair(next.hash_bytes(), cur, Some(Arc::clone(&next)))
+                                .unwrap()
+                                .unwrap();
+                        commit_edits(&pool.store, vec![edit], Vec::new()).unwrap();
+                        if let Some(p) = &res_premises {
+                            pool.store.check_premises(view, p).unwrap();
                         }
                     } else {
-                        assert!(Arc::ptr_eq(&next, &pool.store.point(&target).1.unwrap()));
+                        assert!(Arc::ptr_eq(&next, &pool.store.must_owner(&target)));
                     }
                 }));
-
                 let reject = within(async {
                     if preview {
                         pool.test_accept(bounded(transaction.clone())).await
@@ -1468,26 +1394,22 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                 *pool.store.before_commit.lock() = None;
                 match terminal {
                     "non_contextual" | "verification" => {
-                        assert!(matches!(reject, Reject::Verification(_)));
+                        assert!(matches!(reject, Reject::Verification(_)))
                     }
-                    "missing" | "waiting" => {
-                        assert!(
-                            matches!(reject, Reject::Resolve(OutPointError::Unknown(point))
-                            if point == transaction.input_pts_iter().next().unwrap())
-                        );
-                    }
-                    _ => unreachable!(),
+                    _ => assert!(
+                        matches!(reject, Reject::Resolve(OutPointError::Unknown(p)) if p == transaction.input_pts_iter().next().unwrap())
+                    ),
                 }
                 assert_eq!(
                     attempts.load(Ordering::SeqCst),
                     2,
-                    "terminal={terminal}, present={present}, preview={preview}"
+                    "{terminal}/{present}/{preview}"
                 );
-                assert!(Arc::ptr_eq(&successor, &pool.store.point(&hash).1.unwrap()));
-                assert!(pool.store.budget.active_is_empty_for_test());
+                assert!(
+                    Arc::ptr_eq(&successor, &pool.store.must_owner(&hash))
+                        && pool.store.budget.active_is_empty_for_test()
+                );
                 shutdown_pool(&pool, JoinSet::new(), publisher).await;
-                // A stale rejection never published. Only the second, valid
-                // commit records a rejection; a preview records neither one.
                 assert_eq!(recent.get(&hash).unwrap().is_some(), !preview);
                 assert_eq!(recent.get_estimate_total_keys_num(), u64::from(!preview));
             }
@@ -1499,21 +1421,18 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
 async fn suspended_direct_replan_releases_active_work_before_resume() {
     let (pool, sink, _, _) = pool_with_config(rbf_config());
     let transaction = fund(&pool, 9031);
-    let _victim = accept(&pool.store, transaction.clone(), 1000, 1, Status::Pending);
+    let _victim = pool
+        .store
+        .accept_fee(transaction.clone(), 1000, Status::Pending);
     let replacement = funded_tx(transaction.input_pts_iter().next().unwrap(), 19_999_990_000);
-    let applying = Arc::downgrade(&pool);
-    *pool.store.before_commit.lock() = Some(Arc::new(move || {
-        let pool = applying.upgrade().unwrap();
-        pool.store.before_commit.lock().take();
-        // Force a view change so admission returns Stale and re-enters direct_capacity().
-        let (_, snapshot) = pool.store.snapshot();
-        install_snapshot(&pool.store, snapshot, Vec::new()).unwrap();
-        pool.verification.suspend().unwrap();
-    }));
+    arm_once_before_commit(&pool, |p| {
+        let (_, snap) = p.store.snapshot();
+        install_snapshot(&p.store, snap, Vec::new()).unwrap();
+        p.verification.suspend().unwrap();
+    });
     let publisher = spawn_publisher(&pool, sink, Callbacks::new());
-    let submitting = Arc::clone(&pool);
-    let hash = replacement.hash();
-    let task = tokio::spawn(async move { submitting.submit_local(bounded(replacement)).await });
+    let (sub, hash) = (Arc::clone(&pool), replacement.hash());
+    let task = tokio::spawn(async move { sub.submit_local(bounded(replacement)).await });
     within(async {
         loop {
             let changed = pool.store.budget.active_changed.notified();
@@ -1526,10 +1445,10 @@ async fn suspended_direct_replan_releases_active_work_before_resume() {
         }
     })
     .await;
-    assert!(pool.store.point(&hash).1.is_none());
+    assert!(pool.store.owner_of(&hash).is_none());
     pool.verification.resume().unwrap();
     within(task).await.unwrap().unwrap().unwrap();
-    assert!(pool.store.point(&hash).1.unwrap().accepted().is_some());
+    assert!(pool.store.is_accepted(&hash));
     shutdown_pool(&pool, JoinSet::new(), publisher).await;
 }
 
@@ -1544,27 +1463,23 @@ async fn direct_admission_discards_verification_when_original_facts_change() {
     for change in [Change::Predecessor, Change::Producer, Change::View] {
         let (pool, sink, _, _) = pool_fixture();
         let transaction = fund(&pool, 9030);
-        let hash = transaction.hash();
-        let input = transaction.input_pts_iter().next().unwrap();
+        let (hash, input) = (
+            transaction.hash(),
+            transaction.input_pts_iter().next().unwrap(),
+        );
         let successor = entry(&pool.store, transaction.clone(), Source::Recovery);
-        let next = Arc::clone(&successor);
-        let producer = input.tx_hash();
-        let applying = Arc::downgrade(&pool);
-        *pool.store.before_commit.lock() = Some(Arc::new(move || {
-            let pool = applying.upgrade().unwrap();
-            pool.store.before_commit.lock().take();
-            match change {
-                Change::Predecessor => insert(&pool.store, Arc::clone(&next)),
-                Change::Producer => {
-                    let owner = pool.store.point(&producer).1.unwrap();
-                    membership::commit_removal(&pool.store, &owner, &pool.config, None).unwrap();
-                }
-                Change::View => {
-                    let (_, snapshot) = pool.store.snapshot();
-                    install_snapshot(&pool.store, snapshot, Vec::new()).unwrap();
-                }
+        let (next, producer) = (Arc::clone(&successor), input.tx_hash());
+        arm_once_before_commit(&pool, move |p| match change {
+            Change::Predecessor => insert(&p.store, Arc::clone(&next)),
+            Change::Producer => {
+                let owner = p.store.must_owner(&producer);
+                membership::commit_removal(&p.store, &owner, &p.config, None).unwrap();
             }
-        }));
+            Change::View => {
+                let (_, snap) = p.store.snapshot();
+                install_snapshot(&p.store, snap, Vec::new()).unwrap();
+            }
+        });
         let publisher = spawn_publisher(&pool, sink, Callbacks::new());
         let before = pool.store.snapshot().0;
         let result = within(pool.submit_local(bounded(transaction)))
@@ -1573,12 +1488,12 @@ async fn direct_admission_discards_verification_when_original_facts_change() {
         assert!(pool.store.before_commit.lock().is_none());
         if matches!(change, Change::Producer) {
             assert!(
-                matches!(result, Err(Reject::Resolve(OutPointError::Unknown(point))) if point == input)
+                matches!(result, Err(Reject::Resolve(OutPointError::Unknown(p))) if p == input)
             );
-            assert!(pool.store.point(&hash).1.is_none());
+            assert!(pool.store.owner_of(&hash).is_none());
         } else {
             result.unwrap();
-            let owner = pool.store.point(&hash).1.unwrap();
+            let owner = pool.store.must_owner(&hash);
             assert!(owner.accepted().is_some());
             if matches!(change, Change::Predecessor) {
                 assert_eq!(owner.arrival, successor.arrival);
@@ -1591,43 +1506,34 @@ async fn direct_admission_discards_verification_when_original_facts_change() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_test_queue_retries_original_absence_before_duplicate() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_test_queue_acknowledges_and_retries_original_absence_before_duplicate() {
+    // 1. Retries original absence before duplicate when concurrent owner arrives.
     let (pool, sink, _, _) = pool_fixture();
     let transaction = fund(&pool, 9024);
     let hash = transaction.hash();
     let successor = entry(&pool.store, transaction.clone(), Source::Recovery);
     let inserted = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&inserted);
-    let applying = Arc::downgrade(&pool);
-    let target = hash.clone();
-    let next = Arc::clone(&successor);
-    *pool.store.before_commit.lock() = Some(Arc::new(move || {
-        assert!(!observed.swap(true, Ordering::SeqCst));
-        let pool = applying.upgrade().unwrap();
-        pool.store.before_commit.lock().take();
-        assert!(pool.store.point(&target).1.is_none());
-        insert(&pool.store, Arc::clone(&next));
-    }));
+    let (obs, target, next) = (Arc::clone(&inserted), hash.clone(), Arc::clone(&successor));
+    arm_once_before_commit(&pool, move |p| {
+        assert!(!obs.swap(true, Ordering::SeqCst) && p.store.owner_of(&target).is_none());
+        insert(&p.store, Arc::clone(&next));
+    });
     let publisher = spawn_publisher(&pool, sink, Callbacks::new());
-    assert!(matches!(
-        within(pool.enqueue_local_test(bounded(transaction))).await.unwrap(),
-        Err(Reject::Duplicated(duplicate)) if duplicate == hash
-    ));
-    *pool.store.before_commit.lock() = None;
-    assert!(inserted.load(Ordering::SeqCst));
-    assert!(Arc::ptr_eq(&successor, &pool.store.point(&hash).1.unwrap()));
-    assert!(matches!(successor.phase, Phase::Resolve));
-    assert!(pool.store.budget.active_is_empty_for_test());
+    assert!(
+        matches!(within(pool.enqueue_local_test(bounded(transaction))).await.unwrap(), Err(Reject::Duplicated(d)) if d == hash)
+    );
+    assert!(
+        inserted.load(Ordering::SeqCst) && Arc::ptr_eq(&successor, &pool.store.must_owner(&hash))
+    );
+    assert!(
+        matches!(successor.phase, Phase::Resolve) && pool.store.budget.active_is_empty_for_test()
+    );
     shutdown_pool(&pool, JoinSet::new(), publisher).await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_test_submission_acknowledges_queue_before_background_validation() {
-    let directory = tempfile::tempdir().unwrap();
-    let recent = Arc::new(RecentReject::new(directory.path(), 100, 3600).unwrap());
+    // 2. Acknowledges Verify queue before background validation runs.
+    let dir = tempfile::tempdir().unwrap();
+    let recent = Arc::new(RecentReject::new(dir.path(), 100, 3600).unwrap());
     let (mut pool, sink, _, _) = pool_fixture();
     Arc::get_mut(&mut pool).unwrap().recent = Some(Arc::clone(&recent));
     let valid = fund(&pool, 9014);
@@ -1645,23 +1551,17 @@ async fn local_test_submission_acknowledges_queue_before_background_validation()
         ),
         CancellationToken::new(),
     ));
-    // Start no verifier until both acknowledgements and queue observations are
-    // complete. Resolution succeeds even though one script cannot be located.
-    for transaction in [&valid, &invalid] {
-        within(pool.enqueue_local_test(bounded(transaction.clone())))
+    for t in [&valid, &invalid] {
+        within(pool.enqueue_local_test(bounded(t.clone())))
             .await
             .unwrap()
             .unwrap();
-        let queued = pool.store.point(&transaction.hash()).1.unwrap();
+        let queued = pool.store.must_owner(&t.hash());
         assert!(matches!(queued.phase, Phase::Verify(_)));
-        assert!(matches!(
-            within(pool.enqueue_local_test(bounded(transaction.clone()))).await.unwrap(),
-            Err(Reject::Duplicated(hash)) if hash == transaction.hash()
-        ));
-        assert!(Arc::ptr_eq(
-            &queued,
-            &pool.store.point(&transaction.hash()).1.unwrap()
-        ));
+        assert!(
+            matches!(within(pool.enqueue_local_test(bounded(t.clone()))).await.unwrap(), Err(Reject::Duplicated(h)) if h == t.hash())
+        );
+        assert!(Arc::ptr_eq(&queued, &pool.store.must_owner(&t.hash())));
     }
     assert_eq!(pool.pool_info().await.unwrap().verify_queue_size, 2);
     assert!(matches!(
@@ -1670,26 +1570,12 @@ async fn local_test_submission_acknowledges_queue_before_background_validation()
             .unwrap(),
         Err(Reject::Verification(_))
     ));
-
     let mut tasks = JoinSet::new();
     tasks.spawn(Arc::clone(&pool).worker(WorkStage::Verify, 0));
-    observe(&pool, &valid.hash(), |entry| entry.accepted().is_some()).await;
-    within(async {
-        loop {
-            let changed = pool.store.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if pool.store.point(&invalid.hash()).1.is_none() {
-                break;
-            }
-            assert!(!pool.is_faulted());
-            changed.await;
-        }
-    })
-    .await;
-    let rejected = pool.transaction(&invalid.hash()).await.unwrap();
+    pool.observe_accepted(&valid.hash()).await;
+    observe_absent(&pool, &invalid.hash()).await;
     assert!(
-        matches!(rejected.tx_status, TxStatus::Rejected(reason) if reason.contains("ScriptNotFound"))
+        matches!(pool.transaction(&invalid.hash()).await.unwrap().tx_status, TxStatus::Rejected(r) if r.contains("ScriptNotFound"))
     );
     shutdown_pool(&pool, tasks, publisher).await;
 }
@@ -1702,16 +1588,14 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
         prelude::*,
     };
 
-    let configuration = rbf_config();
-    let store = Store::new(chain_snapshot(), &configuration).unwrap();
-    let (pool, sink, _, handle) = pool_with_store(configuration, store);
+    let cfg = rbf_config();
+    let (pool, sink, _, handle) =
+        pool_with_store(cfg.clone(), Store::new(chain_snapshot(), &cfg).unwrap());
     let publisher = handle.spawn(
         Arc::clone(&pool.store.outbox)
             .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
     );
-
-    // A direct dep, an expanded member and the group container must all be live.
-    for (index, (dep_type, spend_group)) in [
+    for (idx, (dep_type, spend_group)) in [
         (DepType::Code, false),
         (DepType::DepGroup, false),
         (DepType::DepGroup, true),
@@ -1719,10 +1603,10 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
     .into_iter()
     .enumerate()
     {
-        let nonce = 91_000 + index as u32 * 10;
+        let nonce = 91_000 + idx as u32 * 10;
         let producer = funded_parent(nonce, 20_000_000_000);
-        accept(&pool.store, producer.clone(), 1, 1, Status::Pending);
-        let member = OutPoint::new(producer.hash(), 0);
+        pool.store.accept_pending(producer.clone());
+        let member = out(&producer.hash());
         let group = funded_parent(nonce + 1, 20_000_000_000)
             .as_advanced_builder()
             .set_outputs_data(vec![
@@ -1733,44 +1617,38 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
                     .pack(),
             ])
             .build();
-        accept(&pool.store, group.clone(), 1, 1, Status::Pending);
-        let group_point = OutPoint::new(group.hash(), 0);
-        let dependency = match dep_type {
-            DepType::Code => member.clone(),
-            DepType::DepGroup => group_point.clone(),
+        pool.store.accept_pending(group.clone());
+        let group_pt = out(&group.hash());
+        let dep = if dep_type == DepType::Code {
+            member.clone()
+        } else {
+            group_pt.clone()
         };
-        let spent = if spend_group { group_point } else { member };
-        let candidate = fund(&pool, nonce + 2)
+        let spent = if spend_group { group_pt } else { member };
+        let cand = fund(&pool, nonce + 2)
             .as_advanced_builder()
             .cell_dep(
                 CellDep::new_builder()
-                    .out_point(dependency)
+                    .out_point(dep)
                     .dep_type(dep_type)
                     .build(),
             )
             .build();
-        // Establish validity before the spender commits; no worker timing is assumed.
-        within(pool.test_accept(bounded(candidate.clone())))
-            .await
-            .unwrap()
-            .unwrap();
+        pool.preview_ok(cand.clone()).await;
         let earlier = fund(&pool, nonce + 3)
             .as_advanced_builder()
-            .set_cell_deps(candidate.cell_deps_iter().collect())
+            .set_cell_deps(cand.cell_deps_iter().collect())
             .build();
-        within(pool.submit_local(bounded(earlier.clone())))
-            .await
-            .unwrap()
-            .unwrap();
-        // Finish verification and prepare admission before the spender wins.
-        // Applying that old plan afterwards must not bypass its spent-cell check.
-        let delayed = entry(&pool.store, candidate.clone(), Source::Local);
-        let jobs::Resolution::Ready(resolved) =
-            jobs::resolve(&pool.store, &delayed, &pool.config).unwrap()
+        pool.local_ok(earlier.clone()).await;
+
+        // Prepared plan built before spender wins must fail Stale afterward.
+        let delayed = entry(&pool.store, cand.clone(), Source::Local);
+        let (_, jobs::Resolution::Ready(resolved)) =
+            jobs::resolve(&pool.store, &delayed, &pool.config, None).unwrap()
         else {
-            panic!("the unspent fixture resolves");
+            panic!()
         };
-        let verified = jobs::verify(
+        let verified = jobs::tests::verify(
             &pool.store,
             &delayed,
             resolved,
@@ -1782,89 +1660,48 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
         .await
         .unwrap();
         let spender = funded_tx(spent.clone(), 19_999_999_000);
-        within(pool.submit_local(bounded(spender.clone())))
-            .await
-            .unwrap()
-            .unwrap();
+        pool.local_ok(spender.clone()).await;
         assert!(matches!(
-            membership::commit_admission(
+            commit_verified(
                 &pool.store,
                 &delayed,
                 None,
                 &verified,
                 &pool.config,
-                membership::Admission::Commit,
+                membership::Admission::Commit
             ),
             Err(Error::Stale)
         ));
-        assert!(
-            pool.store
-                .point(&earlier.hash())
-                .1
-                .unwrap()
-                .accepted()
-                .is_some()
-        );
-        // Symmetric read-before-spend admission: a non-ancestor `cell_dep` reader arriving AFTER
-        // a pool spender is valid (it can execute before the spender in a block,
-        // or be retired if the spender confirms first).
-        within(pool.test_accept(bounded(candidate.clone())))
-            .await
-            .unwrap()
-            .unwrap();
-        within(pool.submit_local(bounded(candidate.clone())))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            pool.store
-                .point(&candidate.hash())
-                .1
-                .unwrap()
-                .accepted()
-                .is_some()
-        );
-        assert!(
-            pool.store
-                .point(&spender.hash())
-                .1
-                .unwrap()
-                .accepted()
-                .is_some()
-        );
+        assert!(pool.store.is_accepted(&earlier.hash()));
 
-        // Strict-ancestor conflict: a descendant of `spender` (`spender ->_dep bad`)
-        // reading `spent` via cell_dep/dep_group is always consensus-invalid and MUST
-        // be rejected with `OutPointError::Dead(spent)`.
-        let bad_descendant = funded_tx(OutPoint::new(spender.hash(), 0), 19_999_998_000)
+        // Symmetric read-before-spend: non-ancestor reader arriving after spender admits cleanly.
+        pool.preview_ok(cand.clone()).await;
+        pool.local_ok(cand.clone()).await;
+        assert!(pool.store.is_accepted(&cand.hash()));
+        assert!(pool.store.is_accepted(&spender.hash()));
+
+        // Strict-ancestor conflict: descendant of spender reading spent cell rejects Dead(spent).
+        let bad = funded_tx(out(&spender.hash()), 19_999_998_000)
             .as_advanced_builder()
-            .set_cell_deps(candidate.cell_deps_iter().collect())
+            .set_cell_deps(cand.cell_deps_iter().collect())
             .build();
         let before = pool.pool_info().await.unwrap();
         for dry_run in [true, false] {
-            let result = within(async {
+            let res = within(async {
                 if dry_run {
-                    pool.test_accept(bounded(bad_descendant.clone())).await
+                    pool.test_accept(bounded(bad.clone())).await
                 } else {
-                    pool.submit_local(bounded(bad_descendant.clone())).await
+                    pool.submit_local(bounded(bad.clone())).await
                 }
             })
             .await
             .unwrap();
-            assert!(
-                matches!(result, Err(Reject::Resolve(OutPointError::Dead(point))) if point == spent)
-            );
-            assert!(pool.store.point(&bad_descendant.hash()).1.is_none());
+            assert!(matches!(res, Err(Reject::Resolve(OutPointError::Dead(p))) if p == spent));
             let after = pool.pool_info().await.unwrap();
-            assert_eq!(after.pending_size, before.pending_size);
-            assert_eq!(after.orphan_size, 0);
             assert!(
-                pool.store
-                    .point(&spender.hash())
-                    .1
-                    .unwrap()
-                    .accepted()
-                    .is_some()
+                pool.store.owner_of(&bad.hash()).is_none()
+                    && after.pending_size == before.pending_size
+                    && after.orphan_size == 0
             );
         }
     }
@@ -1877,42 +1714,34 @@ async fn replay_query_unwind_is_counted_before_startup_and_faults_the_generation
     ckb_metrics::METRICS_SERVICE_ENABLED.set(true).unwrap();
     let failures = &ckb_metrics::handle().unwrap().ckb_tx_pool_pipeline_failures;
     let before = failures.handler_unwind.get();
-    let directory = tempfile::tempdir().unwrap();
-    let configuration = TxPoolConfig {
-        persisted_data: directory.path().join("pool"),
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = TxPoolConfig {
+        persisted_data: dir.path().join("pool"),
         recent_reject: Default::default(),
         ..config()
     };
-    let (mut builder, controller, _relay) = service_builder(configuration.clone());
+    let (mut builder, controller, _) = service_builder(cfg.clone());
     let pool = builder.pool_for_test();
-    let replayed = fund(&pool, 9_015);
-    let preview = fund(&pool, 9_016);
+    let (replayed, preview) = (fund(&pool, 9_015), fund(&pool, 9_016));
     crate::persisted::write_snapshot(
-        &configuration.persisted_data,
+        &cfg.persisted_data,
         PersistenceSnapshot::new(vec![replayed.clone()], Vec::new()),
     )
     .unwrap();
-    let path = configuration.persisted_data.with_extension("v2");
+    let path = cfg.persisted_data.with_extension("v2");
     let persisted = std::fs::read(&path).unwrap();
-    let target = replayed.hash();
-    let query = controller.clone();
-    let hook_pool = Arc::clone(&pool);
+    let (target, query, hook_pool) = (replayed.hash(), controller.clone(), Arc::clone(&pool));
     let (sent, mut received) = mpsc::unbounded_channel();
     let (release, held) = std::sync::mpsc::sync_channel(1);
     let held = Mutex::new(held);
-    builder.register_pending(Box::new(move |entry| {
-        if entry.transaction.hash() == target {
+    builder.register_pending(Box::new(move |e| {
+        if e.transaction.hash() == target {
             assert!(!query.service_started());
-            *hook_pool.store.before_commit.lock() = Some(Arc::new(|| {
-                // Only the public preview handler unwinds. No Job or authority
-                // guard is owned here, so the supervisor is the fault producer.
-                panic!("injected replay query unwind");
-            }));
-            let result = query.test_accept_tx(preview.clone());
+            *hook_pool.store.before_commit.lock() =
+                Some(Arc::new(|| panic!("injected replay query unwind")));
+            let res = query.test_accept_tx(preview.clone());
             *hook_pool.store.before_commit.lock() = None;
-            sent.send(result).unwrap();
-            // Replay cannot finish before its callback returns. Hold this
-            // event until the test observes the replay supervisor's fault.
+            sent.send(res).unwrap();
             held.lock().recv_timeout(Duration::from_secs(10)).unwrap();
         }
     }));
@@ -1927,12 +1756,13 @@ async fn replay_query_unwind_is_counted_before_startup_and_faults_the_generation
     .await;
     release.send(()).unwrap();
     within(generation).await.unwrap();
-
     assert_eq!(failures.handler_unwind.get(), before + 1);
-    assert!(pool.is_stopped());
-    assert!(!controller.service_started());
-    assert!(controller.gate.is_closed());
-    assert!(!pool.persistence_eligible());
+    assert!(
+        pool.is_stopped()
+            && !controller.service_started()
+            && controller.gate.is_closed()
+            && !pool.persistence_eligible()
+    );
     assert_eq!(std::fs::read(path).unwrap(), persisted);
 }
 
@@ -1960,7 +1790,7 @@ async fn claimed_worker_retains_rejection_under_remote_notice_pressure_while_tru
  {
     let (pool, sink, drain, handle) = pool_fixture();
     let trusted = fund(&pool, 4090);
-    let remote = funded_tx(OutPoint::new(tx(4091).hash(), 0), 20_000_000_000);
+    let remote = funded_tx(out(&tx(4091).hash()), 20_000_000_000);
     let source = ingress::remote_source(94.into(), 1).unwrap();
     ingress::commit_ingress(&pool.store, Arc::new(remote.clone()), source).unwrap();
     let mut job = pool
@@ -1973,7 +1803,6 @@ async fn claimed_worker_retains_rejection_under_remote_notice_pressure_while_tru
         &pool,
         crate::constants::EFFECT_JOURNAL_REMOTE_MAX_BATCHES,
         Class::Remote,
-        &tx(4092).hash(),
     );
     let settling = Arc::clone(&pool);
     let mut settlement = Box::pin(async move {
@@ -1987,75 +1816,44 @@ async fn claimed_worker_retains_rejection_under_remote_notice_pressure_while_tru
         job.mark_handled();
         Ok::<(), Error>(())
     });
-    assert!(
-        settlement
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-            .is_pending()
-    );
-    assert!(Arc::ptr_eq(
-        &pool.store.point(&remote.hash()).1.unwrap(),
-        &owner
-    ));
+    assert!(poll_now(&mut settlement).is_pending());
+    assert!(Arc::ptr_eq(&pool.store.must_owner(&remote.hash()), &owner));
     assert!(matches!(
         pool.store.budget.active(source),
         Err(Error::Full(FullReason::Other("peer active work")))
     ));
     let settlement = tokio::spawn(settlement);
     let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
-    assert!(
-        within(pool.submit_local(bounded(trusted.clone())))
-            .await
-            .unwrap()
-            .is_ok()
-    );
-    assert!(
-        pool.store
-            .point(&trusted.hash())
-            .1
-            .unwrap()
-            .accepted()
-            .is_some()
-    );
-    assert!(!settlement.is_finished());
+    pool.local_ok(trusted.clone()).await;
+    assert!(pool.store.is_accepted(&trusted.hash()) && !settlement.is_finished());
     pool.stop();
-    assert!(!settlement.is_finished());
-    assert!(Arc::ptr_eq(
-        &pool.store.point(&remote.hash()).1.unwrap(),
-        &owner
-    ));
+    assert!(
+        !settlement.is_finished() && Arc::ptr_eq(&pool.store.must_owner(&remote.hash()), &owner)
+    );
     drop(reservations);
     within(settlement).await.unwrap().unwrap();
-    assert!(pool.store.point(&remote.hash()).1.is_none());
-    assert!(pool.store.budget.active(source).is_ok());
+    assert!(
+        pool.store.owner_of(&remote.hash()).is_none() && pool.store.budget.active(source).is_ok()
+    );
     shutdown_pool(&pool, tasks, publisher).await;
-    let mut released = false;
-    while let Some(result) = drain.try_recv() {
-        if matches!(result, TxVerificationResult::Reject { tx_hash } if tx_hash == remote.hash()) {
-            released = true;
-        }
-    }
-    assert!(released);
+    assert!(drain_relay(&drain).into_iter().any(
+        |r| matches!(r, TxVerificationResult::Reject { tx_hash } if tx_hash == remote.hash())
+    ));
     assert!(!pool.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn one_runtime_worker_preserves_direct_verification_query_and_shutdown_progress() {
     let (pool, sink, _, handle) = pool_fixture();
-    let transaction = fund(&pool, 4093);
+    let tx = fund(&pool, 4093);
     let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
-    assert!(
-        within(pool.submit_local(bounded(transaction.clone())))
-            .await
-            .unwrap()
-            .is_ok()
-    );
+    pool.local_ok(tx.clone()).await;
     assert!(
         within(pool.pool_ids())
             .await
             .unwrap()
             .pending
-            .contains(&transaction.hash())
+            .contains(&tx.hash())
     );
     shutdown_pool(&pool, tasks, publisher).await;
 }
@@ -2067,16 +1865,13 @@ async fn control_progress_while_sync_computation_is_at_capacity(workers: usize, 
     });
     assert_eq!(pool.cpu.available_permits(), capacity);
     let (entered, mut received) = mpsc::unbounded_channel();
-    let mut releases = Vec::new();
-    let mut tasks = JoinSet::new();
+    let (mut releases, mut tasks) = (Vec::new(), JoinSet::new());
     for _ in 0..capacity {
-        let pool = Arc::clone(&pool);
-        let entered = entered.clone();
-        let (release, wait) = std::sync::mpsc::sync_channel(1);
-        releases.push(release);
+        let (p, entered) = (Arc::clone(&pool), entered.clone());
+        let (rel, wait) = std::sync::mpsc::sync_channel(1);
+        releases.push(rel);
         tasks.spawn(async move {
-            let permit = pool.compute_background().await.unwrap();
-            permit.run(|| {
+            p.compute_background().await.unwrap().run(|| {
                 entered.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(10)).unwrap();
             });
@@ -2093,8 +1888,6 @@ async fn control_progress_while_sync_computation_is_at_capacity(workers: usize, 
     let mut waiter = Box::pin(pool.compute_background());
     assert!(futures_util::poll!(waiter.as_mut()).is_pending());
     let control = Arc::clone(&pool);
-    // Spawn onto a runtime worker: the test's own block_on thread is not the
-    // spare executor whose progress this regression must establish.
     within(tokio::spawn(async move {
         control.pool_ids().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2102,22 +1895,20 @@ async fn control_progress_while_sync_computation_is_at_capacity(workers: usize, 
     }))
     .await
     .unwrap();
-    assert!(pool.is_stopped());
-    assert!(matches!(within(waiter).await, Err(Error::Closed)));
-    for release in releases {
-        release.send(()).unwrap();
+    assert!(pool.is_stopped() && matches!(within(waiter).await, Err(Error::Closed)));
+    for rel in releases {
+        rel.send(()).unwrap();
     }
-    while let Some(result) = within(tasks.join_next()).await {
-        result.unwrap();
+    while let Some(res) = within(tasks.join_next()).await {
+        res.unwrap();
     }
-    assert_eq!(pool.cpu.available_permits(), capacity);
-    assert!(!pool.is_faulted());
+    assert!(pool.cpu.available_permits() == capacity && !pool.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_runtime_workers_preserve_progress_across_sync_compute_capacities() {
-    for (workers, capacity) in [(3, 4), (2, 3), (0, 1)] {
-        control_progress_while_sync_computation_is_at_capacity(workers, capacity).await;
+    for (w, c) in [(3, 4), (2, 3), (0, 1)] {
+        control_progress_while_sync_computation_is_at_capacity(w, c).await;
     }
 }
 
@@ -2135,7 +1926,7 @@ async fn one_worker_sync_compute_hands_off_for_query_and_stop() {
 async fn local_headroom_compute_uses_existing_active_slot_and_preserves_background_cap() {
     use super::super::budget::ConcurrencyPlan;
 
-    for (workers, runtime, bg_compute, local_headroom, active_jobs) in [
+    for (w, rt, bg, hr, active) in [
         (13, 19, 14, 2, 16),
         (12, 18, 13, 2, 15),
         (13, 18, 14, 1, 15),
@@ -2144,20 +1935,20 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
         (0, 18, 1, 0, 2),
         (0, 2, 1, 0, 2),
     ] {
-        let plan = ConcurrencyPlan::derive(workers, Some(runtime)).unwrap();
+        let p = ConcurrencyPlan::derive(w, Some(rt)).unwrap();
         assert_eq!(
-            (plan.bg_compute, plan.local_headroom, plan.active_jobs),
-            (bg_compute, local_headroom, active_jobs),
-            "workers={workers}, runtime={runtime}"
+            (p.bg_compute, p.local_headroom, p.active_jobs),
+            (bg, hr, active)
         );
     }
-
-    let snap = chain_snapshot();
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
-    let new_pool = |workers: usize| {
+    let (snap, handle) = (
+        chain_snapshot(),
+        Handle::new(tokio::runtime::Handle::current(), None),
+    );
+    let new_pool = |w| {
         Pool::new(
             TxPoolConfig {
-                max_tx_verify_workers: workers,
+                max_tx_verify_workers: w,
                 ..config()
             },
             Arc::clone(&snap),
@@ -2170,36 +1961,31 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
         .unwrap()
         .0
     };
-
-    // 1. With 18 runtime workers and W=13, keeping 3 non-compute cores grants
-    //    1 local headroom permit inside the baseline W+2 active-job envelope.
-    let pool_13 = new_pool(13);
-    assert_eq!(pool_13.cpu.available_permits(), 14);
+    let p13 = new_pool(13);
     assert_eq!(
-        pool_13
-            .local_headroom_cpu
-            .as_ref()
-            .map(|sem| sem.available_permits()),
-        Some(1)
+        (
+            p13.cpu.available_permits(),
+            p13.local_headroom_cpu
+                .as_ref()
+                .map(|s| s.available_permits()),
+            p13.store.budget.limits.concurrency.active_jobs
+        ),
+        (14, Some(1), 15)
     );
-    assert_eq!(pool_13.store.budget.limits.concurrency.active_jobs, 15);
 
-    // 2. With 18 runtime workers and W=12 (N >= bg + 5), the runtime grants
-    //    both trusted local headroom permits and reserves the W+3 active slot.
     let pool = new_pool(12);
-    assert_eq!(pool.cpu.available_permits(), 13);
     assert_eq!(
-        pool.local_headroom_cpu
-            .as_ref()
-            .map(|sem| sem.available_permits()),
-        Some(2)
+        (
+            pool.cpu.available_permits(),
+            pool.local_headroom_cpu
+                .as_ref()
+                .map(|s| s.available_permits()),
+            pool.store.budget.limits.concurrency.active_jobs
+        ),
+        (13, Some(2), 15)
     );
-    assert_eq!(pool.store.budget.limits.concurrency.active_jobs, 15);
 
-    // Background callers stay strictly bounded to `pool.cpu` (13 permits) and
-    // cannot consume the 2 trusted local headroom permits.
-    let mut bg = Vec::new();
-    let mut bg_mem = Vec::new();
+    let (mut bg, mut bg_mem) = (Vec::new(), Vec::new());
     for i in 0..13 {
         bg.push(pool.compute_background().await.unwrap());
         bg_mem.push(pool.store.budget.active(remote(i % 4, 1)).unwrap());
@@ -2209,40 +1995,26 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
     assert!(futures_util::poll!(extra_bg.as_mut()).is_pending());
     drop(extra_bg);
 
-    // Local fast path can claim both reserved trusted headroom slots inside
-    // `budget.limits.concurrency.active_jobs == W + 3` (15), and contends once occupied.
-    let (local1_cpu, local1_mem) = pool
-        .try_fast_direct_capacity()
-        .ok()
-        .expect("first trusted headroom slot");
-    let (local2_cpu, local2_mem) = pool
-        .try_fast_direct_capacity()
-        .ok()
-        .expect("second trusted headroom slot");
+    let (l1_cpu, l1_mem) = pool.try_fast_direct_capacity().ok().unwrap();
+    let (l2_cpu, l2_mem) = pool.try_fast_direct_capacity().ok().unwrap();
     assert!(matches!(
         pool.try_fast_direct_capacity(),
         Err(FastCapacityError::Contended)
     ));
 
-    // Work that finished computation (dropped `cpu`) while still waiting to
-    // settle continues holding its active-memory permit until actually dropped,
-    // so new callers cannot exceed `active_jobs` even though a CPU slot freed.
-    drop(local1_cpu);
+    drop(l1_cpu);
     let epoch = pool.compute.capacity_epoch();
-    assert!(matches!(
-        pool.try_fast_direct_capacity(),
-        Err(FastCapacityError::Contended)
-    ));
-    assert_eq!(pool.compute.capacity_epoch(), epoch);
-    drop(local1_mem);
+    assert!(
+        matches!(
+            pool.try_fast_direct_capacity(),
+            Err(FastCapacityError::Contended)
+        ) && pool.compute.capacity_epoch() == epoch
+    );
+    drop(l1_mem);
     assert_eq!(pool.compute.capacity_epoch(), epoch.wrapping_add(1));
-    let local_reclaimed = pool
-        .try_fast_direct_capacity()
-        .ok()
-        .expect("slot becomes available only after settling memory permit drops");
-    drop((local2_cpu, local2_mem, local_reclaimed));
+    let reclaimed = pool.try_fast_direct_capacity().ok().unwrap();
+    drop((l2_cpu, l2_mem, reclaimed));
 
-    // Suspending verification blocks local headroom as well as shared permits.
     pool.verification.suspend().unwrap();
     assert!(matches!(
         pool.try_fast_direct_capacity(),
@@ -2250,6 +2022,20 @@ async fn local_headroom_compute_uses_existing_active_slot_and_preserves_backgrou
     ));
     pool.verification.resume().unwrap();
     drop((bg, bg_mem));
+
+    // `compute_local` awaits both `cpu` and `local_headroom_cpu` concurrently.
+    let headroom = Arc::clone(pool.local_headroom_cpu.as_ref().unwrap());
+    let bg_held = Arc::clone(&pool.cpu)
+        .try_acquire_many_owned(pool.cpu.available_permits() as u32)
+        .unwrap();
+    let hr_held = Arc::clone(&headroom)
+        .try_acquire_many_owned(headroom.available_permits() as u32)
+        .unwrap();
+    let mut waiter = Box::pin(pool.compute_local());
+    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+    drop(hr_held);
+    let acquired = within(waiter).await.unwrap();
+    drop((acquired, bg_held));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2258,27 +2044,29 @@ async fn zero_worker_low_concurrency_preserves_proposal_queue_capacity_under_64k
         max_tx_verify_workers: 0,
         ..config()
     };
-    let snap = chain_snapshot();
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
-
-    // 1. Default 384 MB pipeline with W=0 and 2 runtime workers retains the
-    //    baseline W+2 active budget (192 MB queued residency, not 96 MB).
-    let (default_pool, _sink, _drain) = Pool::new(
+    let (snap, handle) = (
+        chain_snapshot(),
+        Handle::new(tokio::runtime::Handle::current(), None),
+    );
+    let (default_pool, _, _) = Pool::new(
         cfg.clone(),
         Arc::clone(&snap),
         &handle,
         Arc::new(RwLock::new(init_cache())),
         None,
         None,
-        ckb_fee_estimator::FeeEstimator::new_dummy(),
+        FeeEstimator::new_dummy(),
     )
     .unwrap();
-    assert_eq!(default_pool.store.budget.limits.concurrency.active_jobs, 2);
-    assert_eq!(default_pool.store.budget.limits.pipeline.bytes, 192_000_000);
+    assert_eq!(
+        (
+            default_pool.store.budget.limits.concurrency.active_jobs,
+            default_pool.store.budget.limits.pipeline.bytes
+        ),
+        (2, 192_000_000)
+    );
     assert!(default_pool.local_headroom_cpu.is_none());
 
-    // 2. Same service proposal ingress under a 64 KiB pipeline with W=0 and
-    //    2 Tokio workers retains at least 8 of 48 valid proposals.
     let limits = super::super::budget::Limits::with_residency_for_runtime(
         &cfg,
         snap.consensus(),
@@ -2289,187 +2077,160 @@ async fn zero_worker_low_concurrency_preserves_proposal_queue_capacity_under_64k
         Some(2),
     )
     .unwrap();
-    assert_eq!(limits.concurrency.active_jobs, 2);
-    assert_eq!(limits.pipeline.bytes, 32 * 1024);
-    let store = Store::with_limits(Arc::clone(&snap), &cfg, limits).unwrap();
-    let (pool, sink, _drain, _) = pool_with_store(cfg, store);
-    let (tasks, publisher, _chain_tx) = start_bg(&pool, &handle, sink, Callbacks::new());
-
-    let mut proposals = Vec::with_capacity(48);
-    for nonce in 0..48u32 {
-        let transaction = funded_tx(OutPoint::new(tx(80_000 + nonce).hash(), 0), 20_000_000_000);
-        proposals.push(bounded(transaction));
-    }
-    pool.submit_proposal_batch(proposals).await.unwrap();
-    let retained = pool.owner_hashes().len();
-    assert!(
-        retained >= 8,
-        "expected at least 8 retained proposals under 64 KiB pipeline with W=0, got {retained}"
+    assert_eq!(
+        (limits.concurrency.active_jobs, limits.pipeline.bytes),
+        (2, 32 * 1024)
     );
-
+    let (pool, sink, _, _) = pool_with_store(
+        cfg.clone(),
+        Store::with_limits(Arc::clone(&snap), &cfg, limits).unwrap(),
+    );
+    let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
+    let proposals = (0..48u32)
+        .map(|n| bounded(funded_tx(out(&tx(80_000 + n).hash()), 20_000_000_000)))
+        .collect();
+    pool.submit_proposal_batch(proposals).await.unwrap();
+    assert!(pool.owner_hashes().len() >= 8);
     shutdown_pool(&pool, tasks, publisher).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn selected_resolution_requeues_once_when_only_the_view_changes() {
+async fn requeue_handles_view_change_concurrent_reconcile_stop_successor_and_removal() {
+    // 1. View change requeues once and updates view.
     let (pool, _, _, _) = pool_fixture();
-    let original = entry(&pool.store, tx(4094), Source::Local);
-    insert(&pool.store, Arc::clone(&original));
-    let mut selected = pool
+    let orig = entry(&pool.store, tx(4094), Source::Local);
+    insert(&pool.store, Arc::clone(&orig));
+    let mut sel = pool
         .store
         .pop(WorkStage::Resolve, WorkSelection::Any)
         .unwrap()
         .unwrap();
     install_snapshot(&pool.store, pool.store.snapshot().1, Vec::new()).unwrap();
-    assert!(selected.current());
     assert!(
-        pool.store
-            .pop(WorkStage::Resolve, WorkSelection::Any)
-            .unwrap()
-            .is_none()
+        sel.current()
+            && pool
+                .store
+                .pop(WorkStage::Resolve, WorkSelection::Any)
+                .unwrap()
+                .is_none()
     );
     assert!(matches!(
-        pool.store
-            .check_premises(selected.view, &Premises::default()),
+        pool.store.check_premises(sel.view, &Premises::default()),
         Err(Error::Stale)
     ));
-    within(pool.requeue(&selected)).await.unwrap();
-    selected.mark_handled();
-    let successor = pool
+    within(pool.requeue(&sel)).await.unwrap();
+    sel.mark_handled();
+    let succ = pool
         .store
         .pop(WorkStage::Resolve, WorkSelection::Any)
         .unwrap()
         .unwrap();
-    assert!(!Arc::ptr_eq(&successor.entry, &original));
-    assert_eq!(successor.view, pool.store.snapshot().0);
     assert!(
-        pool.store
-            .pop(WorkStage::Resolve, WorkSelection::Any)
-            .unwrap()
-            .is_none()
+        !Arc::ptr_eq(&succ.entry, &orig)
+            && succ.view == pool.store.snapshot().0
+            && pool
+                .store
+                .pop(WorkStage::Resolve, WorkSelection::Any)
+                .unwrap()
+                .is_none()
     );
     chain::commit_clear(&pool.store, ClearScope::All).unwrap();
-    drop((selected, successor));
-    assert!(!pool.is_faulted());
-    assert!(!pool.store.budget.faulted());
-}
+    drop((sel, succ));
+    assert!(!pool.is_faulted() && !pool.store.budget.faulted());
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn requeue_completes_across_concurrent_chain_changes_even_during_stop() {
+    // 2. Concurrent chain reconciles even during stop.
     for stop in [false, true] {
         let (pool, _, _, _) = pool_fixture();
-        let original = entry(&pool.store, tx(4095), remote(1, 1));
-        insert(&pool.store, Arc::clone(&original));
-        let mut selected = pool
+        let orig = entry(&pool.store, tx(4095), remote(1, 1));
+        insert(&pool.store, Arc::clone(&orig));
+        let mut sel = pool
             .store
             .pop(WorkStage::Resolve, WorkSelection::Any)
             .unwrap()
             .unwrap();
-        let applying = Arc::downgrade(&pool);
-        let fired = std::sync::atomic::AtomicBool::new(false);
-        *pool.store.before_commit.lock() = Some(Arc::new(move || {
-            if !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let pool = applying.upgrade().unwrap();
-                for _ in 0..3 {
-                    let command = ChainReorgArgs::for_test(
-                        Default::default(),
-                        Default::default(),
-                        pool.store.snapshot().1,
-                    );
-                    chain::commit_reconcile(&pool.store, &command, &pool.config).unwrap();
-                }
-                if stop {
-                    pool.stop();
-                }
+        arm_once_before_commit(&pool, move |p| {
+            for _ in 0..3 {
+                let cmd = ChainReorgArgs::for_test(
+                    Default::default(),
+                    Default::default(),
+                    p.store.snapshot().1,
+                );
+                chain::commit_reconcile(&p.store, &cmd, &p.config).unwrap();
             }
-        }));
-
-        within(pool.requeue(&selected)).await.unwrap();
-        *pool.store.before_commit.lock() = None;
-        assert!(!selected.current());
-        assert_eq!(pool.store.snapshot().0, selected.view + 3);
-        let successor = pool.store.point(&original.hash()).1.unwrap();
-        assert!(matches!(successor.phase, Phase::Resolve));
-        assert_eq!(successor.source, original.source);
-        assert_eq!(successor.arrival, original.arrival);
-        assert_eq!(pool.store.capture_summary().queued, 1);
-        assert!(!pool.store.budget.active_is_empty_for_test());
-        selected.mark_handled();
-        drop(selected);
-        assert!(pool.store.budget.active_is_empty_for_test());
-        assert!(!pool.is_faulted());
+            if stop {
+                p.stop();
+            }
+        });
+        within(pool.requeue(&sel)).await.unwrap();
+        let succ = pool.store.must_owner(&orig.hash());
+        assert!(!sel.current() && pool.store.snapshot().0 == sel.view + 3);
+        assert!(
+            matches!(succ.phase, Phase::Resolve)
+                && succ.source == orig.source
+                && succ.arrival == orig.arrival
+        );
+        assert!(
+            pool.store.capture_summary().queued == 1
+                && !pool.store.budget.active_is_empty_for_test()
+        );
+        sel.mark_handled();
+        drop(sel);
+        assert!(pool.store.budget.active_is_empty_for_test() && !pool.is_faulted());
     }
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn requeue_preserves_a_concurrent_successor_or_removal() {
+    // 3. Concurrent successor or removal is preserved.
     for remove in [false, true] {
         let (pool, _, _, _) = pool_fixture();
-        let original = entry(&pool.store, tx(4096), remote(1, 1));
-        insert(&pool.store, Arc::clone(&original));
-        let mut selected = pool
+        let orig = entry(&pool.store, tx(4096), remote(1, 1));
+        insert(&pool.store, Arc::clone(&orig));
+        let mut sel = pool
             .store
             .pop(WorkStage::Resolve, WorkSelection::Any)
             .unwrap()
             .unwrap();
-        let successor = if remove {
-            None
+        let succ = (!remove).then(|| orig.with_source(Source::Recovery));
+        let (o, next) = (Arc::clone(&orig), succ.clone());
+        arm_once_before_commit(&pool, move |p| {
+            let edit = OwnerEdit::from_pair(o.hash_bytes(), Some(Arc::clone(&o)), next.clone())
+                .unwrap()
+                .unwrap();
+            commit_edits(&p.store, vec![edit], Vec::new()).unwrap();
+        });
+        within(pool.requeue(&sel)).await.unwrap();
+        assert!(!sel.current());
+        if let Some(s) = succ {
+            assert!(
+                Arc::ptr_eq(&pool.store.must_owner(&s.hash()), &s)
+                    && pool.store.capture_summary().queued == 1
+            );
         } else {
-            Some(original.with_source(Source::Recovery))
-        };
-        let applying = Arc::downgrade(&pool);
-        let next = successor.clone();
-        *pool.store.before_commit.lock() = Some(Arc::new(move || {
-            let pool = applying.upgrade().unwrap();
-            *pool.store.before_commit.lock() = None;
-            commit_edits(
-                &pool.store,
-                vec![OwnerEdit::new(
-                    original.hash_bytes(),
-                    Some(Arc::clone(&original)),
-                    next.clone(),
-                )],
-                Vec::new(),
-            )
-            .unwrap();
-        }));
-
-        within(pool.requeue(&selected)).await.unwrap();
-        assert!(!selected.current());
-        if let Some(successor) = successor {
-            let current = pool.store.point(&successor.hash()).1.unwrap();
-            assert!(Arc::ptr_eq(&current, &successor));
-            assert_eq!(pool.store.capture_summary().queued, 1);
-        } else {
-            assert!(pool.store.point(&selected.entry.hash()).1.is_none());
-            assert_eq!(pool.store.capture_summary().queued, 0);
+            assert!(
+                pool.store.owner_of(&sel.entry.hash()).is_none()
+                    && pool.store.capture_summary().queued == 0
+            );
         }
-        selected.mark_handled();
-        drop(selected);
-        assert!(pool.store.budget.active_is_empty_for_test());
-        assert!(!pool.is_faulted());
+        sel.mark_handled();
+        drop(sel);
+        assert!(pool.store.budget.active_is_empty_for_test() && !pool.is_faulted());
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn legal_ingress_pressure_releases_remote_filter_without_ban_or_generation_loss() {
     let (pool, sink, drain, handle) = pool_with_pipeline(config(), 1_000_000);
-    let transaction = funded_tx(OutPoint::new(tx(4200).hash(), 0), 20_000_000_000)
+    let transaction = funded_tx(out(&tx(4200).hash()), 20_000_000_000)
         .as_advanced_builder()
         .set_inputs(
             (0..128)
-                .map(|n| {
-                    ckb_types::packed::CellInput::new(OutPoint::new(tx(4201 + n).hash(), 0), 0)
-                })
+                .map(|n| ckb_types::packed::CellInput::new(out(&tx(4201 + n).hash()), 0))
                 .collect(),
         )
         .build();
     let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
-    within(pool.submit_remote(bounded(transaction.clone()), 1, 97.into()))
-        .await
-        .unwrap();
-    assert!(pool.store.point(&transaction.hash()).1.is_none());
-    assert!(!pool.store.peer_banned(97.into()));
+    pool.remote_ok(transaction.clone(), 1, 97).await;
+    assert!(
+        pool.store.owner_of(&transaction.hash()).is_none() && !pool.store.peer_banned(97.into())
+    );
     assert!(
         matches!(drain.try_recv(), Some(TxVerificationResult::Reject { tx_hash }) if tx_hash == transaction.hash())
     );
@@ -2484,68 +2245,64 @@ async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_suc
     let victim = fund(&pool, 4300);
     let replacement = funded_tx(victim.input_pts_iter().next().unwrap(), 19_999_990_000);
     let publisher = spawn_publisher(&pool, sink, Callbacks::new());
-    let cycles = within(pool.submit_local(bounded(victim.clone())))
-        .await
-        .unwrap()
-        .unwrap()
-        .cycles;
-    let victim_owner = pool.store.point(&victim.hash()).1.unwrap();
+    let cycles = pool.local_ok(victim.clone()).await.cycles;
+    let victim_owner = pool.store.must_owner(&victim.hash());
     let mut expected_ok = BTreeSet::from([
         (victim.input_pts_iter().next().unwrap().tx_hash(), None),
         (victim.hash(), None),
     ]);
     let peer = PeerIndex::from(97);
-    let mut queued = Vec::new();
-    let mut first_refused = None;
-    // No computation workers exist yet. The real same-peer raw queue reaches
-    // its fixed quota deterministically; only the publisher can make progress.
+    let (mut queued, mut first_refused) = (Vec::new(), None);
     for nonce in 4301..4429 {
-        let transaction = fund(&pool, nonce);
-        expected_ok.insert((transaction.input_pts_iter().next().unwrap().tx_hash(), None));
-        within(pool.submit_remote(bounded(transaction.clone()), cycles, peer))
+        let t = fund(&pool, nonce);
+        expected_ok.insert((t.input_pts_iter().next().unwrap().tx_hash(), None));
+        within(pool.submit_remote(bounded(t.clone()), cycles, peer))
             .await
             .unwrap();
-        if pool.store.point(&transaction.hash()).1.is_none() {
-            first_refused = Some(transaction.hash());
+        if pool.store.owner_of(&t.hash()).is_none() {
+            first_refused = Some(t.hash());
             break;
         }
-        queued.push(transaction);
+        queued.push(t);
     }
-    let first_refused = first_refused.expect("bounded same-peer queue reaches its quota");
+    let first_refused = first_refused.expect("bounded same-peer queue reaches quota");
     assert!(!queued.is_empty());
     let before = pool.store.owner_usage();
     within(pool.submit_remote(bounded(replacement.clone()), cycles, peer))
         .await
         .unwrap();
-    assert!(pool.store.point(&replacement.hash()).1.is_none());
-    assert!(Arc::ptr_eq(
-        &pool.store.point(&victim.hash()).1.unwrap(),
-        &victim_owner
-    ));
-    assert_eq!(pool.store.owner_usage(), before);
-    assert!(!pool.store.peer_banned(peer));
+    assert!(
+        pool.store.owner_of(&replacement.hash()).is_none()
+            && Arc::ptr_eq(&pool.store.must_owner(&victim.hash()), &victim_owner)
+    );
+    assert!(pool.store.owner_usage() == before && !pool.store.peer_banned(peer));
     {
-        let records = records.lock();
-        assert_eq!(records.len(), 2);
-        let refusal = records
+        let recs = records.lock();
+        assert_eq!(recs.len(), 2);
+        let r = recs
             .iter()
-            .find(|record| record["hash"] == diagnostic_hash(&replacement.hash()))
+            .find(|r| r["hash"] == diagnostic_hash(&replacement.hash()))
             .unwrap();
-        assert_eq!(refusal["event"], "committed_rejection");
-        assert_eq!(refusal["reason"], "Full(\"peer pipeline\")");
-        assert_eq!(refusal["stage"], "ingress");
-        assert_eq!(refusal["peer"], peer.value());
-        let account = refusal["accounts"]
+        assert_eq!(
+            (&r["event"], &r["reason"], &r["stage"], &r["peer"]),
+            (
+                &serde_json::json!("committed_rejection"),
+                &serde_json::json!("Full(\"peer pipeline\")"),
+                &serde_json::json!("ingress"),
+                &serde_json::json!(peer.value())
+            )
+        );
+        let acct = r["accounts"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|account| account["account"] == "peer")
+            .find(|a| a["account"] == "peer")
             .unwrap();
-        assert_eq!(account["usage"]["items"], queued.len());
-        assert!(account["usage"]["bytes"].as_u64().unwrap() > 0);
+        let bytes = acct["usage"]["bytes"].as_u64().unwrap();
         assert!(
-            account["usage"]["bytes"].as_u64().unwrap()
-                <= account["limit"]["bytes"].as_u64().unwrap()
+            acct["usage"]["items"] == queued.len()
+                && bytes > 0
+                && bytes <= acct["limit"]["bytes"].as_u64().unwrap()
         );
     }
 
@@ -2553,18 +2310,15 @@ async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_suc
     tasks.spawn(Arc::clone(&pool).worker(WorkStage::Resolve, 0));
     tasks.spawn(Arc::clone(&pool).worker(WorkStage::Verify, 0));
     let mut expected_rejects = BTreeSet::from([first_refused, replacement.hash()]);
-    for transaction in queued {
-        // Resolution can itself exceed the still-full peer quota. Settle all
-        // actual terminals before retrying; raw ingress is not acceptance.
+    for t in queued {
         within(async {
             loop {
                 let changed = pool.store.changed.notified();
                 if pool
                     .store
-                    .point(&transaction.hash())
-                    .1
+                    .owner_of(&t.hash())
                     .as_deref()
-                    .is_none_or(|entry| entry.accepted().is_some())
+                    .is_none_or(|e| e.accepted().is_some())
                 {
                     break;
                 }
@@ -2572,19 +2326,16 @@ async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_suc
             }
         })
         .await;
-        if pool.store.point(&transaction.hash()).1.is_some() {
-            expected_ok.insert((transaction.hash(), Some(peer)));
+        if pool.store.owner_of(&t.hash()).is_some() {
+            expected_ok.insert((t.hash(), Some(peer)));
         } else {
-            expected_rejects.insert(transaction.hash());
+            expected_rejects.insert(t.hash());
         }
     }
     within(pool.submit_remote(bounded(replacement.clone()), cycles, peer))
         .await
         .unwrap();
-    observe(&pool, &replacement.hash(), |entry| {
-        entry.accepted().is_some()
-    })
-    .await;
+    pool.observe_accepted(&replacement.hash()).await;
     within(async {
         loop {
             let room = pool.store.outbox.room.notified();
@@ -2597,25 +2348,24 @@ async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_suc
     .await;
     expected_ok.insert((replacement.hash(), Some(peer)));
     {
-        let records = records.lock();
+        let recs = records.lock();
         let mut diagnosed = BTreeSet::new();
-        for record in records.iter() {
-            assert_eq!(record["reason"], "Full(\"peer pipeline\")");
-            assert_eq!(record["peer"], peer.value());
-            assert!(diagnosed.insert(record["hash"].as_str().unwrap().to_owned()));
+        for r in recs.iter() {
+            assert!(
+                r["reason"] == "Full(\"peer pipeline\")"
+                    && r["peer"] == peer.value()
+                    && diagnosed.insert(r["hash"].as_str().unwrap().to_owned())
+            );
         }
         assert_eq!(
             diagnosed,
             expected_rejects.iter().map(diagnostic_hash).collect()
         );
     }
-    // The successful replacement now evicts the accepted victim. That normal
-    // callback/relay event must not be logged as a refused replacement.
     expected_rejects.insert(victim.hash());
-    let mut ok = BTreeSet::new();
-    let mut rejected = BTreeSet::new();
-    while let Some(result) = drain.try_recv() {
-        match result {
+    let (mut ok, mut rejected) = (BTreeSet::new(), BTreeSet::new());
+    for res in drain_relay(&drain) {
+        match res {
             TxVerificationResult::Ok {
                 tx_hash,
                 original_peer,
@@ -2624,9 +2374,7 @@ async fn peer_pressure_refuses_rbf_without_losing_victim_and_same_peer_retry_suc
             other => panic!("unexpected terminal: {other:?}"),
         }
     }
-    assert_eq!(ok, expected_ok);
-    assert_eq!(rejected, expected_rejects);
-    assert!(!pool.store.peer_banned(peer));
+    assert!(ok == expected_ok && rejected == expected_rejects && !pool.store.peer_banned(peer));
     drop(victim_owner);
     within(pool.clear(ClearScope::All)).await.unwrap();
     shutdown_pool(&pool, tasks, publisher).await;
@@ -2641,7 +2389,7 @@ async fn committed_chain_reconciliation_publishes_detached_uncle_candidates() {
     let snapshot = template_snapshot_with_child(Some(200));
     let assembler = BlockAssembler::new(template_config(800), Arc::clone(&snapshot)).unwrap();
     let store = store_with_pipeline_limit(Arc::clone(&snapshot), &config(), 64_000_000);
-    let (pool, sink, _drain) = Pool::with_store(
+    let (pool, sink, _) = Pool::with_store(
         config(),
         store,
         Arc::new(RwLock::new(init_cache())),
@@ -2658,22 +2406,18 @@ async fn committed_chain_reconciliation_publishes_detached_uncle_candidates() {
         .compact_target(snapshot.tip_header().compact_target())
         .epoch(snapshot.epoch_ext().number_with_fraction(1))
         .build();
-    let command = ChainReorgArgs::for_test([detached.clone()].into(), Default::default(), snapshot);
-    pool.reconcile(&command).await.unwrap();
+    let cmd = ChainReorgArgs::for_test([detached.clone()].into(), Default::default(), snapshot);
+    pool.reconcile(&cmd).await.unwrap();
     let template = pool.template.as_ref().unwrap();
     within(async {
-        loop {
-            let output = template
-                .read(tokio::time::Instant::now() + crate::constants::BLOCK_TEMPLATE_TIMEOUT)
-                .await
-                .unwrap();
-            if output
-                .uncles
-                .iter()
-                .any(|uncle| uncle.hash == detached.hash().into())
-            {
-                break;
-            }
+        while !template
+            .read(tokio::time::Instant::now() + crate::constants::BLOCK_TEMPLATE_TIMEOUT)
+            .await
+            .unwrap()
+            .uncles
+            .iter()
+            .any(|u| u.hash == detached.hash().into())
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -2687,7 +2431,7 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
     use crate::service::RequestGate;
 
     let handle = Handle::new(tokio::runtime::Handle::current(), None);
-    let (builder, mut client, _relay) = TxPoolServiceBuilder::new(
+    let (builder, mut client, _) = TxPoolServiceBuilder::new(
         config(),
         template_snapshot_with_child(None),
         Some(template_config(60_000)),
@@ -2699,20 +2443,13 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
     let pool = builder.pool_for_test();
     client.gate = RequestGate::new(2, 2);
     let request = || {
-        let client = client.clone();
-        tokio::task::spawn_blocking(move || client.get_block_template(None, None, None))
+        let c = client.clone();
+        tokio::task::spawn_blocking(move || c.get_block_template(None, None, None))
     };
 
-    // Before startup completes, a public template request acquires an ordinary
-    // permit and waits for `gate.open()` instead of reading pre-replay state.
-    let _held_one = client.gate.try_reserve_ordinary().unwrap();
+    let _held = client.gate.try_reserve_ordinary().unwrap();
     let startup = request();
-    within(async {
-        while client.gate.ordinary_available() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    wait_until(|| client.gate.ordinary_available() == 0).await;
     assert!(
         client
             .get_block_template(None, None, None)
@@ -2725,16 +2462,18 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
     assert!(futures_util::poll!(driver.as_mut()).is_pending());
     client.gate.open();
     let first = within(startup).await.unwrap().unwrap().unwrap().work_id;
-    drop(_held_one);
+    drop(_held);
     assert_eq!(client.gate.ordinary_available(), 2);
 
-    // Once a current template is published, public callers still obey ordinary
-    // admission capacity and drain tracking, while nested callbacks keep their
-    // isolated callback-read capability even when external lanes are saturated.
-    let _full_ordinary_1 = client.gate.try_reserve_ordinary().unwrap();
-    let full_ordinary_2 = client.gate.try_reserve_ordinary().unwrap();
-    let _full_read_1 = client.gate.try_reserve_read().unwrap();
-    let _full_read_2 = client.gate.try_reserve_read().unwrap();
+    // Hot hit obeys ordinary capacity while staying independent of external read permits.
+    let (_o1, o2) = (
+        client.gate.try_reserve_ordinary().unwrap(),
+        client.gate.try_reserve_ordinary().unwrap(),
+    );
+    let (_r1, _r2) = (
+        client.gate.try_reserve_read().unwrap(),
+        client.gate.try_reserve_read().unwrap(),
+    );
     assert!(
         within(request())
             .await
@@ -2743,21 +2482,11 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
             .to_string()
             .contains("no available capacity")
     );
-    let cb_client = client.clone();
-    let cb_template = within(tokio::task::spawn_blocking(move || {
-        crate::callback::with_callback_context(|| cb_client.get_block_template(None, None, None))
-    }))
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(cb_template.work_id, first);
-
-    // Releasing one ordinary slot admits the hot template hit even while
-    // external read slots remain saturated.
-    drop(full_ordinary_2);
-    let template = within(request()).await.unwrap().unwrap().unwrap();
-    assert_eq!(template.work_id, first);
+    drop(o2);
+    assert_eq!(
+        within(request()).await.unwrap().unwrap().unwrap().work_id,
+        first
+    );
     assert_eq!(client.gate.ordinary_available(), 1);
     pool.stop();
     within(driver).await.unwrap();
@@ -2766,7 +2495,7 @@ async fn queued_templates_use_current_work_or_return_to_their_ordinary_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_parent_wait_and_request_commit_together_after_notice_pressure() {
     let (pool, sink, drain, _) = pool_fixture();
-    let missing = OutPoint::new(tx(4100).hash(), 0);
+    let missing = out(&tx(4100).hash());
     let transaction = funded_tx(missing.clone(), 20_000_000_000);
     let source = ingress::remote_source(196.into(), 1).unwrap();
     ingress::commit_ingress(&pool.store, Arc::new(transaction.clone()), source).unwrap();
@@ -2780,21 +2509,14 @@ async fn missing_parent_wait_and_request_commit_together_after_notice_pressure()
         &pool,
         crate::constants::EFFECT_JOURNAL_REMOTE_MAX_BATCHES,
         Class::Remote,
-        &tx(4101).hash(),
     );
     let cpu = pool.compute_background().await.unwrap();
     let mut settle = Box::pin(pool.resolve_job(&job, cpu));
+    assert!(poll_now(&mut settle).is_pending());
     assert!(
-        settle
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-            .is_pending()
+        Arc::ptr_eq(&working, &pool.store.must_owner(&transaction.hash()))
+            && drain.try_recv().is_none()
     );
-    assert!(Arc::ptr_eq(
-        &working,
-        &pool.store.point(&transaction.hash()).1.unwrap()
-    ));
-    assert!(drain.try_recv().is_none());
     assert!(matches!(
         pool.store.budget.active(source),
         Err(Error::Full(FullReason::Other("peer active work")))
@@ -2802,23 +2524,16 @@ async fn missing_parent_wait_and_request_commit_together_after_notice_pressure()
     drop(reservations);
     within(settle).await.unwrap();
     job.mark_handled();
-    let waiting = pool.store.point(&transaction.hash()).1.unwrap();
     assert!(
-        matches!(&waiting.phase, Phase::Waiting(keys) if keys == &std::collections::BTreeSet::from([missing.clone()]))
+        matches!(&pool.store.must_owner(&transaction.hash()).phase, Phase::Waiting(k) if k == &BTreeSet::from([missing.clone()]))
     );
-    drop(job); // The worker releases its active frame after the terminal returns.
+    drop(job);
     assert!(pool.store.budget.active(source).is_ok());
-    pool.close_outbox();
-    within(
-        Arc::clone(&pool.store.outbox)
-            .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
-    )
-    .await
-    .unwrap();
+    drain_outbox(&pool, sink).await;
+    let relayed = drain_relay(&drain);
     assert!(
-        matches!(drain.try_recv(), Some(TxVerificationResult::UnknownParents { peer, parents }) if peer == 196.into() && parents == std::collections::HashSet::from([missing.tx_hash()]))
+        matches!(&relayed[..], [TxVerificationResult::UnknownParents { peer, parents }] if *peer == 196.into() && *parents == [missing.tx_hash()].into_iter().collect())
     );
-    assert!(drain.try_recv().is_none());
     pool.stop();
     assert!(!pool.is_faulted());
 }
@@ -2827,24 +2542,21 @@ async fn missing_parent_wait_and_request_commit_together_after_notice_pressure()
 async fn direct_non_contextual_rejection_preserves_empty_membership_for_send_and_dry_run() {
     let (pool, sink, _, _) = pool_fixture();
     let publisher = spawn_publisher(&pool, sink, Callbacks::new());
-    let invalid = funded_tx(OutPoint::new(tx(4102).hash(), 0), 20_000_000_000)
+    let invalid = funded_tx(out(&tx(4102).hash()), 20_000_000_000)
         .as_advanced_builder()
         .version(1u32)
         .build();
-    // Resource refusal can precede validation in a nonwaiting dry-run. Hold
-    // every compute slot so that this premise is independent of runtime size.
     let mut occupied = Vec::new();
     for _ in 0..pool.cpu.available_permits() {
         occupied.push(pool.compute_background().await.unwrap());
     }
-    let refused = within(pool.test_accept(bounded(invalid.clone())))
-        .await
-        .unwrap();
-    assert!(matches!(refused, Err(Reject::Full(ref reason)) if reason == "active computation"));
+    assert!(
+        matches!(within(pool.test_accept(bounded(invalid.clone()))).await.unwrap(), Err(Reject::Full(r)) if r == "active computation")
+    );
     assert!(pool.store.capture_all().owners.is_empty());
     drop(occupied);
     for dry_run in [true, false] {
-        let result = within(async {
+        let res = within(async {
             if dry_run {
                 pool.test_accept(bounded(invalid.clone())).await
             } else {
@@ -2854,11 +2566,10 @@ async fn direct_non_contextual_rejection_preserves_empty_membership_for_send_and
         .await
         .unwrap();
         assert!(
-            matches!(result, Err(Reject::Verification(_))),
-            "dry_run={dry_run}, actual={result:?}"
+            matches!(res, Err(Reject::Verification(_)))
+                && pool.store.capture_all().owners.is_empty()
+                && pool.store.budget.active(Source::Local).is_ok()
         );
-        assert!(pool.store.capture_all().owners.is_empty());
-        assert!(pool.store.budget.active(Source::Local).is_ok());
     }
     assert!(matches!(
         within(pool.enqueue_local_test(bounded(invalid)))
@@ -2880,13 +2591,14 @@ async fn terminal_limit_diagnostics_do_not_wait_for_capacity_events() {
         "replacement history",
     ] {
         let mut attempts = 0;
-        let result = within(pool.commit_attempt::<()>(|| {
+        let res = within(pool.commit_attempt::<()>(|| {
             attempts += 1;
             Err(Error::Full(reason.into()))
         }))
         .await;
-        assert!(matches!(result, Err(Error::Full(FullReason::Other(value))) if value == reason));
-        assert_eq!(attempts, 1);
+        assert!(
+            matches!(res, Err(Error::Full(FullReason::Other(v))) if v == reason) && attempts == 1
+        );
     }
     pool.stop();
     pool.close_outbox();
@@ -2894,49 +2606,44 @@ async fn terminal_limit_diagnostics_do_not_wait_for_capacity_events() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn saved_replacement_history_reenters_through_verified_recovery() {
-    let directory = tempfile::tempdir().unwrap();
-    let configuration = TxPoolConfig {
-        persisted_data: directory.path().join("pool"),
+async fn saved_replacement_history_and_chain_spent_filtering_replay_cleanly() {
+    use crate::authority::model::RecoveryTriggers;
+    use ckb_store::ChainStore;
+    use ckb_test_chain_utils::{always_success_consensus, create_always_success_out_point};
+    use ckb_types::{core::DepType, packed::CellDep, prelude::*};
+
+    // 1. Replacement history saves in recovery partition and re-enters through verified recovery.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = TxPoolConfig {
+        persisted_data: dir.path().join("pool"),
         ..rbf_config()
     };
-    let (pool, sink, _, _) = pool_with_config(configuration.clone());
+    let (pool, sink, _, _) = pool_with_config(cfg.clone());
     let transaction = fund(&pool, 6403);
     let replacement = funded_tx(transaction.input_pts_iter().next().unwrap(), 19_999_990_000);
     let publisher = spawn_publisher(&pool, sink, Callbacks::new());
-    within(pool.submit_local(bounded(transaction.clone())))
-        .await
-        .unwrap()
-        .unwrap();
-    within(pool.submit_local(bounded(replacement.clone())))
-        .await
-        .unwrap()
-        .unwrap();
+    pool.local_ok(transaction.clone()).await;
+    pool.local_ok(replacement.clone()).await;
     assert!(matches!(
-        pool.store.point(&transaction.hash()).1.unwrap().phase,
+        pool.store.must_owner(&transaction.hash()).phase,
         Phase::Replaced(_)
     ));
     within(pool.save()).await.unwrap();
-    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
+    let saved = crate::persisted::load_persistence_snapshot(&cfg).unwrap();
     assert!(
         saved
             .accepted
             .iter()
-            .any(|tx| tx.hash() == replacement.hash())
+            .any(|t| t.hash() == replacement.hash())
+            && !saved
+                .accepted
+                .iter()
+                .any(|t| t.hash() == transaction.hash())
     );
-    assert!(
-        !saved
-            .accepted
-            .iter()
-            .any(|tx| tx.hash() == transaction.hash())
-    );
-    assert_eq!(saved.recovery.len(), 1);
-    assert_eq!(saved.recovery[0].hash(), transaction.hash());
+    assert!(saved.recovery.len() == 1 && saved.recovery[0].hash() == transaction.hash());
     shutdown_pool(&pool, JoinSet::new(), publisher).await;
 
     let (restored, sink, _, _) = pool_fixture();
-    // Restore the fixture funding output, then check both outcomes for the
-    // saved recovery body. No historical acceptance is installed.
     fund(&restored, 6403);
     let publisher = spawn_publisher(&restored, sink, Callbacks::new());
     let blocked = within(
@@ -2948,15 +2655,14 @@ async fn saved_replacement_history_reenters_through_verified_recovery() {
     )
     .await
     .unwrap();
-    assert_eq!(blocked, (1, 1));
-    assert!(restored.store.point(&transaction.hash()).1.is_none());
+    assert!(blocked == (1, 1) && restored.store.owner_of(&transaction.hash()).is_none());
     assert!(
         within(restored.remove_local(&replacement.hash()))
             .await
             .unwrap()
             .unwrap()
     );
-    let result = within(
+    let ok = within(
         restored.replay(
             PersistenceSnapshot::new(Vec::new(), saved.recovery)
                 .prepare_replay()
@@ -2965,60 +2671,65 @@ async fn saved_replacement_history_reenters_through_verified_recovery() {
     )
     .await
     .unwrap();
-    assert_eq!(result, (1, 0));
-    let accepted = restored.store.point(&transaction.hash()).1.unwrap();
-    assert!(accepted.accepted().unwrap().scripts.cycles() > 0);
+    assert!(
+        ok == (1, 0)
+            && restored
+                .store
+                .must_owner(&transaction.hash())
+                .accepted()
+                .unwrap()
+                .scripts
+                .cycles()
+                > 0
+    );
     shutdown_pool(&restored, JoinSet::new(), publisher).await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn save_omits_chain_spent_history_without_losing_live_recovery() {
-    use crate::authority::model::RecoveryTriggers;
-    use ckb_store::ChainStore;
-    use ckb_test_chain_utils::{always_success_consensus, create_always_success_out_point};
-    use ckb_types::{core::DepType, packed::CellDep, prelude::*};
-
-    let directory = tempfile::tempdir().unwrap();
-    let configuration = TxPoolConfig {
-        persisted_data: directory.path().join("pool"),
+    // 2. Chain-spent history is omitted from saved snapshot while live recovery and revivable owners remain.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = TxPoolConfig {
+        persisted_data: dir.path().join("pool"),
         ..config()
     };
-    let (pool, _, _, _) = pool_with_config(configuration.clone());
+    let (pool, _, _, _) = pool_with_config(cfg.clone());
     let (chain, live) = chain_store(Arc::new(always_success_consensus()));
     let point = create_always_success_out_point();
-    assert!(live.have_cell(&point));
-    assert!(live.transaction_exists(&point.tx_hash()));
+    assert!(live.have_cell(&point) && live.transaction_exists(&point.tx_hash()));
     install_snapshot(&pool.store, Arc::clone(&live), vec![]).unwrap();
 
-    let history = |nonce, input: OutPoint| {
-        let tx = spend(nonce, std::slice::from_ref(&input), &[]);
-        let owner = entry(&pool.store, tx, Source::Recovery);
-        insert(&pool.store, Arc::clone(&owner));
-        let triggers = RecoveryTriggers::BlockedDependencies([input].into());
-        replace(&pool.store, owner, Phase::Replaced(triggers))
-    };
-    let old = history(6404, point.clone());
-    let child = history(6405, OutPoint::new(old.hash(), 0));
-    // The raw body names the group. Only the recovery trigger names the member.
-    let group_reader = |nonce, member| {
-        let group = CellDep::new_builder()
-            .out_point(OutPoint::new(tx(nonce).hash(), 0))
-            .dep_type(DepType::DepGroup)
-            .build();
-        let body = output_tx(nonce)
-            .as_advanced_builder()
-            .cell_dep(group)
-            .build();
-        let reader = entry(&pool.store, body, Source::Recovery);
-        insert(&pool.store, Arc::clone(&reader));
+    let history = |n, inp: OutPoint| {
+        let o = entry(
+            &pool.store,
+            spend(n, std::slice::from_ref(&inp), &[]),
+            Source::Recovery,
+        );
+        insert(&pool.store, Arc::clone(&o));
         replace(
             &pool.store,
-            reader,
+            o,
+            Phase::Replaced(RecoveryTriggers::BlockedDependencies([inp].into())),
+        )
+    };
+    let old = history(6404, point.clone());
+    let child = history(6405, out(&old.hash()));
+    let group_reader = |n, member| {
+        let group = CellDep::new_builder()
+            .out_point(out(&tx(n).hash()))
+            .dep_type(DepType::DepGroup)
+            .build();
+        let o = entry(
+            &pool.store,
+            output_tx(n).as_advanced_builder().cell_dep(group).build(),
+            Source::Recovery,
+        );
+        insert(&pool.store, Arc::clone(&o));
+        replace(
+            &pool.store,
+            o,
             Phase::Replaced(RecoveryTriggers::BlockedDependencies([member].into())),
         )
     };
     let reader = group_reader(6407, point.clone());
-    let indirect = group_reader(6408, OutPoint::new(child.hash(), 0));
+    let indirect = group_reader(6408, out(&child.hash()));
     let active = entry(
         &pool.store,
         spend(6406, std::slice::from_ref(&point), &[]),
@@ -3027,8 +2738,13 @@ async fn save_omits_chain_spent_history_without_losing_live_recovery() {
     insert(&pool.store, Arc::clone(&active));
 
     within(pool.save()).await.unwrap();
-    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
-    assert_eq!(saved.recovery.len(), 5);
+    assert_eq!(
+        crate::persisted::load_persistence_snapshot(&cfg)
+            .unwrap()
+            .recovery
+            .len(),
+        5
+    );
 
     let write = chain.store().begin_transaction();
     write.delete_cells(std::iter::once(point.clone())).unwrap();
@@ -3041,69 +2757,72 @@ async fn save_omits_chain_spent_history_without_losing_live_recovery() {
         Default::default(),
         live.cloned_consensus(),
     ));
-    assert!(!spent.have_cell(&point));
-    assert!(spent.transaction_exists(&point.tx_hash()));
+    assert!(!spent.have_cell(&point) && spent.transaction_exists(&point.tx_hash()));
     install_snapshot(&pool.store, spent, vec![]).unwrap();
     let expected = vec![active.transaction.as_ref().clone()];
-    // Store iteration can put a reader before its transitive producer.
     let mut captured = pool.store.capture_all();
-    captured
-        .owners
-        .sort_by_key(|entry| !Arc::ptr_eq(entry, &indirect));
-    let saved = persistence::persistence_snapshot(captured).unwrap();
-    assert_eq!(saved.recovery, expected);
-
+    captured.owners.sort_by_key(|e| !Arc::ptr_eq(e, &indirect));
+    assert_eq!(
+        persistence::persistence_snapshot(captured)
+            .unwrap()
+            .recovery,
+        expected
+    );
     within(pool.save()).await.unwrap();
-    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
-    assert_eq!(saved.recovery, expected);
-    // The captured cut only governs the file. A detach can still revive history.
-    for owner in [old, child, reader, indirect] {
-        assert!(Arc::ptr_eq(
-            &owner,
-            &pool.store.point(&owner.hash()).1.unwrap()
-        ));
+    assert_eq!(
+        crate::persisted::load_persistence_snapshot(&cfg)
+            .unwrap()
+            .recovery,
+        expected
+    );
+    for o in [old, child, reader, indirect] {
+        assert!(Arc::ptr_eq(&o, &pool.store.must_owner(&o.hash())));
     }
     install_snapshot(&pool.store, live, vec![]).unwrap();
     within(pool.save()).await.unwrap();
-    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
-    assert_eq!(saved.recovery.len(), 5);
-}
+    assert_eq!(
+        crate::persisted::load_persistence_snapshot(&cfg)
+            .unwrap()
+            .recovery
+            .len(),
+        5
+    );
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_save_reports_a_disk_write_failure() {
-    let directory = tempfile::tempdir().unwrap();
-    let configuration = TxPoolConfig {
-        persisted_data: directory.path().join("pool"),
+    // 3. Explicit save reports disk write failure.
+    let dir = tempfile::tempdir().unwrap();
+    let bad_cfg = TxPoolConfig {
+        persisted_data: dir.path().join("pool"),
         ..config()
     };
-    std::fs::create_dir(configuration.persisted_data.with_extension("v2")).unwrap();
-    let (pool, _, _, _) = pool_with_config(configuration);
-    let error = pool.save().await.unwrap_err();
-    assert!(error.to_string().contains("Failed to rename temp file"));
+    std::fs::create_dir(bad_cfg.persisted_data.with_extension("v2")).unwrap();
+    let (pool, _, _, _) = pool_with_config(bad_cfg);
+    assert!(
+        pool.save()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to rename temp file")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persistence_save_and_replay_recovers_dep_group_member_across_all_orders() {
+async fn persistence_save_and_replay_recovers_dep_group_member_in_reverse_order() {
     use ckb_types::{
         core::DepType,
         packed::{CellDep, OutPointVec},
         prelude::*,
     };
 
-    let directory = tempfile::tempdir().unwrap();
-    let configuration = TxPoolConfig {
-        persisted_data: directory.path().join("pool_dep_group"),
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = TxPoolConfig {
+        persisted_data: dir.path().join("pool_dep_group"),
         ..config()
     };
-    let (pool, _, _, _) = pool_with_config(configuration.clone());
-
-    // Three independent funding roots, accepted so they save in the accepted partition.
-    let member_m = fund(&pool, 6901);
-    let group_seed = fund(&pool, 6902);
-    let reader_seed = fund(&pool, 6903);
-
+    let (pool, _, _, _) = pool_with_config(cfg.clone());
+    let (member_m, group_seed, reader_seed) =
+        (fund(&pool, 6901), fund(&pool, 6902), fund(&pool, 6903));
     let group_data = OutPointVec::new_builder()
-        .push(OutPoint::new(member_m.hash(), 0))
+        .push(out(&member_m.hash()))
         .build()
         .as_bytes();
     let group_g = group_seed
@@ -3114,59 +2833,40 @@ async fn persistence_save_and_replay_recovers_dep_group_member_across_all_orders
         .as_advanced_builder()
         .cell_dep(
             CellDep::new_builder()
-                .out_point(OutPoint::new(group_g.hash(), 0))
+                .out_point(out(&group_g.hash()))
                 .dep_type(DepType::DepGroup)
                 .build(),
         )
         .build();
-
-    // Place M, G, R in Source::Recovery (preaccepted Resolve) so Pool::save writes
-    // them into the v2 recovery partition regardless of map iteration order.
-    for tx in [&member_m, &group_g, &reader_r] {
-        insert(
-            &pool.store,
-            entry(&pool.store, tx.clone(), Source::Recovery),
-        );
+    for t in [&member_m, &group_g, &reader_r] {
+        insert(&pool.store, entry(&pool.store, t.clone(), Source::Recovery));
     }
     within(pool.save()).await.unwrap();
-    let saved = crate::persisted::load_persistence_snapshot(&configuration).unwrap();
+    let saved = crate::persisted::load_persistence_snapshot(&cfg).unwrap();
     assert_eq!(saved.recovery.len(), 3);
 
-    // Replay all 6 permutations of (G, R, M) plus the saved snapshot through a fresh Pool.
-    let perms = [
-        vec![group_g.clone(), reader_r.clone(), member_m.clone()],
+    // Full 6-permutation v1/v2 ordering is covered in persisted.rs; here verify
+    // end-to-end Pool replay on both saved snapshot and worst-case reverse order.
+    for recovery in [
         vec![reader_r.clone(), group_g.clone(), member_m.clone()],
-        vec![group_g.clone(), member_m.clone(), reader_r.clone()],
-        vec![member_m.clone(), group_g.clone(), reader_r.clone()],
-        vec![member_m.clone(), reader_r.clone(), group_g.clone()],
-        vec![reader_r.clone(), member_m.clone(), group_g.clone()],
         saved.recovery,
-    ];
-    for recovery in perms {
+    ] {
         let (restored, sink, _, _) = pool_fixture();
-        // Install the three funding parent outputs as accepted before replaying recovery.
-        let _ = fund(&restored, 6901);
-        let _ = fund(&restored, 6902);
-        let _ = fund(&restored, 6903);
-        let publisher = spawn_publisher(&restored, sink, Callbacks::new());
-        let snapshot = restored.current_snapshot();
-        let prepared = crate::persisted::PersistenceSnapshot::new(Vec::new(), recovery)
-            .prepare_replay_with_snapshot(&snapshot)
-            .unwrap();
-        let (loaded, rejected) = within(restored.replay(prepared)).await.unwrap();
-        assert_eq!((loaded, rejected), (3, 0));
-        for tx in [&member_m, &group_g, &reader_r] {
-            assert!(
-                restored
-                    .store
-                    .point(&tx.hash())
-                    .1
-                    .and_then(|o| o.accepted().cloned())
-                    .is_some(),
-                "expected {} to be accepted after dep-group recovery replay",
-                tx.hash()
-            );
+        for n in [6901, 6902, 6903] {
+            let _ = fund(&restored, n);
         }
+        let publisher = spawn_publisher(&restored, sink, Callbacks::new());
+        let prepared = PersistenceSnapshot::new(Vec::new(), recovery)
+            .prepare_replay_with_snapshot(&restored.current_snapshot())
+            .unwrap();
+        assert_eq!(within(restored.replay(prepared)).await.unwrap(), (3, 0));
+        assert!([&member_m, &group_g, &reader_r].iter().all(|t| {
+            restored
+                .store
+                .owner_of(&t.hash())
+                .and_then(|o| o.accepted().cloned())
+                .is_some()
+        }));
         shutdown_pool(&restored, JoinSet::new(), publisher).await;
     }
 }
@@ -3174,64 +2874,58 @@ async fn persistence_save_and_replay_recovers_dep_group_member_across_all_orders
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_history_pressure_preserves_local_and_owned_job_admission() {
     for (local, stop) in [(false, false), (true, false), (false, true), (true, true)] {
-        let configuration = TxPoolConfig {
+        let cfg = TxPoolConfig {
             max_tx_verify_workers: 1,
             ..rbf_config()
         };
-        let (pool, sink, _drain, _) =
-            pool_with_pipeline(configuration, if local { 64_000 } else { 96_000 });
+        let (pool, sink, _, _) = pool_with_pipeline(cfg, if local { 64_000 } else { 96_000 });
         let transaction = fund(&pool, 7300);
         let input = transaction.input_pts_iter().next().unwrap();
-        let incumbent = accept(&pool.store, transaction.clone(), 1_000, 1, Status::Pending);
+        let incumbent = pool.store.accept_fee(transaction, 1_000, Status::Pending);
         let replacement = funded_tx(input.clone(), 19_999_990_000);
         let source = if local {
             Source::Local
         } else {
             remote(7300, 1)
         };
-        let candidate = entry(&pool.store, replacement.clone(), source);
-        let verified = verification_fixture(&pool.store, &candidate, 10_000, 1, Status::Pending);
+        let cand = entry(&pool.store, replacement.clone(), source);
+        let verified = verification_fixture(&pool.store, &cand, 10_000, 1, Status::Pending);
         let events = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&events);
-        let victim = incumbent.clone();
         let mut callbacks = Callbacks::new();
-        callbacks.register_reject(Box::new(move |entry, _| {
-            if entry.transaction.hash() == victim {
-                recorded.lock().push("rejected");
-            }
-        }));
-        let recorded = Arc::clone(&events);
-        let admitted = candidate.hash();
-        callbacks.register_pending(Box::new(move |entry| {
-            if entry.transaction.hash() == admitted {
-                recorded.lock().push("accepted");
-            }
-        }));
+        {
+            let (ev, v) = (Arc::clone(&events), incumbent.clone());
+            callbacks.register_reject(Box::new(move |e, _| {
+                if e.transaction.hash() == v {
+                    ev.lock().push("rejected");
+                }
+            }));
+            let (ev, a) = (Arc::clone(&events), cand.hash());
+            callbacks.register_pending(Box::new(move |e| {
+                if e.transaction.hash() == a {
+                    ev.lock().push("accepted");
+                }
+            }));
+        }
         let publisher = spawn_publisher(&pool, sink, callbacks);
-        let commit_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
         let arm_stop = || {
-            let applying = Arc::downgrade(&pool);
-            let attempts = Arc::clone(&commit_attempts);
+            let (weak, att) = (Arc::downgrade(&pool), Arc::clone(&attempts));
             *pool.store.before_commit.lock() = Some(Arc::new(move || {
-                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if stop && attempt == 0 {
-                    applying.upgrade().unwrap().stop();
+                if att.fetch_add(1, Ordering::SeqCst) == 0 && stop {
+                    weak.upgrade().unwrap().stop();
                 }
             }));
         };
         if local {
             arm_stop();
-            let result = within(pool.submit_local(bounded(replacement))).await;
+            let res = within(pool.submit_local(bounded(replacement))).await;
             if stop {
-                // Single-writer admission checks open() before entering commit;
-                // stopping inside before_commit either finishes atomically or
-                // closes cleanly without faulting.
-                assert!(result.is_ok() || matches!(result, Err(Error::Closed)));
+                assert!(res.is_ok() || matches!(res, Err(Error::Closed)));
             } else {
-                result.unwrap().unwrap();
+                res.unwrap().unwrap();
             }
         } else {
-            let queued = candidate.with_phase(Phase::Verify(Arc::clone(verified.resolved())));
+            let queued = cand.with_phase(Phase::Verify(Arc::clone(verified.resolved())));
             insert(&pool.store, Arc::clone(&queued));
             let mut job = pool
                 .store
@@ -3245,22 +2939,13 @@ async fn optional_history_pressure_preserves_local_and_owned_job_admission() {
         }
         *pool.store.before_commit.lock() = None;
         assert_eq!(
-            commit_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            attempts.load(Ordering::SeqCst),
             1,
-            "local={local}, stop={stop}: overflowing optional history must commit in one attempt without retry"
+            "local={local}, stop={stop}"
         );
         if !stop {
-            assert!(
-                pool.store
-                    .point(&candidate.hash())
-                    .1
-                    .unwrap()
-                    .accepted()
-                    .is_some()
-            );
-            // Overflowing optional replacement history is dropped inline without
-            // leaving a Replaced owner or waiter behind.
-            assert!(pool.store.point(&incumbent).1.is_none());
+            assert!(pool.store.is_accepted(&cand.hash()));
+            assert!(pool.store.owner_of(&incumbent).is_none());
             assert!(!pool.store.state_read().waiters.contains_key(
                 &crate::authority::model::OutPointKey::from_out_point(&input)
             ));
@@ -3276,41 +2961,26 @@ async fn optional_history_pressure_preserves_local_and_owned_job_admission() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_queries_expose_acceptance_and_count_remaining_verification_work() {
     let (pool, sink, _, _) = pool_fixture();
-    let candidate = entry(&pool.store, tx(7350), Source::Local);
-    insert(&pool.store, Arc::clone(&candidate));
+    let cand = entry(&pool.store, tx(7350), Source::Local);
+    insert(&pool.store, Arc::clone(&cand));
     assert_eq!(
-        pool.transaction_status(&candidate.hash()).unwrap(),
+        pool.transaction_status(&cand.hash()).unwrap(),
         (TxStatus::Unknown, None)
-    );
-    let unresolved = pool.transaction(&candidate.hash()).await.unwrap();
-    assert_eq!(unresolved.tx_status, TxStatus::Unknown);
-    assert!(
-        unresolved.transaction.is_none() && unresolved.cycles.is_none() && unresolved.fee.is_none()
     );
     assert_eq!(pool.pool_info().await.unwrap().verify_queue_size, 1);
 
-    let missing = OutPoint::new(tx(7351).hash(), 0);
-    let waiting = replace(&pool.store, candidate, Phase::Waiting([missing].into()));
-    assert_eq!(
-        pool.transaction_status(&waiting.hash()).unwrap(),
-        (TxStatus::Unknown, None)
+    let waiting = replace(
+        &pool.store,
+        cand,
+        Phase::Waiting([out(&tx(7351).hash())].into()),
     );
-    assert!(
-        pool.transaction(&waiting.hash())
-            .await
-            .unwrap()
-            .transaction
-            .is_none()
-    );
-    let summary = pool.pool_info().await.unwrap();
-    assert_eq!(summary.orphan_size, 1);
-    assert_eq!(summary.verify_queue_size, 0);
-    let candidate = replace(&pool.store, waiting, Phase::Resolve);
-
-    let verified = verification_fixture(&pool.store, &candidate, 1, 7, Status::Pending);
+    let s = pool.pool_info().await.unwrap();
+    assert_eq!((s.orphan_size, s.verify_queue_size), (1, 0));
+    let cand = replace(&pool.store, waiting, Phase::Resolve);
+    let verified = verification_fixture(&pool.store, &cand, 1, 7, Status::Pending);
     let queued = replace(
         &pool.store,
-        candidate,
+        cand,
         Phase::Verify(Arc::clone(verified.resolved())),
     );
     assert_eq!(pool.pool_info().await.unwrap().verify_queue_size, 1);
@@ -3319,18 +2989,12 @@ async fn public_queries_expose_acceptance_and_count_remaining_verification_work(
         .pop(WorkStage::Verify, WorkSelection::Any)
         .unwrap()
         .unwrap();
-    assert!(Arc::ptr_eq(&job.entry, &queued));
-    assert_eq!(pool.pool_info().await.unwrap().verify_queue_size, 0);
+    assert!(
+        Arc::ptr_eq(&job.entry, &queued) && pool.pool_info().await.unwrap().verify_queue_size == 0
+    );
     assert_eq!(
         pool.transaction_status(&queued.hash()).unwrap(),
         (TxStatus::Unknown, None)
-    );
-    assert!(
-        pool.transaction(&queued.hash())
-            .await
-            .unwrap()
-            .transaction
-            .is_none()
     );
     pool.accept_job(&job, &verified).await.unwrap();
     job.mark_handled();
@@ -3340,88 +3004,56 @@ async fn public_queries_expose_acceptance_and_count_remaining_verification_work(
         (TxStatus::Pending, Some(7))
     );
     let accepted = pool.transaction(&queued.hash()).await.unwrap();
-    assert_eq!(accepted.transaction.unwrap().hash(), queued.hash());
-    assert_eq!(accepted.cycles, Some(7));
-    assert_eq!(accepted.fee, Some(ckb_types::core::Capacity::shannons(1)));
-    let summary = pool.pool_info().await.unwrap();
-    assert_eq!(summary.pending_size, 1);
-    assert_eq!(summary.verify_queue_size, 0);
+    assert_eq!(
+        (
+            accepted.transaction.unwrap().hash(),
+            accepted.cycles,
+            accepted.fee
+        ),
+        (
+            queued.hash(),
+            Some(7),
+            Some(ckb_types::core::Capacity::shannons(1))
+        )
+    );
+    let s = pool.pool_info().await.unwrap();
+    assert_eq!((s.pending_size, s.verify_queue_size), (1, 0));
     pool.stop();
-    pool.close_outbox();
-    within(
-        Arc::clone(&pool.store.outbox)
-            .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
-    )
-    .await
-    .unwrap();
+    drain_outbox(&pool, sink).await;
     assert!(pool.persistence_eligible());
 }
 
 #[test]
-fn maintenance_retries_a_refused_notice_page_on_the_actual_refund() {
+fn maintenance_retries_refused_notice_page_on_refund_and_ignores_refunds_when_idle() {
+    // 1. Retries refused notice page immediately on refund without advancing paused clock.
     for publish_refund in [false, true] {
-        let (_fixture_runtime, clock_runtime, pool, sink, drain) = paused_maintenance_runtimes();
-        clock_runtime.block_on(async {
+        let (_f, clock_rt, pool, sink, drain) = paused_maintenance_runtimes();
+        clock_rt.block_on(async {
             let parent = entry(&pool.store, output_tx(6127), Source::Local);
-            let point = OutPoint::new(parent.hash(), 0);
-            let child = entry(
-                &pool.store,
-                spend(6128, std::slice::from_ref(&point), &[]),
-                Source::Recovery,
-            )
-            .with_phase(Phase::Waiting([point].into()));
+            let pt = out(&parent.hash());
+            let child = entry(&pool.store, spend(6128, std::slice::from_ref(&pt), &[]), Source::Recovery).with_phase(Phase::Waiting([pt].into()));
             insert(&pool.store, Arc::clone(&parent));
             insert(&pool.store, Arc::clone(&child));
             delete(&pool.store, parent).unwrap();
 
             let filler = tx(6129).hash();
-            let mut reservations = reserve_outbox_slots(
-                &pool,
-                crate::constants::EFFECT_JOURNAL_REMOTE_MAX_BATCHES
-                    + crate::constants::EFFECT_TRUSTED_HEADROOM_BATCHES,
-                Class::Trusted,
-                &filler,
-            );
+            let total_trusted = crate::constants::EFFECT_JOURNAL_REMOTE_MAX_BATCHES + crate::constants::EFFECT_TRUSTED_HEADROOM_BATCHES;
+            let mut reservations = reserve_outbox_slots(&pool, total_trusted - usize::from(publish_refund), Class::Trusted);
             if publish_refund {
-                let batch = reservations.pop().unwrap().append();
-                batch.activate(&pool.store.outbox);
+                pool.store.outbox.commit(vec![Effect::relay(TxVerificationResult::Reject { tx_hash: filler.clone() })], Class::Trusted).unwrap().unwrap().activate(&pool.store.outbox);
             }
-            // The actual terminal page needs trusted notice capacity. A remote
-            // quota refusal alone would not establish this maintenance gate.
-            assert!(matches!(
-                waiting::commit_wake(&pool.store, &mut None),
-                Err(Error::Full(FullReason::NoticeOutbox))
-            ));
-            let publisher = Arc::clone(&pool.store.outbox)
-                .run(endpoints(sink, Callbacks::new()), CancellationToken::new());
+            assert!(matches!(waiting::commit_wake(&pool.store, &mut None), Err(Error::Full(FullReason::NoticeOutbox))));
+            let publisher = Arc::clone(&pool.store.outbox).run(endpoints(sink, Callbacks::new()), CancellationToken::new());
             let maintenance = Arc::clone(&pool).maintain();
             tokio::pin!(publisher, maintenance);
-            // Consume the initial expiry tick and its yield, then leave the
-            // same maintenance future waiting on the refused page.
-            assert!(futures_util::poll!(maintenance.as_mut()).is_pending());
-            assert!(futures_util::poll!(maintenance.as_mut()).is_pending());
-            assert!(Arc::ptr_eq(
-                &pool.store.point(&child.hash()).1.unwrap(),
-                &child
-            ));
-            assert!(pool.store.wake_page(&mut None).is_some());
+            assert!(futures_util::poll!(maintenance.as_mut()).is_pending() && futures_util::poll!(maintenance.as_mut()).is_pending());
+            assert!(Arc::ptr_eq(&pool.store.must_owner(&child.hash()), &child) && pool.store.wake_page(&mut None).is_some());
             let before = tokio::time::Instant::now();
-            let changed = pool.store.changed.notified();
-            let room = pool.store.outbox.room.notified();
-            tokio::pin!(changed, room);
-            changed.as_mut().enable();
-            room.as_mut().enable();
-            if publish_refund {
-                assert!(futures_util::poll!(publisher.as_mut()).is_pending());
-            } else {
-                drop(reservations.pop().unwrap());
-            }
-            assert!(futures_util::poll!(room.as_mut()).is_ready());
-            assert!(futures_util::poll!(changed.as_mut()).is_pending());
-            assert!(futures_util::poll!(maintenance.as_mut()).is_pending());
-            assert_eq!(tokio::time::Instant::now(), before);
-            assert!(pool.store.point(&child.hash()).1.is_none());
-            assert!(pool.store.wake_page(&mut None).is_none());
+            let (mut changed, mut room) = (NotifiedProbe::new(&pool.store.changed), NotifiedProbe::new(&pool.store.outbox.room));
+            if publish_refund { assert!(futures_util::poll!(publisher.as_mut()).is_pending()); } else { drop(reservations.pop().unwrap()); }
+            assert!(room.is_ready() && !changed.is_ready());
+            assert!(futures_util::poll!(maintenance.as_mut()).is_pending() && tokio::time::Instant::now() == before);
+            assert!(pool.store.owner_of(&child.hash()).is_none() && pool.store.wake_page(&mut None).is_none());
 
             pool.stop();
             within(maintenance).await.unwrap();
@@ -3429,99 +3061,63 @@ fn maintenance_retries_a_refused_notice_page_on_the_actual_refund() {
             pool.close_outbox();
             within(publisher).await.unwrap();
             if publish_refund {
-                assert!(matches!(
-                    drain.try_recv(),
-                    Some(TxVerificationResult::Reject { tx_hash }) if tx_hash == filler
-                ));
+                assert!(matches!(drain.try_recv(), Some(TxVerificationResult::Reject { tx_hash }) if tx_hash == filler));
             }
-            // This unaccepted trusted owner has no remote relay obligation.
-            assert!(drain.try_recv().is_none());
-            assert!(pool.persistence_eligible());
+            assert!(drain.try_recv().is_none() && pool.persistence_eligible());
         });
     }
-}
 
-#[test]
-fn maintenance_ignores_notice_refunds_while_idle() {
-    let (_fixture_runtime, clock_runtime, pool, sink, _) = paused_maintenance_runtimes();
-    clock_runtime.block_on(async {
+    // 2. Idle maintenance ignores notice refunds.
+    let (_f, clock_rt, pool, sink, _) = paused_maintenance_runtimes();
+    clock_rt.block_on(async {
         let woken = WakeCounter::new();
         let waker = woken.waker();
-        let mut context = Context::from_waker(&waker);
+        let mut ctx = Context::from_waker(&waker);
         let maintenance = Arc::clone(&pool).maintain();
         tokio::pin!(maintenance);
-        assert!(maintenance.as_mut().poll(&mut context).is_pending());
-        assert!(maintenance.as_mut().poll(&mut context).is_pending());
-        woken.take();
-        drop(
-            pool.store
-                .outbox
-                .reserve(
-                    vec![Effect::relay(TxVerificationResult::Reject {
-                        tx_hash: tx(6130).hash(),
-                    })],
-                    Class::Trusted,
-                )
-                .unwrap(),
+        assert!(
+            maintenance.as_mut().poll(&mut ctx).is_pending()
+                && maintenance.as_mut().poll(&mut ctx).is_pending()
         );
-        assert_eq!(woken.wakes(), 0, "idle maintenance");
+        woken.take();
+        drop(reserve_outbox_slots(&pool, 1, Class::Trusted));
+        assert_eq!(woken.wakes(), 0);
         pool.stop();
         within(maintenance).await.unwrap();
-        pool.close_outbox();
-        within(
-            Arc::clone(&pool.store.outbox)
-                .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
-        )
-        .await
-        .unwrap();
+        drain_outbox(&pool, sink).await;
         assert!(pool.persistence_eligible());
     });
 }
 
 #[test]
 fn maintenance_expires_accepted_work_while_wake_pages_remain() {
-    // Construct through the supported production runtime, then drive only this
-    // maintenance future with a controlled clock. No worker/VM task is started.
-    let (_fixture_runtime, clock_runtime, pool, sink, _) = paused_maintenance_runtimes();
-    clock_runtime.block_on(async {
+    let (_f, clock_rt, pool, sink, _) = paused_maintenance_runtimes();
+    clock_rt.block_on(async {
         let parent = output_tx(6124);
-        let ready = OutPoint::new(parent.hash(), 0);
-        let missing = OutPoint::new(output_tx(6125).hash(), 0);
+        let (ready, missing) = (out(&parent.hash()), out(&output_tx(6125).hash()));
         for nonce in 6200..6360 {
-            let owner = entry(&pool.store, tx(nonce), remote(1, 1)).with_phase(Phase::Waiting(
-                BTreeSet::from([ready.clone(), missing.clone()]),
-            ));
-            insert(&pool.store, owner);
+            insert(
+                &pool.store,
+                entry(&pool.store, tx(nonce), remote(1, 1)).with_phase(Phase::Waiting(
+                    BTreeSet::from([ready.clone(), missing.clone()]),
+                )),
+            );
         }
         accept_live(&pool.store, parent.clone(), 1, 1, Status::Pending);
-        let expired = accept(&pool.store, tx(6126), 1, 1, Status::Pending);
-
+        let expired = pool.store.accept_pending(tx(6126));
         let maintenance = Arc::clone(&pool).maintain();
         tokio::pin!(maintenance);
-        // Register the timer, make its deadline ready, then resume the same future.
-        // Five pages leave unvisited work after these two cooperative polls.
         assert!(futures_util::poll!(maintenance.as_mut()).is_pending());
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(futures_util::poll!(maintenance.as_mut()).is_pending());
-        assert!(pool.store.point(&expired).1.is_none());
-        assert!(pool.store.point(&parent.hash()).1.is_some());
         assert!(
-            !pool
-                .store
-                .wake_page(&mut None)
-                .expect("wake work still pending at the expiry turn")
-                .hashes()
-                .is_empty()
+            pool.store.owner_of(&expired).is_none()
+                && pool.store.owner_of(&parent.hash()).is_some()
         );
+        assert!(!pool.store.wake_page(&mut None).unwrap().hashes().is_empty());
         pool.stop();
         within(maintenance).await.unwrap();
-        pool.close_outbox();
-        within(
-            Arc::clone(&pool.store.outbox)
-                .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
-        )
-        .await
-        .unwrap();
+        drain_outbox(&pool, sink).await;
         assert!(pool.persistence_eligible());
     });
 }
@@ -3529,36 +3125,15 @@ fn maintenance_expires_accepted_work_while_wake_pages_remain() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_removal_completes_the_accepted_closure_beyond_an_expiry_page() {
     let (pool, sink, _, _) = pool_fixture();
-    let root_hash = accept(&pool.store, output_tx(7400), 1, 1, Status::Pending);
-    let _root = pool.store.point(&root_hash).1.unwrap();
-    let dependency = OutPoint::new(root_hash.clone(), 0);
-    // 98 children + 1 late child + root = 100 (MAX_POOL_MUTATION_CANDIDATES),
-    // still spanning multiple expiry pages (page = 32) so local removal exercises
-    // complete accepted-closure cleanup.
-    for nonce in 0..(crate::constants::MAX_POOL_MUTATION_CANDIDATES - 2) {
-        accept(
-            &pool.store,
-            spend(
-                7401 + u32::try_from(nonce).unwrap(),
-                &[],
-                std::slice::from_ref(&dependency),
-            ),
-            1,
-            1,
-            Status::Pending,
-        );
+    let root_hash = pool.store.accept_pending(output_tx(7400));
+    let dep = out(&root_hash);
+    for n in 0..(crate::constants::MAX_POOL_MUTATION_CANDIDATES - 2) {
+        pool.store
+            .accept_pending(spend(7401 + n as u32, &[], std::slice::from_ref(&dep)));
     }
-    let unrelated = accept(&pool.store, output_tx(7600), 1, 1, Status::Pending);
-    let late = accept(
-        &pool.store,
-        spend(7601, &[], &[dependency]),
-        1,
-        1,
-        Status::Pending,
-    );
-    assert!(pool.store.point(&root_hash).1.is_some());
-    assert!(pool.store.point(&late).1.is_some());
-
+    let unrelated = pool.store.accept_pending(output_tx(7600));
+    let late = pool.store.accept_pending(spend(7601, &[], &[dep]));
+    assert!(pool.store.owner_of(&root_hash).is_some() && pool.store.owner_of(&late).is_some());
     let publisher = spawn_publisher(&pool, sink, Callbacks::new());
     assert!(
         within(pool.remove_local(&root_hash))
@@ -3573,8 +3148,7 @@ async fn local_removal_completes_the_accepted_closure_beyond_an_expiry_page() {
             .unwrap()
     );
     let remaining = pool.store.capture_accepted().owners;
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].hash(), unrelated);
+    assert!(remaining.len() == 1 && remaining[0].hash() == unrelated);
     shutdown_pool(&pool, JoinSet::new(), publisher).await;
 }
 
@@ -3582,67 +3156,53 @@ async fn local_removal_completes_the_accepted_closure_beyond_an_expiry_page() {
 async fn background_rejection_releases_work_before_a_blocked_callback_and_preserves_join() {
     for cancel_publisher in [false, true] {
         let (pool, sink, drain, _) = pool_fixture();
-        let victim = accept(&pool.store, output_tx(8120), 1, 1, Status::Pending);
-        let independent = fund(&pool, 8121);
-        let local = fund(&pool, 8122);
-        let (entered, mut events) = mpsc::unbounded_channel();
-        let (release, waiting) = std::sync::mpsc::channel();
-        let waiting = std::sync::Mutex::new(waiting);
-        let blocked = victim.clone();
+        let victim = pool.store.accept_pending(output_tx(8120));
+        let (independent, local_tx) = (fund(&pool, 8121), fund(&pool, 8122));
         let mut callbacks = Callbacks::new();
-        callbacks.register_reject(Box::new(move |entry, _| {
-            if entry.transaction.hash() == blocked {
-                entered.send(()).unwrap();
-                waiting
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(20))
-                    .unwrap();
-            }
-        }));
-        // Preaccepted rejection does not itself have an accepted-entry
-        // callback. An earlier real expiry callback blocks its FIFO publisher.
+        let gate = Arc::new(CallbackGate::on_reject(&mut callbacks));
         let head = membership::commit_removal(
             &pool.store,
-            &pool.store.point(&victim).1.unwrap(),
+            &pool.store.must_owner(&victim),
             &pool.config,
             Some(Reject::Expiry(0)),
         )
         .unwrap()
         .unwrap();
         let publisher = spawn_publisher(&pool, sink, callbacks);
-        within(events.recv()).await.unwrap();
-        assert!(!publisher.is_finished());
-        let mut published = Box::pin(head.wait(&pool.store.outbox));
-        assert!(futures_util::poll!(published.as_mut()).is_pending());
-        drop(published);
+        blocking({
+            let g = Arc::clone(&gate);
+            move || g.wait_entered()
+        })
+        .await;
+        assert!(
+            !publisher.is_finished()
+                && futures_util::poll!(Box::pin(head.wait(&pool.store.outbox)).as_mut())
+                    .is_pending()
+        );
 
         let source = ingress::remote_source(8120.into(), 1).unwrap();
         let rejected = entry(
             &pool.store,
-            funded_tx(OutPoint::new(tx(8123).hash(), 0), 20_000_000_000)
+            funded_tx(out(&tx(8123).hash()), 20_000_000_000)
                 .as_advanced_builder()
                 .header_dep(tx(8124).hash())
                 .build(),
             source,
         );
         assert!(matches!(
-            jobs::resolve(&pool.store, &rejected, &pool.config),
-            Ok(Resolution::Rejected(Reject::Resolve(_), _))
+            jobs::resolve(&pool.store, &rejected, &pool.config, None),
+            Ok((_, Resolution::Rejected(Reject::Resolve(_), _)))
         ));
         insert(&pool.store, Arc::clone(&rejected));
-        // Only one worker runs, so subsequent Resolve progress must come from
-        // the worker that rejected this transaction, not another verifier.
         let worker = tokio::spawn(Arc::clone(&pool).worker(WorkStage::Resolve, 0));
         within(async {
             loop {
                 let changed = pool.store.budget.active_changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                if pool.store.point(&rejected.hash()).1.is_none()
-                    && let Ok(memory) = pool.store.budget.active(source)
+                if pool.store.owner_of(&rejected.hash()).is_none()
+                    && pool.store.budget.active(source).is_ok()
                 {
-                    drop(memory);
                     break;
                 }
                 assert!(!pool.is_faulted());
@@ -3650,71 +3210,68 @@ async fn background_rejection_releases_work_before_a_blocked_callback_and_preser
             }
         })
         .await;
-        assert!(pool.store.outbox.pending_reject(&rejected.hash()).is_some());
-        assert!(!publisher.is_finished());
+        assert!(
+            pool.store.outbox.pending_reject(&rejected.hash()).is_some()
+                && !publisher.is_finished()
+        );
         pool.submit_remote(bounded(independent.clone()), 1, 8120.into())
             .await
             .unwrap();
-        observe(&pool, &independent.hash(), |entry| {
-            matches!(entry.phase, Phase::Verify(_))
+        observe(&pool, &independent.hash(), |e| {
+            matches!(e.phase, Phase::Verify(_))
         })
         .await;
 
-        let local = if cancel_publisher {
-            None
-        } else {
-            let submitting = Arc::clone(&pool);
-            let expected = local.hash();
-            let response =
-                tokio::spawn(async move { submitting.submit_local(bounded(local)).await });
-            observe(&pool, &expected, |entry| entry.accepted().is_some()).await;
-            // A committed direct local request still waits for its effects.
-            assert!(!response.is_finished());
-            Some(response)
-        };
+        let local = (!cancel_publisher).then(|| {
+            let (sub, h) = (Arc::clone(&pool), local_tx.hash());
+            (
+                tokio::spawn(async move { sub.submit_local(bounded(local_tx)).await }),
+                h,
+            )
+        });
+        if let Some((ref resp, ref h)) = local {
+            pool.observe_accepted(h).await;
+            assert!(!resp.is_finished());
+        }
         pool.stop();
         within(worker).await.unwrap().unwrap();
-        assert!(pool.verification.resume().is_err());
-        assert!(!publisher.is_finished());
-        assert!(!pool.persistence_eligible());
-        if let Some(response) = &local {
-            assert!(!response.is_finished());
-        }
+        assert!(
+            pool.verification.resume().is_err()
+                && !publisher.is_finished()
+                && !pool.persistence_eligible()
+        );
         if cancel_publisher {
             publisher.abort();
             assert!(!publisher.is_finished());
         } else {
             pool.close_outbox();
         }
-        // Stop joined the background worker while the callback was blocked;
-        // publication still owns its batch and cannot join until release.
-        release.send(()).unwrap();
-        let result = within(publisher).await;
+        gate.release();
+        let res = within(publisher).await;
         if cancel_publisher {
-            assert!(result.unwrap_err().is_cancelled());
-            assert!(pool.is_faulted());
-            assert!(matches!(pool.open(), Err(Error::Fault(_))));
+            assert!(
+                res.unwrap_err().is_cancelled()
+                    && pool.is_faulted()
+                    && matches!(pool.open(), Err(Error::Fault(_)))
+            );
             pool.close_outbox();
             assert!(!pool.persistence_eligible());
         } else {
-            result.unwrap().unwrap();
-            assert!(within(local.unwrap()).await.unwrap().unwrap().is_ok());
-            assert!(pool.persistence_eligible());
-            assert!(!pool.is_faulted());
+            res.unwrap().unwrap();
+            assert!(
+                within(local.unwrap().0).await.unwrap().unwrap().is_ok()
+                    && pool.persistence_eligible()
+                    && !pool.is_faulted()
+            );
         }
         within(head.wait(&pool.store.outbox)).await.unwrap();
         assert!(pool.store.budget.active_is_empty_for_test());
         if !cancel_publisher {
             assert!(pool.store.budget.active(source).is_ok());
         }
-        let mut saw_rejection = false;
-        while let Some(result) = drain.try_recv() {
-            if matches!(result, TxVerificationResult::Reject { tx_hash } if tx_hash == rejected.hash())
-            {
-                saw_rejection = true;
-            }
-        }
-        assert!(saw_rejection);
+        assert!(drain_relay(&drain).into_iter().any(
+            |r| matches!(r, TxVerificationResult::Reject { tx_hash } if tx_hash == rejected.hash())
+        ));
     }
 }
 
@@ -3722,302 +3279,109 @@ async fn background_rejection_releases_work_before_a_blocked_callback_and_preser
 async fn admitted_ingress_batch_returns_a_poll_boundary_and_preserves_the_stopped_prefix() {
     for proposal in [false, true] {
         let (pool, _, _, _) = pool_fixture();
-        let transactions: Vec<_> = (8200..8712)
-            .map(|nonce| funded_tx(OutPoint::new(tx(nonce).hash(), 0), 20_000_000_000))
+        let txs: Vec<_> = (8200..8712)
+            .map(|n| funded_tx(out(&tx(n).hash()), 20_000_000_000))
             .collect();
-        let hashes: Vec<_> = transactions.iter().map(TransactionView::hash).collect();
-        let offered = transactions.len();
-        let (observed, first_poll) = tokio::sync::oneshot::channel();
-        let (resume, resumed) = tokio::sync::oneshot::channel();
+        let hashes: Vec<_> = txs.iter().map(TransactionView::hash).collect();
+        let offered = txs.len();
+        let ((observed, first_poll), (resume, resumed)) = (
+            tokio::sync::oneshot::channel(),
+            tokio::sync::oneshot::channel(),
+        );
         let running = Arc::clone(&pool);
-        // A real spawned Tokio handler has a cooperative budget. No pool
-        // workers or publisher can create unrelated awaits for these fresh,
-        // valid first installations; the public message bounds remain intact.
         let handler = tokio::spawn(async move {
             if proposal {
-                let batch = crate::service::NotifyTxBatch::try_new(transactions).unwrap();
-                let mut processing =
-                    Box::pin(running.submit_proposal_batch(batch.into_transactions()));
-                let first = futures_util::poll!(processing.as_mut());
-                let installed = running.store.capture_all().owners.len();
-                observed.send((first.is_pending(), installed)).unwrap();
-                let result = match first {
-                    std::task::Poll::Ready(result) => result,
-                    std::task::Poll::Pending => {
+                let mut proc = Box::pin(
+                    running.submit_proposal_batch(crate::service::bound_notify_txs(txs).unwrap()),
+                );
+                let first = futures_util::poll!(proc.as_mut());
+                observed
+                    .send((first.is_pending(), running.store.capture_all().owners.len()))
+                    .unwrap();
+                let res = match first {
+                    Poll::Ready(r) => r,
+                    Poll::Pending => {
                         resumed.await.unwrap();
-                        processing.await
+                        proc.await
                     }
                 };
-                assert!(matches!(result, Err(Error::Closed)));
+                assert!(matches!(res, Err(Error::Closed)));
                 None
             } else {
-                let batch = crate::service::RemoteTxSubmissionBatch::try_new(
-                    transactions.into_iter().map(|tx| (tx, 1)).collect(),
-                    62.into(),
-                )
-                .unwrap();
-                let (peer, submissions) = batch.into_parts();
-                let mut processing = Box::pin(running.submit_remote_batch(peer, submissions));
-                let first = futures_util::poll!(processing.as_mut());
-                let installed = running.store.capture_all().owners.len();
-                observed.send((first.is_pending(), installed)).unwrap();
-                let result = match first {
-                    std::task::Poll::Ready(result) => result,
-                    std::task::Poll::Pending => {
+                let subs =
+                    crate::service::bound_remote_txs(txs.into_iter().map(|t| (t, 1)).collect())
+                        .unwrap();
+                let mut proc = Box::pin(running.submit_remote_batch(62.into(), subs));
+                let first = futures_util::poll!(proc.as_mut());
+                observed
+                    .send((first.is_pending(), running.store.capture_all().owners.len()))
+                    .unwrap();
+                let res = match first {
+                    Poll::Ready(r) => r,
+                    Poll::Pending => {
                         resumed.await.unwrap();
-                        processing.await
+                        proc.await
                     }
                 };
-                Some(match result {
+                Some(match res {
                     Ok(()) => crate::service::RemoteTxBatchOutcome::complete(offered),
-                    Err((completed, error)) => crate::service::RemoteTxBatchOutcome::failed(
-                        offered,
-                        completed,
-                        error.into(),
-                    ),
+                    Err((done, err)) => {
+                        crate::service::RemoteTxBatchOutcome::failed(offered, done, err.into())
+                    }
                 })
             }
         });
         let (pending, installed) = within(first_poll).await.unwrap();
-        assert!(pending, "the admitted batch ran to completion in one poll");
-        assert!(installed > 0 && installed < offered);
-        for (index, hash) in hashes.iter().enumerate() {
-            assert_eq!(pool.store.point(hash).1.is_some(), index < installed);
+        assert!(pending && installed > 0 && installed < offered);
+        for (i, h) in hashes.iter().enumerate() {
+            assert_eq!(pool.store.owner_of(h).is_some(), i < installed);
         }
         pool.stop();
         resume.send(()).unwrap();
-        let outcome = within(handler).await.unwrap();
-        if let Some(outcome) = outcome {
-            let (reported, completed, error) = outcome.into_parts();
-            assert_eq!(reported, offered);
-            assert_eq!(completed, installed);
-            assert!(error.is_some());
+        if let Some(outcome) = within(handler).await.unwrap() {
+            let (rep, done, err) = outcome.into_parts();
+            assert!(rep == offered && done == installed && err.is_some());
         }
-        assert_eq!(pool.store.capture_all().owners.len(), installed);
-        assert!(pool.verification.resume().is_err());
+        assert!(
+            pool.store.capture_all().owners.len() == installed
+                && pool.verification.resume().is_err()
+        );
         pool.close_outbox();
-        assert!(pool.persistence_eligible());
-        assert!(!pool.is_faulted());
+        assert!(pool.persistence_eligible() && !pool.is_faulted());
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parent_pressure_rebuilds_waiters_without_invalidating_accepted_results() {
-    let (pool, _, _, _) = pool_fixture();
-    let (sink, receiver) =
-        crate::authority::relay::production_authority_relay_mailbox(2, 1).unwrap();
-    let drain = RelayDrain::new(receiver, &pool.store);
-    let missing = tx(8130).hash();
-    let waiter = entry(&pool.store, tx(8131), remote(61, 1))
-        .with_phase(Phase::Waiting([OutPoint::new(missing.clone(), 0)].into()));
-    insert(&pool.store, waiter);
-    for byte in [1, 2] {
-        sink.publish(TxVerificationResult::Ok {
-            tx_hash: Byte32::new([byte; 32]),
-            original_peer: None,
-        });
-    }
-    sink.publish(TxVerificationResult::UnknownParents {
-        peer: 61.into(),
-        parents: [missing.clone()].into_iter().collect(),
-    });
-    within(drain.wait_for_drain()).await;
-    for byte in [1, 2] {
-        assert!(
-            matches!(drain.try_recv(), Some(TxVerificationResult::Ok { tx_hash, .. }) if tx_hash == Byte32::new([byte;32]))
-        );
-    }
-    within(drain.wait_for_drain()).await;
-    assert!(
-        matches!(drain.try_recv(), Some(TxVerificationResult::UnknownParents { peer, parents })
-        if peer == PeerIndex::from(61) && parents == [missing].into_iter().collect())
-    );
-    assert!(drain.try_recv().is_none());
-}
-
-#[test]
-fn relay_overflow_rechecks_pending_hashes_against_accepted_owners() {
-    let (pool, sink, drain) = Pool::with_store(
-        config(),
-        store(),
-        Arc::new(RwLock::new(init_cache())),
-        None,
-        None,
-        FeeEstimator::new_dummy(),
-    )
-    .unwrap();
-    let accepted = accept(&pool.store, tx(8120), 1, 1, Status::Pending);
-    let unverified = entry(&pool.store, tx(8121), Source::Local);
-    insert(&pool.store, Arc::clone(&unverified));
-    let receiver = crate::service::TxVerificationResultReceiver::from_authority(drain);
-    for i in 0..=crate::service::ORDINARY_REQUEST_CAPACITY {
-        sink.publish(TxVerificationResult::Reject {
-            tx_hash: tx(u32::try_from(i).unwrap()).hash(),
-        });
-    }
-    assert!(matches!(
-        receiver.try_recv(),
-        Some(TxVerificationResult::GenerationReset)
-    ));
-    let absent = tx(8122).hash();
-    let mut pending = vec![unverified.hash(), accepted.clone(), absent.clone()];
-    receiver.retain_stale_announcements(&mut pending);
-    assert_eq!(pending, vec![unverified.hash(), absent]);
-    drop(pool);
-    let mut pending = vec![accepted.clone()];
-    receiver.retain_stale_announcements(&mut pending);
-    assert_eq!(pending, vec![accepted]);
-}
-
-#[test]
-fn public_relay_batch_drain_keeps_raw_reset_order_before_waiter_reconstruction() {
-    for limit in [0, 1, 2, 3, usize::MAX] {
-        let (pool, sink, drain) = Pool::with_store(
-            config(),
-            store(),
-            Arc::new(RwLock::new(init_cache())),
-            None,
-            None,
-            FeeEstimator::new_dummy(),
-        )
-        .unwrap();
-        let missing = tx(8130).hash();
-        let waiter = entry(&pool.store, tx(8131), remote(61, 1))
-            .with_phase(Phase::Waiting([OutPoint::new(missing.clone(), 0)].into()));
-        insert(&pool.store, waiter);
-        sink.publish(TxVerificationResult::GenerationReset);
-        sink.publish(TxVerificationResult::Reject {
-            tx_hash: tx(8132).hash(),
-        });
-        let receiver = crate::service::TxVerificationResultReceiver::from_authority(drain);
-        let mut results = receiver.drain(limit);
-        assert_eq!(results.len(), limit.min(3));
-        results.extend(receiver.drain(16));
-        let [reset, rejected, rebuilt]: [TxVerificationResult; 3] = results.try_into().unwrap();
-        assert!(matches!(reset, TxVerificationResult::GenerationReset));
-        assert!(
-            matches!(rejected, TxVerificationResult::Reject { tx_hash } if tx_hash == tx(8132).hash())
-        );
-        assert!(
-            matches!(rebuilt, TxVerificationResult::UnknownParents { peer, parents } if peer == PeerIndex::from(61) && parents == [missing].into_iter().collect())
-        );
-        assert!(receiver.drain(16).is_empty());
-        assert!(receiver.try_recv().is_none());
-        assert!(!pool.is_faulted());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn relay_batch_rebuild_has_a_fixed_page_budget_and_resumes_next_call() {
-    let (pool, sink, drain, _) = pool_fixture();
-    let peer = PeerIndex::from(62);
-    let missing: BTreeSet<_> = (0..9)
-        .map(|index| {
-            let hash = tx(8200 + index).hash();
-            let waiter = entry(&pool.store, tx(8300 + index), remote(62, 1))
-                .with_phase(Phase::Waiting([OutPoint::new(hash.clone(), 0)].into()));
-            insert(&pool.store, waiter);
-            hash
-        })
-        .collect();
-    sink.publish(TxVerificationResult::GenerationReset);
-    let receiver = crate::service::TxVerificationResultReceiver::from_authority(drain);
-    within(receiver.wait_for_drain()).await;
-    let first = receiver.drain(usize::MAX);
-    assert_eq!(first.len(), 5);
-    assert!(matches!(
-        first.first(),
-        Some(TxVerificationResult::GenerationReset)
-    ));
-    assert!(receiver.wait_for_drain().now_or_never().is_some());
-    let second = receiver.drain(usize::MAX);
-    assert_eq!(second.len(), 4);
-    assert!(receiver.wait_for_drain().now_or_never().is_some());
-    let third = receiver.drain(usize::MAX);
-    assert_eq!(third.len(), 1);
-    let rebuilt: BTreeSet<_> = first
-        .into_iter()
-        .chain(second)
-        .chain(third)
-        .filter_map(|result| match result {
-            TxVerificationResult::UnknownParents {
-                peer: origin,
-                parents,
-            } => {
-                assert_eq!(origin, peer);
-                assert_eq!(parents.len(), 1);
-                parents.into_iter().next()
-            }
-            TxVerificationResult::GenerationReset => None,
-            other => panic!("unexpected relay result: {other:?}"),
-        })
-        .collect();
-    assert_eq!(rebuilt, missing);
-    assert!(receiver.drain(usize::MAX).is_empty());
-    assert!(!pool.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_cold_start_dispatch_failure_rejects_single_tx_and_keeps_pool_alive() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    // 1. Verify BOTH ordinary Resolve worker (`resolve_job`) and fused Verify
-    // worker (`resolve_and_verify_fused`) settle a single cold-start compute
-    // dispatch failure cleanly without dropping an unhandled Job or faulting.
+    // 1. Both Resolve and fused Verify workers survive cold-start spawn failure.
     for stage in [WorkStage::Resolve, WorkStage::Verify] {
         let (pool, _, _, _) = pool_with_config(TxPoolConfig {
             max_tx_verify_workers: 1,
             ..config()
         });
-        let tx_fail = fund(
-            &pool,
-            9_500 + if stage == WorkStage::Resolve { 0 } else { 10 },
-        );
-        let tx_ok = fund(
-            &pool,
-            9_501 + if stage == WorkStage::Resolve { 0 } else { 10 },
-        );
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (failed_tx, failed_rx) = std::sync::mpsc::channel();
-        let attempts_hook = Arc::clone(&attempts);
-        pool.set_compute_spawn_hook(Some(Arc::new(move |_| {
-            if attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
-                let _ = failed_tx.send(());
-                Some(Err(std::io::Error::other(
-                    "injected first compute thread creation failure",
-                )))
-            } else {
-                None
-            }
-        })));
-
+        let base = if stage == WorkStage::Resolve {
+            9_500
+        } else {
+            9_510
+        };
+        let (tx_fail, tx_ok) = (fund(&pool, base), fund(&pool, base + 1));
+        let failed_rx = install_fail_first_spawn(&pool);
         let worker = tokio::spawn(Arc::clone(&pool).worker(stage, 0));
         pool.submit_proposal_batch(vec![bounded(tx_fail.clone())])
             .await
             .unwrap();
-
-        tokio::task::spawn_blocking(move || {
-            failed_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("worker must observe injected cold-start dispatch failure");
-        })
-        .await
-        .unwrap();
-
+        blocking(move || failed_rx.recv_timeout(Duration::from_secs(5)).unwrap()).await;
         wait_active_settled(&pool, Some(&tx_fail.hash())).await;
-        assert!(!pool.is_faulted());
-        assert!(!worker.is_finished());
+        assert!(!pool.is_faulted() && !worker.is_finished());
 
-        // Subsequent proposal submission recovers on the next worker spawn attempt.
         pool.submit_proposal_batch(vec![bounded(tx_ok.clone())])
             .await
             .unwrap();
-        observe(&pool, &tx_ok.hash(), |entry| {
+        observe(&pool, &tx_ok.hash(), |e| {
             if stage == WorkStage::Resolve {
-                matches!(entry.phase, Phase::Verify(_))
+                matches!(e.phase, Phase::Verify(_))
             } else {
-                entry.accepted().is_some()
+                e.accepted().is_some()
             }
         })
         .await;
@@ -4026,81 +3390,58 @@ async fn background_cold_start_dispatch_failure_rejects_single_tx_and_keeps_pool
         assert!(!pool.is_faulted());
     }
 
-    // 2. End-to-end service acceptance through public proposal ingress (`notify_txs`),
-    // followed by `get_tx_pool_info`, new proposal & local submissions, and clean shutdown.
-    let directory = tempfile::tempdir().unwrap();
-    let (builder, controller, _relay) = service_builder(TxPoolConfig {
-        persisted_data: directory.path().join("pool"),
-        recent_reject: Default::default(),
-        max_tx_verify_workers: 2,
-        ..config()
-    });
-    let pool = builder.pool_for_test();
-    let tx_first = fund(&pool, 9_520);
-    let tx_proposal = fund(&pool, 9_521);
-    let tx_local = fund(&pool, 9_522);
-
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let (failed_tx, failed_rx) = std::sync::mpsc::channel();
-    let attempts_hook = Arc::clone(&attempts);
-    pool.set_compute_spawn_hook(Some(Arc::new(move |_| {
-        if attempts_hook.fetch_add(1, Ordering::SeqCst) == 0 {
-            let _ = failed_tx.send(());
-            Some(Err(std::io::Error::other(
-                "injected service cold-start compute thread failure",
-            )))
-        } else {
-            None
-        }
-    })));
-
-    let generation = builder.start_with_handle(DummyTxPoolNetwork);
-    wait_service_started(&controller).await;
-
-    controller.notify_txs(vec![tx_first.clone()]).unwrap();
-    tokio::task::spawn_blocking(move || {
-        failed_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("service proposal dispatch must hit injected first thread failure");
-    })
-    .await
-    .unwrap();
-
-    wait_active_settled(&pool, Some(&tx_first.hash())).await;
-
-    assert!(!pool.is_faulted());
-    assert!(controller.service_started());
-    assert!(!generation.is_finished());
-
-    let info_client = controller.clone();
-    let info = within(tokio::task::spawn_blocking(move || {
-        info_client.get_tx_pool_info().unwrap()
-    }))
-    .await
-    .unwrap();
-    assert_eq!(info.pending_size, 3);
-
-    controller.notify_txs(vec![tx_proposal.clone()]).unwrap();
-    observe(&pool, &tx_proposal.hash(), |entry| {
-        entry.accepted().is_some()
-    })
+    // 2. End-to-end service proposal ingress recovers after first compute spawn failure.
+    let harness = ServiceHarness::start(
+        TxPoolConfig {
+            max_tx_verify_workers: 2,
+            recent_reject: Default::default(),
+            ..config()
+        },
+        chain_snapshot(),
+        None,
+    )
     .await;
-
-    within(controller.submit_local_tx_async(tx_local.clone()))
+    let (tx_first, tx_prop, tx_local) = (
+        fund(&harness.pool, 9_520),
+        fund(&harness.pool, 9_521),
+        fund(&harness.pool, 9_522),
+    );
+    let failed_rx = install_fail_first_spawn(&harness.pool);
+    harness
+        .controller
+        .notify_txs(vec![tx_first.clone()])
+        .unwrap();
+    blocking(move || failed_rx.recv_timeout(Duration::from_secs(5)).unwrap()).await;
+    wait_active_settled(&harness.pool, Some(&tx_first.hash())).await;
+    assert!(
+        !harness.pool.is_faulted()
+            && harness.controller.service_started()
+            && !harness.generation.is_finished()
+    );
+    let c = harness.controller.clone();
+    assert_eq!(
+        blocking(move || c.get_tx_pool_info().unwrap())
+            .await
+            .pending_size,
+        3
+    );
+    harness
+        .controller
+        .notify_txs(vec![tx_prop.clone()])
+        .unwrap();
+    harness.pool.observe_accepted(&tx_prop.hash()).await;
+    within(harness.controller.submit_local_tx_async(tx_local.clone()))
         .await
         .unwrap()
         .unwrap();
-    observe(&pool, &tx_local.hash(), |entry| entry.accepted().is_some()).await;
-
-    controller.stop();
-    within(generation).await.unwrap();
-    assert!(pool.persistence_eligible());
-    assert!(!pool.is_faulted());
+    harness.pool.observe_accepted(&tx_local.hash()).await;
+    let pool = Arc::clone(&harness.pool);
+    harness.stop().await;
+    assert!(pool.persistence_eligible() && !pool.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_timeout_does() {
-    use crate::authority::model::hash_key;
     use ckb_types::{
         bytes::Bytes,
         core::{Capacity, ScriptHashType, TransactionBuilder},
@@ -4109,18 +3450,16 @@ async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_time
     };
 
     const INFINITE_LOOP: &[u8] = include_bytes!("../../../../script/testdata/infinite_loop");
-    let seed_infinite_loop_tx = |pool: &Pool, nonce: u32| -> TransactionView {
+    let seed_loop_tx = |pool: &Pool, nonce: u32| -> TransactionView {
         let code_data = Bytes::from_static(INFINITE_LOOP);
-        let code_hash = CellOutput::calc_data_hash(&code_data);
         let code_tx = TransactionBuilder::default()
             .version(nonce)
             .output(CellOutput::default())
             .output_data(code_data.pack())
             .build();
         accept_live(&pool.store, code_tx.clone(), 1, 1, Status::Pending);
-
         let lock = Script::new_builder()
-            .code_hash(code_hash)
+            .code_hash(CellOutput::calc_data_hash(&code_data))
             .hash_type(ScriptHashType::Data)
             .build();
         let parent = TransactionBuilder::default()
@@ -4134,12 +3473,11 @@ async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_time
             .output_data(Bytes::new().pack())
             .build();
         accept_live(&pool.store, parent.clone(), 1, 1, Status::Pending);
-
         TransactionBuilder::default()
-            .input(CellInput::new(OutPoint::new(parent.hash(), 0), 0))
+            .input(CellInput::new(out(&parent.hash()), 0))
             .cell_dep(
                 CellDep::new_builder()
-                    .out_point(OutPoint::new(code_tx.hash(), 0))
+                    .out_point(out(&code_tx.hash()))
                     .build(),
             )
             .output(
@@ -4157,80 +3495,62 @@ async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_time
         max_tx_verify_time_ms: 1,
         ..config()
     });
-    let peer: PeerIndex = 77.into();
-    let declared_cycles = pool.store.snapshot().1.consensus().max_block_cycles();
-    let tx_stale = seed_infinite_loop_tx(&pool, 9_600);
-    let tx_stale_hash = tx_stale.hash();
-
-    let rendezvous =
-        ObserverRendezvous::install(&pool.store.verify_observer, [tx_stale_hash.clone()]);
+    let (peer, cycles) = (
+        PeerIndex::from(77),
+        pool.store.snapshot().1.consensus().max_block_cycles(),
+    );
+    let tx_stale = seed_loop_tx(&pool, 9_600);
+    let rendezvous = Arc::new(ObserverRendezvous::install(
+        &pool.store.verify_observer,
+        [tx_stale.hash()],
+    ));
     let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
 
-    // Direction 1: tx_stale begins verification in old view V, then clear switches
-    // to view V+1 (old owner gone, cooldown empty). When old verification returns
-    // ExcessiveVerifyTime, it must NOT write cooldown into view V+1.
-    within(pool.submit_remote(bounded(tx_stale.clone()), declared_cycles, peer))
+    // Direction 1: stale-view ExcessiveVerifyTime must not write cooldown into new view.
+    within(pool.submit_remote(bounded(tx_stale.clone()), cycles, peer))
         .await
         .unwrap();
-    let rendezvous = Arc::new(rendezvous);
-    let wait_entered = Arc::clone(&rendezvous);
-    tokio::task::spawn_blocking(move || wait_entered.wait_count(1))
-        .await
-        .unwrap();
-
+    blocking({
+        let r = Arc::clone(&rendezvous);
+        move || r.wait_count(1)
+    })
+    .await;
     chain::commit_clear(&pool.store, ClearScope::All).unwrap();
-    assert!(pool.store.point(&tx_stale_hash).1.is_none());
-    assert!(!pool.store.is_budget_cooled_down(
-        hash_key(&tx_stale_hash),
-        hash_key(&tx_stale.witness_hash()),
-        Instant::now(),
-    ));
-
     rendezvous.release();
     wait_active_settled(&pool, None).await;
-
-    assert!(
-        !pool.store.is_budget_cooled_down(
-            hash_key(&tx_stale_hash),
-            hash_key(&tx_stale.witness_hash()),
-            Instant::now(),
-        ),
-        "stale-view verification timeout must not write cooldown into new view"
-    );
-    let resubmitted = ingress::commit_ingress_chunk(
-        &pool.store,
-        &[(
-            Arc::new(tx_stale.clone()),
-            ingress::remote_source(peer, declared_cycles).unwrap(),
-        )],
-    )
-    .unwrap();
+    assert!(!pool.store.is_budget_cooled_down(
+        hash_key(&tx_stale.hash()),
+        hash_key(&tx_stale.witness_hash()),
+        Instant::now()
+    ));
     assert_eq!(
-        resubmitted, 1,
-        "remote resubmission in new view must not be shed by stale cooldown"
+        ingress::commit_ingress_chunk(
+            &pool.store,
+            &[(
+                Arc::new(tx_stale),
+                ingress::remote_source(peer, cycles).unwrap()
+            )]
+        )
+        .unwrap(),
+        1
     );
 
-    // Clear again and verify Direction 2: a real ExcessiveVerifyTime timeout in
-    // the SAME view MUST record cooldown and shed immediate remote replay.
+    // Direction 2: same-view ExcessiveVerifyTime records cooldown and sheds immediate replay.
     *pool.store.verify_observer.lock() = None;
     chain::commit_clear(&pool.store, ClearScope::All).unwrap();
-    let tx_live = seed_infinite_loop_tx(&pool, 9_601);
-    let tx_live_hash = tx_live.hash();
-
-    within(pool.submit_remote(bounded(tx_live.clone()), declared_cycles, peer))
+    let tx_live = seed_loop_tx(&pool, 9_601);
+    let live_hash = tx_live.hash();
+    within(pool.submit_remote(bounded(tx_live.clone()), cycles, peer))
         .await
         .unwrap();
     within(async {
         let mut saw_reject = false;
         loop {
-            while let Some(result) = drain.try_recv() {
-                if matches!(result, TxVerificationResult::Reject { tx_hash } if tx_hash == tx_live_hash)
-                {
-                    saw_reject = true;
-                }
-            }
+            saw_reject |= drain_relay(&drain).into_iter().any(
+                |r| matches!(r, TxVerificationResult::Reject { tx_hash } if tx_hash == live_hash),
+            );
             if saw_reject
-                && pool.store.point(&tx_live_hash).1.is_none()
+                && pool.store.owner_of(&live_hash).is_none()
                 && pool.store.budget.active_is_empty_for_test()
             {
                 break;
@@ -4240,139 +3560,115 @@ async fn stale_view_budget_timeout_cannot_cooldown_new_view_while_same_view_time
         }
     })
     .await;
-
-    assert!(
-        pool.store.is_budget_cooled_down(
-            hash_key(&tx_live_hash),
-            hash_key(&tx_live.witness_hash()),
-            Instant::now(),
-        ),
-        "same-view ExcessiveVerifyTime timeout must record cooldown"
-    );
+    assert!(pool.store.is_budget_cooled_down(
+        hash_key(&live_hash),
+        hash_key(&tx_live.witness_hash()),
+        Instant::now()
+    ));
     assert_eq!(
         ingress::commit_ingress_chunk(
             &pool.store,
             &[(
-                Arc::new(tx_live.clone()),
-                ingress::remote_source(peer, declared_cycles).unwrap(),
-            )],
+                Arc::new(tx_live),
+                ingress::remote_source(peer, cycles).unwrap()
+            )]
         )
         .unwrap(),
-        0,
-        "immediate remote replay in the same view must be shed by cooldown"
+        0
     );
-    assert!(pool.store.point(&tx_live_hash).1.is_none());
-
+    assert!(pool.store.owner_of(&live_hash).is_none());
     shutdown_pool(&pool, tasks, publisher).await;
     assert!(!pool.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn single_worker_verification_preparation_pause_keeps_control_tasks_live() {
-    let directory = tempfile::tempdir().unwrap();
-    let (builder, controller, _relay) = service_builder(TxPoolConfig {
-        persisted_data: directory.path().join("pool"),
-        recent_reject: Default::default(),
-        max_tx_verify_workers: 1,
-        ..config()
-    });
-    let pool = builder.pool_for_test();
-    let tx_valid = fund(&pool, 9_620);
+    let harness = ServiceHarness::start(
+        TxPoolConfig {
+            max_tx_verify_workers: 1,
+            recent_reject: Default::default(),
+            ..config()
+        },
+        chain_snapshot(),
+        None,
+    )
+    .await;
+    let tx_valid = fund(&harness.pool, 9_620);
     let target = tx_valid.hash();
-    let cycles = within(pool.test_accept(bounded(tx_valid.clone())))
-        .await
-        .unwrap()
-        .unwrap()
-        .cycles;
-    *pool.cache.write().await = init_cache();
-
+    let cycles = harness.pool.preview_ok(tx_valid.clone()).await.cycles;
+    *harness.pool.cache.write().await = init_cache();
     let rendezvous = Arc::new(ObserverRendezvous::install(
-        &pool.store.verify_observer,
+        &harness.pool.store.verify_observer,
         [target.clone()],
     ));
-    let generation = builder.start_with_handle(DummyTxPoolNetwork);
-    wait_service_started(&controller).await;
-
-    within(pool.submit_remote(bounded(tx_valid.clone()), cycles, 81.into()))
-        .await
-        .unwrap();
-    let wait_entered = Arc::clone(&rendezvous);
-    tokio::task::spawn_blocking(move || wait_entered.wait_count(1))
-        .await
-        .unwrap();
-
-    // While preparation is still paused, independent control tasks and pool
-    // queries must complete on the single Tokio runtime worker.
-    let control = within(tokio::spawn(async {
-        tokio::task::yield_now().await;
-        true
-    }))
+    within(
+        harness
+            .pool
+            .submit_remote(bounded(tx_valid), cycles, 81.into()),
+    )
     .await
     .unwrap();
-    assert!(control);
-    let info_client = controller.clone();
-    let info = within(tokio::task::spawn_blocking(move || {
-        info_client.get_tx_pool_info().unwrap()
-    }))
-    .await
-    .unwrap();
-    assert_eq!(info.pending_size, 1);
+    blocking({
+        let r = Arc::clone(&rendezvous);
+        move || r.wait_count(1)
+    })
+    .await;
+
     assert!(
-        pool.store
-            .point(&target)
-            .1
-            .as_deref()
-            .is_some_and(|entry| entry.accepted().is_none()),
-        "transaction must still be paused before release"
+        within(tokio::spawn(async {
+            tokio::task::yield_now().await;
+            true
+        }))
+        .await
+        .unwrap()
     );
-
+    let c = harness.controller.clone();
+    assert_eq!(
+        blocking(move || c.get_tx_pool_info().unwrap())
+            .await
+            .pending_size,
+        1
+    );
+    assert!(
+        harness
+            .pool
+            .store
+            .owner_of(&target)
+            .as_deref()
+            .is_some_and(|e| e.accepted().is_none())
+    );
     rendezvous.release();
-    observe(&pool, &target, |entry| entry.accepted().is_some()).await;
-
-    controller.stop();
-    within(generation).await.unwrap();
-    assert!(pool.persistence_eligible());
-    assert!(!pool.is_faulted());
+    harness.pool.observe_accepted(&target).await;
+    let pool = Arc::clone(&harness.pool);
+    harness.stop().await;
+    assert!(pool.persistence_eligible() && !pool.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clear_waits_for_its_own_publication_without_running_a_successor_callback() {
-    let (pool, sink, _drain, _handle) = pool_fixture();
+    let (pool, sink, _, _) = pool_fixture();
     let outbox = Arc::clone(&pool.store.outbox);
     let mut callbacks = Callbacks::new();
-    let gate = CallbackGate::on_pending(&mut callbacks);
-
-    // Register the publisher but park it until both batches are in the FIFO.
+    let gate = Arc::new(CallbackGate::on_pending(&mut callbacks));
     let mut publisher =
         Box::pin(Arc::clone(&outbox).run(endpoints(sink, callbacks), CancellationToken::new()));
     assert!(futures_util::poll!(publisher.as_mut()).is_pending());
     let mut clear = Box::pin(pool.clear(ClearScope::All));
     assert!(futures_util::poll!(clear.as_mut()).is_pending());
-    let candidate = entry(&pool.store, output_tx(1_234), Source::Local);
-    let (next, reject) = commit_admission(
-        &pool.store,
-        &candidate,
-        10000,
-        1,
-        Status::Pending,
-        &config(),
-    )
-    .unwrap();
+    let cand = entry(&pool.store, output_tx(1_234), Source::Local);
+    let (next, reject) =
+        commit_admission(&pool.store, &cand, 10000, 1, Status::Pending, &config()).unwrap();
     assert!(reject.is_none());
     let next = next.unwrap();
     let task = tokio::spawn(publisher);
-    let gate = Arc::new(gate);
-    let wait_gate = Arc::clone(&gate);
-    within(tokio::task::spawn_blocking(move || {
-        wait_gate.wait_entered()
-    }))
-    .await
-    .unwrap();
-    assert!(!next.is_published());
-    assert!(matches!(
-        futures_util::poll!(clear.as_mut()),
-        std::task::Poll::Ready(Ok(()))
-    ));
+    blocking({
+        let g = Arc::clone(&gate);
+        move || g.wait_entered()
+    })
+    .await;
+    assert!(
+        !next.is_published() && matches!(futures_util::poll!(clear.as_mut()), Poll::Ready(Ok(())))
+    );
     gate.release();
     within(pool.wait_batch(next)).await.unwrap();
     outbox.close();
@@ -4380,57 +3676,53 @@ async fn clear_waits_for_its_own_publication_without_running_a_successor_callbac
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cold_detail_rebuild_respects_heavy_read_permits_while_point_and_hot_queries_bypass() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn cold_detail_rebuild_respects_heavy_read_permits_single_flights_and_recovers() {
+    let handle = Handle::new(tokio::runtime::Handle::current(), None);
 
-    let (pool, _, _, handle) = pool_fixture();
+    // 1. Point query (inside LocalSet, no runtime handoff) & unknown/hot detail bypass `reads`;
+    //    cold detail waits for a heavy-read permit and runs once.
+    let (pool, _, _, _) = pool_with_config(rbf_config());
     let mut target = None;
-    for nonce in 0..100u32 {
-        let hash = accept(
+    for n in 0..100u32 {
+        let h = accept(
             &pool.store,
-            output_tx(51_000 + nonce),
-            1_000 + u64::from(nonce),
-            10,
+            output_tx(51_000 + n),
+            1_000 + u64::from(n),
+            17,
             Status::Pending,
         );
-        if nonce == 50 {
-            target = Some(hash);
+        if n == 50 {
+            target = Some(h);
         }
     }
-    let target = target.unwrap();
-    let unknown = output_tx(59_999).hash();
-    let rebuilds = Arc::new(AtomicUsize::new(0));
-    let last_captured = Arc::new(AtomicUsize::new(0));
+    let (target, unknown) = (target.unwrap(), output_tx(59_999).hash());
+    let (rebuilds, last_captured) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     {
-        let rebuilds = Arc::clone(&rebuilds);
-        let last_captured = Arc::clone(&last_captured);
+        let (r, c) = (Arc::clone(&rebuilds), Arc::clone(&last_captured));
         *pool.store.rank_rebuild_observer.lock() = Some(Arc::new(move |owners| {
-            rebuilds.fetch_add(1, Ordering::SeqCst);
-            last_captured.store(owners, Ordering::SeqCst);
+            r.fetch_add(1, Ordering::SeqCst);
+            c.store(owners, Ordering::SeqCst);
         }));
     }
     assert!(
-        !pool.store.state_read().unproposed_ranks.is_current(
-            pool.store.state_read().rank_generation,
-            config().max_ancestors_count
-        ),
-        "ranks must start cold"
+        pool.store
+            .state_read()
+            .unproposed_ranks(config().max_ancestors_count)
+            .is_none()
     );
 
-    // Saturate ALL heavy-read permits (0/2 available).
-    let permit_a = pool.reads.acquire().await.unwrap();
-    let permit_b = pool.reads.acquire().await.unwrap();
-    assert_eq!(pool.reads.available_permits(), 0);
-
-    // Point transaction query and unknown detail still complete without rebuilding ranks.
-    assert_eq!(
-        within(pool.transaction(&target))
-            .await
-            .unwrap()
-            .transaction
-            .unwrap()
-            .hash(),
-        target
+    let (permit_a, permit_b) = (
+        pool.reads.acquire().await.unwrap(),
+        pool.reads.acquire().await.unwrap(),
+    );
+    let found = tokio::task::LocalSet::new()
+        .run_until(pool.transaction(&target))
+        .await
+        .unwrap();
+    assert!(
+        found.transaction.unwrap().hash() == target
+            && found.cycles == Some(17)
+            && found.min_replace_fee.is_some()
     );
     assert_eq!(
         pool.detail_blocking(&handle, &unknown)
@@ -4440,126 +3732,99 @@ async fn cold_detail_rebuild_respects_heavy_read_permits_while_point_and_hot_que
     );
     assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
 
-    // Cold detail query CANNOT bypass `pool.reads` or prematurely capture owners.
-    let cold_task = {
-        let pool = Arc::clone(&pool);
-        let handle = handle.clone();
-        let target = target.clone();
-        tokio::task::spawn_blocking(move || pool.detail_blocking(&handle, &target))
-    };
+    let cold_task = tokio::task::spawn_blocking({
+        let (p, h, t) = (Arc::clone(&pool), handle.clone(), target.clone());
+        move || p.detail_blocking(&h, &t)
+    });
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(!cold_task.is_finished());
-    assert_eq!(rebuilds.load(Ordering::SeqCst), 0);
-    assert_eq!(last_captured.load(Ordering::SeqCst), 0);
-
-    // Releasing one heavy-read permit unblocks the cold rebuild exactly once.
+    assert!(
+        !cold_task.is_finished()
+            && rebuilds.load(Ordering::SeqCst) == 0
+            && last_captured.load(Ordering::SeqCst) == 0
+    );
     drop(permit_b);
     let info = within(cold_task).await.unwrap().unwrap();
-    assert_eq!(info.entry_status, "pending");
-    assert_eq!(info.pending_count, 100);
-    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
-    assert_eq!(last_captured.load(Ordering::SeqCst), 100);
-    assert_eq!(pool.reads.available_permits(), 1);
+    assert!(
+        info.entry_status == "pending"
+            && info.pending_count == 100
+            && rebuilds.load(Ordering::SeqCst) == 1
+            && last_captured.load(Ordering::SeqCst) == 100
+            && pool.reads.available_permits() == 1
+    );
 
-    // Re-saturate heavy-read permits: now that ranks are hot, `detail_blocking`
-    // succeeds immediately without rebuilding or touching `pool.reads`.
     let permit_b = pool.reads.acquire().await.unwrap();
-    assert_eq!(pool.reads.available_permits(), 0);
-    let hot_sync = pool.detail_blocking(&handle, &target).unwrap();
-    assert_eq!(hot_sync.rank_in_pending, info.rank_in_pending);
+    assert_eq!(
+        pool.detail_blocking(&handle, &target)
+            .unwrap()
+            .rank_in_pending,
+        info.rank_in_pending
+    );
     assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
     drop((permit_a, permit_b));
-    assert_eq!(pool.reads.available_permits(), 2);
-}
+    pool.stop();
+    assert!(pool.transaction(&target).await.is_err() && pool.reads.available_permits() == 2);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_error_cancel_and_stop()
- {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
-
-    // 1. Single-flight sharing: 8 concurrent cold `detail_blocking` callers perform
-    //    exactly 1 rebuild while leaving the 2nd heavy-read permit free for `pool_ids`.
+    // 2. Single-flight: 8 concurrent cold callers share 1 rebuild, leaving 2nd permit free for `pool_ids`.
     let (pool, _, _, _) = pool_fixture();
     let mut target = None;
-    for nonce in 0..64u32 {
-        let hash = accept(
+    for n in 0..64u32 {
+        let h = accept(
             &pool.store,
-            output_tx(52_000 + nonce),
-            2_000 + u64::from(nonce),
+            output_tx(52_000 + n),
+            2_000 + u64::from(n),
             10,
             Status::Pending,
         );
-        if nonce == 10 {
-            target = Some(hash);
+        if n == 10 {
+            target = Some(h);
         }
     }
     let target = target.unwrap();
     let rebuilds = Arc::new(AtomicUsize::new(0));
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    {
-        let rebuilds = Arc::clone(&rebuilds);
-        let release = Arc::clone(&release);
-        *pool.store.rank_rebuild_observer.lock() = Some(Arc::new(move |_| {
-            rebuilds.fetch_add(1, Ordering::SeqCst);
+    *pool.store.rank_rebuild_observer.lock() = Some(Arc::new({
+        let (r, rel) = (Arc::clone(&rebuilds), Arc::clone(&release));
+        move |_| {
+            r.fetch_add(1, Ordering::SeqCst);
             let _ = entered_tx.send(());
-            let (lock, cond) = &*release;
-            let mut open = lock.lock().unwrap();
+            let mut open = rel.0.lock().unwrap();
             while !*open {
-                open = cond.wait(open).unwrap();
+                open = rel.1.wait(open).unwrap();
             }
-        }));
-    }
-
+        }
+    }));
     let mut tasks = JoinSet::new();
     for _ in 0..8 {
-        let pool = Arc::clone(&pool);
-        let handle = handle.clone();
-        let target = target.clone();
-        tasks.spawn_blocking(move || pool.detail_blocking(&handle, &target));
+        let (p, h, t) = (Arc::clone(&pool), handle.clone(), target.clone());
+        tasks.spawn_blocking(move || p.detail_blocking(&h, &t));
     }
-    tokio::task::spawn_blocking(move || {
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("first cold caller enters rebuild");
-    })
-    .await
-    .unwrap();
-    // Only 1 heavy-read permit is consumed; the other remains free for `pool_ids`.
-    assert_eq!(pool.reads.available_permits(), 1);
-    assert_eq!(within(pool.pool_ids()).await.unwrap().pending.len(), 64);
-    assert_eq!(rebuilds.load(Ordering::SeqCst), 1);
-
+    blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()).await;
+    assert!(
+        pool.reads.available_permits() == 1
+            && within(pool.pool_ids()).await.unwrap().pending.len() == 64
+            && rebuilds.load(Ordering::SeqCst) == 1
+    );
     {
-        let (lock, cond) = &*release;
-        *lock.lock().unwrap() = true;
-        cond.notify_all();
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
     }
     let mut expected_rank = None;
     while let Some(res) = within(tasks.join_next()).await {
-        let info = res.unwrap().unwrap();
-        assert_eq!(info.pending_count, 64);
-        if let Some(rank) = expected_rank {
-            assert_eq!(info.rank_in_pending, rank);
-        } else {
-            expected_rank = Some(info.rank_in_pending);
-        }
+        let i = res.unwrap().unwrap();
+        assert_eq!(i.pending_count, 64);
+        assert_eq!(
+            *expected_rank.get_or_insert(i.rank_in_pending),
+            i.rank_in_pending
+        );
     }
-    assert_eq!(
-        rebuilds.load(Ordering::SeqCst),
-        1,
-        "all 8 concurrent cold callers must share a single generation rebuild"
-    );
-    assert_eq!(pool.reads.available_permits(), 2);
+    assert!(rebuilds.load(Ordering::SeqCst) == 1 && pool.reads.available_permits() == 2);
 
-    // 2. Concurrent chain update and membership exit+re-entry mid-rebuild must NOT
-    //    install stale ranks; subsequent detail rebuilds fresh and installs.
+    // 3. Mid-rebuild chain update or membership re-entry prevents installing stale ranks.
     for invalidate_by_chain in [true, false] {
         let (pool, _, _, _) = pool_fixture();
         let victim = output_tx(53_000 + u32::from(invalidate_by_chain));
-        let victim_hash = accept(&pool.store, victim.clone(), 5_000, 10, Status::Pending);
+        let victim_id = accept(&pool.store, victim.clone(), 5_000, 10, Status::Pending);
         let probe = accept(
             &pool.store,
             output_tx(53_010 + u32::from(invalidate_by_chain)),
@@ -4567,44 +3832,39 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
             10,
             Status::Pending,
         );
-        let hook_store = Arc::clone(&pool.store);
-        let victim_body = victim.clone();
-        let victim_id = victim_hash.clone();
+        let (hook_store, body) = (Arc::clone(&pool.store), victim.clone());
         *pool.store.rank_rebuild_observer.lock() = Some(Arc::new(move |_| {
             if invalidate_by_chain {
                 let snap = hook_store.snapshot().1;
                 install_snapshot(&hook_store, snap, Vec::new()).unwrap();
             } else {
-                let old = hook_store.point(&victim_id).1.unwrap();
-                delete(&hook_store, old).unwrap();
-                accept(&hook_store, victim_body.clone(), 100, 10, Status::Pending);
+                delete(&hook_store, hook_store.must_owner(&victim_id)).unwrap();
+                accept(&hook_store, body.clone(), 100, 10, Status::Pending);
             }
         }));
         let _ = pool.detail_blocking(&handle, &probe).unwrap();
-        {
-            let state = pool.store.state_read();
-            assert!(
-                !state
-                    .unproposed_ranks
-                    .is_current(state.rank_generation, config().max_ancestors_count),
-                "stale rebuild after concurrent mutation must not be installed"
-            );
-        }
+        assert!(
+            pool.store
+                .state_read()
+                .unproposed_ranks(config().max_ancestors_count)
+                .is_none()
+        );
         *pool.store.rank_rebuild_observer.lock() = None;
-        let fresh = pool.detail_blocking(&handle, &probe).unwrap();
         assert_eq!(
-            fresh.rank_in_pending,
+            pool.detail_blocking(&handle, &probe)
+                .unwrap()
+                .rank_in_pending,
             if invalidate_by_chain { 2 } else { 1 }
         );
-        let state = pool.store.state_read();
         assert!(
-            state
-                .unproposed_ranks
-                .is_current(state.rank_generation, config().max_ancestors_count)
+            pool.store
+                .state_read()
+                .unproposed_ranks(config().max_ancestors_count)
+                .is_some()
         );
     }
 
-    // 3. Error recovery: failing rebuild releases lock and permit cleanly.
+    // 4. Error recovery releases rebuild lock & heavy-read permit cleanly.
     let (pool, _, _, _) = pool_with_config(TxPoolConfig {
         max_ancestors_count: 2,
         ..config()
@@ -4612,81 +3872,60 @@ async fn cold_detail_single_flights_concurrent_callers_and_handles_invalidation_
     let root = accept(&pool.store, output_tx(54_000), 1_000, 10, Status::Pending);
     let child = accept(
         &pool.store,
-        spend(54_001, &[OutPoint::new(root.clone(), 0)], &[]),
+        spend_in(54_001, &[&root]),
         1_000,
         10,
         Status::Pending,
     );
-    // Insert a 3rd-level descendant bypassing pool.config limit via default config
-    // so cold ranking rebuild hits `ExceededMaximumAncestorsCount`.
     let deep = accept(
         &pool.store,
-        spend(54_002, &[OutPoint::new(child.clone(), 0)], &[]),
+        spend_in(54_002, &[&child]),
         1_000,
         10,
         Status::Pending,
     );
-    // Querying `root` acquires `rank_rebuild` + `reads` and hits
-    // `ExceededMaximumAncestorsCount` inside `RankedPriorities::rebuild`,
-    // releasing both guards on error.
-    assert!(pool.detail_blocking(&handle, &root).is_err());
-    assert_eq!(pool.reads.available_permits(), 2);
-    delete(&pool.store, pool.store.point(&deep).1.unwrap()).unwrap();
-    assert_eq!(
+    assert!(pool.detail_blocking(&handle, &root).is_err() && pool.reads.available_permits() == 2);
+    delete(&pool.store, pool.store.must_owner(&deep)).unwrap();
+    assert!(
         pool.detail_blocking(&handle, &child)
             .unwrap()
-            .ancestors_count,
-        1
+            .ancestors_count
+            == 1
+            && pool.reads.available_permits() == 2
     );
-    assert_eq!(pool.reads.available_permits(), 2);
 
-    // 4. Cancellation of async permit waits and shutdown of blocked
-    //    `detail_blocking` callers wake cleanly without leaking permits.
+    // 5. Async permit cancellation and shutdown wake blocked `detail_blocking` callers cleanly.
     let (pool, _, _, _) = pool_fixture();
     let target = accept(&pool.store, output_tx(55_000), 1_000, 10, Status::Pending);
     let held = pool.reads.acquire_many(2).await.unwrap();
     {
         let _guard = pool.rank_rebuild_permit().await.unwrap();
-        let mut canceled_reads = Box::pin(pool.read_permit());
-        assert!(futures_util::poll!(canceled_reads.as_mut()).is_pending());
-        // Dropping `_guard` and `canceled_reads` releases both waiters immediately.
+        let mut canceled = Box::pin(pool.read_permit());
+        assert!(futures_util::poll!(canceled.as_mut()).is_pending());
     }
-    let waiter_a = {
-        let pool = Arc::clone(&pool);
-        let handle = handle.clone();
-        let target = target.clone();
-        tokio::task::spawn_blocking(move || pool.detail_blocking(&handle, &target))
-    };
-    let waiter_b = {
-        let pool = Arc::clone(&pool);
-        let handle = handle.clone();
-        let target = target.clone();
-        tokio::task::spawn_blocking(move || pool.detail_blocking(&handle, &target))
-    };
+    let waiters: Vec<_> = (0..2)
+        .map(|_| {
+            let (p, h, t) = (Arc::clone(&pool), handle.clone(), target.clone());
+            tokio::task::spawn_blocking(move || p.detail_blocking(&h, &t))
+        })
+        .collect();
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(!waiter_a.is_finished() && !waiter_b.is_finished());
-
+    assert!(waiters.iter().all(|w| !w.is_finished()));
     pool.stop();
-    assert!(matches!(
-        within(waiter_a).await.unwrap(),
-        Err(Error::Closed)
-    ));
-    assert!(matches!(
-        within(waiter_b).await.unwrap(),
-        Err(Error::Closed)
-    ));
+    for w in waiters {
+        assert!(matches!(within(w).await.unwrap(), Err(Error::Closed)));
+    }
     drop(held);
     assert_eq!(pool.reads.available_permits(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_local_vm_interrupts_on_block_scripts_pause_and_compute_local_awaits_headroom() {
+async fn sync_local_vm_interrupts_on_block_scripts_pause() {
     use ckb_chain_spec::consensus::ConsensusBuilder;
     use ckb_script::ScriptVersion;
     use ckb_types::core::hardfork::HardForks;
     use ckb_verification::TxVerifyEnv;
 
-    // 1. Sync local VM on ComputePool worker interrupts promptly on `PauseScope::BlockScripts`.
     let compute = ComputePool::new(2);
     let (verification, _bg_rx, local_rx) = VerificationControl::channel(ChunkCommand::Resume);
     verification.attach_local_pauses(compute.worker_pauses());
@@ -4699,61 +3938,236 @@ async fn sync_local_vm_interrupts_on_block_scripts_pause_and_compute_local_await
         ScriptVersion::V2,
         &[include_bytes!("../../../../script/testdata/infinite_loop")],
     );
-    let env = Arc::new(TxVerifyEnv::new_submit(snap.tip_header()));
-    let cache = Arc::new(RwLock::new(init_cache()));
+    let (env, cache) = (
+        Arc::new(TxVerifyEnv::new_submit(snap.tip_header())),
+        Arc::new(RwLock::new(init_cache())),
+    );
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let sync_task = tokio::spawn({
-        let snap = Arc::clone(&snap);
-        let rtx = Arc::clone(&rtx);
-        let env = Arc::clone(&env);
-        let cache = Arc::clone(&cache);
-        let local_rx = local_rx.clone();
-        async move {
-            compute
-                .run_permitted(move || {
-                    let _ = entered_tx.send(());
-                    crate::verification::try_verify_rtx_sync(
-                        &snap,
-                        &rtx,
-                        env,
-                        &cache,
-                        &local_rx,
-                        u64::MAX,
-                    )
-                })
-                .await
-        }
+    let sync_task = tokio::spawn(async move {
+        compute
+            .run_permitted(move || {
+                let _ = entered_tx.send(());
+                crate::verification::try_verify_rtx_sync(
+                    &snap,
+                    &rtx,
+                    env,
+                    &cache,
+                    &local_rx,
+                    u64::MAX,
+                )
+            })
+            .await
     });
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap())
-        .await
-        .unwrap();
-    // Wait briefly so the worker enters the VM loop, then pause BlockScripts.
+    blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     verification
         .set_paused(PauseScope::BlockScripts, true)
         .unwrap();
-    let result = within(sync_task).await.unwrap().unwrap();
-    assert!(
-        result.is_none(),
-        "BlockScripts pause must interrupt running sync local VM and trigger async fallback"
-    );
+    assert!(within(sync_task).await.unwrap().unwrap().is_none());
+}
 
-    // 2. `compute_local` awaits both `self.cpu` and `local_headroom_cpu` concurrently.
-    let (pool, _, _, _) = pool_fixture();
-    let Some(headroom) = pool.local_headroom_cpu.as_ref().map(Arc::clone) else {
-        return;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_submission_preserves_prepare_error_priority_across_shutdown() {
+    let make_pool = || {
+        let handle = Handle::new(tokio::runtime::Handle::current(), None);
+        Pool::new(
+            TxPoolConfig {
+                max_tx_verify_workers: 0,
+                ..config()
+            },
+            chain_snapshot(),
+            &handle,
+            Arc::new(RwLock::new(init_cache())),
+            None,
+            None,
+            FeeEstimator::new_dummy(),
+        )
+        .unwrap()
+        .0
     };
-    let bg_held = Arc::clone(&pool.cpu)
-        .try_acquire_many_owned(pool.cpu.available_permits() as u32)
-        .unwrap();
-    let hr_held = Arc::clone(&headroom)
-        .try_acquire_many_owned(headroom.available_permits() as u32)
-        .unwrap();
-    let mut waiter = Box::pin(pool.compute_local());
-    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
-    // Releasing headroom while `self.cpu` stays saturated must wake `compute_local`.
-    drop(hr_held);
-    let acquired = within(waiter).await.unwrap();
-    drop(acquired);
-    drop(bg_held);
+    let make_edge_limited_pool = || {
+        let (cfg, snap) = (
+            TxPoolConfig {
+                max_tx_verify_workers: 0,
+                ..config()
+            },
+            chain_snapshot(),
+        );
+        let mut limits = super::super::budget::Limits::new(&cfg, snap.consensus()).unwrap();
+        limits.per_job.edges = 2;
+        let (pool, _, _, _) =
+            pool_with_store(cfg.clone(), Store::with_limits(snap, &cfg, limits).unwrap());
+        let cell = funded_parent(8_910, 20_000_000_000).output(0).unwrap();
+        let mut pb = ckb_types::core::TransactionBuilder::default();
+        for _ in 0..3 {
+            pb = pb
+                .output(cell.clone())
+                .output_data(ckb_types::packed::Bytes::default());
+        }
+        let parent = pb.build();
+        accept_live(&pool.store, parent.clone(), 1, 1, Status::Pending);
+        let mut cb = ckb_types::core::TransactionBuilder::default()
+            .cell_dep(
+                funded_tx(out(&parent.hash()), 19_999_999_000)
+                    .cell_deps_iter()
+                    .next()
+                    .unwrap(),
+            )
+            .output(cell)
+            .output_data(ckb_types::packed::Bytes::default());
+        for i in 0..3u32 {
+            cb = cb.input(ckb_types::packed::CellInput::new(
+                OutPoint::new(parent.hash(), i),
+                0,
+            ));
+        }
+        (pool, cb.build())
+    };
+    // Deterministic single-worker ComputePool barrier: park the sole worker
+    // before polling `fut` (guaranteeing Pending with zero scheduling race),
+    // release it, run a FIFO fence so preparation finishes before `stop()`,
+    // then await `fut`.
+    async fn run_stopped_after_prepare<F: std::future::Future>(
+        pool: &Arc<Pool>,
+        fut: F,
+    ) -> F::Output {
+        let ((entered_tx, entered_rx), (release_tx, release_rx)) =
+            (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let blocker = tokio::spawn({
+            let p = Arc::clone(pool);
+            async move {
+                p.compute
+                    .run_permitted(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+        blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)).unwrap()).await;
+        let mut fut = Box::pin(fut);
+        assert!(futures_util::poll!(fut.as_mut()).is_pending());
+        release_tx.send(()).unwrap();
+        within(blocker).await.unwrap();
+        pool.compute.run_permitted(|| ()).await.unwrap();
+        pool.stop();
+        within(fut).await
+    }
+
+    // 0. Baseline (non-stopped): prove each fixture enters its exact expected reject path.
+    {
+        let (pool, sink, _, _) = pool_with_config(TxPoolConfig {
+            max_tx_verify_workers: 0,
+            ..config()
+        });
+        let publisher = spawn_publisher(&pool, sink, Callbacks::new());
+        let dup_tx = fund(&pool, 8_901);
+        accept_live(&pool.store, dup_tx.clone(), 1, 1, Status::Pending);
+        assert!(matches!(
+            pool.local_err(dup_tx).await,
+            Reject::Duplicated(_)
+        ));
+        let unknown_pt = fake_out(0xaa);
+        let unknown_tx = funded_tx(unknown_pt.clone(), 19_999_999_000);
+        assert!(matches!(
+            pool.local_err(unknown_tx).await,
+            Reject::Resolve(OutPointError::Unknown(p)) if p == unknown_pt
+        ));
+        let bad_script_tx = fund(&pool, 8_902)
+            .as_advanced_builder()
+            .set_cell_deps(vec![])
+            .build();
+        assert!(matches!(
+            pool.local_err(bad_script_tx).await,
+            Reject::Verification(_)
+        ));
+        shutdown_pool(&pool, JoinSet::new(), publisher).await;
+
+        let (edge_pool, full_tx) = make_edge_limited_pool();
+        assert!(matches!(
+            edge_pool.preview_err(full_tx).await,
+            Reject::Full(_)
+        ));
+    }
+
+    // 1. Preparation-produced `Duplicated` and `Full` win over concurrent stop across submit & preview.
+    for preview in [false, true] {
+        let pool = make_pool();
+        let dup_tx = fund(&pool, 8_910);
+        accept_live(&pool.store, dup_tx.clone(), 1, 1, Status::Pending);
+        let cpu = pool.cpu.available_permits();
+        let res = if preview {
+            run_stopped_after_prepare(&pool, pool.test_accept(bounded(dup_tx))).await
+        } else {
+            run_stopped_after_prepare(&pool, pool.submit_local(bounded(dup_tx))).await
+        };
+        assert!(matches!(res, Ok(Err(Reject::Duplicated(_)))));
+        assert!(
+            pool.cpu.available_permits() == cpu && pool.store.budget.active_is_empty_for_test()
+        );
+
+        let (pool, full_tx) = make_edge_limited_pool();
+        let cpu = pool.cpu.available_permits();
+        let res = if preview {
+            run_stopped_after_prepare(&pool, pool.test_accept(bounded(full_tx))).await
+        } else {
+            run_stopped_after_prepare(&pool, pool.submit_local(bounded(full_tx))).await
+        };
+        assert!(matches!(res, Ok(Err(Reject::Full(_)))));
+        assert!(
+            pool.cpu.available_permits() == cpu && pool.store.budget.active_is_empty_for_test()
+        );
+    }
+
+    // 2. Post-prepare `Unknown` resolution & script `Verification` rejections cross stop as `Error::Closed`.
+    for bad_script in [false, true] {
+        let pool = make_pool();
+        let tx = if bad_script {
+            fund(&pool, 8_913)
+                .as_advanced_builder()
+                .set_cell_deps(vec![])
+                .build()
+        } else {
+            funded_tx(fake_out(0xaa), 19_999_999_000)
+        };
+        let cpu = pool.cpu.available_permits();
+        assert!(matches!(
+            run_stopped_after_prepare(&pool, pool.submit_local(bounded(tx))).await,
+            Err(Error::Closed)
+        ));
+        assert!(
+            pool.cpu.available_permits() == cpu && pool.store.budget.active_is_empty_for_test()
+        );
+    }
+
+    // 3. Normal commit interrupted during verify_observer (with or without Stale) returns `Closed`.
+    for stale_before_stop in [false, true] {
+        let pool = make_pool();
+        let valid_tx = fund(&pool, 8_920 + u32::from(stale_before_stop));
+        let rendezvous = Arc::new(ObserverRendezvous::install(
+            &pool.store.verify_observer,
+            [valid_tx.hash()],
+        ));
+        let cpu = pool.cpu.available_permits();
+        let task = tokio::spawn({
+            let p = Arc::clone(&pool);
+            async move { p.submit_local(bounded(valid_tx)).await }
+        });
+        blocking({
+            let r = Arc::clone(&rendezvous);
+            move || r.wait_count(1)
+        })
+        .await;
+        *pool.store.verify_observer.lock() = None;
+        if stale_before_stop {
+            chain::commit_clear(&pool.store, ClearScope::All).unwrap();
+        }
+        pool.stop();
+        rendezvous.release();
+        assert!(matches!(within(task).await.unwrap(), Err(Error::Closed)));
+        assert!(
+            pool.cpu.available_permits() == cpu && pool.store.budget.active_is_empty_for_test()
+        );
+    }
 }

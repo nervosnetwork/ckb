@@ -1,6 +1,45 @@
 use super::*;
 use std::sync::Barrier;
 
+pub(crate) struct LaneReservation {
+    gate: Arc<RequestGate>,
+    lane: AdmissionLane,
+}
+
+impl Drop for LaneReservation {
+    fn drop(&mut self) {
+        self.gate
+            .lane_counter(self.lane)
+            .fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl RequestGate {
+    pub(crate) fn ordinary_available(&self) -> usize {
+        self.ordinary.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn read_available(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn try_reserve_ordinary(self: &Arc<Self>) -> Option<LaneReservation> {
+        self.try_acquire_slot(AdmissionLane::Ordinary)
+            .then(|| LaneReservation {
+                gate: Arc::clone(self),
+                lane: AdmissionLane::Ordinary,
+            })
+    }
+
+    pub(crate) fn try_reserve_read(self: &Arc<Self>) -> Option<LaneReservation> {
+        self.try_acquire_slot(AdmissionLane::Read)
+            .then(|| LaneReservation {
+                gate: Arc::clone(self),
+                lane: AdmissionLane::Read,
+            })
+    }
+}
+
 #[test]
 fn inflight_zero_observes_reclaimed_lane_permits() {
     const ITERATIONS: usize = 512;

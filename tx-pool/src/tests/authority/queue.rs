@@ -1,4 +1,44 @@
-use super::{Queues, WorkSelection, WorkStage};
+use super::{Entry, Lane, Queues, RetiredQueues, WorkSelection, WorkStage};
+use std::sync::Weak;
+
+impl RetiredQueues {
+    fn count(lane: &Lane) -> usize {
+        lane.owners
+            .values()
+            .map(|owner| owner.small.len().saturating_add(owner.large.len()))
+            .sum()
+    }
+
+    pub(in crate::authority) fn queued_len(&self) -> usize {
+        Self::count(&self.0).saturating_add(Self::count(&self.1))
+    }
+
+    pub(in crate::authority) fn lane_len(&self, stage: WorkStage) -> usize {
+        match stage {
+            WorkStage::Resolve => Self::count(&self.0),
+            WorkStage::Verify => Self::count(&self.1),
+        }
+    }
+}
+
+impl Queues {
+    /// Preserve stale Weak entries in the observation so tests can detect them.
+    pub(in crate::authority) fn queued_owners(&self) -> [Vec<Weak<Entry>>; 2] {
+        [&self.resolve, &self.verify].map(|lane| {
+            let lane = lane.lock();
+            assert!(
+                lane.owners
+                    .values()
+                    .all(|owner| !owner.small.is_empty() || !owner.large.is_empty())
+            );
+            lane.owners
+                .values()
+                .flat_map(|owner| owner.small.values().chain(owner.large.values()))
+                .cloned()
+                .collect()
+        })
+    }
+}
 use crate::authority::{
     model::{RemoteOrigin, Source},
     tests::common::{config, entry, queued, remote, store, store_with_pipeline_limit, tx},

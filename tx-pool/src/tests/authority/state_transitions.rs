@@ -4,13 +4,16 @@ use super::*;
 use crate::authority::{
     budget::{Amount, OwnerUsage},
     eviction::EvictionKey,
+    membership::Aggregate,
     model::{
         Accepted, Phase, Premises, RecoveryTriggers, RemoteOrigin, Source, Status, VerifiedScripts,
         hash_key,
     },
+    residency::AcceptedResolution,
+    state::OwnerEdit,
     tests::common::{
-        commit_admission, commit_pairs, config, delete, entry, insert, output_tx, spend,
-        store_with_pipeline_limit, verification_fixture,
+        commit_admission, commit_pairs, commit_verified, config, delete, entry, insert, output_tx,
+        spend, store, store_with_pipeline_limit, verification_fixture,
     },
 };
 use ckb_network::PeerIndex;
@@ -25,42 +28,45 @@ use ckb_types::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[path = "state_sequences.rs"]
 mod sequences;
 
+impl crate::authority::state::ReaderSet {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::One(_) => false,
+            Self::Many(set) => set.is_empty(),
+        }
+    }
+}
+
 #[test]
 fn invalid_entry_metric_sample_preserves_the_previous_export_and_service_liveness() {
-    use crate::authority::tests::{
-        common::{accept, store},
-        entry_metrics::exported_entries,
-    };
+    use crate::authority::tests::entry_metrics::exported_entries;
 
     ckb_metrics::METRICS_SERVICE_ENABLED.set(true).unwrap();
-    let store = store();
-    let hash = accept(&store, output_tx(31_300), 1, 1, Status::Pending);
-    store.publish_entry_metrics();
+    let s = store();
+    let hash = s.accept_pending(output_tx(31_300));
+    s.publish_metrics();
     assert_eq!(exported_entries(), [1, 0, 0]);
     for (gap, proposed) in [(2, 0), (0, 2), (1, 1)] {
         {
-            let mut state = store.state_write();
-            state.gap_count = gap;
-            state.proposed_count = proposed;
+            let mut st = s.state_write();
+            (st.gap_count, st.proposed_count) = (gap, proposed);
         }
-        store.publish_entry_metrics();
+        s.publish_metrics();
         assert_eq!(exported_entries(), [1, 0, 0]);
-        assert!(!store.is_faulted());
-        assert!(!store.is_stopped());
+        assert!(!s.is_faulted() && !s.is_stopped());
     }
     {
-        let mut state = store.state_write();
-        state.gap_count = 0;
-        state.proposed_count = 0;
+        let mut st = s.state_write();
+        (st.gap_count, st.proposed_count) = (0, 0);
     }
-    delete(&store, store.point(&hash).1.unwrap()).unwrap();
-    store.publish_entry_metrics();
+    delete(&s, s.must_owner(&hash)).unwrap();
+    s.publish_metrics();
     assert_eq!(exported_entries(), [0, 0, 0]);
 }
 
@@ -95,10 +101,6 @@ impl Shape {
     fn history(self) -> bool {
         matches!(self, Self::HistoryAll | Self::HistoryAny)
     }
-
-    fn preaccepted(self) -> bool {
-        !self.accepted() && !self.history()
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,8 +120,8 @@ impl Origin {
     }
 
     fn all() -> [Self; 7] {
-        let early = Instant::now() + std::time::Duration::from_secs(60);
-        let late = early + std::time::Duration::from_secs(60);
+        let early = Instant::now() + Duration::from_secs(60);
+        let late = early + Duration::from_secs(60);
         let remote = |peer: PeerIndex, deadline| Self {
             source: Source::Remote {
                 origin: RemoteOrigin { peer, deadline },
@@ -170,14 +172,13 @@ impl Fixture {
         let parent = output_tx(30_000);
         let input = OutPoint::new(parent.hash(), 0);
         let dependency = OutPoint::new(Byte32::new([0x51; 32]), 0);
-        let header = Byte32::new([0x52; 32]);
         let transaction = spend(
             30_001,
             std::slice::from_ref(&input),
             &[input.clone(), dependency.clone(), dependency.clone()],
         )
         .as_advanced_builder()
-        .header_dep(header)
+        .header_dep(Byte32::new([0x52; 32]))
         .build();
         let cell = |point| CellMeta {
             out_point: point,
@@ -204,7 +205,7 @@ impl Fixture {
 
     fn owner(
         &self,
-        store: &Store,
+        s: &Store,
         original: &Entry,
         shape: Shape,
         origin: Origin,
@@ -213,21 +214,19 @@ impl Fixture {
         let phase = match shape {
             Shape::Resolve => Phase::Resolve,
             Shape::Verify => Phase::Verify(Arc::clone(
-                verification_fixture(store, original, 11, 19, Status::Pending).resolved(),
+                verification_fixture(s, original, 11, 19, Status::Pending).resolved(),
             )),
             Shape::Waiting => Phase::Waiting(BTreeSet::from([self.dependency.clone()])),
             Shape::HistoryAll | Shape::HistoryAny => {
                 let keys = BTreeSet::from([self.input.clone(), self.dependency.clone()]);
-                Phase::Replaced(if matches!(shape, Shape::HistoryAll) {
+                Phase::Replaced(if shape == Shape::HistoryAll {
                     RecoveryTriggers::BlockedDependencies(keys)
                 } else {
                     RecoveryTriggers::RetryInputs(keys)
                 })
             }
             Shape::Pending | Shape::Gap | Shape::Proposed => Phase::Accepted(Accepted {
-                resolution: crate::authority::residency::AcceptedResolution::from_resolved(
-                    &self.resolved,
-                ),
+                resolution: AcceptedResolution::from_resolved(&self.resolved),
                 scripts: VerifiedScripts::Fixture(19),
                 fee: Capacity::shannons(11),
                 size: self.transaction.data().serialized_size_in_block(),
@@ -271,7 +270,6 @@ struct Expected {
 }
 
 fn add(total: &mut Amount, amount: Amount) {
-    // These small fixture totals do not use the production delta arithmetic.
     total.items += amount.items;
     total.bytes += amount.bytes;
     total.edges += amount.edges;
@@ -283,82 +281,73 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
     let mut usage = OwnerUsage::default();
     let mut owners: BTreeMap<[u8; 32], Arc<Entry>> = BTreeMap::new();
     let mut proposals: BTreeMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]> = BTreeMap::new();
-    let mut deadlines: BTreeSet<(Instant, [u8; 32])> = BTreeSet::new();
+    let mut deadlines = BTreeSet::new();
     let mut history_by_arrival = BTreeSet::new();
-    let mut accepted_times: BTreeSet<(u64, [u8; 32])> = BTreeSet::new();
-    let mut waiting_owners: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut preaccepted_owners: HashSet<[u8; 32]> = HashSet::new();
+    let mut accepted_times = BTreeSet::new();
+    let mut waiting_owners = BTreeSet::new();
+    let mut preaccepted_owners = HashSet::new();
     let mut spenders: BTreeMap<OutPoint, [u8; 32]> = BTreeMap::new();
     let mut cell_deps: BTreeMap<OutPoint, BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut children: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut waiters: BTreeMap<OutPoint, BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut peers: BTreeMap<PeerIndex, BTreeSet<[u8; 32]>> = BTreeMap::new();
-    let mut eviction_bounds: BTreeSet<EvictionKey> = BTreeSet::new();
+    let mut eviction_bounds = BTreeSet::new();
     let mut queued = [Vec::new(), Vec::new()];
-    let mut gap = 0;
-    let mut proposed = 0;
-    for expected in expected {
-        assert_eq!(
-            expected.owner.source, expected.origin.source,
-            "state oracle: source identity"
-        );
+    let (mut gap, mut proposed) = (0usize, 0usize);
+
+    let snap = store.snapshot().1;
+    for exp in expected {
+        assert_eq!(exp.owner.source, exp.origin.source, "source identity");
         assert!(
-            match (&expected.owner.phase, expected.shape) {
+            match (&exp.owner.phase, exp.shape) {
                 (Phase::Resolve, Shape::Resolve)
                 | (Phase::Verify(_), Shape::Verify)
                 | (Phase::Waiting(_), Shape::Waiting)
                 | (Phase::Replaced(RecoveryTriggers::BlockedDependencies(_)), Shape::HistoryAll)
                 | (Phase::Replaced(RecoveryTriggers::RetryInputs(_)), Shape::HistoryAny) => true,
-                (Phase::Accepted(accepted), shape) => {
-                    let status = accepted.status(&expected.owner.transaction, &store.snapshot().1);
-                    matches!(
-                        (shape, status),
-                        (Shape::Pending, Status::Pending)
-                            | (Shape::Gap, Status::Gap)
-                            | (Shape::Proposed, Status::Proposed)
-                    )
-                }
+                (Phase::Accepted(acc), shape) => matches!(
+                    (shape, acc.status(&exp.owner.transaction, &snap)),
+                    (Shape::Pending, Status::Pending)
+                        | (Shape::Gap, Status::Gap)
+                        | (Shape::Proposed, Status::Proposed)
+                ),
                 _ => false,
             },
             "unexpected phase for {:?}",
-            expected.owner.hash()
+            exp.owner.hash()
         );
-        let hash = expected.owner.hash_bytes();
-        owners.insert(hash, Arc::clone(&expected.owner));
-        let proposal: [u8; ProposalShortId::TOTAL_SIZE] =
-            expected.owner.proposal().as_slice().try_into().unwrap();
-        proposals.insert(proposal, hash);
-        let amount = expected.owner.charge();
-        if expected.shape.accepted() {
+        let hash = exp.owner.hash_bytes();
+        owners.insert(hash, Arc::clone(&exp.owner));
+        proposals.insert(exp.owner.proposal().as_slice().try_into().unwrap(), hash);
+        let amount = exp.owner.charge();
+        if exp.shape.accepted() {
             add(&mut usage.accepted, amount);
-            accepted_times.insert((expected.timestamp, hash));
+            accepted_times.insert((exp.timestamp, hash));
             eviction_bounds.insert(EvictionKey::new(
-                expected.owner.accepted().unwrap(),
-                expected.owner.arrival,
+                exp.owner.accepted().unwrap(),
+                exp.owner.arrival,
                 hash,
             ));
         } else {
             add(&mut usage.pipeline, amount);
-            if expected.shape.history() {
-                history_by_arrival.insert((expected.owner.arrival, hash));
+            if exp.shape.history() {
+                history_by_arrival.insert((exp.owner.arrival, hash));
                 add(&mut usage.history, amount);
             } else {
-                if let Some(peer) = expected.origin.peer {
+                preaccepted_owners.insert(hash);
+                if let Some(peer) = exp.origin.peer {
                     add(&mut usage.remote, amount);
                     add(usage.peers.entry(peer).or_default(), amount);
                     peers.entry(peer).or_default().insert(hash);
                 }
-                if let Some(deadline) = expected.origin.deadline {
+                if let Some(deadline) = exp.origin.deadline {
                     deadlines.insert((deadline, hash));
                 }
             }
         }
-        if expected.shape.preaccepted() {
-            preaccepted_owners.insert(hash);
-        }
-        match expected.shape {
-            Shape::Resolve => queued[0].push(&expected.owner),
-            Shape::Verify => queued[1].push(&expected.owner),
+        match exp.shape {
+            Shape::Resolve => queued[0].push(&exp.owner),
+            Shape::Verify => queued[1].push(&exp.owner),
             Shape::Waiting => {
                 waiting_owners.insert(hash);
             }
@@ -366,96 +355,81 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
             Shape::Proposed => proposed += 1,
             _ => {}
         }
-        for relation in &expected.relations {
-            match relation {
-                ExpectedRelation::Spender(point) => {
-                    assert!(spenders.insert(point.clone(), hash).is_none());
+        for rel in &exp.relations {
+            match rel {
+                ExpectedRelation::Spender(p) => assert!(spenders.insert(p.clone(), hash).is_none()),
+                ExpectedRelation::CellDep(p) => {
+                    assert!(cell_deps.entry(p.clone()).or_default().insert(hash))
                 }
-                ExpectedRelation::CellDep(point) => {
-                    assert!(cell_deps.entry(point.clone()).or_default().insert(hash));
+                ExpectedRelation::Child(p) => {
+                    assert!(children.entry(hash_key(p)).or_default().insert(hash))
                 }
-                ExpectedRelation::Child(parent) => {
-                    assert!(children.entry(hash_key(parent)).or_default().insert(hash));
-                }
-                ExpectedRelation::Waiter(point) => {
-                    assert!(waiters.entry(point.clone()).or_default().insert(hash));
+                ExpectedRelation::Waiter(p) => {
+                    assert!(waiters.entry(p.clone()).or_default().insert(hash))
                 }
             }
         }
     }
 
     let state = store.state.read();
-    assert_eq!(
-        state.owners.len(),
-        owners.len(),
-        "state oracle: owner population"
-    );
+    assert_eq!(state.owners.len(), owners.len(), "owner population");
     for (hash, owner) in &owners {
         assert!(Arc::ptr_eq(state.owners.get(hash).unwrap(), owner));
     }
-    let actual_proposals: BTreeMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]> =
-        state.proposals.iter().map(|(k, v)| (*k, *v)).collect();
-    assert_eq!(actual_proposals, proposals, "state oracle: proposal index");
-    assert_eq!(
-        state.deadlines, deadlines,
-        "state oracle: deadline projection"
-    );
+    let actual_proposals: BTreeMap<_, _> = state.proposals.iter().map(|(&k, &v)| (k, v)).collect();
+    assert_eq!(actual_proposals, proposals, "proposal index");
+    assert_eq!(state.deadlines, deadlines, "deadlines");
     assert_eq!(state.history_by_arrival, history_by_arrival);
+    assert_eq!(state.accepted_times, accepted_times, "accepted timestamps");
+    assert_eq!(state.waiting_owners, waiting_owners, "waiting owners");
     assert_eq!(
-        state.accepted_times, accepted_times,
-        "state oracle: accepted timestamps"
-    );
-    assert_eq!(
-        state.waiting_owners, waiting_owners,
-        "state oracle: waiting owners"
-    );
-    let actual_preaccepted: HashSet<[u8; 32]> = state.preaccepted_owners.iter().copied().collect();
-    assert_eq!(
-        actual_preaccepted, preaccepted_owners,
-        "state oracle: preaccepted owners"
+        state
+            .preaccepted_owners
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>(),
+        preaccepted_owners,
+        "preaccepted"
     );
     assert_eq!(
         (state.gap_count, state.proposed_count),
         (gap, proposed),
-        "state oracle: phase counts"
+        "phase counts"
     );
-    let actual_spenders: BTreeMap<OutPoint, [u8; 32]> = state
+    let actual_spenders: BTreeMap<_, _> = state
         .spenders
         .iter()
-        .map(|(k, v)| (k.to_out_point(), *v))
+        .map(|(k, &v)| (k.to_out_point(), v))
         .collect();
-    assert_eq!(actual_spenders, spenders, "state oracle: spenders");
-
-    let actual_cell_deps: BTreeMap<OutPoint, BTreeSet<[u8; 32]>> = state
+    assert_eq!(actual_spenders, spenders, "spenders");
+    let actual_cell_deps: BTreeMap<_, BTreeSet<_>> = state
         .cell_deps
         .iter()
-        .map(|(k, readers)| {
-            assert!(!readers.is_empty(), "empty cell_deps row for {k:?}");
-            (k.to_out_point(), readers.iter().copied().collect())
+        .map(|(k, r)| {
+            assert!(!r.is_empty());
+            (k.to_out_point(), r.iter().copied().collect())
         })
         .collect();
-    assert_eq!(actual_cell_deps, cell_deps, "state oracle: cell_deps");
-    let expected_spent_deps = cell_deps
-        .keys()
-        .filter(|point| spenders.contains_key(*point))
-        .count();
+    assert_eq!(actual_cell_deps, cell_deps, "cell_deps");
     assert_eq!(
-        state.spent_deps_count, expected_spent_deps,
-        "state oracle: spent_deps_count"
+        state.spent_deps_count,
+        cell_deps
+            .keys()
+            .filter(|p| spenders.contains_key(*p))
+            .count(),
+        "spent_deps_count"
     );
-
-    let actual_children: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = state
+    let actual_children: BTreeMap<_, BTreeSet<_>> = state
         .children
         .iter()
-        .map(|(k, kids)| {
-            assert!(!kids.is_empty(), "empty children row for {k:?}");
-            (*k, kids.iter().copied().collect())
+        .map(|(&k, kids)| {
+            assert!(!kids.is_empty());
+            (k, kids.iter().copied().collect())
         })
         .collect();
-    assert_eq!(actual_children, children, "state oracle: children");
+    assert_eq!(actual_children, children, "children");
 
-    let mut actual_waiters: BTreeMap<OutPoint, BTreeSet<[u8; 32]>> = BTreeMap::new();
-    let mut actual_wakes: BTreeSet<OutPoint> = BTreeSet::new();
+    let (mut actual_waiters, mut actual_wakes) = (BTreeMap::new(), BTreeSet::new());
     for (key, row) in &state.waiters {
         assert!(
             !row.is_empty(),
@@ -463,8 +437,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         );
         let point = key.to_out_point();
         if let Some(wake) = &row.wake {
-            assert_eq!(wake.pass, row.next_pass, "state oracle: wake pass");
-            assert!(wake.after.is_none());
+            assert!(wake.pass == row.next_pass && wake.after.is_none());
             assert!(actual_wakes.insert(point.clone()));
         }
         assert!(
@@ -473,100 +446,91 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
                 .is_none()
         );
     }
-    assert_eq!(actual_waiters, waiters, "state oracle: waiters");
+    assert_eq!(actual_waiters, waiters, "waiters");
+    assert_eq!(actual_wakes, wakes.iter().cloned().collect(), "wakes");
     assert_eq!(
+        state
+            .dirty_wakes
+            .iter()
+            .map(|k| k.to_out_point())
+            .collect::<BTreeSet<_>>(),
         actual_wakes,
-        wakes.iter().cloned().collect(),
-        "state oracle: wake population"
+        "dirty wakes"
     );
-    let actual_dirty: BTreeSet<OutPoint> = state
-        .dirty_wakes
-        .iter()
-        .map(|key| key.to_out_point())
-        .collect();
-    assert_eq!(actual_dirty, actual_wakes, "state oracle: dirty wakes");
 
-    let actual_peers: BTreeMap<PeerIndex, BTreeSet<[u8; 32]>> = state
+    let actual_peers: BTreeMap<_, BTreeSet<_>> = state
         .peer_members
         .iter()
-        .map(|(peer, members)| {
-            assert!(!members.is_empty(), "empty peer_members row for {peer:?}");
-            (*peer, members.iter().copied().collect())
+        .map(|(&peer, m)| {
+            assert!(!m.is_empty());
+            (peer, m.iter().copied().collect())
         })
         .collect();
-    assert_eq!(actual_peers, peers, "state oracle: peer population");
-    assert_eq!(
-        state.eviction_bounds, eviction_bounds,
-        "state oracle: eviction bounds"
-    );
+    assert_eq!(actual_peers, peers, "peer population");
+    assert_eq!(state.eviction_bounds, eviction_bounds, "eviction bounds");
     if let Some(start) = state.pending_eviction_start {
         for key in eviction_bounds.range(..start) {
-            let owner = &owners[&key.hash];
+            let o = &owners[&key.hash];
             assert_ne!(
-                owner
-                    .accepted()
+                o.accepted()
                     .unwrap()
-                    .status(&owner.transaction, &state.snapshot),
+                    .status(&o.transaction, &state.snapshot),
                 Status::Pending
             );
         }
     }
-    let mut expected_descendants = BTreeMap::new();
-    for (&hash, owner) in &owners {
-        if owner.accepted().is_some() && children.contains_key(&hash) {
-            let closure = state.descendants_unbounded(&hash, None).unwrap();
-            let mut total = crate::authority::membership::Aggregate::default();
-            for member in closure {
-                let acc = owners.get(&member).unwrap().accepted().unwrap();
-                total = total
-                    .checked_add(crate::authority::membership::Aggregate::one(acc))
-                    .unwrap();
-            }
-            expected_descendants.insert(hash, total);
-        }
-    }
-    let actual_descendants: BTreeMap<[u8; 32], crate::authority::membership::Aggregate> = state
-        .descendants
+    let expected_descendants: BTreeMap<_, _> = owners
         .iter()
-        .map(|(&hash, &agg)| (hash, agg))
+        .filter(|(h, o)| o.accepted().is_some() && children.contains_key(*h))
+        .map(|(&hash, _)| {
+            let total = state
+                .descendants_unbounded(&hash, None)
+                .unwrap()
+                .into_iter()
+                .fold(Aggregate::default(), |acc, m| {
+                    acc.checked_add(Aggregate::one(owners[&m].accepted().unwrap()))
+                        .unwrap()
+                });
+            (hash, total)
+        })
         .collect();
+    let actual_descendants: BTreeMap<_, _> =
+        state.descendants.iter().map(|(&h, &a)| (h, a)).collect();
     assert_eq!(
         actual_descendants, expected_descendants,
-        "state oracle: incremental descendant aggregates"
+        "descendant aggregates"
     );
     drop(state);
 
     for (hash, owner) in &owners {
-        assert!(Arc::ptr_eq(
-            &store.point(&Byte32::new(*hash)).1.unwrap(),
-            owner
-        ));
+        assert!(Arc::ptr_eq(&store.must_owner(&Byte32::new(*hash)), owner));
     }
     let proposal_ids: Vec<_> = proposals
         .keys()
         .map(|id| ProposalShortId::new(*id))
         .collect();
-    let live = store.compact_lookup(&proposal_ids).live;
-    let actual_compact: BTreeMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]> = live
+    let actual_compact: BTreeMap<_, _> = store
+        .compact_lookup(&proposal_ids)
+        .live
         .into_iter()
-        .map(|(id, entry)| (id.unpack(), entry.hash_bytes()))
+        .map(|(id, e)| (id.unpack(), e.hash_bytes()))
         .collect();
-    assert_eq!(actual_compact, proposals, "state oracle: proposal lookup");
+    assert_eq!(actual_compact, proposals, "proposal lookup");
 
     let actual_queues = store.queues.queued_owners();
     assert_eq!(
         store.queues.queued_len(),
         queued.iter().map(Vec::len).sum::<usize>(),
-        "state oracle: queue population"
+        "queue len"
     );
-    for (actual, expected) in actual_queues.iter().zip(queued) {
-        let mut actual: Vec<_> = actual.iter().map(Weak::as_ptr).collect();
-        let mut expected: Vec<_> = expected.into_iter().map(Arc::as_ptr).collect();
-        actual.sort_unstable();
-        expected.sort_unstable();
-        assert_eq!(actual, expected, "state oracle: queue owner identities");
+    for (actual, exp) in actual_queues.iter().zip(queued) {
+        let mut a: Vec<_> = actual.iter().map(Weak::as_ptr).collect();
+        let mut e: Vec<_> = exp.into_iter().map(Arc::as_ptr).collect();
+        a.sort_unstable();
+        e.sort_unstable();
+        assert_eq!(a, e, "queue owner identities");
     }
-    assert_eq!(store.owner_usage(), usage, "state oracle: owner accounting");
+    assert_eq!(store.owner_usage(), usage, "owner accounting");
     assert!(!store.is_faulted());
 }
 
@@ -585,19 +549,20 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
         64_000_000,
     );
     let fixture = Fixture::new();
-    let parent = entry(&store, fixture.parent.clone(), Source::Local);
-    let parent = parent.with_phase(Phase::Accepted(Accepted {
-        resolution: crate::authority::residency::AcceptedResolution::from_resolved(
-            &ResolvedTransaction::dummy_resolve(fixture.parent.clone()),
-        ),
-        scripts: VerifiedScripts::Fixture(1),
-        fee: Capacity::shannons(1),
-        size: fixture.parent.data().serialized_size_in_block(),
-        timestamp: 0,
-        parents: BTreeSet::new(),
-        context_sensitive: false,
-        forced_status: Some(Status::Pending),
-    }));
+    let parent = entry(&store, fixture.parent.clone(), Source::Local).with_phase(Phase::Accepted(
+        Accepted {
+            resolution: AcceptedResolution::from_resolved(&ResolvedTransaction::dummy_resolve(
+                fixture.parent.clone(),
+            )),
+            scripts: VerifiedScripts::Fixture(1),
+            fee: Capacity::shannons(1),
+            size: fixture.parent.data().serialized_size_in_block(),
+            timestamp: 0,
+            parents: BTreeSet::new(),
+            context_sensitive: false,
+            forced_status: Some(Status::Pending),
+        },
+    ));
     insert(&store, Arc::clone(&parent));
     let base = || Expected {
         owner: Arc::clone(&parent),
@@ -610,6 +575,9 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
     for before_shape in Shape::ALL {
         for before_origin in origins {
             for after_shape in Shape::ALL {
+                if before_shape.accepted() && after_shape.accepted() {
+                    continue;
+                }
                 for after_origin in origins {
                     let original = entry(&store, fixture.transaction.clone(), before_origin.source);
                     let before = fixture.owner(&store, &original, before_shape, before_origin, 11);
@@ -631,7 +599,7 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
                     let view = store.snapshot().0;
                     let mut premises = Premises::default();
                     store.get(&before.hash(), &mut premises).unwrap();
-                    let accepted_rev_before = store.state.read().accepted_revision;
+                    let rev_before = store.state.read().accepted_revision;
                     let after = fixture.owner(&store, &before, after_shape, after_origin, 29);
                     commit_pairs(
                         &store,
@@ -645,18 +613,17 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
                         timestamp: 29,
                         relations: fixture.relations(after_shape),
                     };
-                    let wakes =
-                        if before_shape.accepted() && matches!(after_shape, Shape::HistoryAll) {
-                            vec![fixture.input.clone()]
-                        } else {
-                            Vec::new()
-                        };
+                    let wakes = if before_shape.accepted() && after_shape == Shape::HistoryAll {
+                        vec![fixture.input.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     assert_state(&store, &[base(), current()], &wakes);
                     assert!(
                         matches!(
                             commit_pairs(
                                 &store,
-                                vec![(Some(Arc::clone(&before)), Some(Arc::clone(&after)))],
+                                vec![(Some(Arc::clone(&before)), Some(Arc::clone(&after)))]
                             ),
                             Err(Error::Stale)
                         ),
@@ -666,12 +633,11 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
                         store.check_premises(view, &premises),
                         Err(Error::Stale)
                     ));
-                    let accepted_rev_after = store.state.read().accepted_revision;
-                    if before_shape.accepted() || after_shape.accepted() {
-                        assert!(accepted_rev_after > accepted_rev_before);
-                    } else {
-                        assert_eq!(accepted_rev_after, accepted_rev_before);
-                    }
+                    let rev_after = store.state.read().accepted_revision;
+                    assert_eq!(
+                        rev_after > rev_before,
+                        before_shape.accepted() || after_shape.accepted()
+                    );
                     assert_state(&store, &[base(), current()], &wakes);
                     delete(&store, after).unwrap();
                     assert_state(&store, &[base()], &[]);
@@ -684,71 +650,196 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
 }
 
 #[test]
+fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
+    use crate::authority::tests::common::commit_edits;
+
+    let store = store();
+    let p1 = store.accept_fee(output_tx(30_100), 10, Status::Pending);
+    let p2 = store.accept_fee(output_tx(30_101), 10, Status::Pending);
+    let child_tx = spend(30_102, &[OutPoint::new(p1.clone(), 0)], &[]);
+    let child = store.accept_fee(child_tx, 20, Status::Pending);
+    let orig = store.must_owner(&child);
+
+    // 1. Arbitrary Accepted -> Accepted replacement is rejected by sealed OwnerEdit.
+    let mut mutated = orig.accepted().unwrap().clone();
+    mutated.fee = Capacity::shannons(99);
+    let fake_after = orig.with_phase(Phase::Accepted(mutated));
+    assert!(matches!(
+        OwnerEdit::replace(orig.hash_bytes(), Arc::clone(&orig), fake_after),
+        Err(Error::Fault("illegal accepted-to-accepted replacement"))
+    ));
+
+    // 2. Legal parent updates adjust parents, children, O(1) charge, and detach revision.
+    let (rev0, det0) = {
+        let st = store.state.read();
+        (st.accepted_revision, st.accepted_detach_revision)
+    };
+    let added_edit = OwnerEdit::update_accepted_parents(
+        Arc::clone(&orig),
+        BTreeSet::from([hash_key(&p1), hash_key(&p2)]),
+    )
+    .unwrap();
+    commit_edits(&store, vec![added_edit], Vec::new()).unwrap();
+    let updated = store.must_owner(&child);
+    assert_eq!(
+        updated.charge().edges,
+        orig.charge().edges + 1,
+        "adding one parent adds exactly one edge"
+    );
+    {
+        let st = store.state.read();
+        assert_eq!(st.accepted_revision, rev0 + 1);
+        assert_eq!(st.accepted_detach_revision, det0 + 1);
+        assert!(st.children.contains_key(&hash_key(&p2)));
+    }
+
+    // 3. Conflicting spender + UpdateAcceptedParents must fail in BOTH edit orders.
+    let rival_tx = spend(30_103, &[OutPoint::new(p1.clone(), 0)], &[]);
+    let rival_res = ResolvedTransaction {
+        transaction: rival_tx.clone(),
+        resolved_inputs: vec![CellMeta {
+            out_point: OutPoint::new(p1.clone(), 0),
+            ..CellMeta::default()
+        }],
+        resolved_cell_deps: Vec::new(),
+        resolved_dep_groups: Vec::new(),
+    };
+    let rival =
+        entry(&store, rival_tx.clone(), Source::Local).with_phase(Phase::Accepted(Accepted {
+            resolution: AcceptedResolution::from_resolved(&rival_res),
+            scripts: VerifiedScripts::Fixture(1),
+            fee: Capacity::shannons(50),
+            size: rival_tx.data().serialized_size_in_block(),
+            timestamp: 0,
+            parents: BTreeSet::from([hash_key(&p1)]),
+            context_sensitive: false,
+            forced_status: Some(Status::Pending),
+        }));
+    for update_first in [true, false] {
+        let parent_edit = OwnerEdit::update_accepted_parents(
+            Arc::clone(&updated),
+            BTreeSet::from([hash_key(&p1)]),
+        )
+        .unwrap();
+        let conflict_edit = OwnerEdit::insert(rival.hash_bytes(), Arc::clone(&rival));
+        let batch = if update_first {
+            vec![parent_edit, conflict_edit]
+        } else {
+            vec![conflict_edit, parent_edit]
+        };
+        let err =
+            store
+                .state
+                .read()
+                .preflight_edits(&batch, &store.budget.limits, Instant::now(), &[]);
+        assert!(
+            matches!(err, Err(Error::Fault("multiple accepted spenders"))),
+            "update_first={update_first} must reject double spender"
+        );
+    }
+
+    // 4. Multi-edit batch advances revisions once, and u64::MAX preflight covers UpdateAcceptedParents.
+    let (rev1, det1) = {
+        let st = store.state.read();
+        (st.accepted_revision, st.accepted_detach_revision)
+    };
+    commit_edits(
+        &store,
+        vec![
+            OwnerEdit::remove(hash_key(&p2), store.must_owner(&p2)),
+            OwnerEdit::update_accepted_parents(
+                Arc::clone(&updated),
+                BTreeSet::from([hash_key(&p1)]),
+            )
+            .unwrap(),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let st = store.state.read();
+        assert_eq!(st.accepted_revision, rev1 + 1);
+        assert_eq!(st.accepted_detach_revision, det1 + 1);
+        assert!(!st.children.contains_key(&hash_key(&p2)));
+    }
+    let after_prune = store.must_owner(&child);
+    store.state_write().accepted_detach_revision = u64::MAX;
+    let exhausted = commit_edits(
+        &store,
+        vec![OwnerEdit::update_accepted_parents(after_prune, BTreeSet::new()).unwrap()],
+        Vec::new(),
+    );
+    assert!(matches!(
+        exhausted,
+        Err(Error::Fault("accepted removal revision"))
+    ));
+}
+
+#[test]
 fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_population() {
     use crate::authority::{ingress, jobs::Resolution, membership, waiting};
     use ckb_types::core::FeeRate;
 
-    let configuration = ckb_app_config::TxPoolConfig {
+    let cfg = ckb_app_config::TxPoolConfig {
         min_rbf_rate: FeeRate::from_u64(1_000),
         ..config()
     };
-    let store = store_with_pipeline_limit(
-        crate::test_support::genesis_snapshot(),
-        &configuration,
-        64_000_000,
+    let store =
+        store_with_pipeline_limit(crate::test_support::genesis_snapshot(), &cfg, 64_000_000);
+    let (local, recovery, remote) = (
+        Origin::trusted(Source::Local),
+        Origin::trusted(Source::Recovery),
+        Origin::all()[3],
     );
-    let local = Origin::trusted(Source::Local);
-    let recovery = Origin::trusted(Source::Recovery);
-    let remote = Origin::all()[3];
     let parent = output_tx(31_000);
-    let parent_output = OutPoint::new(parent.hash(), 0);
-    let child = spend(31_001, std::slice::from_ref(&parent_output), &[]);
-    let child_output = OutPoint::new(child.hash(), 0);
-    let grandchild = spend(31_002, std::slice::from_ref(&child_output), &[]);
-    let replacement = spend(31_003, std::slice::from_ref(&parent_output), &[]);
-    let child_relations = || {
-        vec![
-            ExpectedRelation::Spender(parent_output.clone()),
-            ExpectedRelation::Child(parent.hash()),
-        ]
-    };
-    let current = |transaction: &TransactionView| store.point(&transaction.hash()).1.unwrap();
-    let expected = |transaction: &TransactionView, shape, origin, relations| Expected {
-        owner: current(transaction),
+    let parent_out = OutPoint::new(parent.hash(), 0);
+    let child = spend(31_001, std::slice::from_ref(&parent_out), &[]);
+    let child_out = OutPoint::new(child.hash(), 0);
+    let grandchild = spend(31_002, std::slice::from_ref(&child_out), &[]);
+    let replacement = spend(31_003, std::slice::from_ref(&parent_out), &[]);
+    let current = |tx: &TransactionView| store.must_owner(&tx.hash());
+    let exp = |tx: &TransactionView, shape, origin, relations| Expected {
+        owner: current(tx),
         shape,
         origin,
         timestamp: 0,
         relations,
     };
-    let admit = |transaction: &TransactionView, origin: Origin, fee| {
+    let admit = |tx: &TransactionView, origin: Origin, fee| {
         let owner = store
-            .point(&transaction.hash())
-            .1
-            .unwrap_or_else(|| entry(&store, transaction.clone(), origin.source));
-        let (_, reject) =
-            commit_admission(&store, &owner, fee, 19, Status::Pending, &configuration).unwrap();
-        assert!(reject.is_none(), "fixture admission rejected: {reject:?}");
+            .owner_of(&tx.hash())
+            .unwrap_or_else(|| entry(&store, tx.clone(), origin.source));
+        assert!(
+            commit_admission(&store, &owner, fee, 19, Status::Pending, &cfg)
+                .unwrap()
+                .1
+                .is_none()
+        );
     };
 
     // 1. Accepting a waited-on parent records `dirty_wakes` before `commit_wake`.
     insert(&store, entry(&store, parent.clone(), local.source));
     insert(&store, entry(&store, child.clone(), remote.source));
-    let child_wait =
-        Resolution::Waiting(BTreeSet::from([parent_output.clone()]), Premises::default());
-    ingress::commit_resolution(&store, store.snapshot().0, &current(&child), &child_wait).unwrap();
+    ingress::commit_resolution(
+        &store,
+        store.snapshot().0,
+        &current(&child),
+        &Resolution::Waiting(BTreeSet::from([parent_out.clone()]), Premises::default()),
+    )
+    .unwrap();
     admit(&parent, local, 1_000);
     assert_state(
         &store,
         &[
-            expected(&parent, Shape::Pending, local, vec![]),
-            expected(
+            exp(&parent, Shape::Pending, local, vec![]),
+            exp(
                 &child,
                 Shape::Waiting,
                 remote,
-                vec![ExpectedRelation::Waiter(parent_output.clone())],
+                vec![ExpectedRelation::Waiter(parent_out.clone())],
             ),
         ],
-        std::slice::from_ref(&parent_output),
+        std::slice::from_ref(&parent_out),
     );
     assert!(waiting::commit_wake(&store, &mut None).unwrap());
 
@@ -763,194 +854,170 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
     )
     .unwrap();
     assert!(matches!(
-        membership::commit_admission(
+        commit_verified(
             &store,
             &stale_child,
             Some(Arc::clone(&stale_child)),
             &stale_verified,
-            &configuration,
-            membership::Admission::Commit,
+            &cfg,
+            membership::Admission::Commit
         ),
         Err(Error::Stale)
     ));
     assert_state(
         &store,
         &[
-            expected(&parent, Shape::Pending, local, vec![]),
-            expected(&child, Shape::Verify, remote, vec![]),
+            exp(&parent, Shape::Pending, local, vec![]),
+            exp(&child, Shape::Verify, remote, vec![]),
         ],
         &[],
     );
 
     // 3. RBF records `dirty_wakes` for detached descendants; stale `commit_removal` rejects cleanly;
-    //    removing the replacement wakes history via `parent_output`.
+    //    removing the replacement wakes history via `parent_out`.
     admit(&child, remote, 1_000);
     admit(&grandchild, local, 1_000);
-    let stale_child_accepted = current(&child);
+    let stale_accepted = current(&child);
     admit(&replacement, local, 10_000);
     assert!(matches!(
-        membership::commit_removal(&store, &stale_child_accepted, &configuration, None),
+        membership::commit_removal(&store, &stale_accepted, &cfg, None),
         Err(Error::Stale)
     ));
     assert_state(
         &store,
         &[
-            expected(&parent, Shape::Pending, local, vec![]),
-            expected(&replacement, Shape::Pending, local, child_relations()),
-            expected(
+            exp(&parent, Shape::Pending, local, vec![]),
+            exp(
+                &replacement,
+                Shape::Pending,
+                local,
+                vec![
+                    ExpectedRelation::Spender(parent_out.clone()),
+                    ExpectedRelation::Child(parent.hash()),
+                ],
+            ),
+            exp(
                 &child,
                 Shape::HistoryAll,
                 recovery,
-                vec![ExpectedRelation::Waiter(parent_output.clone())],
+                vec![ExpectedRelation::Waiter(parent_out.clone())],
             ),
-            expected(
+            exp(
                 &grandchild,
                 Shape::HistoryAll,
                 recovery,
-                vec![ExpectedRelation::Waiter(child_output.clone())],
+                vec![ExpectedRelation::Waiter(child_out.clone())],
             ),
         ],
-        std::slice::from_ref(&child_output),
+        std::slice::from_ref(&child_out),
     );
     assert!(waiting::commit_wake(&store, &mut None).unwrap());
-    membership::commit_removal(&store, &current(&replacement), &configuration, None).unwrap();
+    membership::commit_removal(&store, &current(&replacement), &cfg, None).unwrap();
     assert_state(
         &store,
         &[
-            expected(&parent, Shape::Pending, local, vec![]),
-            expected(
+            exp(&parent, Shape::Pending, local, vec![]),
+            exp(
                 &child,
                 Shape::HistoryAll,
                 recovery,
-                vec![ExpectedRelation::Waiter(parent_output.clone())],
+                vec![ExpectedRelation::Waiter(parent_out.clone())],
             ),
-            expected(
+            exp(
                 &grandchild,
                 Shape::HistoryAll,
                 recovery,
-                vec![ExpectedRelation::Waiter(child_output)],
+                vec![ExpectedRelation::Waiter(child_out)],
             ),
         ],
-        std::slice::from_ref(&parent_output),
+        std::slice::from_ref(&parent_out),
     );
 }
 
 #[test]
 fn accepted_readers_deduplicates_spender_and_multiple_cell_dep_readers() {
     use crate::authority::model::OutPointKey;
-    use crate::authority::tests::common::{accept, store};
 
-    let store = store();
-    let shared_parent = accept(&store, output_tx(50_100), 10, 1, Status::Pending);
+    let s = store();
+    let shared_parent = s.accept_fee(output_tx(50_100), 10, Status::Pending);
     let shared_point = OutPoint::new(shared_parent, 0);
     let key = OutPointKey::from_out_point(&shared_point);
+    let assert_readers = |expected: &[[u8; 32]]| {
+        let out: Vec<_> = s.state_read().accepted_readers(&key).collect();
+        assert_eq!(out.len(), expected.len());
+        assert_eq!(
+            out.into_iter().collect::<BTreeSet<_>>(),
+            expected.iter().copied().collect()
+        );
+    };
 
     // 1. Multiple cell-dep readers with no spender (`ReaderSet::One` -> `Many`).
-    let mut dep_readers = Vec::new();
-    for i in 0..6u32 {
-        let reader = accept(
-            &store,
-            spend(50_110 + i, &[], std::slice::from_ref(&shared_point)),
-            10,
-            1,
-            Status::Pending,
-        );
-        dep_readers.push(hash_key(&reader));
-    }
-    let out: Vec<_> = store.state_read().accepted_readers(&key).collect();
-    assert_eq!(out.len(), dep_readers.len());
-    assert_eq!(
-        out.iter().copied().collect::<BTreeSet<_>>(),
-        dep_readers.iter().copied().collect::<BTreeSet<_>>()
-    );
+    let dep_readers: Vec<_> = (0..6u32)
+        .map(|i| {
+            hash_key(&s.accept_fee(
+                spend(50_110 + i, &[], std::slice::from_ref(&shared_point)),
+                10,
+                Status::Pending,
+            ))
+        })
+        .collect();
+    assert_readers(&dep_readers);
 
-    // 2. Spender that is distinct from all cell-dep readers.
-    let pure_spender = accept(
-        &store,
+    // 2. Spender distinct from all cell-dep readers.
+    let pure_spender = s.accept_fee(
         spend(50_120, std::slice::from_ref(&shared_point), &[]),
         10,
-        1,
         Status::Pending,
     );
-    let pure_spender_key = hash_key(&pure_spender);
-    let out: Vec<_> = store.state_read().accepted_readers(&key).collect();
-    assert_eq!(out.len(), dep_readers.len() + 1);
-    let mut expected: BTreeSet<[u8; 32]> = dep_readers.iter().copied().collect();
-    expected.insert(pure_spender_key);
-    assert_eq!(out.iter().copied().collect::<BTreeSet<_>>(), expected);
+    let mut with_spender = dep_readers.clone();
+    with_spender.push(hash_key(&pure_spender));
+    assert_readers(&with_spender);
 
     // 3. Remove pure_spender and add a transaction that is BOTH spender AND cell-dep reader.
-    delete(&store, store.point(&pure_spender).1.unwrap()).unwrap();
-    let dual = accept(
-        &store,
+    delete(&s, s.must_owner(&pure_spender)).unwrap();
+    let dual = s.accept_fee(
         spend(
             50_121,
             std::slice::from_ref(&shared_point),
             std::slice::from_ref(&shared_point),
         ),
         10,
-        1,
         Status::Pending,
     );
-    let dual_key = hash_key(&dual);
-    let out: Vec<_> = store.state_read().accepted_readers(&key).collect();
-    assert_eq!(
-        out.len(),
-        dep_readers.len() + 1,
-        "spender that is also a cell-dep reader must appear exactly once"
-    );
-    let mut expected: BTreeSet<[u8; 32]> = dep_readers.iter().copied().collect();
-    expected.insert(dual_key);
-    assert_eq!(out.iter().copied().collect::<BTreeSet<_>>(), expected);
+    let mut with_dual = dep_readers;
+    with_dual.push(hash_key(&dual));
+    assert_readers(&with_dual);
 }
 
 #[test]
 fn spent_deps_count_stays_exact_beyond_initial_map_capacity() {
-    use crate::authority::tests::common::{accept, store};
+    let s = store();
+    let readers: Vec<_> = (0..96u32)
+        .map(|i| {
+            let dep = OutPoint::new(Byte32::new([(i as u8).wrapping_add(1); 32]), i);
+            let input = OutPoint::new(Byte32::new([0x80; 32]), i);
+            s.accept_fee(spend(60_000 + i, &[input], &[dep]), 100, Status::Proposed)
+        })
+        .collect();
+    assert!(s.state_read().cell_deps.capacity() > 64);
+    assert_eq!(s.state_read().spent_deps_count, 0);
+    assert!(s.capture_accepted().dependencies.no_spent_deps);
 
-    let store = store();
-    let mut readers = Vec::new();
-    for i in 0..96u32 {
-        let dep = OutPoint::new(Byte32::new([(i as u8).wrapping_add(1); 32]), i);
-        let input = OutPoint::new(Byte32::new([0x80; 32]), i);
-        let hash = accept(
-            &store,
-            spend(60_000 + i, &[input], &[dep]),
-            100,
-            1,
-            Status::Proposed,
-        );
-        readers.push(hash);
-    }
-    assert!(
-        store.state_read().cell_deps.capacity() > 64,
-        "cell_deps capacity must exceed old 64-bucket heuristic"
-    );
-    assert_eq!(store.state_read().spent_deps_count, 0);
-    assert!(store.capture_accepted().dependencies.no_spent_deps);
-
-    // Spend one of the cell_deps -> spent_deps_count rises to 1.
-    let target_dep = OutPoint::new(Byte32::new([1u8; 32]), 0);
-    let spender = accept(
-        &store,
-        spend(60_500, &[target_dep], &[]),
+    let spender = s.accept_fee(
+        spend(60_500, &[OutPoint::new(Byte32::new([1u8; 32]), 0)], &[]),
         100,
-        1,
         Status::Proposed,
     );
-    assert_eq!(store.state_read().spent_deps_count, 1);
-    assert!(!store.capture_accepted().dependencies.no_spent_deps);
+    assert_eq!(s.state_read().spent_deps_count, 1);
+    assert!(!s.capture_accepted().dependencies.no_spent_deps);
 
-    // Remove the spender -> spent_deps_count returns to 0 and fast path resumes
-    // even though cell_deps.capacity() stays > 64.
-    delete(&store, store.point(&spender).1.unwrap()).unwrap();
-    assert_eq!(store.state_read().spent_deps_count, 0);
-    assert!(store.capture_accepted().dependencies.no_spent_deps);
+    delete(&s, s.must_owner(&spender)).unwrap();
+    assert_eq!(s.state_read().spent_deps_count, 0);
+    assert!(s.capture_accepted().dependencies.no_spent_deps);
 
-    // Clean up readers and confirm count stays 0.
     for hash in readers {
-        delete(&store, store.point(&hash).1.unwrap()).unwrap();
+        delete(&s, s.must_owner(&hash)).unwrap();
     }
-    assert_eq!(store.state_read().spent_deps_count, 0);
-    assert!(store.capture_accepted().dependencies.no_spent_deps);
+    assert_eq!(s.state_read().spent_deps_count, 0);
+    assert!(s.capture_accepted().dependencies.no_spent_deps);
 }

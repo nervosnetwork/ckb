@@ -1,10 +1,5 @@
 //! Read-only RPC, relay, template, and fee-estimation query facade on `Pool`.
 
-#[cfg(feature = "internal")]
-use super::super::{
-    packing::{Selection, TemplatePackingLimits},
-    store::Captured,
-};
 use super::{Error, Pool, query};
 use crate::{block_assembler::BoundedCandidateUncle, util::block_offload};
 use ckb_async_runtime::Handle;
@@ -17,45 +12,42 @@ use ckb_types::{
     },
     packed::{Byte32, ProposalShortId},
 };
-#[cfg(test)]
-use std::sync::Arc;
 
 impl Pool {
     pub(super) async fn read_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Error> {
-        let permit = tokio::select! {
-            permit = self.reads.acquire() => permit.map_err(|_| Error::Closed)?,
-            _ = self.stopped.cancelled() => return Err(Error::Closed)
-        };
+        let permit = self
+            .race_stop(self.reads.acquire())
+            .await?
+            .map_err(|_| Error::Closed)?;
         self.open()?;
         Ok(permit)
     }
 
-    #[cfg(any(test, feature = "internal"))]
-    async fn read<T>(&self, query: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-        let _permit = self.read_permit().await?;
-        block_offload(query)
+    fn acquire_blocking<T, Fut: std::future::Future<Output = Result<T, Error>>>(
+        &self,
+        handle: &Handle,
+        fast: Option<T>,
+        slow: impl FnOnce() -> Fut,
+    ) -> Result<T, Error> {
+        if let Some(permit) = fast {
+            self.open()?;
+            Ok(permit)
+        } else {
+            block_offload(|| handle.block_on(slow()))
+        }
     }
 
     fn read_permit_blocking(
         &self,
         handle: &Handle,
     ) -> Result<tokio::sync::SemaphorePermit<'_>, Error> {
-        match self.reads.try_acquire() {
-            Ok(permit) => {
-                self.open()?;
-                Ok(permit)
-            }
-            Err(_) => block_offload(|| handle.block_on(self.read_permit())),
-        }
+        self.acquire_blocking(handle, self.reads.try_acquire().ok(), || self.read_permit())
     }
 
     pub(super) async fn rank_rebuild_permit(
         &self,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
-        let guard = tokio::select! {
-            guard = self.rank_rebuild.lock() => guard,
-            _ = self.stopped.cancelled() => return Err(Error::Closed)
-        };
+        let guard = self.race_stop(self.rank_rebuild.lock()).await?;
         self.open()?;
         Ok(guard)
     }
@@ -64,13 +56,9 @@ impl Pool {
         &self,
         handle: &Handle,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
-        match self.rank_rebuild.try_lock() {
-            Ok(guard) => {
-                self.open()?;
-                Ok(guard)
-            }
-            Err(_) => block_offload(|| handle.block_on(self.rank_rebuild_permit())),
-        }
+        self.acquire_blocking(handle, self.rank_rebuild.try_lock().ok(), || {
+            self.rank_rebuild_permit()
+        })
     }
 
     /// Run a bounded read query inline when a read slot is immediately free,
@@ -89,22 +77,11 @@ impl Pool {
         query::summary(&self.store, &self.config)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn pool_info(&self) -> Result<ckb_types::core::tx_pool::TxPoolInfo, Error> {
-        self.read(|| query::summary(&self.store, &self.config))
-            .await
-    }
-
     pub(crate) fn pool_ids_blocking(
         &self,
         handle: &Handle,
     ) -> Result<ckb_types::core::tx_pool::TxPoolIds, Error> {
         self.read_blocking(handle, || Ok(query::ids(&self.store)))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn pool_ids(&self) -> Result<ckb_types::core::tx_pool::TxPoolIds, Error> {
-        self.read(|| Ok(query::ids(&self.store))).await
     }
 
     pub(crate) fn input_snapshot_blocking(
@@ -182,24 +159,6 @@ impl Pool {
         Ok(query::accepted_with_cycles(&self.store, ids))
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_template_response_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        if let Some(template) = &self.template {
-            template.set_build_response_hook(hook);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn current_block_template(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<ckb_jsonrpc_types::BlockTemplate>, Error> {
-        self.template
-            .as_ref()
-            .ok_or(Error::Full("block assembler disabled".into()))?
-            .current(deadline)
-    }
-
     pub(crate) async fn block_template(
         &self,
         deadline: tokio::time::Instant,
@@ -243,35 +202,18 @@ impl Pool {
             }))
     }
 
-    fn finish_transaction_lookup(
+    pub(crate) fn transaction_sync(
         &self,
         hash: &Byte32,
-        found: Option<TransactionWithStatus>,
     ) -> Result<TransactionWithStatus, AnyError> {
-        if let Some(result) = found {
+        self.open()?;
+        if let Some(result) = query::transaction(&self.store, hash, &self.config)? {
             return Ok(result);
         }
         Ok(self.recent_reject(hash)?.map_or_else(
             TransactionWithStatus::with_unknown,
             TransactionWithStatus::with_rejected,
         ))
-    }
-
-    pub(crate) fn transaction_sync(
-        &self,
-        hash: &Byte32,
-    ) -> Result<TransactionWithStatus, AnyError> {
-        self.open()?;
-        let found = query::transaction(&self.store, hash, &self.config)?;
-        self.finish_transaction_lookup(hash, found)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn transaction(
-        &self,
-        hash: &Byte32,
-    ) -> Result<TransactionWithStatus, AnyError> {
-        self.transaction_sync(hash)
     }
 
     pub(crate) fn recent_count(&self) -> Option<u64> {
@@ -300,27 +242,5 @@ impl Pool {
                 }
             }
         })
-    }
-
-    #[cfg(feature = "internal")]
-    pub(crate) async fn package_transactions(
-        &self,
-        bytes: Option<u64>,
-    ) -> Result<Vec<crate::TxEntry>, Error> {
-        self.read(|| {
-            let Captured {
-                snapshot, owners, ..
-            } = self.store.capture_accepted();
-            let selection = Selection::new(&owners, &snapshot, self.config.max_ancestors_count)?;
-            selection
-                .for_block()
-                .map_err(Error::from)?
-                .pack_transactions(TemplatePackingLimits::new(
-                    bytes.unwrap_or_else(|| snapshot.consensus().max_block_bytes()) as usize,
-                    snapshot.consensus().max_block_cycles(),
-                ))
-                .map_err(Error::from)
-        })
-        .await
     }
 }

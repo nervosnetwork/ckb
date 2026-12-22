@@ -1,5 +1,15 @@
 use super::*;
 
+fn for_cycles(cycles: u64, cap: Duration) -> Duration {
+    for_workload(cycles, 1, cap)
+}
+
+impl VmTiming {
+    fn limit(&self, cycles: u64, cap: Duration) -> Duration {
+        self.limit_for_groups(cycles, 1, cap)
+    }
+}
+
 #[test]
 fn lifecycle_budget_stays_bounded_by_the_configured_cap() {
     use_network_cap_for_test();

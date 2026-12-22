@@ -9,8 +9,6 @@ use crate::{
     util::{FastHashMap, fast_hash_map},
 };
 use ckb_network::PeerIndex;
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 /// Inline owner accounting owned directly by `AuthorityState`.
@@ -26,12 +24,6 @@ pub(in crate::authority) struct AccountUsage {
     pub(in crate::authority) peers: HashMap<PeerIndex, Amount>,
 }
 
-#[derive(Clone, Copy)]
-enum DeltaKind {
-    Released,
-    Acquired,
-}
-
 #[derive(Clone, Copy, Default)]
 struct AccountDelta {
     released: Amount,
@@ -39,23 +31,11 @@ struct AccountDelta {
 }
 
 impl AccountDelta {
-    fn single(amount: Amount, kind: DeltaKind) -> Self {
-        match kind {
-            DeltaKind::Released => Self {
-                released: amount,
-                acquired: Amount::default(),
-            },
-            DeltaKind::Acquired => Self {
-                released: Amount::default(),
-                acquired: amount,
-            },
-        }
-    }
-
-    fn add(&mut self, amount: Amount, kind: DeltaKind) -> Result<(), Error> {
-        let target = match kind {
-            DeltaKind::Released => &mut self.released,
-            DeltaKind::Acquired => &mut self.acquired,
+    fn add(&mut self, amount: Amount, acquired: bool) -> Result<(), Error> {
+        let target = if acquired {
+            &mut self.acquired
+        } else {
+            &mut self.released
         };
         *target = target
             .checked_add(amount)
@@ -75,21 +55,23 @@ enum PeerDeltas {
 }
 
 impl PeerDeltas {
-    fn add(&mut self, peer: PeerIndex, amount: Amount, kind: DeltaKind) -> Result<(), Error> {
+    fn add(&mut self, peer: PeerIndex, amount: Amount, acquired: bool) -> Result<(), Error> {
         match self {
             Self::None => {
-                *self = Self::One(peer, AccountDelta::single(amount, kind));
+                let mut delta = AccountDelta::default();
+                delta.add(amount, acquired)?;
+                *self = Self::One(peer, delta);
                 Ok(())
             }
-            Self::One(first, delta) if *first == peer => delta.add(amount, kind),
+            Self::One(first, delta) if *first == peer => delta.add(amount, acquired),
             Self::One(first, first_delta) => {
                 let mut map = fast_hash_map(4);
                 map.insert(*first, *first_delta);
-                map.insert(peer, AccountDelta::single(amount, kind));
+                map.entry(peer).or_default().add(amount, acquired)?;
                 *self = Self::Many(map);
                 Ok(())
             }
-            Self::Many(map) => map.entry(peer).or_default().add(amount, kind),
+            Self::Many(map) => map.entry(peer).or_default().add(amount, acquired),
         }
     }
 }
@@ -108,6 +90,67 @@ pub(in crate::authority) struct UsageTransition {
     returned_capacity: bool,
 }
 
+impl UsageTransition {
+    /// Start an identity transition from the live balances so a caller that
+    /// already screens fresh `Phase::Resolve` inserts can stage them directly
+    /// into the final balances without a second preflight pass.
+    pub(in crate::authority) fn unchanged(usage: &AccountUsage) -> Self {
+        Self {
+            next_fixed: [usage.accepted, usage.pipeline, usage.remote, usage.history],
+            peers: PeerTransitions::None,
+            returned_capacity: false,
+        }
+    }
+
+    /// Try staging one fresh preaccepted insert (`Pipeline`, optional `Remote`
+    /// and at most one `Peer`) onto this transition. Returns `false` without
+    /// modifying `self` if any limit would be exceeded or a second peer appears.
+    pub(in crate::authority) fn try_stage_insert(
+        &mut self,
+        base: &AccountUsage,
+        entry: &Entry,
+        limits: &Limits,
+    ) -> bool {
+        let mut next_fixed = self.next_fixed;
+        let mut peer_slot = match self.peers {
+            PeerTransitions::None => None,
+            PeerTransitions::One(peer, used) => Some((peer, used)),
+            PeerTransitions::Many(_) => return false,
+        };
+        let fits =
+            |cur: Amount, add: Amount, lim: Amount| cur.checked_add(add).filter(|v| v.fits(lim));
+        for (account, charge) in owner_accounts(entry).into_iter().flatten() {
+            match account {
+                Account::Pipeline => match fits(next_fixed[1], charge, limits.pipeline) {
+                    Some(v) => next_fixed[1] = v,
+                    None => return false,
+                },
+                Account::Remote => match fits(next_fixed[2], charge, limits.remote) {
+                    Some(v) => next_fixed[2] = v,
+                    None => return false,
+                },
+                Account::Peer(peer) => {
+                    let current = match peer_slot {
+                        Some((p, used)) if p == peer => used,
+                        Some(_) => return false,
+                        None => base.get(Account::Peer(peer)),
+                    };
+                    match fits(current, charge, limits.peer) {
+                        Some(v) => peer_slot = Some((peer, v)),
+                        None => return false,
+                    }
+                }
+                Account::Accepted | Account::History => return false,
+            }
+        }
+        self.next_fixed = next_fixed;
+        if let Some((peer, used)) = peer_slot {
+            self.peers = PeerTransitions::One(peer, used);
+        }
+        true
+    }
+}
+
 impl AccountUsage {
     pub(in crate::authority) fn get(&self, account: Account) -> Amount {
         match account {
@@ -119,13 +162,28 @@ impl AccountUsage {
         }
     }
 
-    pub(super) fn add_account(&mut self, account: Account, delta: Amount) -> Result<(), Error> {
-        let next = self
-            .get(account)
-            .checked_add(delta)
-            .ok_or(Error::Fault("quota counter"))?;
-        self.set(account, next);
-        Ok(())
+    /// Try charging `entry` against all of its routed accounts under `limits`.
+    /// Returns `Ok(false)` without mutating `self` if any account would exceed
+    /// its limit, or `Err` on arithmetic overflow.
+    pub(super) fn try_add_entry(&mut self, entry: &Entry, limits: &Limits) -> Result<bool, Error> {
+        let mut staged = [None; 3];
+        for (slot, (account, charge)) in staged
+            .iter_mut()
+            .zip(owner_accounts(entry).into_iter().flatten())
+        {
+            let projected = self
+                .get(account)
+                .checked_add(charge)
+                .ok_or(Error::Full("recovery accounting arithmetic".into()))?;
+            if !projected.fits(limits.for_account(account)) {
+                return Ok(false);
+            }
+            *slot = Some((account, projected));
+        }
+        for (account, next) in staged.into_iter().flatten() {
+            self.set(account, next);
+        }
+        Ok(true)
     }
 
     fn set(&mut self, account: Account, value: Amount) {
@@ -180,27 +238,24 @@ impl AccountUsage {
         let mut next_fixed = [self.accepted, self.pipeline, self.remote, self.history];
         let mut fixed = [AccountDelta::default(); 4];
         let mut peer_deltas = PeerDeltas::None;
-        let mut accumulate = |entry: &Entry, kind: DeltaKind| -> Result<(), Error> {
+        let mut accumulate = |entry: &Entry, acquired: bool| -> Result<(), Error> {
             for (account, amount) in owner_accounts(entry).into_iter().flatten() {
                 match account {
-                    Account::Accepted => fixed[0].add(amount, kind)?,
-                    Account::Pipeline => fixed[1].add(amount, kind)?,
-                    Account::Remote => fixed[2].add(amount, kind)?,
-                    Account::History => fixed[3].add(amount, kind)?,
-                    Account::Peer(peer) => peer_deltas.add(peer, amount, kind)?,
+                    Account::Accepted => fixed[0].add(amount, acquired)?,
+                    Account::Pipeline => fixed[1].add(amount, acquired)?,
+                    Account::Remote => fixed[2].add(amount, acquired)?,
+                    Account::History => fixed[3].add(amount, acquired)?,
+                    Account::Peer(peer) => peer_deltas.add(peer, amount, acquired)?,
                 }
             }
             Ok(())
         };
         for edit in edits {
-            if edit.is_noop() {
-                continue;
+            if let Some(before) = edit.before() {
+                accumulate(before, false)?;
             }
-            if let Some(before) = edit.before.as_deref() {
-                accumulate(before, DeltaKind::Released)?;
-            }
-            if let Some(after) = edit.after.as_deref() {
-                accumulate(after, DeltaKind::Acquired)?;
+            if let Some(after) = edit.after() {
+                accumulate(after, true)?;
             }
         }
         let mut returned_capacity = false;
@@ -313,25 +368,4 @@ impl AccountUsage {
             })
         })
     }
-
-    #[cfg(test)]
-    pub(in crate::authority) fn to_owner_usage(&self) -> OwnerUsage {
-        OwnerUsage {
-            accepted: self.accepted,
-            pipeline: self.pipeline,
-            remote: self.remote,
-            history: self.history,
-            peers: self.peers.iter().map(|(k, v)| (*k, *v)).collect(),
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(in crate::authority) struct OwnerUsage {
-    pub(in crate::authority) accepted: Amount,
-    pub(in crate::authority) pipeline: Amount,
-    pub(in crate::authority) remote: Amount,
-    pub(in crate::authority) history: Amount,
-    pub(in crate::authority) peers: BTreeMap<PeerIndex, Amount>,
 }

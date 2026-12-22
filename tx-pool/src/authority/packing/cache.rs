@@ -1,11 +1,11 @@
 //! Incremental template packing caches owned by the sole template loop:
 //! - `CachedProposals`: delta-updated hash map over `ProposalView`.
 //! - `CachedGraph`: weak-identity cached causal `Graph`.
-//! - `CachedPacked`: O(1) revision-keyed block packing reuse when no `Proposed`
-//!   membership changed since the last template build.
+//! - `CachedPacked`: O(1) revision-keyed weak-owner block packing reuse when no
+//!   `Proposed` membership changed since the last template build.
 
 use super::{
-    Candidate, Graph, PackedSelection, PackingCompleteness, Selection, SelectionGraph,
+    Candidate, Graph, PackedIndices, PackingCompleteness, Selection, SelectionGraph,
     TemplatePackingLimits,
 };
 use crate::{
@@ -13,7 +13,6 @@ use crate::{
         model::{self, Error, Status},
         store::{Captured, DependencyFacts},
     },
-    component::entry::TxEntry,
     util::FastHashMap,
 };
 use ckb_proposal_table::ProposalView;
@@ -93,7 +92,7 @@ impl PackedKey {
 
 /// Validated block DAO field paired with the exact cellbase identity it was
 /// computed against. Recorded only when `BlockAssembler::calc_dao` retains all
-/// packed transactions (`CheckedPositions::All`).
+/// packed transactions without filtering.
 pub(in crate::authority) struct ValidatedDao {
     cellbase_hash: [u8; 32],
     dao: Byte32,
@@ -113,7 +112,6 @@ struct CachedPacked {
     key: PackedKey,
     built_limits: TemplatePackingLimits,
     completeness: PackingCompleteness,
-    transactions: Vec<TxEntry>,
     owners: Vec<Weak<model::Entry>>,
     validated_dao: Option<ValidatedDao>,
 }
@@ -144,43 +142,6 @@ impl CachedPacked {
     }
 }
 
-/// Owners backing the packed transactions of one template build.
-///
-/// Cache misses borrow directly from `Selection::candidates` using the already
-/// validated selected indices without allocating a second owner vector or
-/// bumping strong refcounts; cache hits hold the upgraded weak identities
-/// retained by `CachedPacked`.
-pub(in crate::authority) enum PackedOwners<'a> {
-    Borrowed {
-        candidates: &'a [Candidate<'a>],
-        indices: Vec<usize>,
-    },
-    Upgraded(Vec<Arc<model::Entry>>),
-}
-
-impl PackedOwners<'_> {
-    #[cfg(test)]
-    pub(in crate::authority) fn len(&self) -> usize {
-        match self {
-            Self::Borrowed { indices, .. } => indices.len(),
-            Self::Upgraded(owners) => owners.len(),
-        }
-    }
-
-    pub(in crate::authority) fn get(&self, pos: usize) -> Option<&Arc<model::Entry>> {
-        match self {
-            Self::Borrowed {
-                candidates,
-                indices,
-            } => {
-                let idx = *indices.get(pos)?;
-                candidates.get(idx).map(Candidate::owner)
-            }
-            Self::Upgraded(owners) => owners.get(pos),
-        }
-    }
-}
-
 /// Optional reuse by the sole template loop. Weak source identities retain no
 /// retired transaction payload; proposal phase is recomputed for every capture.
 #[derive(Default)]
@@ -208,33 +169,25 @@ impl Cache {
         proposed_revision: u64,
         max_ancestors: usize,
         limits: TemplatePackingLimits,
-    ) -> Option<(&[TxEntry], Vec<Arc<model::Entry>>)> {
+    ) -> Option<Vec<Arc<model::Entry>>> {
         let key = PackedKey {
             view,
             proposed_revision,
             max_ancestors,
         };
-        let cached = self.packed.as_ref()?;
-        let owners = cached.upgrade_owners(key, limits)?;
-        Some((&cached.transactions, owners))
+        self.packed.as_ref()?.upgrade_owners(key, limits)
     }
 
-    /// Return packed proposed transactions, a mutable slot for the entry's
-    /// validated DAO field, and their owning entries.
-    pub(in crate::authority) fn pack_transactions<'cache, 'sel>(
-        &'cache mut self,
-        selection: &'sel Selection<'sel>,
+    /// Return ordered packed owners and a mutable slot for their validated DAO
+    /// field. Cached entries retain only `Weak<Entry>` handles so evicted
+    /// transactions and resolved-transaction projections never stay resident.
+    pub(in crate::authority) fn pack_owners(
+        &mut self,
+        selection: &Selection<'_>,
         captured: &Captured,
         max_ancestors: usize,
         limits: TemplatePackingLimits,
-    ) -> Result<
-        (
-            &'cache [TxEntry],
-            &'cache mut Option<ValidatedDao>,
-            PackedOwners<'sel>,
-        ),
-        Error,
-    > {
+    ) -> Result<(Vec<Arc<model::Entry>>, &mut Option<ValidatedDao>), Error> {
         let key = PackedKey::from_captured(captured, max_ancestors);
         if let Some(owners) = self
             .packed
@@ -242,44 +195,33 @@ impl Cache {
             .and_then(|cached| cached.upgrade_owners(key, limits))
         {
             let cached = self.packed.as_mut().ok_or(Error::Fault("packed cache"))?;
-            return Ok((
-                &cached.transactions,
-                &mut cached.validated_dao,
-                PackedOwners::Upgraded(owners),
-            ));
+            return Ok((owners, &mut cached.validated_dao));
         }
-        let PackedSelection {
-            transactions,
+        let PackedIndices {
             indices,
             completeness,
         } = selection
             .for_block()
-            .and_then(|block| block.pack_transactions_with_indices(limits))?;
+            .and_then(|block| block.pack_indices(limits))?;
         let candidates = selection.candidates();
+        let mut owners = Vec::with_capacity(indices.len());
         let mut weak_owners = Vec::with_capacity(indices.len());
-        for &idx in &indices {
+        for idx in indices {
             let owner = candidates
                 .get(idx)
                 .ok_or(Error::Fault("packed candidate index"))?
                 .owner();
+            owners.push(Arc::clone(owner));
             weak_owners.push(Arc::downgrade(owner));
         }
         let cached = self.packed.insert(CachedPacked {
             key,
             built_limits: limits,
             completeness,
-            transactions,
             owners: weak_owners,
             validated_dao: None,
         });
-        Ok((
-            &cached.transactions,
-            &mut cached.validated_dao,
-            PackedOwners::Borrowed {
-                candidates,
-                indices,
-            },
-        ))
+        Ok((owners, &mut cached.validated_dao))
     }
 
     pub(in crate::authority) fn selection_captured<'a>(

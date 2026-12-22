@@ -1,7 +1,6 @@
-use super::budget::{Amount, compute_owner_amount, finish_accepted_amount};
+use super::budget::{Amount, adjust_parent_charge, compute_owner_amount, finish_accepted_amount};
 use super::notice::Class;
 use super::residency::AcceptedResolution;
-use crate::component::entry::TxEntry;
 use crate::error::Reject;
 pub(super) use crate::util::OutPointKey;
 use crate::util::{FastHashMap, OutPointMap, OutPointSet};
@@ -180,14 +179,6 @@ impl Source {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn verification_time_limit(
-        self,
-        config: &ckb_app_config::TxPoolConfig,
-    ) -> Option<Duration> {
-        self.verification_time_limit_for_groups(config, || 1)
-    }
-
     /// Derive the optional VM CPU-time budget, evaluating `script_groups` only
     /// for remote transactions with declared cycles that actually scale by
     /// script-group count.
@@ -362,16 +353,6 @@ pub(super) struct Accepted {
 }
 
 impl Accepted {
-    pub(super) fn projection(&self, transaction: &TransactionView) -> TxEntry {
-        TxEntry::new_with_timestamp(
-            Arc::new(self.resolution.to_resolved_transaction(transaction)),
-            self.scripts.cycles(),
-            self.fee,
-            self.size,
-            self.timestamp,
-        )
-    }
-
     pub(super) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
         self.resolution.dep_keys()
     }
@@ -451,7 +432,7 @@ pub(super) enum Phase {
 /// Immutable owner fact; every phase or metadata change constructs a fresh Arc.
 /// Its exact resource charge is computed once at construction.
 #[derive(Clone, Debug)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub(super) transaction: Arc<TransactionView>,
     pub(super) arrival: u64,
     pub(super) source: Source,
@@ -502,27 +483,22 @@ impl Entry {
         }))
     }
 
-    #[cfg(test)]
-    pub(super) fn with_phase(&self, phase: Phase) -> Arc<Self> {
-        self.try_with_phase(phase)
-            .expect("test owner phase transition fits arithmetic")
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_source(&self, source: Source) -> Arc<Self> {
-        Self::try_new(
-            Arc::clone(&self.transaction),
-            self.arrival,
-            source,
-            self.phase.clone(),
-        )
-        .expect("test owner source transition fits arithmetic")
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_source_and_phase(&self, source: Source, phase: Phase) -> Arc<Self> {
-        Self::try_new(Arc::clone(&self.transaction), self.arrival, source, phase)
-            .expect("test owner transition fits arithmetic")
+    /// Construct an accepted successor with an updated live pool parent set in
+    /// O(1), preserving every other field and its resolved cell charge.
+    pub(super) fn try_with_parents(&self, parents: BTreeSet<[u8; 32]>) -> Result<Arc<Self>, Error> {
+        let accepted = self
+            .accepted()
+            .ok_or(Error::Fault("parent update requires accepted owner"))?;
+        let charge = adjust_parent_charge(self.charge, accepted.parents.len(), parents.len())?;
+        let mut next = accepted.clone();
+        next.parents = parents;
+        Ok(Arc::new(Self {
+            transaction: Arc::clone(&self.transaction),
+            arrival: self.arrival,
+            source: self.source,
+            phase: Phase::Accepted(next),
+            charge,
+        }))
     }
 
     pub(super) fn charge(&self) -> Amount {
@@ -548,6 +524,22 @@ impl Entry {
         }
     }
 
+    pub(crate) fn resolved_for_template(&self) -> Option<ResolvedTransaction> {
+        self.accepted().map(|accepted| {
+            accepted
+                .resolution
+                .to_resolved_transaction(&self.transaction)
+        })
+    }
+
+    pub(crate) fn template_tx(&self) -> (&TransactionView, Cycle) {
+        (
+            &self.transaction,
+            self.accepted()
+                .map_or(0, |accepted| accepted.scripts.cycles()),
+        )
+    }
+
     /// Capacity eviction has no blocking conflict. A new submission may
     /// retry under normal ingress limits without waiting for an input change.
     pub(super) fn can_resubmit(&self) -> bool {
@@ -570,6 +562,14 @@ impl Entry {
 
     pub(super) fn preaccepted_deadline(&self) -> Option<Instant> {
         self.preaccepted().then(|| self.source.deadline()).flatten()
+    }
+
+    pub(super) fn wait_keys(&self) -> Option<&BTreeSet<OutPoint>> {
+        match &self.phase {
+            Phase::Waiting(keys) => Some(keys),
+            Phase::Replaced(triggers) => Some(triggers.keys()),
+            _ => None,
+        }
     }
 
     /// Find the first cell dependency of a preaccepted owner that appears in `spent`.

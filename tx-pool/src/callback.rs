@@ -21,16 +21,8 @@ thread_local! {
 /// current stack. Tokio may reuse a blocking-pool thread for unrelated work,
 /// so the previous marker is restored even when callback code unwinds.
 pub(crate) fn with_callback_context<T>(operation: impl FnOnce() -> T) -> T {
-    struct CallbackContextGuard(bool);
-
-    impl Drop for CallbackContextGuard {
-        fn drop(&mut self) {
-            CALLBACK_THREAD.with(|marked| marked.set(self.0));
-        }
-    }
-
     let previous = CALLBACK_THREAD.with(|marked| marked.replace(true));
-    let _guard = CallbackContextGuard(previous);
+    let _guard = crate::util::OnDrop::new(move || CALLBACK_THREAD.with(|m| m.set(previous)));
     operation()
 }
 
@@ -144,20 +136,20 @@ impl Callbacks {
         }
     }
 
-    pub(crate) fn has_callback(&self, event: &CallbackEvent) -> bool {
+    fn registration(&self, event: &CallbackEvent) -> Option<bool> {
         match event {
-            CallbackEvent::Pending(_) => self.pending.is_some(),
-            CallbackEvent::Proposed(_) => self.proposed.is_some(),
-            CallbackEvent::Reject(_, _) => self.reject.is_some(),
+            CallbackEvent::Pending(_) => self.pending.as_ref().map(|r| r.nonblocking),
+            CallbackEvent::Proposed(_) => self.proposed.as_ref().map(|r| r.nonblocking),
+            CallbackEvent::Reject(_, _) => self.reject.as_ref().map(|r| r.nonblocking),
         }
     }
 
+    pub(crate) fn has_callback(&self, event: &CallbackEvent) -> bool {
+        self.registration(event).is_some()
+    }
+
     pub(crate) fn has_blocking_callback(&self, event: &CallbackEvent) -> bool {
-        match event {
-            CallbackEvent::Pending(_) => self.pending.as_ref().is_some_and(|r| !r.nonblocking),
-            CallbackEvent::Proposed(_) => self.proposed.as_ref().is_some_and(|r| !r.nonblocking),
-            CallbackEvent::Reject(_, _) => self.reject.as_ref().is_some_and(|r| !r.nonblocking),
-        }
+        self.registration(event) == Some(false)
     }
 
     /// Dispatch one committed effect to its registered callback.

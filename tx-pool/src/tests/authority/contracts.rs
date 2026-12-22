@@ -15,30 +15,29 @@ use ckb_types::{
         Capacity,
         cell::{CellMeta, ResolvedTransaction},
     },
-    packed::{Byte32, OutPoint},
+    packed::Byte32,
     prelude::Entity,
 };
 use std::{collections::BTreeSet, sync::Arc};
 
 #[test]
-fn proposal_handoff_preserves_new_owner_in_either_edit_order() {
-    // Synthetic identities exercise the index contract without searching for
-    // transaction hash collisions or changing the public ingress policy.
+fn proposal_short_id_handoff_and_collision_preserve_incumbent() {
+    let synthetic = |prefix, suffix| {
+        let mut bytes = [prefix; 32];
+        bytes[31] = suffix;
+        Byte32::new(bytes)
+    };
+    // 1. Atomic handoff in either hash order rejects duplicate insert and swaps cleanly.
     for (old_suffix, new_suffix) in [(1, 2), (2, 1)] {
         let store = store();
-        let identity = |suffix| {
-            let mut bytes = [7; 32];
-            bytes[31] = suffix;
-            Byte32::new(bytes)
-        };
         let old = entry(
             &store,
-            tx(6001).fake_hash(identity(old_suffix)),
+            tx(6001).fake_hash(synthetic(7, old_suffix)),
             Source::Local,
         );
         let new = entry(
             &store,
-            tx(6002).fake_hash(identity(new_suffix)),
+            tx(6002).fake_hash(synthetic(7, new_suffix)),
             Source::Local,
         );
         let proposal = old.proposal();
@@ -55,14 +54,14 @@ fn proposal_handoff_preserves_new_owner_in_either_edit_order() {
                 "proposal short-ID collision"
             )))
         ));
-        assert!(store.point(&old.hash()).1.is_none());
-        assert!(store.point(&new.hash()).1.is_none());
+        assert!(store.owner_of(&old.hash()).is_none() && store.owner_of(&new.hash()).is_none());
         assert!(
             store
                 .compact_lookup(std::slice::from_ref(&proposal))
                 .live
                 .is_empty()
         );
+
         insert(&store, Arc::clone(&old));
         assert!(matches!(
             commit_pairs(&store, vec![(None, Some(Arc::clone(&new)))]),
@@ -70,7 +69,8 @@ fn proposal_handoff_preserves_new_owner_in_either_edit_order() {
                 "proposal short-ID collision"
             )))
         ));
-        assert!(store.point(&new.hash()).1.is_none());
+        assert!(store.owner_of(&new.hash()).is_none());
+
         commit_pairs(
             &store,
             vec![
@@ -80,31 +80,29 @@ fn proposal_handoff_preserves_new_owner_in_either_edit_order() {
         )
         .unwrap();
         let lookup = store.compact_lookup(std::slice::from_ref(&proposal));
-        assert!(lookup.committed.is_empty());
-        assert_eq!(lookup.live.len(), 1);
-        assert_eq!(lookup.live[0].0, proposal);
-        assert!(Arc::ptr_eq(&lookup.live[0].1, &new));
-        assert!(store.point(&old.hash()).1.is_none());
-        assert!(Arc::ptr_eq(&store.point(&new.hash()).1.unwrap(), &new));
+        assert!(
+            lookup.committed.is_empty()
+                && lookup.live.len() == 1
+                && Arc::ptr_eq(&lookup.live[0].1, &new)
+        );
+        assert!(
+            store.owner_of(&old.hash()).is_none()
+                && Arc::ptr_eq(&store.must_owner(&new.hash()), &new)
+        );
         delete(&store, new).unwrap();
         assert!(store.compact_lookup(&[proposal]).live.is_empty());
     }
-}
 
-#[test]
-fn proposal_collision_rejection_preserves_incumbent_between_new_owners() {
+    // 2. Colliding multi-insert alongside incumbent removal rolls back completely.
     let store = store();
-    let identity = |suffix| {
-        let mut bytes = [8; 32];
-        bytes[31] = suffix;
-        Byte32::new(bytes)
-    };
-    let first = entry(&store, tx(6003).fake_hash(identity(1)), Source::Local);
-    let middle = entry(&store, tx(6004).fake_hash(identity(2)), Source::Local);
-    let last = entry(&store, tx(6005).fake_hash(identity(3)), Source::Local);
+    let first = entry(&store, tx(6003).fake_hash(synthetic(8, 1)), Source::Local);
+    let middle = entry(&store, tx(6004).fake_hash(synthetic(8, 2)), Source::Local);
+    let last = entry(&store, tx(6005).fake_hash(synthetic(8, 3)), Source::Local);
     let proposal = middle.proposal();
-    assert_eq!(first.proposal(), proposal);
-    assert_eq!(last.proposal(), proposal);
+    assert_eq!(
+        (first.proposal(), last.proposal()),
+        (proposal.clone(), proposal.clone())
+    );
     insert(&store, Arc::clone(&middle));
     assert!(matches!(
         commit_pairs(
@@ -119,21 +117,20 @@ fn proposal_collision_rejection_preserves_incumbent_between_new_owners() {
             "proposal short-ID collision"
         )))
     ));
-    assert!(store.point(&first.hash()).1.is_none());
-    assert!(store.point(&last.hash()).1.is_none());
-    assert!(Arc::ptr_eq(
-        &store.point(&middle.hash()).1.unwrap(),
-        &middle
-    ));
+    assert!(store.owner_of(&first.hash()).is_none() && store.owner_of(&last.hash()).is_none());
+    assert!(Arc::ptr_eq(&store.must_owner(&middle.hash()), &middle));
     let lookup = store.compact_lookup(&[proposal]);
-    assert!(lookup.committed.is_empty());
-    assert_eq!(lookup.live.len(), 1);
-    assert!(Arc::ptr_eq(&lookup.live[0].1, &middle));
+    assert!(
+        lookup.committed.is_empty()
+            && lookup.live.len() == 1
+            && Arc::ptr_eq(&lookup.live[0].1, &middle)
+    );
     assert!(!store.is_faulted());
 }
 
 #[test]
-fn original_owner_identity_rejects_old_removal_after_same_hash_reentry() {
+fn owner_and_spender_premises_enforce_exact_observations_and_staleness() {
+    // 1. Original owner identity rejects stale removal after same-hash re-entry.
     let store = store();
     let original = entry(&store, tx(1), Source::Local);
     insert(&store, Arc::clone(&original));
@@ -145,33 +142,12 @@ fn original_owner_identity_rejects_old_removal_after_same_hash_reentry() {
         Err(Error::Stale)
     ));
     assert!(Arc::ptr_eq(
-        &store.point(&original.hash()).1.unwrap(),
+        &store.must_owner(&original.hash()),
         &replacement
     ));
-    assert!(!store.is_faulted());
-}
 
-#[test]
-fn premises_cannot_replace_an_original_owner_observation() {
-    let store = store();
-    let old = entry(&store, tx(2), Source::Local);
-    insert(&store, Arc::clone(&old));
-    let mut premises = Premises::default();
-    store.get(&old.hash(), &mut premises).unwrap();
-    let replacement = replace(&store, Arc::clone(&old), Phase::Resolve);
-    assert!(matches!(
-        premises.observe_owner(&old.hash(), Some(&replacement)),
-        Err(Error::Stale)
-    ));
-    assert!(matches!(
-        store.get(&old.hash(), &mut premises),
-        Err(Error::Stale)
-    ));
-}
-
-#[test]
-fn checking_an_owner_observation_preserves_conflicts() {
-    let store = store();
+    // 2. Owner premise observation matrix, immutability, non-mutating check_owner, and retired identity.
+    let store = super::common::store();
     let old = entry(&store, tx(7823), Source::Local);
     let successor = entry(&store, tx(7823), Source::Recovery);
     let hash = old.hash();
@@ -193,33 +169,24 @@ fn checking_an_owner_observation_preserves_conflicts() {
         if let Some(owner) = recorded {
             premises.observe_owner(&hash, owner).unwrap();
         }
-        let checked = premises.check_owner(&hash, earlier);
-        if stale {
-            assert!(matches!(checked, Err(Error::Stale)), "{name}");
-        } else {
-            checked.unwrap();
-        }
+        assert_eq!(
+            matches!(premises.check_owner(&hash, earlier), Err(Error::Stale)),
+            stale,
+            "{name}"
+        );
     }
-}
 
-#[test]
-fn checking_an_owner_neither_adds_nor_replaces_verification_premises() {
-    let store = store();
-    let old = entry(&store, tx(7824), Source::Local);
-    let successor = entry(&store, tx(7824), Source::Recovery);
-    let hash = old.hash();
+    // check_owner neither adds nor replaces premises; store.get rejects replacement of original observation.
     let view = store.snapshot().0;
     let empty = Premises::default();
     empty.check_owner(&hash, Some(&old)).unwrap();
-    // Checking an unobserved owner must not add a positive premise.
     store.check_premises(view, &empty).unwrap();
     empty.check_owner(&hash, None).unwrap();
     insert(&store, Arc::clone(&old));
-    // Nor may it add an absent-owner premise that rejects this insertion.
     store.check_premises(view, &empty).unwrap();
 
     let mut premises = Premises::default();
-    premises.observe_owner(&hash, Some(&old)).unwrap();
+    store.get(&hash, &mut premises).unwrap();
     assert!(matches!(
         premises.check_owner(&hash, Some(&successor)),
         Err(Error::Stale)
@@ -229,82 +196,62 @@ fn checking_an_owner_neither_adds_nor_replaces_verification_premises() {
         Err(Error::Stale)
     ));
     store.check_premises(view, &premises).unwrap();
-    replace(&store, old, Phase::Resolve);
+    let next = replace(&store, Arc::clone(&old), Phase::Resolve);
+    assert!(matches!(
+        premises.observe_owner(&hash, Some(&next)),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(store.get(&hash, &mut premises), Err(Error::Stale)));
     assert!(matches!(
         store.check_premises(view, &premises),
         Err(Error::Stale)
     ));
-}
 
-#[test]
-fn checking_a_retired_owner_keeps_its_original_identity() {
-    let store = store();
-    let old = entry(&store, tx(7825), Source::Local);
-    let hash = old.hash();
+    // Retired owner keeps its distinct identity after drop.
     let weak = Arc::downgrade(&old);
-    let mut premises = Premises::default();
-    premises.observe_owner(&hash, Some(&old)).unwrap();
     drop(old);
     assert!(weak.upgrade().is_none());
-    let successor = entry(&store, tx(7825), Source::Recovery);
     for earlier in [None, Some(&successor)] {
         assert!(matches!(
             premises.check_owner(&hash, earlier),
             Err(Error::Stale)
         ));
     }
-}
 
-#[test]
-fn premises_preserve_the_original_missing_spender() {
-    let store = store();
-    let point = OutPoint::new(tx(7802).hash(), 0);
-    let mut original = Premises::default();
-    assert!(store.spender(&point, &mut original).unwrap().is_none());
-    let hash = accept(
-        &store,
-        spend(7803, std::slice::from_ref(&point), &[]),
-        1,
-        1,
-        Status::Pending,
-    );
+    // 3. Absence is a current fact; missing-spender premises stay consistent across spend/delete.
+    let store = super::common::store();
+    let absent = entry(&store, tx(3), Source::Local);
+    let mut absent_p = Premises::default();
+    assert!(store.get(&absent.hash(), &mut absent_p).unwrap().is_none());
+    insert(&store, Arc::clone(&absent));
+    delete(&store, absent).unwrap();
+    store.check_premises(store.snapshot().0, &absent_p).unwrap();
+
+    let point = out(&tx(7802).hash());
+    let mut sp_p = Premises::default();
+    assert!(store.spender(&point, &mut sp_p).unwrap().is_none());
+    let spender = store.accept_pending(spend(7803, std::slice::from_ref(&point), &[]));
     let mut fresh = Premises::default();
     assert_eq!(
         store.spender(&point, &mut fresh).unwrap(),
-        Some(hash.clone())
+        Some(spender.clone())
     );
     assert!(matches!(
-        store.spender(&point, &mut original),
+        store.spender(&point, &mut sp_p),
         Err(Error::Stale)
     ));
     assert!(matches!(
-        store.check_premises(store.snapshot().0, &original),
+        store.check_premises(store.snapshot().0, &sp_p),
         Err(Error::Stale)
     ));
-
-    delete(&store, store.point(&hash).1.unwrap()).unwrap();
-    assert!(store.spender(&point, &mut original).unwrap().is_none());
-    assert!(store.check_premises(store.snapshot().0, &original).is_ok());
+    delete(&store, store.must_owner(&spender)).unwrap();
+    assert!(store.spender(&point, &mut sp_p).unwrap().is_none());
+    store.check_premises(store.snapshot().0, &sp_p).unwrap();
 }
 
 #[test]
-fn absence_is_a_current_fact_and_allows_absent_present_absent_history() {
-    let store = store();
-    let original = entry(&store, tx(3), Source::Local);
-    let mut premises = Premises::default();
-    assert!(
-        store
-            .get(&original.hash(), &mut premises)
-            .unwrap()
-            .is_none()
-    );
-    insert(&store, Arc::clone(&original));
-    delete(&store, original).unwrap();
-    assert!(store.check_premises(store.snapshot().0, &premises).is_ok());
-}
-
-#[test]
-fn producer_premises_do_not_pin_retired_transaction_payloads() {
+fn premises_release_retired_payloads_invalidate_on_clear_and_keep_edits_atomic() {
+    // 1. Producer premises do not pin retired transaction backing buffers.
     let store = store();
     let source: Arc<[u8]> = vec![7; 128 * 1024].into();
     let backing = Arc::downgrade(&source);
@@ -314,34 +261,27 @@ fn producer_premises_do_not_pin_retired_transaction_payloads() {
     insert(&store, Arc::clone(&owner));
     let mut premises = Premises::default();
     store.get(&owner.hash(), &mut premises).unwrap();
-    assert_eq!(backing.strong_count(), 1, "the fixture retains its source");
+    assert_eq!(backing.strong_count(), 1);
     delete(&store, owner).unwrap();
-    assert!(weak.upgrade().is_none());
-    assert_eq!(
-        backing.strong_count(),
-        0,
-        "premises must release the source"
-    );
+    assert!(weak.upgrade().is_none() && backing.strong_count() == 0);
     assert!(matches!(
         store.check_premises(store.snapshot().0, &premises),
         Err(Error::Stale)
     ));
-
-    let successor = entry(
+    insert(
         &store,
-        tx(4).fake_hash(Byte32::new([7; 32])),
-        Source::Recovery,
+        entry(
+            &store,
+            tx(4).fake_hash(Byte32::new([7; 32])),
+            Source::Recovery,
+        ),
     );
-    insert(&store, successor);
     assert!(matches!(
         store.check_premises(store.snapshot().0, &premises),
         Err(Error::Stale)
     ));
-}
 
-#[test]
-fn generation_clear_invalidates_old_premises_even_when_the_snapshot_is_identical() {
-    let store = store();
+    // 2. Generation clear invalidates old premises even with identical snapshot.
     let (view, snapshot) = store.snapshot();
     chain::commit_clear(&store, ClearScope::ResetTo(Arc::clone(&snapshot))).unwrap();
     assert_eq!(store.snapshot().1.tip_hash(), snapshot.tip_hash());
@@ -349,12 +289,8 @@ fn generation_clear_invalidates_old_premises_even_when_the_snapshot_is_identical
         store.check_premises(view, &Premises::default()),
         Err(Error::Stale)
     ));
-    assert!(!store.is_faulted());
-}
 
-#[test]
-fn rejected_multi_owner_edit_has_no_visible_prefix_or_accounting_change() {
-    let store = store();
+    // 3. Rejected multi-owner edit leaves zero visible prefix or accounting change.
     let a = entry(&store, tx(9), Source::Local);
     let b = entry(&store, tx(10), Source::Local);
     insert(&store, Arc::clone(&a));
@@ -364,46 +300,37 @@ fn rejected_multi_owner_edit_has_no_visible_prefix_or_accounting_change() {
         commit_pairs(&store, vec![(Some(Arc::clone(&a)), None), (Some(b), None)]),
         Err(Error::Stale)
     ));
-    assert!(Arc::ptr_eq(&store.point(&a.hash()).1.unwrap(), &a));
-    assert!(Arc::ptr_eq(
-        &store.point(&newest.hash()).1.unwrap(),
-        &newest
-    ));
-    assert_eq!(store.capture_all().owners.len(), 2);
-    assert!(!store.budget.faulted());
+    assert!(Arc::ptr_eq(&store.must_owner(&a.hash()), &a));
+    assert!(Arc::ptr_eq(&store.must_owner(&newest.hash()), &newest));
+    assert!(
+        store.capture_all().owners.len() == 2 && !store.budget.faulted() && !store.is_faulted()
+    );
 }
 
 #[test]
 fn phase_edge_charges_match_owner_dependencies() {
     let store = store();
-    let input = OutPoint::new(Byte32::new([1; 32]), 0);
-    let dependency = OutPoint::new(Byte32::new([2; 32]), 0);
-    let group = OutPoint::new(Byte32::new([3; 32]), 0);
-    let header = Byte32::new([4; 32]);
+    let (input, dep, group) = (fake_out(1), fake_out(2), fake_out(3));
     let transaction = spend(
         7800,
         std::slice::from_ref(&input),
-        &[dependency.clone(), group.clone()],
+        &[dep.clone(), group.clone()],
     )
     .as_advanced_builder()
-    .header_dep(header)
+    .header_dep(Byte32::new([4; 32]))
     .build();
     let owner = entry(&store, transaction.clone(), Source::Local);
-    let cell = |point| CellMeta {
-        out_point: point,
+    let cell = |out_point| CellMeta {
+        out_point,
         ..CellMeta::default()
     };
     let resolved = Arc::new(ResolvedTransaction {
         transaction,
         resolved_inputs: vec![cell(input.clone())],
-        resolved_cell_deps: vec![
-            cell(dependency.clone()),
-            cell(input.clone()),
-            cell(dependency.clone()),
-        ],
+        resolved_cell_deps: vec![cell(dep.clone()), cell(input.clone()), cell(dep.clone())],
         resolved_dep_groups: vec![cell(group)],
     });
-    let missing = BTreeSet::from([dependency]);
+    let missing = BTreeSet::from([dep]);
     let phases = [
         (Phase::Resolve, 4),
         (
@@ -435,16 +362,15 @@ fn phase_edge_charges_match_owner_dependencies() {
         (Phase::Replaced(RecoveryTriggers::RetryInputs(missing)), 4),
     ];
     for (phase, edges) in phases {
-        let value = owner.with_phase(phase);
-        assert_eq!(value.charge().edges, edges);
+        assert_eq!(owner.with_phase(phase).charge().edges, edges);
     }
 }
 
 #[test]
-fn uncompleted_current_job_faults_but_stale_job_cancellation_is_clean() {
+fn job_selection_identity_promotion_and_drop_fault_contracts() {
+    // 1. Stale job drop is clean; uncompleted current job drop faults the store.
     let store = store();
-    let owner = entry(&store, tx(13), Source::Local);
-    insert(&store, owner);
+    insert(&store, entry(&store, tx(13), Source::Local));
     let job = store
         .pop(WorkStage::Resolve, WorkSelection::Any)
         .unwrap()
@@ -453,17 +379,16 @@ fn uncompleted_current_job_faults_but_stale_job_cancellation_is_clean() {
     drop(job);
     assert!(!store.is_faulted());
     insert(&store, entry(&store, tx(14), Source::Local));
-    let job = store
-        .pop(WorkStage::Resolve, WorkSelection::Any)
-        .unwrap()
-        .unwrap();
-    drop(job);
+    drop(
+        store
+            .pop(WorkStage::Resolve, WorkSelection::Any)
+            .unwrap()
+            .unwrap(),
+    );
     assert!(store.is_faulted());
-}
 
-#[test]
-fn selected_job_cannot_consume_promoted_work() {
-    let store = store();
+    // 2. Promoted owner invalidates prior job and exposes successor once.
+    let store = super::common::store();
     let owner = entry(&store, tx(15), remote(1, 1));
     insert(&store, Arc::clone(&owner));
     let selected = store
@@ -487,11 +412,8 @@ fn selected_job_cannot_consume_promoted_work() {
     delete(&store, promoted).unwrap();
     drop((selected, successor));
     assert!(!store.is_faulted());
-}
 
-#[test]
-fn selection_and_identical_owner_edits_preserve_one_job_without_rewriting_facts() {
-    let store = store();
+    // 3. Identical owner edits preserve single queued job and reject stale observation.
     let owner = entry(&store, tx(902), Source::Local);
     insert(&store, Arc::clone(&owner));
     commit_pairs(
@@ -523,28 +445,22 @@ fn selection_and_identical_owner_edits_preserve_one_job_without_rewriting_facts(
     );
     delete(&store, owner).unwrap();
     drop(job);
-    assert!(!store.is_faulted());
-    assert!(!store.budget.faulted());
-}
 
-#[test]
-fn identical_owner_edit_still_rejects_a_stale_observation() {
-    let store = store();
-    let owner = entry(&store, tx(903), Source::Local);
-    insert(&store, Arc::clone(&owner));
-    let successor = replace(&store, Arc::clone(&owner), Phase::Resolve);
+    let stale = entry(&store, tx(903), Source::Local);
+    insert(&store, Arc::clone(&stale));
+    let next = replace(&store, Arc::clone(&stale), Phase::Resolve);
     assert!(matches!(
-        commit_pairs(&store, vec![(Some(Arc::clone(&owner)), Some(owner))]),
+        commit_pairs(&store, vec![(Some(Arc::clone(&stale)), Some(stale))]),
         Err(Error::Stale)
     ));
     let selected = store
         .pop(WorkStage::Resolve, WorkSelection::Any)
         .unwrap()
         .unwrap();
-    assert!(Arc::ptr_eq(&selected.entry, &successor));
-    delete(&store, successor).unwrap();
+    assert!(Arc::ptr_eq(&selected.entry, &next));
+    delete(&store, next).unwrap();
     drop(selected);
-    assert!(!store.is_faulted());
+    assert!(!store.is_faulted() && !store.budget.faulted());
 }
 
 #[test]
@@ -552,18 +468,12 @@ fn peer_quota_enforces_limit_and_failed_reservation_exposes_no_owner() {
     let configuration = config();
     let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 1_000_000);
     let source = remote(199, 1);
-    let make = |nonce| {
-        Arc::new(funded_tx(
-            OutPoint::new(tx(nonce).hash(), 0),
-            20_000_000_000,
-        ))
-    };
-    let mut last = None;
-    let mut full = false;
+    let make = |nonce| Arc::new(funded_tx(out(&tx(nonce).hash()), 20_000_000_000));
+    let (mut last, mut full) = (None, false);
     for nonce in 7000..8000 {
         let transaction = make(nonce);
         match ingress::commit_ingress(&store, Arc::clone(&transaction), source) {
-            Ok(_) => last = store.point(&transaction.hash()).1,
+            Ok(_) => last = store.owner_of(&transaction.hash()),
             Err(Error::Full(FullReason::Other("peer pipeline"))) => {
                 full = true;
                 break;
@@ -573,96 +483,71 @@ fn peer_quota_enforces_limit_and_failed_reservation_exposes_no_owner() {
     }
     assert!(full, "fixture reaches the configured peer bound");
     delete(&store, last.unwrap()).unwrap();
-    let first = make(8000);
-    let second = make(8001);
+    let (first, second) = (make(8000), make(8001));
     ingress::commit_ingress(&store, Arc::clone(&first), source).unwrap();
     assert!(matches!(
         ingress::commit_ingress(&store, Arc::clone(&second), source),
         Err(Error::Full(FullReason::Other("peer pipeline")))
     ));
-    assert!(store.point(&second.hash()).1.is_none());
-    delete(&store, store.point(&first.hash()).1.unwrap()).unwrap();
+    assert!(store.owner_of(&second.hash()).is_none());
+    delete(&store, store.must_owner(&first.hash())).unwrap();
     ingress::commit_ingress(&store, Arc::clone(&second), source).unwrap();
-    assert!(store.point(&second.hash()).1.is_some());
-    assert!(!store.is_faulted());
+    assert!(store.owner_of(&second.hash()).is_some() && !store.is_faulted());
 }
 
 #[test]
-fn worker_notifications_require_queued_work_or_returned_capacity() {
+fn worker_and_maintenance_notification_contracts() {
     use std::{
         future::Future,
         task::{Context, Waker},
     };
+
+    // 1. Notifications fire only for queued work, returned capacity, or maintenance-relevant edits.
     let store = store();
-    let mut context = Context::from_waker(Waker::noop());
-    let mut capacity = std::pin::pin!(store.budget.active_changed.notified());
-    let mut work = std::pin::pin!(store.work.notified());
-    let mut maintenance = std::pin::pin!(store.changed.notified());
-    capacity.as_mut().enable();
-    work.as_mut().enable();
-    maintenance.as_mut().enable();
+    let mut capacity = NotifiedProbe::new(&store.budget.active_changed);
+    let mut work = NotifiedProbe::new(&store.work);
+    let mut maintenance = NotifiedProbe::new(&store.changed);
 
-    // An empty owner commit makes neither queued work nor additional capacity
-    // available to sleeping workers.
     commit_pairs(&store, vec![]).unwrap();
-    assert!(capacity.as_mut().poll(&mut context).is_pending());
-    assert!(work.as_mut().poll(&mut context).is_pending());
-    assert!(maintenance.as_mut().poll(&mut context).is_pending());
+    assert!(!capacity.is_ready() && !work.is_ready() && !maintenance.is_ready());
 
-    let candidate = entry(&store, tx(901), Source::Local);
-    insert(&store, Arc::clone(&candidate));
-    assert!(work.as_mut().poll(&mut context).is_ready());
-    assert!(capacity.as_mut().poll(&mut context).is_pending());
-    assert!(maintenance.as_mut().poll(&mut context).is_pending());
+    insert(&store, entry(&store, tx(901), Source::Local));
+    assert!(work.is_ready() && !capacity.is_ready() && !maintenance.is_ready());
 
-    // Transitioning Resolve -> Verify only queues verification and leaves maintenance asleep.
     let verified = queued(&store, 904, remote(1, 1), 1);
     let unresolved = verified.with_phase(Phase::Resolve);
     insert(&store, Arc::clone(&unresolved));
     replace(&store, unresolved, verified.phase.clone());
-    assert!(maintenance.as_mut().poll(&mut context).is_pending());
+    assert!(!maintenance.is_ready());
 
-    let mut work = std::pin::pin!(store.work.notified());
-    work.as_mut().enable();
+    let mut work = NotifiedProbe::new(&store.work);
     let mut job = store
         .pop(WorkStage::Resolve, WorkSelection::Any)
         .unwrap()
         .unwrap();
-    assert!(work.as_mut().poll(&mut context).is_pending());
-    assert!(capacity.as_mut().poll(&mut context).is_pending());
-    assert!(maintenance.as_mut().poll(&mut context).is_pending());
+    assert!(!work.is_ready() && !capacity.is_ready() && !maintenance.is_ready());
 
     delete(&store, Arc::clone(&job.entry)).unwrap();
-    assert!(capacity.as_mut().poll(&mut context).is_pending());
-    assert!(work.as_mut().poll(&mut context).is_pending());
-    assert!(maintenance.as_mut().poll(&mut context).is_ready());
+    assert!(!capacity.is_ready() && !work.is_ready() && maintenance.is_ready());
     job.mark_handled();
     drop(job);
-    assert!(capacity.as_mut().poll(&mut context).is_ready());
+    assert!(capacity.is_ready());
 
-    let mut maintenance = std::pin::pin!(store.changed.notified());
+    let mut maintenance = NotifiedProbe::new(&store.changed);
     chain::commit_clear(&store, ClearScope::ResetTo(store.snapshot().1)).unwrap();
-    assert!(work.as_mut().poll(&mut context).is_ready());
-    assert!(maintenance.as_mut().poll(&mut context).is_ready());
-}
+    assert!(work.is_ready() && maintenance.is_ready());
 
-#[test]
-fn work_broadcasts_are_observed_before_the_waiter_is_first_polled() {
-    use std::{
-        future::Future,
-        task::{Context, Waker},
-    };
-
+    // 2. Unpolled work notifications observe broadcasts emitted before first poll.
     let changes: [fn(&Store); 4] = [
-        |store| insert(store, entry(store, tx(902), Source::Local)),
-        |store| {
-            chain::commit_clear(store, ClearScope::ResetTo(store.snapshot().1)).unwrap();
+        |s| insert(s, entry(s, tx(902), Source::Local)),
+        |s| {
+            chain::commit_clear(s, ClearScope::ResetTo(s.snapshot().1)).unwrap();
         },
         Store::stop,
         Store::fault,
     ];
     for change in changes {
-        let store = store();
+        let store = super::common::store();
         let mut work = std::pin::pin!(store.work.notified());
         change(&store);
         assert!(

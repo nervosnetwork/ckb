@@ -1,5 +1,11 @@
 use super::*;
 
+impl TxPoolServiceBuilder {
+    pub(crate) fn pool_for_test(&self) -> Arc<Pool> {
+        Arc::clone(&self.pool)
+    }
+}
+
 #[tokio::test]
 async fn cancelling_a_publisher_wait_preserves_its_join() {
     let (release, held) = tokio::sync::oneshot::channel();

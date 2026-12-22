@@ -6,10 +6,6 @@ use crate::authority::{
     membership::{Aggregate, NeighborhoodTotals},
     model::{Accepted, Entry, Error},
 };
-#[cfg(test)]
-use crate::util::FastHashMap;
-#[cfg(test)]
-use crate::util::fast_hash_map;
 use crate::util::{FastHashSet, fast_hash_set};
 use std::collections::hash_map::Entry as MapEntry;
 
@@ -34,18 +30,9 @@ pub(super) struct PreparedGraphUpdate {
     pub(super) invalidates_ranks: bool,
 }
 
-struct SurvivingRecompute {
-    recompute: FastHashSet<[u8; 32]>,
-    weight_changed: Vec<([u8; 32], Aggregate, Aggregate)>,
-}
-
 impl AuthorityState {
     fn accepted_children(&self, hash: &[u8; 32]) -> Result<Option<&ReaderSet>, Error> {
-        if self
-            .owners
-            .get(hash)
-            .is_none_or(|entry| entry.accepted().is_none())
-        {
+        if self.accepted_owner(hash).is_none() {
             return Err(Error::Fault("accepted descendant projection"));
         }
         Ok(self.children.get(hash))
@@ -150,7 +137,7 @@ impl AuthorityState {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         ancestors.clear();
         stack.clear();
-        let Some(accepted) = self.owners.get(hash).and_then(|e| e.accepted()) else {
+        let Some(accepted) = self.accepted_owner(hash) else {
             return;
         };
         if accepted.parents.is_empty() {
@@ -161,7 +148,7 @@ impl AuthorityState {
             if parent == *hash {
                 continue;
             }
-            if let Some(parent_accepted) = self.owners.get(&parent).and_then(|e| e.accepted())
+            if let Some(parent_accepted) = self.accepted_owner(&parent)
                 && ancestors.insert(parent)
             {
                 stack.extend(parent_accepted.parents.iter().copied());
@@ -198,10 +185,7 @@ impl AuthorityState {
     /// index also bounds ancestry for all accepted owners, including Proposed.
     /// If neither proves the limit, the caller must check the affected graph.
     pub(in crate::authority) fn certifies_ancestor_limit(&self, limit: usize) -> bool {
-        self.descendants.len() < limit
-            || self
-                .unproposed_ranks
-                .is_current(self.rank_generation, limit)
+        self.descendants.len() < limit || self.unproposed_ranks(limit).is_some()
     }
 
     fn ancestor_sum_with_scratch(
@@ -223,8 +207,8 @@ impl AuthorityState {
             return Ok(Aggregate::one(own));
         }
         if let Some(sum) = self
-            .unproposed_ranks
-            .ancestors(self.rank_generation, limit, hash)
+            .unproposed_ranks(limit)
+            .and_then(|ranks| ranks.ancestors(limit, hash))
         {
             return Ok(sum);
         }
@@ -250,11 +234,7 @@ impl AuthorityState {
             if seen.len() > limit {
                 return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
             }
-            let value = self
-                .owners
-                .get(&parent)
-                .and_then(|e| e.accepted())
-                .ok_or(Error::Stale)?;
+            let value = self.accepted_owner(&parent).ok_or(Error::Stale)?;
             sum = sum
                 .checked_add(Aggregate::one(value))
                 .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
@@ -293,30 +273,6 @@ impl AuthorityState {
             ancestors,
             descendants,
         })
-    }
-
-    /// Totals for selected owners in the current accepted graph. Reuse the
-    /// descendant index and share traversal storage across ancestor walks.
-    #[cfg(test)]
-    pub(in crate::authority) fn live_totals(
-        &self,
-        hashes: &[[u8; 32]],
-        max_ancestors: usize,
-    ) -> Result<FastHashMap<[u8; 32], NeighborhoodTotals>, Error> {
-        let mut totals = fast_hash_map(hashes.len());
-        let mut seen = FastHashSet::default();
-        let mut stack = Vec::new();
-        for hash in hashes {
-            let entry = self
-                .owners
-                .get(hash)
-                .ok_or(Error::Fault("live total owner"))?;
-            totals.insert(
-                *hash,
-                self.live_total_with_scratch(hash, entry, max_ancestors, &mut seen, &mut stack)?,
-            );
-        }
-        Ok(totals)
     }
 
     fn subtract_descendant(&mut self, ancestor: &[u8; 32], own: Aggregate) -> Result<(), Error> {
@@ -378,12 +334,6 @@ impl AuthorityState {
         edit: &OwnerEdit,
         precomputed_ancestors: &mut Option<([u8; 32], FastHashSet<[u8; 32]>)>,
     ) -> Result<Option<PreparedGraphUpdate>, Error> {
-        if edit.is_noop() {
-            return Ok(Some(PreparedGraphUpdate {
-                descendants: None,
-                invalidates_ranks: false,
-            }));
-        }
         match (edit.before_accepted(), edit.after_accepted()) {
             (None, None) => Ok(Some(PreparedGraphUpdate {
                 descendants: None,
@@ -397,7 +347,7 @@ impl AuthorityState {
                         invalidates_ranks: has_child,
                     }));
                 }
-                let invalidates_ranks = edit.ancestors.is_none() || has_child;
+                let invalidates_ranks = edit.ancestors().is_none() || has_child;
                 if let Some((_, ancestors)) =
                     precomputed_ancestors.take_if(|(hash, _)| *hash == edit.hash)
                 {
@@ -446,9 +396,7 @@ impl AuthorityState {
         let mut closed = true;
         for hash in removed {
             let old_acc = self
-                .owners
-                .get(hash)
-                .and_then(|e| e.accepted())
+                .accepted_owner(hash)
                 .ok_or(Error::Fault("descendant old owner"))?;
             if closed
                 && !old_acc.parents.is_empty()
@@ -460,22 +408,16 @@ impl AuthorityState {
         Ok(closed)
     }
 
-    fn collect_surviving_recompute_roots(
+    fn collect_parent_recompute_roots(
         &self,
-        surviving_edits: &[([u8; 32], &Accepted, &Accepted)],
+        parent_updates: &[([u8; 32], &Accepted, &Accepted)],
         removed_accepted: &FastHashSet<[u8; 32]>,
         removed_ancestor_closed: bool,
-    ) -> Result<SurvivingRecompute, Error> {
+    ) -> Result<FastHashSet<[u8; 32]>, Error> {
         let mut dirty_parent_roots = Vec::new();
-        let mut weight_changed = Vec::new();
         let mut anc_scratch = FastHashSet::default();
         let mut stack_scratch = Vec::new();
-        for &(hash, old, new) in surviving_edits {
-            let old_own = Aggregate::one(old);
-            let new_own = Aggregate::one(new);
-            if old_own != new_own {
-                weight_changed.push((hash, old_own, new_own));
-            }
+        for &(hash, old, new) in parent_updates {
             if old.parents != new.parents {
                 let added_parent = new.parents.iter().any(|p| !old.parents.contains(p));
                 let removed_live_ancestor = old.parents.iter().any(|p| {
@@ -498,19 +440,12 @@ impl AuthorityState {
                 }
             }
         }
-        let mut recompute = if dirty_parent_roots.is_empty() {
-            FastHashSet::default()
+        if dirty_parent_roots.is_empty() {
+            Ok(FastHashSet::default())
         } else {
             self.descendants_of_roots(dirty_parent_roots, Some(removed_accepted), usize::MAX)?
-                .ok_or(Error::Fault("unbounded descendants"))?
-        };
-        for &(hash, _, _) in &weight_changed {
-            recompute.insert(hash);
+                .ok_or(Error::Fault("unbounded descendants"))
         }
-        Ok(SurvivingRecompute {
-            recompute,
-            weight_changed,
-        })
     }
 
     /// Decide whether this batch can leave any surviving member's ancestor score
@@ -520,14 +455,17 @@ impl AuthorityState {
         &self,
         removed_accepted: &FastHashSet<[u8; 32]>,
         added: &[[u8; 32]],
-        surviving_edits: &[([u8; 32], &Accepted, &Accepted)],
+        parent_updates: &[([u8; 32], &Accepted, &Accepted)],
         missing_ancestors: bool,
         added_with_child: bool,
     ) -> bool {
+        if self.unproposed_ranks.is_none() {
+            return false;
+        }
         if missing_ancestors || added_with_child {
             return true;
         }
-        if !surviving_edits.is_empty() && !added.is_empty() {
+        if !parent_updates.is_empty() && !added.is_empty() {
             return true;
         }
         let has_surviving_child = |hash: &[u8; 32]| {
@@ -537,7 +475,7 @@ impl AuthorityState {
                     .get(hash)
                     .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
         };
-        if surviving_edits
+        if parent_updates
             .iter()
             .any(|&(hash, _, new)| !new.parents.is_empty() || has_surviving_child(&hash))
         {
@@ -546,7 +484,7 @@ impl AuthorityState {
         if removed_accepted.is_empty() || self.children.is_empty() {
             return false;
         }
-        // Every surviving edit is now proven isolated (no remaining parents or
+        // Every parent update is now proven isolated (no remaining parents or
         // surviving children). Only allocate a lookup set when a removed owner
         // actually leaves a surviving child and the batch has enough isolated
         // edits to benefit from hashing.
@@ -557,12 +495,12 @@ impl AuthorityState {
                     if removed_accepted.contains(c) {
                         return false;
                     }
-                    if surviving_edits.len() <= 4 {
-                        !surviving_edits.iter().any(|(h, _, _)| h == c)
+                    if parent_updates.len() <= 4 {
+                        !parent_updates.iter().any(|(h, _, _)| h == c)
                     } else {
                         let set = isolated_surviving.get_or_insert_with(|| {
-                            let mut set = fast_hash_set(surviving_edits.len());
-                            for &(h, _, _) in surviving_edits {
+                            let mut set = fast_hash_set(parent_updates.len());
+                            for &(h, _, _) in parent_updates {
                                 set.insert(h);
                             }
                             set
@@ -581,13 +519,10 @@ impl AuthorityState {
     ) -> Result<PreparedGraphUpdate, Error> {
         let mut removed_accepted = FastHashSet::default();
         let mut added = Vec::new();
-        let mut surviving_edits = Vec::new();
+        let mut parent_updates = Vec::new();
         let mut missing_ancestors = false;
         let mut added_with_child = false;
         for edit in edit_slice {
-            if edit.is_noop() {
-                continue;
-            }
             match (edit.before_accepted(), edit.after_accepted()) {
                 (None, None) => {}
                 (Some(_), None) => {
@@ -596,24 +531,24 @@ impl AuthorityState {
                 (None, Some(after)) => {
                     if !after.parents.is_empty() {
                         added.push(edit.hash);
-                        missing_ancestors |= edit.ancestors.is_none();
+                        missing_ancestors |= edit.ancestors().is_none();
                     }
                     added_with_child |=
                         !self.children.is_empty() && self.children.contains_key(&edit.hash);
                 }
                 (Some(old), Some(new)) => {
-                    surviving_edits.push((edit.hash, old, new));
+                    parent_updates.push((edit.hash, old, new));
                 }
             }
         }
         let invalidates_ranks = self.batch_invalidates_ranks(
             &removed_accepted,
             &added,
-            &surviving_edits,
+            &parent_updates,
             missing_ancestors,
             added_with_child,
         );
-        if removed_accepted.is_empty() && added.is_empty() && surviving_edits.is_empty() {
+        if removed_accepted.is_empty() && added.is_empty() && parent_updates.is_empty() {
             return Ok(PreparedGraphUpdate {
                 descendants: None,
                 invalidates_ranks,
@@ -621,11 +556,8 @@ impl AuthorityState {
         }
 
         let removed_ancestor_closed = self.removed_is_ancestor_closed(&removed_accepted)?;
-        let SurvivingRecompute {
-            recompute,
-            weight_changed,
-        } = self.collect_surviving_recompute_roots(
-            &surviving_edits,
+        let recompute = self.collect_parent_recompute_roots(
+            &parent_updates,
             &removed_accepted,
             removed_ancestor_closed,
         )?;
@@ -638,9 +570,7 @@ impl AuthorityState {
             .flatten();
         for hash in removed_to_walk.chain(recompute.iter()) {
             let old_acc = self
-                .owners
-                .get(hash)
-                .and_then(|e| e.accepted())
+                .accepted_owner(hash)
                 .ok_or(Error::Fault("descendant old owner"))?;
             if !old_acc.parents.is_empty() {
                 let own = Aggregate::one(old_acc);
@@ -655,15 +585,6 @@ impl AuthorityState {
         if !self.descendants.is_empty() {
             for hash in &removed_accepted {
                 self.descendants.remove(hash);
-            }
-        }
-        for (hash, old_own, new_own) in weight_changed {
-            if let Some(agg) = self.descendants.get_mut(&hash) {
-                *agg = agg
-                    .checked_sub(old_own)
-                    .ok_or(Error::Fault("aggregate underflow"))?
-                    .checked_add(new_own)
-                    .ok_or(Error::Fault("descendant aggregate overflow"))?;
             }
         }
 
@@ -716,9 +637,7 @@ impl AuthorityState {
                 let mut stack_scratch = Vec::new();
                 for hash in added.into_iter().chain(recompute) {
                     let new_acc = self
-                        .owners
-                        .get(&hash)
-                        .and_then(|e| e.accepted())
+                        .accepted_owner(&hash)
                         .ok_or(Error::Fault("descendant new owner"))?;
                     if !new_acc.parents.is_empty() {
                         let own = Aggregate::one(new_acc);

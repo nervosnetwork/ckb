@@ -49,14 +49,18 @@ continue asynchronously. Completed verification releases it on the worker.
 Both paths use `normalize_local_verification` to bind a rejection to the
 original owner before choosing a preview or a commit.
 
-[LocalRequest](../../src/authority/service/submission.rs) decides whether
-the caller may wait for capacity. [Admission](../../src/authority/membership.rs)
+[Pool::process_local](../../src/authority/service/submission.rs) decides whether
+the caller may wait for capacity (blocking direct submissions acquire a FIFO
+direct slot and wait, while `preview` uses non-waiting `try_direct_capacity`),
+and carries already-completed preparation or verification across fast-to-async
+boundaries in a permit-free `LocalHandoff`. [Admission](../../src/authority/membership.rs)
 governs the membership policy (`Commit`, `Preview`, or internal `Plug`), while
 [CommitMode](../../src/authority/store/commit.rs) governs write execution and
-publication (`Standard`, `InlinePublish`, or `Reorg`). `Preview` runs preflight
-under a read guard. `Commit` allows replacement history and reserves effects,
-and `CommitMode::InlinePublish` settles callback-free batches inline after
-unlock. Internal `Plug` inserts without displacement, history or publication.
+publication (`Ordinary(PublishMode::Standard | PublishMode::Inline)` or `Reorg`).
+`Preview` runs preflight under a read guard. `Commit` allows replacement history
+and reserves effects, and `CommitMode::Ordinary(PublishMode::Inline)` settles
+callback-free batches inline after unlock. Internal `Plug` inserts without
+displacement, history or publication.
 
 Local preparation retains its initial own-hash identity directly and checks it
 against successful resolution before verification. This check adds no premise to
@@ -418,10 +422,10 @@ slots until those callers settle; the ordinary handler count also bounds request
 arriving through the controller. Reconciliation and publication do not acquire
 these compute slots.
 
-Accepted owners store compact [`AcceptedResolution`](../../src/authority/model.rs):
+Accepted owners store compact [`AcceptedResolution`](../../src/authority/residency.rs):
 resolved input cells (retaining cell outputs/metadata needed for child resolution
 and block assembly) and an inline script proof, while `cell_dep` and `dep_group`
-targets compact to [`CompactDep`](../../src/authority/model.rs) identity/provenance
+targets compact to [`CompactDep`](../../src/authority/residency.rs) identity/provenance
 records (dropping cell data and full outputs once verification finishes).
 Retained-byte charges include the compact representation and proof. A selected
 Verify job keeps its full resolved owner charge until replacement. Detached cell
@@ -460,7 +464,7 @@ reserved reads must remain live while pool computation is paused.
 
 [Reconciliation](COMMIT.md#reorganization-planning-and-commit) prepares
 block facts off-lock, plans under a shared read guard and commits through
-`Store::commit_reorg_releasing`. Independent admissions can leave a plan
+`Store::commit_reorg_retry`. Independent admissions can leave a plan
 valid. Only a stale plan retries with priority. While it retries, ordinary
 writers and full-pool captures wait at `ReorgGate`. Point reads bypass that
 gate and still acquire the state lock.
@@ -680,7 +684,8 @@ response formatting:
      read-lock ancestor DFS), runs `RankedPriorities::rebuild` off-lock to
      compute both the full rank index and the queried transaction's ancestor
      aggregate in one traversal, and calls `install_unproposed_ranks` only if
-     `view`, `accepted_revision`, and `rank_generation` still match.
+     `view` and `accepted_revision` still match (an intervening batch invalidation
+     clears `unproposed_ranks` and bumps `accepted_revision`).
 - Full projections (`ids`, `entry_info`, `InputSnapshotCache::capture`,
   `estimate_fee`) acquire a `Pool::reads` heavy-read permit (`MAX_CONCURRENT_HEAVY_READS = 2`),
   clone `Snapshot` and owner `Arc<Entry>` handles under `state.read()`, and
@@ -700,7 +705,7 @@ was removed since capture) and uncle sources before publication to
 BlockAssembler. Unrelated additions need not invalidate output; selected-owner
 replacement and same-tip clear do. Mandatory base bytes are checked before
 optional fitting. Each template request creates one absolute 30-second deadline at controller
-entry and threads it through `wait_ready`, cache validation (`read_template_until`),
+entry and threads it through `wait_ready`, cache validation (`read_template_at`),
 refresh waits, JSON response materialization (`materialize_response`), and final
 delivery. Every public `get_block_template` call acquires its bounded
 `RequestGate` permit (`Ordinary` for external callers, isolated `CallbackRead`
@@ -824,13 +829,18 @@ checking and conditional reader-before-spender ordering by caller responsibility
 A spender can enter the block without a reader. When both are selected,
 the reader must execute first. If the selected order already satisfies every
 pair, it stands. Otherwise a topological pass combines causal edges and
-conditional pairs within the selected population, preferring selection order
-among ready transactions. In a cyclic component, the last selected member and
-its causal descendants leave the block. After 64 rounds, each remaining
-cyclic component keeps only its first member, subject to causal closure.
-Dropped transactions leave space unused in this template. On confirmation
-of a spend, reconciliation removes remaining readers and their descendants.
-Persistence orders all accepted bodies separately.
+conditional pairs within the selected population (recording the per-row split
+so causal descendants reuse the same CSR adjacency without building a second
+graph), preferring selection order among ready transactions. When a cycle
+remains, `CycleBreaker` restricts Kosaraju SCC discovery to the monotonically
+shrinking unemitted residual: singleton SCCs and the sole survivor of any
+2-node SCC immediately leave the cycle search while remaining eligible for
+packing and causal-closure removal. In each cyclic component, the last selected
+member and its causal descendants leave the block. After 64 rounds, each
+remaining cyclic component keeps only its first member, subject to causal
+closure, and stops immediately. Dropped transactions leave space unused in this
+template. On confirmation of a spend, reconciliation removes remaining readers
+and their descendants. Persistence orders all accepted bodies separately.
 
 The sole template loop caches three independent layers in
 [packing/cache.rs](../../src/authority/packing/cache.rs):
@@ -846,8 +856,8 @@ The sole template loop caches three independent layers in
   direct `pack_independent` fast path. Weak identities prevent allocation reuse
   from masquerading as a hit; they retain retired `Arc<Entry>` control blocks
   without keeping transaction or resolved payloads alive.
-- `CachedPacked`: reuses the packed proposed `Vec<TxEntry>` and weak selected
-  owner handles across pure `Pending`/`Gap` churn whenever
+- `CachedPacked`: reuses the packed proposed `Vec<Weak<Entry>>` selected owner
+  handles across pure `Pending`/`Gap` churn whenever
   `(view, proposed_revision, max_ancestors)` matches, every cached owner is
   still live, and the packing algorithm's `PackingCompleteness` proof holds:
   - `AllEligiblePacked { used_bytes, used_cycles }`: every eligible `Proposed`
@@ -859,15 +869,15 @@ The sole template loop caches three independent layers in
     by entry filtering, remaining capacity, or failure/tail bounds, so reuse is
     permitted only when `limits == built_limits` exactly (guaranteeing
     `CacheHit(state, limits) == FreshPacking(state, limits)`).
-  When `BlockAssembler::calc_dao` retains all packed transactions
-  (`CheckedPositions::All`), `CachedPacked` also records `ValidatedDao {
+  Packing produces only ordered candidate positions (`PackedIndices`), so no
+  `TxEntry` or `ResolvedTransaction` is allocated during selection. When
+  `BlockAssembler::calc_dao` retains all packed transactions
+  (`DaoResult.filtered.is_none()`), `CachedPacked` also records `ValidatedDao {
   cellbase_hash, dao }` so subsequent `Pending`-only refreshes or unchanged
   cellbase rebuilds skip redundant `TransactionsChecker` and `DaoCalculator`
-  work without retaining retired transactions. On a miss,
-  `Cache::pack_transactions` returns `PackedOwners::Borrowed` so template
-  assembly records selected owners and proofs directly by retained position via
-  `TemplateSource::from_selected` without cloning the full accepted pool,
-  hash-scanning owners, or bumping extra `Arc` reference counts.
+  work without retaining retired transactions. `TemplateSource::from_selected`
+  records selected owners and script proofs directly from the final `&[Arc<Entry>]`
+  slice without cloning the full accepted pool or hash-scanning owners.
 
 Proposal phases come from the new snapshot on every call, and publication still
 validates original selected owners, lifecycle (`accepted_detach_revision` O(1)

@@ -64,7 +64,7 @@ impl<'a> SurvivingGraph<'a> {
 
     fn owner(&self, hash: &[u8; 32]) -> Option<(&'a Arc<Entry>, &'a Accepted)> {
         let owner = match self.edits.get(hash) {
-            Some(edit) => edit.after.as_ref(),
+            Some(edit) => edit.after_arc(),
             None => self.state.owner(hash),
         }?;
         Some((owner, owner.accepted()?))

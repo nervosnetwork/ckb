@@ -162,6 +162,38 @@ pub(in crate::authority) fn finish_accepted_amount(
     })
 }
 
+/// Adjust an accepted owner's resident charge in O(1) when only its live pool
+/// parent set changes (`old_parents` -> `new_parents`).
+pub(in crate::authority) fn adjust_parent_charge(
+    charge: Amount,
+    old_parents: usize,
+    new_parents: usize,
+) -> Result<Amount, Error> {
+    let old_parent_bytes = old_parents
+        .checked_mul(PARENT_EDGE_BYTES)
+        .ok_or(Error::Full("parent byte arithmetic".into()))?;
+    let new_parent_bytes = new_parents
+        .checked_mul(PARENT_EDGE_BYTES)
+        .ok_or(Error::Full("parent byte arithmetic".into()))?;
+    let edges = charge
+        .edges
+        .checked_sub(old_parents)
+        .ok_or(Error::Fault("parent edge arithmetic"))?
+        .checked_add(new_parents)
+        .ok_or(Error::Full("accepted edge arithmetic".into()))?;
+    let bytes = charge
+        .bytes
+        .checked_sub(old_parent_bytes)
+        .ok_or(Error::Fault("parent byte arithmetic"))?
+        .checked_add(new_parent_bytes)
+        .ok_or(Error::Full("accepted byte arithmetic".into()))?;
+    Ok(Amount {
+        edges,
+        bytes,
+        ..charge
+    })
+}
+
 pub(in crate::authority) fn compute_owner_amount(
     tx: &TransactionView,
     phase: &Phase,

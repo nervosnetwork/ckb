@@ -23,82 +23,58 @@ pub(crate) fn relay_queue(items: usize, capacity: usize) {
     }
 }
 
-pub(crate) struct EntryUsage {
-    pub(crate) pending: usize,
-    pub(crate) gap: usize,
-    pub(crate) proposed: usize,
+pub(crate) fn publish_entry_usage(pending: usize, gap: usize, proposed: usize) {
+    let Some(metrics) = ckb_metrics::handle() else {
+        return;
+    };
+    let entries = &metrics.ckb_tx_pool_entry;
+    entries.pending.set(gauge_value(pending));
+    entries.gap.set(gauge_value(gap));
+    entries.proposed.set(gauge_value(proposed));
 }
 
-impl EntryUsage {
-    pub(crate) fn publish(self) {
-        let Some(metrics) = ckb_metrics::handle() else {
-            return;
-        };
-        let entries = &metrics.ckb_tx_pool_entry;
-        entries.pending.set(gauge_value(self.pending));
-        entries.gap.set(gauge_value(self.gap));
-        entries.proposed.set(gauge_value(self.proposed));
-    }
+pub(crate) fn publish_pipeline_residency(
+    total_entries: usize,
+    total_bytes: usize,
+    remote_entries: usize,
+    remote_bytes: usize,
+    conflict_entries: usize,
+    conflict_bytes: usize,
+    active_work: usize,
+) {
+    let Some(metrics) = ckb_metrics::handle() else {
+        return;
+    };
+    let residency = &metrics.ckb_tx_pool_pipeline_residency;
+    residency.total_entries.set(gauge_value(total_entries));
+    residency.total_bytes.set(gauge_value(total_bytes));
+    residency.remote_entries.set(gauge_value(remote_entries));
+    residency.remote_bytes.set(gauge_value(remote_bytes));
+    residency
+        .conflict_entries
+        .set(gauge_value(conflict_entries));
+    residency.conflict_bytes.set(gauge_value(conflict_bytes));
+    residency.active_work.set(gauge_value(active_work));
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PipelineResidencyUsage {
-    pub(crate) total_entries: usize,
-    pub(crate) total_bytes: usize,
-    pub(crate) remote_entries: usize,
-    pub(crate) remote_bytes: usize,
-    pub(crate) conflict_entries: usize,
-    pub(crate) conflict_bytes: usize,
-    pub(crate) active_work: usize,
-}
-
-impl PipelineResidencyUsage {
-    pub(crate) fn publish(self) {
-        let Some(metrics) = ckb_metrics::handle() else {
-            return;
-        };
-        let residency = &metrics.ckb_tx_pool_pipeline_residency;
-        residency.total_entries.set(gauge_value(self.total_entries));
-        residency.total_bytes.set(gauge_value(self.total_bytes));
-        residency
-            .remote_entries
-            .set(gauge_value(self.remote_entries));
-        residency.remote_bytes.set(gauge_value(self.remote_bytes));
-        residency
-            .conflict_entries
-            .set(gauge_value(self.conflict_entries));
-        residency
-            .conflict_bytes
-            .set(gauge_value(self.conflict_bytes));
-        residency.active_work.set(gauge_value(self.active_work));
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct EffectUsage {
-    pub(crate) remote_batches: usize,
-    pub(crate) remote_bytes: usize,
-    pub(crate) ordinary_batches: usize,
-    pub(crate) ordinary_bytes: usize,
-    pub(crate) total_batches: usize,
-    pub(crate) total_bytes: usize,
-}
-
-impl EffectUsage {
-    pub(crate) fn publish(self) {
-        let Some(metrics) = ckb_metrics::handle() else {
-            return;
-        };
-        let usage = &metrics.ckb_tx_pool_effect_usage;
-        usage.remote_batches.set(gauge_value(self.remote_batches));
-        usage.remote_bytes.set(gauge_value(self.remote_bytes));
-        usage
-            .ordinary_batches
-            .set(gauge_value(self.ordinary_batches));
-        usage.ordinary_bytes.set(gauge_value(self.ordinary_bytes));
-        usage.total_batches.set(gauge_value(self.total_batches));
-        usage.total_bytes.set(gauge_value(self.total_bytes));
-    }
+pub(crate) fn publish_effect_usage(
+    remote_batches: usize,
+    remote_bytes: usize,
+    ordinary_batches: usize,
+    ordinary_bytes: usize,
+    total_batches: usize,
+    total_bytes: usize,
+) {
+    let Some(metrics) = ckb_metrics::handle() else {
+        return;
+    };
+    let usage = &metrics.ckb_tx_pool_effect_usage;
+    usage.remote_batches.set(gauge_value(remote_batches));
+    usage.remote_bytes.set(gauge_value(remote_bytes));
+    usage.ordinary_batches.set(gauge_value(ordinary_batches));
+    usage.ordinary_bytes.set(gauge_value(ordinary_bytes));
+    usage.total_batches.set(gauge_value(total_batches));
+    usage.total_bytes.set(gauge_value(total_bytes));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

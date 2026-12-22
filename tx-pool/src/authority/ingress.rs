@@ -2,7 +2,7 @@
 //! committed atomically against `AuthorityState`.
 
 use super::{
-    budget::{Account, Amount, Limits, owner_accounts},
+    budget::UsageTransition,
     jobs::Resolution,
     model::{
         Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Source, hash_key, proposal_key,
@@ -90,46 +90,6 @@ fn is_fresh_unbanned(
     is_fresh_in_state(state, now, peer, hash) && seen_proposals.insert(proposal_key(&hash))
 }
 
-struct ChunkQuota {
-    pipeline: Amount,
-    remote: Amount,
-    peer: Option<(PeerIndex, Amount)>,
-}
-
-impl ChunkQuota {
-    fn try_add(&mut self, state: &AuthorityState, limits: &Limits, entry: &Entry) -> bool {
-        let (mut pipeline, mut remote, mut peer_used) = (self.pipeline, self.remote, self.peer);
-        let fits =
-            |cur: Amount, add: Amount, lim: Amount| cur.checked_add(add).filter(|v| v.fits(lim));
-        for (account, charge) in owner_accounts(entry).into_iter().flatten() {
-            match account {
-                Account::Pipeline => match fits(pipeline, charge, limits.pipeline) {
-                    Some(v) => pipeline = v,
-                    None => return false,
-                },
-                Account::Remote => match fits(remote, charge, limits.remote) {
-                    Some(v) => remote = v,
-                    None => return false,
-                },
-                Account::Peer(peer) => {
-                    let base = match peer_used {
-                        Some((p, used)) if p == peer => used,
-                        Some(_) => return false,
-                        None => state.usage.get(Account::Peer(peer)),
-                    };
-                    match fits(base, charge, limits.peer) {
-                        Some(v) => peer_used = Some((peer, v)),
-                        None => return false,
-                    }
-                }
-                Account::Accepted | Account::History => return false,
-            }
-        }
-        (self.pipeline, self.remote, self.peer) = (pipeline, remote, peer_used);
-        true
-    }
-}
-
 /// Fast-path chunked ingress for fresh, valid transactions in a uniform-source
 /// network relay or proposal batch (all items share one notice class and at
 /// most one remote peer).
@@ -141,10 +101,9 @@ pub(super) fn commit_ingress_chunk(
     store: &Store,
     items: &[(Arc<TransactionView>, Source)],
 ) -> Result<usize, Error> {
-    let Some((_, first_source)) = items.first() else {
+    if items.is_empty() {
         return Ok(0);
-    };
-    let effect_class = first_source.notice_class();
+    }
     let (snapshot, fresh_prefix) = {
         let state = store.state_read();
         let now = Instant::now();
@@ -191,18 +150,14 @@ pub(super) fn commit_ingress_chunk(
         return Ok(0);
     }
     let (committed, _) = store.commit_with(|tx| {
-        let mut quota = ChunkQuota {
-            pipeline: tx.state.usage.pipeline,
-            remote: tx.state.usage.remote,
-            peer: None,
-        };
+        let mut usage = UsageTransition::unchanged(&tx.state.usage);
         let mut edits = Vec::with_capacity(prepared.len());
         // Pre-screening already proved `prepared` has distinct hashes and proposal IDs.
         for (hash, entry) in prepared {
             if (matches!(entry.source, Source::Remote { .. })
                 && tx.is_tx_budget_cooled_down(&entry.transaction))
                 || !is_fresh_in_state(tx.state, tx.now, entry.preaccepted_peer(), hash)
-                || !quota.try_add(tx.state, tx.limits, &entry)
+                || !usage.try_stage_insert(&tx.state.usage, &entry, tx.limits)
             {
                 break;
             }
@@ -210,7 +165,7 @@ pub(super) fn commit_ingress_chunk(
         }
         let count = edits.len();
         if count > 0 {
-            tx.commit_edits(edits, Vec::new(), Vec::new(), effect_class)?;
+            tx.commit_staged_inserts(edits, usage)?;
         }
         Ok(count)
     })?;
@@ -320,11 +275,7 @@ pub(super) fn commit_resolution(
     let hash = before.hash();
     let hash_bytes = before.hash_bytes();
     let (_, batch) = store.commit_with(|tx| {
-        if !tx
-            .state
-            .owner(&hash_bytes)
-            .is_some_and(|entry| Arc::ptr_eq(entry, before))
-        {
+        if !tx.state.is_owner(before) {
             return Err(Error::Stale);
         }
         match result {
@@ -412,10 +363,7 @@ pub(super) fn commit_rejection(
     let (_, batch) = store.commit_with(|tx| {
         tx.state.validate_premises(view, premises)?;
         if let Some(expected) = &before
-            && !tx
-                .state
-                .owner(&hash_bytes)
-                .is_some_and(|current| Arc::ptr_eq(current, expected))
+            && !tx.state.is_owner(expected)
         {
             return Err(Error::Stale);
         }

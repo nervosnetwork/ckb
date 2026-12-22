@@ -2,12 +2,26 @@ use super::{CellLivenessMemo, MemoizedChecker};
 use crate::block_assembler::tests::{genesis_snapshot, snapshot_with_consensus};
 use crate::util::OutPointKey;
 use ckb_chain_spec::consensus::ConsensusBuilder;
+use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::cell::CellChecker,
     packed::{Byte32, OutPoint},
 };
 use std::cell::RefCell;
 use std::sync::Arc;
+
+impl Default for CellLivenessMemo {
+    fn default() -> Self {
+        Self::for_block_bytes(1 << 20)
+    }
+}
+
+impl CellLivenessMemo {
+    fn get_or_load(&mut self, snapshot: &Snapshot, out_point: &OutPoint) -> Option<bool> {
+        self.prepare_tip(snapshot);
+        self.get_or_load_for_current_tip(snapshot, out_point)
+    }
+}
 
 #[test]
 fn cell_liveness_memo_caches_and_invalidates_on_tip_change() {

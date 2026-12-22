@@ -1,4 +1,6 @@
+use crate::TxPoolNetwork;
 use ckb_chain_spec::consensus::ConsensusBuilder;
+use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_test_chain_utils::MockStore;
 use ckb_types::{
@@ -7,20 +9,40 @@ use ckb_types::{
     packed::{self, Byte32, CellDep, CellInput, CellOutput, OutPoint},
     prelude::*,
 };
-use std::sync::Arc;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+/// No-op network implementation for unit tests.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DummyTxPoolNetwork;
+
+impl TxPoolNetwork for DummyTxPoolNetwork {
+    fn ban_peer(&self, _peer: PeerIndex, _duration: Duration, _reason: String) {}
+}
+
+/// Shared read-only empty RocksDB backing so synthetic snapshots avoid creating
+/// a temporary RocksDB directory on every call.
+pub(crate) fn empty_store_snapshot() -> ckb_store::StoreSnapshot {
+    static EMPTY: OnceLock<MockStore> = OnceLock::new();
+    EMPTY.get_or_init(MockStore::default).store().get_snapshot()
+}
 
 pub(crate) fn genesis_snapshot() -> Arc<Snapshot> {
-    let consensus = Arc::new(ConsensusBuilder::default().build());
-    let store = MockStore::default();
-    let genesis = consensus.genesis_block();
-    Arc::new(Snapshot::new(
-        genesis.header(),
-        U256::zero(),
-        consensus.genesis_epoch_ext().clone(),
-        store.store().get_snapshot(),
-        Default::default(),
-        consensus,
-    ))
+    static GENESIS: OnceLock<Arc<Snapshot>> = OnceLock::new();
+    Arc::clone(GENESIS.get_or_init(|| {
+        let consensus = Arc::new(ConsensusBuilder::default().build());
+        let genesis = consensus.genesis_block();
+        Arc::new(Snapshot::new(
+            genesis.header(),
+            U256::zero(),
+            consensus.genesis_epoch_ext().clone(),
+            empty_store_snapshot(),
+            Default::default(),
+            consensus,
+        ))
+    }))
 }
 
 pub(crate) fn build_tx(inputs: Vec<(&Byte32, u32)>, outputs_len: usize) -> TransactionView {

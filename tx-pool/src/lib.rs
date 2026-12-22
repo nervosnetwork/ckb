@@ -34,7 +34,7 @@
 //!
 //! Reconciliation runs off-lock block preparation and read-phase parallel
 //! planning without blocking concurrent RPC reads, then cuts over atomically
-//! through `Store::commit_reorg_releasing` (escalating via `ReorgGate` if
+//! through `Store::commit_reorg_retry` (escalating via `ReorgGate` if
 //! ordinary writes race with the optimistic read phase). One dedicated
 //! publisher thread (`TxPoolPublisher`) invokes callbacks, relay, recent-reject,
 //! and estimator endpoints strictly after the commit lock opens, while local

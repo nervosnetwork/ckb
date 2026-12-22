@@ -69,16 +69,6 @@ impl IntoIterator for PreparedReplay {
 }
 
 impl PersistenceSnapshot {
-    /// Startup validates every persisted payload again. Accepted ownership
-    /// wins a defensive full-hash duplicate. Recovery includes mid-reorg work
-    /// and retained replacement history; neither bypasses admission on restart.
-    /// Finish fallible input preparation before starting pool workers. A failed
-    /// recovery attempt can then be discarded without faulting a live pool.
-    #[cfg(test)]
-    pub(crate) fn prepare_replay(self) -> Result<PreparedReplay, AnyError> {
-        self.prepare_replay_with_cell_data(|_| None)
-    }
-
     /// Prepare startup replay using live chain `snapshot` cells (in addition to
     /// the persisted accepted/recovery partitions) to expand `DepType::DepGroup`
     /// member dependencies before topologically ordering the recovery partition.

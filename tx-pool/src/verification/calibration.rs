@@ -79,76 +79,67 @@ impl Measurement {
         Ok(result)
     }
 
-    fn alu_stack_kernel() -> (Bytes, ProgramMetadata) {
-        // Keep the instructions reviewable without a compiled benchmark asset.
-        // The arithmetic/load/store loop stops at the VM's cycle limit.
-        let instructions: [u32; 6] = [
-            0x0012_8293, // addi t0, t0, 1
-            0xfe51_3c23, // sd   t0, -8(sp)
-            0xff81_3303, // ld   t1, -8(sp)
-            0x0262_83b3, // mul  t2, t0, t1
-            0x0063_c2b3, // xor  t0, t2, t1
-            0xfedf_f06f, // j    -20
-        ];
+    fn build_kernel(
+        instructions: &[u32],
+        extra_action: Option<LoadingAction>,
+    ) -> (Bytes, ProgramMetadata) {
         let mut program = vec![0; 64 * 1024];
-        for (bytes, instruction) in program.chunks_exact_mut(4).zip(instructions) {
+        for (bytes, &instruction) in program.chunks_exact_mut(4).zip(instructions) {
             bytes.copy_from_slice(&instruction.to_le_bytes());
         }
         let program = Bytes::from(program);
-        let metadata = ProgramMetadata {
-            actions: vec![LoadingAction {
-                addr: 0,
-                size: program.len() as u64,
-                flags: FLAG_EXECUTABLE | FLAG_FREEZED,
-                source: 0..program.len() as u64,
-                offset_from_addr: 0,
-            }],
-            entry: 0,
-        };
-        (program, metadata)
+        let mut actions = vec![LoadingAction {
+            addr: 0,
+            size: program.len() as u64,
+            flags: FLAG_EXECUTABLE | FLAG_FREEZED,
+            source: 0..program.len() as u64,
+            offset_from_addr: 0,
+        }];
+        actions.extend(extra_action);
+        (program, ProgramMetadata { actions, entry: 0 })
+    }
+
+    fn alu_stack_kernel() -> (Bytes, ProgramMetadata) {
+        // Keep the instructions reviewable without a compiled benchmark asset.
+        // The arithmetic/load/store loop stops at the VM's cycle limit.
+        Self::build_kernel(
+            &[
+                0x0012_8293, // addi t0, t0, 1
+                0xfe51_3c23, // sd   t0, -8(sp)
+                0xff81_3303, // ld   t1, -8(sp)
+                0x0262_83b3, // mul  t2, t0, t1
+                0x0063_c2b3, // xor  t0, t2, t1
+                0xfedf_f06f, // j    -20
+            ],
+            None,
+        )
     }
 
     fn branch_stride_kernel() -> (Bytes, ProgramMetadata) {
         // Base RV64I conditional-branch + multi-page strided memory loop
         // touching 64 * 4 KiB pages (256 KiB RW segment at 0x10_0000) so L1-hot
         // single-slot bias does not overstate VM throughput.
-        let instructions: [u32; 10] = [
-            0x0010_0e37, // lui  t3, 0x100     (base = 0x10_0000)
-            0x0004_0eb7, // lui  t4, 0x40      (size = 0x04_0000 = 256 KiB)
-            0xff8e_8e93, // addi t4, t4, -8    (8-byte aligned mask 0x03_fff8)
-            0x005e_0f33, // add  t5, t3, t0    (loop: addr = base + offset)
-            0x000f_3303, // ld   t1, 0(t5)
-            0x0013_0313, // addi t1, t1, 1
-            0x006f_3023, // sd   t1, 0(t5)
-            0x4082_8293, // addi t0, t0, 1032  (crosses cache lines & 4 KiB pages)
-            0x01d2_f2b3, // and  t0, t0, t4
-            0xfe03_14e3, // bne  t1, zero, -24
-        ];
-        let mut program = vec![0; 64 * 1024];
-        for (bytes, instruction) in program.chunks_exact_mut(4).zip(instructions) {
-            bytes.copy_from_slice(&instruction.to_le_bytes());
-        }
-        let program = Bytes::from(program);
-        let metadata = ProgramMetadata {
-            actions: vec![
-                LoadingAction {
-                    addr: 0,
-                    size: program.len() as u64,
-                    flags: FLAG_EXECUTABLE | FLAG_FREEZED,
-                    source: 0..program.len() as u64,
-                    offset_from_addr: 0,
-                },
-                LoadingAction {
-                    addr: 0x0010_0000,
-                    size: 256 * 1024,
-                    flags: 0,
-                    source: 0..0,
-                    offset_from_addr: 0,
-                },
+        Self::build_kernel(
+            &[
+                0x0010_0e37, // lui  t3, 0x100     (base = 0x10_0000)
+                0x0004_0eb7, // lui  t4, 0x40      (size = 0x04_0000 = 256 KiB)
+                0xff8e_8e93, // addi t4, t4, -8    (8-byte aligned mask 0x03_fff8)
+                0x005e_0f33, // add  t5, t3, t0    (loop: addr = base + offset)
+                0x000f_3303, // ld   t1, 0(t5)
+                0x0013_0313, // addi t1, t1, 1
+                0x006f_3023, // sd   t1, 0(t5)
+                0x4082_8293, // addi t0, t0, 1032  (crosses cache lines & 4 KiB pages)
+                0x01d2_f2b3, // and  t0, t0, t4
+                0xfe03_14e3, // bne  t1, zero, -24
             ],
-            entry: 0,
-        };
-        (program, metadata)
+            Some(LoadingAction {
+                addr: 0x0010_0000,
+                size: 256 * 1024,
+                flags: 0,
+                source: 0..0,
+                offset_from_addr: 0,
+            }),
+        )
     }
 
     fn sample(
@@ -355,11 +346,6 @@ pub(crate) fn use_network_cap_for_test() {
         .expect("configure once before service startup");
 }
 
-#[cfg(test)]
-pub(crate) fn for_cycles(cycles: u64, cap: Duration) -> Duration {
-    for_workload(cycles, 1, cap)
-}
-
 pub(crate) fn for_workload(cycles: u64, script_groups: usize, cap: Duration) -> Duration {
     #[cfg(test)]
     if USE_NETWORK_CAP.get().is_some() {
@@ -414,11 +400,6 @@ impl VmTiming {
         let startup = self.per_group_load.saturating_mul(groups);
         let execution = Duration::from_millis(cycles.div_ceil(self.cycles_per_ms));
         startup.saturating_add(execution).max(self.minimum).min(cap)
-    }
-
-    #[cfg(test)]
-    fn limit(&self, cycles: u64, cap: Duration) -> Duration {
-        self.limit_for_groups(cycles, 1, cap)
     }
 }
 

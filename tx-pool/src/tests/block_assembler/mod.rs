@@ -1,12 +1,20 @@
-use super::BlockTemplate;
+use super::{BlockAssembler, CurrentTemplate};
 use crate::block_assembler::candidate_uncles::CandidateUncles;
 use ckb_chain_spec::consensus::{Consensus, ConsensusBuilder};
+use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{BlockBuilder, EpochNumberWithFraction},
     packed::Byte32,
 };
 use std::sync::Arc;
+
+impl BlockAssembler {
+    pub(crate) fn get_current(&self) -> Option<JsonBlockTemplate> {
+        let current = self.current.read().clone();
+        current.as_ref().map(|current| current.json.clone())
+    }
+}
 
 pub(super) fn genesis_snapshot() -> Arc<Snapshot> {
     snapshot_with_consensus(Arc::new(ConsensusBuilder::default().build()))
@@ -21,18 +29,10 @@ fn block_template_preserves_consensus_uncle_limit_above_u8() {
     let mut consensus = ConsensusBuilder::default().build();
     consensus.max_uncles_num = 300;
     let snapshot = snapshot_with_consensus(Arc::new(consensus));
-    let epoch = snapshot.consensus().genesis_epoch_ext();
-    let template = BlockTemplate::new(
-        &snapshot,
-        epoch,
-        snapshot.consensus().genesis_block().transactions()[0].clone(),
-        0,
-        Byte32::zero(),
-        0,
-    )
-    .expect("the configured uncle limit is lossless");
+    let (_, uncles_count_limit, _) = CurrentTemplate::header_bounds(&snapshot, 0)
+        .expect("the configured uncle limit is lossless");
 
-    assert_eq!(template.uncles_count_limit, 300);
+    assert_eq!(uncles_count_limit, 300);
 }
 
 #[test]
@@ -50,28 +50,13 @@ fn block_template_time_follows_the_parent_and_rejects_overflow() {
     };
     let ordinary = snapshot(42);
     for (now, expected) in [(0, 43), (42, 43), (43, 43), (100, 100)] {
-        let template = BlockTemplate::new(
-            &ordinary,
-            ordinary.consensus().genesis_epoch_ext(),
-            ordinary.consensus().genesis_block().transactions()[0].clone(),
-            0,
-            Byte32::zero(),
-            now,
-        )
-        .unwrap();
-        assert_eq!(template.current_time, expected);
+        let (_, _, current_time) = CurrentTemplate::header_bounds(&ordinary, now).unwrap();
+        assert_eq!(current_time, expected);
     }
 
     let terminal = snapshot(u64::MAX);
     assert!(matches!(
-        BlockTemplate::new(
-            &terminal,
-            terminal.consensus().genesis_epoch_ext(),
-            terminal.consensus().genesis_block().transactions()[0].clone(),
-            0,
-            Byte32::zero(),
-            u64::MAX,
-        ),
+        CurrentTemplate::header_bounds(&terminal, u64::MAX),
         Err(crate::error::BlockAssemblerError::Overflow)
     ));
 }
@@ -84,10 +69,10 @@ fn candidate_uncle_scratch_is_bounded_by_the_candidate_population() {
     let epoch = snapshot.consensus().genesis_epoch_ext();
     let candidates = CandidateUncles::new();
 
-    let prepared = candidates
+    let (selected, _) = candidates
         .prepare_uncles(&snapshot, epoch)
         .expect("an empty candidate population requires no configured-limit allocation");
-    assert!(prepared.into_parts().0.is_empty());
+    assert!(selected.is_empty());
 }
 
 /// Uncle proposals are excluded by the consensus block-size accounting
@@ -158,15 +143,12 @@ fn candidate_uncle_receipt_is_exact_and_committed_stale_prune_is_version_neutral
     candidate_uncles.insert(off_chain.clone());
     assert_eq!(candidate_uncles.len(), 2);
 
-    let prepared = candidate_uncles
+    let (uncles, stale) = candidate_uncles
         .prepare_uncles(&snapshot, &epoch_ext)
         .expect("bounded candidate fixture snapshot is allocatable");
-    let (uncles, stale) = prepared.into_parts();
-    let equivalent = candidate_uncles
+    let (_, equivalent) = candidate_uncles
         .prepare_uncles(&snapshot, &epoch_ext)
-        .expect("bounded candidate fixture snapshot is allocatable")
-        .into_parts()
-        .1;
+        .expect("bounded candidate fixture snapshot is allocatable");
 
     assert!(
         candidate_uncles.contains(&genesis_uncle),

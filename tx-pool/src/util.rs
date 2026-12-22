@@ -3,14 +3,13 @@
 mod collections;
 
 pub(crate) use collections::{
-    DeadlineCache, FastHashMap, FastHashSet, OutPointBuildHasher, OutPointKey, OutPointMap,
+    DeadlineCache, FastHashMap, FastHashSet, HashKeyBuildHasher, OutPointKey, OutPointMap,
     OutPointSet, fast_hash_map, fast_hash_set, out_point_map, out_point_set,
 };
 
-use ckb_types::prelude::Entity;
 use ckb_types::{
-    bytes::Bytes,
     packed::{Byte32, OutPoint, ProposalShortId},
+    prelude::Entity,
 };
 use tokio::{runtime::Handle, task::block_in_place};
 
@@ -45,52 +44,6 @@ pub(crate) fn compact_packed<T: FixedSizePackedEntity>(value: &T) -> T {
     T::new_unchecked(ckb_types::bytes::Bytes::copy_from_slice(value.as_slice()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FixedPackedSequenceError {
-    Arithmetic,
-    Allocation,
-}
-
-/// Copy a finite fixed-size packed sequence into one shared exact backing
-/// buffer. Copying every entity independently would turn one bounded query
-/// into `O(n)` allocator calls; retaining caller entities could keep `n`
-/// unrelated envelopes alive. This is the sole fallible sequence residency
-/// mechanism for both full transaction hashes and proposal IDs.
-pub(crate) fn try_compact_fixed_packed<T: FixedSizePackedEntity>(
-    values: impl ExactSizeIterator<Item = T>,
-) -> Result<Vec<T>, FixedPackedSequenceError> {
-    let count = values.len();
-    let item_bytes = T::TOTAL_SIZE;
-    let total_bytes = count
-        .checked_mul(item_bytes)
-        .ok_or(FixedPackedSequenceError::Arithmetic)?;
-
-    let mut backing = Vec::new();
-    backing
-        .try_reserve_exact(total_bytes)
-        .map_err(|_| FixedPackedSequenceError::Allocation)?;
-    for value in values {
-        if value.as_slice().len() != item_bytes {
-            return Err(FixedPackedSequenceError::Arithmetic);
-        }
-        backing.extend_from_slice(value.as_slice());
-    }
-    if backing.len() != total_bytes {
-        return Err(FixedPackedSequenceError::Arithmetic);
-    }
-
-    let mut backing = Bytes::from(backing);
-    let mut compact = Vec::new();
-    compact
-        .try_reserve_exact(count)
-        .map_err(|_| FixedPackedSequenceError::Allocation)?;
-    // The checked total and fixed entity size prove every split is in bounds.
-    for _ in 0..count {
-        compact.push(T::new_unchecked(backing.split_to(item_bytes)));
-    }
-    Ok(compact)
-}
-
 /// Exact cross-product term for comparing two `u64` fee/weight ratios.
 #[inline]
 #[allow(
@@ -113,12 +66,6 @@ pub(crate) fn block_offload<T>(f: impl FnOnce() -> T) -> T {
     thread_local! {
         static IN_OFFLOAD: Cell<bool> = const { Cell::new(false) };
     }
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            IN_OFFLOAD.with(|flag| flag.set(false));
-        }
-    }
     if IN_OFFLOAD.with(Cell::get) {
         return f();
     }
@@ -126,7 +73,7 @@ pub(crate) fn block_offload<T>(f: impl FnOnce() -> T) -> T {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             block_in_place(|| {
                 IN_OFFLOAD.with(|flag| flag.set(true));
-                let _guard = Guard;
+                let _guard = OnDrop::new(|| IN_OFFLOAD.with(|flag| flag.set(false)));
                 f()
             })
         }
@@ -134,12 +81,25 @@ pub(crate) fn block_offload<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Hand off synchronous work in every poll, including preparation after a wait.
-/// Pending futures retain no runtime worker; their owned children must hand off
-/// their own blocking work.
-pub(crate) async fn block_offload_future<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::pin!(future);
-    std::future::poll_fn(|context| block_offload(|| future.as_mut().poll(context))).await
+/// Lightweight RAII drop guard that runs a cleanup closure unless disarmed.
+pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnDrop<F> {
+    pub(crate) fn new(cleanup: F) -> Self {
+        Self(Some(cleanup))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
 }
 
 #[cfg(test)]

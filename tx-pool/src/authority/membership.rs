@@ -21,7 +21,7 @@ use super::{
     notice::{Batch, Class, Effect},
     residency::AcceptedResolution,
     state::{AuthorityState, EditBatch, OwnerEdit},
-    store::{CommitMode, Store},
+    store::{PublishMode, Store},
 };
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
@@ -91,8 +91,8 @@ fn build_history_entry(
     )?))
 }
 
-/// Membership admission policy. Publication strategy is controlled separately
-/// by [`CommitMode`].
+/// Membership admission policy. Post-lock publication strategy is controlled
+/// separately by [`PublishMode`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     /// Admit or reject a live submission, retaining replacement history and
@@ -165,39 +165,47 @@ impl<'a> PreparedAdmissionInput<'a> {
         })
     }
 
-    /// Commit (or preview) this prepared candidate using [`CommitMode::Standard`].
+    /// Run a read-only membership preview without taking `state.write()` or
+    /// selecting any publication strategy.
+    pub(super) fn preview(
+        &self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+    ) -> Result<Option<Reject>, Error> {
+        store.preview_with(|state, limits, now| {
+            #[cfg(test)]
+            store.run_preview_observer(self.candidate.transaction.hash_ref());
+            match plan_admission_transition(state, limits, before, self)? {
+                PlannedAdmission::Rejected(reject) => Ok(Some(reject)),
+                PlannedAdmission::Accepted(edits, _) => {
+                    state.preflight_edits(edits.as_slice(), limits, now, &[])?;
+                    Ok(None)
+                }
+            }
+        })
+    }
+
+    /// Commit this prepared candidate using [`PublishMode::Standard`].
     pub(super) fn commit(
         &self,
         store: &Store,
         before: Option<Arc<Entry>>,
     ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-        self.commit_with_mode(store, before, CommitMode::Standard)
+        self.commit_with_publish(store, before, PublishMode::Standard)
     }
 
-    /// Commit (or preview) this prepared candidate with an explicit [`CommitMode`].
-    pub(super) fn commit_with_mode(
+    /// Commit this prepared candidate with an explicit [`PublishMode`].
+    pub(super) fn commit_with_publish(
         &self,
         store: &Store,
         before: Option<Arc<Entry>>,
-        mode: CommitMode,
+        publish: PublishMode,
     ) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-        let candidate_hash_b32 = self.candidate.hash();
         if self.admission == Admission::Preview {
-            let reject = store.preview_with(|state, limits, now| {
-                #[cfg(test)]
-                store.run_preview_observer(&candidate_hash_b32);
-                match plan_admission_transition(state, limits, before, self)? {
-                    PlannedAdmission::Rejected(reject) => Ok(Some(reject)),
-                    PlannedAdmission::Accepted(edits, _) => {
-                        state.preflight_edits(edits.as_slice(), limits, now, &[])?;
-                        Ok(None)
-                    }
-                }
-            })?;
-            return Ok((None, reject));
+            return Ok((None, self.preview(store, before)?));
         }
-
-        let (reject, batch) = store.commit_with_mode(mode, |tx| {
+        let candidate_hash_b32 = self.candidate.hash();
+        let (reject, batch) = store.commit_with_publish(publish, |tx| {
             let retire = before
                 .as_ref()
                 .filter(|entry| Arc::ptr_eq(entry, self.candidate))
@@ -238,7 +246,7 @@ struct PreparedAdmission {
     candidate_ancestors: FastHashSet<[u8; 32]>,
     conflicts: RbfConflicts,
     removed: FastHashSet<[u8; 32]>,
-    late_entries: FastHashMap<[u8; 32], Arc<Entry>>,
+    late_entries: FastHashMap<[u8; 32], OwnerEdit>,
     late_descendants: FastHashSet<[u8; 32]>,
 }
 
@@ -311,7 +319,7 @@ fn link_late_readers(
     late: &LateReaders,
     removed: &FastHashSet<[u8; 32]>,
     max_ancestors: usize,
-) -> Result<FastHashMap<[u8; 32], Arc<Entry>>, Error> {
+) -> Result<FastHashMap<[u8; 32], OwnerEdit>, Error> {
     let mut late_entries = fast_hash_map(late.direct.len());
     if late.direct.is_empty() {
         return Ok(late_entries);
@@ -319,19 +327,21 @@ fn link_late_readers(
     let candidate_hash = admitted.hash_bytes();
     for hash in &late.direct {
         let old = state.owner(hash).ok_or(Error::Stale)?;
-        let mut updated = accepted(old)?.clone();
-        updated.parents.insert(candidate_hash);
-        late_entries.insert(*hash, old.try_with_phase(Phase::Accepted(updated))?);
+        let mut parents = accepted(old)?.parents.clone();
+        parents.insert(candidate_hash);
+        late_entries.insert(
+            *hash,
+            OwnerEdit::update_accepted_parents(Arc::clone(old), parents)?,
+        );
     }
     let projected = |current: &[u8; 32]| {
         if *current == candidate_hash {
             return accepted(admitted);
         }
-        let owner = late_entries
-            .get(current)
-            .or_else(|| state.owner(current))
-            .ok_or(Error::Stale)?;
-        accepted(owner)
+        if let Some(edit) = late_entries.get(current) {
+            return edit.after_accepted().ok_or(Error::Stale);
+        }
+        state.accepted_owner(current).ok_or(Error::Stale)
     };
     // Every non-leaf in `late.descendants` has its ancestor closure strictly
     // contained in at least one leaf's closure, so validating only leaves is
@@ -354,9 +364,8 @@ fn link_late_readers(
 
 fn compute_capacity_delta(
     state: &AuthorityState,
-    candidate_hash: [u8; 32],
     admitted: &Entry,
-    late_entries: &FastHashMap<[u8; 32], Arc<Entry>>,
+    late_entries: &FastHashMap<[u8; 32], OwnerEdit>,
     removed: &FastHashSet<[u8; 32]>,
 ) -> Result<(Amount, Amount), Error> {
     let mut released = Amount::default();
@@ -365,19 +374,14 @@ fn compute_capacity_delta(
             .checked_add(state.owner(hash).ok_or(Error::Stale)?.charge())
             .ok_or_else(overflow)?;
     }
-    if !removed.contains(&candidate_hash)
-        && let Some(prev) = state
-            .owner(&candidate_hash)
-            .filter(|e| e.accepted().is_some())
-    {
-        released = released.checked_add(prev.charge()).ok_or_else(overflow)?;
-    }
     let mut added = admitted.charge();
-    for (hash, updated) in late_entries {
+    for edit in late_entries.values() {
         released = released
-            .checked_add(state.owner(hash).ok_or(Error::Stale)?.charge())
+            .checked_add(edit.before().ok_or(Error::Stale)?.charge())
             .ok_or_else(overflow)?;
-        added = added.checked_add(updated.charge()).ok_or_else(overflow)?;
+        added = added
+            .checked_add(edit.after().ok_or(Error::Stale)?.charge())
+            .ok_or_else(overflow)?;
     }
     Ok((released, added))
 }
@@ -392,7 +396,6 @@ fn evaluate_admission(
     if input.admission.enforces_min_fee_rate() {
         enforce_post_verify_min_fee_rate(input.verified, input.config)?;
     }
-    let candidate_hash = input.candidate.hash_bytes();
     let conflicts = rbf(state, input.candidate, input.verified, input.config)?;
     let mut removed = conflicts.victims.clone();
     let parents = resolve_pool_parents(state, input.verified, &removed)?;
@@ -447,8 +450,7 @@ fn evaluate_admission(
         &removed,
         input.config.max_ancestors_count,
     )?;
-    let (released, added) =
-        compute_capacity_delta(state, candidate_hash, &admitted, &late_entries, &removed)?;
+    let (released, added) = compute_capacity_delta(state, &admitted, &late_entries, &removed)?;
     let excess =
         updated_usage(state.usage.accepted, released, added)?.positive_difference(limits.accepted);
     let mut first_pending = None;
@@ -588,7 +590,7 @@ fn retain_replacement_history(
                 items: victims.len(),
                 ..Amount::default()
             },
-            candidate.before.as_deref(),
+            candidate.before(),
             limits,
         )
     {
@@ -597,7 +599,7 @@ fn retain_replacement_history(
     let mut added = Amount::default();
     let mut records = Vec::with_capacity(victims.len());
     for edit in victims.iter() {
-        let old = edit.before.as_deref().ok_or(Error::Stale)?;
+        let old = edit.before().ok_or(Error::Stale)?;
         let record = build_history_entry(old, &prepared.conflicts.inputs, &prepared.removed)?;
         if let Some(entry) = &record {
             let Some(next) = added.checked_add(entry.charge()) else {
@@ -627,10 +629,7 @@ fn retain_replacement_history(
         .filter(|(_, hash)| *hash != candidate.hash)
         .take(remaining);
     let mut retire = Vec::new();
-    while !state
-        .usage
-        .history_fits(added, candidate.before.as_deref(), limits)
-    {
+    while !state.usage.history_fits(added, candidate.before(), limits) {
         let Some(&(_, hash)) = oldest.next() else {
             return Ok(());
         };
@@ -639,7 +638,9 @@ fn retain_replacement_history(
         retire.push(OwnerEdit::remove(hash, Arc::clone(old)));
     }
     for (edit, record) in victims.iter_mut().zip(records) {
-        edit.after = record;
+        if let Some(record) = record {
+            edit.retain_as_history(record)?;
+        }
     }
     victims.extend(retire);
     Ok(())
@@ -692,10 +693,9 @@ fn plan_multi_edit_admission(
             .iter()
             .all(|anc| !prepared.removed.contains(anc)))
     .then_some((candidate_edit.hash, prepared.candidate_ancestors));
-    for (hash, after) in prepared.late_entries {
+    for (hash, edit) in prepared.late_entries {
         if !prepared.removed.contains(&hash) {
-            let old = state.owner(&hash).cloned().ok_or(Error::Stale)?;
-            edits.push(OwnerEdit::new(hash, Some(old), Some(after)));
+            edits.push(edit);
         }
     }
     effects.extend(candidate_effect);
@@ -722,6 +722,11 @@ fn plan_admission_transition(
     };
     if !matches_before {
         return Err(Error::Stale);
+    }
+    if before.as_deref().and_then(Entry::accepted).is_some() {
+        return Ok(PlannedAdmission::Rejected(Reject::Duplicated(
+            input.candidate.hash(),
+        )));
     }
     let compact_hash = input.compact_hash.clone();
     let config = input.config;
@@ -769,7 +774,7 @@ fn plan_admission_transition(
         Arc::clone(&prepared.admitted),
         ancestors_agg,
         admitted_status,
-    );
+    )?;
 
     if prepared.removed.is_empty() && prepared.late_entries.is_empty() {
         return Ok(PlannedAdmission::Accepted(
@@ -789,23 +794,6 @@ fn plan_admission_transition(
     )
 }
 
-/// Admit a verified candidate or preview the decision in one shot.
-///
-/// Compacts resolved dependencies and precomputes the accepted base charge and
-/// compact relay hash off-lock. Callers inside retry loops construct
-/// [`PreparedAdmissionInput`] once and call [`PreparedAdmissionInput::commit`].
-#[cfg(test)]
-pub(super) fn commit_admission(
-    store: &Store,
-    candidate: &Arc<Entry>,
-    before: Option<Arc<Entry>>,
-    verified: &Verified,
-    config: &TxPoolConfig,
-    admission: Admission,
-) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-    PreparedAdmissionInput::new(candidate, verified, config, admission)?.commit(store, before)
-}
-
 /// Remove a live owner (and its accepted descendants, leaf-first) atomically.
 pub(super) fn commit_removal(
     store: &Store,
@@ -815,11 +803,7 @@ pub(super) fn commit_removal(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let root_hash = root.hash_bytes();
     let (_, batch) = store.commit_with(|tx| {
-        if !tx
-            .state
-            .owner(&root_hash)
-            .is_some_and(|current| Arc::ptr_eq(current, root))
-        {
+        if !tx.state.is_owner(root) {
             return Err(Error::Stale);
         }
         if root.accepted().is_none() || !tx.state.children.contains_key(&root_hash) {

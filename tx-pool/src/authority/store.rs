@@ -8,7 +8,7 @@
 mod commit;
 
 pub(super) use super::residency::materialize_pool_cell;
-pub(super) use commit::{Commit, CommitMode};
+pub(super) use commit::{Commit, PublishMode};
 
 use super::{
     budget::{ActiveBudget, Limits},
@@ -105,24 +105,6 @@ pub(super) struct WakePageSnapshot {
 }
 
 #[cfg(test)]
-impl WakePageSnapshot {
-    pub(super) fn key(&self) -> OutPointKey {
-        self.key
-    }
-
-    pub(super) fn pass(&self) -> u64 {
-        self.pass
-    }
-
-    pub(super) fn hashes(&self) -> Vec<[u8; 32]> {
-        self.entries
-            .iter()
-            .map(|entry| entry.hash_bytes())
-            .collect()
-    }
-}
-
-#[cfg(test)]
 type BeforeCommitHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(any(test, feature = "internal"))]
@@ -206,11 +188,6 @@ pub(super) struct Store {
 }
 
 impl Store {
-    #[cfg(test)]
-    pub(super) fn new(snapshot: Arc<Snapshot>, config: &TxPoolConfig) -> Result<Arc<Self>, Error> {
-        Self::with_runtime_workers(snapshot, config, None)
-    }
-
     pub(super) fn with_runtime_workers(
         snapshot: Arc<Snapshot>,
         config: &TxPoolConfig,
@@ -261,11 +238,19 @@ impl Store {
         self.state.try_read()
     }
 
+    pub(super) fn check_open(&self, allow_stopped: bool) -> Result<(), Error> {
+        if self.is_faulted() {
+            Err(Error::Fault("closed generation"))
+        } else if !allow_stopped && self.is_stopped() {
+            Err(Error::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn open_state_read(&self) -> Result<RwLockReadGuard<'_, AuthorityState>, Error> {
         let state = self.state.read();
-        if self.is_faulted() {
-            return Err(Error::Fault("closed generation"));
-        }
+        self.check_open(true)?;
         Ok(state)
     }
 
@@ -276,40 +261,8 @@ impl Store {
         deadline: tokio::time::Instant,
     ) -> Result<RwLockReadGuard<'_, AuthorityState>, Error> {
         read_rwlock_until(&self.state, deadline, "template refresh timeout", || {
-            if self.is_faulted() {
-                Err(Error::Fault("closed generation"))
-            } else if self.is_stopped() {
-                Err(Error::Closed)
-            } else {
-                Ok(())
-            }
+            self.check_open(false)
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn state_write(
-        &self,
-    ) -> ckb_util::parking_lot::RwLockWriteGuard<'_, AuthorityState> {
-        self.state.write()
-    }
-
-    #[cfg(test)]
-    pub(super) fn record_budget_cooldown(&self, tx_hash: [u8; 32], witness_hash: [u8; 32]) {
-        if let Some(deadline) = Instant::now().checked_add(BUDGET_COOLDOWN_TTL) {
-            self.budget_cooldown
-                .record((tx_hash, witness_hash), deadline);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_budget_cooled_down(
-        &self,
-        tx_hash: [u8; 32],
-        witness_hash: [u8; 32],
-        now: Instant,
-    ) -> bool {
-        self.budget_cooldown
-            .is_active(&(tx_hash, witness_hash), now)
     }
 
     pub(super) fn is_tx_budget_cooled_down(&self, tx: &TransactionView, now: Instant) -> bool {
@@ -356,7 +309,6 @@ impl Store {
         self.template_updated.notify_waiters();
         self.work.notify_waiters();
         self.outbox.failed.notify_waiters();
-        self.outbox.changed.notify_waiters();
         self.outbox.room.notify_waiters();
         self.outbox.notify_publisher();
         self.budget.active_changed.notify_waiters();
@@ -378,21 +330,8 @@ impl Store {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
-    pub(super) fn point(&self, hash: &Byte32) -> (Arc<Snapshot>, Option<Arc<Entry>>) {
-        let state = self.state.read();
-        (
-            Arc::clone(&state.snapshot),
-            state.owners.get(&hash_key(hash)).cloned(),
-        )
-    }
-
     pub(super) fn is_current(&self, entry: &Arc<Entry>) -> bool {
-        self.state
-            .read()
-            .owners
-            .get(&entry.hash_bytes())
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        self.state.read().is_owner(entry)
     }
 
     pub(super) fn get(
@@ -495,35 +434,19 @@ impl Store {
         }
     }
 
-    /// Validate a `TemplateSource` under one short read guard and run `publish`.
-    /// O(1) when `accepted_detach_revision` is unchanged since template capture.
-    pub(super) fn read_template<R>(
+    /// Validate a `TemplateSource` under one short read guard (optionally
+    /// bounded by `deadline`) and run `publish`. O(1) when
+    /// `accepted_detach_revision` is unchanged since template capture.
+    pub(super) fn read_template_at<R>(
         &self,
         source: &TemplateSource,
+        deadline: Option<tokio::time::Instant>,
         publish: impl FnOnce() -> R,
     ) -> Result<R, Error> {
-        let state = self.open_state_read()?;
-        Self::validate_template_source(&state, source)?;
-        Ok(publish())
-    }
-
-    /// Validate a `TemplateSource` bounded by `deadline` so cache validation
-    /// cannot hang past the request deadline when a writer holds `state`.
-    pub(super) fn read_template_until<R>(
-        &self,
-        source: &TemplateSource,
-        deadline: tokio::time::Instant,
-        publish: impl FnOnce() -> R,
-    ) -> Result<R, Error> {
-        let state = self.open_state_read_until(deadline)?;
-        Self::validate_template_source(&state, source)?;
-        Ok(publish())
-    }
-
-    fn validate_template_source(
-        state: &AuthorityState,
-        source: &TemplateSource,
-    ) -> Result<(), Error> {
+        let state = match deadline {
+            Some(deadline) => self.open_state_read_until(deadline)?,
+            None => self.open_state_read()?,
+        };
         if state.view != source.view {
             return Err(Error::Stale);
         }
@@ -538,7 +461,15 @@ impl Store {
                 }
             }
         }
-        Ok(())
+        Ok(publish())
+    }
+
+    pub(super) fn read_template<R>(
+        &self,
+        source: &TemplateSource,
+        publish: impl FnOnce() -> R,
+    ) -> Result<R, Error> {
+        self.read_template_at(source, None, publish)
     }
 
     pub(super) fn capture_all(&self) -> Captured {
@@ -574,77 +505,58 @@ impl Store {
         &self,
         view: u64,
         accepted_revision: u64,
-        generation: u64,
         ranks: RankedPriorities,
     ) {
         self.reorg.wait_if_pending();
         let retired = {
             let mut state = self.state.write();
-            if state.view == view
-                && state.accepted_revision == accepted_revision
-                && state.rank_generation == generation
-            {
-                std::mem::replace(&mut state.unproposed_ranks, ranks)
+            if state.view == view && state.accepted_revision == accepted_revision {
+                state.unproposed_ranks.replace(ranks)
             } else {
                 // Move stale ranks out so deallocation happens strictly off-lock.
-                ranks
+                Some(ranks)
             }
         };
         drop(retired);
     }
 
-    pub(super) fn publish_entry_metrics(&self) {
+    /// Capture both entry-band and residency counters under one short read
+    /// guard and publish them after lock release.
+    pub(super) fn publish_metrics(&self) {
         if ckb_metrics::handle().is_none() {
             return;
         }
-        let (pending, gap, proposed, accepted) = {
+        let (pending, gap, proposed, accepted, pipeline, remote, history) = {
             let state = self.state.read();
             (
                 state.pending_count(),
                 state.gap_count,
                 state.proposed_count,
                 state.usage.accepted.items,
+                state.usage.pipeline,
+                state.usage.remote,
+                state.usage.history,
             )
         };
-        let Some(pending) = pending else {
+        if let Some(pending) = pending {
+            crate::metrics::publish_entry_usage(pending, gap, proposed);
+        } else {
             ckb_logger::error!(
                 "Inconsistent tx-pool entry metrics: accepted={}, gap={}, proposed={}",
                 accepted,
                 gap,
                 proposed,
             );
-            return;
-        };
-        crate::metrics::EntryUsage {
-            pending,
-            gap,
-            proposed,
         }
-        .publish();
-    }
-
-    pub(super) fn publish_budget_metrics(&self) {
-        if ckb_metrics::handle().is_none() {
-            return;
-        }
-        let (pipeline, remote, history) = {
-            let state = self.state.read();
-            (
-                state.usage.pipeline,
-                state.usage.remote,
-                state.usage.history,
-            )
-        };
-        crate::metrics::PipelineResidencyUsage {
-            total_entries: pipeline.items,
-            total_bytes: pipeline.bytes,
-            remote_entries: remote.items,
-            remote_bytes: remote.bytes,
-            conflict_entries: history.items,
-            conflict_bytes: history.bytes,
-            active_work: self.budget.active_total(),
-        }
-        .publish();
+        crate::metrics::publish_pipeline_residency(
+            pipeline.items,
+            pipeline.bytes,
+            remote.items,
+            remote.bytes,
+            history.items,
+            history.bytes,
+            self.budget.active_total(),
+        );
     }
 
     pub(super) fn has_queued_work(&self) -> bool {
@@ -672,11 +584,7 @@ impl Store {
         };
         let view = {
             let state = self.state.read();
-            state
-                .owners
-                .get(&entry.hash_bytes())
-                .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                .then_some(state.view)
+            state.is_owner(&entry).then_some(state.view)
         };
         Ok(view.map(|view| Job::new(Arc::clone(self), entry, view, permit)))
     }
@@ -751,34 +659,13 @@ impl Store {
         thread_local! {
             static IN_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                IN_BEFORE_COMMIT.with(|flag| flag.set(false));
-            }
-        }
         if IN_BEFORE_COMMIT.with(|flag| flag.replace(true)) {
             return;
         }
-        let _reset = Reset;
+        let _reset = crate::util::OnDrop::new(|| IN_BEFORE_COMMIT.with(|flag| flag.set(false)));
         let hook = self.before_commit.lock().clone();
         if let Some(hook) = hook {
             hook();
-        }
-    }
-
-    #[cfg(any(test, feature = "internal"))]
-    pub(super) fn verify_observer_task(&self, hash: &Byte32) -> Option<Box<dyn FnOnce() + Send>> {
-        let hook = self.verify_observer.lock().clone()?;
-        let hash = hash.clone();
-        Some(Box::new(move || hook(&hash)))
-    }
-
-    #[cfg(any(test, feature = "internal"))]
-    pub(super) fn run_verify_observer(&self, hash: &Byte32) {
-        let hook = self.verify_observer.lock().clone();
-        if let Some(hook) = hook {
-            hook(hash);
         }
     }
 
@@ -788,32 +675,5 @@ impl Store {
         if let Some(hook) = hook {
             hook(hash);
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn owner_usage(&self) -> super::budget::OwnerUsage {
-        self.state.read().usage.to_owner_usage()
-    }
-
-    #[cfg(test)]
-    pub(super) fn accepted_usage(&self) -> super::budget::Amount {
-        self.state.read().usage.accepted
-    }
-
-    #[cfg(test)]
-    pub(super) fn peer_banned(&self, peer: PeerIndex) -> bool {
-        self.state.read().is_peer_banned(peer, Instant::now())
-    }
-
-    #[cfg(test)]
-    pub(super) fn spender(
-        &self,
-        point: &OutPoint,
-        premises: &mut Premises,
-    ) -> Result<Option<Byte32>, Error> {
-        let key = OutPointKey::from_out_point(point);
-        let spender = self.state.read().spenders.get(&key).copied();
-        premises.observe_spender_key(key, spender)?;
-        Ok(spender.map(Byte32::new))
     }
 }

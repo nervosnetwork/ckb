@@ -1,35 +1,87 @@
 use super::*;
 use crate::authority::{
-    model::{Phase, RemoteOrigin, Source},
+    model::{OutPointKey, Phase, RemoteOrigin, Source},
+    service::ComputePermit,
     tests::common::*,
 };
-use crate::verification::verify_rtx;
+use crate::verification::tests::{test_compute_pool, verify_rtx};
+
+fn resolve(store: &Store, entry: &Entry, config: &TxPoolConfig) -> Result<Resolution, Error> {
+    super::resolve(store, entry, config, None).map(|(_, resolution)| resolution)
+}
+
+pub(in crate::authority) async fn verify(
+    store: &Store,
+    entry: &Entry,
+    resolved: Arc<Resolved>,
+    config: &TxPoolConfig,
+    cache: &RwLock<TxVerificationCache>,
+    commands: &mut watch::Receiver<ChunkCommand>,
+    _compute: &ComputePermit,
+) -> Result<Verified, Error> {
+    verify_with_compute(
+        store,
+        entry,
+        resolved,
+        config,
+        VerifyRuntime::new(cache, commands, test_compute_pool()),
+    )
+    .await
+}
+use ckb_chain_spec::consensus::ConsensusBuilder;
+use ckb_test_chain_utils::MockStore;
 use ckb_types::{
+    U256,
     bytes::Bytes,
-    core::{Capacity, DepType, cell::ResolvedTransaction, error::OutPointError},
-    packed::{CellDep, CellOutput, OutPoint, OutPointVec},
+    core::{
+        Capacity, DepType, EpochNumberWithFraction, FeeRate, ScriptHashType, TransactionBuilder,
+        cell::{CellMetaBuilder, ResolvedTransaction},
+        error::{OutPointError, TransactionError},
+    },
+    packed::{CellDep, CellInput, CellOutput, OutPoint, OutPointVec, Script},
     prelude::*,
 };
 use ckb_verification::cache::{ScriptVerificationRules, TxVerificationCacheKey, init_cache};
+use std::time::Duration;
 
 fn fixture() -> (Arc<Store>, Arc<Entry>, Arc<Snapshot>) {
     let snapshot = chain_snapshot();
     let store = Store::new(Arc::clone(&snapshot), &config()).unwrap();
     let parent = funded_parent(1000, 20_000_000_000);
-    accept(&store, parent.clone(), 1, 1, Status::Pending);
+    store.accept_pending(parent.clone());
     let candidate = entry(
         &store,
-        funded_tx(OutPoint::new(parent.hash(), 0), 19_999_999_000),
+        funded_tx(out(&parent.hash()), 19_999_999_000),
         Source::Local,
     );
     (store, candidate, snapshot)
 }
 
-fn resolved(store: &Store, candidate: &Entry, config: &TxPoolConfig) -> Arc<Resolved> {
-    match resolve(store, candidate, config).unwrap() {
-        Resolution::Ready(resolved) => resolved,
+fn resolved(store: &Store, candidate: &Entry, cfg: &TxPoolConfig) -> Arc<Resolved> {
+    match resolve(store, candidate, cfg).unwrap() {
+        Resolution::Ready(r) => r,
         _ => panic!("canonical fixture did not resolve"),
     }
+}
+
+async fn run_verify(
+    store: &Store,
+    candidate: &Entry,
+    backing: Arc<Resolved>,
+    cfg: &TxPoolConfig,
+    cache: &RwLock<TxVerificationCache>,
+) -> Result<Verified, Error> {
+    let (_tx, mut commands) = watch::channel(ChunkCommand::Resume);
+    verify(
+        store,
+        candidate,
+        backing,
+        cfg,
+        cache,
+        &mut commands,
+        &ComputePermit::for_test(),
+    )
+    .await
 }
 
 fn key(candidate: &Entry, snapshot: &Snapshot) -> TxVerificationCacheKey {
@@ -42,39 +94,103 @@ fn key(candidate: &Entry, snapshot: &Snapshot) -> TxVerificationCacheKey {
     )
 }
 
-#[test]
-fn only_network_sources_select_a_time_budget() {
-    let config = config();
-    let cap = std::time::Duration::from_millis(u64::from(config.max_tx_verify_time_ms));
-    assert_eq!(Source::Local.verification_time_limit(&config), None);
-    assert_eq!(Source::Recovery.verification_time_limit(&config), None);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn time_budget_policy_applies_only_to_network_sources_and_never_caches_refusals() {
+    let (store, candidate, snapshot) = fixture();
+    let mut cfg = config();
+    let cap = Duration::from_millis(u64::from(cfg.max_tx_verify_time_ms));
+    let peer = ckb_network::PeerIndex::from(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let origin = RemoteOrigin { peer, deadline };
+
+    // 1. Source selection rules.
+    assert_eq!(Source::Local.verification_time_limit(&cfg), None);
+    assert_eq!(Source::Recovery.verification_time_limit(&cfg), None);
     assert_eq!(
-        Source::Proposal { remote: None }.verification_time_limit(&config),
+        Source::Proposal { remote: None }.verification_time_limit(&cfg),
         Some(cap)
     );
-    let remote = |cycles| Source::Remote {
-        origin: RemoteOrigin {
-            peer: ckb_network::PeerIndex::from(1),
-            deadline: std::time::Instant::now(),
+    assert_eq!(
+        Source::Remote {
+            origin,
+            cycles: None
+        }
+        .verification_time_limit(&cfg),
+        Some(cap)
+    );
+    let bounded = Source::Remote {
+        origin,
+        cycles: Some(1),
+    }
+    .verification_time_limit(&cfg)
+    .unwrap();
+    assert!(!bounded.is_zero() && bounded <= cap);
+
+    // 2. Local & Recovery ignore zero network time limit.
+    let backing = resolved(&store, &candidate, &cfg);
+    cfg.max_tx_verify_time_ms = 0;
+    for source in [Source::Local, Source::Recovery] {
+        let cache = RwLock::new(init_cache());
+        let v = run_verify(
+            &store,
+            &candidate.with_source(source),
+            Arc::clone(&backing),
+            &cfg,
+            &cache,
+        )
+        .await
+        .unwrap();
+        assert!(v.cycles() > 0);
+    }
+
+    // 3. Network sources refuse at zero budget, leave cache empty, and succeed once restored.
+    let cache = RwLock::new(init_cache());
+    let remote_cand = candidate.with_source(Source::Remote {
+        origin,
+        cycles: None,
+    });
+    for source in [
+        remote_cand.source,
+        Source::Remote {
+            origin,
+            cycles: Some(1),
         },
-        cycles,
-    };
-    assert_eq!(remote(None).verification_time_limit(&config), Some(cap));
-    let limit = remote(Some(1)).verification_time_limit(&config).unwrap();
-    assert!(!limit.is_zero());
-    assert!(limit <= cap);
+        Source::Proposal { remote: None },
+        Source::Proposal {
+            remote: Some(origin),
+        },
+    ] {
+        let res = run_verify(
+            &store,
+            &candidate.with_source(source),
+            Arc::clone(&backing),
+            &cfg,
+            &cache,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(Error::Rejected(Reject::ExcessiveVerifyTime))),
+            "{source:?}"
+        );
+        assert!(
+            cache
+                .read()
+                .await
+                .lookup(&key(&candidate, &snapshot))
+                .is_none()
+        );
+    }
+    cfg.max_tx_verify_time_ms = 8_000;
+    assert!(
+        run_verify(&store, &remote_cand, backing, &cfg, &cache)
+            .await
+            .is_ok()
+    );
+    assert!(!store.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dao_lock_size_is_checked_before_local_and_network_script_execution() {
-    use ckb_types::{
-        core::{
-            ScriptHashType, TransactionBuilder, cell::CellMetaBuilder, error::TransactionError,
-        },
-        packed::{CellInput, Script},
-    };
-    use std::time::Duration;
-
     let snapshot = chain_snapshot();
     let dao = Script::new_builder()
         .code_hash(snapshot.consensus().dao_type_hash())
@@ -95,7 +211,7 @@ async fn dao_lock_size_is_checked_before_local_and_network_script_execution() {
         .build();
     let rtx = Arc::new(ResolvedTransaction {
         transaction: TransactionBuilder::default()
-            .input(CellInput::new(OutPoint::new(tx(9600).hash(), 0), 0))
+            .input(CellInput::new(out(&tx(9600).hash()), 0))
             .output(withdrawing)
             .output_data(Bytes::from_static(&[1; 8]).pack())
             .build(),
@@ -107,10 +223,8 @@ async fn dao_lock_size_is_checked_before_local_and_network_script_execution() {
     });
     let env = Arc::new(environment(Status::Pending, &snapshot));
     for cpu_time in [None, Some(Duration::from_secs(1))] {
-        let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
-        // No script deps and no VM cycles are available. Reaching script
-        // verification would produce a different error before the DAO check.
-        let reject = verify_rtx(
+        let (_tx, mut commands) = watch::channel(ChunkCommand::Resume);
+        let Reject::Verification(err) = verify_rtx(
             Arc::clone(&snapshot),
             Arc::clone(&rtx),
             Arc::clone(&env),
@@ -120,61 +234,52 @@ async fn dao_lock_size_is_checked_before_local_and_network_script_execution() {
             cpu_time,
         )
         .await
-        .unwrap_err();
-        let Reject::Verification(error) = reject else {
-            panic!("expected the DAO verification error, got {reject:?}");
+        .unwrap_err() else {
+            panic!("expected DAO verification error");
         };
-        ckb_error::assert_error_eq!(error, TransactionError::DaoLockSizeMismatch { index: 0 });
+        ckb_error::assert_error_eq!(err, TransactionError::DaoLockSizeMismatch { index: 0 });
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_timestamp_starts_after_waiting_for_cached_scripts() {
     let (store, candidate, _) = fixture();
-    let config = config();
-    let resolved = resolved(&store, &candidate, &config);
+    let cfg = config();
+    let backing = resolved(&store, &candidate, &cfg);
     let cache = RwLock::new(init_cache());
     let held = cache.write().await;
-    let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
+    let (_tx, mut commands) = watch::channel(ChunkCommand::Resume);
     let permit = ComputePermit::for_test();
     let clock = ckb_systemtime::faketime();
     clock.set_faketime(1_000);
-    let verification = verify(
+    let fut = verify(
         &store,
         &candidate,
-        resolved,
-        &config,
+        backing,
+        &cfg,
         &cache,
         &mut commands,
         &permit,
     );
-    tokio::pin!(verification);
-    assert!(futures_util::poll!(verification.as_mut()).is_pending());
-
+    tokio::pin!(fut);
+    assert!(futures_util::poll!(fut.as_mut()).is_pending());
     clock.set_faketime(2_000);
     drop(held);
-    assert_eq!(verification.await.unwrap().timestamp(), 2_000);
+    assert_eq!(fut.await.unwrap().timestamp(), 2_000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn canonical_vm_success_produces_witness_bound_cache_proof_and_current_fee() {
+async fn canonical_vm_proof_witness_binding_cycle_check_and_producer_reentry() {
     let (store, candidate, snapshot) = fixture();
-    let config = config();
-    let resolved = resolved(&store, &candidate, &config);
-    assert_eq!(resolved.fee, Capacity::shannons(1000));
+    let cfg = config();
+    let backing = resolved(&store, &candidate, &cfg);
+    assert_eq!(backing.fee, Capacity::shannons(1000));
     let cache = RwLock::new(init_cache());
-    let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
-    let first = verify(
-        &store,
-        &candidate,
-        Arc::clone(&resolved),
-        &config,
-        &cache,
-        &mut commands,
-        &ComputePermit::for_test(),
-    )
-    .await
-    .unwrap();
+
+    // 1. Witness-bound cache proof + cache hit.
+    let first = run_verify(&store, &candidate, Arc::clone(&backing), &cfg, &cache)
+        .await
+        .unwrap();
     assert!(first.cycles() > 0);
     assert_eq!(
         cache
@@ -185,19 +290,13 @@ async fn canonical_vm_success_produces_witness_bound_cache_proof_and_current_fee
             .cycles(),
         first.cycles()
     );
-    let second = verify(
-        &store,
-        &candidate,
-        resolved,
-        &config,
-        &cache,
-        &mut commands,
-        &ComputePermit::for_test(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(second.cycles(), first.cycles());
-    assert_eq!(second.scripts().proof(), first.scripts().proof());
+    let second = run_verify(&store, &candidate, Arc::clone(&backing), &cfg, &cache)
+        .await
+        .unwrap();
+    assert_eq!(
+        (second.cycles(), second.scripts().proof()),
+        (first.cycles(), first.scripts().proof())
+    );
     let changed = candidate
         .transaction
         .as_ref()
@@ -207,182 +306,43 @@ async fn canonical_vm_success_produces_witness_bound_cache_proof_and_current_fee
         .build();
     assert_eq!(changed.hash(), candidate.hash());
     assert_ne!(changed.witness_hash(), candidate.transaction.witness_hash());
-    let changed = entry(&store, changed, Source::Local);
     assert!(
         cache
             .read()
             .await
-            .lookup(&key(&changed, &snapshot))
+            .lookup(&key(&entry(&store, changed, Source::Local), &snapshot))
             .is_none()
     );
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_and_recovery_verification_ignore_network_time_limit() {
-    let (store, candidate, _) = fixture();
-    // A zero limit distinguishes policy without depending on VM speed. It is
-    // passed directly to verification, not through service configuration.
-    let config = TxPoolConfig {
-        max_tx_verify_time_ms: 0,
-        ..config()
-    };
-    let resolved = resolved(&store, &candidate, &config);
-    for source in [Source::Local, Source::Recovery] {
-        let candidate = candidate.with_source(source);
-        let cache = RwLock::new(init_cache());
-        let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
-        let verified = verify(
-            &store,
-            &candidate,
-            Arc::clone(&resolved),
-            &config,
-            &cache,
-            &mut commands,
-            &ComputePermit::for_test(),
-        )
-        .await
-        .unwrap();
-        assert!(verified.cycles() > 0);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn network_time_budget_refusal_is_not_cached_and_allows_a_later_normal_attempt() {
-    let (store, candidate, snapshot) = fixture();
-    let peer = ckb_network::PeerIndex::from(1);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let candidate = candidate.with_source(Source::Remote {
-        origin: RemoteOrigin { peer, deadline },
-        cycles: None,
-    });
-    let mut config = config();
-    let resolved = resolved(&store, &candidate, &config);
-    let cache = RwLock::new(init_cache());
-    let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
-    // Exercise the verifier's zero-budget boundary directly; this is not a
-    // service configuration and does not depend on how fast the fixture runs.
-    config.max_tx_verify_time_ms = 0;
-    for source in [
-        candidate.source,
-        Source::Remote {
-            origin: RemoteOrigin { peer, deadline },
-            cycles: Some(1),
-        },
-        Source::Proposal { remote: None },
-        Source::Proposal {
-            remote: Some(RemoteOrigin { peer, deadline }),
-        },
-    ] {
-        let attempted = candidate.with_source(source);
-        let result = verify(
-            &store,
-            &attempted,
-            Arc::clone(&resolved),
-            &config,
-            &cache,
-            &mut commands,
-            &ComputePermit::for_test(),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(Error::Rejected(Reject::ExcessiveVerifyTime))),
-            "{source:?}"
-        );
-        assert!(
-            cache
-                .read()
-                .await
-                .lookup(&key(&candidate, &snapshot))
-                .is_none()
-        );
-    }
-    config.max_tx_verify_time_ms = 8_000;
-    assert!(
-        verify(
-            &store,
-            &candidate,
-            resolved,
-            &config,
-            &cache,
-            &mut commands,
-            &ComputePermit::for_test()
-        )
-        .await
-        .is_ok()
-    );
-    assert!(!store.is_faulted());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_cycle_declaration_is_exact_even_when_reusing_local_cache_success() {
-    let (store, candidate, _) = fixture();
-    let config = config();
-    let resolved = resolved(&store, &candidate, &config);
-    let cache = RwLock::new(init_cache());
-    let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
-    let first = verify(
-        &store,
-        &candidate,
-        Arc::clone(&resolved),
-        &config,
-        &cache,
-        &mut commands,
-        &ComputePermit::for_test(),
-    )
-    .await
-    .unwrap();
+    // 2. Remote cycle declaration is exact even on cache hit.
     let wrong = candidate.with_source(Source::Remote {
         origin: RemoteOrigin {
             peer: ckb_network::PeerIndex::from(1),
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            deadline: std::time::Instant::now() + Duration::from_secs(30),
         },
         cycles: Some(first.cycles() + 1),
     });
     assert!(matches!(
-        verify(
-            &store,
-            &wrong,
-            resolved,
-            &config,
-            &cache,
-            &mut commands,
-            &ComputePermit::for_test()
-        )
-        .await,
+        run_verify(&store, &wrong, Arc::clone(&backing), &cfg, &cache).await,
         Err(Error::Rejected(Reject::DeclaredWrongCycles(_, _)))
     ));
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn producer_reentry_invalidates_queued_resolution_before_vm_or_cache_publication() {
-    let (store, candidate, snapshot) = fixture();
-    let config = config();
-    let resolved = resolved(&store, &candidate, &config);
+    // 3. Producer re-entry invalidates queued resolution before VM or cache publication.
     let parent = candidate
         .transaction
         .input_pts_iter()
         .next()
         .unwrap()
         .tx_hash();
-    let before = store.point(&parent).1.unwrap();
+    let before = store.must_owner(&parent);
     replace(&store, Arc::clone(&before), before.phase.clone());
-    let cache = RwLock::new(init_cache());
-    let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
+    let fresh_cache = RwLock::new(init_cache());
     assert!(matches!(
-        verify(
-            &store,
-            &candidate,
-            resolved,
-            &config,
-            &cache,
-            &mut commands,
-            &ComputePermit::for_test()
-        )
-        .await,
+        run_verify(&store, &candidate, backing, &cfg, &fresh_cache).await,
         Err(Error::Stale)
     ));
     assert!(
-        cache
+        fresh_cache
             .read()
             .await
             .lookup(&key(&candidate, &snapshot))
@@ -391,350 +351,310 @@ async fn producer_reentry_invalidates_queued_resolution_before_vm_or_cache_publi
 }
 
 #[test]
-fn resolution_rejects_low_fee_before_executing_scripts() {
+fn resolution_rejects_low_fee_and_shares_one_detached_cell_across_roles() {
     let (store, candidate, _) = fixture();
-    let config = TxPoolConfig {
-        min_fee_rate: ckb_types::core::FeeRate::from_u64(1_000_000),
+    let high_fee = TxPoolConfig {
+        min_fee_rate: FeeRate::from_u64(1_000_000),
         ..config()
     };
     assert!(matches!(
-        resolve(&store, &candidate, &config).unwrap(),
+        resolve(&store, &candidate, &high_fee).unwrap(),
         Resolution::Rejected(Reject::LowFeeRate(_, _, _), _)
     ));
-}
 
-#[test]
-fn missing_frontier_expands_dep_groups_and_keeps_original_group_producer_reads() {
-    let (store, candidate, _) = fixture();
-    let missing = OutPoint::new(ckb_types::packed::Byte32::new([89; 32]), 0);
-    let members = OutPointVec::new_builder().push(missing.clone()).build();
-    let group = ckb_types::core::TransactionBuilder::default()
-        .version(1001u32)
-        .output(CellOutput::default())
-        .output_data(members.as_bytes().pack())
-        .build();
-    let group_hash = accept(&store, group.clone(), 1, 1, Status::Pending);
-    let transaction = candidate
-        .transaction
-        .as_ref()
-        .clone()
-        .as_advanced_builder()
-        .cell_dep(
-            CellDep::new_builder()
-                .out_point(OutPoint::new(group.hash(), 0))
-                .dep_type(DepType::DepGroup)
-                .build(),
-        )
-        .build();
-    let candidate = entry(
-        &store,
-        transaction,
-        super::super::ingress::remote_source(91.into(), 1).unwrap(),
-    );
-    let Resolution::Waiting(keys, premises) = resolve(&store, &candidate, &config()).unwrap()
-    else {
-        panic!("missing expanded member must wait")
-    };
-    assert_eq!(keys, BTreeSet::from([missing]));
-    let before = store.point(&group_hash).1.unwrap();
-    replace(&store, Arc::clone(&before), before.phase.clone());
-    assert!(matches!(
-        store.check_premises(store.snapshot().0, &premises),
-        Err(Error::Stale)
-    ));
-}
-
-#[test]
-fn resolution_shares_one_detached_cell_across_input_and_dependency_roles() {
-    let store = Store::new(chain_snapshot(), &config()).unwrap();
     let parent = funded_parent(1005, 20_000_000_000)
         .as_advanced_builder()
         .set_outputs_data(vec![Bytes::from_static(b"shared cell data").pack()])
         .build();
-    accept(&store, parent.clone(), 1, 1, Status::Pending);
-    let point = OutPoint::new(parent.hash(), 0);
-    let transaction = funded_tx(point.clone(), 19_999_999_000)
+    store.accept_pending(parent.clone());
+    let point = out(&parent.hash());
+    let tx = funded_tx(point.clone(), 19_999_999_000)
         .as_advanced_builder()
         .cell_dep(CellDep::new_builder().out_point(point.clone()).build())
         .build();
-    let candidate = entry(&store, transaction, Source::Local);
-    let resolved = resolved(&store, &candidate, &config());
-    let input = &resolved.transaction.resolved_inputs[0];
-    let dependency = resolved
+    let cand = entry(&store, tx, Source::Local);
+    let backing = resolved(&store, &cand, &config());
+    let input = &backing.transaction.resolved_inputs[0];
+    let dep = backing
         .transaction
         .resolved_cell_deps
         .iter()
-        .find(|cell| cell.out_point == point)
+        .find(|c| c.out_point == point)
         .unwrap();
-    assert_eq!(input, dependency);
+    assert_eq!(input, dep);
     assert_eq!(
         input.cell_output.as_slice().as_ptr(),
-        dependency.cell_output.as_slice().as_ptr()
+        dep.cell_output.as_slice().as_ptr()
     );
     let input_data = input.mem_cell_data.as_ref().unwrap();
     assert_eq!(input_data.as_ref(), b"shared cell data");
     assert_eq!(
         input_data.as_ptr(),
-        dependency.mem_cell_data.as_ref().unwrap().as_ptr()
+        dep.mem_cell_data.as_ref().unwrap().as_ptr()
     );
-    let producer = parent.data();
-    let start = producer.as_slice().as_ptr() as usize;
-    let end = start + producer.total_size();
-    for address in [input.cell_output.as_slice().as_ptr(), input_data.as_ptr()] {
-        assert!(!(start..end).contains(&(address as usize)));
-    }
-    assert_eq!(resolved.fee, Capacity::shannons(1000));
-    assert!(resolved.pool_cells.contains(&point));
+    let prod = parent.data();
+    let range = (prod.as_slice().as_ptr() as usize)
+        ..(prod.as_slice().as_ptr() as usize + prod.total_size());
+    assert!(!range.contains(&(input.cell_output.as_slice().as_ptr() as usize)));
+    assert!(!range.contains(&(input_data.as_ptr() as usize)));
+    assert_eq!(backing.fee, Capacity::shannons(1000));
+    assert!(backing.pool_cells.contains(&point));
     store
-        .check_premises(resolved.view, &resolved.premises)
+        .check_premises(backing.view, &backing.premises)
         .unwrap();
     store
         .budget
         .limits
-        .fits_per_job(&candidate.with_phase(Phase::Verify(resolved)))
+        .fits_per_job(&cand.with_phase(Phase::Verify(backing)))
         .unwrap();
-}
-
-#[test]
-fn resolution_rejects_unknown_inputs() {
-    let (store, _, _) = fixture();
-    let missing = entry(
-        &store,
-        funded_tx(
-            OutPoint::new(ckb_types::packed::Byte32::new([90; 32]), 0),
-            10_000_000_000,
-        ),
-        Source::Local,
-    );
-    assert!(matches!(
-        resolve(&store, &missing, &config()).unwrap(),
-        Resolution::Rejected(Reject::Resolve(OutPointError::Unknown(_)), _)
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dependency_spent_after_verification_cannot_commit_the_old_live_observation() {
     let (store, original, _) = fixture();
     let dependency = funded_parent(1003, 20_000_000_000);
-    accept(&store, dependency.clone(), 1, 1, Status::Pending);
-    let transaction = original
+    store.accept_pending(dependency.clone());
+    let tx = original
         .transaction
         .as_ref()
         .clone()
         .as_advanced_builder()
         .cell_dep(
             CellDep::new_builder()
-                .out_point(OutPoint::new(dependency.hash(), 0))
+                .out_point(out(&dependency.hash()))
                 .build(),
         )
         .build();
-    let candidate = entry(&store, transaction, Source::Local);
-    let config = config();
-    let resolved = resolved(&store, &candidate, &config);
-    let cache = RwLock::new(init_cache());
-    let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
-    let proof = verify(
+    let candidate = entry(&store, tx, Source::Local);
+    let cfg = config();
+    let backing = resolved(&store, &candidate, &cfg);
+    let proof = run_verify(
         &store,
         &candidate,
-        resolved,
-        &config,
-        &cache,
-        &mut commands,
-        &ComputePermit::for_test(),
+        backing,
+        &cfg,
+        &RwLock::new(init_cache()),
     )
     .await
     .unwrap();
-    accept(
-        &store,
-        spend(1004, &[OutPoint::new(dependency.hash(), 0)], &[]),
-        1,
-        1,
-        Status::Pending,
-    );
+    store.accept_pending(spend_in(1004, &[&dependency.hash()]));
     let before = store.capture_all().owners;
     let usage = store.owner_usage();
-    let outcome = crate::authority::membership::commit_admission(
+    let outcome = commit_verified(
         &store,
         &candidate,
         None,
         &proof,
-        &config,
-        crate::authority::membership::Admission::Commit,
+        &cfg,
+        super::super::membership::Admission::Commit,
     );
-    match outcome {
-        Err(Error::Stale) => {}
-        Ok((_, Some(_))) => {}
-        other => panic!(
-            "a previously live dependency was spent before the candidate commit: {:?}",
-            other.err()
-        ),
-    }
-    assert!(store.point(&candidate.hash()).1.is_none());
-    assert_eq!(store.capture_all().owners.len(), before.len());
+    assert!(matches!(outcome, Err(Error::Stale) | Ok((_, Some(_)))));
+    assert!(store.owner_of(&candidate.hash()).is_none());
+    assert_eq!(
+        (store.capture_all().owners.len(), store.owner_usage()),
+        (before.len(), usage)
+    );
     for owner in before {
-        assert!(Arc::ptr_eq(&store.point(&owner.hash()).1.unwrap(), &owner));
+        assert!(Arc::ptr_eq(&store.must_owner(&owner.hash()), &owner));
     }
-    assert_eq!(store.owner_usage(), usage);
     assert!(!store.is_faulted());
 }
 
 #[test]
-fn trusted_missing_resolution_waits_only_for_a_known_producer_with_a_valid_output_index() {
-    let store = Store::new(chain_snapshot(), &config()).unwrap();
-    let parent = entry(
-        &store,
-        funded_parent(9012, 20_000_000_000),
-        Source::Recovery,
-    );
-    insert(&store, Arc::clone(&parent));
-    let first_missing_output = parent.transaction.outputs().len().try_into().unwrap();
-    for (index, may_wait) in [(0, true), (first_missing_output, false), (9, false)] {
-        let candidate = entry(
-            &store,
-            funded_tx(OutPoint::new(parent.hash(), index), 19_999_999_000),
-            Source::Recovery,
-        );
-        let result = resolve(&store, &candidate, &config()).unwrap();
-        if may_wait {
-            assert!(matches!(result, Resolution::Waiting(_, _)));
-        } else {
-            assert!(matches!(
-                result,
-                Resolution::Rejected(Reject::Resolve(OutPointError::Unknown(_)), _)
-            ));
-        }
-    }
-}
-
-#[test]
-fn network_missing_dependencies_wait_independently_of_proposal_and_cycles() {
-    let store = Store::new(chain_snapshot(), &config()).unwrap();
-    let remote = super::super::ingress::remote_source(98.into(), 1).unwrap();
-    let Source::Remote { origin, .. } = remote else {
-        unreachable!()
-    };
-    let absent = OutPoint::new(tx(1804).hash(), 0);
-    let parent = funded_parent(1805, 20_000_000_000);
-    accept(&store, parent.clone(), 1, 1, Status::Pending);
-    for source in [
-        remote,
-        Source::Remote {
-            origin,
-            cycles: None,
-        },
-        Source::Proposal {
-            remote: Some(origin),
-        },
-        Source::Proposal { remote: None },
-    ] {
-        for is_dep in [false, true] {
-            let transaction = if is_dep {
-                funded_tx(OutPoint::new(parent.hash(), 0), 19_999_999_000)
-                    .as_advanced_builder()
-                    .cell_dep(CellDep::new_builder().out_point(absent.clone()).build())
-                    .build()
-            } else {
-                funded_tx(absent.clone(), 19_999_999_000)
-            };
-            let candidate = entry(&store, transaction, source);
-            let Resolution::Waiting(keys, _) = resolve(&store, &candidate, &config()).unwrap()
-            else {
-                panic!("network work must retain its missing frontier");
-            };
-            assert_eq!(keys, BTreeSet::from([absent.clone()]));
-        }
-    }
-}
-
-#[test]
-fn expanded_missing_dependencies_fit_the_job_envelope_or_return_capacity_without_retention() {
-    let configuration = config();
-    for count in [32, 128] {
-        let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 1_000_000);
-        let parent = funded_parent(1100, 20_000_000_000);
-        accept(&store, parent.clone(), 1, 1, Status::Pending);
-        let members: OutPointVec = (0..count)
-            .map(|index| OutPoint::new(tx(1101 + index).hash(), 0))
-            .collect::<Vec<_>>()
-            .pack();
-        let group = ckb_types::core::TransactionBuilder::default()
-            .version(1400u32)
+fn missing_frontiers_cover_dep_groups_trusted_bounds_network_sources_and_envelope_limits() {
+    // 1. Dep-group expansion retains original producer read premises.
+    {
+        let (store, candidate, _) = fixture();
+        let missing = fake_out(89);
+        let group = TransactionBuilder::default()
+            .version(1001u32)
             .output(CellOutput::default())
-            .output_data(members.as_bytes().pack())
+            .output_data(
+                OutPointVec::new_builder()
+                    .push(missing.clone())
+                    .build()
+                    .as_bytes()
+                    .pack(),
+            )
             .build();
-        accept(&store, group.clone(), 1, 1, Status::Pending);
-        let transaction = funded_tx(OutPoint::new(parent.hash(), 0), 19_999_999_000)
+        let group_hash = store.accept_pending(group.clone());
+        let tx = candidate
+            .transaction
+            .as_ref()
+            .clone()
             .as_advanced_builder()
             .cell_dep(
                 CellDep::new_builder()
-                    .out_point(OutPoint::new(group.hash(), 0))
+                    .out_point(out(&group.hash()))
                     .dep_type(DepType::DepGroup)
                     .build(),
             )
             .build();
-        let candidate = entry(
+        let cand = entry(
             &store,
-            transaction,
+            tx,
+            super::super::ingress::remote_source(91.into(), 1).unwrap(),
+        );
+        let Resolution::Waiting(keys, premises) = resolve(&store, &cand, &config()).unwrap() else {
+            panic!("missing expanded member must wait");
+        };
+        assert_eq!(keys, BTreeSet::from([missing]));
+        let before = store.must_owner(&group_hash);
+        replace(&store, Arc::clone(&before), before.phase.clone());
+        assert!(matches!(
+            store.check_premises(store.snapshot().0, &premises),
+            Err(Error::Stale)
+        ));
+    }
+
+    // 2. Trusted missing waits only for a known producer with valid output index.
+    {
+        let store = Store::new(chain_snapshot(), &config()).unwrap();
+        let parent = entry(
+            &store,
+            funded_parent(9012, 20_000_000_000),
+            Source::Recovery,
+        );
+        insert(&store, Arc::clone(&parent));
+        let oob = parent.transaction.outputs().len() as u32;
+        for (index, may_wait) in [(0, true), (oob, false), (9, false)] {
+            let cand = entry(
+                &store,
+                funded_tx(OutPoint::new(parent.hash(), index), 19_999_999_000),
+                Source::Recovery,
+            );
+            let res = resolve(&store, &cand, &config()).unwrap();
+            assert_eq!(matches!(res, Resolution::Waiting(_, _)), may_wait);
+            if !may_wait {
+                assert!(matches!(
+                    res,
+                    Resolution::Rejected(Reject::Resolve(OutPointError::Unknown(_)), _)
+                ));
+            }
+        }
+    }
+
+    // 3. Network sources wait regardless of proposal/cycles on both input and cell_dep.
+    {
+        let store = Store::new(chain_snapshot(), &config()).unwrap();
+        let remote = super::super::ingress::remote_source(98.into(), 1).unwrap();
+        let Source::Remote { origin, .. } = remote else {
+            unreachable!()
+        };
+        let absent = out(&tx(1804).hash());
+        let parent = funded_parent(1805, 20_000_000_000);
+        store.accept_pending(parent.clone());
+        for source in [
+            remote,
+            Source::Remote {
+                origin,
+                cycles: None,
+            },
+            Source::Proposal {
+                remote: Some(origin),
+            },
+            Source::Proposal { remote: None },
+        ] {
+            for is_dep in [false, true] {
+                let tx = if is_dep {
+                    funded_tx(out(&parent.hash()), 19_999_999_000)
+                        .as_advanced_builder()
+                        .cell_dep(CellDep::new_builder().out_point(absent.clone()).build())
+                        .build()
+                } else {
+                    funded_tx(absent.clone(), 19_999_999_000)
+                };
+                let Resolution::Waiting(keys, _) =
+                    resolve(&store, &entry(&store, tx, source), &config()).unwrap()
+                else {
+                    panic!("network missing frontier must wait");
+                };
+                assert_eq!(keys, BTreeSet::from([absent.clone()]));
+            }
+        }
+    }
+
+    // 4. Expanded missing dep-group frontier fits per-job envelope or returns Full without retention.
+    let cfg = config();
+    for count in [32u32, 128] {
+        let store = store_with_pipeline_limit(chain_snapshot(), &cfg, 1_000_000);
+        let parent = funded_parent(1100, 20_000_000_000);
+        store.accept_pending(parent.clone());
+        let members: OutPointVec = (0..count)
+            .map(|i| out(&tx(1101 + i).hash()))
+            .collect::<Vec<_>>()
+            .pack();
+        let group = TransactionBuilder::default()
+            .version(1400u32)
+            .output(CellOutput::default())
+            .output_data(members.as_bytes().pack())
+            .build();
+        store.accept_pending(group.clone());
+        let tx = funded_tx(out(&parent.hash()), 19_999_999_000)
+            .as_advanced_builder()
+            .cell_dep(
+                CellDep::new_builder()
+                    .out_point(out(&group.hash()))
+                    .dep_type(DepType::DepGroup)
+                    .build(),
+            )
+            .build();
+        let cand = entry(
+            &store,
+            tx,
             super::super::ingress::remote_source(96.into(), 1).unwrap(),
         );
         let before = store.accepted_usage();
-        let result = resolve(&store, &candidate, &configuration);
+        let res = resolve(&store, &cand, &cfg);
         if count == 32 {
-            let Resolution::Waiting(keys, _) = result.unwrap() else {
-                panic!("bounded missing frontier waits");
+            let Resolution::Waiting(keys, _) = res.unwrap() else {
+                panic!("bounded frontier waits")
             };
-            assert_eq!(keys.len(), count as usize);
+            assert_eq!(keys.len(), 32);
             store
                 .budget
                 .limits
-                .fits_per_job(&candidate.with_phase(Phase::Waiting(keys)))
+                .fits_per_job(&cand.with_phase(Phase::Waiting(keys)))
                 .unwrap();
         } else {
-            assert!(matches!(result, Err(Error::Full(_))));
+            assert!(matches!(res, Err(Error::Full(_))));
         }
-        assert!(store.point(&candidate.hash()).1.is_none());
-        assert_eq!(store.accepted_usage(), before);
-        assert!(!store.is_faulted());
+        assert!(
+            store.owner_of(&cand.hash()).is_none()
+                && store.accepted_usage() == before
+                && !store.is_faulted()
+        );
     }
-}
 
-#[test]
-fn oversized_direct_edge_footprint_refuses_before_resolution_and_missing_input_is_never_fabricated_by_rbf()
- {
-    let configuration = TxPoolConfig {
-        min_rbf_rate: ckb_types::core::FeeRate::from_u64(1000),
+    // 5. Oversized direct edges refuse before resolution; unknown input is never fabricated by RBF.
+    let rbf_cfg = TxPoolConfig {
+        min_rbf_rate: FeeRate::from_u64(1000),
         ..config()
     };
-    let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 1_000_000);
+    let store = store_with_pipeline_limit(chain_snapshot(), &rbf_cfg, 1_000_000);
     let oversized = spend(
         1500,
         &(0..128)
-            .map(|n| OutPoint::new(tx(1501 + n).hash(), 0))
+            .map(|n| out(&tx(1501 + n).hash()))
             .collect::<Vec<_>>(),
         &[],
     );
-    let candidate = entry(&store, oversized, Source::Local);
     assert!(matches!(
-        resolve(&store, &candidate, &configuration),
+        resolve(&store, &entry(&store, oversized, Source::Local), &rbf_cfg),
         Err(Error::Full(_))
     ));
-    let absent = OutPoint::new(tx(1700).hash(), 0);
-    let candidate = entry(
+    let absent = out(&tx(1700).hash());
+    let cand = entry(
         &store,
         funded_tx(absent.clone(), 20_000_000_000),
         Source::Local,
     );
-    assert!(
-        matches!(resolve(&store, &candidate, &configuration).unwrap(),
-        Resolution::Rejected(Reject::Resolve(OutPointError::Unknown(point)), _) if point == absent)
-    );
-    assert!(store.capture_all().owners.is_empty());
-    assert!(!store.is_faulted());
+    assert!(matches!(
+        resolve(&store, &cand, &rbf_cfg).unwrap(),
+        Resolution::Rejected(Reject::Resolve(OutPointError::Unknown(p)), _) if p == absent
+    ));
+    assert!(store.capture_all().owners.is_empty() && !store.is_faulted());
 }
-
-use ckb_chain_spec::consensus::ConsensusBuilder;
-use ckb_test_chain_utils::MockStore;
-use ckb_types::{U256, core::EpochNumberWithFraction};
 
 #[test]
 fn verification_environment_obeys_phase_owned_commit_bounds() {
@@ -764,7 +684,7 @@ fn verification_environment_obeys_phase_owned_commit_bounds() {
                     1_000,
                 ))
                 .build();
-            let snapshot = Snapshot::new(
+            let snap = Snapshot::new(
                 header,
                 U256::zero(),
                 consensus.genesis_epoch_ext().clone(),
@@ -773,7 +693,7 @@ fn verification_environment_obeys_phase_owned_commit_bounds() {
                 Arc::clone(&consensus),
             );
             let window = consensus.tx_proposal_window();
-            let production = environment(status, &snapshot).block_number(window);
+            let production = environment(status, &snap).block_number(window);
             let expected = match status {
                 Status::Pending => tip + 1 + closest,
                 Status::Gap => tip + closest.min(2),
@@ -781,15 +701,13 @@ fn verification_environment_obeys_phase_owned_commit_bounds() {
             };
             assert_eq!(production, expected);
             if status == Status::Gap && closest >= 2 {
-                // The oldest proposal still in Gap becomes eligible at the next tip.
                 let id = tx(440).proposal_short_id();
                 let mut table = ckb_proposal_table::ProposalTable::new(window).unwrap();
                 let height = tip + 2 - closest;
                 table.insert(height, [id.clone()]);
                 let view = table.finalize(&Default::default(), tip);
                 assert_eq!(view.status(&id), Status::Gap);
-                let next = table.finalize(&view, tip + 1);
-                assert_eq!(next.status(&id), Status::Proposed);
+                assert_eq!(table.finalize(&view, tip + 1).status(&id), Status::Proposed);
                 assert_eq!(production, height + closest);
             }
         }
@@ -797,146 +715,102 @@ fn verification_environment_obeys_phase_owned_commit_bounds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn canonical_conflicting_input_obeys_final_replacement_policy() {
+async fn canonical_conflicting_input_obeys_replacement_policy_and_preserves_resolution_errors() {
     let (store, original, _) = fixture();
     let input = original.transaction.input_pts_iter().next().unwrap();
-    let incumbent = accept(
-        &store,
-        original.transaction.as_ref().clone(),
-        1000,
-        1,
-        Status::Pending,
-    );
-    let candidate = entry(
-        &store,
-        funded_tx(input.clone(), 19_999_998_000),
-        Source::Local,
-    );
-    let mut configuration = config();
-    let backing = resolved(&store, &candidate, &configuration);
-    assert_eq!(backing.fee, Capacity::shannons(2000));
-    let cache = RwLock::new(init_cache());
-    let (_sender, mut commands) = watch::channel(ChunkCommand::Resume);
-    let proof = verify(
-        &store,
-        &candidate,
-        backing,
-        &configuration,
-        &cache,
-        &mut commands,
-        &ComputePermit::for_test(),
-    )
-    .await
-    .unwrap();
-    let (_, reject) = super::super::membership::commit_admission(
-        &store,
-        &candidate,
-        None,
-        &proof,
-        &configuration,
-        super::super::membership::Admission::Commit,
-    )
-    .unwrap();
-    assert!(matches!(reject, Some(Reject::Resolve(OutPointError::Dead(point))) if point == input));
-    assert!(store.point(&incumbent).1.unwrap().accepted().is_some());
-    assert!(store.point(&candidate.hash()).1.is_none());
+    let incumbent = store.accept_fee(original.transaction.as_ref().clone(), 1000, Status::Pending);
 
-    configuration.min_rbf_rate = ckb_types::core::FeeRate::from_u64(1000);
-    let (_, reject) = super::super::membership::commit_admission(
-        &store,
-        &candidate,
-        None,
-        &proof,
-        &configuration,
-        super::super::membership::Admission::Commit,
-    )
-    .unwrap();
-    assert!(reject.is_none());
-    assert!(
-        store
-            .point(&incumbent)
-            .1
-            .is_none_or(|owner| owner.accepted().is_none())
-    );
-    assert!(
-        store
-            .point(&candidate.hash())
-            .1
-            .unwrap()
-            .accepted()
-            .is_some()
-    );
-    assert!(!store.is_faulted());
-}
-
-#[test]
-fn canonical_conflicting_input_preserves_missing_duplicate_and_group_errors() {
-    let (store, original, _) = fixture();
-    let input = original.transaction.input_pts_iter().next().unwrap();
-    let incumbent = accept(
-        &store,
-        original.transaction.as_ref().clone(),
-        1000,
-        1,
-        Status::Pending,
-    );
-    let absent = OutPoint::new(tx(1800).hash(), 0);
+    // 1. Missing + conflicting input waits with spender premise; duplicate & invalid dep-group reject.
+    let absent = out(&tx(1800).hash());
     for inputs in [
         [absent.clone(), input.clone()],
         [input.clone(), absent.clone()],
     ] {
-        let candidate = entry(
+        let cand = entry(
             &store,
             spend(1801, &inputs, &[]),
             super::super::ingress::remote_source(97.into(), 1).unwrap(),
         );
-        let Resolution::Waiting(keys, premises) = resolve(&store, &candidate, &config()).unwrap()
-        else {
-            panic!("the missing input must remain a wakeable frontier")
+        let Resolution::Waiting(keys, premises) = resolve(&store, &cand, &config()).unwrap() else {
+            panic!("missing input must remain wakeable");
         };
         assert_eq!(keys, BTreeSet::from([absent.clone()]));
         assert_eq!(
-            premises
-                .spenders
-                .get(&crate::authority::model::OutPointKey::from_out_point(
-                    &input
-                )),
+            premises.spenders.get(&OutPointKey::from_out_point(&input)),
             Some(&Some(incumbent.unpack()))
         );
     }
-    let duplicate = entry(
+    let dup = entry(
         &store,
         spend(1802, &[input.clone(), input.clone()], &[]),
         Source::Local,
     );
-    assert!(matches!(
-        resolve(&store, &duplicate, &config()).unwrap(),
-        Resolution::Rejected(Reject::Resolve(OutPointError::Dead(point)), _) if point == input
-    ));
-    let group = ckb_types::core::TransactionBuilder::default()
+    assert!(
+        matches!(resolve(&store, &dup, &config()).unwrap(), Resolution::Rejected(Reject::Resolve(OutPointError::Dead(p)), _) if p == input)
+    );
+    let bad_group = TransactionBuilder::default()
         .version(1803u32)
         .output(CellOutput::default())
         .output_data(Bytes::from_static(b"invalid group").pack())
         .build();
-    accept(&store, group.clone(), 1, 1, Status::Pending);
-    let group_point = OutPoint::new(group.hash(), 0);
-    let candidate = entry(
+    store.accept_pending(bad_group.clone());
+    let gp = out(&bad_group.hash());
+    let bad_cand = entry(
         &store,
-        funded_tx(input, 19_999_998_000)
+        funded_tx(input.clone(), 19_999_998_000)
             .as_advanced_builder()
             .cell_dep(
                 CellDep::new_builder()
-                    .out_point(group_point.clone())
+                    .out_point(gp.clone())
                     .dep_type(DepType::DepGroup)
                     .build(),
             )
             .build(),
         Source::Local,
     );
-    assert!(matches!(
-        resolve(&store, &candidate, &config()).unwrap(),
-        Resolution::Rejected(Reject::Resolve(OutPointError::InvalidDepGroup(point)), _) if point == group_point
-    ));
-    assert!(store.point(&incumbent).1.unwrap().accepted().is_some());
-    assert!(!store.is_faulted());
+    assert!(
+        matches!(resolve(&store, &bad_cand, &config()).unwrap(), Resolution::Rejected(Reject::Resolve(OutPointError::InvalidDepGroup(p)), _) if p == gp)
+    );
+
+    // 2. Same verified proof rejects with Dead when RBF disabled, replaces when RBF enabled.
+    let cand = entry(
+        &store,
+        funded_tx(input.clone(), 19_999_998_000),
+        Source::Local,
+    );
+    let mut cfg = config();
+    let backing = resolved(&store, &cand, &cfg);
+    assert_eq!(backing.fee, Capacity::shannons(2000));
+    let proof = run_verify(&store, &cand, backing, &cfg, &RwLock::new(init_cache()))
+        .await
+        .unwrap();
+    let (_, rej) = commit_verified(
+        &store,
+        &cand,
+        None,
+        &proof,
+        &cfg,
+        super::super::membership::Admission::Commit,
+    )
+    .unwrap();
+    assert!(matches!(rej, Some(Reject::Resolve(OutPointError::Dead(p))) if p == input));
+    assert!(store.is_accepted(&incumbent) && store.owner_of(&cand.hash()).is_none());
+
+    cfg.min_rbf_rate = FeeRate::from_u64(1000);
+    let (_, rej) = commit_verified(
+        &store,
+        &cand,
+        None,
+        &proof,
+        &cfg,
+        super::super::membership::Admission::Commit,
+    )
+    .unwrap();
+    assert!(rej.is_none());
+    assert!(
+        store
+            .owner_of(&incumbent)
+            .is_none_or(|o| o.accepted().is_none())
+    );
+    assert!(store.is_accepted(&cand.hash()) && !store.is_faulted());
 }

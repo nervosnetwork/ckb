@@ -1,7 +1,5 @@
 //! Queue selection gives one worker its exact owner and active reservation
 //! through admission/discard. Selection does not rewrite the immutable owner.
-#[cfg(test)]
-use super::service::ComputePermit;
 use super::{
     budget::ActivePermit,
     model::{Entry, Error, Premises, Resolved, Source, Status, VerifiedScripts, status},
@@ -16,15 +14,13 @@ use crate::{
 use ckb_app_config::TxPoolConfig;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
-#[cfg(any(test, feature = "internal"))]
-use ckb_types::core::TransactionView;
 use ckb_types::packed::OutPoint;
 use ckb_verification::{TxVerifyEnv, cache::TxVerificationCache};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::{RwLock, watch};
 
 mod resolution;
-pub(super) use resolution::{prefetch_points, resolve, resolve_for_view, resolve_prefetched};
+pub(super) use resolution::{prefetch_points, resolve, resolve_prefetched};
 
 pub(super) struct Job {
     pub(super) store: Arc<Store>,
@@ -80,14 +76,14 @@ pub(super) enum Resolution {
 /// Only canonical contextual/VM verification constructs a successful result.
 #[derive(Clone)]
 pub(super) struct Verified {
-    resolved: Arc<Resolved>,
-    scripts: VerifiedScripts,
-    timestamp: u64,
-    spent_cpu: Duration,
+    pub(super) resolved: Arc<Resolved>,
+    pub(super) scripts: VerifiedScripts,
+    pub(super) timestamp: u64,
+    pub(super) spent_cpu: Duration,
     // Trusted internal fixtures supply status and serialized size before policy
     // planning; live verification derives both from the chain/transaction.
     #[cfg(any(test, feature = "internal"))]
-    fixture: Option<(Status, usize)>,
+    pub(super) fixture: Option<(Status, usize)>,
 }
 impl Verified {
     pub(super) fn resolved(&self) -> &Arc<Resolved> {
@@ -180,27 +176,6 @@ pub(super) fn try_verify_local_sync(
     })
 }
 
-#[cfg(test)]
-pub(super) async fn verify(
-    store: &Store,
-    entry: &Entry,
-    resolved: Arc<Resolved>,
-    config: &TxPoolConfig,
-    cache: &RwLock<TxVerificationCache>,
-    commands: &mut watch::Receiver<ChunkCommand>,
-    // Retain admitted CPU capacity through canonical verification and its VM child.
-    _compute: &ComputePermit,
-) -> Result<Verified, Error> {
-    verify_with_compute(
-        store,
-        entry,
-        resolved,
-        config,
-        VerifyRuntime::new(cache, commands, None),
-    )
-    .await
-}
-
 pub(super) async fn verify_with_compute(
     store: &Store,
     entry: &Entry,
@@ -285,32 +260,6 @@ pub(super) async fn verify_with_snapshot(
     })
 }
 
-#[cfg(any(test, feature = "internal"))]
-pub(super) fn fixture(
-    view: u64,
-    entry: &crate::TxEntry,
-    transaction: Arc<TransactionView>,
-    premises: Premises,
-    pool_cells: BTreeSet<OutPoint>,
-    status: Status,
-) -> Verified {
-    let mut resolved = entry.rtx.as_ref().clone();
-    resolved.transaction = transaction.as_ref().clone();
-    Verified {
-        resolved: Arc::new(super::model::Resolved {
-            transaction: super::residency::compact_fixture_resolution(resolved),
-            fee: entry.fee,
-            view,
-            premises,
-            pool_cells,
-        }),
-        scripts: VerifiedScripts::Fixture(entry.cycles),
-        timestamp: entry.timestamp,
-        spent_cpu: Duration::ZERO,
-        fixture: Some((status, entry.size)),
-    }
-}
-
 #[cfg(test)]
 #[path = "../tests/authority/verification.rs"]
-mod tests;
+pub(super) mod tests;

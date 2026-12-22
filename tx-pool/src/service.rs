@@ -5,21 +5,19 @@ pub(crate) mod controller;
 pub(crate) mod gate;
 pub(crate) mod message;
 
+#[cfg(any(test, feature = "internal"))]
+#[path = "tests/service/internal.rs"]
+mod internal;
+
 pub use builder::TxPoolServiceBuilder;
 pub use controller::TxPoolController;
 pub(crate) use gate::{AdmissionLane, RequestGate};
 pub use message::RemoteTxBatchOutcome;
 pub(crate) use message::{
-    AdministrationGate, AdmittedAdministration, BoundedProposalIds, BoundedTransaction,
-    BoundedTransactionError, BoundedTransactionHashes, ChainControl, ChainReorgArgs,
-    ChainReorgPayloadLimit, NotifyTxBatch, RemoteTxSubmissionBatch, TestAcceptTxResult,
-};
-pub(crate) use message::{
-    BlockTemplateResult, FeeEstimatesResult, FetchTxsWithCyclesResult,
-    GetTransactionWithStatusResult, GetTxStatusResult, SubmitTxResult,
+    AdministrationGate, BoundedTransaction, BoundedTransactionError, ChainControl, ChainReorgArgs,
+    ChainReorgPayloadLimit, bound_fixed_ids, bound_notify_txs, bound_remote_txs,
 };
 
-use ckb_channel::oneshot;
 use ckb_network::PeerIndex;
 use ckb_types::packed::{Byte32, OutPoint};
 use std::{collections::HashSet, fmt};
@@ -70,30 +68,6 @@ pub(crate) const READ_REQUEST_CAPACITY: usize = 16;
 /// Ordered chain/generation controls are never dropped and retain at most one
 /// queued command beyond the generation-owned consumer.
 pub(crate) const CHAIN_CONTROL_CHANNEL_SIZE: usize = 1;
-
-pub(crate) fn respond<R: fmt::Debug>(
-    responder: oneshot::Sender<R>,
-    value: R,
-    message: &'static str,
-) {
-    if let Err(error) = responder.send(value) {
-        ckb_logger::error!("Responder sending {message} failed {error:?}");
-    }
-}
-
-pub(crate) struct Request<R, A> {
-    pub responder: R,
-    pub arguments: A,
-}
-
-impl<R, A> Request<R, A> {
-    pub(crate) fn call(arguments: A, responder: R) -> Self {
-        Self {
-            responder,
-            arguments,
-        }
-    }
-}
 
 /// Committed verification and membership outcome consumed by sync's
 /// known-transaction and pending-announcement projections.

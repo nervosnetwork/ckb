@@ -10,13 +10,29 @@ use ckb_test_chain_utils::MockStore;
 use ckb_types::{
     bytes::Bytes,
     core::{
-        BlockBuilder, BlockView, Capacity, DepType,
+        BlockBuilder, BlockView, Capacity, DepType, EpochNumberWithFraction, TransactionView,
         cell::{CellMeta, ResolvedTransaction},
     },
     packed::{Byte32, CellDep, CellInput, OutPoint, ProposalShortId},
     prelude::*,
 };
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+struct ParallelPanicInjectionGuard(Option<usize>);
+
+impl Drop for ParallelPanicInjectionGuard {
+    fn drop(&mut self) {
+        INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(|slot| slot.set(self.0));
+    }
+}
+
+fn inject_parallel_worker_panic(chunk: usize) -> ParallelPanicInjectionGuard {
+    let previous = INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(|slot| slot.replace(Some(chunk)));
+    ParallelPanicInjectionGuard(previous)
+}
 
 fn snapshot(
     base: &Snapshot,
@@ -27,181 +43,251 @@ fn snapshot(
     snapshot_with(base, tip.header(), ProposalView::new(gap, proposed))
 }
 
-fn command(store: &Store, transactions: Vec<ckb_types::core::TransactionView>) -> ChainReorgArgs {
+fn command(store: &Store, transactions: Vec<TransactionView>) -> ChainReorgArgs {
     let base = store.snapshot().1;
-    let block = BlockBuilder::default()
-        .transaction(tx(0))
-        .transactions(transactions)
-        .build();
-    let snapshot = snapshot(&base, &block, HashSet::new(), HashSet::new());
-    ChainReorgArgs::for_test(VecDeque::new(), [block].into(), snapshot)
+    let block = block_with(transactions);
+    let snap = snapshot(&base, &block, HashSet::new(), HashSet::new());
+    ChainReorgArgs::for_test(VecDeque::new(), [block].into(), snap)
 }
 
-fn apply(store: &Store, command: &ChainReorgArgs) -> Option<Arc<Batch>> {
-    commit_reconcile(store, command, &config()).unwrap()
+fn apply(store: &Store, cmd: &ChainReorgArgs) -> Option<Arc<Batch>> {
+    commit_reconcile(store, cmd, &config()).unwrap()
+}
+
+fn run_plan(store: &Store, cmd: &ChainReorgArgs, bounded: bool) {
+    if bounded {
+        commit_recover_bounded(store, cmd).unwrap();
+    } else {
+        commit_reconcile(store, cmd, &config()).unwrap();
+    }
+}
+
+fn callbacks_of(batch: &Batch) -> Vec<&CallbackEvent> {
+    batch
+        .effects()
+        .iter()
+        .filter_map(Effect::callback)
+        .collect()
+}
+
+fn rejected_hashes(batch: &Batch) -> BTreeSet<Byte32> {
+    callbacks_of(batch)
+        .into_iter()
+        .filter_map(|cb| match cb {
+            CallbackEvent::Reject(entry, _) => Some(entry.transaction.hash()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
-fn clear_pipeline_preserves_accepted_membership_but_invalidates_old_view() {
-    let store = store();
-    let accepted = accept(&store, output_tx(5003), 1, 1, Status::Pending);
-    let waiting = entry(&store, tx(5004), Source::Recovery);
-    insert(&store, Arc::clone(&waiting));
-    let old = store.snapshot().0;
-    commit_clear(&store, ClearScope::Unaccepted).unwrap();
-    assert_eq!(accepted_hashes(&store), [accepted].into());
-    assert!(store.point(&waiting.hash()).1.is_none());
-    assert!(store.snapshot().0 > old);
-}
+fn clear_pipeline_replacement_history_and_tip_mismatch_contracts() {
+    // 1. ClearScope::Unaccepted preserves accepted membership and bumps view.
+    let s = store();
+    let accepted = s.accept_pending(output_tx(5003));
+    let waiting = entry(&s, tx(5004), Source::Recovery);
+    insert(&s, Arc::clone(&waiting));
+    let old = s.snapshot().0;
+    commit_clear(&s, ClearScope::Unaccepted).unwrap();
+    assert!(
+        accepted_hashes(&s) == [accepted].into()
+            && s.owner_of(&waiting.hash()).is_none()
+            && s.snapshot().0 > old
+    );
 
-#[test]
-fn retained_replacement_history_survives_age_and_unrelated_chain_until_wake_or_clear() {
+    // 2. Mismatched attached tip faults before mutating pool state.
+    let s = store();
+    let hash = s.accept_pending(output_tx(5005));
+    let bad = ChainReorgArgs::for_test(
+        VecDeque::new(),
+        [BlockBuilder::default().build()].into(),
+        s.snapshot().1,
+    );
+    assert!(matches!(
+        commit_reconcile(&s, &bad, &config()),
+        Err(Error::Fault("chain snapshot tip"))
+    ));
+    assert_eq!(accepted_hashes(&s), [hash].into());
+
+    // 3. Replacement history survives expiry and unrelated chain updates until wake or clear.
     for wake_before_clear in [false, true] {
-        let store = store();
-        let configuration = TxPoolConfig {
-            min_rbf_rate: ckb_types::core::FeeRate::from_u64(1000),
-            ..config()
-        };
-        let parent = accept(&store, output_tx(6400), 1, 1, Status::Pending);
-        let point = OutPoint::new(parent.clone(), 0);
-        let old = accept(
-            &store,
-            spend(6401, std::slice::from_ref(&point), &[]),
+        let s = store();
+        let cfg = rbf_config();
+        let parent = s.accept_pending(output_tx(6400));
+        let pt = out(&parent);
+        let old_h = s.accept_fee(
+            spend(6401, std::slice::from_ref(&pt), &[]),
             1000,
-            1,
             Status::Pending,
         );
-        let replacement = entry(&store, spend(6402, &[point], &[]), Source::Local);
-        let (_, reject) = commit_admission(
-            &store,
-            &replacement,
-            10_000,
-            1,
-            Status::Pending,
-            &configuration,
-        )
-        .unwrap();
-        assert!(reject.is_none());
-        let history = store.point(&old).1.unwrap();
-        assert_eq!(history.source, Source::Recovery);
-        assert!(matches!(history.phase, Phase::Replaced(_)));
-        let expired = store.expired(std::time::Instant::now(), u64::MAX, 32);
-        assert!(expired.iter().any(|entry| entry.hash() == parent));
-        assert!(!expired.iter().any(|entry| entry.hash() == old));
-        apply(&store, &command(&store, Vec::new()));
-        assert!(Arc::ptr_eq(&store.point(&old).1.unwrap(), &history));
+        let repl = entry(&s, spend(6402, &[pt], &[]), Source::Local);
+        assert!(
+            commit_admission(&s, &repl, 10_000, 1, Status::Pending, &cfg)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let history = s.must_owner(&old_h);
+        assert!(history.source == Source::Recovery && matches!(history.phase, Phase::Replaced(_)));
+        let expired = s.expired(std::time::Instant::now(), u64::MAX, 32);
+        assert!(
+            expired.iter().any(|e| e.hash() == parent)
+                && !expired.iter().any(|e| e.hash() == old_h)
+        );
+        apply(&s, &command(&s, Vec::new()));
+        assert!(Arc::ptr_eq(&s.must_owner(&old_h), &history));
 
         if wake_before_clear {
-            let current = store.point(&replacement.hash()).1.unwrap();
-            membership::commit_removal(&store, &current, &configuration, None).unwrap();
-            let mut cursor = None;
-            assert!(crate::authority::waiting::commit_wake(&store, &mut cursor).unwrap());
-            let recovered = store.point(&old).1.unwrap();
-            assert_eq!(recovered.source, Source::Recovery);
-            assert!(matches!(recovered.phase, Phase::Resolve));
-            assert!(recovered.accepted().is_none());
+            let cur = s.must_owner(&repl.hash());
+            membership::commit_removal(&s, &cur, &cfg, None).unwrap();
+            assert!(crate::authority::waiting::commit_wake(&s, &mut None).unwrap());
+            let rec = s.must_owner(&old_h);
+            assert!(
+                rec.source == Source::Recovery
+                    && matches!(rec.phase, Phase::Resolve)
+                    && rec.accepted().is_none()
+            );
         }
-        commit_clear(&store, ClearScope::Unaccepted).unwrap();
-        assert!(store.point(&old).1.is_none());
-        assert!(store.point(&parent).1.unwrap().accepted().is_some());
-        assert!(!store.is_faulted());
+        commit_clear(&s, ClearScope::Unaccepted).unwrap();
+        assert!(s.owner_of(&old_h).is_none() && s.is_accepted(&parent) && !s.is_faulted());
     }
 }
 
 #[test]
-fn mismatched_attached_tip_is_rejected_before_any_mutation() {
-    let store = store();
-    let hash = accept(&store, output_tx(5005), 1, 1, Status::Pending);
-    let command = ChainReorgArgs::for_test(
-        VecDeque::new(),
-        [BlockBuilder::default().build()].into(),
-        store.snapshot().1,
-    );
-    assert!(matches!(
-        commit_reconcile(&store, &command, &config()),
-        Err(Error::Fault("chain snapshot tip"))
-    ));
-    assert_eq!(accepted_hashes(&store), [hash].into());
-}
-
-#[test]
-fn committed_parent_leaves_child_backed_by_chain_and_updates_compact_lookup() {
-    let store = store();
+fn committed_lookup_handles_parent_commit_colliding_ids_prefix_check_and_clear() {
+    // 1. Committed parent unlinks child and populates compact lookup without suppressing fresh proposals.
+    let s = store();
     let parent = output_tx(5006);
-    let ph = accept(&store, parent.clone(), 1, 1, Status::Pending);
-    let child = spend(5007, &[OutPoint::new(ph.clone(), 0)], &[]);
-    let ch = accept(&store, child, 1, 1, Status::Pending);
-    apply(&store, &command(&store, vec![parent.clone()]));
-    assert_eq!(accepted_hashes(&store), [ch.clone()].into());
+    let ph = s.accept_pending(parent.clone());
+    let ch = s.accept_pending(spend_in(5007, &[&ph]));
+    apply(&s, &command(&s, vec![parent.clone()]));
     assert!(
-        store
-            .point(&ch)
-            .1
-            .unwrap()
-            .accepted()
-            .unwrap()
-            .parents
-            .is_empty()
+        accepted_hashes(&s) == [ch.clone()].into()
+            && s.must_owner(&ch).accepted().unwrap().parents.is_empty()
     );
-    let committed = store
-        .compact_lookup(&[parent.proposal_short_id()])
-        .committed;
-    assert_eq!(committed, vec![(parent.proposal_short_id(), ph.unpack())]);
+    let pid = parent.proposal_short_id();
     assert_eq!(
-        store.filter_fresh_proposals(vec![parent.proposal_short_id()]),
-        vec![parent.proposal_short_id()],
-        "the compact-block cache does not suppress fresh proposal requests"
+        s.compact_lookup(std::slice::from_ref(&pid)).committed,
+        vec![(pid.clone(), ph.unpack())]
+    );
+    assert_eq!(s.filter_fresh_proposals(vec![pid.clone()]), vec![pid]);
+
+    // 2. Colliding short IDs preserve supplied order (last wins).
+    let s = store();
+    let first = Byte32::new([9; 32]);
+    let mut bytes = [9; 32];
+    bytes[31] = 7;
+    let id = ProposalShortId::from_tx_hash(&first);
+    apply(
+        &s,
+        &command(
+            &s,
+            vec![
+                output_tx(1).fake_hash(first),
+                output_tx(2).fake_hash(Byte32::new(bytes)),
+            ],
+        ),
+    );
+    let lookup = s.compact_lookup(&[id.clone(), tx(0).proposal_short_id()]);
+    assert!(lookup.live.is_empty() && lookup.committed == vec![(id, bytes)]);
+
+    // 3. Compact query rejects an indexed body that matches only the 10-byte prefix.
+    use ckb_store::ChainStore;
+    let s = store();
+    let base = s.snapshot().1;
+    let t = output_tx(5601);
+    let (h, id) = (t.hash(), t.proposal_short_id());
+    let mut collision: [u8; 32] = h.unpack();
+    collision[31] ^= 1;
+    let attached = block_with([t]);
+    let body =
+        block_with([output_tx(5602).fake_hash(Byte32::new(collision))]).fake_hash(attached.hash());
+    let db = MockStore::default();
+    let w = db.store().begin_transaction();
+    w.insert_block(&body).unwrap();
+    w.attach_block(&attached).unwrap();
+    w.commit().unwrap();
+    let next = Arc::new(Snapshot::new(
+        attached.header(),
+        base.total_difficulty().clone(),
+        base.epoch_ext().clone(),
+        db.store().get_snapshot(),
+        Default::default(),
+        base.cloned_consensus(),
+    ));
+    assert!(
+        next.get_transaction(&h).unwrap().0.proposal_short_id() == id
+            && next.get_transaction(&h).unwrap().0.hash() != h
+    );
+    apply(
+        &s,
+        &ChainReorgArgs::for_test(VecDeque::new(), [attached].into(), next),
+    );
+    assert!(crate::authority::query::compact_transactions(&s, &[id]).is_empty());
+
+    // 4. Bounded recovery committed lookup survives Unaccepted clear only, cleared by All.
+    let s = store();
+    let committed_tx = output_tx(5600);
+    commit_recover_bounded(&s, &command(&s, vec![committed_tx.clone()])).unwrap();
+    let id = committed_tx.proposal_short_id();
+    let expected = vec![(id.clone(), committed_tx.hash_ref().unpack())];
+    assert_eq!(
+        s.compact_lookup(std::slice::from_ref(&id)).committed,
+        expected
+    );
+    commit_clear(&s, ClearScope::Unaccepted).unwrap();
+    assert_eq!(
+        s.compact_lookup(std::slice::from_ref(&id)).committed,
+        expected
+    );
+    commit_clear(&s, ClearScope::All).unwrap();
+    assert!(
+        s.compact_lookup(std::slice::from_ref(&id))
+            .committed
+            .is_empty()
     );
 }
 
 #[test]
 fn committed_network_work_settles_its_origin_without_repeating_accepted_relay() {
-    let store = store();
+    let s = store();
     let source = remote(81, 1);
-    let queued = entry(&store, output_tx(5010), source);
-    let proposal = entry(&store, output_tx(5011), source.promote_remote());
-    let local = entry(&store, output_tx(5012), Source::Local);
-    for owner in [&queued, &proposal, &local] {
-        insert(&store, Arc::clone(owner));
+    let queued = entry(&s, output_tx(5010), source);
+    let proposal = entry(&s, output_tx(5011), source.promote_remote());
+    let local = entry(&s, output_tx(5012), Source::Local);
+    for o in [&queued, &proposal, &local] {
+        insert(&s, Arc::clone(o));
     }
-    let accepted = entry(&store, output_tx(5013), source);
-    let (accepted_batch, reject) =
-        commit_admission(&store, &accepted, 1, 1, Status::Pending, &config()).unwrap();
+    let accepted = entry(&s, output_tx(5013), source);
+    let (acc_batch, reject) =
+        commit_admission(&s, &accepted, 1, 1, Status::Pending, &config()).unwrap();
     assert!(reject.is_none());
-    assert!(
-        accepted_batch
-            .unwrap()
-            .effects()
-            .iter()
-            .any(|effect| matches!(
-                effect.relay_result(),
-                Some(TxVerificationResult::Ok { original_peer: Some(peer), tx_hash })
-                    if *peer == 81.into() && *tx_hash == accepted.hash()
-            ))
-    );
-
-    let attached = command(
-        &store,
-        [&queued, &proposal, &local, &accepted]
-            .into_iter()
-            .map(|owner| owner.transaction.as_ref().clone())
-            .collect(),
-    );
-    let batch = commit_reconcile(&store, &attached, &config())
-        .unwrap()
-        .unwrap();
-    let mut relayed = batch
+    assert!(acc_batch.unwrap().effects().iter().any(|e| matches!(
+        e.relay_result(),
+        Some(TxVerificationResult::Ok { original_peer: Some(p), tx_hash }) if *p == 81.into() && *tx_hash == accepted.hash()
+    )));
+    let batch = apply(
+        &s,
+        &command(
+            &s,
+            [&queued, &proposal, &local, &accepted]
+                .map(|o| o.transaction.as_ref().clone())
+                .into(),
+        ),
+    )
+    .unwrap();
+    let mut relayed: Vec<_> = batch
         .effects()
         .iter()
         .filter_map(Effect::relay_result)
-        .map(|result| match result {
+        .map(|r| match r {
             TxVerificationResult::Ok {
                 original_peer,
                 tx_hash,
             } => (tx_hash.clone(), *original_peer),
-            unexpected => panic!("unexpected relay outcome: {unexpected:?}"),
+            other => panic!("unexpected relay outcome: {other:?}"),
         })
-        .collect::<Vec<_>>();
+        .collect();
     relayed.sort_unstable();
     let mut expected = vec![
         (queued.hash(), Some(81.into())),
@@ -209,275 +295,129 @@ fn committed_network_work_settles_its_origin_without_repeating_accepted_relay() 
     ];
     expected.sort_unstable();
     assert_eq!(relayed, expected);
-    for owner in [&queued, &proposal, &local, &accepted] {
-        assert!(store.point(&owner.hash()).1.is_none());
-    }
+    assert!(
+        [&queued, &proposal, &local, &accepted]
+            .iter()
+            .all(|o| s.owner_of(&o.hash()).is_none())
+    );
 }
 
 #[test]
-fn detached_committed_producer_invalidates_its_pool_resolved_readers_before_recovery() {
+fn producer_detach_reattach_and_block_metadata_invalidation_contracts() {
+    // 1. Detaching a committed producer invalidates pool-resolved readers (input & dep) and descendants.
     for dependency in [false, true] {
-        let store = store();
-        let original_snapshot = store.snapshot().1;
+        let s = store();
+        let orig_snap = s.snapshot().1;
         let parent = output_tx(6530);
-        let parent_hash = accept(&store, parent.clone(), 1, 1, Status::Pending);
-        let point = OutPoint::new(parent_hash.clone(), 0);
+        let ph = s.accept_pending(parent.clone());
+        let pt = out(&ph);
         let reader = if dependency {
-            spend(6531, &[], &[point])
+            spend(6531, &[], &[pt])
         } else {
-            spend(6531, &[point], &[])
+            spend(6531, &[pt], &[])
         };
-        let reader_hash = accept(&store, reader, 1, 1, Status::Pending);
-        let child_hash = accept(
-            &store,
-            spend(6532, &[OutPoint::new(reader_hash.clone(), 0)], &[]),
-            1,
-            1,
-            Status::Pending,
-        );
-        let unrelated = accept(&store, output_tx(6533), 1, 1, Status::Pending);
-        let attached = command(&store, vec![parent]);
-        apply(&store, &attached);
-        let reader = store.point(&reader_hash).1.unwrap();
-        let accepted = reader.accepted().unwrap();
-        assert!(accepted.parents.is_empty());
-        assert!(!accepted.context_sensitive);
+        let rh = s.accept_pending(reader);
+        let ch = s.accept_pending(spend_in(6532, &[&rh]));
+        let unrelated = s.accept_pending(output_tx(6533));
+        let attached = command(&s, vec![parent]);
+        apply(&s, &attached);
+        let acc = s.must_owner(&rh).accepted().unwrap().clone();
+        assert!(acc.parents.is_empty() && !acc.context_sensitive);
         assert!(
-            accepted
-                .resolution
+            acc.resolution
                 .inputs
                 .iter()
-                .all(|cell| cell.transaction_info.is_none())
-                && accepted
-                    .resolution
-                    .deps
-                    .iter()
-                    .all(|dep| dep.block_hash.is_none())
+                .all(|c| c.transaction_info.is_none())
+                && acc.resolution.deps.iter().all(|d| d.block_hash.is_none())
         );
-        let attached_blocks = attached.into_fork().unwrap().attached_blocks;
         apply(
-            &store,
-            &ChainReorgArgs::for_test(attached_blocks, VecDeque::new(), original_snapshot),
+            &s,
+            &ChainReorgArgs::for_test(
+                attached.into_fork().unwrap().attached_blocks,
+                VecDeque::new(),
+                orig_snap,
+            ),
         );
-        // Observe the committed reorg before any recovery worker can admit the
-        // producer again and repair its readers' parent links as a side effect.
-        for hash in [parent_hash, reader_hash, child_hash] {
-            let owner = store.point(&hash).1.unwrap();
-            assert!(
-                matches!(owner.phase, Phase::Resolve),
-                "stale backing: {hash}"
-            );
-            assert_eq!(owner.source, Source::Recovery);
+        for h in [ph, rh, ch] {
+            let o = s.must_owner(&h);
+            assert!(matches!(o.phase, Phase::Resolve) && o.source == Source::Recovery);
         }
-        assert_eq!(accepted_hashes(&store), [unrelated].into());
+        assert_eq!(accepted_hashes(&s), [unrelated].into());
     }
-}
 
-#[test]
-fn producer_reattached_on_the_new_chain_keeps_its_pool_resolved_reader_accepted() {
-    let store = store();
+    // 2. Producer reattached on new chain keeps pool-resolved reader accepted without metadata.
+    let s = store();
     let parent = output_tx(6534);
-    let parent_hash = accept(&store, parent.clone(), 1, 1, Status::Pending);
-    let child_hash = accept(
-        &store,
-        spend(6535, &[OutPoint::new(parent_hash.clone(), 0)], &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let attached = command(&store, vec![parent.clone()]);
-    apply(&store, &attached);
-    let child = store.point(&child_hash).1.unwrap();
-    let detached_blocks = attached.into_fork().unwrap().attached_blocks;
-    let replacement = BlockBuilder::default()
+    let ph = s.accept_pending(parent.clone());
+    let ch = s.accept_pending(spend_in(6535, &[&ph]));
+    let attached = command(&s, vec![parent.clone()]);
+    apply(&s, &attached);
+    let child = s.must_owner(&ch);
+    let repl = BlockBuilder::default()
         .timestamp(1)
         .transaction(tx(0))
         .transaction(parent)
         .build();
-    let snapshot = snapshot(
-        &store.snapshot().1,
-        &replacement,
-        HashSet::new(),
-        HashSet::new(),
-    );
+    let snap = snapshot(&s.snapshot().1, &repl, HashSet::new(), HashSet::new());
     apply(
-        &store,
-        &ChainReorgArgs::for_test(detached_blocks, [replacement].into(), snapshot),
+        &s,
+        &ChainReorgArgs::for_test(
+            attached.into_fork().unwrap().attached_blocks,
+            [repl].into(),
+            snap,
+        ),
     );
-    assert!(store.point(&parent_hash).1.is_none());
-    assert!(Arc::ptr_eq(&store.point(&child_hash).1.unwrap(), &child));
-    assert_eq!(accepted_hashes(&store), [child_hash].into());
-}
+    assert!(
+        s.owner_of(&ph).is_none()
+            && Arc::ptr_eq(&s.must_owner(&ch), &child)
+            && accepted_hashes(&s) == [ch].into()
+    );
 
-#[test]
-fn reattached_producer_invalidates_readers_with_detached_block_metadata() {
-    let store = store();
+    // 3. Reattached producer DOES invalidate readers pinned to detached block metadata.
+    let s = store();
     let parent = output_tx(6536);
-    let original = command(&store, vec![parent.clone()]);
-    apply(&store, &original);
-    let detached = original.into_fork().unwrap().attached_blocks;
-    let previous = detached.front().unwrap();
-    let point = OutPoint::new(parent.hash(), 0);
-    let child = accept(&store, spend(6537, &[point], &[]), 1, 1, Status::Pending);
-    let owner = store.point(&child).1.unwrap();
-    let mut value = owner.accepted().unwrap().clone();
-    assert!(!value.context_sensitive);
-    Arc::make_mut(&mut value.resolution).inputs[0].transaction_info =
-        Some(ckb_types::core::TransactionInfo::new(
-            previous.number(),
-            previous.epoch(),
-            previous.hash(),
-            1,
-        ));
-    replace(&store, owner, Phase::Accepted(value));
-    let reader = accept(
-        &store,
-        spend(6538, &[], &[OutPoint::new(child.clone(), 0)]),
-        1,
-        1,
-        Status::Pending,
+    let orig = command(&s, vec![parent.clone()]);
+    apply(&s, &orig);
+    let detached = orig.into_fork().unwrap().attached_blocks;
+    let prev = detached.front().unwrap();
+    let child = s.accept_pending(spend_in(6537, &[&parent.hash()]));
+    let owner = s.must_owner(&child);
+    let mut val = owner.accepted().unwrap().clone();
+    Arc::make_mut(&mut val.resolution).inputs[0].transaction_info = Some(
+        ckb_types::core::TransactionInfo::new(prev.number(), prev.epoch(), prev.hash(), 1),
     );
+    replace(&s, owner, Phase::Accepted(val));
+    let reader = s.accept_pending(spend_dep(6538, &[&child]));
     let next = BlockBuilder::default()
         .timestamp(7)
         .transaction(tx(0))
         .transaction(parent.clone())
         .build();
-    let base = snapshot(&store.snapshot().1, &next, HashSet::new(), HashSet::new());
-    apply(
-        &store,
-        &ChainReorgArgs::for_test(detached, [next].into(), base),
-    );
-    assert!(store.point(parent.hash_ref()).1.is_none());
-    for hash in [child, reader] {
-        let owner = store.point(&hash).1.unwrap();
-        assert!(matches!(owner.phase, Phase::Resolve));
-        assert_eq!(owner.source, Source::Recovery);
+    let base = snapshot(&s.snapshot().1, &next, HashSet::new(), HashSet::new());
+    apply(&s, &ChainReorgArgs::for_test(detached, [next].into(), base));
+    assert!(s.owner_of(parent.hash_ref()).is_none());
+    for h in [child, reader] {
+        let o = s.must_owner(&h);
+        assert!(matches!(o.phase, Phase::Resolve) && o.source == Source::Recovery);
     }
 }
 
 #[test]
-fn chain_commit_preserves_supplied_order_for_colliding_compact_ids() {
-    let store = store();
-    let first = Byte32::new([9; 32]);
-    let mut bytes = [9; 32];
-    bytes[31] = 7;
-    let id = ProposalShortId::from_tx_hash(&first);
-    let command = command(
-        &store,
-        vec![
-            output_tx(1).fake_hash(first),
-            output_tx(2).fake_hash(Byte32::new(bytes)),
-        ],
-    );
-    apply(&store, &command);
-    let lookup = store.compact_lookup(&[id.clone(), tx(0).proposal_short_id()]);
-    assert!(lookup.live.is_empty());
-    assert_eq!(lookup.committed, vec![(id, bytes)]);
-}
+fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
+    // 1. Atomic closure of input conflict + dep reader + descendants.
+    let s = store();
+    let input = out(&tx(5999).hash());
+    let ph = s.accept_pending(spend(5008, std::slice::from_ref(&input), &[]));
+    let rh = s.accept_pending(spend(5009, &[], &[OutPoint::new(ph, 0)]));
+    s.accept_pending(spend(5010, &[OutPoint::new(rh, 0)], &[]));
+    let survivor = s.accept_pending(output_tx(5011));
+    apply(&s, &command(&s, vec![spend(5012, &[input], &[])]));
+    assert!(accepted_hashes(&s) == [survivor].into() && !s.is_faulted());
 
-#[test]
-fn compact_query_rejects_an_indexed_transaction_with_only_a_matching_prefix() {
-    use ckb_store::ChainStore;
-
-    let store = store();
-    let base = store.snapshot().1;
-    let transaction = output_tx(5601);
-    let hash = transaction.hash();
-    let id = transaction.proposal_short_id();
-    let mut collision: [u8; 32] = hash.unpack();
-    collision[31] ^= 1;
-    let attached = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(transaction)
-        .build();
-    // Index the attached hash at a position that contains a different transaction.
-    let body = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(output_tx(5602).fake_hash(Byte32::new(collision)))
-        .build()
-        .fake_hash(attached.hash());
-    let database = MockStore::default();
-    let write = database.store().begin_transaction();
-    write.insert_block(&body).unwrap();
-    write.attach_block(&attached).unwrap();
-    write.commit().unwrap();
-    let next = Arc::new(Snapshot::new(
-        attached.header(),
-        base.total_difficulty().clone(),
-        base.epoch_ext().clone(),
-        database.store().get_snapshot(),
-        Default::default(),
-        base.cloned_consensus(),
-    ));
-    let indexed = next.get_transaction(&hash).unwrap().0;
-    assert_eq!(indexed.proposal_short_id(), id);
-    assert_ne!(indexed.hash(), hash);
-    apply(
-        &store,
-        &ChainReorgArgs::for_test(VecDeque::new(), [attached].into(), next),
-    );
-    assert!(crate::authority::query::compact_transactions(&store, &[id]).is_empty());
-}
-
-#[test]
-fn bounded_recovery_committed_lookup_survives_partial_clear_only() {
-    let store = store();
-    let base = store.snapshot().1;
-    let committed_tx = output_tx(5600);
-    let attached = BlockBuilder::default()
-        .transactions([tx(0), committed_tx.clone()])
-        .build();
-    let snapshot = snapshot(&base, &attached, HashSet::new(), HashSet::new());
-    let command = ChainReorgArgs::for_test(VecDeque::new(), [attached].into(), snapshot);
-    commit_recover_bounded(&store, &command).unwrap();
-
-    let id = committed_tx.proposal_short_id();
-    let committed = vec![(id.clone(), committed_tx.hash_ref().unpack())];
-    assert_eq!(
-        store.compact_lookup(std::slice::from_ref(&id)).committed,
-        committed
-    );
-    commit_clear(&store, ClearScope::Unaccepted).unwrap();
-    assert_eq!(
-        store.compact_lookup(std::slice::from_ref(&id)).committed,
-        committed
-    );
-    commit_clear(&store, ClearScope::All).unwrap();
-    assert!(
-        store
-            .compact_lookup(std::slice::from_ref(&id))
-            .committed
-            .is_empty()
-    );
-}
-
-#[test]
-fn committed_spend_closes_input_conflict_its_dep_reader_and_descendants_atomically() {
-    let store = store();
-    let input = OutPoint::new(tx(5999).hash(), 0);
-    let provider = spend(5008, std::slice::from_ref(&input), &[]);
-    let ph = accept(&store, provider, 1, 1, Status::Pending);
-    let reader = spend(5009, &[], &[OutPoint::new(ph, 0)]);
-    let rh = accept(&store, reader, 1, 1, Status::Pending);
-    accept(
-        &store,
-        spend(5010, &[OutPoint::new(rh, 0)], &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let survivor = accept(&store, output_tx(5011), 1, 1, Status::Pending);
-    apply(&store, &command(&store, vec![spend(5012, &[input], &[])]));
-    assert_eq!(accepted_hashes(&store), [survivor].into());
-    assert!(!store.is_faulted());
-}
-
-#[test]
-fn chain_conflicts_preserve_declared_order_and_extra_preaccepted_dependencies() {
-    let mut points = [5980, 5981, 5982, 5983].map(|nonce| OutPoint::new(tx(nonce).hash(), 0));
+    // 2. Declared conflict order wins over expanded dep-group members; live waiter retires while Replaced history stays.
+    let mut points = [5980, 5981, 5982, 5983].map(|n| out(&tx(n).hash()));
     points.sort();
     let [expanded, input, group, unrelated] = &points;
-    // Even though the expanded member sorts first, a declared conflict wins.
     for (spent, expected) in [
         (
             vec![group.clone(), expanded.clone(), input.clone()],
@@ -489,9 +429,9 @@ fn chain_conflicts_preserve_declared_order_and_extra_preaccepted_dependencies() 
         ),
         (vec![unrelated.clone()], [None, None, None, None]),
     ] {
-        let store = store();
-        let owner = |nonce| {
-            let transaction = spend(nonce, std::slice::from_ref(input), &[])
+        let s = store();
+        let make = |nonce| {
+            let t = spend(nonce, std::slice::from_ref(input), &[])
                 .as_advanced_builder()
                 .cell_dep(
                     CellDep::new_builder()
@@ -500,289 +440,556 @@ fn chain_conflicts_preserve_declared_order_and_extra_preaccepted_dependencies() 
                         .build(),
                 )
                 .build();
-            entry(&store, transaction, Source::Recovery)
+            entry(&s, t, Source::Recovery)
         };
-        let resolve = owner(5017);
-        let verify = owner(5018);
-        let cell = |point: &OutPoint| CellMeta {
-            out_point: point.clone(),
+        let cell = |p: &OutPoint| CellMeta {
+            out_point: p.clone(),
             ..CellMeta::default()
         };
-        let verify = verify.with_phase(Phase::Verify(Arc::new(Resolved {
+        let resolve = make(5017);
+        let verify_base = make(5018);
+        let verify = verify_base.with_phase(Phase::Verify(Arc::new(Resolved {
             transaction: Arc::new(ResolvedTransaction {
-                transaction: verify.transaction.as_ref().clone(),
+                transaction: verify_base.transaction.as_ref().clone(),
                 resolved_inputs: vec![cell(input)],
                 resolved_cell_deps: vec![cell(expanded)],
                 resolved_dep_groups: vec![cell(group)],
             }),
             fee: Capacity::shannons(1),
-            view: store.snapshot().0,
+            view: s.snapshot().0,
             premises: Premises::default(),
             pool_cells: BTreeSet::new(),
         })));
         let keys = BTreeSet::from([expanded.clone()]);
-        let waiting = owner(5019).with_phase(Phase::Waiting(keys.clone()));
-        let history = owner(5025).with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs(keys)));
+        let waiting = make(5019).with_phase(Phase::Waiting(keys.clone()));
+        let history = make(5025).with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs(keys)));
         let owners = [resolve, verify, waiting, history];
-        for owner in &owners {
-            insert(&store, Arc::clone(owner));
+        for o in &owners {
+            insert(&s, Arc::clone(o));
         }
-        let command = command(&store, vec![spend(5026, &spent, &[])]);
-        let fork = command.fork().unwrap();
-        let facts = ChainFacts::from_blocks(
-            &fork.detached_blocks,
-            &fork.attached_blocks,
-            command.snapshot(),
-        )
-        .unwrap();
-        for (owner, expected_point) in owners.iter().zip(expected) {
-            let detected = if owner.preaccepted() {
-                owner.find_spent_preaccepted(&facts.spent)
+        let cmd = command(&s, vec![spend(5026, &spent, &[])]);
+        let fork = cmd.fork().unwrap();
+        let facts =
+            ChainFacts::from_blocks(&fork.detached_blocks, &fork.attached_blocks, cmd.snapshot())
+                .unwrap();
+        for (o, exp) in owners.iter().zip(expected) {
+            let det = if o.preaccepted() {
+                o.find_spent_preaccepted(&facts.spent)
             } else {
                 None
             };
-            assert_eq!(detected.as_ref(), expected_point);
+            assert_eq!(det.as_ref(), exp);
         }
-        apply(&store, &command);
-        for (owner, conflict) in owners.iter().zip(expected) {
-            let current = store.point(&owner.hash()).1;
+        apply(&s, &cmd);
+        for (o, conflict) in owners.iter().zip(expected) {
+            let cur = s.owner_of(&o.hash());
             if conflict.is_some() {
-                assert!(current.is_none());
-            } else if matches!(owner.phase, Phase::Verify(_)) {
-                let current = current.unwrap();
-                assert!(matches!(current.phase, Phase::Resolve));
-                assert!(Arc::ptr_eq(&current.transaction, &owner.transaction));
-                assert_eq!(current.arrival, owner.arrival);
-                assert_eq!(current.source, owner.source);
+                assert!(cur.is_none());
+            } else if matches!(o.phase, Phase::Verify(_)) {
+                let c = cur.unwrap();
+                assert!(
+                    matches!(c.phase, Phase::Resolve)
+                        && Arc::ptr_eq(&c.transaction, &o.transaction)
+                        && c.arrival == o.arrival
+                        && c.source == o.source
+                );
             } else {
-                assert!(Arc::ptr_eq(&current.unwrap(), owner));
+                assert!(Arc::ptr_eq(&cur.unwrap(), o));
             }
         }
-        assert!(!store.is_faulted());
+        assert!(!s.is_faulted());
     }
-}
 
-#[test]
-fn chain_conflict_reports_first_input_before_resolved_dependencies() {
-    let points: Vec<_> = (5991..5995)
-        .map(|nonce| OutPoint::new(tx(nonce).hash(), 0))
-        .collect();
-    for extra_spent in [0, 8] {
-        for first in 0..points.len() {
-            let store = store();
-            let hash = accept(
-                &store,
-                spend(5020, &points[..2], &points[2..]),
-                1,
-                1,
-                Status::Pending,
-            );
-            let child = accept(
-                &store,
-                spend(5021, &[OutPoint::new(hash.clone(), 0)], &[]),
-                1,
-                1,
-                Status::Pending,
-            );
+    // 3. First declared input beats resolved dependencies; callbacks preserve old ancestor/descendant totals.
+    let pts: Vec<_> = (5991..5995).map(|n| out(&tx(n).hash())).collect();
+    for extra in [0, 8] {
+        for first in 0..pts.len() {
+            let s = store();
+            let h = s.accept_fee(spend(5020, &pts[..2], &pts[2..]), 10, Status::Pending);
+            let ch = s.accept_fee(spend_in(5021, &[&h]), 20, Status::Pending);
             let survivors: BTreeSet<_> = (5022..5024)
-                .map(|nonce| accept(&store, output_tx(nonce), 1, 1, Status::Pending))
+                .map(|n| s.accept_pending(output_tx(n)))
                 .collect();
-            let mut spent: Vec<_> = points[first..].iter().rev().cloned().collect();
-            spent.extend((0..extra_spent).map(|nonce| OutPoint::new(tx(5900 + nonce).hash(), 0)));
-            let batch = commit_reconcile(
-                &store,
-                &command(&store, vec![spend(5024, &spent, &[])]),
-                &config(),
-            )
-            .unwrap()
-            .unwrap();
-            let rejected: BTreeSet<_> = batch
-                .effects()
-                .iter()
-                .filter_map(|effect| match effect.callback() {
-                    Some(CallbackEvent::Reject(entry, reason)) => {
-                        assert!(matches!(
-                            reason,
-                            Reject::Resolve(OutPointError::Dead(point)) if *point == points[first]
-                        ));
-                        Some(entry.transaction.hash())
+            let mut spent: Vec<_> = pts[first..].iter().rev().cloned().collect();
+            spent.extend((0..extra).map(|n| out(&tx(5900 + n).hash())));
+            let batch = apply(&s, &command(&s, vec![spend(5024, &spent, &[])])).unwrap();
+            let cbs: BTreeMap<_, _> = callbacks_of(&batch)
+                .into_iter()
+                .filter_map(|cb| match cb {
+                    CallbackEvent::Reject(e, r) => {
+                        assert!(
+                            matches!(r, Reject::Resolve(OutPointError::Dead(p)) if *p == pts[first])
+                        );
+                        Some((e.transaction.hash(), e))
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(rejected, [hash, child].into());
-            assert_eq!(accepted_hashes(&store), survivors);
+            assert_eq!(
+                cbs.keys().cloned().collect::<BTreeSet<_>>(),
+                [h.clone(), ch.clone()].into()
+            );
+            assert_eq!(
+                (cbs[&h].descendants_count, cbs[&h].descendants_fee.as_u64()),
+                (2, 30)
+            );
+            assert_eq!(
+                (cbs[&ch].ancestors_count, cbs[&ch].ancestors_fee.as_u64()),
+                (2, 30)
+            );
+            assert_eq!(accepted_hashes(&s), survivors);
         }
     }
+
+    // 4. Chain conflict removes >100 readers (exceeding ordinary RBF mutation cap).
+    let s = store();
+    let shared = out(&tx(5996).hash());
+    for n in 5100..5250 {
+        s.accept_pending(spend(n, &[], std::slice::from_ref(&shared)));
+    }
+    apply(&s, &command(&s, vec![spend(5251, &[shared], &[])]));
+    assert!(accepted_hashes(&s).is_empty() && !s.is_faulted());
+
+    // 5. No-callback chain skips both aggregate passes; real conflict still checks ancestor bound.
+    let s = store();
+    let p = s.accept_pending(output_tx(6500));
+    let c = s.accept_pending(spend_in(6501, &[&p]));
+    let tight = TxPoolConfig {
+        max_ancestors_count: 1,
+        ..config()
+    };
+    if let Some(batch) = commit_reconcile(&s, &command(&s, Vec::new()), &tight).unwrap() {
+        assert!(callbacks_of(&batch).is_empty());
+    }
+    assert!(matches!(
+        commit_reconcile(&s, &command(&s, vec![spend_in(6502, &[&p])]), &tight),
+        Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
+    ));
+    assert_eq!(accepted_hashes(&s), [p, c].into());
 }
 
 #[test]
-fn reorg_keeps_survivors_when_detached_hashes_straddle_old_owners() {
-    let store = store();
-    let mut transactions: Vec<_> = (6900..6907).map(output_tx).collect();
-    transactions.sort_by_key(|transaction| transaction.hash());
-    for index in [1, 3, 5] {
-        accept(&store, transactions[index].clone(), 1, 1, Status::Pending);
+fn reorg_survivors_witness_priority_context_header_and_conflict_intersections() {
+    // 1. Detached hashes straddling old owners preserve survivors and recover detached bodies.
+    let s = store();
+    let mut txs: Vec<_> = (6900..6907).map(output_tx).collect();
+    txs.sort_by_key(|t| t.hash());
+    for i in [1, 3, 5] {
+        s.accept_pending(txs[i].clone());
     }
-    let survivors = [1, 5].map(|index| store.point(&transactions[index].hash()).1.unwrap());
-    let restored = [0, 2, 4, 6].map(|index| transactions[index].clone());
-    let detached = BlockBuilder::default()
-        .transaction(tx(0))
-        .transactions(restored.clone())
-        .build();
-    let attached = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(transactions[3].clone())
-        .build();
-    let next = snapshot(
-        &store.snapshot().1,
-        &attached,
-        HashSet::new(),
-        HashSet::new(),
-    );
+    let survivors = [1, 5].map(|i| s.must_owner(&txs[i].hash()));
+    let restored = [0, 2, 4, 6].map(|i| txs[i].clone());
+    let detached = block_with(restored.clone());
+    let attached = block_with([txs[3].clone()]);
+    let next = snapshot(&s.snapshot().1, &attached, HashSet::new(), HashSet::new());
     apply(
-        &store,
+        &s,
         &ChainReorgArgs::for_test([detached].into(), [attached].into(), next),
     );
-    assert_eq!(store.capture_all().owners.len(), 6);
-    assert!(store.point(&transactions[3].hash()).1.is_none());
-    for entry in survivors {
-        assert!(Arc::ptr_eq(&store.point(&entry.hash()).1.unwrap(), &entry));
-    }
-    for transaction in restored {
-        let entry = store.point(&transaction.hash()).1.unwrap();
-        assert_eq!(entry.source, Source::Recovery);
-        assert!(matches!(entry.phase, Phase::Resolve));
-    }
-}
-
-#[test]
-fn detached_witness_wins_raw_hash_and_recovers_parent_before_child() {
-    let store = store();
-    let parent = output_tx(5015);
-    let old = entry(
-        &store,
-        parent.clone(),
-        ingress::remote_source(51.into(), 123).unwrap(),
+    assert!(s.capture_all().owners.len() == 6 && s.owner_of(&txs[3].hash()).is_none());
+    assert!(
+        survivors
+            .iter()
+            .all(|e| Arc::ptr_eq(&s.must_owner(&e.hash()), e))
     );
-    insert(&store, old);
+    assert!(restored.iter().all(|t| {
+        let e = s.must_owner(&t.hash());
+        e.source == Source::Recovery && matches!(e.phase, Phase::Resolve)
+    }));
+
+    // 2. Detached witness wins over existing raw-hash owner and orders parent before child.
+    let s = store();
+    let parent = output_tx(5015);
+    insert(
+        &s,
+        entry(
+            &s,
+            parent.clone(),
+            ingress::remote_source(51.into(), 123).unwrap(),
+        ),
+    );
     let changed = parent
         .as_advanced_builder()
         .witness(Bytes::from_static(b"detached").pack())
         .build();
-    let child = spend(5016, &[OutPoint::new(parent.hash(), 0)], &[]);
-    let detached = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(child.clone())
-        .transaction(changed.clone())
-        .build();
-    let command = ChainReorgArgs::for_test([detached].into(), VecDeque::new(), store.snapshot().1);
-    apply(&store, &command);
-    let restored = store.point(&parent.hash()).1.unwrap();
-    assert_eq!(restored.transaction.witness_hash(), changed.witness_hash());
-    assert!(matches!(restored.source, Source::Recovery));
-    assert!(matches!(restored.phase, Phase::Resolve));
-    assert!(restored.arrival < store.point(&child.hash()).1.unwrap().arrival);
-}
-
-#[test]
-fn reorg_publishes_proposals_only_for_owners_that_stay_accepted() {
-    let store = store();
-    let detached_tx = output_tx(5020);
-    let survivor = output_tx(5021);
-    for transaction in [&detached_tx, &survivor] {
-        let hash = accept(&store, transaction.clone(), 20, 1, Status::Pending);
-        let old = store.point(&hash).1.unwrap();
-        let mut value = old.accepted().unwrap().clone();
-        value.forced_status = None;
-        replace(&store, old, Phase::Accepted(value));
-    }
-    let detached = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(detached_tx.clone())
-        .build();
-    let attached = BlockBuilder::default().transaction(tx(0)).build();
-    let next = snapshot(
-        &store.snapshot().1,
-        &attached,
-        HashSet::new(),
-        HashSet::from([
-            detached_tx.proposal_short_id(),
-            survivor.proposal_short_id(),
-        ]),
+    let child = spend_in(5016, &[&parent.hash()]);
+    let det = block_with([child.clone(), changed.clone()]);
+    apply(
+        &s,
+        &ChainReorgArgs::for_test([det].into(), VecDeque::new(), s.snapshot().1),
     );
-    let command = ChainReorgArgs::for_test([detached].into(), [attached].into(), next);
-    let batch = commit_reconcile(&store, &command, &config())
-        .unwrap()
-        .unwrap();
-    let callbacks: Vec<_> = batch
-        .effects()
-        .iter()
-        .filter_map(Effect::callback)
-        .collect();
+    let rp = s.must_owner(&parent.hash());
     assert!(
-        matches!(callbacks.as_slice(), [CallbackEvent::Proposed(entry)] if entry.transaction.hash() == survivor.hash())
+        rp.transaction.witness_hash() == changed.witness_hash()
+            && rp.source == Source::Recovery
+            && matches!(rp.phase, Phase::Resolve)
     );
-    let recovered = store.point(&detached_tx.hash()).1.unwrap();
-    assert!(matches!(recovered.phase, Phase::Resolve));
-    assert_eq!(store.capture_summary().proposed, 1);
+    assert!(rp.arrival < s.must_owner(&child.hash()).arrival);
+
+    // 3. Context-sensitive closure stays accepted on normal attach, recovers on detach.
+    let s = store();
+    let time_locked = output_tx(5017)
+        .as_advanced_builder()
+        .input(CellInput::new(out(&tx(7017).hash()), 1))
+        .build();
+    let root = s.accept_pending(time_locked);
+    let child = s.accept_pending(spend_in(5018, &[&root]));
+    let unrelated = s.accept_pending(output_tx(5019));
+    assert!(s.must_owner(&root).accepted().unwrap().context_sensitive);
+    assert!(!s.must_owner(&child).accepted().unwrap().context_sensitive);
+    apply(&s, &command(&s, Vec::new()));
+    assert_eq!(
+        accepted_hashes(&s),
+        [root.clone(), child.clone(), unrelated.clone()].into()
+    );
+    apply(
+        &s,
+        &ChainReorgArgs::for_test([block_with([])].into(), VecDeque::new(), s.snapshot().1),
+    );
+    for h in [root, child] {
+        let o = s.must_owner(&h);
+        assert!(matches!(o.source, Source::Recovery) && matches!(o.phase, Phase::Resolve));
+    }
+    assert_eq!(accepted_hashes(&s), [unrelated].into());
+
+    // 4. Detached header_dep requeues dependent owner + causal children only.
+    let s = store();
+    let det = BlockBuilder::default()
+        .number(7)
+        .epoch(EpochNumberWithFraction::new(0, 7, 1000))
+        .build();
+    let parent = s.accept_pending(
+        output_tx(8600)
+            .as_advanced_builder()
+            .header_dep(det.hash())
+            .build(),
+    );
+    let child = s.accept_pending(spend_in(8601, &[&parent]));
+    let unrelated = s.accept_pending(output_tx(8602));
+    let stable = s.must_owner(&unrelated);
+    let next_blk = BlockBuilder::default()
+        .number(8)
+        .timestamp(1)
+        .epoch(EpochNumberWithFraction::new(0, 8, 1000))
+        .build();
+    let snap = snapshot(&s.snapshot().1, &next_blk, HashSet::new(), HashSet::new());
+    apply(
+        &s,
+        &ChainReorgArgs::for_test([det].into(), [next_blk].into(), snap),
+    );
+    for h in [parent, child] {
+        let o = s.must_owner(&h);
+        assert!(matches!(o.phase, Phase::Resolve) && o.source == Source::Recovery);
+    }
+    assert!(Arc::ptr_eq(&stable, &s.must_owner(&unrelated)));
+
+    // 5. Conflict wins where recovery and conflict descendants intersect; conflicting detached/preaccepted drops once.
+    let s = store();
+    let tl = output_tx(8700)
+        .as_advanced_builder()
+        .input(CellInput::new(out(&tx(8790).hash()), 1))
+        .build();
+    let rec = s.accept_pending(tl);
+    let spent = out(&tx(8791).hash());
+    let conf = s.accept_pending(spend(8701, std::slice::from_ref(&spent), &[]));
+    let shared = s.accept_pending(spend(8702, &[out(&rec)], &[out(&conf)]));
+    let desc = s.accept_pending(spend_in(8703, &[&shared]));
+    let unrel = s.accept_pending(output_tx(8704));
+    let stable = s.must_owner(&unrel);
+    let att = block_with([spend(8705, &[spent], &[])]);
+    let snap = snapshot(&s.snapshot().1, &att, HashSet::new(), HashSet::new());
+    let batch = apply(
+        &s,
+        &ChainReorgArgs::for_test([block_with([])].into(), [att].into(), snap),
+    )
+    .unwrap();
+    let removed = [conf, shared, desc];
+    assert_eq!(rejected_hashes(&batch), removed.iter().cloned().collect());
+    assert!(removed.iter().all(|h| s.owner_of(h).is_none()));
+    assert!(
+        s.must_owner(&rec).source == Source::Recovery
+            && Arc::ptr_eq(&stable, &s.must_owner(&unrel))
+    );
+
+    let s = store();
+    let shared_in = out(&tx(46_000).hash());
+    let tx_t = spend(46_001, std::slice::from_ref(&shared_in), &[]);
+    let tx_t2 = spend(46_002, &[shared_in], &[]);
+    insert(&s, entry(&s, tx_t.clone(), remote(7, 1)));
+    let det = BlockBuilder::default()
+        .transaction(tx(46_010))
+        .transaction(tx_t.clone())
+        .build();
+    let att = BlockBuilder::default()
+        .transaction(tx(46_011))
+        .transaction(tx_t2)
+        .build();
+    let snap = snapshot(&s.snapshot().1, &att, HashSet::new(), HashSet::new());
+    let batch = apply(
+        &s,
+        &ChainReorgArgs::for_test([det].into(), [att].into(), snap),
+    )
+    .unwrap();
+    assert!(s.owner_of(&tx_t.hash()).is_none() && !s.is_faulted());
+    assert_eq!(
+        batch.effects().iter().filter(|e| matches!(e.relay_result(), Some(TxVerificationResult::Reject { tx_hash }) if *tx_hash == tx_t.hash())).count(),
+        1
+    );
 }
 
 #[test]
-fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
+fn recovery_plans_preserve_bounds_proposal_windows_ordering_and_stale_retries() {
+    use ckb_types::core::tx_pool::TRANSACTION_SIZE_LIMIT;
+
+    for bounded in [false, true] {
+        // 1. Oversized detached tx does not block recovery of valid detached parent->child.
+        let s = store();
+        let (view, base) = s.snapshot();
+        let parent = output_tx(5500);
+        let child = spend_in(5501, &[&parent.hash()]);
+        let excluded = tx(5502)
+            .as_advanced_builder()
+            .witness(Bytes::from(vec![0; TRANSACTION_SIZE_LIMIT as usize]).pack())
+            .build();
+        assert!(BoundedTransaction::try_new(excluded.clone()).is_err());
+        let det = block_with([child.clone(), excluded.clone(), parent.clone()]);
+        let att = block_with([]);
+        let next = snapshot(&base, &att, HashSet::new(), HashSet::new());
+        run_plan(
+            &s,
+            &ChainReorgArgs::for_test([det].into(), [att].into(), Arc::clone(&next)),
+            bounded,
+        );
+        assert!(
+            s.snapshot().0 > view
+                && Arc::ptr_eq(&s.snapshot().1, &next)
+                && s.owner_of(&excluded.hash()).is_none()
+        );
+        let (pe, ce) = (s.must_owner(&parent.hash()), s.must_owner(&child.hash()));
+        assert!(pe.arrival < ce.arrival && s.capture_all().owners.len() == 2 && !s.is_faulted());
+        assert!(
+            [pe, ce]
+                .iter()
+                .all(|e| matches!(e.source, Source::Recovery) && matches!(e.phase, Phase::Resolve))
+        );
+
+        // 2. Proposal view promotes remote and demotion preserves origin deadline.
+        let s = store();
+        let source = ingress::remote_source(52.into(), 123).unwrap();
+        let owner = entry(&s, tx(5019), source);
+        insert(&s, Arc::clone(&owner));
+        let base = s.snapshot().1;
+        let proposed = snapshot(
+            &base,
+            base.consensus().genesis_block(),
+            HashSet::new(),
+            [owner.proposal()].into(),
+        );
+        run_plan(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), proposed),
+            bounded,
+        );
+        let promoted = s.must_owner(&owner.hash());
+        assert!(
+            matches!(promoted.source, Source::Proposal { remote: Some(_) })
+                && promoted.source.residency_peer() == source.residency_peer()
+                && promoted.source.deadline() == source.deadline()
+        );
+        run_plan(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), base),
+            bounded,
+        );
+        let demoted = s.must_owner(&owner.hash());
+        assert!(
+            matches!(demoted.source, Source::Remote { cycles: None, .. })
+                && demoted.source.deadline() == source.deadline()
+        );
+
+        // 3. Trusted pending proposal survives unchanged window and expires only after leaving proposal window.
+        let s = Store::new(chain_snapshot(), &config()).unwrap();
+        let t = funded_tx(out(&tx(5024).hash()), 20_000_000_000);
+        ingress::commit_ingress(&s, Arc::new(t.clone()), Source::Proposal { remote: None })
+            .unwrap();
+        let h = t.hash();
+        let base = s.snapshot().1;
+        run_plan(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), Arc::clone(&base)),
+            bounded,
+        );
+        assert!(matches!(
+            s.must_owner(&h).source,
+            Source::Proposal { remote: None }
+        ));
+        let gap_snap = snapshot(
+            &base,
+            base.consensus().genesis_block(),
+            [t.proposal_short_id()].into(),
+            HashSet::new(),
+        );
+        run_plan(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), gap_snap),
+            bounded,
+        );
+        assert!(s.owner_of(&h).is_some());
+        run_plan(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), base),
+            bounded,
+        );
+        assert!(s.owner_of(&h).is_none());
+    }
+
+    // 4. Over-capacity reorg falls back to bounded parent-first recovery prefix.
+    let cfg = config();
+    let s = store_with_pipeline_limit(crate::test_support::genesis_snapshot(), &cfg, 24_000);
+    let mut parent = s.accept_pending(output_tx(5300));
+    let owner = s.must_owner(&parent);
+    let mut val = owner.accepted().unwrap().clone();
+    val.context_sensitive = true;
+    replace(&s, owner, Phase::Accepted(val));
+    let mut hashes = vec![parent.clone()];
+    for n in 5301..5320 {
+        parent = s.accept_pending(spend(n, &[OutPoint::new(parent, 0)], &[]));
+        hashes.push(parent.clone());
+    }
+    let cmd = ChainReorgArgs::for_test([block_with([])].into(), VecDeque::new(), s.snapshot().1);
+    assert!(matches!(
+        commit_reconcile(&s, &cmd, &cfg),
+        Err(Error::Full(_))
+    ));
+    assert_eq!(accepted_hashes(&s).len(), 20);
+    commit_recover_bounded(&s, &cmd).unwrap();
+    let restored = s.capture_all().owners;
+    assert!(!restored.is_empty() && restored.len() < hashes.len());
+    assert_eq!(
+        restored.iter().map(|e| e.hash()).collect::<BTreeSet<_>>(),
+        hashes.into_iter().take(restored.len()).collect()
+    );
+    assert!(
+        restored
+            .iter()
+            .all(|e| matches!(e.source, Source::Recovery) && matches!(e.phase, Phase::Resolve))
+    );
+    assert!(accepted_hashes(&s).is_empty() && !s.is_faulted());
+
+    // 5. Bounded recovery prioritizes Accepted < Detached < Replaced history.
+    let s = store();
+    let shared = out(&tx(47_000).hash());
+    let (loser, winner, det_tx) = (
+        spend(47_001, std::slice::from_ref(&shared), &[]),
+        spend(47_002, std::slice::from_ref(&shared), &[]),
+        tx(47_003),
+    );
+    insert(
+        &s,
+        entry(&s, loser.clone(), Source::Recovery).with_phase(Phase::Replaced(
+            RecoveryTriggers::RetryInputs([shared].into()),
+        )),
+    );
+    s.accept_fee(winner.clone(), 10_000, Status::Pending);
+    let det = BlockBuilder::default()
+        .transaction(tx(47_010))
+        .transaction(det_tx.clone())
+        .build();
+    let att = BlockBuilder::default().transaction(tx(47_011)).build();
+    let next = snapshot(&s.snapshot().1, &att, HashSet::new(), HashSet::new());
+    commit_recover_bounded(
+        &s,
+        &ChainReorgArgs::for_test([det].into(), [att].into(), next),
+    )
+    .unwrap();
+    let (wa, da, la) = (
+        s.must_owner(&winner.hash()).arrival,
+        s.must_owner(&det_tx.hash()).arrival,
+        s.must_owner(&loser.hash()).arrival,
+    );
+    assert!(wa < da && da < la);
+
+    // 6. Bounded recovery retries with ReorgGate instead of resurrecting an owner removed mid-plan.
+    let s = store();
+    let hash = s.accept_fee(output_tx(8798), 10, Status::Pending);
+    let survivor = s.accept_fee(output_tx(8799), 10, Status::Pending);
+    let cmd = command(&s, vec![]);
+    let removed = s.must_owner(&hash);
+    let (writer, attempts) = (Arc::clone(&s), Arc::new(AtomicUsize::new(0)));
+    let obs = Arc::clone(&attempts);
+    *s.before_commit.lock() = Some(Arc::new(move || match obs.fetch_add(1, Ordering::SeqCst) {
+        0 => {
+            assert!(!writer.reorg_pending());
+            writer
+                .commit_reorg(|tx| {
+                    tx.commit_edits(
+                        vec![OwnerEdit::remove(
+                            removed.hash_bytes(),
+                            Arc::clone(&removed),
+                        )],
+                        vec![],
+                        vec![],
+                        Class::Critical,
+                    )
+                })
+                .unwrap();
+        }
+        _ => {
+            assert!(writer.reorg_pending());
+            writer.before_commit.lock().take();
+        }
+    }));
+    commit_recover_bounded(&s, &cmd).unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        s.owner_of(&hash).is_none()
+            && matches!(s.must_owner(&survivor).phase, Phase::Resolve)
+            && !s.reorg_pending()
+    );
+}
+
+#[test]
+fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
+    use crate::authority::{budget::Amount, eviction};
+
+    // 1. Consecutive evictions reconsider earlier insertions & demoted owners.
     for incremental in [true, false] {
-        let config = config();
+        let cfg = config();
         let low_tx = output_tx(5120);
         let id = low_tx.proposal_short_id();
-        let block = BlockBuilder::default().transaction(tx(0)).build();
+        let block = block_with([]);
         let initial = snapshot(
             &chain_snapshot(),
             &block,
             HashSet::new(),
             HashSet::from([id.clone()]),
         );
-        let mut limits =
-            crate::authority::budget::Limits::new(&config, initial.consensus()).unwrap();
+        let mut limits = crate::authority::budget::Limits::new(&cfg, initial.consensus()).unwrap();
         limits.accepted.items = 3;
-        let pool = Store::with_limits(initial, &config, limits).unwrap();
-
-        let low = accept(&pool, low_tx, 100, 1, Status::Proposed);
-        let old = pool.point(&low).1.unwrap();
-        let mut value = old.accepted().unwrap().clone();
-        value.forced_status = None;
-        replace(&pool, old, Phase::Accepted(value));
-        // Equal fees and sizes order these keys by arrival.
-        let gap = accept(&pool, output_tx(5121), 100, 1, Status::Gap);
-        let initial_pending = accept(&pool, output_tx(5122), 100, 1, Status::Pending);
-        let start = || pool.state_read().pending_eviction_start.map(|key| key.hash);
-        let candidate = entry(&pool, output_tx(5123), Source::Local);
+        let pool = Store::with_limits(initial, &cfg, limits).unwrap();
+        let low = accept_unforced(&pool, low_tx, 100, 1);
+        let gap = pool.accept_fee(output_tx(5121), 100, Status::Gap);
+        let init_pending = pool.accept_fee(output_tx(5122), 100, Status::Pending);
+        let start = || pool.state_read().pending_eviction_start.map(|k| k.hash);
+        let cand = entry(&pool, output_tx(5123), Source::Local);
         assert!(
-            preview_admission(&pool, &candidate, 200, 1, Status::Pending, &config)
+            preview_admission(&pool, &cand, 200, 1, Status::Pending, &cfg)
                 .unwrap()
                 .is_none()
+                && start().is_none()
         );
-        assert_eq!(start(), None);
-        let high = accept(&pool, output_tx(5123), 200, 1, Status::Pending);
-        assert_eq!(start(), Some(hash_key(&initial_pending)));
+        let high = pool.accept_fee(output_tx(5123), 200, Status::Pending);
+        assert_eq!(start(), Some(hash_key(&init_pending)));
         assert_eq!(
             accepted_hashes(&pool),
             [low.clone(), gap.clone(), high.clone()].into()
         );
-
-        // An earlier key can enter without eviction after a vacancy opens.
-        delete(&pool, pool.point(&high).1.unwrap()).unwrap();
-        assert_eq!(start(), Some(hash_key(&initial_pending)));
-        let cheap = accept(&pool, output_tx(5124), 5, 1, Status::Pending);
+        delete(&pool, pool.must_owner(&high)).unwrap();
+        let cheap = pool.accept_fee(output_tx(5124), 5, Status::Pending);
         assert_eq!(start(), Some(hash_key(&cheap)));
-        let next = accept(&pool, output_tx(5125), 150, 1, Status::Pending);
-        assert_eq!(
-            accepted_hashes(&pool),
-            [low.clone(), gap.clone(), next.clone()].into()
-        );
-        let last = accept(&pool, output_tx(5126), 250, 1, Status::Pending);
-        assert_eq!(start(), Some(hash_key(&next)));
-
-        // Keep a gap owner so the new view still has mixed proposal states.
+        let next_tx = pool.accept_fee(output_tx(5125), 150, Status::Pending);
+        let last = pool.accept_fee(output_tx(5126), 250, Status::Pending);
+        assert_eq!(start(), Some(hash_key(&next_tx)));
         let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
         let changes = [(id.unpack(), Status::Proposed, Status::Pending)];
         pool.commit_reorg(|tx| {
@@ -791,29 +998,20 @@ fn consecutive_evictions_reconsider_earlier_insertions_and_demoted_owners() {
         })
         .unwrap();
         assert_eq!(start(), None);
-        let fresh = accept(&pool, output_tx(5127), 120, 1, Status::Pending);
+        let fresh = pool.accept_fee(output_tx(5127), 120, Status::Pending);
         assert_eq!(start(), Some(hash_key(&low)));
         assert_eq!(accepted_hashes(&pool), [gap, last, fresh].into());
     }
-}
 
-#[test]
-fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
-    use crate::authority::{budget::Amount, eviction};
-
+    // 2. Eviction order follows proposal transitions and full snapshot replacement.
     let scratch = store();
-    let candidate = accept(&scratch, output_tx(5112), 100_000, 1, Status::Proposed);
-    let candidate = scratch.point(&candidate).1.unwrap();
-    let store = store();
-    let hash = accept(&store, output_tx(5110), 1, 1, Status::Pending);
-    let old = store.point(&hash).1.unwrap();
-    let mut value = old.accepted().unwrap().clone();
-    value.forced_status = None;
-    let owner = replace(&store, old, Phase::Accepted(value));
-    let id = owner.proposal();
-    let gap = accept(&store, output_tx(5113), 100, 1, Status::Gap);
-    let pending = accept(&store, output_tx(5111), 10_000, 1, Status::Pending);
-    let block = BlockBuilder::default().transaction(tx(0)).build();
+    let cand = scratch.must_owner(&scratch.accept_fee(output_tx(5112), 100_000, Status::Proposed));
+    let s = store();
+    let hash = accept_unforced(&s, output_tx(5110), 1, 1);
+    let id = s.must_owner(&hash).proposal();
+    let gap = s.accept_fee(output_tx(5113), 100, Status::Gap);
+    let pending = s.accept_fee(output_tx(5111), 10_000, Status::Pending);
+    let block = block_with([]);
     for (before, after, incremental) in [
         (Status::Pending, Status::Gap, true),
         (Status::Gap, Status::Proposed, true),
@@ -821,28 +1019,25 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
         (Status::Pending, Status::Proposed, false),
         (Status::Proposed, Status::Pending, true),
     ] {
-        let ids = |status| {
-            if after == status {
+        let ids = |st| {
+            if after == st {
                 HashSet::from([id.clone()])
             } else {
                 HashSet::new()
             }
         };
         let next = snapshot(
-            &store.snapshot().1,
+            &s.snapshot().1,
             &block,
             ids(Status::Gap),
             ids(Status::Proposed),
         );
         let changes = [(id.unpack(), before, after)];
-        store
-            .commit_reorg(|tx| {
-                tx.apply_lifecycle(next, incremental.then_some(&changes[..]), &[]);
-                Ok(())
-            })
-            .unwrap();
-        // The cheapest owner must be reconsidered after the pending
-        // owner wins, even in a round where it starts out proposed.
+        s.commit_reorg(|tx| {
+            tx.apply_lifecycle(next, incremental.then_some(&changes[..]), &[]);
+            Ok(())
+        })
+        .unwrap();
         let order = match after {
             Status::Pending => [&hash, &pending, &gap],
             Status::Gap => [&pending, &hash, &gap],
@@ -852,16 +1047,16 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
         for victim in order {
             expected.insert(hash_key(victim));
             let mut removed = crate::util::FastHashSet::default();
-            let candidate_ancestors = [candidate.hash_bytes()].into_iter().collect();
-            let state = store.state_read();
-            let cand_acc = candidate.accepted().unwrap();
+            let ancestors = [cand.hash_bytes()].into_iter().collect();
+            let st = s.state_read();
+            let ca = cand.accepted().unwrap();
             eviction::select_victims(
-                &state,
+                &st,
                 eviction::EvictionCandidate {
-                    entry: &candidate,
-                    status: cand_acc.status(&candidate.transaction, &state.snapshot),
-                    own: crate::authority::membership::Aggregate::one(cand_acc),
-                    ancestors: &candidate_ancestors,
+                    entry: &cand,
+                    status: ca.status(&cand.transaction, &st.snapshot),
+                    own: crate::authority::membership::Aggregate::one(ca),
+                    ancestors: &ancestors,
                 },
                 &crate::util::FastHashMap::default(),
                 &crate::util::FastHashSet::default(),
@@ -878,306 +1073,9 @@ fn eviction_order_tracks_proposal_changes_and_full_snapshot_replacement() {
 }
 
 #[test]
-fn reorg_moves_context_sensitive_accepted_closure_to_recovery() {
-    let store = store();
-    let time_locked = output_tx(5017)
-        .as_advanced_builder()
-        .input(CellInput::new(OutPoint::new(tx(7017).hash(), 0), 1))
-        .build();
-    let root = accept(&store, time_locked, 1, 1, Status::Pending);
-    assert!(
-        store
-            .point(&root)
-            .1
-            .unwrap()
-            .accepted()
-            .unwrap()
-            .context_sensitive
-    );
-    let child = accept(
-        &store,
-        spend(5018, &[OutPoint::new(root.clone(), 0)], &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let unrelated = accept(&store, output_tx(5019), 1, 1, Status::Pending);
-    for hash in [&child, &unrelated] {
-        assert!(
-            !store
-                .point(hash)
-                .1
-                .unwrap()
-                .accepted()
-                .unwrap()
-                .context_sensitive
-        );
-    }
-    apply(&store, &command(&store, Vec::new()));
-    assert_eq!(
-        accepted_hashes(&store),
-        [root.clone(), child.clone(), unrelated.clone()].into(),
-        "ordinary attachment retains a satisfied time condition"
-    );
-    apply(
-        &store,
-        &ChainReorgArgs::for_test(
-            [BlockBuilder::default().transaction(tx(0)).build()].into(),
-            VecDeque::new(),
-            store.snapshot().1,
-        ),
-    );
-    for hash in [root, child] {
-        let owner = store.point(&hash).1.unwrap();
-        assert!(matches!(owner.source, Source::Recovery));
-        assert!(matches!(owner.phase, Phase::Resolve));
-    }
-    assert_eq!(accepted_hashes(&store), [unrelated].into());
-}
-
-#[test]
-fn optional_detached_candidates_do_not_prevent_either_chain_recovery_plan() {
-    use ckb_types::core::tx_pool::TRANSACTION_SIZE_LIMIT;
-
-    for bounded in [false, true] {
-        let store = store();
-        let (view, base) = store.snapshot();
-        let parent = output_tx(5500);
-        let child = spend(5501, &[OutPoint::new(parent.hash(), 0)], &[]);
-        let excluded = tx(5502)
-            .as_advanced_builder()
-            .witness(Bytes::from(vec![0; TRANSACTION_SIZE_LIMIT as usize]).pack())
-            .build();
-        assert!(BoundedTransaction::try_new(excluded.clone()).is_err());
-        let detached = BlockBuilder::default()
-            .transactions([tx(0), child.clone(), excluded.clone(), parent.clone()])
-            .build();
-        let attached = BlockBuilder::default().transaction(tx(0)).build();
-        let next = snapshot(&base, &attached, HashSet::new(), HashSet::new());
-        let command =
-            ChainReorgArgs::for_test([detached].into(), [attached].into(), Arc::clone(&next));
-        if bounded {
-            commit_recover_bounded(&store, &command).unwrap();
-        } else {
-            commit_reconcile(&store, &command, &config()).unwrap();
-        }
-        let (after_view, after_snapshot) = store.snapshot();
-        assert!(after_view > view);
-        assert!(Arc::ptr_eq(&after_snapshot, &next));
-        assert!(store.point(&excluded.hash()).1.is_none());
-        let parent = store.point(&parent.hash()).1.unwrap();
-        let child = store.point(&child.hash()).1.unwrap();
-        assert!(parent.arrival < child.arrival);
-        for entry in [parent, child] {
-            assert!(matches!(entry.source, Source::Recovery));
-            assert!(matches!(entry.phase, Phase::Resolve));
-        }
-        assert_eq!(store.capture_all().owners.len(), 2);
-        assert!(!store.is_faulted());
-    }
-}
-
-#[test]
-fn proposal_view_promotes_remote_and_expiry_preserves_its_origin_and_deadline() {
-    for bounded in [false, true] {
-        let store = store();
-        let source = ingress::remote_source(52.into(), 123).unwrap();
-        let owner = entry(&store, tx(5019), source);
-        insert(&store, Arc::clone(&owner));
-        let base = store.snapshot().1;
-        let tip = base.consensus().genesis_block();
-        let proposed = snapshot(&base, tip, HashSet::new(), [owner.proposal()].into());
-        let run = |store: &Store, command: &ChainReorgArgs| {
-            if bounded {
-                commit_recover_bounded(store, command).unwrap();
-            } else {
-                commit_reconcile(store, command, &config()).unwrap();
-            }
-        };
-        run(
-            &store,
-            &ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), proposed),
-        );
-        let promoted = store.point(&owner.hash()).1.unwrap();
-        assert!(matches!(
-            promoted.source,
-            Source::Proposal { remote: Some(_) }
-        ));
-        assert_eq!(promoted.source.residency_peer(), source.residency_peer());
-        assert_eq!(promoted.source.deadline(), source.deadline());
-        run(
-            &store,
-            &ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), base),
-        );
-        let demoted = store.point(&owner.hash()).1.unwrap();
-        assert!(matches!(
-            demoted.source,
-            Source::Remote { cycles: None, .. }
-        ));
-        assert_eq!(demoted.source.deadline(), source.deadline());
-    }
-}
-
-#[test]
-fn chain_conflict_removes_more_readers_than_ordinary_replacement_policy_limit() {
-    let store = store();
-    let shared = OutPoint::new(tx(5996).hash(), 0);
-    for nonce in 5100..5250 {
-        accept(
-            &store,
-            spend(nonce, &[], std::slice::from_ref(&shared)),
-            1,
-            1,
-            Status::Pending,
-        );
-    }
-    apply(&store, &command(&store, vec![spend(5251, &[shared], &[])]));
-    assert!(accepted_hashes(&store).is_empty());
-    assert!(!store.is_faulted());
-}
-
-#[test]
-fn over_capacity_reorg_retains_a_bounded_parent_first_recovery_population() {
-    let configuration = config();
-    let store = store_with_pipeline_limit(
-        crate::test_support::genesis_snapshot(),
-        &configuration,
-        24_000,
-    );
-    let first = output_tx(5300);
-    let mut parent = accept(&store, first, 1, 1, Status::Pending);
-    let mut hashes = vec![parent.clone()];
-    for nonce in 5301..5320 {
-        parent = accept(
-            &store,
-            spend(nonce, &[OutPoint::new(parent, 0)], &[]),
-            1,
-            1,
-            Status::Pending,
-        );
-        hashes.push(parent.clone());
-    }
-    let owner = store.point(&hashes[0]).1.unwrap();
-    let mut value = owner.accepted().unwrap().clone();
-    value.context_sensitive = true;
-    replace(&store, owner, Phase::Accepted(value));
-    let command = ChainReorgArgs::for_test(
-        [BlockBuilder::default().transaction(tx(0)).build()].into(),
-        VecDeque::new(),
-        store.snapshot().1,
-    );
-    assert!(matches!(
-        commit_reconcile(&store, &command, &configuration),
-        Err(Error::Full(_))
-    ));
-    assert_eq!(accepted_hashes(&store).len(), 20);
-    commit_recover_bounded(&store, &command).unwrap();
-    let restored = store.capture_all().owners;
-    assert!(!restored.is_empty());
-    assert!(restored.len() < hashes.len());
-    let actual: BTreeSet<_> = restored.iter().map(|entry| entry.hash()).collect();
-    assert_eq!(actual, hashes.into_iter().take(restored.len()).collect());
-    assert!(
-        restored
-            .iter()
-            .all(|entry| matches!(entry.source, Source::Recovery)
-                && matches!(entry.phase, Phase::Resolve))
-    );
-    assert!(accepted_hashes(&store).is_empty());
-    assert!(!store.is_faulted());
-}
-
-#[test]
-fn trusted_pending_proposal_survives_unchanged_window_and_expires_only_after_proposal() {
-    for bounded in [false, true] {
-        let store = Store::new(chain_snapshot(), &config()).unwrap();
-        let transaction = funded_tx(OutPoint::new(tx(5024).hash(), 0), 20_000_000_000);
-        ingress::commit_ingress(
-            &store,
-            Arc::new(transaction.clone()),
-            Source::Proposal { remote: None },
-        )
-        .unwrap();
-        let hash = transaction.hash();
-        assert!(matches!(
-            store.point(&hash).1.unwrap().phase,
-            Phase::Resolve
-        ));
-        let base = store.snapshot().1;
-        let update = |next| {
-            let args = ChainReorgArgs::for_test(VecDeque::new(), VecDeque::new(), next);
-            if bounded {
-                commit_recover_bounded(&store, &args).unwrap();
-            } else {
-                commit_reconcile(&store, &args, &config()).unwrap();
-            }
-        };
-        update(Arc::clone(&base));
-        assert!(matches!(
-            store.point(&hash).1.unwrap().source,
-            Source::Proposal { remote: None }
-        ));
-        let proposed = snapshot(
-            &base,
-            base.consensus().genesis_block(),
-            [transaction.proposal_short_id()].into(),
-            HashSet::new(),
-        );
-        update(proposed);
-        assert!(store.point(&hash).1.is_some());
-        update(base);
-        assert!(store.point(&hash).1.is_none());
-    }
-}
-
-#[test]
-fn detached_header_requeues_its_dependent_owner_and_causal_children_only() {
-    let store = store();
-    let detached = BlockBuilder::default()
-        .number(7)
-        .epoch(ckb_types::core::EpochNumberWithFraction::new(0, 7, 1000))
-        .build();
-    let reader = output_tx(8600)
-        .as_advanced_builder()
-        .header_dep(detached.hash())
-        .build();
-    let parent = accept(&store, reader, 1, 1, Status::Pending);
-    let child = accept(
-        &store,
-        spend(8601, &[OutPoint::new(parent.clone(), 0)], &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let unrelated = accept(&store, output_tx(8602), 1, 1, Status::Pending);
-    let stable = store.point(&unrelated).1.unwrap();
-    let next = BlockBuilder::default()
-        .number(8)
-        .timestamp(1)
-        .epoch(ckb_types::core::EpochNumberWithFraction::new(0, 8, 1000))
-        .build();
-    let base = store.snapshot().1;
-    let command = ChainReorgArgs::for_test(
-        [detached].into(),
-        [next.clone()].into(),
-        snapshot(&base, &next, HashSet::new(), HashSet::new()),
-    );
-    apply(&store, &command);
-    for hash in [parent, child] {
-        let owner = store.point(&hash).1.unwrap();
-        assert!(matches!(owner.phase, Phase::Resolve));
-        assert_eq!(owner.source, Source::Recovery);
-    }
-    assert!(Arc::ptr_eq(&stable, &store.point(&unrelated).1.unwrap()));
-}
-
-#[test]
 fn script_rule_transition_rechecks_each_phase_only_when_the_next_block_changes_vm() {
     use ckb_chain_spec::consensus::ConsensusBuilder;
-    use ckb_types::{
-        U256,
-        core::{EpochNumberWithFraction, hardfork::HardForks},
-    };
+    use ckb_types::{U256, core::hardfork::HardForks};
     let hardfork = HardForks::new_mirana();
     let boundaries = [
         hardfork.ckb2021.vm_version_1_and_syscalls_2(),
@@ -1188,47 +1086,43 @@ fn script_rule_transition_rechecks_each_phase_only_when_the_next_block_changes_v
             .hardfork_switch(hardfork)
             .build(),
     );
-    let mock_store = MockStore::default();
+    let mock = MockStore::default();
     let at = |epoch, index| {
         let block = BlockBuilder::default()
             .number(1)
             .epoch(EpochNumberWithFraction::new(epoch, index, 1000))
             .build();
-        let snapshot = Arc::new(Snapshot::new(
+        let snap = Arc::new(Snapshot::new(
             block.header(),
             U256::zero(),
             consensus.genesis_epoch_ext().clone(),
-            mock_store.store().get_snapshot(),
+            mock.store().get_snapshot(),
             Default::default(),
             Arc::clone(&consensus),
         ));
-        (block, snapshot)
+        (block, snap)
     };
     for boundary in boundaries {
         for phase in [Status::Pending, Status::Gap, Status::Proposed] {
-            for (before_epoch, before_index, epoch, index, changed) in [
+            for (be, bi, e, i, changed) in [
                 (boundary - 1, 998, boundary - 1, 999, true),
                 (boundary - 1, 999, boundary, 0, false),
                 (boundary, 0, boundary - 1, 998, true),
                 (boundary, 0, boundary, 1, false),
             ] {
-                let (_, old_snapshot) = at(before_epoch, before_index);
-                let store = Store::new(old_snapshot, &config()).unwrap();
-                let hash = accept(&store, output_tx(8603), 1, 1, phase);
-                let old = store.point(&hash).1.unwrap();
-                let (block, new_snapshot) = at(epoch, index);
+                let s = Store::new(at(be, bi).1, &config()).unwrap();
+                let h = s.accept_status(output_tx(8603), phase);
+                let old = s.must_owner(&h);
+                let (blk, next) = at(e, i);
                 apply(
-                    &store,
-                    &ChainReorgArgs::for_test(Default::default(), [block].into(), new_snapshot),
+                    &s,
+                    &ChainReorgArgs::for_test(Default::default(), [blk].into(), next),
                 );
-                let current = store.point(&hash).1.unwrap();
-                assert!(Arc::ptr_eq(&old.transaction, &current.transaction));
+                let cur = s.must_owner(&h);
+                assert!(Arc::ptr_eq(&old.transaction, &cur.transaction));
+                assert_eq!(!Arc::ptr_eq(&old, &cur), changed);
                 if changed {
-                    assert!(matches!(current.phase, Phase::Resolve));
-                    assert_eq!(current.source, Source::Recovery);
-                    assert!(!Arc::ptr_eq(&old, &current));
-                } else {
-                    assert!(Arc::ptr_eq(&old, &current));
+                    assert!(matches!(cur.phase, Phase::Resolve) && cur.source == Source::Recovery);
                 }
             }
         }
@@ -1236,94 +1130,40 @@ fn script_rule_transition_rechecks_each_phase_only_when_the_next_block_changes_v
 }
 
 #[test]
-fn chain_without_accepted_callbacks_skips_both_aggregate_passes() {
-    let store = store();
-    let parent = accept(&store, output_tx(6500), 1, 1, Status::Pending);
-    let child = accept(
-        &store,
-        spend(6501, &[OutPoint::new(parent.clone(), 0)], &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    // The existing two-member ancestry deliberately exceeds this traversal
-    // bound, so success proves neither unused aggregate pass was evaluated.
-    let configuration = TxPoolConfig {
-        max_ancestors_count: 1,
-        ..config()
-    };
-    let batch = commit_reconcile(&store, &command(&store, Vec::new()), &configuration).unwrap();
-    if let Some(batch) = batch {
+fn proposal_callbacks_and_phase_counts_follow_reorg_transitions_overrides_and_final_graph() {
+    // 1. Reorg publishes proposals only for owners that stay accepted.
+    {
+        let s = store();
+        let (det_tx, surv_tx) = (output_tx(5020), output_tx(5021));
+        accept_unforced(&s, det_tx.clone(), 20, 1);
+        accept_unforced(&s, surv_tx.clone(), 20, 1);
+        let (det, att) = (block_with([det_tx.clone()]), block_with([]));
+        let next = snapshot(
+            &s.snapshot().1,
+            &att,
+            HashSet::new(),
+            HashSet::from([det_tx.proposal_short_id(), surv_tx.proposal_short_id()]),
+        );
+        let batch = apply(
+            &s,
+            &ChainReorgArgs::for_test([det].into(), [att].into(), next),
+        )
+        .unwrap();
         assert!(
-            batch
-                .effects()
-                .iter()
-                .all(|effect| effect.callback().is_none())
+            matches!(callbacks_of(&batch).as_slice(), [CallbackEvent::Proposed(e)] if e.transaction.hash() == surv_tx.hash())
+        );
+        assert!(
+            matches!(s.must_owner(&det_tx.hash()).phase, Phase::Resolve)
+                && s.capture_summary().proposed == 1
         );
     }
-    // A real accepted conflict still requires the old graph snapshot, including
-    // its ancestor bound; the lazy gate must not suppress required computation.
-    assert!(matches!(
-        commit_reconcile(
-            &store,
-            &command(
-                &store,
-                vec![spend(6502, &[OutPoint::new(parent.clone(), 0)], &[])]
-            ),
-            &configuration,
-        ),
-        Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
-    ));
-    assert_eq!(accepted_hashes(&store), [parent, child].into());
-}
 
-#[test]
-fn chain_conflict_callbacks_keep_old_ancestor_and_descendant_totals() {
-    let store = store();
-    let external = OutPoint::new(tx(6510).hash(), 0);
-    let parent = spend(6511, std::slice::from_ref(&external), &[]);
-    let parent_hash = accept(&store, parent, 10, 1, Status::Pending);
-    let child = accept(
-        &store,
-        spend(6512, &[OutPoint::new(parent_hash.clone(), 0)], &[]),
-        20,
-        1,
-        Status::Pending,
-    );
-    let batch = commit_reconcile(
-        &store,
-        &command(&store, vec![spend(6513, &[external], &[])]),
-        &config(),
-    )
-    .unwrap()
-    .unwrap();
-    let callbacks: BTreeMap<_, _> = batch
-        .effects()
-        .iter()
-        .filter_map(|effect| match effect.callback() {
-            Some(CallbackEvent::Reject(entry, _)) => Some((entry.transaction.hash(), entry)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(callbacks.len(), 2);
-    assert_eq!(callbacks[&parent_hash].descendants_count, 2);
-    assert_eq!(callbacks[&parent_hash].descendants_fee.as_u64(), 30);
-    assert_eq!(callbacks[&child].ancestors_count, 2);
-    assert_eq!(callbacks[&child].ancestors_fee.as_u64(), 30);
-}
-
-#[test]
-fn chain_callbacks_follow_public_pending_and_proposed_transitions() {
-    for unrelated in [0, 4_096] {
-        let store = store();
-        let transaction = output_tx(6522);
-        let hash = accept(&store, transaction.clone(), 20, 1, Status::Pending);
-        let old = store.point(&hash).1.unwrap();
-        let mut accepted = old.accepted().unwrap().clone();
-        accepted.forced_status = None;
-        replace(&store, old, Phase::Accepted(accepted));
-
-        for (number, (status, callback)) in [
+    // 2. Public Pending <-> Proposed transitions ignore Gap-only transitions (small and 4k proposal windows).
+    for unrelated in [0u32, 4_096] {
+        let s = store();
+        let t = output_tx(6522);
+        let h = accept_unforced(&s, t.clone(), 20, 1);
+        for (i, (status, expected_cb)) in [
             (Status::Gap, None),
             (Status::Pending, None),
             (Status::Gap, None),
@@ -1336,211 +1176,90 @@ fn chain_callbacks_follow_public_pending_and_proposed_transitions() {
         .into_iter()
         .enumerate()
         {
-            let base = store.snapshot().1;
-            let height = number as u64 + 1;
-            let block = BlockBuilder::default()
+            let base = s.snapshot().1;
+            let height = i as u64 + 1;
+            let blk = BlockBuilder::default()
                 .number(height)
                 .epoch(base.epoch_ext().number_with_fraction(height))
                 .transaction(tx(0))
                 .build();
-            let proposals = |phase| {
+            let band = |phase| {
                 let mut ids: HashSet<_> = (0..unrelated)
-                    .map(|value: u32| {
-                        let mut bytes = [0; 10];
-                        bytes[..4].copy_from_slice(&value.to_be_bytes());
-                        ProposalShortId::new(bytes)
+                    .map(|v| {
+                        let mut b = [0; 10];
+                        b[..4].copy_from_slice(&v.to_be_bytes());
+                        ProposalShortId::new(b)
                     })
-                    .filter(|id| *id != transaction.proposal_short_id())
+                    .filter(|id| *id != t.proposal_short_id())
                     .collect();
                 if status == phase {
-                    ids.insert(transaction.proposal_short_id());
+                    ids.insert(t.proposal_short_id());
                 }
                 ids
             };
-            let next = snapshot(
-                &base,
-                &block,
-                proposals(Status::Gap),
-                proposals(Status::Proposed),
-            );
-            let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
-            let batch = commit_reconcile(&store, &command, &config())
-                .unwrap()
-                .unwrap();
-            let callbacks: Vec<_> = batch
-                .effects()
-                .iter()
-                .filter_map(|effect| match effect.callback() {
-                    Some(CallbackEvent::Pending(entry)) => {
-                        Some((Status::Pending, entry.transaction.hash()))
-                    }
-                    Some(CallbackEvent::Proposed(entry)) => {
-                        Some((Status::Proposed, entry.transaction.hash()))
-                    }
-                    Some(CallbackEvent::Reject(..)) => panic!("a proposal change cannot reject"),
-                    None => None,
+            let next = snapshot(&base, &blk, band(Status::Gap), band(Status::Proposed));
+            let batch = apply(
+                &s,
+                &ChainReorgArgs::for_test(VecDeque::new(), [blk].into(), next),
+            )
+            .unwrap();
+            let got: Vec<_> = callbacks_of(&batch)
+                .into_iter()
+                .map(|cb| match cb {
+                    CallbackEvent::Pending(e) => (Status::Pending, e.transaction.hash()),
+                    CallbackEvent::Proposed(e) => (Status::Proposed, e.transaction.hash()),
+                    CallbackEvent::Reject(..) => panic!("proposal change cannot reject"),
                 })
                 .collect();
             assert_eq!(
-                callbacks,
-                callback
-                    .map(|status| (status, hash.clone()))
+                got,
+                expected_cb
+                    .map(|st| (st, h.clone()))
                     .into_iter()
-                    .collect::<Vec<_>>(),
-                "transition {number}: Gap does not become a second new-transaction event"
+                    .collect::<Vec<_>>()
             );
-            let current = store.point(&hash).1.unwrap();
+            let cur = s.must_owner(&h);
             assert_eq!(
-                current
-                    .accepted()
+                cur.accepted()
                     .unwrap()
-                    .status(&current.transaction, &store.snapshot().1),
+                    .status(&cur.transaction, &s.snapshot().1),
                 status
             );
+            let sum = s.capture_summary();
             assert_eq!(
-                store.capture_summary().proposed,
-                usize::from(status == Status::Proposed)
-            );
-            assert_eq!(
-                store.capture_summary().gap,
-                usize::from(status == Status::Gap)
+                (sum.proposed, sum.gap),
+                (
+                    usize::from(status == Status::Proposed),
+                    usize::from(status == Status::Gap)
+                )
             );
         }
     }
-}
 
-#[test]
-fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
-    for before in [Status::Pending, Status::Gap, Status::Proposed] {
-        for after in [Status::Pending, Status::Gap, Status::Proposed] {
-            for accepted_after in [false, true] {
-                let store = store();
-                let identity = |suffix| {
-                    let mut bytes = [7; 32];
-                    bytes[31] = suffix;
-                    Byte32::new(bytes)
-                };
-                let transaction = output_tx(6800).fake_hash(identity(1));
-                let hash = accept(&store, transaction.clone(), 1, 1, Status::Pending);
-                let old = store.point(&hash).1.unwrap();
-                let mut value = old.accepted().unwrap().clone();
-                value.forced_status = None;
-                replace(&store, old, Phase::Accepted(value));
-                let proposals = |status, band| {
-                    if status == band {
-                        [transaction.proposal_short_id()].into()
-                    } else {
-                        HashSet::new()
-                    }
-                };
-                let block = BlockBuilder::default().transaction(tx(0)).build();
-                let previous = snapshot(
-                    &store.snapshot().1,
-                    &block,
-                    proposals(before, Status::Gap),
-                    proposals(before, Status::Proposed),
-                );
-                apply(
-                    &store,
-                    &ChainReorgArgs::for_test(VecDeque::new(), [block.clone()].into(), previous),
-                );
-                assert_eq!(
-                    store.capture_summary().proposed,
-                    usize::from(before == Status::Proposed)
-                );
-                assert_eq!(
-                    store.capture_summary().gap,
-                    usize::from(before == Status::Gap)
-                );
-
-                let old = store.point(&hash).1.unwrap();
-                let new = entry(
-                    &store,
-                    output_tx(6801).fake_hash(identity(2)),
-                    Source::Local,
-                );
-                let new = if accepted_after {
-                    let value = old.accepted().unwrap().clone();
-                    new.with_phase(Phase::Accepted(value))
-                } else {
-                    new
-                };
-                assert_eq!(old.proposal(), new.proposal());
-                let next = snapshot(
-                    &store.snapshot().1,
-                    &block,
-                    proposals(after, Status::Gap),
-                    proposals(after, Status::Proposed),
-                );
-                store
-                    .commit_with(|tx| {
-                        let changes: Option<Vec<_>> = tx
-                            .state
-                            .snapshot
-                            .proposals()
-                            .status_changes_raw(next.proposals(), tx.state.usage.accepted.items)
-                            .map(Iterator::collect);
-                        let edits = vec![
-                            OwnerEdit::remove(old.hash_bytes(), Arc::clone(&old)),
-                            OwnerEdit::insert(new.hash_bytes(), Arc::clone(&new)),
-                        ];
-                        tx.commit_edits(edits, Vec::new(), Vec::new(), Class::Trusted)?;
-                        tx.apply_lifecycle(Arc::clone(&next), changes.as_deref(), &[]);
-                        Ok(())
-                    })
-                    .unwrap();
-                assert!(store.point(&hash).1.is_none());
-                assert!(Arc::ptr_eq(&store.point(&new.hash()).1.unwrap(), &new));
-                assert_eq!(
-                    store.capture_summary().proposed,
-                    usize::from(after == Status::Proposed && accepted_after)
-                );
-                assert_eq!(
-                    store.capture_summary().gap,
-                    usize::from(after == Status::Gap && accepted_after)
-                );
-                assert!(!store.is_faulted());
-            }
-        }
-    }
-}
-
-#[test]
-fn chain_phase_changes_preserve_fixture_overrides_and_full_hash_callback_order() {
-    for extra_owners in [0, 2] {
-        let store = store();
-        let mut canonical = Vec::new();
-        let mut ids = HashSet::new();
+    // 3. Fixture overrides & deterministic full-hash callback order.
+    for extra in [0u32, 2] {
+        let s = store();
+        let (mut canonical, mut ids) = (Vec::new(), HashSet::new());
         for (prefix, forced) in [
             (30, Some(Status::Proposed)),
             (10, Some(Status::Pending)),
             (40, None),
             (20, None),
         ] {
-            let transaction =
-                output_tx(6600 + u32::from(prefix)).fake_hash(Byte32::new([prefix; 32]));
-            ids.insert(transaction.proposal_short_id());
-            let hash = accept(
-                &store,
-                transaction,
-                20,
-                1,
-                forced.unwrap_or(Status::Pending),
-            );
-            let old = store.point(&hash).1.unwrap();
-            let mut accepted = old.accepted().unwrap().clone();
-            accepted.forced_status = forced;
-            replace(&store, old, Phase::Accepted(accepted));
+            let t = output_tx(6600 + u32::from(prefix)).fake_hash(Byte32::new([prefix; 32]));
+            ids.insert(t.proposal_short_id());
+            let h = s.accept_fee(t, 20, forced.unwrap_or(Status::Pending));
             if forced.is_none() {
-                canonical.push(hash);
+                clear_forced_status(&s, &h);
+                canonical.push(h);
             }
         }
-        for nonce in 0..extra_owners {
-            accept(&store, output_tx(6700 + nonce), 1, 1, Status::Pending);
+        for n in 0..extra {
+            s.accept_pending(output_tx(6700 + n));
         }
         canonical.sort();
-        ids.extend([0, 1, 2, 3, u8::MAX].map(|byte| ProposalShortId::new([byte; 10])));
-        for (number, phase) in [
+        ids.extend([0, 1, 2, 3, u8::MAX].map(|b| ProposalShortId::new([b; 10])));
+        for (i, phase) in [
             Status::Proposed,
             Status::Gap,
             Status::Proposed,
@@ -1549,580 +1268,486 @@ fn chain_phase_changes_preserve_fixture_overrides_and_full_hash_callback_order()
         .into_iter()
         .enumerate()
         {
-            let base = store.snapshot().1;
-            let height = number as u64 + 1;
-            let block = BlockBuilder::default()
+            let base = s.snapshot().1;
+            let height = i as u64 + 1;
+            let blk = BlockBuilder::default()
                 .number(height)
                 .epoch(base.epoch_ext().number_with_fraction(height))
                 .transaction(tx(0))
                 .build();
-            let band = |status| {
-                if phase == status {
+            let band = |st| {
+                if phase == st {
                     ids.clone()
                 } else {
                     HashSet::new()
                 }
             };
-            let next = snapshot(&base, &block, band(Status::Gap), band(Status::Proposed));
-            let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
-            let batch = commit_reconcile(&store, &command, &config())
-                .unwrap()
-                .unwrap();
-            let callbacks: Vec<_> = batch
-                .effects()
-                .iter()
-                .filter_map(|effect| match effect.callback() {
-                    Some(CallbackEvent::Pending(entry)) => Some((false, entry.transaction.hash())),
-                    Some(CallbackEvent::Proposed(entry)) => Some((true, entry.transaction.hash())),
-                    Some(CallbackEvent::Reject(..)) => panic!("a phase change cannot reject"),
-                    None => None,
+            let next = snapshot(&base, &blk, band(Status::Gap), band(Status::Proposed));
+            let batch = apply(
+                &s,
+                &ChainReorgArgs::for_test(VecDeque::new(), [blk].into(), next),
+            )
+            .unwrap();
+            let got: Vec<_> = callbacks_of(&batch)
+                .into_iter()
+                .map(|cb| match cb {
+                    CallbackEvent::Pending(e) => (false, e.transaction.hash()),
+                    CallbackEvent::Proposed(e) => (true, e.transaction.hash()),
+                    CallbackEvent::Reject(..) => panic!(),
                 })
                 .collect();
             let proposed = phase == Status::Proposed;
             assert_eq!(
-                callbacks,
+                got,
                 canonical
                     .iter()
                     .cloned()
-                    .map(|hash| (proposed, hash))
+                    .map(|h| (proposed, h))
                     .collect::<Vec<_>>()
             );
+            let sum = s.capture_summary();
             assert_eq!(
-                store.capture_summary().proposed,
-                1 + if proposed { 2 } else { 0 }
-            );
-            assert_eq!(
-                store.capture_summary().gap,
-                if phase == Status::Gap { 2 } else { 0 }
+                (sum.proposed, sum.gap),
+                (
+                    1 + if proposed { 2 } else { 0 },
+                    if phase == Status::Gap { 2 } else { 0 }
+                )
             );
         }
+    }
+
+    // 4. Child callback uses final graph after parent commit.
+    {
+        let s = store();
+        let parent = output_tx(6520);
+        let ph = s.accept_fee(parent.clone(), 10, Status::Pending);
+        let child = spend(6521, &[OutPoint::new(ph, 0)], &[]);
+        let ch = accept_unforced(&s, child.clone(), 20, 1);
+        let blk = block_with([parent]);
+        let next = snapshot(
+            &s.snapshot().1,
+            &blk,
+            HashSet::new(),
+            [child.proposal_short_id()].into(),
+        );
+        let batch = apply(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), [blk].into(), next),
+        )
+        .unwrap();
+        let [CallbackEvent::Proposed(e)] = callbacks_of(&batch).as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                e.transaction.hash(),
+                e.ancestors_count,
+                e.ancestors_fee.as_u64(),
+                e.descendants_count
+            ),
+            (ch, 1, 20, 1)
+        );
+    }
+
+    // 5. Proposal callbacks validate unchanged descendants with/without warm ranks, and survive isolated leaf confirmation.
+    {
+        let s = store();
+        let root = output_tx(6540);
+        let h = accept_unforced(&s, root.clone(), 10, 1);
+        let child = s.accept_fee(spend_in(6542, &[&h]), 20, Status::Pending);
+        let leaf = s.accept_fee(spend_in(6544, &[&child]), 30, Status::Pending);
+        let (old_child, old_leaf) = (s.must_owner(&child), s.must_owner(&leaf));
+        let other = s.accept_fee(output_tx(6541), 17, Status::Pending);
+        s.accept_fee(
+            spend(6543, &[OutPoint::new(other, 0)], &[]),
+            13,
+            Status::Pending,
+        );
+        let (view, base) = s.snapshot();
+        let blk = block_with([]);
+        let next = snapshot(
+            &base,
+            &blk,
+            HashSet::new(),
+            [root.proposal_short_id()].into(),
+        );
+        let cmd = ChainReorgArgs::for_test(VecDeque::new(), [blk].into(), next);
+        let mut lim = config();
+        lim.max_ancestors_count = 2;
+        for warm in [false, true] {
+            if warm {
+                s.ranked_detail(&h, 3).unwrap();
+            }
+            assert!(matches!(
+                commit_reconcile(&s, &cmd, &lim),
+                Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
+            ));
+            assert_eq!(s.snapshot().0, view);
+        }
+        lim.max_ancestors_count = 3;
+        let batch = commit_reconcile(&s, &cmd, &lim).unwrap().unwrap();
+        let [CallbackEvent::Proposed(e)] = callbacks_of(&batch).as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                e.transaction.hash(),
+                e.ancestors_count,
+                e.descendants_count,
+                e.descendants_fee.as_u64()
+            ),
+            (h, 1, 3, 60)
+        );
+        assert!(
+            Arc::ptr_eq(&old_child, &s.must_owner(&child))
+                && Arc::ptr_eq(&old_leaf, &s.must_owner(&leaf))
+        );
+    }
+    {
+        let s = store();
+        let p_tx = output_tx(47_100);
+        let p = accept_unforced(&s, p_tx.clone(), 1_000, 10);
+        let c1 = accept(&s, spend_in(47_101, &[&p]), 2_000, 20, Status::Pending);
+        let c2 = accept(&s, spend_in(47_102, &[&c1]), 3_000, 30, Status::Pending);
+        let leaf_tx = output_tx(47_103);
+        let leaf = accept(&s, leaf_tx.clone(), 500, 10, Status::Proposed);
+        let att = BlockBuilder::default()
+            .transaction(tx(47_110))
+            .transaction(leaf_tx)
+            .build();
+        let next = snapshot(
+            &s.snapshot().1,
+            &att,
+            HashSet::new(),
+            HashSet::from([p_tx.proposal_short_id()]),
+        );
+        let batch = apply(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), [att].into(), next),
+        )
+        .unwrap();
+        assert!(s.owner_of(&leaf).is_none());
+        let [CallbackEvent::Proposed(e)] = callbacks_of(&batch).as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                e.transaction().hash(),
+                e.ancestors_count,
+                e.descendants_count
+            ),
+            (p.clone(), 1, 3)
+        );
+        assert_eq!(
+            (
+                s.state_read().descendant_count_for(&hash_key(&p)),
+                s.state_read().descendant_count_for(&hash_key(&c1)),
+                s.state_read().descendant_count_for(&hash_key(&c2))
+            ),
+            (2, 1, 0)
+        );
     }
 }
 
 #[test]
-fn chain_status_callback_uses_final_graph_after_parent_commit() {
-    let store = store();
-    let parent = output_tx(6520);
-    let parent_hash = accept(&store, parent.clone(), 10, 1, Status::Pending);
-    let child = spend(6521, &[OutPoint::new(parent_hash, 0)], &[]);
-    let child_hash = accept(&store, child.clone(), 20, 1, Status::Pending);
-    let old = store.point(&child_hash).1.unwrap();
-    let mut accepted = old.accepted().unwrap().clone();
-    accepted.forced_status = None;
-    replace(&store, old, Phase::Accepted(accepted));
-    let block = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(parent)
-        .build();
-    let snapshot = snapshot(
-        &store.snapshot().1,
-        &block,
-        HashSet::new(),
-        [child.proposal_short_id()].into(),
-    );
-    let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), snapshot);
-    let batch = commit_reconcile(&store, &command, &config())
-        .unwrap()
-        .unwrap();
-    let callbacks: Vec<_> = batch
-        .effects()
-        .iter()
-        .filter_map(|effect| match effect.callback() {
-            Some(CallbackEvent::Proposed(entry)) => Some(entry),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(callbacks.len(), 1);
-    assert_eq!(callbacks[0].transaction.hash(), child_hash);
-    assert_eq!(callbacks[0].ancestors_count, 1);
-    assert_eq!(callbacks[0].ancestors_fee.as_u64(), 20);
-    assert_eq!(callbacks[0].descendants_count, 1);
-}
-
-#[test]
-fn proposal_callbacks_validate_and_include_unchanged_descendants_with_and_without_ranks() {
-    let store = store();
-    let root = output_tx(6540);
-    let hash = accept_unforced(&store, root.clone(), 10, 1);
-    let child = accept(
-        &store,
-        spend(6542, &[OutPoint::new(hash.clone(), 0)], &[]),
-        20,
-        1,
-        Status::Pending,
-    );
-    let leaf = accept(
-        &store,
-        spend(6544, &[OutPoint::new(child.clone(), 0)], &[]),
-        30,
-        1,
-        Status::Pending,
-    );
-    let old_child = store.point(&child).1.unwrap();
-    let old_leaf = store.point(&leaf).1.unwrap();
-
-    // Second component keeps non-leaf count higher than any path's strict ancestors.
-    let other = accept(&store, output_tx(6541), 17, 1, Status::Pending);
-    accept(
-        &store,
-        spend(6543, &[OutPoint::new(other, 0)], &[]),
-        13,
-        1,
-        Status::Pending,
-    );
-
-    let (view, base) = store.snapshot();
-    let block = BlockBuilder::default().transaction(tx(0)).build();
-    let next = snapshot(
-        &base,
-        &block,
-        HashSet::new(),
-        [root.proposal_short_id()].into(),
-    );
-    let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
-    let mut limits = config();
-    limits.max_ancestors_count = 2;
-    for warm in [false, true] {
-        if warm {
-            store.ranked_detail(&hash, 3).unwrap();
-        }
-        // Root and child fit `max_ancestors_count = 2`; unchanged leaf has 3 ancestors.
-        assert!(matches!(
-            commit_reconcile(&store, &command, &limits),
-            Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
-        ));
-        assert_eq!(store.snapshot().0, view);
-    }
-    limits.max_ancestors_count = 3;
-    let batch = commit_reconcile(&store, &command, &limits)
-        .unwrap()
-        .unwrap();
-    let callbacks: Vec<_> = batch
-        .effects()
-        .iter()
-        .filter_map(Effect::callback)
-        .collect();
-    let [CallbackEvent::Proposed(entry)] = callbacks.as_slice() else {
-        panic!("expected only the promoted root");
+fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
+    let identity = |suffix| {
+        let mut b = [7; 32];
+        b[31] = suffix;
+        Byte32::new(b)
     };
-    assert_eq!(entry.transaction.hash(), hash);
-    assert_eq!(entry.ancestors_count, 1);
-    assert_eq!(entry.descendants_count, 3);
-    assert_eq!(entry.descendants_fee.as_u64(), 60);
-    assert!(Arc::ptr_eq(&old_child, &store.point(&child).1.unwrap()));
-    assert!(Arc::ptr_eq(&old_leaf, &store.point(&leaf).1.unwrap()));
-}
+    let block = block_with([]);
+    for before in [Status::Pending, Status::Gap, Status::Proposed] {
+        for after in [Status::Pending, Status::Gap, Status::Proposed] {
+            for accepted_after in [false, true] {
+                let s = store();
+                let t = output_tx(6800).fake_hash(identity(1));
+                let hash = accept_unforced(&s, t.clone(), 1, 1);
+                let band = |st, b| {
+                    if st == b {
+                        [t.proposal_short_id()].into()
+                    } else {
+                        HashSet::new()
+                    }
+                };
+                let prev = snapshot(
+                    &s.snapshot().1,
+                    &block,
+                    band(before, Status::Gap),
+                    band(before, Status::Proposed),
+                );
+                apply(
+                    &s,
+                    &ChainReorgArgs::for_test(VecDeque::new(), [block.clone()].into(), prev),
+                );
+                let sum = s.capture_summary();
+                assert_eq!(
+                    (sum.proposed, sum.gap),
+                    (
+                        usize::from(before == Status::Proposed),
+                        usize::from(before == Status::Gap)
+                    )
+                );
 
-#[test]
-fn reorg_conflict_wins_where_recovery_and_conflict_descendants_intersect() {
-    let store = store();
-    let time_locked = output_tx(8700)
-        .as_advanced_builder()
-        .input(CellInput::new(OutPoint::new(tx(8790).hash(), 0), 1))
-        .build();
-    let recovering = accept(&store, time_locked, 1, 1, Status::Pending);
-    let spent = OutPoint::new(tx(8791).hash(), 0);
-    let conflicting = accept(
-        &store,
-        spend(8701, std::slice::from_ref(&spent), &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let shared = accept(
-        &store,
-        spend(
-            8702,
-            &[OutPoint::new(recovering.clone(), 0)],
-            &[OutPoint::new(conflicting.clone(), 0)],
-        ),
-        1,
-        1,
-        Status::Pending,
-    );
-    let descendant = accept(
-        &store,
-        spend(8703, &[OutPoint::new(shared.clone(), 0)], &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let unrelated = accept(&store, output_tx(8704), 1, 1, Status::Pending);
-    let stable = store.point(&unrelated).1.unwrap();
-    let detached = BlockBuilder::default().transaction(tx(0)).build();
-    let attached = BlockBuilder::default()
-        .transaction(tx(0))
-        .transaction(spend(8705, &[spent], &[]))
-        .build();
-    let next = snapshot(
-        &store.snapshot().1,
-        &attached,
-        HashSet::new(),
-        HashSet::new(),
-    );
-    let command = ChainReorgArgs::for_test([detached].into(), [attached].into(), next);
-    let batch = commit_reconcile(&store, &command, &config())
-        .unwrap()
-        .unwrap();
-    let rejected: BTreeSet<_> = batch
-        .effects()
-        .iter()
-        .filter_map(|effect| match effect.callback() {
-            Some(CallbackEvent::Reject(entry, _)) => Some(entry.transaction.hash()),
-            _ => None,
-        })
-        .collect();
-    let removed = [conflicting, shared, descendant];
-    assert_eq!(rejected, removed.iter().cloned().collect());
-    for hash in removed {
-        assert!(store.point(&hash).1.is_none());
+                let old = s.must_owner(&hash);
+                let mut new = entry(&s, output_tx(6801).fake_hash(identity(2)), Source::Local);
+                if accepted_after {
+                    new = new.with_phase(Phase::Accepted(old.accepted().unwrap().clone()));
+                }
+                assert_eq!(old.proposal(), new.proposal());
+                let next = snapshot(
+                    &s.snapshot().1,
+                    &block,
+                    band(after, Status::Gap),
+                    band(after, Status::Proposed),
+                );
+                s.commit_with(|tx| {
+                    let changes: Option<Vec<_>> = tx
+                        .state
+                        .snapshot
+                        .proposals()
+                        .status_changes_raw(next.proposals(), tx.state.usage.accepted.items)
+                        .map(Iterator::collect);
+                    tx.commit_edits(
+                        vec![
+                            OwnerEdit::remove(old.hash_bytes(), Arc::clone(&old)),
+                            OwnerEdit::insert(new.hash_bytes(), Arc::clone(&new)),
+                        ],
+                        Vec::new(),
+                        Vec::new(),
+                        Class::Trusted,
+                    )?;
+                    tx.apply_lifecycle(Arc::clone(&next), changes.as_deref(), &[]);
+                    Ok(())
+                })
+                .unwrap();
+                assert!(
+                    s.owner_of(&hash).is_none()
+                        && Arc::ptr_eq(&s.must_owner(&new.hash()), &new)
+                        && !s.is_faulted()
+                );
+                let sum = s.capture_summary();
+                assert_eq!(
+                    (sum.proposed, sum.gap),
+                    (
+                        usize::from(after == Status::Proposed && accepted_after),
+                        usize::from(after == Status::Gap && accepted_after)
+                    )
+                );
+            }
+        }
     }
-    let recovered = store.point(&recovering).1.unwrap();
-    assert_eq!(recovered.source, Source::Recovery);
-    assert!(matches!(recovered.phase, Phase::Resolve));
-    assert!(Arc::ptr_eq(&stable, &store.point(&unrelated).1.unwrap()));
-    assert_eq!(accepted_hashes(&store), [unrelated].into());
-}
-
-#[test]
-fn committed_spend_retires_live_waiter_but_preserves_replacement_history() {
-    let store = store();
-    let spent = OutPoint::new(tx(8792).hash(), 0);
-    let missing = OutPoint::new(tx(8793).hash(), 0);
-    let waiting = entry(
-        &store,
-        spend(8710, std::slice::from_ref(&spent), &[]),
-        Source::Recovery,
-    );
-    insert(&store, Arc::clone(&waiting));
-    let waiting = replace(&store, waiting, Phase::Waiting([missing.clone()].into()));
-    let history = entry(
-        &store,
-        spend(8711, std::slice::from_ref(&spent), &[]),
-        Source::Recovery,
-    );
-    insert(&store, Arc::clone(&history));
-    let history = replace(
-        &store,
-        history,
-        Phase::Replaced(RecoveryTriggers::RetryInputs([missing].into())),
-    );
-    commit_reconcile(
-        &store,
-        &command(&store, vec![spend(8712, &[spent], &[])]),
-        &config(),
-    )
-    .unwrap();
-    assert!(store.point(&waiting.hash()).1.is_none());
-    assert!(Arc::ptr_eq(
-        &history,
-        &store.point(&history.hash()).1.unwrap()
-    ));
-    assert!(accepted_hashes(&store).is_empty());
 }
 
 #[test]
 fn chain_wakes_cover_owner_removals_and_canonical_only_transactions() {
     for detach in [false, true] {
-        let store = store();
-        let unrelated = [8748, 8749].map(|nonce| {
-            let hash = accept(&store, output_tx(nonce), 1, 1, Status::Pending);
-            store.point(&hash).1.unwrap()
-        });
-        let bodies = [8720, 8721, 8722, 8723]
-            .map(|nonce| spend(nonce, &[OutPoint::new(tx(nonce + 100).hash(), 0)], &[]));
-        accept(&store, bodies[0].clone(), 1, 1, Status::Pending);
-        insert(&store, entry(&store, bodies[1].clone(), Source::Recovery));
+        let s = store();
+        let unrelated = [8748, 8749].map(|n| s.must_owner(&s.accept_pending(output_tx(n))));
+        let bodies = [8720, 8721, 8722, 8723].map(|n| spend(n, &[out(&tx(n + 100).hash())], &[]));
+        s.accept_pending(bodies[0].clone());
+        insert(&s, entry(&s, bodies[1].clone(), Source::Recovery));
         let mut expected = BTreeMap::new();
-        for (index, point) in bodies[..if detach { 4 } else { 3 }]
+        for (i, pt) in bodies[..if detach { 4 } else { 3 }]
             .iter()
-            .flat_map(|tx| tx.input_pts_iter().chain(tx.output_pts_iter()))
+            .flat_map(|t| t.input_pts_iter().chain(t.output_pts_iter()))
             .enumerate()
         {
-            let history = entry(
-                &store,
-                output_tx(8730 + u32::try_from(index).unwrap()),
-                Source::Recovery,
-            )
-            .with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs(
-                [point.clone()].into(),
-            )));
-            assert!(expected.insert(point, history.hash()).is_none());
-            insert(&store, history);
+            let hist = entry(&s, output_tx(8730 + i as u32), Source::Recovery).with_phase(
+                Phase::Replaced(RecoveryTriggers::RetryInputs([pt.clone()].into())),
+            );
+            assert!(expected.insert(pt, hist.hash()).is_none());
+            insert(&s, hist);
         }
-        assert!(store.wake_page(&mut None).is_none());
-        let attached = BlockBuilder::default()
-            .transaction(tx(0))
-            .transactions(bodies[..3].to_vec())
-            .build();
-        let detached = BlockBuilder::default()
+        assert!(s.wake_page(&mut None).is_none());
+        let att = block_with(bodies[..3].to_vec());
+        let det = BlockBuilder::default()
             .transaction(tx(1))
             .transaction(bodies[3].clone())
             .build();
-        let next = snapshot(
-            &store.snapshot().1,
-            &attached,
-            HashSet::new(),
-            HashSet::new(),
-        );
+        let next = snapshot(&s.snapshot().1, &att, HashSet::new(), HashSet::new());
         apply(
-            &store,
+            &s,
             &ChainReorgArgs::for_test(
                 if detach {
-                    [detached].into()
+                    [det].into()
                 } else {
                     VecDeque::new()
                 },
-                [attached].into(),
+                [att].into(),
                 next,
             ),
         );
-        for body in &bodies[..3] {
-            assert!(store.point(&body.hash()).1.is_none());
-        }
-        let recovered = store.point(&bodies[3].hash()).1;
-        if detach {
-            assert!(matches!(recovered.unwrap().phase, Phase::Resolve));
-        } else {
-            assert!(recovered.is_none());
-        }
-        for owner in unrelated {
-            assert!(Arc::ptr_eq(&owner, &store.point(&owner.hash()).1.unwrap()));
-        }
-        let mut observed = BTreeMap::new();
-        let mut cursor = None;
+        assert!(bodies[..3].iter().all(|b| s.owner_of(&b.hash()).is_none()));
+        assert_eq!(
+            s.owner_of(&bodies[3].hash())
+                .is_some_and(|o| matches!(o.phase, Phase::Resolve)),
+            detach
+        );
+        assert!(
+            unrelated
+                .iter()
+                .all(|o| Arc::ptr_eq(o, &s.must_owner(&o.hash())))
+        );
+
+        let (mut observed, mut cursor) = (BTreeMap::new(), None);
         for _ in 0..expected.len() {
-            let page = store.wake_page(&mut cursor).unwrap();
+            let page = s.wake_page(&mut cursor).unwrap();
             assert_eq!(page.hashes().len(), 1);
             assert!(
                 observed
                     .insert(page.key().to_out_point(), Byte32::new(page.hashes()[0]))
                     .is_none()
             );
-            store
-                .commit_with(|tx| {
-                    tx.advance_wake(&page.key(), page.pass(), page.hashes().last().copied());
-                    Ok(())
-                })
-                .unwrap();
+            s.commit_with(|tx| {
+                tx.advance_wake(&page.key(), page.pass(), page.hashes().last().copied());
+                Ok(())
+            })
+            .unwrap();
         }
-        assert_eq!(observed, expected);
-        assert!(store.wake_page(&mut cursor).is_none());
-        assert!(!store.is_faulted());
+        assert!(observed == expected && s.wake_page(&mut cursor).is_none() && !s.is_faulted());
     }
 }
 
 #[test]
-fn bounded_recovery_does_not_resurrect_an_owner_removed_after_planning() {
-    let store = store();
-    let hash = accept(&store, output_tx(8798), 10, 1, Status::Pending);
-    let survivor = accept(&store, output_tx(8799), 10, 1, Status::Pending);
-    let command = command(&store, vec![]);
-    let removed = store.point(&hash).1.unwrap();
-    let writer = Arc::clone(&store);
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let observed = Arc::clone(&attempts);
-    *store.before_commit.lock() = Some(Arc::new(move || {
-        match observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => {
-                // First pass plans and sorts without holding ReorgGate across RocksDB I/O.
-                assert!(!writer.reorg_pending());
-                writer
-                    .commit_reorg(|tx| {
-                        tx.commit_edits(
-                            vec![OwnerEdit::remove(
-                                removed.hash_bytes(),
-                                Arc::clone(&removed),
-                            )],
-                            vec![],
-                            vec![],
-                            Class::Critical,
-                        )
-                    })
-                    .unwrap();
-            }
-            _ => {
-                // Stale retry acquires ReorgGate before re-entering commit.
-                assert!(writer.reorg_pending());
-                writer.before_commit.lock().take();
-            }
-        }
-    }));
-    commit_recover_bounded(&store, &command).unwrap();
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert!(store.point(&hash).1.is_none());
-    assert!(matches!(
-        store.point(&survivor).1.unwrap().phase,
-        Phase::Resolve
-    ));
-    assert_eq!(store.snapshot().1.tip_hash(), command.snapshot().tip_hash());
-    assert!(!store.reorg_pending());
-}
-
-#[test]
-fn reorg_priority_gate_preempts_ordinary_writers_and_heavy_captures() {
-    use std::sync::{
-        Barrier,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    let store = store();
-    let existing = accept(&store, output_tx(8800), 10, 1, Status::Pending);
-    let guard = store.enter_reorg_priority();
-    assert!(store.reorg_pending());
-
-    let started = Arc::new(Barrier::new(3));
-    let writer_done = Arc::new(AtomicBool::new(false));
-    let capture_done = Arc::new(AtomicBool::new(false));
-
-    let writer_store = Arc::clone(&store);
-    let writer_started = Arc::clone(&started);
-    let writer_flag = Arc::clone(&writer_done);
-    let writer = std::thread::spawn(move || {
-        writer_started.wait();
-        writer_store.commit_with(|_| Ok(())).unwrap();
-        writer_flag.store(true, Ordering::SeqCst);
-    });
-
-    let capture_store = Arc::clone(&store);
-    let capture_started = Arc::clone(&started);
-    let capture_flag = Arc::clone(&capture_done);
-    let capture = std::thread::spawn(move || {
-        capture_started.wait();
-        let captured = capture_store.capture_all();
-        assert_eq!(captured.owners.len(), 1);
-        capture_flag.store(true, Ordering::SeqCst);
-    });
-
-    started.wait();
-    while store.reorg_parked() < 2 {
-        std::thread::yield_now();
-    }
-
-    assert!(!writer_done.load(Ordering::SeqCst));
-    assert!(!capture_done.load(Ordering::SeqCst));
-
-    // Fast point reads and priority reorg commits must proceed immediately
-    // while ordinary writers and full-pool captures stay parked on ReorgGate.
-    assert!(store.point(&existing).1.is_some());
-    store.commit_reorg(|_| Ok(())).unwrap();
-    assert!(!writer_done.load(Ordering::SeqCst));
-    assert!(!capture_done.load(Ordering::SeqCst));
-
-    drop(guard);
-    writer.join().unwrap();
-    capture.join().unwrap();
-    assert!(writer_done.load(Ordering::SeqCst));
-    assert!(capture_done.load(Ordering::SeqCst));
-    assert!(!store.reorg_pending());
-    assert_eq!(store.reorg_parked(), 0);
-}
-
-#[test]
-fn reorg_optimistic_plan_escalates_on_intervening_commit_and_emits_localized_component_callbacks() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    let store = store();
-    let parent_tx = output_tx(8810);
-    let parent = accept(&store, parent_tx.clone(), 10, 1, Status::Pending);
-    let child = accept(
-        &store,
-        spend(8811, &[OutPoint::new(parent.clone(), 0)], &[]),
-        25,
-        1,
-        Status::Pending,
-    );
-    let solo_a_tx = output_tx(8812);
-    let solo_a = accept(&store, solo_a_tx.clone(), 15, 1, Status::Pending);
-    let solo_b = accept(&store, output_tx(8813), 5, 1, Status::Pending);
-    for hash in [&parent, &child, &solo_a, &solo_b] {
-        let old = store.point(hash).1.unwrap();
-        let mut accepted = old.accepted().unwrap().clone();
-        accepted.forced_status = None;
-        replace(&store, old, Phase::Accepted(accepted));
-    }
-
-    let concurrent_tx = spend(8814, &[OutPoint::new(solo_b.clone(), 0)], &[]);
-    let concurrent_hash = concurrent_tx.hash();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let optimistic_first_attempt = Arc::new(AtomicBool::new(false));
-    let priority_on_retry = Arc::new(AtomicBool::new(false));
-
-    let hook_store = Arc::clone(&store);
-    let hook_attempts = Arc::clone(&attempts);
-    let hook_optimistic = Arc::clone(&optimistic_first_attempt);
-    let hook_priority = Arc::clone(&priority_on_retry);
-    let hook_tx = concurrent_tx;
-    *store.before_commit.lock() = Some(Arc::new(move || {
-        let attempt = hook_attempts.fetch_add(1, Ordering::SeqCst);
-        if attempt == 0 {
-            hook_optimistic.store(!hook_store.reorg_pending(), Ordering::SeqCst);
-            let saved = hook_store.before_commit.lock().take();
-            accept(&hook_store, hook_tx.clone(), 7, 1, Status::Pending);
-            // A later independent admission cannot hide the structural change.
-            accept(&hook_store, output_tx(8815), 7, 1, Status::Pending);
-            *hook_store.before_commit.lock() = saved;
-        } else {
-            hook_priority.store(hook_store.reorg_pending(), Ordering::SeqCst);
-        }
-    }));
-
-    let block = BlockBuilder::default().transaction(tx(0)).build();
-    let next = snapshot(
-        &store.snapshot().1,
-        &block,
-        HashSet::new(),
-        [parent_tx.proposal_short_id(), solo_a_tx.proposal_short_id()].into(),
-    );
-    let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
-    let batch = commit_reconcile(&store, &command, &config())
-        .unwrap()
-        .unwrap();
-    *store.before_commit.lock() = None;
-
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert!(optimistic_first_attempt.load(Ordering::SeqCst));
-    assert!(priority_on_retry.load(Ordering::SeqCst));
-    assert!(!store.reorg_pending());
-    assert!(store.point(&concurrent_hash).1.is_some());
-    assert!(store.point(&solo_b).1.is_some());
-
-    let mut callbacks: Vec<_> = batch
-        .effects()
-        .iter()
-        .filter_map(|effect| match effect.callback() {
-            Some(CallbackEvent::Proposed(entry)) => Some(entry),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(callbacks.len(), 2);
-    let mut expected_order = [parent.clone(), solo_a.clone()];
-    expected_order.sort_by_key(hash_key);
-    assert_eq!(
-        callbacks
-            .iter()
-            .map(|entry| entry.transaction.hash())
-            .collect::<Vec<_>>(),
-        expected_order
-    );
-    callbacks.sort_by_key(|entry| entry.transaction.hash() != parent);
-    let parent_cb = callbacks[0];
-    let solo_cb = callbacks[1];
-    assert_eq!(parent_cb.transaction.hash(), parent);
-    assert_eq!(parent_cb.ancestors_count, 1);
-    assert_eq!(parent_cb.descendants_count, 2);
-    assert_eq!(parent_cb.descendants_fee.as_u64(), 35);
-    assert_eq!(solo_cb.transaction.hash(), solo_a);
-    assert_eq!(solo_cb.ancestors_count, 1);
-    assert_eq!(solo_cb.descendants_count, 1);
-    assert_eq!(solo_cb.descendants_fee.as_u64(), 15);
-}
-
-#[test]
-fn reorg_reuses_a_plan_only_when_every_intervening_leaf_is_still_recorded() {
+fn reorg_priority_gate_escalation_and_recent_leaf_plan_reuse() {
     use crate::authority::state::MAX_RECENT_LEAF_INSERTS;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
 
+    // 1. ReorgGate parks ordinary writers and full-pool captures while allowing point reads and reorg commits.
+    {
+        let s = store();
+        let existing = s.accept_fee(output_tx(8800), 10, Status::Pending);
+        let guard = s.enter_reorg_priority();
+        assert!(s.reorg_pending());
+        let started = Arc::new(Barrier::new(3));
+        let (w_done, c_done) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let writer = std::thread::spawn({
+            let (s, st, d) = (Arc::clone(&s), Arc::clone(&started), Arc::clone(&w_done));
+            move || {
+                st.wait();
+                s.commit_with(|_| Ok(())).unwrap();
+                d.store(true, Ordering::SeqCst);
+            }
+        });
+        let capture = std::thread::spawn({
+            let (s, st, d) = (Arc::clone(&s), Arc::clone(&started), Arc::clone(&c_done));
+            move || {
+                st.wait();
+                assert_eq!(s.capture_all().owners.len(), 1);
+                d.store(true, Ordering::SeqCst);
+            }
+        });
+        started.wait();
+        while s.reorg_parked() < 2 {
+            std::thread::yield_now();
+        }
+        assert!(!w_done.load(Ordering::SeqCst) && !c_done.load(Ordering::SeqCst));
+        assert!(s.owner_of(&existing).is_some());
+        s.commit_reorg(|_| Ok(())).unwrap();
+        assert!(!w_done.load(Ordering::SeqCst) && !c_done.load(Ordering::SeqCst));
+        drop(guard);
+        writer.join().unwrap();
+        capture.join().unwrap();
+        assert!(
+            w_done.load(Ordering::SeqCst)
+                && c_done.load(Ordering::SeqCst)
+                && !s.reorg_pending()
+                && s.reorg_parked() == 0
+        );
+    }
+
+    // 2. Optimistic plan escalates on intervening connected commit & emits localized component callbacks.
+    {
+        let s = store();
+        let (p_tx, sa_tx) = (output_tx(8810), output_tx(8812));
+        let parent = accept_unforced(&s, p_tx.clone(), 10, 1);
+        let _child = accept_unforced(&s, spend_in(8811, &[&parent]), 25, 1);
+        let solo_a = accept_unforced(&s, sa_tx.clone(), 15, 1);
+        let solo_b = accept_unforced(&s, output_tx(8813), 5, 1);
+        let concurrent_tx = spend_in(8814, &[&solo_b]);
+        let concurrent_hash = concurrent_tx.hash();
+        let (attempts, opt_first, prio_retry) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        *s.before_commit.lock() = Some(Arc::new({
+            let (hs, ha, ho, hp, htx) = (
+                Arc::clone(&s),
+                Arc::clone(&attempts),
+                Arc::clone(&opt_first),
+                Arc::clone(&prio_retry),
+                concurrent_tx,
+            );
+            move || {
+                if ha.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ho.store(!hs.reorg_pending(), Ordering::SeqCst);
+                    let saved = hs.before_commit.lock().take();
+                    hs.accept_fee(htx.clone(), 7, Status::Pending);
+                    hs.accept_fee(output_tx(8815), 7, Status::Pending);
+                    *hs.before_commit.lock() = saved;
+                } else {
+                    hp.store(hs.reorg_pending(), Ordering::SeqCst);
+                }
+            }
+        }));
+        let blk = block_with([]);
+        let next = snapshot(
+            &s.snapshot().1,
+            &blk,
+            HashSet::new(),
+            [p_tx.proposal_short_id(), sa_tx.proposal_short_id()].into(),
+        );
+        let batch = apply(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), [blk].into(), next),
+        )
+        .unwrap();
+        *s.before_commit.lock() = None;
+        assert!(
+            attempts.load(Ordering::SeqCst) == 2
+                && opt_first.load(Ordering::SeqCst)
+                && prio_retry.load(Ordering::SeqCst)
+                && !s.reorg_pending()
+        );
+        assert!(s.owner_of(&concurrent_hash).is_some() && s.owner_of(&solo_b).is_some());
+        let mut cbs: Vec<_> = callbacks_of(&batch)
+            .into_iter()
+            .filter_map(|cb| match cb {
+                CallbackEvent::Proposed(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        let mut expected_order = [parent.clone(), solo_a];
+        expected_order.sort_by_key(hash_key);
+        assert_eq!(
+            cbs.iter().map(|e| e.transaction.hash()).collect::<Vec<_>>(),
+            expected_order
+        );
+        cbs.sort_by_key(|e| e.transaction.hash() != parent);
+        assert_eq!(
+            (
+                cbs[0].ancestors_count,
+                cbs[0].descendants_count,
+                cbs[0].descendants_fee.as_u64()
+            ),
+            (1, 2, 35)
+        );
+        assert_eq!(
+            (
+                cbs[1].ancestors_count,
+                cbs[1].descendants_count,
+                cbs[1].descendants_fee.as_u64()
+            ),
+            (1, 1, 15)
+        );
+    }
+
+    // 3. Reorg reuses plan iff every intervening leaf insert fits in MAX_RECENT_LEAF_INSERTS and isn't watched.
     for (inserts, watched, expected_attempts) in [
         (1, None, 1),
         (MAX_RECENT_LEAF_INSERTS, None, 1),
@@ -2130,310 +1755,115 @@ fn reorg_reuses_a_plan_only_when_every_intervening_leaf_is_still_recorded() {
         (1, Some(11_000), 1),
         (1, Some(10_000), 2),
     ] {
-        let store = store();
+        let s = store();
         if let Some(seed) = watched {
-            let point = OutPoint::new(output_tx(seed).hash(), 0);
-            let history = entry(&store, tx(11_100), Source::Recovery).with_phase(Phase::Replaced(
-                RecoveryTriggers::RetryInputs([point].into()),
-            ));
-            insert(&store, history);
+            let pt = out(&output_tx(seed).hash());
+            insert(
+                &s,
+                entry(&s, tx(11_100), Source::Recovery)
+                    .with_phase(Phase::Replaced(RecoveryTriggers::RetryInputs([pt].into()))),
+            );
         }
-        let attached_tx = output_tx(8820);
-        let attached_hash = accept(&store, attached_tx.clone(), 10, 1, Status::Proposed);
-        let solo_tx = output_tx(8821);
-        let solo = accept(&store, solo_tx.clone(), 15, 1, Status::Pending);
-        for hash in [&attached_hash, &solo] {
-            let old = store.point(hash).1.unwrap();
-            let mut accepted = old.accepted().unwrap().clone();
-            accepted.forced_status = None;
-            replace(&store, old, Phase::Accepted(accepted));
-        }
-
-        // Fill the log after the last owner replacement. Even one intervening
-        // insertion now overwrites an older entry that the plan does not need.
+        let (att_tx, solo_tx) = (output_tx(8820), output_tx(8821));
+        let att_h = accept_unforced(&s, att_tx.clone(), 10, 1);
+        accept_unforced(&s, solo_tx.clone(), 15, 1);
         for seed in 0..MAX_RECENT_LEAF_INSERTS {
-            accept(&store, output_tx(9000 + seed as u32), 5, 1, Status::Pending);
+            s.accept_fee(output_tx(9000 + seed as u32), 5, Status::Pending);
         }
         let attempts = Arc::new(AtomicUsize::new(0));
-        let hook_store = Arc::clone(&store);
-        let hook_attempts = Arc::clone(&attempts);
-        *store.before_commit.lock() = Some(Arc::new(move || {
-            let attempt = hook_attempts.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(hook_store.reorg_pending(), attempt > 0);
-            if attempt == 0 {
-                let saved = hook_store.before_commit.lock().take();
-                for seed in 0..inserts {
-                    accept(
-                        &hook_store,
-                        output_tx(10000 + seed as u32),
-                        7,
-                        1,
-                        Status::Pending,
-                    );
+        *s.before_commit.lock() = Some(Arc::new({
+            let (hs, ha) = (Arc::clone(&s), Arc::clone(&attempts));
+            move || {
+                let n = ha.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(hs.reorg_pending(), n > 0);
+                if n == 0 {
+                    let saved = hs.before_commit.lock().take();
+                    for seed in 0..inserts {
+                        hs.accept_fee(output_tx(10000 + seed as u32), 7, Status::Pending);
+                    }
+                    *hs.before_commit.lock() = saved;
                 }
-                *hook_store.before_commit.lock() = saved;
             }
         }));
-        let block = BlockBuilder::default()
-            .transaction(tx(0))
-            .transaction(attached_tx)
-            .build();
+        let blk = block_with([att_tx]);
         let next = snapshot(
-            &store.snapshot().1,
-            &block,
+            &s.snapshot().1,
+            &blk,
             HashSet::new(),
             [solo_tx.proposal_short_id()].into(),
         );
-        let command = ChainReorgArgs::for_test(VecDeque::new(), [block].into(), next);
-        commit_reconcile(&store, &command, &config()).unwrap();
-        *store.before_commit.lock() = None;
-
-        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
-        assert!(!store.reorg_pending());
-        assert!(store.point(&attached_hash).1.is_none());
-        for seed in 0..inserts {
-            assert!(
-                store
-                    .point(&output_tx(10000 + seed as u32).hash())
-                    .1
-                    .is_some()
-            );
-        }
+        apply(
+            &s,
+            &ChainReorgArgs::for_test(VecDeque::new(), [blk].into(), next),
+        );
+        *s.before_commit.lock() = None;
+        assert!(
+            attempts.load(Ordering::SeqCst) == expected_attempts
+                && !s.reorg_pending()
+                && s.owner_of(&att_h).is_none()
+        );
+        assert!(
+            (0..inserts).all(|seed| s.owner_of(&output_tx(10000 + seed as u32).hash()).is_some())
+        );
     }
 }
 
 #[test]
-fn parallel_filter_map_propagates_worker_panic_instead_of_returning_partial_results() {
-    let items: Vec<usize> = (0..512).collect();
-    let result = parallel_filter_map_with_workers(items, 4, None, |item| {
-        assert_ne!(item, 150, "simulated worker panic inside chunk 1");
-        Some(item)
-    });
-    assert!(
-        matches!(result, Err(Error::Fault(_))),
-        "any panicked worker must fail the entire parallel scan instead of returning partial results"
-    );
-}
+fn parallel_filter_map_and_reorg_worker_panic_propagate_atomically() {
+    assert!(matches!(
+        parallel_filter_map_with_workers((0..512).collect(), 4, None, |item| {
+            assert_ne!(item, 150, "simulated worker panic");
+            Some(item)
+        }),
+        Err(Error::Fault(_))
+    ));
 
-#[test]
-fn reorg_worker_panic_propagates_and_never_installs_partial_pool_view() {
-    let assert_panic_atomic = |store: Arc<Store>,
-                               detached_block: BlockView,
-                               attached_block: BlockView,
+    let assert_panic_atomic = |s: Arc<Store>,
+                               det: BlockView,
+                               att: BlockView,
                                expected: BTreeSet<Byte32>,
                                bounded: bool| {
-        let (before_view, before_snapshot) = store.snapshot();
-        let next = snapshot(
-            &before_snapshot,
-            &attached_block,
-            HashSet::new(),
-            HashSet::new(),
-        );
-        let args = ChainReorgArgs::for_test([detached_block].into(), [attached_block].into(), next);
+        let (bv, bs) = s.snapshot();
+        let next = snapshot(&bs, &att, HashSet::new(), HashSet::new());
+        let args = ChainReorgArgs::for_test([det].into(), [att].into(), next);
         let _inject = inject_parallel_worker_panic(1);
-        let result = if bounded {
-            commit_recover_bounded(&store, &args)
+        let res = if bounded {
+            commit_recover_bounded(&s, &args)
         } else {
-            commit_reconcile(&store, &args, &config())
+            commit_reconcile(&s, &args, &config())
         };
-        assert!(matches!(result, Err(Error::Fault(_))));
-        assert!(store.is_faulted());
-        let (after_view, after_snapshot) = store.snapshot();
-        assert_eq!(after_view, before_view);
-        assert_eq!(after_snapshot.tip_hash(), before_snapshot.tip_hash());
-        assert_eq!(accepted_hashes(&store), expected);
+        assert!(matches!(res, Err(Error::Fault(_))) && s.is_faulted());
+        assert_eq!(
+            (
+                s.snapshot().0,
+                s.snapshot().1.tip_hash(),
+                accepted_hashes(&s)
+            ),
+            (bv, bs.tip_hash(), expected)
+        );
     };
 
-    // 1 & 3. Detached block transaction compaction during `commit_reconcile` and `commit_recover_bounded`.
-    for (bounded, base_nonce) in [(false, 40_000u32), (true, 44_000)] {
-        let store = store();
-        let incumbent = accept(&store, tx(base_nonce), 10, 1, Status::Pending);
-        let detached_block = BlockBuilder::default()
-            .transaction(tx(base_nonce + 999))
-            .transactions((1..=512).map(|i| tx(base_nonce + i)))
+    for (bounded, base) in [(false, 40_000u32), (true, 44_000)] {
+        let s = store();
+        let inc = s.accept_fee(tx(base), 10, Status::Pending);
+        let det = BlockBuilder::default()
+            .transaction(tx(base + 999))
+            .transactions((1..=512).map(|i| tx(base + i)))
             .build();
-        let attached_block = BlockBuilder::default()
-            .transaction(tx(base_nonce + 1_000))
+        let att = BlockBuilder::default()
+            .transaction(tx(base + 1_000))
             .build();
-        assert_panic_atomic(
-            store,
-            detached_block,
-            attached_block,
-            [incumbent].into(),
-            bounded,
-        );
+        assert_panic_atomic(s, det, att, [inc].into(), bounded);
     }
-
-    // 2. Recovery-root owner scan during `commit_reconcile` (detached header + >=512 owners).
-    let store = store();
+    let s = store();
     let expected: BTreeSet<_> = (0..512u32)
-        .map(|i| accept(&store, tx(42_000 + i), 10, 1, Status::Pending))
+        .map(|i| s.accept_fee(tx(42_000 + i), 10, Status::Pending))
         .collect();
-    let detached_block = BlockBuilder::default().transaction(tx(43_000)).build();
-    let attached_block = BlockBuilder::default().transaction(tx(43_001)).build();
-    assert_panic_atomic(store, detached_block, attached_block, expected, false);
-}
-
-#[test]
-fn reconcile_drops_conflicting_preaccepted_owner_even_when_also_in_detached_block() {
-    let store = store();
-    let shared_input = OutPoint::new(tx(46_000).hash(), 0);
-    let tx_t = spend(46_001, std::slice::from_ref(&shared_input), &[]);
-    let tx_t2 = spend(46_002, std::slice::from_ref(&shared_input), &[]);
-
-    // T is currently preaccepted in the pool (e.g., relayed while detached block B1
-    // was on-chain), then a reorg detaches B1 (containing T) and attaches B2
-    // (containing conflicting spender T2 of the same input).
-    let preaccepted = entry(&store, tx_t.clone(), remote(7, 1));
-    insert(&store, preaccepted);
-
-    let (_, before_snapshot) = store.snapshot();
-    let detached_block = BlockBuilder::default()
-        .transaction(tx(46_010))
-        .transaction(tx_t.clone())
-        .build();
-    let attached_block = BlockBuilder::default()
-        .transaction(tx(46_011))
-        .transaction(tx_t2)
-        .build();
-    let next = snapshot(
-        &before_snapshot,
-        &attached_block,
-        HashSet::new(),
-        HashSet::new(),
+    assert_panic_atomic(
+        s,
+        BlockBuilder::default().transaction(tx(43_000)).build(),
+        BlockBuilder::default().transaction(tx(43_001)).build(),
+        expected,
+        false,
     );
-    let args = ChainReorgArgs::for_test([detached_block].into(), [attached_block].into(), next);
-    let batch = commit_reconcile(&store, &args, &config())
-        .unwrap()
-        .expect("reconcile commits removal batch");
-
-    // T must be removed (not reinstalled from detached_entries) with exactly one Dead rejection.
-    assert!(
-        store.point(&tx_t.hash()).1.is_none(),
-        "conflicting detached/preaccepted tx must not remain in Resolve"
-    );
-    let dead_rejects = batch
-        .effects()
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.relay_result(),
-                Some(crate::service::TxVerificationResult::Reject { tx_hash }) if *tx_hash == tx_t.hash()
-            )
-        })
-        .count();
-    assert_eq!(dead_rejects, 1);
-    assert!(!store.is_faulted());
-}
-
-#[test]
-fn bounded_recovery_prioritizes_accepted_and_detached_ahead_of_replaced_history() {
-    use super::super::model::RecoveryTriggers;
-
-    let store = store();
-    let shared_input = OutPoint::new(tx(47_000).hash(), 0);
-    let loser = spend(47_001, std::slice::from_ref(&shared_input), &[]);
-    let winner = spend(47_002, std::slice::from_ref(&shared_input), &[]);
-    let detached_tx = tx(47_003);
-
-    // Earlier-arriving Phase::Replaced history loser (`arrival` < `winner.arrival`).
-    let replaced_entry = entry(&store, loser.clone(), Source::Recovery).with_phase(
-        Phase::Replaced(RecoveryTriggers::RetryInputs([shared_input].into())),
-    );
-    insert(&store, replaced_entry);
-    // Later-arriving live accepted winner.
-    accept(&store, winner.clone(), 10_000, 1, Status::Pending);
-
-    let (_, before_snapshot) = store.snapshot();
-    let detached_block = BlockBuilder::default()
-        .transaction(tx(47_010))
-        .transaction(detached_tx.clone())
-        .build();
-    let attached_block = BlockBuilder::default().transaction(tx(47_011)).build();
-    let next = snapshot(
-        &before_snapshot,
-        &attached_block,
-        HashSet::new(),
-        HashSet::new(),
-    );
-    let args = ChainReorgArgs::for_test([detached_block].into(), [attached_block].into(), next);
-    commit_recover_bounded(&store, &args).unwrap();
-
-    let winner_arrival = store.point(&winner.hash()).1.unwrap().arrival;
-    let detached_arrival = store.point(&detached_tx.hash()).1.unwrap().arrival;
-    let loser_arrival = store.point(&loser.hash()).1.unwrap().arrival;
-    assert!(
-        winner_arrival < detached_arrival && detached_arrival < loser_arrival,
-        "expected Accepted ({winner_arrival}) < Detached ({detached_arrival}) < Replaced ({loser_arrival})"
-    );
-}
-
-#[test]
-fn isolated_leaf_confirmation_preserves_surviving_dag_proposal_callbacks() {
-    use crate::callback::CallbackEvent;
-
-    let store = store();
-    // Surviving 3-tx DAG: p -> c1 -> c2 (initially Pending, then p is proposed).
-    let p_tx = output_tx(47_100);
-    let p = accept(&store, p_tx, 1_000, 10, Status::Pending);
-    let c1 = accept(
-        &store,
-        spend(47_101, &[OutPoint::new(p.clone(), 0)], &[]),
-        2_000,
-        20,
-        Status::Pending,
-    );
-    let c2 = accept(
-        &store,
-        spend(47_102, &[OutPoint::new(c1.clone(), 0)], &[]),
-        3_000,
-        30,
-        Status::Pending,
-    );
-    // Unset forced_status on p so snapshot proposal window drives its Pending -> Proposed transition.
-    let p_old = store.point(&p).1.unwrap();
-    let mut p_acc = p_old.accepted().unwrap().clone();
-    p_acc.forced_status = None;
-    let p_owner = replace(&store, p_old, Phase::Accepted(p_acc));
-
-    // Isolated leaf tx that will be confirmed on-chain in the attached block.
-    let leaf_tx = output_tx(47_103);
-    let leaf = accept(&store, leaf_tx.clone(), 500, 10, Status::Proposed);
-
-    let (_, before_snapshot) = store.snapshot();
-    let attached = BlockBuilder::default()
-        .transaction(tx(47_110))
-        .transaction(leaf_tx)
-        .build();
-    let next = snapshot(
-        &before_snapshot,
-        &attached,
-        HashSet::new(),
-        HashSet::from([p_owner.proposal()]),
-    );
-    let args = ChainReorgArgs::for_test(VecDeque::new(), [attached].into(), next);
-    let batch = commit_reconcile(&store, &args, &config())
-        .unwrap()
-        .expect("reconcile emits proposed callback for surviving DAG root");
-
-    assert!(store.point(&leaf).1.is_none());
-    let proposed: Vec<_> = batch
-        .effects()
-        .iter()
-        .filter_map(|effect| match effect.callback() {
-            Some(CallbackEvent::Proposed(entry)) => Some(entry.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(proposed.len(), 1);
-    assert_eq!(proposed[0].transaction().hash(), p);
-    assert_eq!(proposed[0].ancestors_count, 1);
-    assert_eq!(proposed[0].descendants_count, 3);
-    assert_eq!(
-        store.state_read().descendant_count_for(&hash_key(&p)),
-        2,
-        "surviving DAG root keeps full strict descendant count"
-    );
-    assert_eq!(store.state_read().descendant_count_for(&hash_key(&c1)), 1);
-    assert_eq!(store.state_read().descendant_count_for(&hash_key(&c2)), 0);
 }

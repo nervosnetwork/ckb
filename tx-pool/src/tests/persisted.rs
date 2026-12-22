@@ -1,13 +1,26 @@
 use super::*;
 use ckb_types::{
-    core::{TransactionBuilder, TransactionView},
-    packed::{Byte32, CellInput, OutPoint, TransactionVec},
+    bytes::Bytes,
+    core::{Capacity, DepType, TransactionBuilder, TransactionView},
+    packed::{Byte32, CellDep, CellInput, CellOutput, OutPoint, OutPointVec, TransactionVec},
 };
+
+impl PersistenceSnapshot {
+    pub(crate) fn prepare_replay(self) -> Result<PreparedReplay, AnyError> {
+        self.prepare_replay_with_cell_data(|_| None)
+    }
+}
 
 fn transaction(seed: u8) -> TransactionView {
     TransactionBuilder::default()
         .input(CellInput::new(OutPoint::new(Byte32::new([seed; 32]), 0), 0))
         .build()
+}
+
+fn temp_base() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().expect("temporary persistence directory");
+    let base = dir.path().join("tx_pool");
+    (dir, base)
 }
 
 fn config(base: &Path) -> TxPoolConfig {
@@ -20,35 +33,40 @@ fn config(base: &Path) -> TxPoolConfig {
     }
 }
 
+fn write_v1(base: &Path, txs: &[TransactionView]) {
+    let vector = TransactionVec::new_builder()
+        .extend(txs.iter().map(TransactionView::data))
+        .build();
+    std::fs::write(versioned_path(base, LEGACY_VERSION), vector.as_slice()).unwrap();
+}
+
+fn load_replay_hashes(base: &Path) -> Vec<Byte32> {
+    load_persistence_snapshot(&config(base))
+        .and_then(PersistenceSnapshot::prepare_replay)
+        .unwrap()
+        .into_iter()
+        .map(|tx| tx.hash())
+        .collect()
+}
+
 #[test]
 fn persistence_v2_roundtrip_preserves_partitions_and_recovery_order() {
-    let directory = tempfile::TempDir::new().expect("temporary persistence directory");
-    let base = directory.path().join("tx_pool");
-    let accepted = transaction(1);
-    let recovery_first = transaction(3);
-    let recovery_second = transaction(2);
+    let (_dir, base) = temp_base();
+    let (accepted, r1, r2) = (transaction(1), transaction(3), transaction(2));
     write_snapshot(
         &base,
-        PersistenceSnapshot::new(
-            vec![accepted.clone()],
-            vec![recovery_first.clone(), recovery_second.clone()],
-        ),
+        PersistenceSnapshot::new(vec![accepted.clone()], vec![r1.clone(), r2.clone()]),
     )
     .expect("v2 snapshot writes atomically");
-
     let loaded = load_persistence_snapshot(&config(&base)).expect("v2 snapshot is readable");
     assert_eq!(loaded.accepted, vec![accepted]);
-    assert_eq!(loaded.recovery, vec![recovery_first, recovery_second]);
+    assert_eq!(loaded.recovery, vec![r1, r2]);
 }
 
 #[test]
 fn persistence_v2_rejects_broken_partition_framing_without_loading_v1() {
-    let directory = tempfile::TempDir::new().expect("temporary persistence directory");
-    let base = directory.path().join("tx_pool");
-    let legacy = TransactionVec::new_builder()
-        .push(transaction(9).data())
-        .build();
-    std::fs::write(versioned_path(&base, LEGACY_VERSION), legacy.as_slice()).unwrap();
+    let (_dir, base) = temp_base();
+    write_v1(&base, &[transaction(9)]);
     let empty = TransactionVec::new_builder().build();
     let mut valid = MAGIC.to_vec();
     valid.extend_from_slice(&u64::try_from(empty.as_slice().len()).unwrap().to_le_bytes());
@@ -77,81 +95,42 @@ fn persistence_v2_rejects_broken_partition_framing_without_loading_v1() {
         std::fs::write(versioned_path(&base, VERSION), bytes).unwrap();
         assert!(
             load_persistence_snapshot(&config(&base)).is_err(),
-            "a malformed v2 file must not fall back to the valid v1 file"
+            "malformed v2 must not fall back to v1"
         );
     }
 }
 
 #[test]
-fn persistence_v2_rejects_oversized_file_before_reading_payload() {
-    let directory = tempfile::TempDir::new().expect("temporary persistence directory");
-    let base = directory.path().join("tx_pool");
-    let config = config(&base);
-    let max_bytes = persistence_read_bound(&config).expect("fixture read bound is representable");
-    let path = versioned_path(&base, VERSION);
+fn persistence_loader_rejects_oversized_file_and_unrepresentable_read_bound() {
+    let (_dir, base) = temp_base();
+    let cfg = config(&base);
+    let max_bytes = persistence_read_bound(&cfg).expect("fixture read bound is representable");
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(path)
-        .expect("sparse persistence fixture opens");
-    file.set_len(
-        u64::try_from(max_bytes)
-            .expect("test bound fits u64")
-            .saturating_add(1),
-    )
-    .expect("sparse persistence fixture is sized");
+        .open(versioned_path(&base, VERSION))
+        .unwrap();
+    file.set_len(u64::try_from(max_bytes).unwrap().saturating_add(1))
+        .unwrap();
+    assert!(load_persistence_snapshot(&cfg).is_err());
 
-    assert!(
-        load_persistence_snapshot(&config).is_err(),
-        "metadata length is rejected before allocating or reading the sparse payload"
-    );
-}
-
-#[test]
-fn persistence_loader_rejects_an_unrepresentable_read_bound_before_io() {
-    let directory = tempfile::TempDir::new().expect("temporary persistence directory");
-    let base = directory.path().join("tx_pool");
-    let mut config = config(&base);
-    config.max_tx_pool_size = usize::MAX;
-
-    assert!(
-        load_persistence_snapshot(&config).is_err(),
-        "configuration overflow cannot relax the persisted-file read bound"
-    );
-}
-
-#[test]
-fn persistence_loader_accepts_legacy_v1_vector() {
-    let directory = tempfile::TempDir::new().expect("temporary persistence directory");
-    let base = directory.path().join("tx_pool");
-    let tx = transaction(4);
-    let vector = TransactionVec::new_builder().push(tx.data()).build();
-    std::fs::write(versioned_path(&base, LEGACY_VERSION), vector.as_slice())
-        .expect("legacy fixture writes");
-
-    let loaded = load_persistence_snapshot(&config(&base)).expect("legacy vector is accepted");
-    assert_eq!(loaded.accepted.len(), 1);
-    assert_eq!(loaded.accepted[0].witness_hash(), tx.witness_hash());
-    assert!(loaded.recovery.is_empty());
+    let mut overflow_cfg = cfg;
+    overflow_cfg.max_tx_pool_size = usize::MAX;
+    assert!(load_persistence_snapshot(&overflow_cfg).is_err());
 }
 
 #[test]
 fn successful_v2_write_retires_legacy_migration_input() {
-    let directory = tempfile::tempdir().unwrap();
-    let base = directory.path().join("pool");
+    let (_dir, base) = temp_base();
     let legacy = versioned_path(&base, LEGACY_VERSION);
-    let old = TransactionVec::new_builder()
-        .set(vec![transaction(1).data()])
-        .build();
-    std::fs::write(&legacy, old.as_slice()).unwrap();
-    assert_eq!(
-        load_persistence_snapshot(&config(&base))
-            .unwrap()
-            .accepted
-            .len(),
-        1
-    );
+    let tx = transaction(1);
+    write_v1(&base, std::slice::from_ref(&tx));
+    let loaded = load_persistence_snapshot(&config(&base)).unwrap();
+    assert_eq!(loaded.accepted.len(), 1);
+    assert_eq!(loaded.accepted[0].witness_hash(), tx.witness_hash());
+    assert!(loaded.recovery.is_empty());
+
     write_snapshot(&base, PersistenceSnapshot::default()).unwrap();
     assert!(!legacy.exists());
     std::fs::remove_file(versioned_path(&base, VERSION)).unwrap();
@@ -168,238 +147,140 @@ fn accepted_partition_wins_a_defensive_recovery_duplicate() {
     let accepted = transaction(5);
     let other_witness = accepted
         .as_advanced_builder()
-        .witness(ckb_types::bytes::Bytes::from_static(b"other witness").pack())
+        .witness(Bytes::from_static(b"other witness").pack())
         .build();
     assert_eq!(accepted.hash(), other_witness.hash());
     assert_ne!(accepted.witness_hash(), other_witness.witness_hash());
     let recovery_only = transaction(6);
-    let transactions = PersistenceSnapshot::new(
+    let txs: Vec<_> = PersistenceSnapshot::new(
         vec![accepted.clone()],
         vec![other_witness, recovery_only.clone()],
     )
     .prepare_replay()
-    .expect("replay input is prepared");
-
-    assert_eq!(
-        transactions.into_iter().collect::<Vec<_>>(),
-        vec![accepted, recovery_only]
-    );
+    .unwrap()
+    .into_iter()
+    .collect();
+    assert_eq!(txs, vec![accepted, recovery_only]);
 }
 
 #[test]
 fn persistence_orders_legacy_and_recovery_bodies_without_reordering_accepted() {
+    let (_dir, base) = temp_base();
     let parent = transaction(7)
         .as_advanced_builder()
-        .output(ckb_types::packed::CellOutput::default())
-        .output_data(ckb_types::bytes::Bytes::new().pack())
+        .output(CellOutput::default())
+        .output_data(Bytes::new().pack())
         .build();
     let child = TransactionBuilder::default()
         .input(CellInput::new(OutPoint::new(parent.hash(), 0), 0))
         .build();
-    let directory = tempfile::TempDir::new().expect("temporary persistence directory");
-    let base = directory.path().join("tx_pool");
     let independent = transaction(8);
+    let expected = vec![parent.hash(), child.hash()];
+
     for legacy in [
         vec![child.clone(), parent.clone()],
         vec![parent.clone(), child.clone(), independent.clone()],
     ] {
-        let vector = TransactionVec::new_builder()
-            .extend(legacy.iter().map(TransactionView::data))
-            .build();
-        std::fs::write(versioned_path(&base, LEGACY_VERSION), vector.as_slice()).unwrap();
-        let prepared = load_persistence_snapshot(&config(&base))
-            .and_then(PersistenceSnapshot::prepare_replay)
-            .unwrap();
-        assert_eq!(
-            prepared.into_iter().take(2).collect::<Vec<_>>(),
-            vec![parent.clone(), child.clone()]
-        );
+        write_v1(&base, &legacy);
+        assert_eq!(load_replay_hashes(&base)[..2], expected);
     }
     for snapshot in [
         PersistenceSnapshot::new(
             vec![parent.clone(), child.clone(), independent.clone()],
             Vec::new(),
         ),
-        PersistenceSnapshot::new(Vec::new(), vec![child.clone(), parent.clone(), independent]),
+        PersistenceSnapshot::new(Vec::new(), vec![child, parent, independent]),
     ] {
         write_snapshot(&base, snapshot).unwrap();
-        let prepared = load_persistence_snapshot(&config(&base))
-            .and_then(PersistenceSnapshot::prepare_replay)
-            .unwrap();
-        assert_eq!(
-            prepared.into_iter().take(2).collect::<Vec<_>>(),
-            vec![parent.clone(), child.clone()]
-        );
+        assert_eq!(load_replay_hashes(&base)[..2], expected);
     }
 }
 
 #[test]
 fn persistence_replay_orders_dep_group_members_for_all_v1_and_v2_permutations() {
-    use ckb_types::{
-        bytes::Bytes,
-        core::{Capacity, DepType},
-        packed::{CellDep, CellOutput, OutPointVec},
+    let (_dir, base) = temp_base();
+    let cell_tx = |seed: u8, data: Bytes| {
+        transaction(seed)
+            .as_advanced_builder()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(Capacity::bytes(100).unwrap())
+                    .build(),
+            )
+            .output_data(data.pack())
+            .build()
+    };
+    let dep_group_reader = |seed: u8, group: &Byte32, indices: &[u32]| {
+        let mut b = transaction(seed).as_advanced_builder();
+        for &idx in indices {
+            b = b.cell_dep(
+                CellDep::new_builder()
+                    .out_point(OutPoint::new(group.clone(), idx))
+                    .dep_type(DepType::DepGroup)
+                    .build(),
+            );
+        }
+        b.build()
     };
 
-    let directory = tempfile::TempDir::new().expect("temporary persistence directory");
-    let base = directory.path().join("tx_pool_dep_group");
-
-    // M produces output M:0; G embeds M:0 inside its DepGroup output data;
-    // R references G:0 as DepType::DepGroup (so R transitively depends on M:0).
-    let member_m = TransactionBuilder::default()
-        .input(CellInput::new(OutPoint::new(Byte32::new([10; 32]), 0), 0))
-        .output(
-            CellOutput::new_builder()
-                .capacity(Capacity::bytes(100).unwrap())
-                .build(),
-        )
-        .output_data(Bytes::new().pack())
-        .build();
-    let member_out_point = OutPoint::new(member_m.hash(), 0);
+    let member_m = cell_tx(10, Bytes::new());
     let group_data = OutPointVec::new_builder()
-        .push(member_out_point)
+        .push(OutPoint::new(member_m.hash(), 0))
         .build()
         .as_bytes();
-    let group_g = TransactionBuilder::default()
-        .input(CellInput::new(OutPoint::new(Byte32::new([11; 32]), 0), 0))
-        .output(
-            CellOutput::new_builder()
-                .capacity(Capacity::bytes(100).unwrap())
-                .build(),
-        )
-        .output_data(group_data.pack())
-        .build();
-    let reader_r = TransactionBuilder::default()
-        .input(CellInput::new(OutPoint::new(Byte32::new([12; 32]), 0), 0))
-        .cell_dep(
-            CellDep::new_builder()
-                .out_point(OutPoint::new(group_g.hash(), 0))
-                .dep_type(DepType::DepGroup)
-                .build(),
-        )
-        .build();
+    let group_g = cell_tx(11, group_data.clone());
+    let reader_r = dep_group_reader(12, &group_g.hash(), &[0]);
 
-    let permutations = [
+    let assert_order = |ordered: &[Byte32], label: &str| {
+        assert_eq!(ordered.len(), 3, "{label}");
+        let pos = |h: Byte32| ordered.iter().position(|x| *x == h).unwrap();
+        let (pg, pm, pr) = (
+            pos(group_g.hash()),
+            pos(member_m.hash()),
+            pos(reader_r.hash()),
+        );
+        assert!(pg < pr && pm < pr, "{label}: {ordered:?}");
+    };
+
+    for perm in [
         [&group_g, &reader_r, &member_m],
         [&reader_r, &group_g, &member_m],
         [&group_g, &member_m, &reader_r],
         [&member_m, &group_g, &reader_r],
         [&member_m, &reader_r, &group_g],
         [&reader_r, &member_m, &group_g],
-    ];
-
-    for perm in permutations {
+    ] {
         let items: Vec<_> = perm.into_iter().cloned().collect();
-        // v2 recovery partition
         write_snapshot(&base, PersistenceSnapshot::new(Vec::new(), items.clone())).unwrap();
-        let ordered_v2: Vec<_> = load_persistence_snapshot(&config(&base))
-            .and_then(PersistenceSnapshot::prepare_replay)
-            .unwrap()
-            .into_iter()
-            .map(|tx| tx.hash())
-            .collect();
-        assert_eq!(ordered_v2.len(), 3);
-        let pos_g = ordered_v2
-            .iter()
-            .position(|h| *h == group_g.hash())
-            .unwrap();
-        let pos_m = ordered_v2
-            .iter()
-            .position(|h| *h == member_m.hash())
-            .unwrap();
-        let pos_r = ordered_v2
-            .iter()
-            .position(|h| *h == reader_r.hash())
-            .unwrap();
-        assert!(
-            pos_g < pos_r && pos_m < pos_r,
-            "v2 order failed: {ordered_v2:?}"
-        );
+        assert_order(&load_replay_hashes(&base), "v2");
 
-        // v1 legacy vector
         let _ = std::fs::remove_file(versioned_path(&base, VERSION));
-        let vector = TransactionVec::new_builder()
-            .extend(items.iter().map(TransactionView::data))
-            .build();
-        std::fs::write(versioned_path(&base, LEGACY_VERSION), vector.as_slice()).unwrap();
-        let ordered_v1: Vec<_> = load_persistence_snapshot(&config(&base))
-            .and_then(PersistenceSnapshot::prepare_replay)
-            .unwrap()
-            .into_iter()
-            .map(|tx| tx.hash())
-            .collect();
-        assert_eq!(ordered_v1.len(), 3);
-        let pos_g = ordered_v1
-            .iter()
-            .position(|h| *h == group_g.hash())
-            .unwrap();
-        let pos_m = ordered_v1
-            .iter()
-            .position(|h| *h == member_m.hash())
-            .unwrap();
-        let pos_r = ordered_v1
-            .iter()
-            .position(|h| *h == reader_r.hash())
-            .unwrap();
-        assert!(
-            pos_g < pos_r && pos_m < pos_r,
-            "v1 order failed: {ordered_v1:?}"
-        );
+        write_v1(&base, &items);
+        assert_order(&load_replay_hashes(&base), "v1");
     }
 
-    // Confirmed on-chain DepGroup G supplied via external_cell_data (both orders of R and M),
-    // plus shared member across two readers and cross-partition deduplication.
-    let reader_r2 = TransactionBuilder::default()
-        .input(CellInput::new(OutPoint::new(Byte32::new([13; 32]), 0), 0))
-        .cell_dep(
-            CellDep::new_builder()
-                .out_point(OutPoint::new(group_g.hash(), 0))
-                .dep_type(DepType::DepGroup)
-                .build(),
-        )
-        .build();
+    // Confirmed on-chain DepGroup supplied via external_cell_data (both orders).
+    let reader_r2 = dep_group_reader(13, &group_g.hash(), &[0]);
     let confirmed_group_point = OutPoint::new(group_g.hash(), 0);
     for recovery in [
         vec![reader_r.clone(), reader_r2.clone(), member_m.clone()],
         vec![member_m.clone(), reader_r.clone(), reader_r2],
     ] {
         let ordered: Vec<_> = PersistenceSnapshot::new(Vec::new(), recovery)
-            .prepare_replay_with_cell_data(|point| {
-                (*point == confirmed_group_point).then(|| group_data.clone())
+            .prepare_replay_with_cell_data(|p| {
+                (*p == confirmed_group_point).then(|| group_data.clone())
             })
             .unwrap()
             .into_iter()
             .map(|tx| tx.hash())
             .collect();
-        assert_eq!(ordered[0], member_m.hash());
         assert_eq!(ordered.len(), 3);
+        assert_eq!(ordered[0], member_m.hash());
     }
 
-    // Invalid dep-group bytes / out-of-bounds index / cross-partition duplicate never error prepare_replay.
-    let corrupt_group = TransactionBuilder::default()
-        .input(CellInput::new(OutPoint::new(Byte32::new([14; 32]), 0), 0))
-        .output(
-            CellOutput::new_builder()
-                .capacity(Capacity::bytes(100).unwrap())
-                .build(),
-        )
-        .output_data(Bytes::from_static(&[0xff, 0x00, 0x01]).pack())
-        .build();
-    let bad_reader = TransactionBuilder::default()
-        .input(CellInput::new(OutPoint::new(Byte32::new([15; 32]), 0), 0))
-        .cell_dep(
-            CellDep::new_builder()
-                .out_point(OutPoint::new(corrupt_group.hash(), 0))
-                .dep_type(DepType::DepGroup)
-                .build(),
-        )
-        .cell_dep(
-            CellDep::new_builder()
-                .out_point(OutPoint::new(corrupt_group.hash(), 99))
-                .dep_type(DepType::DepGroup)
-                .build(),
-        )
-        .build();
+    // Corrupt dep-group bytes, out-of-bounds index, and cross-partition duplicates never error.
+    let corrupt_group = cell_tx(14, Bytes::from_static(&[0xff, 0x00, 0x01]));
+    let bad_reader = dep_group_reader(15, &corrupt_group.hash(), &[0, 99]);
     let prepared: Vec<_> = PersistenceSnapshot::new(
         vec![group_g.clone()],
         vec![

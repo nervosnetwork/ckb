@@ -45,26 +45,21 @@ impl WaitRow {
 
 fn for_each_derived_wake_key(edits: &[OwnerEdit], mut visit: impl FnMut(OutPointKey)) {
     for edit in edits {
-        if edit.after.is_none()
-            && let Some(before) = edit.before.as_ref().filter(|e| e.preaccepted())
+        // Parent-only updates preserve the accepted transaction body (same inputs & outputs).
+        if edit.is_parent_update() {
+            continue;
+        }
+        if edit.after().is_none()
+            && let Some(before) = edit.before().filter(|e| e.preaccepted())
         {
             for idx in 0..before.transaction.outputs().len() {
                 visit(OutPointKey::from_parts(edit.hash, idx as u32));
             }
         }
-        // An in-place Accepted -> Accepted update on the same transaction body
-        // (for example pruning confirmed parents) changes neither inputs nor outputs.
-        if edit.before_accepted().is_some()
-            && edit.after_accepted().is_some()
-            && let (Some(before), Some(after)) = (&edit.before, &edit.after)
-            && Arc::ptr_eq(&before.transaction, &after.transaction)
-        {
-            continue;
-        }
         for entry in edit
-            .before
-            .iter()
-            .chain(&edit.after)
+            .before()
+            .into_iter()
+            .chain(edit.after())
             .filter(|e| e.accepted().is_some())
         {
             for idx in 0..entry.transaction.outputs().len() {
@@ -85,8 +80,7 @@ impl AuthorityState {
         extra_wake_keys: &mut Vec<OutPointKey>,
     ) {
         let creating_waiters = edits.iter().any(|edit| {
-            edit.after
-                .as_ref()
+            edit.after()
                 .is_some_and(|e| matches!(e.phase, Phase::Waiting(_) | Phase::Replaced(_)))
         });
         if creating_waiters {

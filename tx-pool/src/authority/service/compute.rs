@@ -3,6 +3,7 @@
 //! `block_in_place` thread churn.
 
 use super::Error;
+use crate::util::OnDrop;
 use ckb_util::parking_lot::{Condvar, Mutex, MutexGuard};
 use ckb_vm::machine::Pause;
 use std::{
@@ -124,34 +125,6 @@ impl Queue {
     }
 }
 
-/// Returns a reserved `Pause` slot to `Queue::free_pause_slots` if spawning the
-/// OS worker fails or unwinds before the thread becomes live.
-struct PauseSlotGuard<'a> {
-    queue: &'a Mutex<Queue>,
-    slot: Option<usize>,
-}
-
-impl<'a> PauseSlotGuard<'a> {
-    fn new(queue: &'a Mutex<Queue>, slot: usize) -> Self {
-        Self {
-            queue,
-            slot: Some(slot),
-        }
-    }
-
-    fn commit(mut self) {
-        self.slot = None;
-    }
-}
-
-impl Drop for PauseSlotGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            self.queue.lock().free_pause_slots.push(slot);
-        }
-    }
-}
-
 struct Shared {
     worker_pauses: Arc<[Pause]>,
     has_worker: AtomicBool,
@@ -249,18 +222,8 @@ impl ComputePool {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::authority) fn capacity_epoch(&self) -> u64 {
-        self.shared.capacity_epoch.load(Ordering::SeqCst)
-    }
-
     pub(super) fn notify_capacity(&self) {
         self.signal().notify();
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_spawn_hook(&self, hook: Option<SpawnHook>) {
-        *self.spawn_hook.lock() = hook;
     }
 
     fn spawn_worker_thread(
@@ -289,16 +252,25 @@ impl ComputePool {
             .spawn(move || worker_loop(shared, pause))
     }
 
+    fn spawn_registered_worker(
+        &self,
+        id: usize,
+        slot: usize,
+    ) -> std::io::Result<MutexGuard<'_, Queue>> {
+        let mut slot_guard = OnDrop::new(|| self.shared.queue.lock().free_pause_slots.push(slot));
+        let handle = self.spawn_worker_thread(id, slot)?;
+        slot_guard.disarm();
+        self.threads.lock().push(handle);
+        let mut q = self.shared.queue.lock();
+        q.live_workers = q.live_workers.saturating_add(1);
+        Ok(q)
+    }
+
     fn spawn_extra_worker(&self, id: usize, slot: usize) {
-        let guard = PauseSlotGuard::new(&self.shared.queue, slot);
-        if let Ok(handle) = self.spawn_worker_thread(id, slot) {
-            guard.commit();
-            self.threads.lock().push(handle);
-            let mut q = self.shared.queue.lock();
-            q.live_workers = q.live_workers.saturating_add(1);
-            if q.closed {
-                self.shared.work_ready.notify_all();
-            }
+        if let Ok(q) = self.spawn_registered_worker(id, slot)
+            && q.closed
+        {
+            self.shared.work_ready.notify_all();
         }
     }
 
@@ -323,17 +295,9 @@ impl ComputePool {
             q.next_worker_id = q.next_worker_id.saturating_add(1);
             (q.next_worker_id, slot)
         };
-        let guard = PauseSlotGuard::new(&self.shared.queue, slot);
-        let handle = match self.spawn_worker_thread(id, slot) {
-            Ok(handle) => {
-                guard.commit();
-                handle
-            }
-            Err(_) => return Err((PushErrorKind::WorkerSpawnFailed, task)),
+        let Ok(mut q) = self.spawn_registered_worker(id, slot) else {
+            return Err((PushErrorKind::WorkerSpawnFailed, task));
         };
-        self.threads.lock().push(handle);
-        let mut q = self.shared.queue.lock();
-        q.live_workers = q.live_workers.saturating_add(1);
         if q.closed {
             self.shared.work_ready.notify_all();
             return Err((PushErrorKind::Closed, task));
@@ -421,30 +385,13 @@ impl Drop for ComputePool {
         let (leftover_permitted, leftover_local): (Vec<ComputeTask>, Vec<LocalTask>) = {
             let mut q = self.shared.queue.lock();
             q.closed = true;
-            let permitted_len = q.permitted.len();
-            let permitted = if permitted_len > 0 {
-                self.shared
-                    .permitted_queued
-                    .fetch_sub(permitted_len, Ordering::SeqCst);
-                q.permitted.drain(..).collect()
-            } else {
-                Vec::new()
-            };
-            let local_len = q.local.len();
-            let local = if local_len > 0 {
-                self.shared
-                    .local_queued
-                    .fetch_sub(local_len, Ordering::SeqCst);
-                q.local.drain(..).collect()
-            } else {
-                Vec::new()
-            };
+            let permitted = q.permitted.drain(..).collect();
+            let local = q.local.drain(..).collect();
             self.shared.work_ready.notify_all();
             self.shared.capacity_ready.notify_all();
             (permitted, local)
         };
-        drop(leftover_permitted);
-        drop(leftover_local);
+        drop((leftover_permitted, leftover_local));
         let current = std::thread::current().id();
         let handles: Vec<_> = self.threads.lock().drain(..).collect();
         for handle in handles {
@@ -488,17 +435,9 @@ fn spin_briefly_for_local<'a>(
     q
 }
 
-struct WorkerPauseGuard;
-
-impl Drop for WorkerPauseGuard {
-    fn drop(&mut self) {
-        WORKER_PAUSE.with(|slot| *slot.borrow_mut() = None);
-    }
-}
-
 fn worker_loop(shared: Arc<Shared>, pause: Pause) {
     WORKER_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
-    let _pause_guard = WorkerPauseGuard;
+    let _pause_guard = OnDrop::new(|| WORKER_PAUSE.with(|slot| *slot.borrow_mut() = None));
     let mut q = shared.queue.lock();
     let mut should_spin = false;
     loop {

@@ -182,12 +182,7 @@ pub(super) fn commit_page(
         let state = store.state_read();
         let mut points: OutPointMap<OutPointKey, PointSnapshot> = OutPointMap::default();
         for entry in &entries {
-            let keys = match &entry.phase {
-                Phase::Waiting(keys) => Some(keys),
-                Phase::Replaced(triggers) => Some(triggers.keys()),
-                _ => None,
-            };
-            if let Some(keys) = keys {
+            if let Some(keys) = entry.wait_keys() {
                 for point in keys {
                     let point_key = OutPointKey::from_out_point(point);
                     points
@@ -208,13 +203,9 @@ pub(super) fn commit_page(
                     .get(&point_key)
                     .and_then(|snap| snap.pool_available(entry, point, point_key));
                 Ok(live.unwrap_or_else(|| {
-                    if let Some(&cached) = cells.get(&point_key) {
-                        cached
-                    } else {
-                        let found = lookup(&snapshot, point);
-                        cells.insert(point_key, found);
-                        found
-                    }
+                    *cells
+                        .entry(point_key)
+                        .or_insert_with(|| lookup(&snapshot, point))
                 }))
             },
             |point| {
@@ -243,11 +234,7 @@ pub(super) fn commit_page(
             let hash = original.hash_bytes();
             // Re-registration records the current pass as its lower bound.
             // A replacement cannot belong to the page we are advancing.
-            if !tx
-                .state
-                .owner(&hash)
-                .is_some_and(|current| Arc::ptr_eq(current, original))
-            {
+            if !tx.state.is_owner(original) {
                 continue;
             }
             let action = readiness(
@@ -278,7 +265,7 @@ pub(super) fn commit_page(
                         source,
                         Phase::Resolve,
                     )?;
-                    edits.push(OwnerEdit::new(hash, Some(Arc::clone(original)), Some(next)));
+                    edits.push(OwnerEdit::replace(hash, Arc::clone(original), next)?);
                 }
             }
         }

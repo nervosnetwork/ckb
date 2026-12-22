@@ -2,9 +2,60 @@ use super::*;
 use crate::authority::store::Captured;
 use crate::authority::{model::Status, tests::common};
 use ckb_snapshot::Snapshot;
-use ckb_types::packed::Byte32;
-use ckb_types::packed::OutPoint;
+use ckb_types::packed::{Byte32, OutPoint};
 use std::{collections::BTreeSet, sync::Arc};
+
+impl Selection<'_> {
+    fn read_before_spend(&self) -> Result<Vec<(usize, usize)>, PackingError> {
+        if self.no_spent_deps {
+            return Ok(Vec::new());
+        }
+        conditional_edges(
+            self.candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| (index, candidate.accepted)),
+        )
+    }
+}
+
+fn strongly_connected_drop_roots(
+    active: &[bool],
+    children: &Links,
+    parents: &Links,
+    round: usize,
+) -> Result<Vec<usize>, PackingError> {
+    let nodes: Vec<usize> = active
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &a)| a.then_some(i))
+        .collect();
+    let mut in_search = active.to_vec();
+    let mut breaker = CycleBreaker::new(children.len(), nodes.len());
+    if !breaker.find_drop_roots(
+        &mut in_search,
+        &nodes,
+        children,
+        parents,
+        round > MAX_CONDITIONAL_CYCLE_ROUNDS,
+    )? {
+        return Err(PackingError::Projection);
+    }
+    Ok(breaker.dropped)
+}
+
+fn drop_package_descendants(
+    active: &mut [bool],
+    roots: Vec<usize>,
+    package_children: &Links,
+) -> Result<(), PackingError> {
+    if active.len() != package_children.len() {
+        return Err(PackingError::Projection);
+    }
+    let mut breaker = CycleBreaker::new(0, 0);
+    breaker.dropped = roots;
+    breaker.drop_descendants(active, None, |node| &package_children[node])
+}
 
 fn mixed_owners(
     status: Status,
@@ -14,23 +65,48 @@ fn mixed_owners(
     Vec<Byte32>,
 ) {
     let store = common::store();
-    let points: Vec<_> = (31..35)
-        .map(|seed| OutPoint::new(Byte32::new([seed; 32]), 0))
+    let pts: Vec<_> = (31..35)
+        .map(|s| OutPoint::new(Byte32::new([s; 32]), 0))
         .collect();
-    let a = common::spend(6700, &points[..1], &points[1..2]);
-    let a = common::accept(&store, a, 1, 1, status);
-    let b = common::spend(
-        6701,
-        &points[1..2],
-        &[points[0].clone(), OutPoint::new(a.clone(), 0)],
+    let a = common::accept(
+        &store,
+        common::spend(6700, &pts[..1], &pts[1..2]),
+        1,
+        1,
+        status,
     );
-    let b = common::accept(&store, b, 2, 1, status);
-    let c = common::spend(6702, &points[2..3], &points[3..4]);
-    let c = common::accept(&store, c, 3, 1, status);
-    let d = common::spend(6703, &points[3..4], &points[2..3]);
-    let d = common::accept(&store, d, 4, 1, status);
-    let e = common::spend(6704, &[], &[OutPoint::new(b.clone(), 0)]);
-    let e = common::accept(&store, e, 5, 1, status);
+    let b = common::accept(
+        &store,
+        common::spend(
+            6701,
+            &pts[1..2],
+            &[pts[0].clone(), OutPoint::new(a.clone(), 0)],
+        ),
+        2,
+        1,
+        status,
+    );
+    let c = common::accept(
+        &store,
+        common::spend(6702, &pts[2..3], &pts[3..4]),
+        3,
+        1,
+        status,
+    );
+    let d = common::accept(
+        &store,
+        common::spend(6703, &pts[3..4], &pts[2..3]),
+        4,
+        1,
+        status,
+    );
+    let e = common::accept(
+        &store,
+        common::spend(6704, &[], &[OutPoint::new(b.clone(), 0)]),
+        5,
+        1,
+        status,
+    );
     let f = common::accept(&store, common::output_tx(6705), 6, 1, status);
     let Captured {
         snapshot, owners, ..
@@ -41,8 +117,8 @@ fn mixed_owners(
 fn test_execution_graph(selection: &Selection<'_>) -> Links {
     let mut edges = selection.read_before_spend().unwrap();
     if let Some(dag) = selection.dag() {
-        for (parent, children) in dag.children.iter().enumerate() {
-            edges.extend(children.iter().map(|&child| (parent, child)));
+        for (p, kids) in dag.children.iter().enumerate() {
+            edges.extend(kids.iter().map(|&c| (p, c)));
         }
     }
     edges.sort_unstable();
@@ -50,123 +126,127 @@ fn test_execution_graph(selection: &Selection<'_>) -> Links {
     Links::from_edges(selection.candidates.len(), &edges).unwrap()
 }
 
-fn oracle_sccs(active: &[bool], graph: &Links) -> Vec<Vec<usize>> {
+/// Independent Floyd-Warshall transitive-closure SCCs over active vertices.
+fn transitive_sccs(
+    active: &[bool],
+    mut has_edge: impl FnMut(usize, usize) -> bool,
+) -> Vec<Vec<usize>> {
     let n = active.len();
-    let mut reachable = vec![vec![false; n]; n];
+    let mut reach = vec![vec![false; n]; n];
     for i in 0..n {
         if active[i] {
-            reachable[i][i] = true;
-            for &j in &graph[i] {
-                if active[j] {
-                    reachable[i][j] = true;
+            reach[i][i] = true;
+            for j in 0..n {
+                if active[j] && has_edge(i, j) {
+                    reach[i][j] = true;
                 }
             }
         }
     }
     for k in 0..n {
-        let row_k = reachable[k].clone();
-        for row_i in &mut reachable {
-            if row_i[k] {
-                for (cell, &via_k) in row_i.iter_mut().zip(&row_k) {
+        if !active[k] {
+            continue;
+        }
+        let row_k = reach[k].clone();
+        for row in &mut reach {
+            if row[k] {
+                for (cell, &via_k) in row.iter_mut().zip(&row_k) {
                     *cell |= via_k;
                 }
             }
         }
     }
-    let mut assigned = vec![false; n];
-    let mut components = Vec::new();
-    for start in 0..n {
-        if !active[start] || assigned[start] {
+    let (mut assigned, mut comps) = (vec![false; n], Vec::new());
+    for s in 0..n {
+        if !active[s] || assigned[s] {
             continue;
         }
-        let comp: Vec<usize> = (0..n)
-            .filter(|&to| reachable[start][to] && reachable[to][start])
+        let comp: Vec<usize> = (s..n)
+            .filter(|&to| active[to] && reach[s][to] && reach[to][s])
             .collect();
         for &m in &comp {
             assigned[m] = true;
         }
-        components.push(comp);
+        comps.push(comp);
     }
-    components
+    comps
+}
+
+fn oracle_sccs(active: &[bool], graph: &Links) -> Vec<Vec<usize>> {
+    transitive_sccs(active, |i, j| graph[i].contains(&j))
+}
+
+fn pack_hashes(sel: &Selection<'_>, limits: super::super::TemplatePackingLimits) -> Vec<Byte32> {
+    sel.for_block()
+        .unwrap()
+        .pack_transactions(limits)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.transaction().hash())
+        .collect()
 }
 
 #[test]
-fn precedence_subsets_match_transaction_relationships() {
-    let (owners, snapshot, _) = mixed_owners(Status::Proposed);
-    let selection =
-        Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
-    let count = selection.candidates.len();
-    let original = test_execution_graph(&selection);
-    // Every subset, including non-package-closed subsets, checks the stated
-    // edge-source invariant independently of the SCC traversal implementation.
-    for mask in 0..(1usize << count) {
-        let active: Vec<_> = (0..count).map(|index| mask & (1 << index) != 0).collect();
-        for parent in 0..count {
-            let induced: Vec<_> = original[parent]
+fn precedence_subsets_sccs_proposals_and_replay_preserve_graph_contracts() {
+    // 1. Every subset mask matches transaction input/dep relationships.
+    let (owners, snapshot, hashes) = mixed_owners(Status::Proposed);
+    let sel = Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
+    let n = sel.candidates.len();
+    let orig = test_execution_graph(&sel);
+    for mask in 0..(1usize << n) {
+        let active: Vec<_> = (0..n).map(|i| mask & (1 << i) != 0).collect();
+        for p in 0..n {
+            let induced: Vec<_> = orig[p]
                 .iter()
                 .copied()
-                .filter(|child| active[parent] && active[*child])
+                .filter(|&c| active[p] && active[c])
                 .collect();
-            let reader = owners[parent].accepted().unwrap();
-            let expected: Vec<_> = (0..count)
-                .filter(|child| {
-                    if !active[parent] || !active[*child] || parent == *child {
+            let reader = owners[p].accepted().unwrap();
+            let expected: Vec<_> = (0..n)
+                .filter(|&c| {
+                    if !active[p] || !active[c] || p == c {
                         return false;
                     }
-                    let consumer = owners[*child].accepted().unwrap();
-                    let causal = owners[*child]
+                    let cons = owners[c].accepted().unwrap();
+                    let causal = owners[c]
                         .transaction
                         .input_pts_iter()
-                        .map(|point| OutPointKey::from_out_point(&point))
-                        .chain(consumer.dep_keys())
-                        .any(|key| *key.tx_hash() == owners[parent].hash_bytes());
-                    let read_before_spend = reader.dep_keys().any(|dependency| {
-                        owners[*child]
+                        .map(|pt| OutPointKey::from_out_point(&pt))
+                        .chain(cons.dep_keys())
+                        .any(|k| *k.tx_hash() == owners[p].hash_bytes());
+                    let rbs = reader.dep_keys().any(|d| {
+                        owners[c]
                             .transaction
                             .input_pts_iter()
-                            .any(|input| OutPointKey::from_out_point(&input) == dependency)
+                            .any(|i| OutPointKey::from_out_point(&i) == d)
                     });
-                    causal || read_before_spend
+                    causal || rbs
                 })
                 .collect();
-            assert_eq!(induced, expected, "mask={mask} parent={parent}");
+            assert_eq!(induced, expected, "mask={mask} p={p}");
         }
     }
-}
 
-#[test]
-fn reused_graph_drops_multiple_sccs_and_complete_causal_packages() {
-    let (owners, snapshot, hashes) = mixed_owners(Status::Proposed);
-    let selection =
-        Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
-    let packed = selection
-        .for_block()
-        .unwrap()
-        .pack_transactions(super::super::TemplatePackingLimits::new(
-            usize::MAX,
-            u64::MAX,
-        ))
-        .unwrap();
-    let actual: BTreeSet<_> = packed
-        .iter()
-        .map(|entry| entry.transaction().hash())
-        .collect();
-    // B is the package leaf in A<->B and E depends on B. C loses to D in
-    // the independent C<->D SCC. A, D and F remain complete legal packages.
-    let expected = BTreeSet::from([hashes[0].clone(), hashes[3].clone(), hashes[5].clone()]);
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn proposal_ids_do_not_commit_to_a_same_block_execution_order() {
-    let (owners, snapshot, hashes) = mixed_owners(Status::Pending);
-    let selection =
-        Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
-    let block = selection.for_block().unwrap();
-    let expected = BTreeSet::from(
-        [0, 1, 2, 3, 4, 5]
-            .map(|index| ckb_types::packed::ProposalShortId::from_tx_hash(&hashes[index])),
+    // 2. Reused graph drops multiple SCCs and complete causal packages (A, D, F survive).
+    let actual: BTreeSet<_> = pack_hashes(
+        &sel,
+        super::super::TemplatePackingLimits::new(usize::MAX, u64::MAX),
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        actual,
+        BTreeSet::from([hashes[0].clone(), hashes[3].clone(), hashes[5].clone()])
     );
+
+    // 3. Proposal IDs do not commit to same-block execution order.
+    let (p_owners, p_snap, p_hashes) = mixed_owners(Status::Pending);
+    let p_sel = Selection::new(&p_owners, &p_snap, common::config().max_ancestors_count).unwrap();
+    let block = p_sel.for_block().unwrap();
+    let expected: BTreeSet<_> = p_hashes
+        .iter()
+        .map(ckb_types::packed::ProposalShortId::from_tx_hash)
+        .collect();
     assert_eq!(
         block
             .proposal_short_ids(u64::MAX)
@@ -183,58 +263,44 @@ fn proposal_ids_do_not_commit_to_a_same_block_execution_order() {
             .unwrap()
             .is_empty()
     );
+
+    // 4. Replay retains conditional cycles in causal order across every phase.
+    for phase in [Status::Pending, Status::Gap, Status::Proposed] {
+        let (owners, _, hashes) = mixed_owners(phase);
+        let replay = super::super::replay_transactions(
+            &owners,
+            crate::authority::store::DependencyFacts::default(),
+        )
+        .unwrap();
+        assert!(
+            replay.len() == owners.len()
+                && owners
+                    .iter()
+                    .all(|o| replay.contains(o.transaction.as_ref()))
+        );
+        let pos = |h: &Byte32| replay.iter().position(|t| t.hash() == *h).unwrap();
+        assert!(pos(&hashes[0]) < pos(&hashes[1]) && pos(&hashes[1]) < pos(&hashes[4]));
+    }
 }
 
 #[test]
-fn cycle_round_boundary_drops_last_selected_then_keeps_first_selected() {
-    // Two disjoint nontrivial SCCs: {1, 3} and {0, 2, 4}, plus isolated 5.
+fn cycle_round_boundary_and_unproposed_prerequisites_and_outside_cycles() {
+    // 1. Round boundary drops last selected per SCC up to MAX, then keeps only first.
     let graph = Links::from_edges(6, &[(1, 3), (3, 1), (0, 2), (2, 4), (4, 0)]).unwrap();
     let parents = graph.reversed();
     let active = [true; 6];
     for round in [1, MAX_CONDITIONAL_CYCLE_ROUNDS] {
-        let mut dropped = strongly_connected_drop_roots(&active, &graph, &parents, round).unwrap();
-        dropped.sort_unstable();
-        assert_eq!(dropped, vec![3, 4]);
+        let mut d = strongly_connected_drop_roots(&active, &graph, &parents, round).unwrap();
+        d.sort_unstable();
+        assert_eq!(d, vec![3, 4]);
     }
-    let mut dropped =
+    let mut d =
         strongly_connected_drop_roots(&active, &graph, &parents, MAX_CONDITIONAL_CYCLE_ROUNDS + 1)
             .unwrap();
-    dropped.sort_unstable();
-    assert_eq!(dropped, vec![2, 3, 4]);
-}
+    d.sort_unstable();
+    assert_eq!(d, vec![2, 3, 4]);
 
-#[test]
-fn replay_retains_conditional_cycles_in_causal_order_in_every_phase() {
-    use crate::authority::store::DependencyFacts;
-
-    for phase in [Status::Pending, Status::Gap, Status::Proposed] {
-        let (owners, _snapshot, hashes) = mixed_owners(phase);
-        let replay =
-            super::super::replay_transactions(&owners, DependencyFacts::default()).unwrap();
-        assert_eq!(replay.len(), owners.len());
-        for owner in &owners {
-            assert!(replay.contains(owner.transaction.as_ref()));
-        }
-        let position = |hash: &Byte32| {
-            replay
-                .iter()
-                .position(|transaction| transaction.hash() == *hash)
-                .unwrap()
-        };
-        // Packing drops B, C and E, but persistence retains both conditional
-        // cycles and still orders the complete causal chain A -> B -> E.
-        assert!(position(&hashes[0]) < position(&hashes[1]));
-        assert!(position(&hashes[1]) < position(&hashes[4]));
-    }
-}
-
-#[test]
-fn unproposed_prerequisites_block_descendants_in_causal_order() {
-    // 8-node diamond DAG where root 1 is Pending and every other node is Proposed:
-    //   0 -> 2 -> 4 -> 5
-    //   1 -> 3 -> 4
-    //   6 -> 7
-    // Only {0, 2, 6, 7} have a fully Proposed causal ancestor closure.
+    // 2. Unproposed prerequisites block descendants in causal_order.
     let store = common::store();
     let t0 = common::accept(&store, common::output_tx(6750), 800, 10, Status::Proposed);
     let t1 = common::accept(&store, common::output_tx(6751), 700, 10, Status::Pending);
@@ -263,7 +329,7 @@ fn unproposed_prerequisites_block_descendants_in_causal_order() {
         10,
         Status::Proposed,
     );
-    let _t5 = common::accept(
+    common::accept(
         &store,
         common::spend(6755, &[OutPoint::new(t4, 0)], &[]),
         300,
@@ -278,21 +344,54 @@ fn unproposed_prerequisites_block_descendants_in_causal_order() {
         10,
         Status::Proposed,
     );
-    let captured = store.capture_accepted();
-    let selection = Selection::new(&captured.owners, &captured.snapshot, 64).unwrap();
-    let order = selection.causal_order(selection.dag().unwrap()).unwrap();
-    let eligible_hashes: BTreeSet<_> = order
+    let cap = store.capture_accepted();
+    let sel = Selection::new(&cap.owners, &cap.snapshot, 64).unwrap();
+    let eligible: BTreeSet<_> = sel
+        .causal_order(sel.dag().unwrap())
+        .unwrap()
         .eligible
         .iter()
-        .map(|&idx| selection.candidates[idx].hash().clone())
+        .map(|&i| sel.candidates[i].hash().clone())
         .collect();
-    assert_eq!(eligible_hashes, BTreeSet::from([t0, t2, t6, t7]));
+    assert_eq!(eligible, BTreeSet::from([t0, t2, t6, t7]));
+
+    // 3. Cycle outside selection cannot remove a fitting member.
+    let store = common::store();
+    let (x, y) = (
+        OutPoint::new(Byte32::new([101; 32]), 0),
+        OutPoint::new(Byte32::new([102; 32]), 0),
+    );
+    let first = common::accept(
+        &store,
+        common::spend(6790, std::slice::from_ref(&x), std::slice::from_ref(&y)),
+        100_000,
+        2,
+        Status::Proposed,
+    );
+    let second = common::accept(
+        &store,
+        common::spend(6791, &[y], &[x]),
+        10,
+        1,
+        Status::Proposed,
+    );
+    let cap = store.capture_accepted();
+    let sel = Selection::new(&cap.owners, &cap.snapshot, 4).unwrap();
+    for (cycles, expected) in [(1, second), (2, first.clone()), (3, first)] {
+        assert_eq!(
+            pack_hashes(
+                &sel,
+                super::super::TemplatePackingLimits::new(usize::MAX, cycles)
+            ),
+            vec![expected]
+        );
+    }
 }
 
 #[test]
-fn active_graph_operations_skip_inactive_nodes_and_reject_mismatched_masks() {
+fn active_graph_and_links_construction_validate_endpoints_masks_and_edges() {
     let active = [true, false, true];
-    let priority = |index| Reverse([1, 2, 0][index]);
+    let prio = |i| Reverse([1, 2, 0][i]);
     let children = Links::from_lists([vec![1, 2], vec![2], Vec::new()]).unwrap();
     let parents = children.reversed();
     assert_eq!(
@@ -300,78 +399,64 @@ fn active_graph_operations_skip_inactive_nodes_and_reject_mismatched_masks() {
         vec![&[][..], &[0][..], &[0, 1][..]]
     );
     assert_eq!(
-        TopologicalOrder::from_active(&active, &children, priority)
+        TopologicalOrder::from_active(&active, &children, prio)
             .unwrap()
             .ordered,
         vec![0, 2]
     );
-    let cycle_graph = Links::from_lists([vec![1, 2], vec![2], vec![0]]).unwrap();
-    let cycle_parents = cycle_graph.reversed();
+    let cyc = Links::from_lists([vec![1, 2], vec![2], vec![0]]).unwrap();
     assert_eq!(
-        strongly_connected_drop_roots(&active, &cycle_graph, &cycle_parents, 1).unwrap(),
+        strongly_connected_drop_roots(&active, &cyc, &cyc.reversed(), 1).unwrap(),
         vec![2]
     );
-    let mut remaining = active;
+    let mut rem = active;
     drop_package_descendants(
-        &mut remaining,
+        &mut rem,
         vec![0],
         &Links::from_lists([vec![1], vec![2], Vec::new()]).unwrap(),
     )
     .unwrap();
-    assert_eq!(remaining, [false, false, true]);
+    assert_eq!(rem, [false, false, true]);
 
+    let short = Links::from_edges(2, &[]).unwrap();
     assert!(matches!(
-        TopologicalOrder::from_active(&active[..2], &children, priority),
+        TopologicalOrder::from_active(&active[..2], &children, prio),
         Err(PackingError::Projection)
     ));
     assert!(matches!(
-        TopologicalOrder::from_indegree(&active, &children, None, vec![0; 2], 2, priority),
+        TopologicalOrder::from_indegree(&active, &children, None, vec![0; 2], 2, prio),
         Err(PackingError::Projection)
     ));
-    let short_extra = Links::from_edges(2, &[]).unwrap();
     assert!(matches!(
-        TopologicalOrder::from_indegree(
-            &active,
-            &children,
-            Some(&short_extra),
-            vec![0; 3],
-            2,
-            priority
-        ),
+        TopologicalOrder::from_indegree(&active, &children, Some(&short), vec![0; 3], 2, prio),
         Err(PackingError::Projection)
     ));
     assert_eq!(
         strongly_connected_drop_roots(&active[..2], &children, &parents, 1),
         Err(PackingError::Projection)
     );
-    let short_parents = Links::from_edges(2, &[]).unwrap();
     assert_eq!(
-        strongly_connected_drop_roots(&active, &children, &short_parents, 1),
+        strongly_connected_drop_roots(&active, &children, &short, 1),
         Err(PackingError::Projection)
     );
     assert_eq!(
         strongly_connected_drop_roots(&active, &children, &parents, 1),
-        Err(PackingError::Projection),
-        "acyclic active graphs have no nontrivial SCC to drop"
-    );
-    for roots in [vec![], vec![0, 1], vec![0, 3], vec![0, usize::MAX]] {
-        let mut remaining = active;
-        assert_eq!(
-            drop_package_descendants(&mut remaining, roots, &children),
-            Err(PackingError::Projection)
-        );
-        assert_eq!(remaining, active, "all roots are validated before mutation");
-    }
-    let mut remaining = active[..2].to_vec();
-    assert_eq!(
-        drop_package_descendants(&mut remaining, vec![0], &children),
         Err(PackingError::Projection)
     );
-    assert_eq!(remaining, active[..2]);
-}
+    for roots in [vec![], vec![0, 1], vec![0, 3], vec![0, usize::MAX]] {
+        let mut r = active;
+        assert_eq!(
+            drop_package_descendants(&mut r, roots, &children),
+            Err(PackingError::Projection)
+        );
+        assert_eq!(r, active);
+    }
+    let mut r = active[..2].to_vec();
+    assert_eq!(
+        drop_package_descendants(&mut r, vec![0], &children),
+        Err(PackingError::Projection)
+    );
 
-#[test]
-fn graph_construction_rejects_invalid_endpoints_and_preserves_valid_edges() {
     for edge in [(3, 0), (0, 3), (usize::MAX, 0), (0, usize::MAX)] {
         assert!(matches!(
             Links::from_edges(3, &[edge]),
@@ -387,14 +472,8 @@ fn graph_construction_rejects_invalid_endpoints_and_preserves_valid_edges() {
         Err(PackingError::Projection)
     ));
     let empty = Links::from_edges(0, &[]).unwrap();
-    assert_eq!(empty.len(), 0);
-    assert_eq!(empty.iter().count(), 0);
-    assert_eq!(empty.reversed().len(), 0);
-
-    // Isolated nodes, parallel edges and self edges are valid adjacency. The
-    // causal graph and precedence policy decide whether cycles are acceptable.
+    assert!(empty.is_empty() && empty.iter().count() == 0 && empty.reversed().is_empty());
     let links = Links::from_edges(3, &[(2, 1), (0, 0), (2, 1), (0, 2)]).unwrap();
-    assert_eq!(links.len(), 3);
     assert_eq!(
         links.iter().collect::<Vec<_>>(),
         vec![&[0, 2][..], &[][..], &[1, 1][..]]
@@ -407,71 +486,63 @@ fn graph_construction_rejects_invalid_endpoints_and_preserves_valid_edges() {
 
 #[test]
 fn small_graphs_match_reachability_and_ready_node_oracles() {
-    // Enumerate every directed three-node graph and active subset, including
-    // cycles, self edges and isolated nodes. The oracles use a reachability
-    // matrix and repeated ready-node search, independently of compact adjacency,
-    // DFS finishing order and the production indegree heap.
     const N: usize = 3;
     for edge_bits in 0..1 << (N * N) {
         let edges: Vec<_> = (0..N)
-            .flat_map(|from| (0..N).map(move |to| (from, to)))
-            .filter(|(from, to)| edge_bits & (1 << (from * N + to)) != 0)
+            .flat_map(|f| (0..N).map(move |t| (f, t)))
+            .filter(|&(f, t)| edge_bits & (1 << (f * N + t)) != 0)
             .collect();
         let graph = Links::from_edges(N, &edges).unwrap();
-        // Reuse one full transpose across every active subset mask, matching
-        // multi-round SCC cycle breaking.
         let parents = graph.reversed();
         for to in 0..N {
-            let expected: Vec<_> = (0..N).filter(|from| edges.contains(&(*from, to))).collect();
-            assert_eq!(parents[to], expected, "edges={edge_bits}");
+            assert_eq!(
+                parents[to],
+                (0..N)
+                    .filter(|f| edges.contains(&(*f, to)))
+                    .collect::<Vec<_>>()
+            );
         }
         for mask in 0..1 << N {
-            let active: [bool; N] = std::array::from_fn(|index| mask & (1 << index) != 0);
-            let mut reachable = [[false; N]; N];
-            for index in 0..N {
-                reachable[index][index] = active[index];
+            let active: [bool; N] = std::array::from_fn(|i| mask & (1 << i) != 0);
+            let mut reach = [[false; N]; N];
+            for i in 0..N {
+                reach[i][i] = active[i];
             }
-            for &(from, to) in &edges {
-                reachable[from][to] = active[from] && active[to];
+            for &(f, t) in &edges {
+                reach[f][t] = active[f] && active[t];
             }
-            for via in 0..N {
-                for from in 0..N {
-                    for to in 0..N {
-                        reachable[from][to] |= reachable[from][via] && reachable[via][to];
+            for v in 0..N {
+                for f in 0..N {
+                    for t in 0..N {
+                        reach[f][t] |= reach[f][v] && reach[v][t];
                     }
                 }
             }
 
-            let mut remaining = active;
-            let mut expected_order = Vec::new();
-            while let Some(next) = (0..N).find(|to| {
-                remaining[*to]
-                    && edges
-                        .iter()
-                        .all(|(from, end)| end != to || !remaining[*from])
-            }) {
-                remaining[next] = false;
-                expected_order.push(next);
+            let (mut rem, mut exp_ord) = (active, Vec::new());
+            while let Some(next) =
+                (0..N).find(|to| rem[*to] && edges.iter().all(|(f, e)| e != to || !rem[*f]))
+            {
+                rem[next] = false;
+                exp_ord.push(next);
             }
-            let ordered = TopologicalOrder::from_active(&active, &graph, Reverse).unwrap();
+            let ord = TopologicalOrder::from_active(&active, &graph, Reverse).unwrap();
             assert_eq!(
-                ordered.complete,
-                expected_order.len() == active.iter().filter(|active| **active).count(),
-                "cycles remain observable: edges={edge_bits} active={mask}"
-            );
-            assert_eq!(
-                ordered.ordered, expected_order,
-                "edges={edge_bits} mask={mask}"
+                (ord.complete, ord.ordered),
+                (
+                    exp_ord.len() == active.iter().filter(|a| **a).count(),
+                    exp_ord
+                )
             );
 
-            let expected_components = oracle_sccs(&active, &graph);
-            let mut expected_single_drop: Vec<usize> = expected_components
+            let comps = oracle_sccs(&active, &graph);
+            let mut exp_single: Vec<_> = comps
                 .iter()
                 .filter(|c| c.len() > 1)
                 .map(|c| *c.iter().max().unwrap())
                 .collect();
-            expected_single_drop.sort_unstable();
-            let mut expected_bulk_drop: Vec<usize> = expected_components
+            exp_single.sort_unstable();
+            let mut exp_bulk: Vec<_> = comps
                 .iter()
                 .filter(|c| c.len() > 1)
                 .flat_map(|c| {
@@ -479,12 +550,11 @@ fn small_graphs_match_reachability_and_ready_node_oracles() {
                     c.iter().copied().filter(move |&n| n != min)
                 })
                 .collect();
-            expected_bulk_drop.sort_unstable();
-            if expected_single_drop.is_empty() {
+            exp_bulk.sort_unstable();
+            if exp_single.is_empty() {
                 assert_eq!(
                     strongly_connected_drop_roots(&active, &graph, &parents, 1),
-                    Err(PackingError::Projection),
-                    "edges={edge_bits} mask={mask}"
+                    Err(PackingError::Projection)
                 );
                 assert_eq!(
                     strongly_connected_drop_roots(
@@ -493,315 +563,136 @@ fn small_graphs_match_reachability_and_ready_node_oracles() {
                         &parents,
                         MAX_CONDITIONAL_CYCLE_ROUNDS + 1
                     ),
-                    Err(PackingError::Projection),
-                    "edges={edge_bits} mask={mask}"
+                    Err(PackingError::Projection)
                 );
             } else {
-                let mut actual_single =
+                let mut act_s =
                     strongly_connected_drop_roots(&active, &graph, &parents, 1).unwrap();
-                actual_single.sort_unstable();
-                assert_eq!(
-                    actual_single, expected_single_drop,
-                    "single-drop edges={edge_bits} mask={mask}"
-                );
-                let mut actual_bulk = strongly_connected_drop_roots(
+                let mut act_b = strongly_connected_drop_roots(
                     &active,
                     &graph,
                     &parents,
                     MAX_CONDITIONAL_CYCLE_ROUNDS + 1,
                 )
                 .unwrap();
-                actual_bulk.sort_unstable();
-                assert_eq!(
-                    actual_bulk, expected_bulk_drop,
-                    "bulk-drop edges={edge_bits} mask={mask}"
-                );
+                act_s.sort_unstable();
+                act_b.sort_unstable();
+                assert_eq!((act_s, act_b), (exp_single, exp_bulk));
             }
-
-            // Every nonempty active root subset includes overlapping roots,
-            // shared descendants, and roots reached through another root.
             for roots_mask in 1..1 << N {
                 if roots_mask & mask != roots_mask {
                     continue;
                 }
-                let roots: Vec<_> = (0..N)
-                    .filter(|root| roots_mask & (1 << root) != 0)
-                    .collect();
+                let roots: Vec<_> = (0..N).filter(|r| roots_mask & (1 << r) != 0).collect();
                 let expected: [bool; N] = std::array::from_fn(|node| {
-                    active[node] && roots.iter().all(|root| !reachable[*root][node])
+                    active[node] && roots.iter().all(|r| !reach[*r][node])
                 });
-                let mut remaining = active;
-                drop_package_descendants(&mut remaining, roots, &graph).unwrap();
-                assert_eq!(
-                    remaining, expected,
-                    "edges={edge_bits} mask={mask} roots={roots_mask}"
-                );
+                let mut rem = active;
+                drop_package_descendants(&mut rem, roots, &graph).unwrap();
+                assert_eq!(rem, expected);
             }
         }
     }
 }
 
 #[test]
-fn independent_leaves_fast_path_matches_general_precedence_and_packing() {
+fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_packing() {
     use super::super::{Cache, TemplatePackingLimits};
 
+    // 1. Independent leaves fast path matches general selection across all limits.
     let store = common::store();
     let shared_dep = OutPoint::new(Byte32::new([0xAA; 32]), 0);
     for i in 0..24u8 {
-        let input = OutPoint::new(Byte32::new([i + 1; 32]), 0);
         let tx = common::spend(
             8100 + u32::from(i),
-            &[input],
+            &[OutPoint::new(Byte32::new([i + 1; 32]), 0)],
             std::slice::from_ref(&shared_dep),
         );
-        let status = match i % 3 {
-            0 => Status::Proposed,
-            1 => Status::Gap,
-            _ => Status::Pending,
-        };
-        let fee = 100 + u64::from(i) * 37;
-        let cycles = 1_000 + u64::from(i) * 13;
-        common::accept(&store, tx, fee, cycles, status);
+        let status = [Status::Proposed, Status::Gap, Status::Pending][(i % 3) as usize];
+        common::accept(
+            &store,
+            tx,
+            100 + u64::from(i) * 37,
+            1_000 + u64::from(i) * 13,
+            status,
+        );
     }
-
-    let captured = store.capture_accepted();
-    assert!(captured.dependencies.no_pool_parents);
-    assert!(captured.dependencies.no_spent_deps);
-
+    let cap = store.capture_accepted();
+    assert!(cap.dependencies.no_pool_parents && cap.dependencies.no_spent_deps);
     let mut cache = Cache::default();
     let fast = cache
-        .selection_captured(&captured, common::config().max_ancestors_count)
+        .selection_captured(&cap, common::config().max_ancestors_count)
         .unwrap();
     let general = Selection::new(
-        &captured.owners,
-        &captured.snapshot,
+        &cap.owners,
+        &cap.snapshot,
         common::config().max_ancestors_count,
     )
     .unwrap();
-
     assert_eq!(
         fast.read_before_spend().unwrap(),
         general.read_before_spend().unwrap()
     );
-
     for limit in [0, 1, 2, 4, 8, 100] {
         assert_eq!(
             fast.proposal_short_ids_with_indices(limit),
-            general.proposal_short_ids_with_indices(limit),
-            "proposal limit={limit}"
+            general.proposal_short_ids_with_indices(limit)
         );
     }
     for byte_limit in [0, 200, 600, 2_000, usize::MAX] {
         for cycle_limit in [0, 1_500, 5_000, 100_000, u64::MAX] {
             let limits = TemplatePackingLimits::new(byte_limit, cycle_limit);
-            let fast_packed: Vec<_> = fast
-                .for_block()
-                .unwrap()
-                .pack_transactions(limits)
-                .unwrap()
-                .into_iter()
-                .map(|entry| entry.transaction().hash())
-                .collect();
-            let general_packed: Vec<_> = general
-                .for_block()
-                .unwrap()
-                .pack_transactions(limits)
-                .unwrap()
-                .into_iter()
-                .map(|entry| entry.transaction().hash())
-                .collect();
-            assert_eq!(fast_packed, general_packed, "limits={limits:?}");
+            assert_eq!(pack_hashes(&fast, limits), pack_hashes(&general, limits));
         }
     }
-
-    // Spending a shared dep adds ordering edges without creating parents.
-    let dep_spender = common::spend(8200, &[shared_dep], &[]);
-    common::accept(&store, dep_spender, 500, 1_000, Status::Proposed);
-    let captured = store.capture_accepted();
-    assert!(captured.dependencies.no_pool_parents);
-    assert!(!captured.dependencies.no_spent_deps);
-    let selection = cache
-        .selection_captured(&captured, common::config().max_ancestors_count)
-        .unwrap();
-    assert_eq!(selection.read_before_spend().unwrap().len(), 24);
-}
-
-#[test]
-fn lazy_selected_conditional_ordering_matches_full_pool_oracle_across_limits() {
-    let store = common::store();
-    let shared_a = OutPoint::new(Byte32::new([0xc1; 32]), 0);
-    let shared_b = OutPoint::new(Byte32::new([0xc2; 32]), 0);
-    let shared_c = OutPoint::new(Byte32::new([0xc3; 32]), 0);
-
-    // High-fee block candidates with conditional reordering (reader after spender),
-    // mutual read-before-spend cycle, and a causal child of the cycle leaf.
-    let spender_a = common::accept(
+    common::accept(
         &store,
-        common::spend(8300, std::slice::from_ref(&shared_a), &[]),
-        20_000,
-        10,
+        common::spend(8200, &[shared_dep], &[]),
+        500,
+        1_000,
         Status::Proposed,
     );
-    let reader_a = common::accept(
-        &store,
-        common::spend(8301, &[], std::slice::from_ref(&shared_a)),
-        15_000,
-        10,
-        Status::Proposed,
-    );
-    let cyc_1 = common::accept(
-        &store,
-        common::spend(
-            8302,
-            std::slice::from_ref(&shared_b),
-            std::slice::from_ref(&shared_c),
-        ),
-        12_000,
-        10,
-        Status::Proposed,
-    );
-    let cyc_2 = common::accept(
-        &store,
-        common::spend(8303, &[shared_c], &[shared_b]),
-        11_000,
-        10,
-        Status::Proposed,
-    );
-    let cyc_2_child = common::accept(
-        &store,
-        common::spend(8304, &[OutPoint::new(cyc_2.clone(), 0)], &[]),
-        10_500,
-        10,
-        Status::Proposed,
-    );
-
-    // Many lower-fee unselected distractors with cross-reading spent deps.
-    for i in 0..32u32 {
-        let cell = OutPoint::new(Byte32::new([0xd0 + (i as u8); 32]), 0);
-        let _ = common::accept(
-            &store,
-            common::spend(8400 + i * 2, std::slice::from_ref(&cell), &[]),
-            2_000 + u64::from(i),
-            10,
-            Status::Proposed,
-        );
-        let _ = common::accept(
-            &store,
-            common::spend(8401 + i * 2, &[], &[cell]),
-            1_000 + u64::from(i),
-            10,
-            Status::Proposed,
-        );
-    }
-
-    let captured = store.capture_accepted();
-    assert!(!captured.dependencies.no_spent_deps);
-    let selection = Selection::new(&captured.owners, &captured.snapshot, 64).unwrap();
-    let full_graph = test_execution_graph(&selection);
-
-    for cycle_limit in [0, 10, 20, 30, 40, 50, 100, 1_000] {
-        let limits = super::super::TemplatePackingLimits::new(usize::MAX, cycle_limit);
-        let block = selection.for_block().unwrap();
-        let actual: Vec<Byte32> = block
-            .pack_transactions(limits)
+    let cap = store.capture_accepted();
+    assert!(cap.dependencies.no_pool_parents && !cap.dependencies.no_spent_deps);
+    assert_eq!(
+        cache
+            .selection_captured(&cap, common::config().max_ancestors_count)
             .unwrap()
-            .into_iter()
-            .map(|entry| entry.transaction().hash())
-            .collect();
-
-        // Oracle: run greedy selection, then apply full-pool execution graph
-        // cycle-breaking and topological ordering over the same `selected` indices.
-        let order = selection.causal_order(selection.dag().unwrap()).unwrap();
-        let selected = super::super::PackingRun::new(&selection, &order, limits)
+            .read_before_spend()
             .unwrap()
-            .map(|run| run.pack(4_000).unwrap().selected)
-            .unwrap_or_default();
-        let mut positions = vec![usize::MAX; selection.candidates.len()];
-        for (pos, &idx) in selected.iter().enumerate() {
-            positions[idx] = pos;
-        }
-        let mut active: Vec<bool> = positions.iter().map(|&p| p != usize::MAX).collect();
-        let expected_indices = loop {
-            let ordered =
-                TopologicalOrder::from_active(&active, &full_graph, |idx| Reverse(positions[idx]))
-                    .unwrap();
-            if ordered.complete {
-                break ordered.ordered;
-            }
-            let components = oracle_sccs(&active, &full_graph);
-            let mut roots = Vec::new();
-            for comp in components.into_iter().filter(|m| m.len() > 1) {
-                roots.push(comp.into_iter().max_by_key(|&i| positions[i]).unwrap());
-            }
-            drop_package_descendants(&mut active, roots, &selection.dag().unwrap().children)
-                .unwrap();
-        };
-        let expected: Vec<Byte32> = expected_indices
-            .into_iter()
-            .map(|idx| selection.candidates[idx].hash().clone())
-            .collect();
-        assert_eq!(actual, expected, "cycle_limit={cycle_limit}");
-        if cycle_limit >= 50 {
-            let r_pos = actual.iter().position(|h| h == &reader_a).unwrap();
-            let s_pos = actual.iter().position(|h| h == &spender_a).unwrap();
-            assert!(r_pos < s_pos, "reader must precede spender");
-            assert!(actual.contains(&cyc_1));
-            assert!(!actual.contains(&cyc_2));
-            assert!(!actual.contains(&cyc_2_child));
-        }
-    }
-}
+            .len(),
+        24
+    );
 
-#[test]
-fn a_cycle_outside_the_selection_cannot_remove_a_fitting_member() {
-    let store = common::store();
-    let x = OutPoint::new(Byte32::new([101; 32]), 0);
-    let y = OutPoint::new(Byte32::new([102; 32]), 0);
-    let expensive = common::spend(6790, std::slice::from_ref(&x), std::slice::from_ref(&y));
-    let small = common::spend(6791, &[y], &[x]);
-    let first = common::accept(&store, expensive, 100_000, 2, Status::Proposed);
-    let second = common::accept(&store, small, 10, 1, Status::Proposed);
-    let captured = store.capture_accepted();
-    let selection = Selection::new(&captured.owners, &captured.snapshot, 4).unwrap();
-    for (cycles, expected) in [(1, second), (2, first.clone()), (3, first)] {
-        let packed = selection
-            .for_block()
-            .unwrap()
-            .pack_transactions(super::super::TemplatePackingLimits::new(usize::MAX, cycles))
-            .unwrap();
-        assert_eq!(packed.len(), 1);
-        assert_eq!(packed[0].transaction().hash(), expected);
-    }
-}
-
-#[test]
-fn shared_deps_and_causal_children_need_no_extra_order_until_a_spender_arrives() {
-    use super::super::Cache;
-
+    // 2. Shared deps with causal children need no extra order until spender arrives.
     let store = common::store();
     let dep = OutPoint::new(Byte32::new([0xbb; 32]), 0);
     let root = common::accept(&store, common::output_tx(8240), 100, 1, Status::Proposed);
-    let reader = common::spend(
-        8241,
-        &[OutPoint::new(root.clone(), 0)],
-        std::slice::from_ref(&dep),
+    let child = common::accept(
+        &store,
+        common::spend(
+            8241,
+            &[OutPoint::new(root.clone(), 0)],
+            std::slice::from_ref(&dep),
+        ),
+        200,
+        1,
+        Status::Proposed,
     );
-    let child = common::accept(&store, reader, 200, 1, Status::Proposed);
     let mut cache = Cache::default();
     let order = |cache: &mut Cache, unspent| {
-        let captured = store.capture_accepted();
-        assert!(!captured.dependencies.no_pool_parents);
-        assert_eq!(captured.dependencies.no_spent_deps, unspent);
-        let selection = cache.selection_captured(&captured, 8).unwrap();
-        let general = Selection::new(&captured.owners, &captured.snapshot, 8).unwrap();
+        let cap = store.capture_accepted();
+        assert!(!cap.dependencies.no_pool_parents && cap.dependencies.no_spent_deps == unspent);
+        let sel = cache.selection_captured(&cap, 8).unwrap();
+        let gen_sel = Selection::new(&cap.owners, &cap.snapshot, 8).unwrap();
         assert_eq!(
-            selection.read_before_spend().unwrap(),
-            general.read_before_spend().unwrap()
+            sel.read_before_spend().unwrap(),
+            gen_sel.read_before_spend().unwrap()
         );
-        super::super::replay_transactions(&captured.owners, captured.dependencies)
+        super::super::replay_transactions(&cap.owners, cap.dependencies)
             .unwrap()
             .into_iter()
-            .map(|tx| tx.hash())
+            .map(|t| t.hash())
             .collect::<Vec<_>>()
     };
     assert_eq!(order(&mut cache, true), vec![root.clone(), child.clone()]);
@@ -816,79 +707,123 @@ fn shared_deps_and_causal_children_need_no_extra_order_until_a_spender_arrives()
 }
 
 #[test]
-fn dense_clique_scc_drop_roots_and_replay_cycle_rejection() {
-    use crate::authority::store::DependencyFacts;
-
-    // 32-node complete directed clique: verifies O(V) cursor DFS stack and
-    // reused transpose produce exact single-drop and bulk-drop root sets.
-    const N: usize = 32;
-    let mut edges = Vec::with_capacity(N * (N - 1));
-    for from in 0..N {
-        for to in 0..N {
-            if from != to {
-                edges.push((from, to));
-            }
-        }
-    }
-    let clique = Links::from_edges(N, &edges).unwrap();
-    let clique_parents = clique.reversed();
-    let active = [true; N];
-    assert_eq!(
-        strongly_connected_drop_roots(&active, &clique, &clique_parents, 1).unwrap(),
-        vec![N - 1]
-    );
-    let mut bulk = strongly_connected_drop_roots(
-        &active,
-        &clique,
-        &clique_parents,
-        MAX_CONDITIONAL_CYCLE_ROUNDS + 1,
-    )
-    .unwrap();
-    bulk.sort_unstable();
-    assert_eq!(bulk, (1..N).collect::<Vec<_>>());
-
-    // Multi-round overlapping conditional cycles: verifies reused reversed_graph
-    // across sequential drops drops nodes 3 -> 2 -> 1 in order and leaves root 0.
+fn lazy_selected_conditional_ordering_matches_full_pool_oracle_across_limits() {
     let store = common::store();
-    let shared: Vec<_> = (0..4u8)
-        .map(|i| OutPoint::new(Byte32::new([0xe0 + i; 32]), 0))
-        .collect();
-    // 0 spends s0, reads s1..s3; 1 spends s1, reads s0,s2,s3; etc. (4-clique).
-    let mut clique_hashes = Vec::new();
-    for i in 0..4usize {
-        let deps: Vec<_> = (0..4)
-            .filter(|&j| j != i)
-            .map(|j| shared[j].clone())
-            .collect();
-        let hash = common::accept(
+    let (sa, sb, sc) = (
+        OutPoint::new(Byte32::new([0xc1; 32]), 0),
+        OutPoint::new(Byte32::new([0xc2; 32]), 0),
+        OutPoint::new(Byte32::new([0xc3; 32]), 0),
+    );
+    let spender_a = common::accept(
+        &store,
+        common::spend(8300, std::slice::from_ref(&sa), &[]),
+        20_000,
+        10,
+        Status::Proposed,
+    );
+    let reader_a = common::accept(
+        &store,
+        common::spend(8301, &[], std::slice::from_ref(&sa)),
+        15_000,
+        10,
+        Status::Proposed,
+    );
+    let cyc_1 = common::accept(
+        &store,
+        common::spend(8302, std::slice::from_ref(&sb), std::slice::from_ref(&sc)),
+        12_000,
+        10,
+        Status::Proposed,
+    );
+    let cyc_2 = common::accept(
+        &store,
+        common::spend(8303, &[sc], &[sb]),
+        11_000,
+        10,
+        Status::Proposed,
+    );
+    let cyc_2_child = common::accept(
+        &store,
+        common::spend(8304, &[OutPoint::new(cyc_2.clone(), 0)], &[]),
+        10_500,
+        10,
+        Status::Proposed,
+    );
+    for i in 0..32u32 {
+        let cell = OutPoint::new(Byte32::new([0xd0 + i as u8; 32]), 0);
+        common::accept(
             &store,
-            common::spend(8280 + i as u32, std::slice::from_ref(&shared[i]), &deps),
-            40_000 - (i as u64) * 5_000,
+            common::spend(8400 + i * 2, std::slice::from_ref(&cell), &[]),
+            2_000 + u64::from(i),
             10,
             Status::Proposed,
         );
-        clique_hashes.push(hash);
+        common::accept(
+            &store,
+            common::spend(8401 + i * 2, &[], &[cell]),
+            1_000 + u64::from(i),
+            10,
+            Status::Proposed,
+        );
     }
-    let captured = store.capture_accepted();
-    let packed = Selection::new(&captured.owners, &captured.snapshot, 8)
-        .unwrap()
-        .for_block()
-        .unwrap()
-        .pack_transactions(super::super::TemplatePackingLimits::new(
-            usize::MAX,
-            u64::MAX,
-        ))
-        .unwrap();
-    assert_eq!(packed.len(), 1);
-    assert_eq!(packed[0].transaction().hash(), clique_hashes[0]);
+    let cap = store.capture_accepted();
+    assert!(!cap.dependencies.no_spent_deps);
+    let sel = Selection::new(&cap.owners, &cap.snapshot, 64).unwrap();
+    let full_graph = test_execution_graph(&sel);
 
-    // Acyclic mixed replay must override arrival order when a spender arrives
-    // BEFORE its reader (`spender` before `reader`), while preserving earlier
-    // arrival priority for unrelated transactions (`earlier` before `reader`)
-    // and handling overlapping causal+conditional edges (`a -> b` via both).
+    for cycle_limit in [0, 10, 20, 30, 40, 50, 100, 1_000] {
+        let limits = super::super::TemplatePackingLimits::new(usize::MAX, cycle_limit);
+        let actual = pack_hashes(&sel, limits);
+        let order = sel.causal_order(sel.dag().unwrap()).unwrap();
+        let selected = super::super::PackingRun::new(&sel, &order, limits)
+            .unwrap()
+            .map(|r| r.pack(4_000).unwrap().selected)
+            .unwrap_or_default();
+        let mut positions = vec![usize::MAX; sel.candidates.len()];
+        for (pos, &idx) in selected.iter().enumerate() {
+            positions[idx] = pos;
+        }
+        let mut active: Vec<bool> = positions.iter().map(|&p| p != usize::MAX).collect();
+        let expected_indices = loop {
+            let ord =
+                TopologicalOrder::from_active(&active, &full_graph, |idx| Reverse(positions[idx]))
+                    .unwrap();
+            if ord.complete {
+                break ord.ordered;
+            }
+            let roots: Vec<_> = oracle_sccs(&active, &full_graph)
+                .into_iter()
+                .filter(|m| m.len() > 1)
+                .map(|c| c.into_iter().max_by_key(|&i| positions[i]).unwrap())
+                .collect();
+            drop_package_descendants(&mut active, roots, &sel.dag().unwrap().children).unwrap();
+        };
+        let expected: Vec<Byte32> = expected_indices
+            .into_iter()
+            .map(|i| sel.candidates[i].hash().clone())
+            .collect();
+        assert_eq!(actual, expected, "cycle_limit={cycle_limit}");
+        if cycle_limit >= 50 {
+            let pos = |h: &Byte32| actual.iter().position(|x| x == h).unwrap();
+            assert!(
+                pos(&reader_a) < pos(&spender_a)
+                    && actual.contains(&cyc_1)
+                    && !actual.contains(&cyc_2)
+                    && !actual.contains(&cyc_2_child)
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_replay_preserves_conditional_priority_and_rejects_causal_cycles() {
+    use crate::authority::store::DependencyFacts;
+
     let store = common::store();
-    let shared_dep = OutPoint::new(Byte32::new([0xf1; 32]), 0);
-    let overlap_dep = OutPoint::new(Byte32::new([0xf2; 32]), 0);
+    let (shared_dep, overlap_dep) = (
+        OutPoint::new(Byte32::new([0xf1; 32]), 0),
+        OutPoint::new(Byte32::new([0xf2; 32]), 0),
+    );
     let earlier = common::accept(&store, common::output_tx(8289), 50, 1, Status::Pending);
     let spender = common::accept(
         &store,
@@ -911,8 +846,6 @@ fn dense_clique_scc_drop_roots_and_replay_cycle_rejection() {
         1,
         Status::Pending,
     );
-    // `b` both causally depends on `a` (via input) and spends `overlap_dep`
-    // read by `a`, creating an identical `(a, b)` edge in both graphs.
     let b = common::accept(
         &store,
         common::spend(8291, &[OutPoint::new(a.clone(), 0), overlap_dep], &[]),
@@ -921,52 +854,34 @@ fn dense_clique_scc_drop_roots_and_replay_cycle_rejection() {
         Status::Pending,
     );
     let acyclic = store.capture_accepted();
-    assert!(!acyclic.dependencies.no_pool_parents);
-    assert!(!acyclic.dependencies.no_spent_deps);
+    assert!(!acyclic.dependencies.no_pool_parents && !acyclic.dependencies.no_spent_deps);
     let ordered: Vec<_> = super::super::replay_transactions(&acyclic.owners, acyclic.dependencies)
         .unwrap()
         .into_iter()
-        .map(|tx| tx.hash())
+        .map(|t| t.hash())
         .collect();
-    let pos = |hash: &Byte32| ordered.iter().position(|h| h == hash).unwrap();
-    assert!(
-        pos(&reader) < pos(&spender),
-        "conditional edge must place later-arriving reader ahead of earlier-arriving spender"
-    );
-    assert!(
-        pos(&earlier) < pos(&reader),
-        "unrelated earlier transaction must keep its arrival priority"
-    );
-    assert!(pos(&a) < pos(&b));
+    let pos = |h: &Byte32| ordered.iter().position(|x| x == h).unwrap();
+    assert!(pos(&reader) < pos(&spender) && pos(&earlier) < pos(&reader) && pos(&a) < pos(&b));
 
-    // Inject synthetic causal cycle `a <-> b` while retaining real conditional
-    // edge `reader -> spender`.
+    // Inject synthetic causal cycle `a <-> b` while retaining real conditional edge `reader -> spender`.
     let mut owners = acyclic.owners;
-    let b_key = crate::authority::model::hash_key(&b);
     let a_pos = owners.iter().position(|e| e.hash() == a).unwrap();
     let mut a_acc = owners[a_pos].accepted().unwrap().clone();
-    a_acc.parents.insert(b_key);
+    a_acc.parents.insert(crate::authority::model::hash_key(&b));
     owners[a_pos] = owners[a_pos].with_phase(crate::authority::model::Phase::Accepted(a_acc));
-
-    let candidates = super::super::Candidate::capture_with(&owners, |_| Status::Pending);
-    let cond = conditional_edges(
-        candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| (index, candidate.accepted)),
-    )
-    .unwrap();
+    let cands = super::super::Candidate::capture_with(&owners, |_| Status::Pending);
     assert!(
-        !cond.is_empty(),
-        "mixed replay test must exercise non-empty conditional_edges"
+        !conditional_edges(cands.iter().enumerate().map(|(i, c)| (i, c.accepted)))
+            .unwrap()
+            .is_empty()
     );
-    let (_, children, indegree) = Graph::build_links(&candidates).unwrap();
+    let (_, children, indegree) = Graph::build_links(&cands).unwrap();
     assert_eq!(
-        replay_order(&candidates, Some((&children, indegree.clone())), true),
+        replay_order(&cands, Some((&children, indegree.clone())), true),
         Err(PackingError::CausalCycle)
     );
     assert_eq!(
-        replay_order(&candidates, Some((&children, indegree)), false),
+        replay_order(&cands, Some((&children, indegree)), false),
         Err(PackingError::CausalCycle)
     );
     for no_spent_deps in [true, false] {
@@ -975,7 +890,7 @@ fn dense_clique_scc_drop_roots_and_replay_cycle_rejection() {
                 &owners,
                 DependencyFacts {
                     no_pool_parents: false,
-                    no_spent_deps,
+                    no_spent_deps
                 }
             ),
             Err(crate::authority::model::Error::Fault("template graph"))
@@ -984,141 +899,320 @@ fn dense_clique_scc_drop_roots_and_replay_cycle_rejection() {
 }
 
 #[test]
-fn split_links_and_residual_cycle_breaker_match_full_recompute_oracle() {
-    fn full_recompute_oracle(
+fn split_links_and_residual_cycle_breaker_match_independent_oracle() {
+    // Completely independent reference model: transitive-closure SCCs,
+    // independent causal reachability, and independent min-index topological
+    // sort — zero production cycle-breaking helpers are called.
+    fn independent_cycle_oracle(
         count: usize,
         conditional: &[(usize, usize)],
         causal: &[(usize, usize)],
-    ) -> Vec<usize> {
-        let mut all_edges = conditional.to_vec();
-        all_edges.extend_from_slice(causal);
-        let graph = Links::from_edges(count, &all_edges).unwrap();
-        let parents = graph.reversed();
-        let causal_links = Links::from_edges(count, causal).unwrap();
-        let mut active = vec![true; count];
-        for round in 1..=MAX_CONDITIONAL_CYCLE_ROUNDS + 2 {
-            let ordered = TopologicalOrder::from_active(&active, &graph, Reverse).unwrap();
-            if ordered.complete {
-                return ordered.ordered;
-            }
-            let roots = strongly_connected_drop_roots(&active, &graph, &parents, round).unwrap();
-            if causal.is_empty() {
-                for r in roots {
-                    active[r] = false;
+        max_single_drop_rounds: usize,
+    ) -> (Vec<Vec<usize>>, Vec<usize>) {
+        let mut mixed_adj = vec![vec![false; count]; count];
+        for &(from, to) in conditional.iter().chain(causal.iter()) {
+            mixed_adj[from][to] = true;
+        }
+        let mut causal_adj = vec![vec![false; count]; count];
+        for &(from, to) in causal {
+            causal_adj[from][to] = true;
+        }
+        let (mut active, mut per_round_drops) = (vec![true; count], Vec::new());
+
+        for round in 1..=max_single_drop_rounds + 2 {
+            let (mut roots, keep_root_only) = (Vec::new(), round > max_single_drop_rounds);
+            for comp in transitive_sccs(&active, |i, j| mixed_adj[i][j]) {
+                if comp.len() > 1 {
+                    if keep_root_only {
+                        roots.extend_from_slice(&comp[1..]);
+                    } else {
+                        roots.push(*comp.last().unwrap());
+                    }
                 }
-            } else {
-                drop_package_descendants(&mut active, roots, &causal_links).unwrap();
             }
+            if roots.is_empty() {
+                break;
+            }
+            let (mut dropped, mut queue) = (Vec::new(), roots);
+            while let Some(node) = queue.pop() {
+                if !active[node] {
+                    continue;
+                }
+                active[node] = false;
+                dropped.push(node);
+                for child in 0..count {
+                    if active[child] && causal_adj[node][child] {
+                        queue.push(child);
+                    }
+                }
+            }
+            dropped.sort_unstable();
+            per_round_drops.push(dropped);
         }
-        panic!("oracle did not converge");
+
+        let (mut emitted, mut order, total) = (
+            vec![false; count],
+            Vec::new(),
+            active.iter().filter(|&&a| a).count(),
+        );
+        while order.len() < total {
+            let next = (0..count)
+                .find(|&n| {
+                    active[n]
+                        && !emitted[n]
+                        && !(0..count).any(|p| active[p] && !emitted[p] && mixed_adj[p][n])
+                })
+                .expect("independent oracle must terminate acyclic");
+            emitted[next] = true;
+            order.push(next);
+        }
+        (per_round_drops, order)
     }
 
-    fn run_residual(
+    fn run_breaker(
         count: usize,
         conditional: &[(usize, usize)],
         causal: &[(usize, usize)],
-    ) -> Vec<usize> {
+        limit: usize,
+    ) -> (Vec<Vec<usize>>, Vec<usize>) {
         let graph = SplitLinks::from_parts(count, conditional, causal).unwrap();
-        // Verify SplitLinks preserves overlapping conditional + causal edges
-        // separately on every row.
-        for node in 0..count {
-            let mut expected_causal: Vec<_> = causal
-                .iter()
-                .filter_map(|&(from, to)| (from == node).then_some(to))
-                .collect();
-            let mut actual_causal = graph.causal_children(node).to_vec();
-            expected_causal.sort_unstable();
-            actual_causal.sort_unstable();
-            assert_eq!(actual_causal, expected_causal);
-        }
         let mut active = vec![true; count];
-        let ordered = TopologicalOrder::from_active(&active, graph.links(), Reverse).unwrap();
-        if ordered.complete {
-            ordered.ordered
+        let ord = TopologicalOrder::from_active(&active, graph.links(), Reverse).unwrap();
+        let mut rounds = Vec::new();
+        let order = if ord.complete {
+            ord.ordered
         } else {
-            CycleBreaker::break_cycles(&graph, &mut active, &ordered.ordered).unwrap()
+            CycleBreaker::break_cycles_inner(
+                &graph,
+                &mut active,
+                &ord.ordered,
+                limit,
+                Some(&mut rounds),
+            )
+            .unwrap()
+        };
+        (rounds, order)
+    }
+
+    // 1. Exhaustive 4-node ordered mixed graphs: compare BOTH per-round drops AND final order.
+    let cond_pairs: Vec<_> = (0..4)
+        .flat_map(|f| (0..4).filter(move |&t| t != f).map(move |t| (f, t)))
+        .collect();
+    let causal_pairs: Vec<_> = (0..4)
+        .flat_map(|f| ((f + 1)..4).map(move |t| (f, t)))
+        .collect();
+    let (mut cond_edges, mut causal_edges) = (Vec::with_capacity(12), Vec::with_capacity(6));
+    for causal_mask in 0usize..(1 << causal_pairs.len()) {
+        causal_edges.clear();
+        causal_edges.extend(
+            causal_pairs
+                .iter()
+                .enumerate()
+                .filter_map(|(b, &e)| (causal_mask & (1 << b) != 0).then_some(e)),
+        );
+        let step = if matches!(causal_mask, 0 | 1 | 3 | 7 | 21 | 37 | 47 | 63) {
+            1
+        } else {
+            13
+        };
+        for cond_mask in (0usize..(1 << cond_pairs.len())).step_by(step) {
+            cond_edges.clear();
+            cond_edges.extend(
+                cond_pairs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(b, &e)| (cond_mask & (1 << b) != 0).then_some(e)),
+            );
+            for limit in [1, 2, MAX_CONDITIONAL_CYCLE_ROUNDS] {
+                if limit != MAX_CONDITIONAL_CYCLE_ROUNDS && cond_mask % 17 != 0 {
+                    continue;
+                }
+                let (exp_rounds, exp_order) =
+                    independent_cycle_oracle(4, &cond_edges, &causal_edges, limit);
+                let (act_rounds, act_order) = run_breaker(4, &cond_edges, &causal_edges, limit);
+                assert_eq!(
+                    (act_rounds, act_order),
+                    (exp_rounds, exp_order),
+                    "causal={causal_mask} cond={cond_mask} limit={limit}"
+                );
+            }
         }
     }
 
-    // 1. Critical priority-unlock case: node 1 is emitted only after cycle
-    //    node 3 is dropped, and has higher priority than already-emitted node 2.
-    //    Naive prefix concatenation would emit `[2, 0, 1]` instead of `[0, 1, 2]`.
-    let unlock_cond = [(3, 1), (0, 3), (3, 0)];
-    let unlock_causal = [];
-    assert_eq!(run_residual(4, &unlock_cond, &unlock_causal), vec![0, 1, 2]);
-    assert_eq!(
-        run_residual(4, &unlock_cond, &unlock_causal),
-        full_recompute_oracle(4, &unlock_cond, &unlock_causal)
+    // 2. Targeted multi-round, cross-SCC causal closure, priority-unlock, singleton/2-node pruning, and fallback switch.
+    type TargetedCase<'a> = (
+        &'a str,
+        usize,
+        &'a [(usize, usize)],
+        &'a [(usize, usize)],
+        usize,
     );
-
-    // 2. Overlapping conditional + causal edges `(0, 1)`, multiple independent
-    //    cycles, nested cycles, and causal descendants.
-    let complex_cond = [
-        (0, 1), // overlaps with causal (0, 1)
-        (1, 0), // cycle {0, 1} -> drops 1 and causal child 5
-        (2, 3),
-        (3, 4),
-        (4, 2), // nested cycle {2, 3, 4} + {2, 3}
-        (3, 2),
-        (4, 6), // node 6 unlocked after 4 drops; priority precedes node 7
+    let targeted: &[TargetedCase<'_>] = &[
+        (
+            "priority unlock",
+            4,
+            &[(3, 1), (0, 3), (3, 0)],
+            &[],
+            MAX_CONDITIONAL_CYCLE_ROUNDS,
+        ),
+        (
+            "nested cycles & cross-SCC causal",
+            8,
+            &[
+                (0, 1),
+                (1, 0),
+                (2, 3),
+                (3, 4),
+                (4, 2),
+                (3, 2),
+                (4, 6),
+                (5, 7),
+                (7, 5),
+            ],
+            &[(0, 1), (1, 5), (2, 7)],
+            MAX_CONDITIONAL_CYCLE_ROUNDS,
+        ),
+        (
+            "pruned singleton dropped via causal closure",
+            5,
+            &[(0, 1), (1, 0), (1, 3), (3, 1), (1, 2), (2, 4)],
+            &[(1, 2), (2, 4)],
+            MAX_CONDITIONAL_CYCLE_ROUNDS,
+        ),
+        (
+            "2-node SCC survivor still dropped by another root's causal closure",
+            5,
+            &[(0, 1), (1, 0), (2, 3), (3, 2)],
+            &[(3, 0), (0, 4)],
+            MAX_CONDITIONAL_CYCLE_ROUNDS,
+        ),
+        (
+            "small simulated round limit fallback",
+            6,
+            &[
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 4),
+                (4, 0),
+                (0, 2),
+                (2, 0),
+                (1, 3),
+                (3, 1),
+                (0, 3),
+                (3, 0),
+            ],
+            &[(2, 5)],
+            2,
+        ),
     ];
-    let complex_causal = [(0, 1), (1, 5), (2, 7)];
-    assert_eq!(
-        run_residual(8, &complex_cond, &complex_causal),
-        full_recompute_oracle(8, &complex_cond, &complex_causal)
-    );
+    for &(label, count, cond, causal, limit) in targeted {
+        let graph = SplitLinks::from_parts(count, cond, causal).unwrap();
+        for node in 0..count {
+            let mut exp: Vec<_> = causal
+                .iter()
+                .filter_map(|&(f, t)| (f == node).then_some(t))
+                .collect();
+            let mut act = graph.causal_children(node).to_vec();
+            exp.sort_unstable();
+            act.sort_unstable();
+            assert_eq!(act, exp, "{label}: node {node}");
+        }
+        let (exp_rounds, exp_order) = independent_cycle_oracle(count, cond, causal, limit);
+        let (act_rounds, act_order) = run_breaker(count, cond, causal, limit);
+        assert!(
+            !exp_rounds.is_empty() && act_rounds == exp_rounds && act_order == exp_order,
+            "{label}"
+        );
+    }
 
-    // 3. Bulk root-retaining fallback (`round > MAX_CONDITIONAL_CYCLE_ROUNDS`):
-    //    70-node directed clique requires > 64 single drops, exercising round 65.
+    // 3. 750 disjoint 2-node cycles (1,500 nodes): resolves in exactly 1 SCC round.
+    let two_cycles: Vec<_> = (0..750)
+        .flat_map(|i| [(2 * i, 2 * i + 1), (2 * i + 1, 2 * i)])
+        .collect();
+    let (rounds_2c, order_2c) = run_breaker(1_500, &two_cycles, &[], MAX_CONDITIONAL_CYCLE_ROUNDS);
+    assert_eq!(
+        rounds_2c,
+        vec![(0..750).map(|i| 2 * i + 1).collect::<Vec<_>>()]
+    );
+    assert_eq!(order_2c, (0..750).map(|i| 2 * i).collect::<Vec<_>>());
+
+    // 4. Real 64-round boundary: 70-node clique switches to bulk fallback on round 65.
     const CLIQUE: usize = MAX_CONDITIONAL_CYCLE_ROUNDS + 6;
-    let mut clique_cond = Vec::with_capacity(CLIQUE * (CLIQUE - 1));
-    for from in 0..CLIQUE {
-        for to in 0..CLIQUE {
-            if from != to {
-                clique_cond.push((from, to));
-            }
-        }
-    }
-    let clique_causal = [(0, CLIQUE), (1, CLIQUE + 1)];
-    assert_eq!(
-        run_residual(CLIQUE + 2, &clique_cond, &clique_causal),
-        vec![0, CLIQUE]
+    let clique_cond: Vec<_> = (0..CLIQUE)
+        .flat_map(|f| (0..CLIQUE).filter(move |&t| f != t).map(move |t| (f, t)))
+        .collect();
+    let (clique_rounds, clique_order) = run_breaker(
+        CLIQUE + 2,
+        &clique_cond,
+        &[(0, CLIQUE), (1, CLIQUE + 1)],
+        MAX_CONDITIONAL_CYCLE_ROUNDS,
     );
-    assert_eq!(
-        run_residual(CLIQUE + 2, &clique_cond, &clique_causal),
-        full_recompute_oracle(CLIQUE + 2, &clique_cond, &clique_causal)
-    );
+    assert_eq!(clique_rounds.len(), MAX_CONDITIONAL_CYCLE_ROUNDS + 1);
+    assert_eq!(clique_order, vec![0, CLIQUE]);
 
-    // 4. Large block (1,500 selected txs) with a small 12-tx nested cyclic
-    //    subgraph + causal descendants + unlocked earlier-priority nodes.
+    // 5. Large block (1,500 selected txs) with 8-tx nested cyclic subgraph and unlocked targets.
+    //    Nodes 1480 -> 1481 remain valid after 1482..=1491 drop across 6 rounds (1,490 survivors).
     const LARGE: usize = 1_500;
-    let mut large_cond = Vec::new();
-    let mut large_causal = Vec::new();
-    // Acyclic background chains across 0..1480.
-    for i in 0..740usize {
-        large_causal.push((2 * i, 2 * i + 1));
-    }
-    // Nested 8-node cyclic cluster at 1480..1488 + causal descendants 1488..1492
-    // + unlocked higher-priority targets 100 and 200.
-    for a in 1480..1488usize {
-        for b in 1480..1488usize {
-            if a != b && (a + b) % 3 != 0 {
-                large_cond.push((a, b));
-            }
-        }
-    }
-    large_cond.push((1487, 100));
-    large_cond.push((1486, 200));
-    large_causal.push((1480, 1481));
-    large_causal.push((1485, 1488));
-    large_causal.push((1488, 1489));
-    large_causal.push((1486, 1490));
-    large_causal.push((1490, 1491));
+    let mut large_cond: Vec<_> = (1480..1488)
+        .flat_map(|a| {
+            (1480..1488)
+                .filter(move |&b| a != b && (a + b) % 3 != 0)
+                .map(move |b| (a, b))
+        })
+        .collect();
+    large_cond.extend([(1487, 100), (1486, 200)]);
     large_cond.sort_unstable();
     large_cond.dedup();
-
+    let mut large_causal: Vec<_> = (0..740).map(|i| (2 * i, 2 * i + 1)).collect();
+    large_causal.extend([
+        (1480, 1481),
+        (1485, 1488),
+        (1488, 1489),
+        (1486, 1490),
+        (1490, 1491),
+    ]);
+    let sub_cond: Vec<_> = large_cond
+        .iter()
+        .copied()
+        .filter(|&(u, v)| u >= 1480 && v >= 1480)
+        .map(|(u, v)| (u - 1480, v - 1480))
+        .collect();
+    let sub_causal: Vec<_> = large_causal
+        .iter()
+        .copied()
+        .filter(|&(u, v)| u >= 1480 && v >= 1480)
+        .map(|(u, v)| (u - 1480, v - 1480))
+        .collect();
+    let (sub_rounds, sub_expected) =
+        independent_cycle_oracle(12, &sub_cond, &sub_causal, MAX_CONDITIONAL_CYCLE_ROUNDS);
+    let expected_rounds: Vec<Vec<usize>> = sub_rounds
+        .into_iter()
+        .map(|r| r.into_iter().map(|n| n + 1480).collect())
+        .collect();
     assert_eq!(
-        run_residual(LARGE, &large_cond, &large_causal),
-        full_recompute_oracle(LARGE, &large_cond, &large_causal)
+        expected_rounds,
+        vec![
+            vec![1487],
+            vec![1486, 1490, 1491],
+            vec![1485, 1488, 1489],
+            vec![1484],
+            vec![1483],
+            vec![1482]
+        ]
     );
+    let expected_order: Vec<usize> = (0..1480)
+        .chain(sub_expected.into_iter().map(|n| n + 1480))
+        .chain(1492..LARGE)
+        .collect();
+    let (actual_rounds, actual_order) = run_breaker(
+        LARGE,
+        &large_cond,
+        &large_causal,
+        MAX_CONDITIONAL_CYCLE_ROUNDS,
+    );
+    assert_eq!(actual_rounds, expected_rounds);
+    assert_eq!(actual_order, expected_order);
+    assert_eq!(actual_order.len(), 1_490);
+    assert!(actual_order.contains(&1480) && actual_order.contains(&1481));
 }

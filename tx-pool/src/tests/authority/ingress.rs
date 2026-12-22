@@ -13,7 +13,7 @@ fn valid_tx(seed: u8) -> Arc<TransactionView> {
         .build();
     Arc::new(
         TransactionBuilder::default()
-            .input(CellInput::new(OutPoint::new(Byte32::new([seed; 32]), 0), 0))
+            .input(CellInput::new(fake_out(seed), 0))
             .output(output)
             .output_data(Bytes::new().pack())
             .build(),
@@ -37,9 +37,9 @@ fn chunk_ingress_commits_fresh_prefix_and_prescreens_duplicates_and_bans() {
         (Arc::clone(&tx3), source),
     ];
     assert_eq!(commit_ingress_chunk(&store, &batch).unwrap(), 2);
-    assert!(store.point(&tx1.hash()).1.is_some());
-    assert!(store.point(&tx2.hash()).1.is_some());
-    assert!(store.point(&tx3.hash()).1.is_none());
+    assert!(store.owner_of(&tx1.hash()).is_some());
+    assert!(store.owner_of(&tx2.hash()).is_some());
+    assert!(store.owner_of(&tx3.hash()).is_none());
 
     // Already-owned leading item is filtered under the read lock without
     // burning arrival IDs or preparing the trailing items.
@@ -96,7 +96,7 @@ fn budget_cooldown_sheds_remote_replay_only_and_clears_on_reorg() {
     let batch = commit_ingress(&store, Arc::clone(&tx_a), source)
         .unwrap()
         .expect("cooldown refusal emits relay reject batch");
-    assert!(store.point(tx_a.hash_ref()).1.is_none());
+    assert!(store.owner_of(tx_a.hash_ref()).is_none());
     drop(batch);
 
     // Changed witness is not blocked by the old witness's cooldown.
@@ -104,7 +104,7 @@ fn budget_cooldown_sheds_remote_replay_only_and_clears_on_reorg() {
         commit_ingress_chunk(&store, &[(Arc::clone(&tx_a_modified_witness), source)]).unwrap(),
         1
     );
-    assert!(store.point(tx_a.hash_ref()).1.is_some());
+    assert!(store.owner_of(tx_a.hash_ref()).is_some());
 
     // Proposal ingress bypasses remote cooldown even for the original witness.
     let tx_b = valid_tx(22);
@@ -117,7 +117,7 @@ fn budget_cooldown_sheds_remote_replay_only_and_clears_on_reorg() {
         .unwrap(),
         1
     );
-    assert!(store.point(tx_b.hash_ref()).1.is_some());
+    assert!(store.owner_of(tx_b.hash_ref()).is_some());
 
     // Chain reorg clears the in-memory cooldown so a later remote submission enters normally.
     let tx_c = valid_tx(23);
@@ -131,7 +131,7 @@ fn budget_cooldown_sheds_remote_replay_only_and_clears_on_reorg() {
         commit_ingress_chunk(&store, &[(Arc::clone(&tx_c), source)]).unwrap(),
         1
     );
-    assert!(store.point(tx_c.hash_ref()).1.is_some());
+    assert!(store.owner_of(tx_c.hash_ref()).is_some());
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn malformed_peer_ban_with_over_100_preaccepted_members_resets_without_faulting(
         let view = store.snapshot().0;
         let reject = Reject::Malformed("bad".to_owned(), "peer test".to_owned());
         let batch = if trigger_on_owned {
-            let target = store.point(owned[0].hash_ref()).1.unwrap();
+            let target = store.must_owner(owned[0].hash_ref());
             commit_rejection(
                 &store,
                 view,

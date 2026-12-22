@@ -1,12 +1,47 @@
 use super::*;
-use crate::util::OutPointBuildHasher;
+use crate::util::HashKeyBuildHasher;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+impl Source {
+    pub(in crate::authority) fn verification_time_limit(
+        self,
+        config: &ckb_app_config::TxPoolConfig,
+    ) -> Option<Duration> {
+        self.verification_time_limit_for_groups(config, || 1)
+    }
+}
+
+impl Entry {
+    pub(in crate::authority) fn with_phase(&self, phase: Phase) -> Arc<Self> {
+        self.try_with_phase(phase)
+            .expect("test owner phase transition fits arithmetic")
+    }
+
+    pub(in crate::authority) fn with_source(&self, source: Source) -> Arc<Self> {
+        Self::try_new(
+            Arc::clone(&self.transaction),
+            self.arrival,
+            source,
+            self.phase.clone(),
+        )
+        .expect("test owner source transition fits arithmetic")
+    }
+
+    pub(in crate::authority) fn with_source_and_phase(
+        &self,
+        source: Source,
+        phase: Phase,
+    ) -> Arc<Self> {
+        Self::try_new(Arc::clone(&self.transaction), self.arrival, source, phase)
+            .expect("test owner transition fits arithmetic")
+    }
+}
 
 #[test]
 fn out_point_build_hasher_spreads_same_tx_indices_and_distinct_txs() {
     let tx_hash = Byte32::new([0x5a; 32]);
-    let hasher = OutPointBuildHasher::default();
+    let hasher = HashKeyBuildHasher::default();
     let mut hashes = HashSet::new();
     for idx in 0..1024u32 {
         let key = OutPointKey::from_out_point(&OutPoint::new(tx_hash.clone(), idx));

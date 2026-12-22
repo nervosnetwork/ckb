@@ -4,7 +4,7 @@ use super::graph::Graph;
 use super::ordering::CausalOrder;
 use super::{
     Links, PackageAggregate, PackageOrderKey, PackingError, Selection, Status,
-    TemplatePackingLimits, Traversal, leaf_order_key, package_order_key,
+    TemplatePackingLimits, leaf_order_key, package_order_key,
 };
 use std::{
     borrow::Cow,
@@ -12,9 +12,77 @@ use std::{
     collections::{BTreeSet, BinaryHeap},
 };
 
+/// Reusable generational DFS scratch storage owned by [`PackingRun`].
+struct Traversal {
+    marks: Vec<usize>,
+    generation: usize,
+    stack: Vec<usize>,
+    #[cfg(test)]
+    peak_stack: usize,
+}
+
+struct TraversalPass<'a> {
+    marks: &'a mut [usize],
+    generation: usize,
+    stack: &'a mut Vec<usize>,
+    #[cfg(test)]
+    peak_stack: &'a mut usize,
+}
+
+impl Traversal {
+    fn new(len: usize) -> Self {
+        Self {
+            marks: vec![0; len],
+            generation: 0,
+            stack: Vec::new(),
+            #[cfg(test)]
+            peak_stack: 0,
+        }
+    }
+
+    fn begin(&mut self) -> Result<TraversalPass<'_>, PackingError> {
+        self.stack.clear();
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(PackingError::Arithmetic)?;
+        Ok(TraversalPass {
+            marks: &mut self.marks,
+            generation: self.generation,
+            stack: &mut self.stack,
+            #[cfg(test)]
+            peak_stack: &mut self.peak_stack,
+        })
+    }
+}
+
+impl TraversalPass<'_> {
+    /// Mark `index` on first discovery in this pass and push it onto the DFS
+    /// stack, bounding stack size strictly to `O(V)`.
+    fn push(&mut self, index: usize) -> bool {
+        let Some(mark) = self.marks.get_mut(index) else {
+            return false;
+        };
+        if *mark == self.generation {
+            return false;
+        }
+        *mark = self.generation;
+        self.stack.push(index);
+        #[cfg(test)]
+        {
+            *self.peak_stack = (*self.peak_stack).max(self.stack.len());
+        }
+        true
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        self.stack.pop()
+    }
+}
+
 /// Authoritative cross-limit validity domain produced by the packing algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PackingCompleteness {
+pub(in crate::authority) enum PackingCompleteness {
     /// Every eligible `Proposed` transaction was packed before conditional
     /// ordering (`used_bytes`/`used_cycles` are the exact pre-ordering totals).
     /// Any `limits >= (used_bytes, used_cycles)` produces the same initial heap,
@@ -578,3 +646,7 @@ fn retire_candidate(
 #[cfg(test)]
 #[path = "../../tests/authority/packing_run.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/authority/packing_traversal.rs"]
+mod traversal_tests;

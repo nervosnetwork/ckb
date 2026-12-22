@@ -16,7 +16,7 @@ use super::{
     budget::AccountUsage,
     eviction::EvictionKey,
     membership::Aggregate,
-    model::{Entry, Error, OutPointKey, Premises, Status, matches_weak, proposal_key},
+    model::{Accepted, Entry, Error, OutPointKey, Premises, Status, matches_weak, proposal_key},
     queue::{Queues, RetiredQueues},
     ranks::RankedPriorities,
 };
@@ -82,14 +82,6 @@ impl ReaderSet {
             Self::Many(set) => (None, Some(set.iter())),
         };
         one.into_iter().chain(many.into_iter().flatten())
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        match self {
-            Self::One(_) => false,
-            Self::Many(set) => set.is_empty(),
-        }
     }
 }
 
@@ -203,8 +195,7 @@ pub(super) struct AuthorityState {
     /// All lower keys are outside Pending in this view. Removing entries
     /// preserves that fact, even when the boundary itself is evicted.
     pub(super) pending_eviction_start: Option<EvictionKey>,
-    pub(super) unproposed_ranks: RankedPriorities,
-    pub(super) rank_generation: u64,
+    pub(super) unproposed_ranks: Option<RankedPriorities>,
     pub(super) committed: CommittedHashes,
     #[cfg(test)]
     pub(super) strict_ancestor_walks: std::sync::atomic::AtomicUsize,
@@ -244,8 +235,7 @@ impl AuthorityState {
             proposed_revision: 0,
             eviction_bounds: BTreeSet::new(),
             pending_eviction_start: None,
-            unproposed_ranks: RankedPriorities::invalid(),
-            rank_generation: 0,
+            unproposed_ranks: None,
             committed: CommittedHashes::new(COMMITTED_HASH_CACHE_CAPACITY),
             #[cfg(test)]
             strict_ancestor_walks: std::sync::atomic::AtomicUsize::new(0),
@@ -289,6 +279,30 @@ impl AuthorityState {
 
     pub(super) fn owner(&self, hash: &[u8; 32]) -> Option<&Arc<Entry>> {
         self.owners.get(hash)
+    }
+
+    pub(super) fn accepted_owner(&self, hash: &[u8; 32]) -> Option<&Accepted> {
+        self.owners.get(hash).and_then(|entry| entry.accepted())
+    }
+
+    pub(super) fn is_owner(&self, entry: &Arc<Entry>) -> bool {
+        self.owners
+            .get(&entry.hash_bytes())
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+    }
+
+    pub(super) fn unproposed_ranks(&self, limit: usize) -> Option<&RankedPriorities> {
+        self.unproposed_ranks
+            .as_ref()
+            .filter(|ranks| ranks.covers(limit))
+    }
+
+    pub(super) fn invalidate_ranks(&mut self, retired: &mut Option<RankedPriorities>) {
+        if let Some(old) = self.unproposed_ranks.take()
+            && retired.is_none()
+        {
+            *retired = Some(old);
+        }
     }
 
     /// Snapshot live owners into a flat `Vec`, avoiding per-entry filtering
@@ -422,17 +436,13 @@ impl AuthorityState {
                     + usize::from(after == Status::Gap);
                 self.proposed_count = self.proposed_count - usize::from(before == Status::Proposed)
                     + usize::from(after == Status::Proposed);
-                if self
-                    .unproposed_ranks
-                    .is_current(self.rank_generation, usize::MAX)
+                if before == Status::Proposed {
+                    self.invalidate_ranks(&mut outcome.retired.ranks);
+                } else if after == Status::Proposed
+                    && let Some(ranks) = &mut self.unproposed_ranks
+                    && !ranks.remove(owner)
                 {
-                    if before == Status::Proposed {
-                        self.unproposed_ranks
-                            .invalidate_into(&mut outcome.retired.ranks);
-                    } else if after == Status::Proposed {
-                        self.unproposed_ranks
-                            .remove(owner, &mut outcome.retired.ranks);
-                    }
+                    self.invalidate_ranks(&mut outcome.retired.ranks);
                 }
             }
         } else {
@@ -445,8 +455,7 @@ impl AuthorityState {
                     self.proposed_count += usize::from(status == Status::Proposed);
                 }
             }
-            self.unproposed_ranks
-                .invalidate_into(&mut outcome.retired.ranks);
+            self.invalidate_ranks(&mut outcome.retired.ranks);
         }
         outcome.retired.snapshot = Some(std::mem::replace(&mut self.snapshot, next_snapshot));
         self.view += 1;
@@ -479,8 +488,6 @@ impl AuthorityState {
         fresh.view = self.view + 1;
         fresh.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         fresh.proposed_revision = self.proposed_revision.wrapping_add(1);
-        fresh.rank_generation = self.rank_generation.saturating_add(1);
-        fresh.unproposed_ranks = RankedPriorities::invalid();
         fresh.bans = std::mem::take(&mut self.bans);
         outcome.retired.state = Some(Box::new(std::mem::replace(self, fresh)));
         outcome.retired.queues = Some(queues.take());

@@ -253,9 +253,8 @@ chunks target 128 entries, and a hash index locates the priority to remove.
    fast path (so concurrent cold callers share a just-installed ranking without
    touching `Pool::reads`), and only if still cold acquires a heavy-read permit
    before capturing accepted owners, rebuilding `RankedPriorities` off-lock, and
-   calling `install_unproposed_ranks` when `view`, `accepted_revision`, and
-   `rank_generation` still match. Ordinary insertions and removals maintain the
-   index incrementally.
+   calling `install_unproposed_ranks` when `view` and `accepted_revision` still
+   match. Ordinary insertions and removals maintain the index incrementally.
 
 A rebuild visits **all** accepted owners, including Proposed. The `longest`
 field bounds their ancestor counts while the index is current. Removing an

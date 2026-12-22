@@ -1,7 +1,7 @@
 //! Per-tip memoization of chain-cell liveness for block-template building;
 //! see [`CellLivenessMemo`].
 
-use crate::util::{OutPointBuildHasher, OutPointKey};
+use crate::util::{HashKeyBuildHasher, OutPointKey};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::cell::{CellChecker, TransactionsChecker},
@@ -9,9 +9,6 @@ use ckb_types::{
 };
 use lru::LruCache;
 use std::cell::RefCell;
-
-/// Default block-byte budget (1 MiB) for standalone `CellLivenessMemo::default()`.
-const DEFAULT_MEMO_BLOCK_BYTES: usize = 1 << 20;
 
 /// Per-tip memo of chain-cell liveness results, shared across block-template
 /// updates.
@@ -31,13 +28,13 @@ pub(crate) struct CellLivenessMemo {
     /// one least-recently-used key preserves hot lookups through bounded churn.
     /// Inline 36-byte keys own no transaction buffer; values include cached
     /// unknown results.
-    inner: LruCache<OutPointKey, Option<bool>, OutPointBuildHasher>,
+    inner: LruCache<OutPointKey, Option<bool>, HashKeyBuildHasher>,
 }
 
 impl CellLivenessMemo {
     pub(crate) fn for_block_bytes(max_block_bytes: usize) -> Self {
         // Set the bound without eagerly reserving a maximum-sized hash table.
-        let mut inner = LruCache::with_hasher(0, OutPointBuildHasher::default());
+        let mut inner = LruCache::with_hasher(0, HashKeyBuildHasher::default());
         inner.resize(max_block_bytes.div_ceil(OutPoint::TOTAL_SIZE).max(1));
         Self {
             tip_hash: None,
@@ -65,24 +62,6 @@ impl CellLivenessMemo {
         let live = snapshot.is_live(out_point);
         self.inner.put(key, live);
         live
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get_or_load(
-        &mut self,
-        snapshot: &Snapshot,
-        out_point: &OutPoint,
-    ) -> Option<bool> {
-        self.prepare_tip(snapshot);
-        self.get_or_load_for_current_tip(snapshot, out_point)
-    }
-}
-
-impl Default for CellLivenessMemo {
-    fn default() -> Self {
-        // Tests and standalone helpers get a useful bounded memo. Production
-        // constructs it from the active consensus block-byte limit.
-        Self::for_block_bytes(DEFAULT_MEMO_BLOCK_BYTES)
     }
 }
 

@@ -119,32 +119,36 @@ pub(super) fn transaction(
     config: &TxPoolConfig,
 ) -> Result<Option<TransactionWithStatus>, Error> {
     let need_replace_fee = config.min_rbf_rate > config.min_fee_rate;
-    let Some(AcceptedPoint {
-        transaction,
-        status,
-        size,
-        cycles,
-        fee,
-        timestamp,
-        descendants,
-    }) = store.accepted_point(hash, need_replace_fee)
-    else {
-        return Ok(None);
+    let key = hash_key(hash);
+    let (entry, status, descendants) = {
+        let state = store.state_read();
+        let Some(entry) = state.owners.get(&key) else {
+            return Ok(None);
+        };
+        let Some(value) = entry.accepted() else {
+            return Ok(None);
+        };
+        let status = value.status(&entry.transaction, &state.snapshot);
+        let descendants = (need_replace_fee && status != Status::Proposed)
+            .then(|| state.descendant_aggregate_for(&key, value));
+        (Arc::clone(entry), status, descendants)
     };
+    let value = entry.accepted().ok_or(Error::Stale)?;
+    let cycles = value.scripts.cycles();
     let min_replace_fee = descendants.and_then(|descendants| {
-        let weight = get_transaction_weight(size, cycles);
+        let weight = get_transaction_weight(value.size, cycles);
         let increment = config.min_rbf_rate.fee(weight);
         u64::try_from(descendants.fee)
             .ok()
             .and_then(|fee| Capacity::shannons(fee).safe_add(increment).ok())
     });
     Ok(Some(TransactionWithStatus {
-        transaction: Some(transaction.as_ref().clone()),
+        transaction: Some(entry.transaction.as_ref().clone()),
         tx_status: public_status(status),
         cycles: Some(cycles),
-        fee: Some(fee),
+        fee: Some(value.fee),
         min_replace_fee,
-        time_added_to_pool: Some(timestamp),
+        time_added_to_pool: Some(value.timestamp),
     }))
 }
 
@@ -369,8 +373,13 @@ pub(super) fn accepted_with_cycles(
     store: &Store,
     ids: &[Byte32],
 ) -> AcceptedTransactionsWithCycles {
-    store
-        .points(ids)
+    let entries: Vec<Arc<Entry>> = {
+        let state = store.state_read();
+        ids.iter()
+            .filter_map(|hash| state.owners.get(&hash_key(hash)).cloned())
+            .collect()
+    };
+    entries
         .into_iter()
         .filter_map(|entry| {
             entry
@@ -496,13 +505,15 @@ impl DetailMeta {
     fn into_info(
         self,
         ancestors: Aggregate,
-        ranks: &RankedPriorities,
+        ranks: Option<&RankedPriorities>,
     ) -> Result<PoolTxDetailInfo, Error> {
         let score = ranks::score_parts(self.fee, self.size, self.cycles, ancestors)?;
         let rank_in_pending = if self.status == Status::Proposed {
             0
         } else {
-            ranks.rank(self.hash, self.arrival, &score)
+            ranks
+                .ok_or(Error::Fault("missing pending rank index"))?
+                .rank(self.hash, self.arrival, &score)
         };
         Ok(PoolTxDetailInfo {
             timestamp: self.timestamp,
@@ -522,16 +533,6 @@ impl DetailMeta {
     }
 }
 
-pub(super) struct AcceptedPoint {
-    pub(super) transaction: Arc<TransactionView>,
-    pub(super) status: Status,
-    pub(super) size: usize,
-    pub(super) cycles: Cycle,
-    pub(super) fee: Capacity,
-    pub(super) timestamp: u64,
-    pub(super) descendants: Option<Aggregate>,
-}
-
 enum DetailLookup {
     Ready(PoolTxDetailInfo),
     NeedsOffload,
@@ -545,14 +546,6 @@ pub(super) struct CompactLookup {
 }
 
 impl Store {
-    pub(super) fn points(&self, hashes: &[Byte32]) -> Vec<Arc<Entry>> {
-        let state = self.state_read();
-        hashes
-            .iter()
-            .filter_map(|hash| state.owners.get(&hash_key(hash)).cloned())
-            .collect()
-    }
-
     /// Keep unknown, committed-only and capacity-evicted IDs in input
     /// order, including repeats. A blocked replacement still has to wait.
     pub(super) fn filter_fresh_proposals(
@@ -585,32 +578,6 @@ impl Store {
             live,
             committed,
         }
-    }
-
-    /// Capture one accepted owner, its proposal status, and—when RBF is active
-    /// and the owner is non-proposed—its live O(1) descendant aggregate under
-    /// a single read lock.
-    pub(super) fn accepted_point(
-        &self,
-        hash: &Byte32,
-        need_descendants: bool,
-    ) -> Option<AcceptedPoint> {
-        let key = hash_key(hash);
-        let state = self.state_read();
-        let entry = state.owners.get(&key)?;
-        let value = entry.accepted()?;
-        let status = value.status(&entry.transaction, &state.snapshot);
-        let descendants = (need_descendants && status != Status::Proposed)
-            .then(|| state.descendant_aggregate_for(&key, value));
-        Some(AcceptedPoint {
-            transaction: Arc::clone(&entry.transaction),
-            status,
-            size: value.size,
-            cycles: value.scripts.cycles(),
-            fee: value.fee,
-            timestamp: value.timestamp,
-            descendants,
-        })
     }
 
     pub(super) fn capture_summary(&self) -> Summary {
@@ -646,13 +613,13 @@ impl Store {
         let Some(value) = owner.accepted() else {
             return Ok(DetailLookup::Ready(PoolTxDetailInfo::with_unknown()));
         };
-        let is_current = state
-            .unproposed_ranks
-            .is_current(state.rank_generation, limit);
+        let ranks = state.unproposed_ranks(limit);
         let status = value.status(&owner.transaction, &state.snapshot);
         // Proposed has no pending position, but still enforces the whole-pool
         // ancestor check when the caller supplies an uncertified stricter limit.
-        if !(is_current || (status == Status::Proposed && state.certifies_ancestor_limit(limit))) {
+        if !(ranks.is_some()
+            || (status == Status::Proposed && state.certifies_ancestor_limit(limit)))
+        {
             let meta = allow_walk.then(|| DetailMeta::capture(state, owner, value, status));
             return Ok(DetailLookup::NeedsRebuild(meta));
         }
@@ -663,18 +630,15 @@ impl Store {
                 return Ok(DetailLookup::NeedsOffload);
             }
             Aggregate::one(value)
-        } else if state.unproposed_ranks.fits_inline()
-            && let Some(sum) = state
-                .unproposed_ranks
-                .ancestors(state.rank_generation, limit, key)
+        } else if let Some(ranks) = ranks.filter(|ranks| ranks.fits_inline())
+            && let Some(sum) = ranks.ancestors(limit, key)
         {
             sum
         } else {
             return Ok(DetailLookup::NeedsOffload);
         };
         Ok(DetailLookup::Ready(
-            DetailMeta::capture(state, owner, value, status)
-                .into_info(ancestors, &state.unproposed_ranks)?,
+            DetailMeta::capture(state, owner, value, status).into_info(ancestors, ranks)?,
         ))
     }
 
@@ -720,7 +684,7 @@ impl Store {
         limit: usize,
     ) -> Result<PoolTxDetailInfo, Error> {
         let key = hash_key(hash);
-        let (view, accepted_revision, generation, snapshot, owners, meta) = {
+        let (view, accepted_revision, snapshot, owners, meta) = {
             let state = self.state_read();
             let meta = match Self::lookup_detail_under_read(&state, &key, limit, true)? {
                 DetailLookup::Ready(info) => return Ok(info),
@@ -733,7 +697,6 @@ impl Store {
             (
                 state.view,
                 state.accepted_revision,
-                state.rank_generation,
                 Arc::clone(&state.snapshot),
                 owners,
                 meta,
@@ -743,29 +706,11 @@ impl Store {
         if let Some(observer) = self.rank_rebuild_observer.lock().clone() {
             observer(owners.len());
         }
-        let (ranks, ancestors) = RankedPriorities::rebuild(
-            &owners,
-            &snapshot,
-            generation,
-            limit,
-            meta.pending_count,
-            &key,
-        )?;
-        let info = meta.into_info(ancestors, &ranks)?;
-        self.install_unproposed_ranks(view, accepted_revision, generation, ranks);
+        let (ranks, ancestors) =
+            RankedPriorities::rebuild(&owners, &snapshot, limit, meta.pending_count, &key)?;
+        let info = meta.into_info(ancestors, Some(&ranks))?;
+        self.install_unproposed_ranks(view, accepted_revision, ranks);
         Ok(info)
-    }
-
-    #[cfg(test)]
-    pub(super) fn ranked_detail(
-        &self,
-        hash: &Byte32,
-        limit: usize,
-    ) -> Result<PoolTxDetailInfo, Error> {
-        if let Some(info) = self.try_detail_without_rebuild(hash, limit)? {
-            return Ok(info);
-        }
-        crate::util::block_offload(|| self.rebuild_detail_permitted(hash, limit))
     }
 }
 

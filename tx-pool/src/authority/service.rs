@@ -24,10 +24,7 @@ use crate::{
     block_assembler::{BlockAssembler, BoundedCandidateUncle},
     component::recent_reject::RecentReject,
     error::Reject,
-    service::{
-        BoundedTransaction, ChainControl, ChainReorgArgs, LocalRemovalCompetingProgress, Request,
-        respond,
-    },
+    service::{BoundedTransaction, ChainControl, ChainReorgArgs, LocalRemovalCompetingProgress},
     util::block_offload,
     verification::non_contextual_verify,
 };
@@ -45,8 +42,6 @@ use ckb_util::parking_lot::Mutex;
 use ckb_verification::cache::TxVerificationCache;
 pub(crate) use compute::CapacitySignal;
 pub(crate) use compute::{ComputePool, LocalStep, LocalTask, PushErrorKind, current_worker_pause};
-#[cfg(feature = "internal")]
-use std::collections::BTreeSet;
 use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -63,6 +58,10 @@ mod execution;
 mod persistence;
 mod reads;
 mod submission;
+
+#[cfg(any(test, feature = "internal"))]
+#[path = "../tests/authority/internal.rs"]
+pub(in crate::authority) mod internal;
 
 #[cfg(test)]
 #[path = "../tests/authority/execution.rs"]
@@ -206,16 +205,6 @@ impl VerificationControl {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn suspend(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
-        self.set_paused(PauseScope::External, true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resume(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
-        self.set_paused(PauseScope::External, false)
-    }
-
     fn stop(&self) {
         let mut flags = self.0.flags.lock();
         flags.stopped = true;
@@ -239,14 +228,14 @@ impl VerificationControl {
 /// permit stays with the caller while synchronous or asynchronous work runs.
 pub(crate) struct ComputePermit {
     permit: Option<OwnedSemaphorePermit>,
-    signal: Option<compute::CapacitySignal>,
+    signal: compute::CapacitySignal,
 }
 
 impl ComputePermit {
     pub(crate) fn new(permit: OwnedSemaphorePermit, signal: compute::CapacitySignal) -> Self {
         Self {
             permit: Some(permit),
-            signal: Some(signal),
+            signal,
         }
     }
 }
@@ -255,10 +244,8 @@ impl Drop for ComputePermit {
     fn drop(&mut self) {
         // Release the semaphore permit before notifying capacity waiters so an
         // awakened worker immediately observes the freed slot.
-        drop(self.permit.take());
-        if let Some(signal) = self.signal.take() {
-            signal.notify();
-        }
+        self.permit = None;
+        self.signal.notify();
     }
 }
 
@@ -309,14 +296,6 @@ pub(super) enum FastCapacityError {
     Contended,
     Suspended,
     Other(Error),
-}
-
-#[cfg(test)]
-impl ComputePermit {
-    /// Preserve runtime capacity for controls while synchronous work runs.
-    pub(super) fn run<T>(&self, operation: impl FnOnce() -> T) -> T {
-        block_offload(operation)
-    }
 }
 
 /// Owned handles for the background worker set and sole outbox publisher.
@@ -433,11 +412,6 @@ impl Pool {
         ))
     }
 
-    #[cfg(feature = "internal")]
-    pub(crate) fn set_verify_observer(&self, hook: Option<super::store::VerifyObserverHook>) {
-        *self.store.verify_observer.lock() = hook;
-    }
-
     pub(crate) fn stop(&self) {
         self.store.stop();
         self.verification.stop();
@@ -456,31 +430,6 @@ impl Pool {
 
     pub(crate) fn is_faulted(&self) -> bool {
         self.store.is_faulted()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_commit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.store.before_commit.lock() = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_compute_spawn_hook(&self, hook: Option<compute::SpawnHook>) {
-        self.compute.set_spawn_hook(hook);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn owner_hashes(&self) -> std::collections::BTreeSet<Byte32> {
-        self.store
-            .capture_all()
-            .owners
-            .into_iter()
-            .map(|entry| entry.hash())
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lock_state_write_for_test(&self) -> impl Drop + '_ {
-        self.store.state_write()
     }
 
     pub(crate) fn open(&self) -> Result<(), Error> {
@@ -537,6 +486,16 @@ impl Pool {
         }
     }
 
+    pub(super) async fn race_stop<T>(
+        &self,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, Error> {
+        tokio::select! {
+            value = fut => Ok(value),
+            _ = self.stopped.cancelled() => Err(Error::Closed),
+        }
+    }
+
     async fn acquire_compute(
         &self,
         channel: &watch::Receiver<ChunkCommand>,
@@ -552,10 +511,10 @@ impl Pool {
                     permit = Arc::clone(headroom).acquire_owned() => permit.map_err(|_| Error::Closed)?,
                     _ = self.stopped.cancelled() => return Err(Error::Closed),
                 },
-                None => tokio::select! {
-                    permit = Arc::clone(&self.cpu).acquire_owned() => permit.map_err(|_| Error::Closed)?,
-                    _ = self.stopped.cancelled() => return Err(Error::Closed),
-                },
+                None => self
+                    .race_stop(Arc::clone(&self.cpu).acquire_owned())
+                    .await?
+                    .map_err(|_| Error::Closed)?,
             };
             let cpu = ComputePermit::new(cpu, self.compute.signal());
             match self.channel_ready(channel) {
@@ -564,12 +523,9 @@ impl Pool {
                 Err(error) => return Err(error),
             }
             let mut commands = channel.clone();
-            tokio::select! {
-                ready = commands.wait_for(|command| *command != ChunkCommand::Suspend) => {
-                    ready.map_err(|_| Error::Closed)?;
-                },
-                _ = self.stopped.cancelled() => return Err(Error::Closed),
-            }
+            self.race_stop(commands.wait_for(|command| *command != ChunkCommand::Suspend))
+                .await?
+                .map_err(|_| Error::Closed)?;
         }
     }
 
@@ -590,18 +546,27 @@ impl Pool {
         self.acquire_compute(&self.local_commands, true).await
     }
 
+    fn try_local_cpu(&self, allow_headroom: bool) -> Option<ComputePermit> {
+        let permit = Arc::clone(&self.cpu).try_acquire_owned().ok().or_else(|| {
+            allow_headroom
+                .then_some(self.local_headroom_cpu.as_ref())
+                .flatten()
+                .and_then(|headroom| Arc::clone(headroom).try_acquire_owned().ok())
+        })?;
+        Some(ComputePermit::new(permit, self.compute.signal()))
+    }
+
     /// Non-blocking compute/memory acquisition for read-only `test_accept`
     /// previews. Deliberately draws only from `self.cpu` (never from
     /// `local_headroom_cpu`, which is reserved for committed local RPCs).
     fn try_direct_capacity(&self) -> Result<(ComputePermit, ActivePermit), Error> {
         self.channel_ready(&self.local_commands)?;
-        let cpu = Arc::clone(&self.cpu)
-            .try_acquire_owned()
-            .map_err(|_| Error::Full("active computation".into()))?;
-        let cpu = ComputePermit::new(cpu, self.compute.signal());
+        let capacity = self
+            .store
+            .budget
+            .try_local_with(|| self.try_local_cpu(false))?;
         self.channel_ready(&self.local_commands)?;
-        let memory = self.store.budget.active(Source::Local)?;
-        Ok((cpu, memory))
+        Ok(capacity)
     }
 
     /// Non-blocking compute/memory acquisition for committed local fast-path
@@ -614,14 +579,7 @@ impl Pool {
         }
         self.store
             .budget
-            .try_local_with(|| {
-                let cpu = Arc::clone(&self.cpu).try_acquire_owned().ok().or_else(|| {
-                    Arc::clone(self.local_headroom_cpu.as_ref()?)
-                        .try_acquire_owned()
-                        .ok()
-                })?;
-                Some(ComputePermit::new(cpu, self.compute.signal()))
-            })
+            .try_local_with(|| self.try_local_cpu(true))
             .map_err(|error| match error {
                 Error::Full(_) => FastCapacityError::Contended,
                 error => FastCapacityError::Other(error),
@@ -630,10 +588,10 @@ impl Pool {
 
     async fn acquire_direct_slot(&self) -> Result<OwnedSemaphorePermit, Error> {
         self.open()?;
-        let permit = tokio::select! {
-            permit = Arc::clone(&self.direct).acquire_owned() => permit.map_err(|_| Error::Closed)?,
-            _ = self.stopped.cancelled() => return Err(Error::Closed),
-        };
+        let permit = self
+            .race_stop(Arc::clone(&self.direct).acquire_owned())
+            .await?
+            .map_err(|_| Error::Closed)?;
         self.open()?;
         Ok(permit)
     }
@@ -649,10 +607,7 @@ impl Pool {
                 Err(Error::Full(_)) => drop(cpu),
                 Err(error) => return Err(error),
             }
-            tokio::select! {
-                _ = &mut changed => {},
-                _ = self.stopped.cancelled() => return Err(Error::Closed)
-            }
+            self.race_stop(changed).await?;
         }
     }
 
@@ -757,39 +712,34 @@ impl Pool {
                 while receiver.try_recv().is_ok() {}
                 return Ok(());
             };
-            let (result, responder) = match command {
-                ChainControl::Reconcile(Request {
-                    arguments,
-                    responder,
-                }) => (self.reconcile(&arguments).await, responder),
-                ChainControl::UpdateIBDState(Request {
-                    arguments,
-                    responder,
-                }) => {
-                    block_offload(|| self.estimator.update_ibd_state(arguments));
-                    (Ok(()), responder)
+            let (result, reply) = match command {
+                ChainControl::Reconcile { args, reply } => (self.reconcile(&args).await, reply),
+                ChainControl::UpdateIBDState { in_ibd, reply } => {
+                    block_offload(|| self.estimator.update_ibd_state(in_ibd));
+                    (Ok(()), reply)
                 }
-                ChainControl::Clear(command) => {
-                    let (
-                        admission,
-                        Request {
-                            arguments,
-                            responder,
-                        },
-                    ) = command.into_parts();
-                    let result = self.clear(arguments).await;
+                ChainControl::Clear {
+                    admission,
+                    scope,
+                    reply,
+                } => {
+                    let result = self.clear(scope).await;
                     // Release the exclusive administration slot before completing
-                    // or dropping `responder` so any sequential caller woken by
+                    // or dropping `reply` so any sequential caller woken by
                     // this response always observes the gate already free.
                     drop(admission);
-                    (result, responder)
+                    (result, reply)
                 }
             };
             match result {
-                Ok(()) => respond(responder, (), "chain_control"),
-                Err(Error::Closed) => drop(responder),
+                Ok(()) => {
+                    if let Err(error) = reply.send(()) {
+                        ckb_logger::error!("Responder sending chain_control failed {error:?}");
+                    }
+                }
+                Err(Error::Closed) => drop(reply),
                 Err(error) => {
-                    drop(responder);
+                    drop(reply);
                     return Err(error);
                 }
             }
@@ -797,8 +747,7 @@ impl Pool {
     }
 
     async fn expire_and_publish_metrics(&self) -> Result<(), Error> {
-        self.store.publish_entry_metrics();
-        self.store.publish_budget_metrics();
+        self.store.publish_metrics();
         self.store.outbox.publish_metrics();
         let age = u64::from(self.config.expiry_hours)
             .checked_mul(MILLIS_PER_HOUR)
@@ -817,11 +766,7 @@ impl Pool {
                     } else {
                         let hash = entry.hash_bytes();
                         let (_, batch) = self.store.commit_with(|tx| {
-                            if !tx
-                                .state
-                                .owner(&hash)
-                                .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                            {
+                            if !tx.state.is_owner(&entry) {
                                 return Err(Error::Stale);
                             }
                             tx.commit_single(

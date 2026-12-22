@@ -6,6 +6,10 @@ mod dao;
 mod notify;
 mod template;
 
+#[cfg(any(test, feature = "internal"))]
+#[path = "../tests/block_assembler/internal.rs"]
+mod internal;
+
 #[cfg(test)]
 #[path = "../tests/block_assembler/mod.rs"]
 mod tests;
@@ -13,15 +17,12 @@ mod tests;
 use crate::error::BlockAssemblerError;
 use crate::util::block_offload;
 pub use candidate_uncles::CandidateUncles;
-use candidate_uncles::PreparedUncles;
 pub(crate) use candidate_uncles::{
     BoundedCandidateUncle, CandidateUncleMutationError, CandidateUnclePrune,
 };
 use cell_liveness::CellLivenessMemo;
 use ckb_app_config::BlockAssemblerConfig;
 use ckb_error::{AnyError, InternalErrorKind};
-#[cfg(test)]
-use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
 use ckb_reward_calculator::RewardCalculator;
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
@@ -46,8 +47,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-pub(crate) use dao::CheckedPositions;
-pub(crate) use template::{BlockTemplate, CurrentTemplate};
+pub(crate) use template::{CurrentTemplate, TemplateWork};
 
 /// Deterministic optional-content prefix compiled against one exact block-byte
 /// budget. Proposals retain score order, uncles follow candidate iteration, and
@@ -140,17 +140,9 @@ impl BlockAssembler {
             return Err(BlockAssemblerError::Overflow.into());
         }
 
-        let (dao, _checked_txs) =
-            Self::calc_dao(&snapshot, current_epoch, cellbase.clone(), &[], memo)?;
-
-        let _template = BlockTemplate::new(
-            &snapshot,
-            current_epoch,
-            cellbase,
-            Self::next_work_id(work_id)?,
-            dao,
-            unix_time_as_millis(),
-        )?;
+        let _ = Self::calc_dao(&snapshot, current_epoch, cellbase, &[], memo)?;
+        let _ = Self::next_work_id(work_id)?;
+        let _ = CurrentTemplate::header_bounds(&snapshot, unix_time_as_millis())?;
         Ok(())
     }
 
@@ -191,14 +183,6 @@ impl BlockAssembler {
             uncles,
             total_size,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get_current(&self) -> Option<JsonBlockTemplate> {
-        // Only clone the inner Arc while holding the read lock; the lock is
-        // released immediately after this statement.
-        let current = self.current.read().clone();
-        current.as_ref().map(|current| current.json.clone())
     }
 
     pub(crate) fn build_cellbase_witness(
@@ -293,7 +277,7 @@ impl BlockAssembler {
         &self,
         snapshot: &Snapshot,
         current_epoch: &EpochExt,
-    ) -> Result<PreparedUncles, CandidateUncleMutationError> {
+    ) -> Result<(Vec<UncleBlockView>, CandidateUnclePrune), CandidateUncleMutationError> {
         // Capture only the bounded candidate values and exact source version
         // while holding the cache lock. Chain lookups and selection then run
         // on the detached snapshot without retaining mutation authority.

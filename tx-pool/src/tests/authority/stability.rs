@@ -11,14 +11,12 @@ use crate::{
         TxPoolController, TxPoolServiceBuilder, TxVerificationResult, TxVerificationResultReceiver,
     },
 };
-use ckb_chain_spec::consensus::{Consensus, ConsensusBuilder};
-use ckb_dao_utils::genesis_dao_data;
 use ckb_store::{attach_block_cell, detach_block_cell};
-use ckb_test_chain_utils::{MockStore, always_success_cell, always_success_consensus};
+use ckb_test_chain_utils::MockStore;
 use ckb_types::{
     bytes::Bytes,
-    core::{BlockBuilder, BlockView, EpochNumberWithFraction, FeeRate, TransactionBuilder},
-    packed::{CellInput, CellOutput},
+    core::{BlockBuilder, BlockView, FeeRate, TransactionBuilder},
+    packed::CellInput,
     prelude::*,
     utilities::merkle_mountain_range::ChainRootMMR,
 };
@@ -51,34 +49,7 @@ struct ChainFixture {
 
 impl ChainFixture {
     fn new() -> Self {
-        let funding = TransactionBuilder::default()
-            .input(CellInput::new(OutPoint::null(), 0))
-            .outputs(std::iter::repeat_n(
-                CellOutput::new_builder()
-                    .capacity(FUNDING_CAPACITY)
-                    .lock(always_success_cell().2.clone())
-                    .build(),
-                COHORTS + 3,
-            ))
-            .outputs_data(std::iter::repeat_n(Bytes::new().pack(), COHORTS + 3))
-            .build();
-        let original = always_success_consensus();
-        let funding_hash = funding.hash();
-        let mut transactions = original.genesis_block().transactions();
-        transactions.push(funding);
-        let dao = genesis_dao_data(transactions.iter().collect()).unwrap();
-        let genesis = original
-            .genesis_block()
-            .as_advanced_builder()
-            .set_transactions(transactions)
-            .dao(dao)
-            .build();
-        let consensus: Arc<Consensus> = Arc::new(
-            ConsensusBuilder::default()
-                .genesis_block(genesis)
-                .cellbase_maturity(EpochNumberWithFraction::new(0, 0, 1))
-                .build(),
-        );
+        let (consensus, funding_hash) = funded_test_genesis(COHORTS + 3, FUNDING_CAPACITY);
         let (database, base) = chain_store(consensus);
         Self {
             database,
@@ -942,30 +913,21 @@ async fn mixed_load(rounds: usize, observe_memory: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn clearing_current_pool_keeps_the_installed_tip_across_reorgs() {
-    let directory = tempfile::tempdir().unwrap();
     let chain = ChainFixture::new();
-    let handle = Handle::new(tokio::runtime::Handle::current(), None);
-    let (builder, controller, _rx) = TxPoolServiceBuilder::new(
+    let harness = ServiceHarness::start(
         TxPoolConfig {
-            persisted_data: directory.path().join("pool"),
             recent_reject: Default::default(),
             ..config()
         },
         Arc::clone(&chain.base),
         Some(template_config(60_000)),
-        Arc::new(RwLock::new(init_cache())),
-        &handle,
-        FeeEstimator::new_dummy(),
     )
-    .unwrap();
-    let pool = builder.pool_for_test();
-    let task = builder.start_with_handle(DummyTxPoolNetwork);
-    until(&pool, "service ready", || controller.service_started()).await;
+    .await;
+    let controller = &harness.controller;
 
     let mut previous = None;
     let mut committed = Vec::new();
     for (slot, round) in [(0, 30), (1, 40)] {
-        // Each new tip spends an input which was live at the previous tip.
         let spent = chain.root(slot, round);
         let conflicting = chain.root(slot, round + 1);
         assert_ne!(spent.hash(), conflicting.hash());
@@ -986,14 +948,14 @@ async fn clearing_current_pool_keeps_the_installed_tip_across_reorgs() {
             assert_ne!(old.hash(), block.hash());
         }
         within(reconcile(
-            &controller,
+            controller,
             detached,
             vec![block.clone()],
             snapshot,
         ))
         .await
         .unwrap();
-        within(submit_local(&controller, chain.root(2, round + 2)))
+        within(submit_local(controller, chain.root(2, round + 2)))
             .await
             .unwrap();
         assert_eq!(controller.get_tx_pool_info().unwrap().pending_size, 1);
@@ -1021,15 +983,17 @@ async fn clearing_current_pool_keeps_the_installed_tip_across_reorgs() {
                 .unwrap()
                 .is_err()
         );
-        let template = controller
-            .get_block_template(None, None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(template.parent_hash, block.hash().into());
+        assert_eq!(
+            controller
+                .get_block_template(None, None, None)
+                .unwrap()
+                .unwrap()
+                .parent_hash,
+            block.hash().into()
+        );
         previous = Some(block);
     }
-    controller.stop();
-    within(task).await.unwrap();
+    harness.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

@@ -16,11 +16,7 @@ impl Pool {
             let result = self
                 .commit_attempt(|| {
                     let (_, batch) = self.store.commit_with(|tx| {
-                        if !tx
-                            .state
-                            .owner(&hash)
-                            .is_some_and(|current| Arc::ptr_eq(current, &job.entry))
-                        {
+                        if !tx.state.is_owner(&job.entry) {
                             return Err(Error::Stale);
                         }
                         let after = job.entry.try_with_phase(Phase::Resolve)?;
@@ -80,6 +76,28 @@ impl Pool {
         Ok(())
     }
 
+    /// Settle a non-rejection job error (`Stale`, stop-induced `Closed`, or
+    /// `Full`) back to the queue or capacity rejection; fatal errors propagate.
+    async fn settle_job_error(
+        &self,
+        job: &Job,
+        error: Error,
+        reject_full: bool,
+    ) -> Result<(), Error> {
+        match error {
+            Error::Stale => self.requeue(job).await,
+            Error::Closed if self.store.is_stopped() => self.requeue(job).await,
+            Error::Full(reason) if reject_full => {
+                if self.store.is_stopped() {
+                    self.requeue(job).await
+                } else {
+                    self.reject_capacity(job, reason).await
+                }
+            }
+            error => Err(error),
+        }
+    }
+
     async fn settle_resolution(&self, job: &Job, resolution: Resolution) -> Result<(), Error> {
         let result = self
             .commit_attempt(|| {
@@ -88,11 +106,10 @@ impl Pool {
             .await;
         match result {
             Ok(_) => Ok(()),
-            Err(Error::Stale) => self.requeue(job).await,
-            Err(Error::Full(reason)) if !matches!(resolution, Resolution::Rejected(..)) => {
-                self.reject_capacity(job, reason).await
+            Err(error) => {
+                self.settle_job_error(job, error, !matches!(resolution, Resolution::Rejected(..)))
+                    .await
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -120,7 +137,6 @@ impl Pool {
                 }
                 Ok(())
             }
-            Err(Error::Stale) => self.requeue(job).await,
             Err(Error::Rejected(reject)) => {
                 let is_budget_timeout = matches!(reject, Reject::ExcessiveVerifyTime);
                 if self
@@ -133,8 +149,7 @@ impl Pool {
                 }
                 Ok(())
             }
-            Err(Error::Full(reason)) => self.reject_capacity(job, reason).await,
-            Err(error) => Err(error),
+            Err(error) => self.settle_job_error(job, error, true).await,
         }
     }
 
@@ -149,50 +164,31 @@ impl Pool {
     async fn dispatch_job_compute<T: Send + 'static>(
         &self,
         job: &Job,
-        cpu: &mut Option<ComputePermit>,
+        cpu: ComputePermit,
         operation: impl FnOnce() -> Result<T, Error> + Send + 'static,
-    ) -> Result<Option<T>, Error> {
+    ) -> Result<Option<(T, ComputePermit)>, Error> {
         let outcome = self
             .compute
             .run_permitted(operation)
             .await
             .and_then(|outcome| outcome);
         match outcome {
-            Ok(value) => Ok(Some(value)),
-            Err(Error::Stale) => {
-                drop(cpu.take());
-                self.requeue(job).await?;
-                Ok(None)
-            }
-            Err(Error::Closed) if self.store.is_stopped() => {
-                drop(cpu.take());
-                self.requeue(job).await?;
-                Ok(None)
-            }
-            Err(Error::Full(reason)) => {
-                drop(cpu.take());
-                if self.store.is_stopped() {
-                    self.requeue(job).await?;
-                } else {
-                    self.reject_capacity(job, reason).await?;
-                }
-                Ok(None)
-            }
+            Ok(value) => Ok(Some((value, cpu))),
             Err(error) => {
-                drop(cpu.take());
-                Err(error)
+                drop(cpu);
+                self.settle_job_error(job, error, true).await?;
+                Ok(None)
             }
         }
     }
 
     pub(super) async fn resolve_job(&self, job: &Job, cpu: ComputePermit) -> Result<(), Error> {
-        let mut cpu = Some(cpu);
         let store = Arc::clone(&self.store);
         let entry = Arc::clone(&job.entry);
         let config = Arc::clone(&self.config);
-        let Some(resolution) = self
-            .dispatch_job_compute(job, &mut cpu, move || {
-                jobs::resolve(&store, &entry, &config)
+        let Some(((_, resolution), cpu)) = self
+            .dispatch_job_compute(job, cpu, move || {
+                jobs::resolve(&store, &entry, &config, None)
             })
             .await?
         else {
@@ -223,19 +219,10 @@ impl Pool {
         };
         match result {
             Ok(_) => Ok(true),
-            Err(Error::Stale) => {
-                self.requeue(job).await?;
+            Err(error) => {
+                self.settle_job_error(job, error, true).await?;
                 Ok(false)
             }
-            Err(Error::Closed) if self.store.is_stopped() => {
-                self.requeue(job).await?;
-                Ok(false)
-            }
-            Err(Error::Full(reason)) => {
-                self.reject_capacity(job, reason).await?;
-                Ok(false)
-            }
-            Err(error) => Err(error),
         }
     }
 
@@ -259,12 +246,8 @@ impl Pool {
         let mut cpu = Some(cpu);
         self.maybe_refresh_calibration(PROACTIVE_REFRESH_INTERVAL)
             .await;
-        let runtime = crate::verification::VerifyRuntime::with_permit(
-            &self.cache,
-            commands,
-            Some(&self.compute),
-            PermitLease::new(&mut cpu, &self.cpu, self.compute.signal()),
-        );
+        let runtime = crate::verification::VerifyRuntime::new(&self.cache, commands, &self.compute)
+            .with_permit(PermitLease::new(&mut cpu, &self.cpu, self.compute.signal()));
         let verified = match snapshot {
             Some(snapshot) => {
                 jobs::verify_with_snapshot(
@@ -308,14 +291,13 @@ impl Pool {
         cpu: ComputePermit,
         commands: &mut watch::Receiver<ChunkCommand>,
     ) -> Result<(), Error> {
-        let mut cpu = Some(cpu);
         let store = Arc::clone(&self.store);
         let entry = Arc::clone(&job.entry);
         let config = Arc::clone(&self.config);
         let view = job.view;
-        let Some((snapshot, resolution)) = self
-            .dispatch_job_compute(job, &mut cpu, move || {
-                jobs::resolve_for_view(&store, &entry, &config, view)
+        let Some(((snapshot, resolution), cpu)) = self
+            .dispatch_job_compute(job, cpu, move || {
+                jobs::resolve(&store, &entry, &config, Some(view))
             })
             .await?
         else {
@@ -329,11 +311,26 @@ impl Pool {
             drop(cpu);
             return self.requeue(job).await;
         }
-        let permit = cpu
-            .take()
-            .ok_or(Error::Fault("missing compute permit for fused verify"))?;
-        self.verify_and_settle_job(job, resolved, Some(snapshot), permit, commands)
+        self.verify_and_settle_job(job, resolved, Some(snapshot), cpu, commands)
             .await
+    }
+
+    fn pop_worker_job(&self, primary_stage: WorkStage, index: usize) -> Result<Option<Job>, Error> {
+        let selection = if primary_stage == WorkStage::Verify
+            && index == 0
+            && self.store.budget.limits.workers > 1
+        {
+            WorkSelection::SmallOnly
+        } else {
+            WorkSelection::Any
+        };
+        match primary_stage {
+            WorkStage::Resolve => self.store.pop(WorkStage::Resolve, WorkSelection::Any),
+            WorkStage::Verify => match self.store.pop(WorkStage::Verify, selection) {
+                Ok(None) => self.store.pop(WorkStage::Resolve, selection),
+                selected => selected,
+            },
+        }
     }
 
     pub(super) async fn worker(
@@ -353,48 +350,32 @@ impl Pool {
                 if self.store.is_stopped() {
                     return Ok(());
                 }
-                if !self.store.has_queued_work() {
+                let selected = if self.store.has_queued_work() {
+                    let cpu = match self.compute_background().await {
+                        Ok(cpu) => cpu,
+                        Err(Error::Closed) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
+                    match self.pop_worker_job(primary_stage, index) {
+                        Ok(Some(job)) => Some((cpu, job)),
+                        Ok(None) | Err(Error::Full(_)) => {
+                            drop(cpu);
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
+                let Some(selected) = selected else {
                     tokio::select! {
                         _ = &mut work => {},
                         _ = &mut memory => {},
                         _ = self.stopped.cancelled() => return Ok(())
                     }
                     continue;
-                }
-                let cpu = match self.compute_background().await {
-                    Ok(cpu) => cpu,
-                    Err(Error::Closed) => return Ok(()),
-                    Err(error) => return Err(error),
                 };
-                let selection = if primary_stage == WorkStage::Verify
-                    && index == 0
-                    && self.store.budget.limits.workers > 1
-                {
-                    WorkSelection::SmallOnly
-                } else {
-                    WorkSelection::Any
-                };
-                let selected = match primary_stage {
-                    WorkStage::Resolve => self.store.pop(WorkStage::Resolve, WorkSelection::Any),
-                    WorkStage::Verify => match self.store.pop(WorkStage::Verify, selection) {
-                        Ok(None) => self.store.pop(WorkStage::Resolve, selection),
-                        selected => selected,
-                    },
-                };
-                let job = match selected {
-                    Ok(Some(job)) => job,
-                    Ok(None) | Err(Error::Full(_)) => {
-                        drop(cpu);
-                        tokio::select! {
-                            _ = &mut work => {},
-                            _ = &mut memory => {},
-                            _ = self.stopped.cancelled() => return Ok(())
-                        }
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                (cpu, job)
+                selected
             };
             if let Phase::Verify(resolved) = &job.entry.phase {
                 let resolved = Arc::clone(resolved);

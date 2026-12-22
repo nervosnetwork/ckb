@@ -98,7 +98,9 @@ fn cell_charge_bytes(output_size: usize, data_bytes: usize) -> Result<usize, Err
         .ok_or(Error::Full("cell byte arithmetic".into()))
 }
 
-fn resolve_inner(
+/// Resolve an entry off-lock, optionally asserting that its chain view still
+/// matches `expected_view`, returning the observed `Snapshot` and `Resolution`.
+pub(in crate::authority) fn resolve(
     store: &Store,
     entry: &Entry,
     config: &TxPoolConfig,
@@ -112,25 +114,6 @@ fn resolve_inner(
     }
     let resolution = resolve_prefetched(store, entry, config, &obs, premises, &points)?;
     Ok((obs.snapshot, resolution))
-}
-
-pub(in crate::authority) fn resolve(
-    store: &Store,
-    entry: &Entry,
-    config: &TxPoolConfig,
-) -> Result<Resolution, Error> {
-    resolve_inner(store, entry, config, None).map(|(_, resolution)| resolution)
-}
-
-/// Resolve a worker job while checking that its chain view still matches
-/// `expected_view`, returning the observed `Snapshot` for fused verification.
-pub(in crate::authority) fn resolve_for_view(
-    store: &Store,
-    entry: &Entry,
-    config: &TxPoolConfig,
-    expected_view: u64,
-) -> Result<(Arc<Snapshot>, Resolution), Error> {
-    resolve_inner(store, entry, config, Some(expected_view))
 }
 
 fn handle_missing_cells(
@@ -230,6 +213,27 @@ struct Observed {
     error: Option<Error>,
 }
 
+impl Observed {
+    fn charge_bytes(
+        &mut self,
+        old_bytes: usize,
+        new_bytes: usize,
+        max_bytes: usize,
+    ) -> Result<usize, Error> {
+        let charged = old_bytes.max(new_bytes);
+        let next = self
+            .bytes
+            .checked_sub(old_bytes)
+            .and_then(|sum| sum.checked_add(charged))
+            .ok_or(Error::Full("active cell arithmetic".into()))?;
+        if next > max_bytes {
+            return Err(Error::Full("active resolved cell bytes".into()));
+        }
+        self.bytes = next;
+        Ok(charged)
+    }
+}
+
 struct Provider<'a> {
     store: &'a Store,
     snapshot: &'a Snapshot,
@@ -241,11 +245,6 @@ struct Provider<'a> {
 }
 
 impl<'a> Provider<'a> {
-    #[cfg(test)]
-    fn new(store: &'a Store, snapshot: &'a Snapshot) -> Self {
-        Self::with_prefetched(store, snapshot, Premises::default(), &[], None)
-    }
-
     fn with_prefetched(
         store: &'a Store,
         snapshot: &'a Snapshot,
@@ -298,14 +297,7 @@ impl<'a> Provider<'a> {
                 .is_some_and(owner_has_output)
         };
         let bytes = cell_charge_bytes(cell.cell_output.total_size(), 0)?;
-        let next = state
-            .bytes
-            .checked_add(bytes)
-            .ok_or(Error::Full("active cell arithmetic".into()))?;
-        if next > self.max_bytes {
-            return Err(Error::Full("active resolved cell bytes".into()));
-        }
-        state.bytes = next;
+        state.charge_bytes(0, bytes, self.max_bytes)?;
         if in_pool {
             state.pool.insert(compact_packed(&cell.out_point));
         }
@@ -458,26 +450,16 @@ impl<'a> Provider<'a> {
             0
         };
         let bytes = cell_charge_bytes(cell.cell_output.total_size(), data_bytes)?;
-        let next = state
-            .bytes
-            .checked_sub(old_bytes)
-            .and_then(|sum| sum.checked_add(old_bytes.max(bytes)))
-            .ok_or(Error::Full("active cell arithmetic".into()))?;
-        if next > self.max_bytes {
-            return Err(Error::Full("active resolved cell bytes".into()));
-        }
         // Precharge the eager group load from canonical metadata before asking
         // the database for its bytes. Pool cells were already copied in-budget.
-        state.bytes = next;
+        let charged = state.charge_bytes(old_bytes, bytes, self.max_bytes)?;
         if pool {
             // Store supplied data, exact length metadata and detached backing.
             state.pool.insert(cell.out_point.clone());
         } else if eager {
             self.load_chain_cell_data(point, &mut cell, data_bytes)?;
         }
-        state
-            .cells
-            .insert(key, (Some(cell.clone()), bytes.max(old_bytes)));
+        state.cells.insert(key, (Some(cell.clone()), charged));
         Ok(CellStatus::live_cell(cell))
     }
 
@@ -517,6 +499,13 @@ fn missing(tx: &TransactionView, provider: &Provider<'_>) -> Result<BTreeSet<Out
     for point in tx.input_pts_iter() {
         inspect(provider.cell(&point, false), point, &mut keys)?;
     }
+    let add_edges = |edges: &mut usize, count: usize, reason: &'static str| -> Result<(), Reject> {
+        *edges = edges
+            .checked_add(count)
+            .filter(|&total| total <= provider.max_edges)
+            .ok_or_else(|| Reject::Full(reason.into()))?;
+        Ok(())
+    };
     let mut edges = tx
         .inputs()
         .len()
@@ -531,16 +520,10 @@ fn missing(tx: &TransactionView, provider: &Provider<'_>) -> Result<BTreeSet<Out
                     .checked_add(1)
                     .ok_or_else(|| Reject::Full("system dependency arithmetic".into()))?,
             };
-            edges = edges
-                .checked_add(count)
-                .filter(|count| *count <= provider.max_edges)
-                .ok_or_else(|| Reject::Full("dependency count".into()))?;
+            add_edges(&mut edges, count, "dependency count")?;
             continue;
         }
-        edges = edges
-            .checked_add(1)
-            .filter(|count| *count <= provider.max_edges)
-            .ok_or_else(|| Reject::Full("dependency count".into()))?;
+        add_edges(&mut edges, 1, "dependency count")?;
         let point = dep.out_point();
         let group = dep.dep_type() == DepType::DepGroup.into();
         let Some(cell) = inspect(provider.cell(&point, group), point.clone(), &mut keys)? else {
@@ -555,10 +538,7 @@ fn missing(tx: &TransactionView, provider: &Provider<'_>) -> Result<BTreeSet<Out
             .ok_or_else(|| Reject::Resolve(OutPointError::InvalidDepGroup(point.clone())))?;
         let members = parse_dep_group_data(data)
             .map_err(|_| Reject::Resolve(OutPointError::InvalidDepGroup(point)))?;
-        edges = edges
-            .checked_add(members.len())
-            .filter(|count| *count <= provider.max_edges)
-            .ok_or_else(|| Reject::Full("expanded dependency count".into()))?;
+        add_edges(&mut edges, members.len(), "expanded dependency count")?;
         for member in members {
             inspect(provider.cell(&member, false), member, &mut keys)?;
         }

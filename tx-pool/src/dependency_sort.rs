@@ -46,30 +46,13 @@ pub(crate) fn snapshot_live_cell_data(snapshot: &Snapshot, point: &OutPoint) -> 
         .flatten()
 }
 
-#[cfg(test)]
-pub(crate) fn sort_transactions(
-    transactions: &mut [TransactionView],
-) -> Result<(), DependencySortError> {
-    sort_by_dependencies(transactions, |transaction| transaction)
-}
-
-/// Topologically sort transaction-bearing items, preferring the earliest input
-/// among ready entries. Already ordered input keeps its order, including any
-/// read-before-spend precedence carried by a legacy snapshot. A cyclic input
-/// keeps its original order; callers still revalidate every transaction during
-/// replay. All fallible preparation finishes before the items are permuted.
-#[cfg(test)]
-pub(crate) fn sort_by_dependencies<T>(
-    items: &mut [T],
-    transaction: impl Fn(&T) -> &TransactionView,
-) -> Result<(), DependencySortError> {
-    sort_by_dependencies_with_cell_data(items, transaction, |_| None)
-}
-
-/// Like [`sort_by_dependencies`], additionally expanding `DepType::DepGroup`
+/// Topologically sort transaction-bearing items, expanding `DepType::DepGroup`
 /// cell dependencies against in-batch producers and `external_cell_data`
 /// (such as an already-ordered accepted partition or live chain snapshot) so
 /// dep-group member producers sort ahead of readers.
+///
+/// Prefers the earliest input among ready entries; cyclic inputs keep their
+/// original order so callers revalidate every transaction during replay.
 pub(crate) fn sort_by_dependencies_with_cell_data<T>(
     items: &mut [T],
     transaction: impl Fn(&T) -> &TransactionView,
@@ -171,18 +154,14 @@ fn build_dependency_graph<T>(
     for (index, item) in items.iter().enumerate() {
         let tx = transaction(item);
         for point in tx.input_pts_iter() {
-            if let Some(parent) = producer(&point)
-                && parent != index
-            {
+            if let Some(parent) = producer(&point) {
                 register_edge(&mut graph, items.len(), parent, index)?;
             }
         }
         let mut remaining_dep_slots = MAX_DEP_EXPANSION_LIMIT;
         for dep in tx.cell_deps_iter() {
             let point = dep.out_point();
-            if let Some(parent) = producer(&point)
-                && parent != index
-            {
+            if let Some(parent) = producer(&point) {
                 register_edge(&mut graph, items.len(), parent, index)?;
             }
             if dep.dep_type() == dep_group_type && remaining_dep_slots > 0 {
@@ -205,9 +184,7 @@ fn build_dependency_graph<T>(
                 };
                 for &member_parent in member_parents.iter().take(remaining_dep_slots) {
                     remaining_dep_slots = remaining_dep_slots.saturating_sub(1);
-                    if member_parent != index {
-                        register_edge(&mut graph, items.len(), member_parent, index)?;
-                    }
+                    register_edge(&mut graph, items.len(), member_parent, index)?;
                 }
             }
         }
@@ -266,6 +243,9 @@ fn register_edge(
     parent: usize,
     child: usize,
 ) -> Result<(), DependencySortError> {
+    if parent == child {
+        return Ok(());
+    }
     let graph = match graph {
         Some(graph) => graph,
         None => {

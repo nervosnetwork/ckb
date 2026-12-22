@@ -1,7 +1,6 @@
 use super::{
-    BoundedIdentifierSequenceError, BoundedProposalIds, BoundedTransaction,
-    BoundedTransactionError, BoundedTransactionHashes, NotifyTxBatch, RelayTxBatchError,
-    RemoteTxSubmissionBatch,
+    BoundedIdentifierSequenceError, BoundedTransaction, BoundedTransactionError, RelayTxBatchError,
+    bound_fixed_ids_with_limit, bound_notify_txs, bound_remote_txs,
 };
 use ckb_types::{
     bytes::Bytes,
@@ -11,7 +10,7 @@ use ckb_types::{
 };
 
 #[test]
-fn bounded_transaction_owns_one_compact_backing_allocation() {
+fn bounded_transaction_owns_compact_carrier_and_enforces_size_limit() {
     let outer = BlockBuilder::default()
         .transaction(
             TransactionBuilder::default()
@@ -20,36 +19,28 @@ fn bounded_transaction_owns_one_compact_backing_allocation() {
         )
         .build();
     let outer_data = outer.data();
-    let outer_start = outer_data.as_slice().as_ptr() as usize;
-    let outer_end = outer_start + outer_data.as_slice().len();
-    let shared = outer
-        .transactions()
-        .into_iter()
-        .next()
-        .expect("fixture block has one transaction");
-    let shared_start = shared.data().as_slice().as_ptr() as usize;
-    assert!((outer_start..outer_end).contains(&shared_start));
+    let outer_range = outer_data.as_slice().as_ptr() as usize
+        ..outer_data.as_slice().as_ptr() as usize + outer_data.as_slice().len();
+    let shared = outer.transactions().into_iter().next().unwrap();
+    assert!(outer_range.contains(&(shared.data().as_slice().as_ptr() as usize)));
 
     let transaction = BoundedTransaction::try_new(shared)
-        .expect("the source slice fits the protocol residency bound")
+        .unwrap()
         .into_transaction();
-    let data = transaction.data();
-    let hash = transaction.hash();
-    let witness_hash = transaction.witness_hash();
+    let (data, hash, witness_hash) = (
+        transaction.data(),
+        transaction.hash(),
+        transaction.witness_hash(),
+    );
     let data_start = data.as_slice().as_ptr() as usize;
     let hash_start = hash.as_slice().as_ptr() as usize;
-    let witness_hash_start = witness_hash.as_slice().as_ptr() as usize;
-    assert!(data_start < outer_start || data_start >= outer_end);
+    assert!(!outer_range.contains(&data_start));
     assert_eq!(hash_start, data_start + data.as_slice().len());
     assert_eq!(
-        witness_hash_start,
-        hash_start + hash.as_slice().len(),
-        "transaction and both cached hashes must share one exact carrier"
+        witness_hash.as_slice().as_ptr() as usize,
+        hash_start + hash.as_slice().len()
     );
-}
 
-#[test]
-fn bounded_transaction_accepts_the_protocol_size_limit_and_rejects_the_next_byte() {
     let overhead = TransactionBuilder::default()
         .witness(Bytes::new())
         .build()
@@ -57,19 +48,13 @@ fn bounded_transaction_accepts_the_protocol_size_limit_and_rejects_the_next_byte
         .serialized_size_in_block();
     for extra in [0, 1] {
         let size = TRANSACTION_SIZE_LIMIT as usize + extra;
-        let transaction = TransactionBuilder::default()
+        let tx = TransactionBuilder::default()
             .witness(Bytes::from(vec![0; size - overhead]))
             .build();
-        assert_eq!(transaction.data().serialized_size_in_block(), size);
-        let result = BoundedTransaction::try_new(transaction.clone());
+        assert_eq!(tx.data().serialized_size_in_block(), size);
+        let result = BoundedTransaction::try_new(tx.clone());
         if extra == 0 {
-            assert_eq!(
-                result
-                    .expect("the exact limit fits")
-                    .into_transaction()
-                    .as_ref(),
-                &transaction
-            );
+            assert_eq!(result.unwrap().into_transaction().as_ref(), &tx);
         } else {
             assert!(matches!(
                 result,
@@ -83,72 +68,49 @@ fn bounded_transaction_accepts_the_protocol_size_limit_and_rejects_the_next_byte
 }
 
 #[test]
-fn bounded_proposal_ids_reject_count_before_normalization() {
-    let error = BoundedProposalIds::try_from_vec_with_limit(
-        vec![ProposalShortId::default(), ProposalShortId::default()],
-        1,
-    )
-    .expect_err("two IDs exceed the fixture count bound");
-
+fn bounded_fixed_ids_reject_excess_count_and_share_one_backing_carrier() {
     assert_eq!(
-        error,
+        bound_fixed_ids_with_limit(
+            [ProposalShortId::default(), ProposalShortId::default()].into_iter(),
+            1,
+            false
+        )
+        .unwrap_err(),
         BoundedIdentifierSequenceError::TooMany {
             actual: 2,
-            maximum: 1,
+            maximum: 1
         }
     );
-}
-
-#[test]
-fn bounded_transaction_hashes_reject_count_before_residency() {
-    let error = BoundedTransactionHashes::try_from_iter_with_limit(
-        [Byte32::new([1; 32]), Byte32::new([2; 32])].into_iter(),
-        1,
-    )
-    .expect_err("two full hashes exceed the fixture count bound");
     assert_eq!(
-        error,
+        bound_fixed_ids_with_limit(
+            [Byte32::new([1; 32]), Byte32::new([2; 32])].into_iter(),
+            1,
+            true
+        )
+        .unwrap_err(),
         BoundedIdentifierSequenceError::TooMany {
             actual: 2,
-            maximum: 1,
+            maximum: 1
         }
     );
-}
 
-#[test]
-fn bounded_transaction_hashes_preserve_full_identity_in_canonical_order() {
-    let low = Byte32::new([1; 32]);
-    let high = Byte32::new([2; 32]);
-    let bounded = BoundedTransactionHashes::try_from_iter_with_limit(
-        [high.clone(), low.clone()].into_iter(),
-        2,
-    )
-    .expect("the finite full-hash sequence is valid");
-    let compact = bounded.into_vec();
-    assert_eq!(compact, vec![low, high]);
-    let mut starts = compact
+    let (low, high) = (Byte32::new([1; 32]), Byte32::new([2; 32]));
+    let hashes =
+        bound_fixed_ids_with_limit([high.clone(), low.clone()].into_iter(), 2, true).unwrap();
+    assert_eq!(hashes, vec![low, high]);
+    let mut starts: Vec<_> = hashes
         .iter()
-        .map(|hash| hash.as_slice().as_ptr() as usize)
-        .collect::<Vec<_>>();
+        .map(|h| h.as_slice().as_ptr() as usize)
+        .collect();
     starts.sort_unstable();
-    assert_eq!(
-        starts[1],
-        starts[0] + compact[0].as_slice().len(),
-        "full hashes must share one exact bounded backing allocation"
-    );
-}
+    assert_eq!(starts[1], starts[0] + hashes[0].as_slice().len());
 
-#[test]
-fn bounded_proposal_ids_preserve_the_exact_finite_sequence() {
     let ids = vec![ProposalShortId::new([1; 10]), ProposalShortId::new([2; 10])];
-    let bounded = BoundedProposalIds::try_from_vec_with_limit(ids.clone(), ids.len())
-        .expect("the finite proposal sequence is valid");
-    let compact = bounded.into_vec();
+    let compact = bound_fixed_ids_with_limit(ids.clone().into_iter(), ids.len(), false).unwrap();
     assert_eq!(compact, ids);
     assert_eq!(
         compact[1].as_slice().as_ptr() as usize,
-        compact[0].as_slice().as_ptr() as usize + compact[0].as_slice().len(),
-        "proposal IDs must share one order-preserving byte carrier"
+        compact[0].as_slice().as_ptr() as usize + compact[0].as_slice().len()
     );
 }
 
@@ -185,12 +147,17 @@ fn relay_batches_preserve_count_then_total_bytes_then_transaction_error_priority
     ];
     for (transactions, expected) in cases {
         let submissions = transactions.iter().cloned().map(|tx| (tx, 1)).collect();
-        let notified = NotifyTxBatch::try_new(transactions).unwrap_err();
-        let remote = RemoteTxSubmissionBatch::try_new(submissions, 7.into()).unwrap_err();
         assert_eq!(
-            notified.downcast_ref::<RelayTxBatchError>(),
+            bound_notify_txs(transactions)
+                .unwrap_err()
+                .downcast_ref::<RelayTxBatchError>(),
             Some(&expected)
         );
-        assert_eq!(remote.downcast_ref::<RelayTxBatchError>(), Some(&expected));
+        assert_eq!(
+            bound_remote_txs(submissions)
+                .unwrap_err()
+                .downcast_ref::<RelayTxBatchError>(),
+            Some(&expected)
+        );
     }
 }

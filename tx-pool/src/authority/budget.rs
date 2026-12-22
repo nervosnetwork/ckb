@@ -11,12 +11,16 @@ mod usage;
 
 pub(super) use active::{ActiveBudget, ActivePermit};
 pub(super) use charges::{
-    compute_accepted_base_amount, compute_owner_amount, compute_resolved_amount,
-    compute_unresolved_amount, finish_accepted_amount, owner_accounts,
+    adjust_parent_charge, compute_accepted_base_amount, compute_owner_amount,
+    compute_resolved_amount, compute_unresolved_amount, finish_accepted_amount, owner_accounts,
 };
-#[cfg(test)]
-pub(super) use usage::OwnerUsage;
 pub(super) use usage::{AccountUsage, UsageTransition};
+
+#[cfg(test)]
+#[path = "../tests/authority/budget.rs"]
+pub(super) mod tests;
+#[cfg(test)]
+pub(super) use tests::OwnerUsage;
 
 use super::{
     model::{Entry, Error, FullReason},
@@ -248,11 +252,6 @@ pub(super) struct Limits {
 }
 
 impl Limits {
-    #[cfg(test)]
-    pub(super) fn new(config: &TxPoolConfig, consensus: &Consensus) -> Result<Self, Error> {
-        Self::with_runtime_workers(config, consensus, None)
-    }
-
     pub(super) fn with_runtime_workers(
         config: &TxPoolConfig,
         consensus: &Consensus,
@@ -261,15 +260,6 @@ impl Limits {
         let residency = ResidencyLimits::from_pool_size(config.max_tx_pool_size)
             .ok_or_else(|| Error::Full("transaction-pool residency bound overflow".into()))?;
         Self::with_residency_for_runtime(config, consensus, residency, runtime_workers)
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_residency(
-        config: &TxPoolConfig,
-        consensus: &Consensus,
-        residency: ResidencyLimits,
-    ) -> Result<Self, Error> {
-        Self::with_residency_for_runtime(config, consensus, residency, None)
     }
 
     pub(super) fn with_residency_for_runtime(
@@ -290,18 +280,17 @@ impl Limits {
         // headroom (adding a second extra slot only when runtime concurrency
         // grants a second trusted local compute permit). Extra active envelopes
         // come from queued residency, not a smaller per-job cap.
-        let job_bytes = (pipeline_bytes / ACTIVE_PIPELINE_DIVISOR)
-            .checked_div(remote_items)
-            .ok_or_else(bad)?;
-        let job_edges = (raw_edges / ACTIVE_PIPELINE_DIVISOR)
-            .checked_div(remote_items)
-            .ok_or_else(bad)?
-            .min(
-                max_block_bytes
-                    .checked_div(MIN_EDGE_SERIALIZED_BYTES)
-                    .and_then(|n| n.checked_add(1))
-                    .ok_or_else(bad)?,
-            );
+        let (job_bytes, job_edges) = (|| {
+            let job_bytes = (pipeline_bytes / ACTIVE_PIPELINE_DIVISOR).checked_div(remote_items)?;
+            let max_edges = max_block_bytes
+                .checked_div(MIN_EDGE_SERIALIZED_BYTES)?
+                .checked_add(1)?;
+            let job_edges = (raw_edges / ACTIVE_PIPELINE_DIVISOR)
+                .checked_div(remote_items)?
+                .min(max_edges);
+            Some((job_bytes, job_edges))
+        })()
+        .ok_or_else(bad)?;
         if job_bytes <= ENTRY_BYTES || job_edges == 0 {
             return Err(Error::Full("per-job memory is too small; reduce max_tx_verify_workers or increase max_tx_pool_size".into()));
         }
@@ -313,29 +302,6 @@ impl Limits {
                 "internal network verification time cap must be positive (test override)".into(),
             ));
         }
-        let active = MaterializationLimits {
-            bytes: job_bytes.checked_mul(active_items).ok_or_else(bad)?,
-            edges: job_edges.checked_mul(active_items).ok_or_else(bad)?,
-        };
-        let pipeline = Amount {
-            items: pipeline_bytes / PIPELINE_ITEM_BASE_BYTES,
-            bytes: pipeline_bytes.checked_sub(active.bytes).ok_or_else(bad)?,
-            edges: raw_edges.checked_sub(active.edges).ok_or_else(bad)?,
-            ..Amount::default()
-        };
-        let remote = pipeline
-            .retention_share(REMOTE_SHARE.0, REMOTE_SHARE.1)
-            .ok_or_else(bad)?;
-        let peer = remote
-            .retention_share(PEER_SHARE_OF_REMOTE.0, PEER_SHARE_OF_REMOTE.1)
-            .ok_or_else(bad)?;
-        let peer_items = remote_items.div_ceil(PEER_ACTIVE_DIVISOR);
-        let history = Amount {
-            items: (pipeline.items / HISTORY_PIPELINE_DIVISOR).clamp(1, HISTORY_MAX_ITEMS),
-            bytes: (pipeline.bytes / HISTORY_PIPELINE_DIVISOR).clamp(1, HISTORY_MAX_BYTES),
-            edges: (pipeline.edges / HISTORY_PIPELINE_DIVISOR).max(1),
-            ..Amount::default()
-        };
         let accepted = Amount {
             items: residency.accepted / ACCEPTED_ENTRY_INDEX_BASE_CHARGE,
             bytes: residency.accepted,
@@ -343,7 +309,28 @@ impl Limits {
             serialized: config.max_tx_pool_size,
             cycles: u64::MAX,
         };
-        let max_owners = accepted.items.checked_add(pipeline.items).ok_or_else(bad)?;
+        let (pipeline, remote, peer, max_owners) = (|| {
+            let active_bytes = job_bytes.checked_mul(active_items)?;
+            let active_edges = job_edges.checked_mul(active_items)?;
+            let pipeline = Amount {
+                items: pipeline_bytes / PIPELINE_ITEM_BASE_BYTES,
+                bytes: pipeline_bytes.checked_sub(active_bytes)?,
+                edges: raw_edges.checked_sub(active_edges)?,
+                ..Amount::default()
+            };
+            let remote = pipeline.retention_share(REMOTE_SHARE.0, REMOTE_SHARE.1)?;
+            let peer = remote.retention_share(PEER_SHARE_OF_REMOTE.0, PEER_SHARE_OF_REMOTE.1)?;
+            let max_owners = accepted.items.checked_add(pipeline.items)?;
+            Some((pipeline, remote, peer, max_owners))
+        })()
+        .ok_or_else(bad)?;
+        let peer_items = remote_items.div_ceil(PEER_ACTIVE_DIVISOR);
+        let history = Amount {
+            items: (pipeline.items / HISTORY_PIPELINE_DIVISOR).clamp(1, HISTORY_MAX_ITEMS),
+            bytes: (pipeline.bytes / HISTORY_PIPELINE_DIVISOR).clamp(1, HISTORY_MAX_BYTES),
+            edges: (pipeline.edges / HISTORY_PIPELINE_DIVISOR).max(1),
+            ..Amount::default()
+        };
         Ok(Self {
             accepted,
             pipeline,
@@ -395,23 +382,13 @@ impl Limits {
             if failure.is_some() {
                 return false;
             }
-            let accounts = owner_accounts(entry);
-            for (account, charge) in accounts.iter().flatten() {
-                let Some(projected) = usage.get(*account).checked_add(*charge) else {
-                    failure = Some(Error::Full("recovery accounting arithmetic".into()));
-                    return false;
-                };
-                if !projected.fits(self.for_account(*account)) {
-                    return false;
+            match usage.try_add_entry(entry, self) {
+                Ok(fits) => fits,
+                Err(error) => {
+                    failure = Some(error);
+                    false
                 }
             }
-            for (account, charge) in accounts.into_iter().flatten() {
-                if usage.add_account(account, charge).is_err() {
-                    failure = Some(Error::Full("recovery accounting arithmetic".into()));
-                    return false;
-                }
-            }
-            true
         });
         failure.map_or(Ok(()), Err)
     }

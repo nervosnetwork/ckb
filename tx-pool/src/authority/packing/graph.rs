@@ -27,101 +27,117 @@ impl Links {
         self.offsets.len().saturating_sub(1)
     }
 
-    pub(super) fn from_edges(len: usize, edges: &[(usize, usize)]) -> Result<Self, PackingError> {
-        let mut counts = vec![0usize; len];
-        for &(from, to) in edges {
+    fn build_csr(
+        len: usize,
+        first: &[(usize, usize)],
+        second: &[(usize, usize)],
+    ) -> Result<(Self, Vec<usize>), PackingError> {
+        let mut offsets = vec![0usize; len.checked_add(1).ok_or(PackingError::Arithmetic)?];
+        for &(from, to) in first.iter().chain(second.iter()) {
             if from >= len || to >= len {
                 return Err(PackingError::Projection);
             }
-            counts[from] = counts[from]
+            offsets[from + 1] = offsets[from + 1]
                 .checked_add(1)
                 .ok_or(PackingError::Arithmetic)?;
         }
-        let mut offsets = Vec::with_capacity(len.saturating_add(1));
-        offsets.push(0usize);
-        for count in &counts {
-            offsets.push(
-                offsets
-                    .last()
-                    .copied()
-                    .ok_or(PackingError::Projection)?
-                    .checked_add(*count)
-                    .ok_or(PackingError::Arithmetic)?,
-            );
-        }
-        let mut values = vec![0; edges.len()];
-        counts.copy_from_slice(&offsets[..len]);
-        for &(from, to) in edges {
-            values[counts[from]] = to;
-            counts[from] = counts[from]
-                .checked_add(1)
+        for index in 0..len {
+            offsets[index + 1] = offsets[index + 1]
+                .checked_add(offsets[index])
                 .ok_or(PackingError::Arithmetic)?;
         }
-        Ok(Self {
-            offsets,
-            edges: values,
-        })
+        let mut cursors = offsets[..len].to_vec();
+        let mut values = vec![0usize; offsets[len]];
+        for &(from, to) in first {
+            values[cursors[from]] = to;
+            cursors[from] += 1;
+        }
+        for &(from, to) in second {
+            values[cursors[from]] = to;
+            cursors[from] += 1;
+        }
+        for &(from, _) in second {
+            cursors[from] -= 1;
+        }
+        Ok((
+            Self {
+                offsets,
+                edges: values,
+            },
+            cursors,
+        ))
     }
 
-    /// Transpose all edges into compact adjacency. Incoming rows stay sorted
-    /// because source indices are visited in ascending order.
-    pub(super) fn reversed(&self) -> Self {
-        let len = self.len();
+    pub(super) fn from_edges(len: usize, edges: &[(usize, usize)]) -> Result<Self, PackingError> {
+        Self::build_csr(len, edges, &[]).map(|(links, _)| links)
+    }
+
+    /// Transpose row slices `(parent, children)` into compact adjacency of size
+    /// `len`, keeping targets accepted by `include`. Using row slices avoids
+    /// `FlatMap` state-machine overhead in the hot inner loop while sharing the
+    /// CSR build between `reversed` and `reversed_subset`.
+    fn transpose_rows<'a>(
+        len: usize,
+        child_counts: impl Iterator<Item = usize>,
+        rows: impl Iterator<Item = (usize, &'a [usize])>,
+        mut include: impl FnMut(usize) -> bool,
+    ) -> Self {
         let mut offsets = vec![0usize; len + 1];
-        for &child in &self.edges {
+        for child in child_counts {
             offsets[child + 1] += 1;
         }
         for index in 0..len {
             offsets[index + 1] += offsets[index];
         }
         let mut cursors = offsets[..len].to_vec();
-        let mut edges = vec![0; self.edges.len()];
-        for (parent, children) in self.iter().enumerate() {
+        let mut values = vec![0; offsets[len]];
+        for (parent, children) in rows {
             for &child in children {
-                edges[cursors[child]] = parent;
-                cursors[child] += 1;
+                if include(child) {
+                    values[cursors[child]] = parent;
+                    cursors[child] += 1;
+                }
             }
         }
-        Self { offsets, edges }
+        Self {
+            offsets,
+            edges: values,
+        }
+    }
+
+    /// Transpose all edges into compact adjacency. Incoming rows stay sorted
+    /// because source indices are visited in ascending order.
+    pub(super) fn reversed(&self) -> Self {
+        Self::transpose_rows(
+            self.len(),
+            self.edges.iter().copied(),
+            self.iter().enumerate(),
+            |_| true,
+        )
     }
 
     /// Transpose only edges `(u, v)` whose source `u` is listed in `nodes` and
-    /// whose target `v` is active in `in_subset`. Edge scanning and allocation
-    /// stay proportional to the induced subset rather than the whole graph.
+    /// whose target `v` is active in `in_subset`. Offset tables stay `O(len)`
+    /// for direct local-index addressing while edge scanning and storage scale
+    /// with `|E(subset)|`.
     pub(super) fn reversed_subset(
         &self,
         in_subset: &[bool],
         nodes: &[usize],
     ) -> Result<Self, PackingError> {
         let len = self.len();
-        if in_subset.len() != len {
+        if in_subset.len() != len || nodes.iter().any(|&node| node >= len) {
             return Err(PackingError::Projection);
         }
-        let mut offsets = vec![0usize; len + 1];
-        for &parent in nodes {
-            if parent >= len {
-                return Err(PackingError::Projection);
-            }
-            for &child in &self[parent] {
-                if in_subset[child] {
-                    offsets[child + 1] += 1;
-                }
-            }
-        }
-        for index in 0..len {
-            offsets[index + 1] += offsets[index];
-        }
-        let mut cursors = offsets[..len].to_vec();
-        let mut edges = vec![0; offsets[len]];
-        for &parent in nodes {
-            for &child in &self[parent] {
-                if in_subset[child] {
-                    edges[cursors[child]] = parent;
-                    cursors[child] += 1;
-                }
-            }
-        }
-        Ok(Self { offsets, edges })
+        Ok(Self::transpose_rows(
+            len,
+            nodes
+                .iter()
+                .flat_map(move |&parent| self[parent].iter().copied())
+                .filter(|&child| in_subset[child]),
+            nodes.iter().map(|&parent| (parent, &self[parent])),
+            |child| in_subset[child],
+        ))
     }
 
     /// Unprioritized Kahn traversal consuming `indegree`. Invokes `visit(node)`
@@ -155,23 +171,10 @@ impl Links {
         Ok(remaining == 0)
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = &[usize]> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &[usize]> + Clone {
         self.offsets
             .windows(2)
             .map(|bounds| &self.edges[bounds[0]..bounds[1]])
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_lists(
-        lists: impl IntoIterator<Item = Vec<usize>>,
-    ) -> Result<Self, PackingError> {
-        let lists: Vec<_> = lists.into_iter().collect();
-        let edges: Vec<_> = lists
-            .iter()
-            .enumerate()
-            .flat_map(|(from, next)| next.iter().map(move |to| (from, *to)))
-            .collect();
-        Self::from_edges(lists.len(), &edges)
     }
 }
 
@@ -200,58 +203,20 @@ impl SplitLinks {
                 causal_starts: None,
             });
         }
-        let mut offsets = vec![0usize; len.checked_add(1).ok_or(PackingError::Arithmetic)?];
-        for &(from, to) in conditional.iter().chain(causal.iter()) {
-            if from >= len || to >= len {
-                return Err(PackingError::Projection);
-            }
-            offsets[from + 1] = offsets[from + 1]
-                .checked_add(1)
-                .ok_or(PackingError::Arithmetic)?;
-        }
-        for index in 0..len {
-            offsets[index + 1] = offsets[index + 1]
-                .checked_add(offsets[index])
-                .ok_or(PackingError::Arithmetic)?;
-        }
-        // Reuse the single per-row write cursor as `causal_starts`: fill
-        // conditional edges, fill causal edges, then step back once per causal
-        // edge to recover each row's exact conditional/causal boundary without
-        // a fourth allocation.
-        let mut causal_starts = offsets[..len].to_vec();
-        let mut values = vec![0usize; offsets[len]];
-        for &(from, to) in conditional {
-            values[causal_starts[from]] = to;
-            causal_starts[from] += 1;
-        }
-        for &(from, to) in causal {
-            values[causal_starts[from]] = to;
-            causal_starts[from] += 1;
-        }
-        for &(from, _) in causal {
-            causal_starts[from] -= 1;
-        }
-        debug_assert!(
-            causal_starts
-                .iter()
-                .enumerate()
-                .all(|(node, &start)| offsets[node] <= start && start <= offsets[node + 1])
-        );
+        // `build_csr` writes conditional then causal edges per row and steps
+        // its cursors back across causal edges, yielding each row's exact split.
+        let (links, causal_starts) = Links::build_csr(len, conditional, causal)?;
+        debug_assert!(causal_starts.iter().enumerate().all(|(node, &start)| {
+            links.offsets[node] <= start && start <= links.offsets[node + 1]
+        }));
         Ok(Self {
-            links: Links {
-                offsets,
-                edges: values,
-            },
+            links,
             causal_starts: Some(causal_starts),
         })
     }
 
     pub(super) fn links(&self) -> &Links {
         &self.links
-    }
-
-    pub(super) fn has_causal(&self) -> bool {
-        self.causal_starts.is_some()
     }
 
     pub(super) fn causal_children(&self, node: usize) -> &[usize] {

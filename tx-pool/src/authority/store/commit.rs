@@ -4,7 +4,7 @@
 use super::{BUDGET_COOLDOWN_TTL, CooldownKey, Store};
 use crate::{
     authority::{
-        budget::Limits,
+        budget::{Limits, UsageTransition},
         model::{Entry, Error, OutPointKey, Status, hash_key},
         notice::{Batch, Class, Effect, Outbox},
         queue::Queues,
@@ -133,6 +133,28 @@ impl Commit<'_> {
         self.commit_batch(EditBatch::many(edits), wake_keys, effects, class)
     }
 
+    /// Commit pre-screened, pre-budgeted `Phase::Resolve` inserts directly,
+    /// reusing the verified `UsageTransition` built during prefix screening.
+    pub(in crate::authority) fn commit_staged_inserts(
+        &mut self,
+        edits: Vec<OwnerEdit>,
+        usage: UsageTransition,
+    ) -> Result<(), Error> {
+        debug_assert!(edits.iter().all(|edit| {
+            edit.before().is_none()
+                && edit.after().is_some_and(|entry| {
+                    matches!(entry.phase, crate::authority::model::Phase::Resolve)
+                })
+        }));
+        self.state.apply_edits(
+            EditBatch::many(edits),
+            Vec::new(),
+            usage,
+            self.queues,
+            &mut self.outcome,
+        )
+    }
+
     pub(in crate::authority) fn commit_single(
         &mut self,
         hash: [u8; 32],
@@ -141,12 +163,10 @@ impl Commit<'_> {
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        self.commit_batch(
-            EditBatch::one(OwnerEdit::new(hash, before, after)),
-            Vec::new(),
-            effects,
-            class,
-        )
+        match OwnerEdit::from_pair(hash, before, after)? {
+            Some(edit) => self.commit_batch(EditBatch::one(edit), Vec::new(), effects, class),
+            None => self.commit_effects(effects, class),
+        }
     }
 
     pub(in crate::authority) fn commit_effects(
@@ -210,19 +230,21 @@ impl Commit<'_> {
     }
 }
 
-/// Legal execution strategies for an authority write transaction.
+/// Post-lock publication mode exposed to ordinary authority mutations.
 ///
-/// Constrains waiting on reorg priority, cooldown cleanup, and post-lock
-/// outbox activation to valid combinations.
+/// Reorg execution stays private to `Store::commit_reorg*` so admission
+/// callers cannot bypass reorg waiting or clear budget cooldowns.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::authority) enum CommitMode {
-    /// Standard mutation: waits on pending reorg, activates outbox via publisher.
+pub(in crate::authority) enum PublishMode {
+    /// Activate outbox via the background publisher.
     Standard,
-    /// Inline non-blocking publication: waits on pending reorg, settles
-    /// callback-free batches inline on the submitting thread.
-    InlinePublish,
-    /// Chain/reorg mutation: bypasses reorg wait and clears budget cooldown
-    /// inside `state.write()`.
+    /// Settle callback-free batches inline on the submitting thread.
+    Inline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitMode {
+    Ordinary(PublishMode),
     Reorg,
 }
 
@@ -231,32 +253,20 @@ impl Store {
         self.reorg.enter()
     }
 
-    #[cfg(test)]
-    pub(in crate::authority) fn reorg_pending(&self) -> bool {
-        self.reorg.pending.load(Ordering::SeqCst) > 0
-    }
-
-    #[cfg(test)]
-    pub(in crate::authority) fn reorg_parked(&self) -> usize {
-        self.reorg.parked.load(Ordering::SeqCst)
-    }
-
     pub(in crate::authority) fn commit_with<T>(
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_with_mode(CommitMode::Standard, operation)
+        self.commit_with_publish(PublishMode::Standard, operation)
     }
 
-    pub(in crate::authority) fn commit_with_mode<T>(
+    pub(in crate::authority) fn commit_with_publish<T>(
         &self,
-        mode: CommitMode,
+        publish: PublishMode,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        if mode != CommitMode::Reorg {
-            self.reorg.wait_if_pending();
-        }
-        self.commit_inner(operation, None, mode)
+        self.reorg.wait_if_pending();
+        self.commit_inner(operation, None, CommitMode::Ordinary(publish))
     }
 
     /// Execute a read-only admission preview under `state.read()`, never
@@ -285,15 +295,38 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_with_mode(CommitMode::Reorg, operation)
+        self.commit_inner(operation, None, CommitMode::Reorg)
     }
 
-    pub(in crate::authority) fn commit_reorg_releasing<T>(
+    pub(in crate::authority) fn commit_reorg_retry<P, T>(
         &self,
-        priority_guard: &mut Option<ReorgPriorityGuard<'_>>,
-        operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
+        mut plan: impl FnMut() -> Result<P, Error>,
+        mut apply: impl FnMut(&mut Commit<'_>, P) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_inner(operation, Some(priority_guard), CommitMode::Reorg)
+        let mut priority_guard = None;
+        loop {
+            let planned = match plan() {
+                Ok(planned) => planned,
+                Err(error) => {
+                    if matches!(error, Error::Fault(_)) {
+                        self.fault();
+                    }
+                    return Err(error);
+                }
+            };
+            match self.commit_inner(
+                |tx| apply(tx, planned),
+                Some(&mut priority_guard),
+                CommitMode::Reorg,
+            ) {
+                Err(Error::Stale) => {
+                    if priority_guard.is_none() {
+                        priority_guard = Some(self.enter_reorg_priority());
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 
     fn commit_inner<T>(
@@ -366,7 +399,7 @@ impl Store {
             }
         };
         if let Some(batch) = &batch {
-            if mode == CommitMode::InlinePublish {
+            if mode == CommitMode::Ordinary(PublishMode::Inline) {
                 batch.activate_nonblocking(&self.outbox);
             } else {
                 batch.activate(&self.outbox);

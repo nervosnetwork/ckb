@@ -54,7 +54,7 @@ pub(crate) struct RequestGate {
     reads: AtomicUsize,
     callback_reads: AtomicUsize,
     callback_read_capacity: usize,
-    inflight: AtomicUsize,
+    pub(in crate::service) inflight: AtomicUsize,
     drained: Notify,
 }
 
@@ -85,21 +85,6 @@ impl Drop for RequestPermit {
         if ckb_metrics::handle().is_some() {
             crate::metrics::record_direct_gate_usage(remaining, self.gate.callback_read_inflight());
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct LaneReservation {
-    gate: Arc<RequestGate>,
-    lane: AdmissionLane,
-}
-
-#[cfg(test)]
-impl Drop for LaneReservation {
-    fn drop(&mut self) {
-        self.gate
-            .lane_counter(self.lane)
-            .fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -213,17 +198,12 @@ impl RequestGate {
     /// Wait until the service has finished startup replay (or immediately
     /// proceed when `allow_prestart` is true for nested replay callbacks).
     pub(crate) async fn wait_ready(&self, allow_prestart: bool) -> Result<(), AnyError> {
-        match self.state.load(Ordering::SeqCst) {
-            STATE_OPEN => return Ok(()),
-            STATE_CLOSED => return Err(closed_gate_error()),
-            _ if allow_prestart => return Ok(()),
-            _ => {}
-        }
         loop {
             let notified = self.state_changed.notified();
             match self.state.load(Ordering::SeqCst) {
                 STATE_OPEN => return Ok(()),
                 STATE_CLOSED => return Err(closed_gate_error()),
+                _ if allow_prestart => return Ok(()),
                 _ => notified.await,
             }
         }
@@ -241,42 +221,9 @@ impl RequestGate {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn ordinary_available(&self) -> usize {
-        self.ordinary.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_available(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
-    }
-
-    #[cfg(any(test, feature = "internal"))]
-    pub(crate) fn inflight(&self) -> usize {
-        self.inflight.load(Ordering::SeqCst)
-    }
-
     fn callback_read_inflight(&self) -> usize {
         self.callback_read_capacity
             .saturating_sub(self.callback_reads.load(Ordering::SeqCst))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_reserve_ordinary(self: &Arc<Self>) -> Option<LaneReservation> {
-        self.try_acquire_slot(AdmissionLane::Ordinary)
-            .then(|| LaneReservation {
-                gate: Arc::clone(self),
-                lane: AdmissionLane::Ordinary,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_reserve_read(self: &Arc<Self>) -> Option<LaneReservation> {
-        self.try_acquire_slot(AdmissionLane::Read)
-            .then(|| LaneReservation {
-                gate: Arc::clone(self),
-                lane: AdmissionLane::Read,
-            })
     }
 }
 

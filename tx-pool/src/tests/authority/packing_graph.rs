@@ -1,14 +1,15 @@
 //! Independent graph, greedy-policy and lifetime checks for compiled packing.
 use super::*;
 use crate::authority::model::{Entry, Phase, Source, VerifiedScripts};
+use crate::authority::tests::{common::snapshot_with, oracle};
 use crate::error::Reject;
 use ckb_proposal_table::ProposalView;
-use ckb_test_chain_utils::MockStore;
-use ckb_types::core::tx_pool::get_transaction_weight;
 use ckb_types::{
     bytes::Bytes,
-    core::{FeeRate, TransactionBuilder, cell::ResolvedTransaction},
-    packed::{CellDep, CellInput, CellOutput, OutPoint},
+    core::{
+        FeeRate, TransactionBuilder, cell::ResolvedTransaction, tx_pool::get_transaction_weight,
+    },
+    packed::{Byte32, CellDep, CellInput, CellOutput, OutPoint},
     prelude::*,
 };
 use std::{
@@ -16,92 +17,49 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+pub(super) use oracle::{closure, dag};
+
+impl Links {
+    pub(in crate::authority::packing) fn from_lists(
+        lists: impl IntoIterator<Item = Vec<usize>>,
+    ) -> Result<Self, PackingError> {
+        let lists: Vec<_> = lists.into_iter().collect();
+        let edges: Vec<_> = lists
+            .iter()
+            .enumerate()
+            .flat_map(|(from, next)| next.iter().map(move |to| (from, *to)))
+            .collect();
+        Self::from_edges(lists.len(), &edges)
+    }
+}
+
 pub(super) fn fixture(
     parents: &[Vec<usize>],
     metrics: impl Fn(usize, usize) -> (u64, u64, u64),
 ) -> Vec<Arc<Entry>> {
-    let mut owners: Vec<Arc<Entry>> = Vec::new();
-    for (index, incoming) in parents.iter().enumerate() {
-        let mut transaction = TransactionBuilder::default().version(index as u32);
-        for &parent in incoming {
-            // Distinct child outputs avoid introducing read/spend constraints
-            // between siblings. Both kinds of causal edge are represented.
-            let point = OutPoint::new(owners[parent].hash(), index as u32);
-            transaction = if (index + parent) % 2 == 0 {
-                transaction.input(CellInput::new(point, 0))
-            } else {
-                transaction.cell_dep(CellDep::new_builder().out_point(point).build())
-            };
-        }
-        for _ in parents {
-            transaction = transaction
-                .output(CellOutput::default())
-                .output_data(Bytes::new().pack());
-        }
-        let transaction = Arc::new(transaction.build());
-        let size = transaction.data().serialized_size_in_block();
-        let (fee, cycles, arrival) = metrics(index, size);
-        let accepted = Accepted {
-            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
-                &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
-            ),
-            scripts: VerifiedScripts::Fixture(cycles),
-            fee: Capacity::shannons(fee),
-            size,
-            timestamp: index as u64,
-            parents: incoming
-                .iter()
-                .map(|parent| owners[*parent].hash_bytes())
-                .collect(),
-            context_sensitive: false,
-            forced_status: Some(Status::Proposed),
-        };
-        owners.push(
-            Entry::try_new(
-                transaction,
-                arrival,
-                Source::Local,
-                Phase::Accepted(accepted),
-            )
-            .unwrap(),
-        );
-    }
-    owners
+    oracle::dag_entries(parents, true, metrics)
 }
 
-pub(super) fn dag(len: usize, mask: usize) -> Vec<Vec<usize>> {
-    let mut bit = 0;
-    (0..len)
-        .map(|child| {
-            (0..child)
-                .filter(|_| {
-                    let present = mask & (1 << bit) != 0;
-                    bit += 1;
-                    present
-                })
-                .collect()
-        })
-        .collect()
+pub(super) fn change(owners: &mut [Arc<Entry>], index: usize, update: impl FnOnce(&mut Accepted)) {
+    let mut v = owners[index].accepted().unwrap().clone();
+    update(&mut v);
+    owners[index] = owners[index].with_phase(crate::authority::model::Phase::Accepted(v));
 }
 
-// The oracle derives edges from transaction inputs and resolved dependencies,
-// independently of Accepted.parents and every compiled graph field.
 fn semantic_parents(owners: &[Arc<Entry>]) -> Vec<Vec<usize>> {
     let indices: BTreeMap<_, _> = owners
         .iter()
         .enumerate()
-        .map(|(index, owner)| (owner.hash(), index))
+        .map(|(i, o)| (o.hash(), i))
         .collect();
     owners
         .iter()
-        .map(|owner| {
-            let accepted = owner.accepted().unwrap();
-            owner
-                .transaction
+        .map(|o| {
+            o.transaction
                 .input_pts_iter()
-                .map(|point| crate::util::OutPointKey::from_out_point(&point))
-                .chain(accepted.dep_keys())
-                .filter_map(|key| indices.get(&Byte32::from(key.tx_hash())).copied())
+                .map(|pt| crate::util::OutPointKey::from_out_point(&pt))
+                .chain(o.accepted().unwrap().dep_keys())
+                .filter_map(|k| indices.get(&Byte32::from(k.tx_hash())).copied())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect()
@@ -109,83 +67,55 @@ fn semantic_parents(owners: &[Arc<Entry>]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-pub(super) fn closure(index: usize, edges: &[Vec<usize>]) -> BTreeSet<usize> {
-    let mut seen = BTreeSet::new();
-    let mut pending = vec![index];
-    while let Some(index) = pending.pop() {
-        if seen.insert(index) {
-            pending.extend(&edges[index]);
-        }
-    }
-    seen
-}
-
 fn totals(owners: &[Arc<Entry>], package: &BTreeSet<usize>) -> (usize, u64, u64) {
-    package
-        .iter()
-        .fold((0, 0, 0), |(bytes, cycles, fee), index| {
-            let value = owners[*index].accepted().unwrap();
-            (
-                bytes + value.size,
-                cycles + value.scripts.cycles(),
-                fee + value.fee.as_u64(),
-            )
-        })
+    package.iter().fold((0, 0, 0), |(b, c, f), i| {
+        let v = owners[*i].accepted().unwrap();
+        (b + v.size, c + v.scripts.cycles(), f + v.fee.as_u64())
+    })
 }
 
-fn fits((bytes, cycles, _): (usize, u64, u64), limits: TemplatePackingLimits) -> bool {
-    bytes <= limits.serialized_bytes && cycles <= limits.cycles
+fn fits((b, c, _): (usize, u64, u64), limits: TemplatePackingLimits) -> bool {
+    b <= limits.serialized_bytes && c <= limits.cycles
 }
 
-// Compare rational rates directly. Do not use PackageOrderKey, the production
-// sort key, or cached aggregates to construct expected choices.
 fn preference(
     owners: &[Arc<Entry>],
     left: (usize, &BTreeSet<usize>),
     right: (usize, &BTreeSet<usize>),
 ) -> Ordering {
-    let score = |(index, package): (usize, &BTreeSet<usize>)| {
-        let own = owners[index].accepted().unwrap();
-        let (bytes, cycles, fee) = totals(owners, package);
-        let package_weight = get_transaction_weight(bytes, cycles);
-        let own_weight = get_transaction_weight(own.size, own.scripts.cycles());
-        let own_fee = own.fee.as_u64();
-        let (fee, weight) = if u128::from(own_fee) * u128::from(package_weight)
-            < u128::from(fee) * u128::from(own_weight)
-        {
-            (own_fee, own_weight)
+    let score = |(i, pkg): (usize, &BTreeSet<usize>)| {
+        let own = owners[i].accepted().unwrap();
+        let (b, c, f) = totals(owners, pkg);
+        let (pw, ow, of) = (
+            get_transaction_weight(b, c),
+            get_transaction_weight(own.size, own.scripts.cycles()),
+            own.fee.as_u64(),
+        );
+        let (fee, weight) = if u128::from(of) * u128::from(pw) < u128::from(f) * u128::from(ow) {
+            (of, ow)
         } else {
-            (fee, package_weight)
+            (f, pw)
         };
-        (u128::from(fee), u128::from(weight), package_weight)
+        (u128::from(fee), u128::from(weight), pw)
     };
-    let (fee, weight, package_weight) = score(left);
-    let (other_fee, other_weight, other_package_weight) = score(right);
-    (fee * other_weight)
-        .cmp(&(other_fee * weight))
-        .then_with(|| package_weight.cmp(&other_package_weight))
+    let ((lf, lw, lpw), (rf, rw, rpw)) = (score(left), score(right));
+    (lf * rw)
+        .cmp(&(rf * lw))
+        .then_with(|| lpw.cmp(&rpw))
         .then_with(|| owners[right.0].arrival.cmp(&owners[left.0].arrival))
         .then_with(|| owners[right.0].hash().cmp(&owners[left.0].hash()))
 }
 
 pub(super) fn reference_order(owners: &[Arc<Entry>], parents: &[Vec<usize>]) -> Vec<usize> {
-    let mut ordered = Vec::new();
-    let mut visited = BTreeSet::new();
+    let (mut ordered, mut visited) = (Vec::new(), BTreeSet::new());
     while visited.len() < owners.len() {
-        // Global preference ordering by rescanning the ready set: no heap,
-        // indegree counter, local closure ordering or graph cache.
         let next = (0..owners.len())
-            .filter(|index| !visited.contains(index))
-            .filter(|index| {
-                parents[*index]
-                    .iter()
-                    .all(|parent| visited.contains(parent))
-            })
-            .max_by(|left, right| {
+            .filter(|i| !visited.contains(i) && parents[*i].iter().all(|p| visited.contains(p)))
+            .max_by(|l, r| {
                 preference(
                     owners,
-                    (*left, &closure(*left, parents)),
-                    (*right, &closure(*right, parents)),
+                    (*l, &closure(*l, parents)),
+                    (*r, &closure(*r, parents)),
                 )
             })
             .unwrap();
@@ -198,55 +128,47 @@ pub(super) fn reference_order(owners: &[Arc<Entry>], parents: &[Vec<usize>]) -> 
 fn reference_pack(
     owners: &[Arc<Entry>],
     limits: TemplatePackingLimits,
-    failure_bound: usize,
+    bound: usize,
 ) -> Vec<Byte32> {
     let parents = semantic_parents(owners);
     let ordered = reference_order(owners, &parents);
     let mut queued: BTreeSet<_> = (0..owners.len())
-        .filter(|index| {
-            let package = closure(*index, &parents);
-            package.iter().all(|member| {
-                owners[*member].accepted().unwrap().forced_status == Some(Status::Proposed)
-            }) && fits(totals(owners, &package), limits)
+        .filter(|i| {
+            let pkg = closure(*i, &parents);
+            pkg.iter()
+                .all(|m| owners[*m].accepted().unwrap().forced_status == Some(Status::Proposed))
+                && fits(totals(owners, &pkg), limits)
         })
         .collect();
-    let mut selected = BTreeSet::new();
-    let mut output = Vec::new();
-    let mut failures = 0;
+    let (mut selected, mut output, mut failures) = (BTreeSet::new(), Vec::new(), 0);
     while !queued.is_empty() {
-        // Recompute every remaining package at each choice. A failed root is
-        // terminal, as required by the existing bounded greedy policy.
-        let remaining = |index| {
-            closure(index, &parents)
+        let remaining = |i| {
+            closure(i, &parents)
                 .difference(&selected)
                 .copied()
                 .collect()
         };
-        let index = *queued
+        let idx = *queued
             .iter()
-            .max_by(|left, right| {
-                preference(
-                    owners,
-                    (**left, &remaining(**left)),
-                    (**right, &remaining(**right)),
-                )
-            })
+            .max_by(|l, r| preference(owners, (**l, &remaining(**l)), (**r, &remaining(**r))))
             .unwrap();
-        queued.remove(&index);
-        let package: BTreeSet<_> = remaining(index);
-        let combined = selected.union(&package).copied().collect();
-        if !fits(totals(owners, &combined), limits) {
+        queued.remove(&idx);
+        let pkg: BTreeSet<_> = remaining(idx);
+        if !fits(
+            totals(owners, &selected.union(&pkg).copied().collect()),
+            limits,
+        ) {
             failures += 1;
-            if failures > failure_bound {
+            if failures > bound {
                 break;
             }
             continue;
         }
-        for &member in &ordered {
-            if package.contains(&member) {
-                output.push(owners[member].hash());
-                selected.insert(member);
-                queued.remove(&member);
+        for &m in &ordered {
+            if pkg.contains(&m) {
+                output.push(owners[m].hash());
+                selected.insert(m);
+                queued.remove(&m);
             }
         }
         failures = 0;
@@ -254,87 +176,99 @@ fn reference_pack(
     output
 }
 
-fn packed(selection: &Selection<'_>, limits: TemplatePackingLimits, bound: usize) -> Vec<Byte32> {
-    selection
-        .for_block()
+fn packed(sel: &Selection<'_>, limits: TemplatePackingLimits, bound: usize) -> Vec<Byte32> {
+    sel.for_block()
         .unwrap()
         .pack_transactions_with_failure_bound(limits, bound)
         .unwrap()
         .iter()
-        .map(|entry| entry.transaction().hash())
+        .map(|e| e.transaction().hash())
         .collect()
 }
 
-fn assert_graph(owners: &[Arc<Entry>], selection: &Selection<'_>) {
-    let graph = selection.dag().expect("test fixture uses Dag graph");
+fn assert_graph(owners: &[Arc<Entry>], sel: &Selection<'_>) {
+    let graph = sel.dag().expect("Dag graph");
     let parents = semantic_parents(owners);
-    for (index, incoming) in parents.iter().enumerate() {
-        let mut ordered_parents = incoming.clone();
-        ordered_parents.sort_unstable_by_key(|parent| owners[*parent].hash());
-        assert_eq!(&graph.parents[index], ordered_parents.as_slice());
-        let children: Vec<_> = parents
+    for (i, inc) in parents.iter().enumerate() {
+        let mut ord = inc.clone();
+        ord.sort_unstable_by_key(|p| owners[*p].hash());
+        assert_eq!(&graph.parents[i], ord.as_slice());
+        let kids: Vec<_> = parents
             .iter()
             .enumerate()
-            .filter_map(|(child, incoming)| incoming.contains(&index).then_some(child))
+            .filter_map(|(c, inc)| inc.contains(&i).then_some(c))
             .collect();
-        assert_eq!(&graph.children[index], children.as_slice());
-        let expected = closure(index, &parents);
-        let (bytes, cycles, fee) = totals(owners, &expected);
-        let actual = graph.ancestors[index];
-        assert_eq!(actual.entries, expected.len());
+        assert_eq!(&graph.children[i], kids.as_slice());
+        let exp = closure(i, &parents);
+        let (b, c, f) = totals(owners, &exp);
+        let act = graph.ancestors[i];
         assert_eq!(
-            (actual.serialized_bytes, actual.cycles, actual.fee.as_u64()),
-            (bytes, cycles, fee)
+            (
+                act.entries,
+                act.serialized_bytes,
+                act.cycles,
+                act.fee.as_u64()
+            ),
+            (exp.len(), b, c, f)
         );
     }
 }
 
 #[test]
 fn compiled_packing_matches_stateless_policy_on_every_five_node_dag() {
-    let snapshot = crate::test_support::genesis_snapshot();
+    let snap = crate::test_support::genesis_snapshot();
     for mask in 0..(1 << 10) {
         for pattern in 0..3 {
-            let owners = fixture(&dag(5, mask), |index, size| match pattern {
+            let owners = fixture(&dag(5, mask), |i, size| match pattern {
                 0 => (size as u64 * 17, size as u64 * 100, 0),
                 1 => (
-                    [1, 10_000, 1, 100_000_000, 20_000][index],
-                    (index as u64 % 3) + 1,
-                    index as u64,
+                    [1, 10_000, 1, 100_000_000, 20_000][i],
+                    (i as u64 % 3) + 1,
+                    i as u64,
                 ),
                 _ => (
-                    (index as u64 * 17 % 7 + 1) * 1000,
-                    (index as u64 + 1) * 10_000_000,
-                    index as u64 % 2,
+                    (i as u64 * 17 % 7 + 1) * 1000,
+                    (i as u64 + 1) * 10_000_000,
+                    i as u64 % 2,
                 ),
             });
-            let selection = Selection::new(&owners, &snapshot, 5).unwrap();
-            assert_graph(&owners, &selection);
-            let mut reversed = owners.clone();
-            reversed.reverse();
-            let reversed_selection = Selection::new(&reversed, &snapshot, 5).unwrap();
-            assert_graph(&reversed, &reversed_selection);
-            let (bytes, cycles, _) = totals(&owners, &(0..5).collect());
-            for (bytes, cycles) in [
+            let sel = Selection::new(&owners, &snap, 5).unwrap();
+            assert_graph(&owners, &sel);
+            let mut rev = owners.clone();
+            rev.reverse();
+            let rev_sel = Selection::new(&rev, &snap, 5).unwrap();
+            assert_graph(&rev, &rev_sel);
+            let (tb, tc, _) = totals(&owners, &(0..5).collect());
+            for (b, c) in [
                 (0, 0),
-                (bytes, cycles),
-                (bytes - 1, cycles),
-                (usize::MAX, cycles / 2),
-                (bytes / 2, u64::MAX),
-                (bytes * 3 / 5, cycles * 3 / 5),
+                (tb, tc),
+                (tb - 1, tc),
+                (usize::MAX, tc / 2),
+                (tb / 2, u64::MAX),
+                (tb * 3 / 5, tc * 3 / 5),
             ] {
-                let limits = TemplatePackingLimits::new(bytes, cycles);
+                let limits = TemplatePackingLimits::new(b, c);
                 for bound in [0, 1, MAX_CONSECUTIVE_PACKING_FAILURES] {
-                    let expected = reference_pack(&owners, limits, bound);
+                    let exp = reference_pack(&owners, limits, bound);
                     assert_eq!(
-                        packed(&selection, limits, bound),
-                        expected,
-                        "mask={mask} pattern={pattern} limits={limits:?} bound={bound}"
+                        packed(&sel, limits, bound),
+                        exp,
+                        "mask={mask} pat={pattern} lim={limits:?} b={bound}"
                     );
-                    assert_eq!(
-                        packed(&reversed_selection, limits, bound),
-                        expected,
-                        "source order must not change selection"
-                    );
+                    assert_eq!(packed(&rev_sel, limits, bound), exp);
+                    if pattern == 1 && bound == MAX_CONSECUTIVE_PACKING_FAILURES {
+                        let order = sel.causal_order(sel.dag().unwrap()).unwrap();
+                        if let Some(run) = PackingRun::new(&sel, &order, limits).unwrap() {
+                            let res = run.pack(bound).unwrap();
+                            assert_eq!(
+                                matches!(
+                                    res.completeness,
+                                    PackingCompleteness::AllEligiblePacked { .. }
+                                ),
+                                res.selected.len() == order.eligible.len()
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -343,43 +277,42 @@ fn compiled_packing_matches_stateless_policy_on_every_five_node_dag() {
 
 #[test]
 fn mixed_proposal_phases_preserve_global_package_priority_in_every_four_vertex_dag() {
-    let snapshot = crate::test_support::genesis_snapshot();
+    let snap = crate::test_support::genesis_snapshot();
     for mask in 0..(1 << 6) {
         for equal_fees in [false, true] {
-            let owners = fixture(&dag(4, mask), |index, size| {
+            let owners = fixture(&dag(4, mask), |i, size| {
                 (
                     if equal_fees {
                         size as u64 * 17
                     } else {
-                        [1, 100_000, 60_000, 1_000_000][index]
+                        [1, 100_000, 60_000, 1_000_000][i]
                     },
                     1,
-                    index as u64,
+                    i as u64,
                 )
             });
             for encoding in 0..81 {
                 let mut digits = encoding;
                 let mut phased: Vec<_> = owners
                     .iter()
-                    .map(|owner| {
-                        let mut accepted = owner.accepted().unwrap().clone();
-                        accepted.forced_status =
+                    .map(|o| {
+                        let mut a = o.accepted().unwrap().clone();
+                        a.forced_status =
                             Some([Status::Pending, Status::Gap, Status::Proposed][digits % 3]);
                         digits /= 3;
-                        owner.with_phase(Phase::Accepted(accepted))
+                        o.with_phase(Phase::Accepted(a))
                     })
                     .collect();
                 for reverse in [false, true] {
                     if reverse {
                         phased.reverse();
                     }
-                    let selection = Selection::new(&phased, &snapshot, 4).unwrap();
+                    let sel = Selection::new(&phased, &snap, 4).unwrap();
                     for cycles in [1, 3, u64::MAX] {
                         let limits = TemplatePackingLimits::new(usize::MAX, cycles);
                         assert_eq!(
-                            packed(&selection, limits, MAX_CONSECUTIVE_PACKING_FAILURES),
-                            reference_pack(&phased, limits, MAX_CONSECUTIVE_PACKING_FAILURES),
-                            "mask={mask} equal_fees={equal_fees} phases={encoding} reverse={reverse} cycles={cycles}"
+                            packed(&sel, limits, MAX_CONSECUTIVE_PACKING_FAILURES),
+                            reference_pack(&phased, limits, MAX_CONSECUTIVE_PACKING_FAILURES)
                         );
                     }
                 }
@@ -389,709 +322,555 @@ fn mixed_proposal_phases_preserve_global_package_priority_in_every_four_vertex_d
 }
 
 #[test]
-fn already_selected_ancestors_still_determine_local_package_order() {
-    let owners = fixture(
-        &[vec![], vec![], vec![1], vec![0, 2], vec![1]],
-        |index, _| {
-            (
-                [60_000, 1, 100_000_000, 800_000_000, 1_000_000_000][index],
-                1,
-                index as u64,
-            )
-        },
-    );
-    let snapshot = crate::test_support::genesis_snapshot();
-    let selection = Selection::new(&owners, &snapshot, 5).unwrap();
-    let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
-    let expected: Vec<_> = [1, 4, 0, 2, 3].map(|index| owners[index].hash()).into();
-    assert_eq!(reference_pack(&owners, limits, 4000), expected);
-    assert_eq!(packed(&selection, limits, 4000), expected);
-}
+fn targeted_package_order_and_budget_exhaustion_edge_cases() {
+    let snap = crate::test_support::genesis_snapshot();
 
-#[test]
-fn descendant_updates_cross_selected_intermediates_with_live_consumers() {
-    let owners = fixture(&[vec![], vec![0], vec![1], vec![1], vec![]], |index, _| {
-        ([1, 1, 1_000_000, 100_000, 60_000][index], 1, index as u64)
+    // 1. Already-selected ancestors still determine local package order.
+    let owners = fixture(&[vec![], vec![], vec![1], vec![0, 2], vec![1]], |i, _| {
+        (
+            [60_000, 1, 100_000_000, 800_000_000, 1_000_000_000][i],
+            1,
+            i as u64,
+        )
     });
-    let snapshot = crate::test_support::genesis_snapshot();
-    let selection = Selection::new(&owners, &snapshot, 5).unwrap();
-    let limits = TemplatePackingLimits::new(usize::MAX, 4);
-    let expected: Vec<_> = [0, 1, 2, 3].map(|index| owners[index].hash()).into();
-    assert_eq!(reference_pack(&owners, limits, 4000), expected);
-    assert_eq!(packed(&selection, limits, 4000), expected);
-}
-
-#[test]
-fn overlapping_ancestor_closures_preserve_the_thousand_entry_boundary() {
-    let mut owners: Vec<Arc<Entry>> = Vec::new();
-    for index in 0..1001usize {
-        let mut transaction = TransactionBuilder::default()
-            .version(index as u32)
-            .input(CellInput::new(
-                OutPoint::new(Byte32::new([0xee; 32]), index as u32),
-                0,
-            ))
-            .output(CellOutput::default())
-            .output_data(Bytes::new().pack());
-        for parent in owners.iter().rev().take(2) {
-            transaction = transaction.cell_dep(
-                CellDep::new_builder()
-                    .out_point(OutPoint::new(parent.hash(), 0))
-                    .build(),
-            );
-        }
-        let transaction = Arc::new(transaction.build());
-        let accepted = Accepted {
-            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
-                &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
-            ),
-            scripts: VerifiedScripts::Fixture(index as u64 + 1),
-            fee: Capacity::shannons(index as u64 + 1),
-            size: transaction.data().serialized_size_in_block(),
-            timestamp: index as u64,
-            parents: owners
-                .iter()
-                .rev()
-                .take(2)
-                .map(|parent| parent.hash_bytes())
-                .collect(),
-            context_sensitive: false,
-            forced_status: Some(Status::Proposed),
-        };
-        owners.push(
-            Entry::try_new(
-                transaction,
-                index as u64,
-                Source::Local,
-                Phase::Accepted(accepted),
-            )
-            .unwrap(),
-        );
-    }
-    let snapshot = crate::test_support::genesis_snapshot();
-    let exact = &owners[..1000];
-    let expected: Vec<_> = exact.iter().map(|owner| owner.hash()).collect();
-    let selection = Selection::new(exact, &snapshot, 1000).unwrap();
-    assert_graph(exact, &selection);
+    let lim = TemplatePackingLimits::new(usize::MAX, u64::MAX);
+    let exp: Vec<_> = [1, 4, 0, 2, 3].map(|i| owners[i].hash()).into();
+    assert_eq!(reference_pack(&owners, lim, 4000), exp);
     assert_eq!(
-        packed(
-            &selection,
-            TemplatePackingLimits::new(usize::MAX, u64::MAX),
-            4000
-        ),
-        expected
+        packed(&Selection::new(&owners, &snap, 5).unwrap(), lim, 4000),
+        exp
     );
-    let mut reversed = exact.to_vec();
-    reversed.reverse();
-    let selection = Selection::new(&reversed, &snapshot, 1000).unwrap();
-    assert_graph(&reversed, &selection);
-    assert_eq!(
-        packed(
-            &selection,
-            TemplatePackingLimits::new(usize::MAX, u64::MAX),
-            4000
-        ),
-        expected
-    );
-    for (owners, limit) in [(exact, 999), (owners.as_slice(), 1000)] {
-        assert!(matches!(
-            Selection::new(owners, &snapshot, limit),
-            Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
-        ));
-    }
-    let gap: Vec<_> = owners
-        .iter()
-        .map(|owner| {
-            let mut accepted = owner.accepted().unwrap().clone();
-            accepted.forced_status = Some(Status::Gap);
-            owner.with_phase(Phase::Accepted(accepted))
-        })
-        .collect();
-    assert!(matches!(
-        Selection::new(&gap, &snapshot, 1000),
-        Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
-    ));
-}
 
-pub(super) fn change(owners: &mut [Arc<Entry>], index: usize, update: impl FnOnce(&mut Accepted)) {
-    let mut value = owners[index].accepted().unwrap().clone();
-    update(&mut value);
-    owners[index] = owners[index].with_phase(Phase::Accepted(value));
-}
-
-#[test]
-fn budget_exhaustion_keeps_a_small_child_after_its_large_parent_is_selected() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    let mut owners = fixture(&[vec![], vec![0], vec![]], |index, _| {
-        ([1_000_000, 100, 1][index], 1, index as u64)
+    // 2. Descendant updates cross selected intermediates with live consumers.
+    let owners = fixture(&[vec![], vec![0], vec![1], vec![1], vec![]], |i, _| {
+        ([1, 1, 1_000_000, 100_000, 60_000][i], 1, i as u64)
     });
-    for (index, witness_size) in [(0, 4096), (2, 1024)] {
-        let owner = &owners[index];
-        // Witnesses enlarge the parent without changing its children's out points.
-        let transaction = Arc::new(
-            owner
-                .transaction
+    let lim = TemplatePackingLimits::new(usize::MAX, 4);
+    let exp: Vec<_> = [0, 1, 2, 3].map(|i| owners[i].hash()).into();
+    assert_eq!(reference_pack(&owners, lim, 4000), exp);
+    assert_eq!(
+        packed(&Selection::new(&owners, &snap, 5).unwrap(), lim, 4000),
+        exp
+    );
+
+    // 3. Budget exhaustion keeps small child after large parent is selected.
+    let mut owners = fixture(&[vec![], vec![0], vec![]], |i, _| {
+        ([1_000_000, 100, 1][i], 1, i as u64)
+    });
+    for (idx, w_sz) in [(0, 4096), (2, 1024)] {
+        let o = &owners[idx];
+        let t = Arc::new(
+            o.transaction
                 .as_ref()
                 .clone()
                 .as_advanced_builder()
-                .witness(Bytes::from(vec![0xaa; witness_size]).pack())
+                .witness(Bytes::from(vec![0xaa; w_sz]).pack())
                 .build(),
         );
-        assert_eq!(transaction.hash(), owner.hash());
-        let mut value = owner.accepted().unwrap().clone();
-        value.size = transaction.data().serialized_size_in_block();
-        value.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
-            &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
+        assert_eq!(t.hash(), o.hash());
+        let mut v = o.accepted().unwrap().clone();
+        v.size = t.data().serialized_size_in_block();
+        v.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
+            &ResolvedTransaction::dummy_resolve(t.as_ref().clone()),
         );
-        owners[index] = Entry::try_new(
-            transaction,
-            owner.arrival,
-            owner.source,
-            Phase::Accepted(value),
-        )
-        .unwrap();
+        owners[idx] = Entry::try_new(t, o.arrival, o.source, Phase::Accepted(v)).unwrap();
     }
-    let bytes = owners[0].accepted().unwrap().size + owners[1].accepted().unwrap().size;
-    let limits = TemplatePackingLimits::new(bytes, 10);
-    let expected = vec![owners[0].hash(), owners[1].hash()];
-    assert_eq!(reference_pack(&owners, limits, 4000), expected);
+    let lim = TemplatePackingLimits::new(
+        owners[0].accepted().unwrap().size + owners[1].accepted().unwrap().size,
+        10,
+    );
+    let exp = vec![owners[0].hash(), owners[1].hash()];
+    assert_eq!(reference_pack(&owners, lim, 4000), exp);
     for _ in 0..2 {
-        let selection = Selection::new(&owners, &snapshot, 3).unwrap();
-        assert_eq!(packed(&selection, limits, 4000), expected);
+        assert_eq!(
+            packed(&Selection::new(&owners, &snap, 3).unwrap(), lim, 4000),
+            exp
+        );
         owners.reverse();
     }
-}
 
-#[test]
-fn late_parent_package_uses_complete_ancestry_under_block_limits() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    // This is the graph left by a reorg when a child was already accepted and
-    // two formerly canonical ancestors re-enter the pool in parent-first order.
-    let owners = fixture(&[vec![], vec![0], vec![1]], |index, _| {
-        ([1, 1, 1_000_000][index], 100, index as u64)
+    // 4. Late parent package uses complete ancestry under block limits.
+    let owners = fixture(&[vec![], vec![0], vec![1]], |i, _| {
+        ([1, 1, 1_000_000][i], 100, i as u64)
     });
-    let bytes: usize = owners[1..]
-        .iter()
-        .map(|owner| owner.accepted().unwrap().size)
-        .sum();
-    let actual: usize = owners
-        .iter()
-        .map(|owner| owner.accepted().unwrap().size)
-        .sum();
-    assert!(actual > bytes);
-    let expected: Vec<_> = owners[..2].iter().map(|owner| owner.hash()).collect();
+    let bytes: usize = owners[1..].iter().map(|o| o.accepted().unwrap().size).sum();
+    let exp: Vec<_> = owners[..2].iter().map(|o| o.hash()).collect();
     for order in [owners.clone(), owners.into_iter().rev().collect()] {
-        let selection = Selection::new(&order, &snapshot, 3).unwrap();
-        for (bytes, cycles) in [(bytes, u64::MAX), (usize::MAX, 200), (bytes, 200)] {
-            let packed = selection
+        let sel = Selection::new(&order, &snap, 3).unwrap();
+        for (b, c) in [(bytes, u64::MAX), (usize::MAX, 200), (bytes, 200)] {
+            let p = sel
                 .for_block()
                 .unwrap()
-                .pack_transactions(TemplatePackingLimits::new(bytes, cycles))
+                .pack_transactions(TemplatePackingLimits::new(b, c))
                 .unwrap();
-            assert!(packed.iter().map(|entry| entry.size).sum::<usize>() <= bytes);
-            assert!(packed.iter().map(|entry| entry.cycles).sum::<u64>() <= cycles);
+            assert!(
+                p.iter().map(|e| e.size).sum::<usize>() <= b
+                    && p.iter().map(|e| e.cycles).sum::<u64>() <= c
+            );
             assert_eq!(
-                packed
-                    .iter()
-                    .map(|entry| entry.transaction().hash())
-                    .collect::<Vec<_>>(),
-                expected
+                p.iter().map(|e| e.transaction().hash()).collect::<Vec<_>>(),
+                exp
             );
         }
     }
-}
 
-#[test]
-fn budget_exhaustion_preserves_projected_arithmetic_rejection() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    for bytes in [true, false] {
+    // 5. Projected arithmetic overflow rejects cleanly.
+    for by_bytes in [true, false] {
         let mut owners = fixture(&[vec![], vec![]], |_, _| (1, 1, 0));
-        for index in 0..2 {
-            change(&mut owners, index, |value| {
-                value.size = if bytes { usize::MAX / 2 + 1 } else { 1 };
-                value.scripts = VerifiedScripts::Fixture(if bytes { 1 } else { u64::MAX / 2 + 1 });
+        for i in 0..2 {
+            change(&mut owners, i, |v| {
+                v.size = if by_bytes { usize::MAX / 2 + 1 } else { 1 };
+                v.scripts = VerifiedScripts::Fixture(if by_bytes { 1 } else { u64::MAX / 2 + 1 });
             });
         }
-        let selection = Selection::new(&owners, &snapshot, 2).unwrap();
-        let limits = TemplatePackingLimits::new(if bytes { usize::MAX } else { 1 }, u64::MAX);
+        let lim = TemplatePackingLimits::new(if by_bytes { usize::MAX } else { 1 }, u64::MAX);
         assert_eq!(
-            selection
+            Selection::new(&owners, &snap, 2)
+                .unwrap()
                 .for_block()
-                .and_then(|block| block.pack_transactions(limits)),
+                .and_then(|b| b.pack_transactions(lim)),
             Err(PackingError::Arithmetic)
         );
     }
 }
 
-// The live index is the single source of eviction totals. Exercise that
-// implementation against the independent full-graph and overflow oracles.
+#[test]
+fn overlapping_ancestor_closures_preserve_the_thousand_entry_boundary() {
+    let mut owners: Vec<Arc<Entry>> = Vec::with_capacity(1001);
+    for i in 0..1001usize {
+        let mut t = TransactionBuilder::default()
+            .version(i as u32)
+            .input(CellInput::new(
+                OutPoint::new(Byte32::new([0xee; 32]), i as u32),
+                0,
+            ))
+            .output(CellOutput::default())
+            .output_data(Bytes::new().pack());
+        for p in owners.iter().rev().take(2) {
+            t = t.cell_dep(
+                CellDep::new_builder()
+                    .out_point(OutPoint::new(p.hash(), 0))
+                    .build(),
+            );
+        }
+        let t = Arc::new(t.build());
+        let acc = Accepted {
+            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
+                &ResolvedTransaction::dummy_resolve(t.as_ref().clone()),
+            ),
+            scripts: VerifiedScripts::Fixture(i as u64 + 1),
+            fee: Capacity::shannons(i as u64 + 1),
+            size: t.data().serialized_size_in_block(),
+            timestamp: i as u64,
+            parents: owners
+                .iter()
+                .rev()
+                .take(2)
+                .map(|p| p.hash_bytes())
+                .collect(),
+            context_sensitive: false,
+            forced_status: Some(Status::Proposed),
+        };
+        owners.push(Entry::try_new(t, i as u64, Source::Local, Phase::Accepted(acc)).unwrap());
+    }
+    let snap = crate::test_support::genesis_snapshot();
+    let exact = &owners[..1000];
+    let exp: Vec<_> = exact.iter().map(|o| o.hash()).collect();
+    for order in [exact.to_vec(), exact.iter().rev().cloned().collect()] {
+        let sel = Selection::new(&order, &snap, 1000).unwrap();
+        assert_graph(&order, &sel);
+        assert_eq!(
+            packed(&sel, TemplatePackingLimits::new(usize::MAX, u64::MAX), 4000),
+            exp
+        );
+    }
+    for (slice, limit) in [(exact, 999), (owners.as_slice(), 1000)] {
+        assert!(matches!(
+            Selection::new(slice, &snap, limit),
+            Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
+        ));
+    }
+    let gap: Vec<_> = owners
+        .iter()
+        .map(|o| {
+            let mut a = o.accepted().unwrap().clone();
+            a.forced_status = Some(Status::Gap);
+            o.with_phase(Phase::Accepted(a))
+        })
+        .collect();
+    assert!(matches!(
+        Selection::new(&gap, &snap, 1000),
+        Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
+    ));
+}
+
 fn live_eviction_ranks(
     owners: &[Arc<Entry>],
-    snapshot: &Arc<Snapshot>,
+    snap: &Arc<Snapshot>,
 ) -> Result<Vec<crate::authority::eviction::EvictionRank>, Error> {
     use crate::authority::{
         eviction::EvictionRank,
         queue::Queues,
         state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
     };
-    let mut state = AuthorityState::new(Arc::clone(snapshot));
+    let mut state = AuthorityState::new(Arc::clone(snap));
     let edits: Vec<_> = owners
         .iter()
-        .map(|owner| OwnerEdit::insert(owner.hash_bytes(), Arc::clone(owner)))
+        .map(|o| OwnerEdit::insert(o.hash_bytes(), Arc::clone(o)))
         .collect();
-    let config = crate::authority::tests::common::config();
-    let limits = crate::authority::budget::Limits::new(&config, snapshot.consensus())?;
+    let cfg = crate::authority::tests::common::config();
+    let limits = crate::authority::budget::Limits::new(&cfg, snap.consensus())?;
     let usage = state.usage.plan_edits(&edits, &limits)?;
     state.apply_edits(
         EditBatch::many(edits),
         Vec::new(),
         usage,
-        &Queues::new(config.verify_ordering, config.max_tx_verify_cycles),
+        &Queues::new(cfg.verify_ordering, cfg.max_tx_verify_cycles),
         &mut CommitOutcome::default(),
     )?;
     owners
         .iter()
-        .map(|owner| {
-            let value = owner.accepted().unwrap();
+        .map(|o| {
+            let v = o.accepted().unwrap();
             Ok(EvictionRank::for_accepted(
-                value,
-                value.status(&owner.transaction, snapshot),
-                state.descendant_aggregate(&owner.hash_bytes())?,
-                owner.arrival,
-                &owner.hash(),
+                v,
+                v.status(&o.transaction, snap),
+                state.descendant_aggregate(&o.hash_bytes())?,
+                o.arrival,
+                &o.hash(),
             ))
         })
         .collect()
 }
 
 #[test]
-fn live_eviction_ranks_match_independent_descendant_sets() {
-    let snapshot = crate::test_support::genesis_snapshot();
+fn live_eviction_ranks_match_independent_descendant_sets_and_clamp_overflow() {
+    let snap = crate::test_support::genesis_snapshot();
     for mask in 0..(1 << 10) {
-        let mut owners = fixture(&dag(5, mask), |index, size| {
-            (
-                size as u64 * (index as u64 + 1) * 1000,
-                100,
-                4 - index as u64,
-            )
+        let mut owners = fixture(&dag(5, mask), |i, size| {
+            (size as u64 * (i as u64 + 1) * 1000, 100, 4 - i as u64)
         });
-        for index in 0..owners.len() {
-            change(&mut owners, index, |value| {
-                value.forced_status =
-                    Some([Status::Pending, Status::Gap, Status::Proposed][index % 3]);
+        for i in 0..owners.len() {
+            change(&mut owners, i, |v| {
+                v.forced_status = Some([Status::Pending, Status::Gap, Status::Proposed][i % 3])
             });
         }
         for _ in 0..2 {
             let parents = semantic_parents(&owners);
             let children: Vec<Vec<usize>> = (0..owners.len())
-                .map(|parent| {
+                .map(|p| {
                     (0..owners.len())
-                        .filter(|child| parents[*child].contains(&parent))
+                        .filter(|c| parents[*c].contains(&p))
                         .collect()
                 })
                 .collect();
-            let expected: Vec<_> = owners
+            let exp: Vec<_> = owners
                 .iter()
                 .enumerate()
-                .map(|(index, owner)| {
-                    let value = owner.accepted().unwrap();
-                    let descendants = closure(index, &children);
-                    let (bytes, cycles, fee) = totals(&owners, &descendants);
+                .map(|(i, o)| {
+                    let v = o.accepted().unwrap();
+                    let desc = closure(i, &children);
+                    let (b, c, f) = totals(&owners, &desc);
                     (
-                        value.status(&owner.transaction, &snapshot),
+                        v.status(&o.transaction, &snap),
                         FeeRate::calculate(
-                            value.fee,
-                            get_transaction_weight(value.size, value.scripts.cycles()),
+                            v.fee,
+                            get_transaction_weight(v.size, v.scripts.cycles()),
                         )
                         .max(FeeRate::calculate(
-                            Capacity::shannons(fee),
-                            get_transaction_weight(bytes, cycles),
+                            Capacity::shannons(f),
+                            get_transaction_weight(b, c),
                         )),
-                        descendants.len(),
-                        owner.arrival,
-                        owner.hash(),
+                        desc.len(),
+                        o.arrival,
+                        o.hash(),
                     )
                 })
                 .collect();
-            assert_eq!(
-                live_eviction_ranks(&owners, &snapshot)
-                    .unwrap()
-                    .into_iter()
-                    .map(|rank| {
-                        (
-                            rank.status,
-                            rank.fee,
-                            rank.descendants,
-                            rank.arrival,
-                            Byte32::from(&rank.hash),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                expected,
-                "mask={mask}"
-            );
+            let act: Vec<_> = live_eviction_ranks(&owners, &snap)
+                .unwrap()
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.status,
+                        r.fee,
+                        r.descendants,
+                        r.arrival,
+                        Byte32::from(&r.hash),
+                    )
+                })
+                .collect();
+            assert_eq!(act, exp, "mask={mask}");
             owners.reverse();
         }
     }
-}
 
-#[test]
-fn live_eviction_clamps_wide_fees_and_rejects_resource_overflow() {
-    let snapshot = crate::test_support::genesis_snapshot();
+    // Wide fee clamping & descendant resource overflow.
     let parents = [vec![], vec![0], vec![0]];
-    let owners = fixture(&parents, |index, _| {
-        (if index == 0 { 1 } else { u64::MAX - 1 }, 1, 0)
+    let owners = fixture(&parents, |i, _| {
+        (if i == 0 { 1 } else { u64::MAX - 1 }, 1, 0)
     });
-    let ranks = live_eviction_ranks(&owners, &snapshot).unwrap();
-    let bytes = owners
-        .iter()
-        .map(|owner| owner.accepted().unwrap().size)
-        .sum();
+    let ranks = live_eviction_ranks(&owners, &snap).unwrap();
+    let bytes: usize = owners.iter().map(|o| o.accepted().unwrap().size).sum();
     assert_eq!(
-        ranks[0].fee,
-        FeeRate::calculate(
-            Capacity::shannons(u64::MAX),
-            get_transaction_weight(bytes, 3)
+        (ranks[0].fee, ranks[0].descendants),
+        (
+            FeeRate::calculate(
+                Capacity::shannons(u64::MAX),
+                get_transaction_weight(bytes, 3)
+            ),
+            3
         )
     );
-    assert_eq!(ranks[0].descendants, 3);
-    for bytes in [true, false] {
+    for by_bytes in [true, false] {
         let mut owners = fixture(&parents, |_, _| (1, 1, 0));
-        for child in 1..3 {
-            change(&mut owners, child, |value| {
-                if bytes {
-                    value.size = usize::MAX / 2;
+        for c in 1..3 {
+            change(&mut owners, c, |v| {
+                if by_bytes {
+                    v.size = usize::MAX / 2
                 } else {
-                    value.scripts = VerifiedScripts::Fixture(u64::MAX / 2 + 1);
+                    v.scripts = VerifiedScripts::Fixture(u64::MAX / 2 + 1)
                 }
             });
         }
-        // Every ancestor package fits its integer type; only the root's
-        // descendant total overflows, so graph construction must succeed.
-        Selection::new(&owners, &snapshot, 3).unwrap();
-        // These synthetic totals cannot pass the live quota preflight.
-        // Exercise the aggregate itself without installing an invalid batch.
+        Selection::new(&owners, &snap, 3).unwrap();
         use crate::authority::membership::Aggregate;
-        let total = owners
-            .iter()
-            .try_fold(Aggregate::default(), |total, owner| {
-                total.checked_add(Aggregate::one(owner.accepted().unwrap()))
-            });
-        assert!(total.is_none());
+        assert!(
+            owners
+                .iter()
+                .try_fold(Aggregate::default(), |t, o| t
+                    .checked_add(Aggregate::one(o.accepted().unwrap())))
+                .is_none()
+        );
     }
 }
 
 #[test]
-fn compiled_graph_checks_limits_sources_cycles_and_arithmetic() {
-    let snapshot = crate::test_support::genesis_snapshot();
+fn compiled_graph_checks_limits_sources_cycles_precedence_and_evaluation_order() {
+    let snap = crate::test_support::genesis_snapshot();
     let chain: Vec<_> = (0..64)
-        .map(|index| if index == 0 { vec![] } else { vec![index - 1] })
+        .map(|i| if i == 0 { vec![] } else { vec![i - 1] })
         .collect();
     let owners = fixture(&chain, |_, _| (1, 1, 0));
-    assert_graph(&owners, &Selection::new(&owners, &snapshot, 64).unwrap());
+    assert_graph(&owners, &Selection::new(&owners, &snap, 64).unwrap());
     assert!(matches!(
-        Selection::new(&owners, &snapshot, 63),
+        Selection::new(&owners, &snap, 63),
         Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
     ));
-    assert!(
-        Selection::new(&[], &snapshot, 0)
-            .unwrap()
-            .candidates
-            .is_empty()
-    );
+    assert!(Selection::new(&[], &snap, 0).unwrap().candidates.is_empty());
     assert!(matches!(
-        Selection::new(&owners[..1], &snapshot, 0),
+        Selection::new(&owners[..1], &snap, 0),
         Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
     ));
     assert!(matches!(
-        Selection::new(&owners[1..], &snapshot, 64),
+        Selection::new(&owners[1..], &snap, 64),
         Err(Error::Fault("template graph"))
     ));
-    let mut duplicate = owners[..1].to_vec();
-    duplicate.push(Arc::clone(&owners[0]));
     assert!(matches!(
-        Selection::new(&duplicate, &snapshot, 64),
+        Selection::new(&[Arc::clone(&owners[0]), Arc::clone(&owners[0])], &snap, 64),
         Err(Error::Fault("template graph"))
     ));
     let mut cycle = owners[..2].to_vec();
     let child = cycle[1].hash_bytes();
-    change(&mut cycle, 0, |value| {
-        value.parents.insert(child);
+    change(&mut cycle, 0, |v| {
+        v.parents.insert(child);
     });
     assert!(matches!(
-        Selection::new(&cycle, &snapshot, 64),
+        Selection::new(&cycle, &snap, 64),
         Err(Error::Fault("template graph"))
     ));
     for field in 0..3 {
-        let mut overflow = owners[..2].to_vec();
-        change(&mut overflow, 0, |value| match field {
-            0 => value.size = usize::MAX,
-            1 => value.scripts = VerifiedScripts::Fixture(u64::MAX),
-            _ => value.fee = Capacity::shannons(u64::MAX),
+        let mut ov = owners[..2].to_vec();
+        change(&mut ov, 0, |v| match field {
+            0 => v.size = usize::MAX,
+            1 => v.scripts = VerifiedScripts::Fixture(u64::MAX),
+            _ => v.fee = Capacity::shannons(u64::MAX),
         });
         assert!(matches!(
-            Selection::new(&overflow, &snapshot, 64),
+            Selection::new(&ov, &snap, 64),
             Err(Error::Full(_))
         ));
     }
-}
 
-#[test]
-fn causal_evaluation_finishes_the_last_ready_branch_first() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    let owners = fixture(
+    // Causal evaluation finishes last ready branch first.
+    let topo_owners = fixture(
         &[vec![], vec![0], vec![0], vec![], vec![1, 2, 3]],
         |_, _| (1, 1, 0),
     );
-    let (_, _, topological) =
-        Graph::build_topology(&Candidate::capture(&owners, &snapshot)).unwrap();
-    // Root 3 precedes root 0; after 0 makes both children ready, child 2
-    // precedes child 1. This order also determines cyclic replay's fallback.
-    assert_eq!(topological, vec![3, 0, 2, 1, 4]);
-}
+    assert_eq!(
+        Graph::build_topology(&Candidate::capture(&topo_owners, &snap))
+            .unwrap()
+            .2,
+        vec![3, 0, 2, 1, 4]
+    );
 
-#[test]
-fn graph_structure_errors_precede_ancestor_limits_and_amounts_in_other_branches() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    let mut owners = fixture(&[vec![], vec![0], vec![], vec![2]], |index, _| {
-        (if index == 0 { u64::MAX } else { 1 }, 1, 0)
+    // Graph structure errors precede ancestor limits & amount overflows in other branches.
+    let mut struct_err = fixture(&[vec![], vec![0], vec![], vec![2]], |i, _| {
+        (if i == 0 { u64::MAX } else { 1 }, 1, 0)
     });
-    let child = owners[3].hash_bytes();
-    change(&mut owners, 2, |value| {
-        value.parents.insert(child);
+    let c3 = struct_err[3].hash_bytes();
+    change(&mut struct_err, 2, |v| {
+        v.parents.insert(c3);
     });
     for _ in 0..2 {
-        for limit in [0, 1, 4] {
+        for lim in [0, 1, 4] {
             assert!(matches!(
-                Selection::new(&owners, &snapshot, limit),
+                Selection::new(&struct_err, &snap, lim),
                 Err(Error::Fault("template graph"))
             ));
         }
-        owners.reverse();
+        struct_err.reverse();
     }
-}
 
-#[test]
-fn ancestor_count_precedes_arithmetic_only_when_the_next_member_exceeds_it() {
-    let snapshot = crate::test_support::genesis_snapshot();
+    // Ancestor count precedes arithmetic only when the next member exceeds it.
     for parents in [vec![vec![], vec![0]], vec![vec![], vec![], vec![0, 1]]] {
-        let owners = fixture(&parents, |index, _| {
-            (if index == 0 { u64::MAX } else { 1 }, 1, 0)
-        });
+        let ov = fixture(&parents, |i, _| (if i == 0 { u64::MAX } else { 1 }, 1, 0));
         assert!(matches!(
-            Selection::new(&owners, &snapshot, 1),
+            Selection::new(&ov, &snap, 1),
             Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
         ));
-        // The merge can still encounter amount overflow before discovering a
-        // later distinct ancestor beyond this bound. Preserve that evaluation
-        // precedence rather than counting the entire closure in a new pass.
-        assert!(matches!(
-            Selection::new(&owners, &snapshot, 2),
-            Err(Error::Full(_))
-        ));
+        assert!(matches!(Selection::new(&ov, &snap, 2), Err(Error::Full(_))));
     }
 }
 
 #[test]
-fn graph_cache_rebuilds_for_replacement_order_limit_and_membership() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    let mut owners = fixture(&[vec![], vec![0], vec![]], |index, _| {
-        ([1, 1, 1000][index], 1, 0)
-    });
+fn graph_cache_lifecycle_invalidation_proposal_views_and_duplicate_inputs() {
+    fn dag_arc<'a>(sel: &'a Selection<'_>) -> &'a Arc<Graph> {
+        match &sel.graph {
+            SelectionGraph::Dag(g) => g,
+            SelectionGraph::Independent => panic!("expected Dag graph"),
+        }
+    }
+    let snap = crate::test_support::genesis_snapshot();
+
+    // 1. Cache reuse, replacement invalidation, reorder, error eviction, empty clear.
+    let mut owners = fixture(&[vec![], vec![0], vec![]], |i, _| ([1, 1, 1000][i], 1, 0));
     let mut cache = Cache::default();
-    let limits = TemplatePackingLimits::new(usize::MAX, 2);
-    let first = cache.selection(&owners, &snapshot, 3).unwrap();
-    assert_eq!(
-        packed(&first, limits, 4000),
-        reference_pack(&owners, limits, 4000)
-    );
-    let first_graph = match &first.graph {
-        SelectionGraph::Dag(graph) => Arc::clone(graph),
-        SelectionGraph::Independent => panic!("expected Dag graph"),
-    };
-    let old_graph = Arc::downgrade(&first_graph);
-    let second = cache.selection(&owners, &snapshot, 3).unwrap();
-    let second_graph = match &second.graph {
-        SelectionGraph::Dag(graph) => graph,
-        SelectionGraph::Independent => panic!("expected Dag graph"),
-    };
-    assert!(Arc::ptr_eq(&first_graph, second_graph));
-    drop((second, first_graph));
-    let old_result = packed(&first, limits, 4000);
+    let lim = TemplatePackingLimits::new(usize::MAX, 2);
+    let first = cache.selection(&owners, &snap, 3).unwrap();
+    let first_g = Arc::clone(dag_arc(&first));
+    let old_g = Arc::downgrade(&first_g);
+    let second = cache.selection(&owners, &snap, 3).unwrap();
+    assert!(Arc::ptr_eq(&first_g, dag_arc(&second)));
+    drop((second, first_g));
+    let old_res = packed(&first, lim, 4000);
+    assert_eq!(old_res, reference_pack(&owners, lim, 4000));
     drop(first);
-    let old_hash = owners[1].hash();
-    change(&mut owners, 1, |value| {
-        value.fee = Capacity::shannons(100_000_000)
-    });
-    assert_eq!(owners[1].hash(), old_hash);
-    let replacement = cache.selection(&owners, &snapshot, 3).unwrap();
-    assert_eq!(
-        replacement
-            .for_block()
-            .unwrap()
-            .pack_transactions(limits)
-            .map(|entries| entries
-                .iter()
-                .map(|entry| entry.transaction().hash())
-                .collect::<Vec<_>>()),
-        Ok(reference_pack(&owners, limits, 4000))
+    change(&mut owners, 1, |v| v.fee = Capacity::shannons(100_000_000));
+    let repl = cache.selection(&owners, &snap, 3).unwrap();
+    assert!(
+        old_g.upgrade().is_none()
+            && packed(&repl, lim, 4000) == reference_pack(&owners, lim, 4000)
+            && packed(&repl, lim, 4000) != old_res
     );
-    assert!(old_graph.upgrade().is_none());
-    assert_ne!(packed(&replacement, limits, 4000), old_result);
-    drop(replacement);
+    drop(repl);
     owners.reverse();
-    let reordered = cache.selection(&owners, &snapshot, 3).unwrap();
+    let reord = cache.selection(&owners, &snap, 3).unwrap();
     assert_eq!(
-        packed(&reordered, limits, 4000),
-        reference_pack(&owners, limits, 4000)
+        packed(&reord, lim, 4000),
+        reference_pack(&owners, lim, 4000)
     );
-    let graph = match &reordered.graph {
-        SelectionGraph::Dag(graph) => Arc::downgrade(graph),
-        SelectionGraph::Independent => panic!("expected Dag graph"),
-    };
-    drop(reordered);
+    let g_weak = Arc::downgrade(dag_arc(&reord));
+    drop(reord);
     assert!(matches!(
-        cache.selection(&owners, &snapshot, 1),
+        cache.selection(&owners, &snap, 1),
         Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
     ));
-    assert!(graph.upgrade().is_none());
-    assert!(cache.graph.is_none());
-    cache.selection(&owners, &snapshot, 3).unwrap();
-    let graph = Arc::downgrade(&cache.graph.as_ref().unwrap().graph);
-    cache.selection(&[], &snapshot, 3).unwrap();
-    assert!(graph.upgrade().is_none());
-}
+    assert!(g_weak.upgrade().is_none() && cache.graph.is_none());
+    cache.selection(&owners, &snap, 3).unwrap();
+    let g_weak = Arc::downgrade(&cache.graph.as_ref().unwrap().graph);
+    cache.selection(&[], &snap, 3).unwrap();
+    assert!(g_weak.upgrade().is_none());
 
-#[test]
-fn one_time_selection_borrows_owners_without_retaining_source_allocations() {
-    let snapshot = crate::test_support::genesis_snapshot();
+    // 2. One-time selection & graph cache retain no retired owner/payload/transaction.
     let owners = fixture(&[vec![], vec![0]], |_, _| (1, 1, 0));
-    let selection = Selection::new(&owners, &snapshot, 2).unwrap();
-    for owner in &owners {
-        assert_eq!(Arc::strong_count(owner), 1);
-        assert_eq!(Arc::weak_count(owner), 0);
-    }
-    let graph = match &selection.graph {
-        SelectionGraph::Dag(graph) => Arc::clone(graph),
-        SelectionGraph::Independent => panic!("expected Dag graph"),
-    };
-    let retired = Arc::downgrade(&owners[0]);
-    drop(selection);
-    drop(owners);
-    assert!(retired.upgrade().is_none());
-    assert_eq!(graph.parents.len(), 2);
-}
-
-#[test]
-fn graph_cache_keeps_no_retired_owner_or_resolved_payload_alive() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    let owners = fixture(&[vec![], vec![0]], |_, _| (1, 1, 0));
-    let old_owner = Arc::downgrade(&owners[0]);
-    let old_payload = Arc::downgrade(&owners[0].accepted().unwrap().resolution);
-    let old_transaction = Arc::downgrade(&owners[0].transaction);
+    let sel = Selection::new(&owners, &snap, 2).unwrap();
+    assert!(
+        owners
+            .iter()
+            .all(|o| Arc::strong_count(o) == 1 && Arc::weak_count(o) == 0)
+    );
+    let graph = Arc::clone(dag_arc(&sel));
+    let (old_o, old_p, old_t) = (
+        Arc::downgrade(&owners[0]),
+        Arc::downgrade(&owners[0].accepted().unwrap().resolution),
+        Arc::downgrade(&owners[0].transaction),
+    );
+    drop(sel);
     let mut cache = Cache::default();
-    cache.selection(&owners, &snapshot, 2).unwrap();
-    let old_graph = Arc::downgrade(&cache.graph.as_ref().unwrap().graph);
+    cache.selection(&owners, &snap, 2).unwrap();
+    let cached_g = Arc::downgrade(&cache.graph.as_ref().unwrap().graph);
     drop(owners);
-    assert!(old_owner.upgrade().is_none());
-    assert!(old_payload.upgrade().is_none());
-    assert!(old_transaction.upgrade().is_none());
-    assert!(old_graph.upgrade().is_some());
-    drop(cache);
-    assert!(old_graph.upgrade().is_none());
-}
+    assert!(
+        old_o.upgrade().is_none()
+            && old_p.upgrade().is_none()
+            && old_t.upgrade().is_none()
+            && cached_g.upgrade().is_some()
+            && graph.parents.len() == 2
+    );
+    drop((cache, graph));
+    assert!(cached_g.upgrade().is_none());
 
-#[test]
-fn cached_graph_uses_the_current_proposal_view_with_unchanged_owners() {
-    let base = crate::test_support::genesis_snapshot();
-    let store = MockStore::default();
+    // 3. Cached graph reuses graph across proposal views with unchanged owners.
     let mut owners = fixture(&[vec![], vec![0]], |_, _| (1, 1, 0));
-    for index in 0..owners.len() {
-        change(&mut owners, index, |value| value.forced_status = None);
+    for i in 0..owners.len() {
+        change(&mut owners, i, |v| v.forced_status = None);
     }
-    let mut cache = Cache::default();
-    let mut graph = None;
+    let (mut cache, mut prev_g) = (Cache::default(), None);
     for status in [
         Status::Pending,
         Status::Gap,
         Status::Proposed,
         Status::Pending,
     ] {
-        let ids = || owners.iter().map(|owner| owner.proposal());
-        let proposals = match status {
+        let ids = || owners.iter().map(|o| o.proposal());
+        let pv = match status {
             Status::Pending => ProposalView::default(),
             Status::Gap => ProposalView::new(ids(), []),
             Status::Proposed => ProposalView::new([], ids()),
         };
-        let snapshot = Snapshot::new(
-            base.tip_header().clone(),
-            base.total_difficulty().clone(),
-            base.epoch_ext().clone(),
-            store.store().get_snapshot(),
-            proposals,
-            base.cloned_consensus(),
-        );
-        let selection = cache.selection(&owners, &snapshot, 2).unwrap();
-        let current_graph = match &selection.graph {
-            SelectionGraph::Dag(graph) => graph,
-            SelectionGraph::Independent => panic!("expected Dag graph"),
-        };
-        match &graph {
-            None => graph = Some(Arc::clone(current_graph)),
-            Some(graph) => assert!(Arc::ptr_eq(graph, current_graph)),
+        let s = snapshot_with(&snap, snap.tip_header().clone(), pv);
+        let sel = cache.selection(&owners, &s, 2).unwrap();
+        let cur = dag_arc(&sel);
+        match &prev_g {
+            None => prev_g = Some(Arc::clone(cur)),
+            Some(g) => assert!(Arc::ptr_eq(g, cur)),
         }
-        assert!(
-            selection
-                .candidates
-                .iter()
-                .all(|candidate| candidate.status == status)
-        );
+        assert!(sel.candidates.iter().all(|c| c.status == status));
         assert_eq!(
-            selection.for_block().unwrap().proposal_short_ids(2).len(),
+            sel.for_block().unwrap().proposal_short_ids(2).len(),
             if status == Status::Pending { 2 } else { 0 }
         );
         assert_eq!(
-            packed(&selection, TemplatePackingLimits::new(usize::MAX, 2), 4000).len(),
+            packed(&sel, TemplatePackingLimits::new(usize::MAX, 2), 4000).len(),
             if status == Status::Proposed { 2 } else { 0 }
         );
     }
-}
 
-#[test]
-fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
-    let snapshot = crate::test_support::genesis_snapshot();
+    // 4. Duplicate selected inputs rejected even without reordering.
     let mut owners = fixture(&[vec![], vec![]], |_, _| (1, 1, 0));
-    let input = CellInput::new(OutPoint::new(Byte32::new([0xff; 32]), 0), 0);
-    for owner in &mut owners {
-        let transaction = Arc::new(
-            owner
-                .transaction
+    let dup = CellInput::new(OutPoint::new(Byte32::new([0xff; 32]), 0), 0);
+    for o in &mut owners {
+        let t = Arc::new(
+            o.transaction
                 .as_ref()
                 .clone()
                 .as_advanced_builder()
-                .input(input.clone())
+                .input(dup.clone())
                 .build(),
         );
-        let mut value = owner.accepted().unwrap().clone();
-        value.size = transaction.data().serialized_size_in_block();
-        value.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
-            &ResolvedTransaction::dummy_resolve(transaction.as_ref().clone()),
+        let mut v = o.accepted().unwrap().clone();
+        v.size = t.data().serialized_size_in_block();
+        v.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
+            &ResolvedTransaction::dummy_resolve(t.as_ref().clone()),
         );
-        *owner = Entry::try_new(
-            transaction,
-            owner.arrival,
-            owner.source,
-            Phase::Accepted(value),
-        )
-        .unwrap();
+        *o = Entry::try_new(t, o.arrival, o.source, Phase::Accepted(v)).unwrap();
     }
     for status in [Status::Pending, Status::Gap, Status::Proposed] {
-        for index in 0..owners.len() {
-            change(&mut owners, index, |value| {
-                value.forced_status = Some(status)
-            });
+        for i in 0..owners.len() {
+            change(&mut owners, i, |v| v.forced_status = Some(status));
         }
-        let selection = Selection::new(&owners, &snapshot, 2).unwrap();
+        let sel = Selection::new(&owners, &snap, 2).unwrap();
         assert!(matches!(
             super::replay_transactions(
                 &owners,
@@ -1101,9 +880,8 @@ fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
         ));
         if status == Status::Proposed {
             assert_eq!(
-                selection.for_block().and_then(
-                    |block| block.pack_transactions(TemplatePackingLimits::new(usize::MAX, 2))
-                ),
+                sel.for_block()
+                    .and_then(|b| b.pack_transactions(TemplatePackingLimits::new(usize::MAX, 2))),
                 Err(PackingError::Projection)
             );
         }
@@ -1111,143 +889,35 @@ fn duplicate_selected_inputs_are_rejected_even_when_no_reordering_is_needed() {
 }
 
 #[test]
-fn cached_packed_reuses_exact_prefix_across_limit_changes() {
-    use crate::authority::store::{Captured, DependencyFacts};
-
-    let snapshot = crate::test_support::genesis_snapshot();
-    let owners = fixture(&[vec![], vec![], vec![]], |index, _| {
-        ([3_000, 2_000, 1_000][index], 100, index as u64)
-    });
-    let sizes: Vec<usize> = owners
-        .iter()
-        .map(|owner| owner.accepted().unwrap().size)
-        .collect();
-    let captured = Captured {
-        view: 7,
-        snapshot: Arc::clone(&snapshot),
-        accepted_count: owners.len(),
-        proposed_count: owners.len(),
-        owners,
-        accepted_revision: 1,
-        accepted_detach_revision: 1,
-        proposed_revision: 3,
-        dependencies: DependencyFacts {
-            no_pool_parents: true,
-            no_spent_deps: true,
-        },
-    };
-    let mut cache = Cache::default();
-    let selection = cache.selection_captured(&captured, 100).unwrap();
-    assert!(
-        cache.graph.is_none(),
-        "independent capture skips CachedGraph"
-    );
-
-    // Pack only the top two transactions (third does not fit).
-    let two_limit = TemplatePackingLimits::new(sizes[0] + sizes[1] + 50, 1_000);
-    let (packed_two, _, _) = cache
-        .pack_transactions(&selection, &captured, 100, two_limit)
-        .unwrap();
-    assert_eq!(packed_two.len(), 2);
-
-    // Partial pack (`ExactLimitsOnly`): identical limits hit, any changed
-    // limits miss (preserving exact equivalence with entry filtering and
-    // consecutive-failure bounds).
-    assert!(cache.cached_packed(7, 3, 100, two_limit).is_some());
-    let shrunk = TemplatePackingLimits::new(sizes[0] + sizes[1] + 40, 1_000);
-    assert!(cache.cached_packed(7, 3, 100, shrunk).is_none());
-
-    // Shrinking below used_bytes -> cache MISS.
-    let too_small = TemplatePackingLimits::new(sizes[0] + sizes[1] - 1, 1_000);
-    assert!(cache.cached_packed(7, 3, 100, too_small).is_none());
-
-    // Expanding while an eligible Proposed tx remained unpacked -> cache MISS.
-    let expanded = TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2], 1_000);
-    assert!(cache.cached_packed(7, 3, 100, expanded).is_none());
-
-    // After packing ALL eligible Proposed txs (`AllEligiblePacked`), any limit
-    // that still fits `(used_bytes, used_cycles)` hits the cache.
-    let (packed_all, _, _) = cache
-        .pack_transactions(&selection, &captured, 100, expanded)
-        .unwrap();
-    assert_eq!(packed_all.len(), 3);
-    assert!(
-        cache
-            .cached_packed(
-                7,
-                3,
-                100,
-                TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2] + 10_000, 10_000)
-            )
-            .is_some()
-    );
-    assert!(
-        cache
-            .cached_packed(
-                7,
-                3,
-                100,
-                TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2], 300)
-            )
-            .is_some()
-    );
-    assert!(cache.cached_packed(7, 3, 100, expanded).is_some());
-    assert!(cache.cached_packed(7, 3, 100, two_limit).is_none());
-    assert!(
-        cache
-            .cached_packed(
-                7,
-                3,
-                100,
-                TemplatePackingLimits::new(sizes[0] + sizes[1] + sizes[2], 299)
-            )
-            .is_none()
-    );
-}
-
-#[test]
 fn cursor_ancestor_totals_preserve_original_dfs_error_priority() {
-    // Deterministic 5-node topology fixing both parent adjacency order and
-    // topological evaluation order `[2, 1, 3, 0, 4]`:
-    //   parents[3] = [1], parents[4] = [0, 1, 2, 3]
-    //   cycles = [1, u64::MAX - 1, 1, 1, 1], limit = 4
-    // When evaluating node 4, `cached = Some(0)` seeds `(entries=2, cycles=2)`.
-    // Exact reverse-DFS (`next_back` cursor) visits 3 -> grandparent 1 first
-    // and overflows cycles at entries=3 (`Error::Full`), whereas push-time
-    // batch marking visits 3 -> 2 -> 1 and hits `limit = 4` first
-    // (`Reject::ExceededMaximumAncestorsCount`).
+    // Deterministic 5-node topology fixing parent adjacency order & topological
+    // order `[2, 1, 3, 0, 4]` where reverse-DFS overflows cycles at entries=3
+    // before hitting limit=4, distinguishing it from push-time batch marking.
     let parents = vec![vec![], vec![], vec![], vec![1], vec![0, 1, 2, 3]];
     let parent_links = Links::from_lists(parents.clone()).unwrap();
     let topological = [2, 1, 3, 0, 4];
-
-    let overflow_cycles = [1, u64::MAX - 1, 1, 1, 1];
-    let overflow_owners = fixture(&parents, |index, _| {
-        (100, overflow_cycles[index], index as u64)
-    });
-    let overflow_candidates = Candidate::capture_with(&overflow_owners, |_| Status::Proposed);
-
-    // At limit=4, reverse-DFS reaches grandparent 1 (entries=3 < 4) before
-    // parent 2, so arithmetic overflow takes precedence over the count limit.
+    let ov_cycles = [1, u64::MAX - 1, 1, 1, 1];
+    let ov_owners = fixture(&parents, |i, _| (100, ov_cycles[i], i as u64));
+    let ov_cands = Candidate::capture_with(&ov_owners, |_| Status::Proposed);
     assert!(matches!(
-        graph::ancestor_totals(&overflow_candidates, &parent_links, &topological, 4),
+        graph::ancestor_totals(&ov_cands, &parent_links, &topological, 4),
         Err(Error::Full(_))
     ));
-    // At limit=3, adding grandparent 1 hits `total.entries == 3 >= limit`
-    // before cycle addition, so count limit still precedes arithmetic.
     assert!(matches!(
-        graph::ancestor_totals(&overflow_candidates, &parent_links, &topological, 3),
+        graph::ancestor_totals(&ov_cands, &parent_links, &topological, 3),
         Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
     ));
 
-    // Normal cycles verify exact totals and count bound on the same topology.
-    let normal_owners = fixture(&parents, |index, _| (100, 10, index as u64));
-    let normal_candidates = Candidate::capture_with(&normal_owners, |_| Status::Proposed);
+    let ok_owners = fixture(&parents, |i, _| (100, 10, i as u64));
+    let ok_cands = Candidate::capture_with(&ok_owners, |_| Status::Proposed);
     assert!(matches!(
-        graph::ancestor_totals(&normal_candidates, &parent_links, &topological, 4),
+        graph::ancestor_totals(&ok_cands, &parent_links, &topological, 4),
         Err(Error::Rejected(Reject::ExceededMaximumAncestorsCount))
     ));
-    let totals = graph::ancestor_totals(&normal_candidates, &parent_links, &topological, 5)
-        .expect("limit=5 admits all 5 ancestors");
-    let counts: Vec<_> = totals.iter().map(|t| t.entries).collect();
+    let counts: Vec<_> = graph::ancestor_totals(&ok_cands, &parent_links, &topological, 5)
+        .unwrap()
+        .iter()
+        .map(|t| t.entries)
+        .collect();
     assert_eq!(counts, vec![1, 1, 1, 2, 5]);
 }

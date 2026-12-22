@@ -78,63 +78,28 @@ fn priority(owner: &Entry, sum: Aggregate) -> Result<Priority, Error> {
     })
 }
 
-const INVALID_GENERATION: u64 = u64::MAX;
 const CHUNK_TARGET: usize = 128;
 const CHUNK_SPLIT: usize = CHUNK_TARGET * 2;
 /// Maximum chunk count eligible for the non-blocking inline `ranked_detail`
 /// fast path so summing trailing chunk lengths stays bounded on async workers.
 const MAX_INLINE_CHUNKS: usize = 256;
 
+#[derive(Default)]
 pub(super) struct RankedPriorities {
-    generation: u64,
     longest: usize,
     chunks: Vec<Vec<Priority>>,
     by_hash: FastHashMap<[u8; 32], Aggregate>,
 }
 
 impl RankedPriorities {
-    pub(super) fn empty(generation: u64) -> Self {
-        Self {
-            generation,
-            longest: 0,
-            chunks: Vec::new(),
-            by_hash: FastHashMap::default(),
-        }
+    pub(super) fn covers(&self, limit: usize) -> bool {
+        self.longest <= limit
     }
 
-    pub(super) fn invalid() -> Self {
-        Self::empty(INVALID_GENERATION)
-    }
-
-    /// Detach any non-empty rank index into `retired` for off-lock drop and
-    /// mark this slot invalid. Once invalid, repeated calls are no-ops so an
-    /// already-retired index is never overwritten within one commit.
-    pub(super) fn invalidate_into(&mut self, retired: &mut Option<Self>) {
-        if self.generation != INVALID_GENERATION
-            || !self.by_hash.is_empty()
-            || !self.chunks.is_empty()
-        {
-            let old = std::mem::replace(self, Self::invalid());
-            if retired.is_none() {
-                *retired = Some(old);
-            }
-        }
-    }
-
-    pub(super) fn is_current(&self, generation: u64, limit: usize) -> bool {
-        generation != INVALID_GENERATION && self.generation == generation && self.longest <= limit
-    }
-
-    pub(super) fn ancestors(
-        &self,
-        generation: u64,
-        limit: usize,
-        hash: &[u8; 32],
-    ) -> Option<Aggregate> {
-        if !self.is_current(generation, limit) {
-            return None;
-        }
-        self.by_hash.get(hash).copied()
+    pub(super) fn ancestors(&self, limit: usize, hash: &[u8; 32]) -> Option<Aggregate> {
+        self.covers(limit)
+            .then(|| self.by_hash.get(hash).copied())
+            .flatten()
     }
 
     /// A rank query sums chunk lengths after its binary search. Bound that
@@ -143,23 +108,19 @@ impl RankedPriorities {
         self.chunks.len() <= MAX_INLINE_CHUNKS
     }
 
+    /// Apply one accepted owner transition incrementally. Returns `false` when
+    /// the projection cannot remain exact and must be retired by the caller.
     pub(super) fn update(
         &mut self,
-        generation: u64,
         before: Option<(&Entry, Status)>,
         after: Option<(&Entry, Status)>,
         ancestors: Option<Aggregate>,
-        retired: &mut Option<Self>,
-    ) {
-        if !self.is_current(generation, usize::MAX) {
-            self.invalidate_into(retired);
-            return;
-        }
+    ) -> bool {
         if let Some((owner, status)) = before
             && status != Status::Proposed
-            && !self.remove(owner, retired)
+            && !self.remove(owner)
         {
-            return;
+            return false;
         }
         if let Some((owner, status)) = after
             && let Some(value) = owner.accepted()
@@ -167,38 +128,34 @@ impl RankedPriorities {
             let Some(sum) =
                 ancestors.or_else(|| value.parents.is_empty().then(|| Aggregate::one(value)))
             else {
-                self.invalidate_into(retired);
-                return;
+                return false;
             };
             self.longest = self.longest.max(sum.count);
             if status != Status::Proposed {
                 let Ok(key) = priority(owner, sum) else {
-                    self.invalidate_into(retired);
-                    return;
+                    return false;
                 };
-                self.insert(key, sum, retired);
+                return self.insert(key, sum);
             }
         }
+        true
     }
 
-    fn insert(&mut self, priority: Priority, sum: Aggregate, retired: &mut Option<Self>) {
+    fn insert(&mut self, priority: Priority, sum: Aggregate) -> bool {
         let hash = priority.hash;
         if self.by_hash.insert(hash, sum).is_some() {
-            // Unexpected duplicate priority key invalidates the projection.
-            self.invalidate_into(retired);
-            return;
+            return false;
         }
         if self.chunks.is_empty() {
             self.chunks.push(vec![priority]);
-            return;
+            return true;
         }
         let chunk_idx = self
             .chunks
             .partition_point(|chunk| chunk.last().is_some_and(|last| last < &priority))
             .min(self.chunks.len().saturating_sub(1));
         let Some(chunk) = self.chunks.get_mut(chunk_idx) else {
-            self.invalidate_into(retired);
-            return;
+            return false;
         };
         let pos = chunk.partition_point(|entry| entry < &priority);
         chunk.insert(pos, priority);
@@ -206,29 +163,26 @@ impl RankedPriorities {
             let upper = chunk.split_off(CHUNK_TARGET);
             self.chunks.insert(chunk_idx.saturating_add(1), upper);
         }
+        true
     }
 
     /// Retire one pending entry in O(log chunks + chunk_len) without a full
-    /// scan. A missing member invalidates the projection into `retired`.
-    pub(super) fn remove(&mut self, owner: &Entry, retired: &mut Option<Self>) -> bool {
+    /// scan. Returns `false` if the member was missing or inconsistent.
+    pub(super) fn remove(&mut self, owner: &Entry) -> bool {
         let hash = owner.hash_bytes();
         let Some(sum) = self.by_hash.remove(&hash) else {
-            self.invalidate_into(retired);
             return false;
         };
         let Ok(key) = priority(owner, sum) else {
-            self.invalidate_into(retired);
             return false;
         };
         let chunk_idx = self
             .chunks
             .partition_point(|chunk| chunk.last().is_some_and(|last| last < &key));
         let Some(chunk) = self.chunks.get_mut(chunk_idx) else {
-            self.invalidate_into(retired);
             return false;
         };
         let Ok(pos) = chunk.binary_search(&key) else {
-            self.invalidate_into(retired);
             return false;
         };
         chunk.remove(pos);
@@ -273,7 +227,6 @@ impl RankedPriorities {
     pub(super) fn rebuild(
         owners: &[std::sync::Arc<Entry>],
         snapshot: &Snapshot,
-        generation: u64,
         limit: usize,
         pending_count: usize,
         target: &[u8; 32],
@@ -309,7 +262,6 @@ impl RankedPriorities {
             .collect();
         Ok((
             Self {
-                generation,
                 longest,
                 chunks,
                 by_hash,

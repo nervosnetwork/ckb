@@ -115,11 +115,6 @@ pub struct TxPoolServiceBuilder {
 }
 
 impl TxPoolServiceBuilder {
-    #[cfg(test)]
-    pub(crate) fn pool_for_test(&self) -> Arc<Pool> {
-        Arc::clone(&self.pool)
-    }
-
     /// Construct the bounded controller and sole committed relay receiver.
     pub fn new(
         config: TxPoolConfig,
@@ -254,15 +249,10 @@ impl TxPoolServiceBuilder {
         drop(self.start_inner(network));
     }
 
-    #[cfg(any(test, feature = "internal"))]
-    pub(crate) fn start_with_handle<N: TxPoolNetwork>(
+    pub(in crate::service) fn start_inner<N: TxPoolNetwork>(
         self,
         network: N,
     ) -> tokio::task::JoinHandle<()> {
-        self.start_inner(network)
-    }
-
-    fn start_inner<N: TxPoolNetwork>(self, network: N) -> tokio::task::JoinHandle<()> {
         crate::verification::calibration::initialize();
         let handle = self.handle.clone();
         let network: TxPoolNetworkHandle = Arc::new(network);

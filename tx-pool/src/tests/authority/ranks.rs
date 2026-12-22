@@ -5,21 +5,15 @@ use ckb_types::packed::Byte32;
 #[test]
 fn chunked_ranks_match_sorted_reference_across_splits_and_removals() {
     let store = store();
-    let mut ranks = RankedPriorities::empty(0);
+    let mut ranks = RankedPriorities::default();
     let mut reference = Vec::new();
     let mut owners = Vec::new();
     for i in 0..1_000u32 {
         let fee = u64::from((i * 37) % 113);
         let mut hash = [0u8; 32];
         hash[..4].copy_from_slice(&i.to_be_bytes());
-        let id = accept(
-            &store,
-            tx(i).fake_hash(Byte32::new(hash)),
-            fee,
-            1,
-            Status::Pending,
-        );
-        let owner = store.point(&id).1.unwrap();
+        let id = store.accept_fee(tx(i).fake_hash(Byte32::new(hash)), fee, Status::Pending);
+        let owner = store.must_owner(&id);
         let value = owner.accepted().unwrap();
         let weight = get_transaction_weight(value.size, 1);
         let score = AncestorsScoreSortKey {
@@ -28,9 +22,7 @@ fn chunked_ranks_match_sorted_reference_across_splits_and_removals() {
             ancestors_fee: Capacity::shannons(fee),
             ancestors_weight: weight,
         };
-        let mut retired = None;
-        ranks.update(0, None, Some((&owner, Status::Pending)), None, &mut retired);
-        assert!(retired.is_none());
+        assert!(ranks.update(None, Some((&owner, Status::Pending)), None));
         reference.push(TransactionPriority {
             hash,
             arrival: owner.arrival,
@@ -46,13 +38,11 @@ fn chunked_ranks_match_sorted_reference_across_splits_and_removals() {
         );
     }
     for owner in owners.iter().step_by(2) {
-        let mut retired = None;
-        assert!(ranks.remove(owner, &mut retired));
-        assert!(retired.is_none());
-        assert!(ranks.ancestors(0, 1, &owner.hash_bytes()).is_none());
+        assert!(ranks.remove(owner));
+        assert!(ranks.ancestors(1, &owner.hash_bytes()).is_none());
         reference.retain(|p| p.hash != owner.hash_bytes());
     }
-    assert!(ranks.is_current(0, usize::MAX));
+    assert!(ranks.covers(usize::MAX));
     for (idx, p) in reference.iter().enumerate() {
         assert_eq!(
             ranks.rank(p.hash, p.arrival, &p.score),
@@ -75,22 +65,14 @@ fn invalidation_retires_ranks_off_lock_and_rejects_stale_install() {
 
     // Direct invalidation transfers the populated index into `retired` without
     // clobbering it on subsequent empty invalidations.
-    let (view, accepted_revision, stale_gen, owners, snapshot) = {
+    let (view, accepted_revision, owners, snapshot) = {
         let mut state = store.state_write();
-        assert!(
-            state
-                .unproposed_ranks
-                .is_current(state.rank_generation, limit)
-        );
+        assert!(state.unproposed_ranks(limit).is_some());
         let mut retired = None;
-        state.unproposed_ranks.invalidate_into(&mut retired);
+        state.invalidate_ranks(&mut retired);
         assert!(retired.is_some());
-        assert!(
-            !state
-                .unproposed_ranks
-                .is_current(state.rank_generation, limit)
-        );
-        state.unproposed_ranks.invalidate_into(&mut retired);
+        assert!(state.unproposed_ranks(limit).is_none());
+        state.invalidate_ranks(&mut retired);
         assert!(
             retired.is_some(),
             "re-invalidating an already-empty index must not clobber the retired slot"
@@ -98,31 +80,19 @@ fn invalidation_retires_ranks_off_lock_and_rejects_stale_install() {
         (
             state.view,
             state.accepted_revision,
-            state.rank_generation,
             state.collect_owners(true),
             Arc::clone(&state.snapshot),
         )
     };
 
-    let (stale_ranks, _) = RankedPriorities::rebuild(
-        &owners,
-        &snapshot,
-        stale_gen,
-        limit,
-        owners.len(),
-        &hash_key(&a),
-    )
-    .unwrap();
-    // Mutating the pool advances `accepted_revision` / `rank_generation`.
+    let (stale_ranks, _) =
+        RankedPriorities::rebuild(&owners, &snapshot, limit, owners.len(), &hash_key(&a)).unwrap();
+    // Mutating the pool advances `accepted_revision`.
     let _ = accept(&store, output_tx(8_102), 3_000, 10, Status::Pending);
-    // Installing the stale generation must drop it off-lock without reviving it.
-    store.install_unproposed_ranks(view, accepted_revision, stale_gen, stale_ranks);
+    // Installing the stale revision must drop it off-lock without reviving it.
+    store.install_unproposed_ranks(view, accepted_revision, stale_ranks);
     let state = store.state_read();
-    assert!(
-        !state
-            .unproposed_ranks
-            .is_current(state.rank_generation, limit)
-    );
+    assert!(state.unproposed_ranks(limit).is_none());
     drop(state);
 
     let fresh = store.ranked_detail(&b, limit).unwrap();

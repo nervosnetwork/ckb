@@ -137,27 +137,6 @@ impl OwnerQueue {
 )]
 pub(super) struct RetiredQueues(Lane, Lane);
 
-#[cfg(test)]
-impl RetiredQueues {
-    fn count(lane: &Lane) -> usize {
-        lane.owners
-            .values()
-            .map(|owner| owner.small.len().saturating_add(owner.large.len()))
-            .sum()
-    }
-
-    pub(super) fn queued_len(&self) -> usize {
-        Self::count(&self.0).saturating_add(Self::count(&self.1))
-    }
-
-    pub(super) fn lane_len(&self, stage: WorkStage) -> usize {
-        match stage {
-            WorkStage::Resolve => Self::count(&self.0),
-            WorkStage::Verify => Self::count(&self.1),
-        }
-    }
-}
-
 struct Placement {
     stage: WorkStage,
     size: SizeClass,
@@ -434,26 +413,6 @@ impl Queues {
             }
         }
         Ok(None)
-    }
-}
-
-#[cfg(test)]
-impl Queues {
-    /// Preserve stale Weak entries in the observation so tests can detect them.
-    pub(super) fn queued_owners(&self) -> [Vec<Weak<Entry>>; 2] {
-        [&self.resolve, &self.verify].map(|lane| {
-            let lane = lane.lock();
-            assert!(
-                lane.owners
-                    .values()
-                    .all(|owner| !owner.small.is_empty() || !owner.large.is_empty())
-            );
-            lane.owners
-                .values()
-                .flat_map(|owner| owner.small.values().chain(owner.large.values()))
-                .cloned()
-                .collect()
-        })
     }
 }
 

@@ -2,6 +2,17 @@ use super::*;
 use crate::test_support::{build_tx, build_tx_with_dep};
 use ckb_types::{bytes::Bytes, packed::Byte32};
 
+fn sort_transactions(transactions: &mut [TransactionView]) -> Result<(), DependencySortError> {
+    sort_by_dependencies(transactions, |transaction| transaction)
+}
+
+fn sort_by_dependencies<T>(
+    items: &mut [T],
+    transaction: impl Fn(&T) -> &TransactionView,
+) -> Result<(), DependencySortError> {
+    sort_by_dependencies_with_cell_data(items, transaction, |_| None)
+}
+
 #[test]
 fn persistence_fallback_orders_input_and_cell_dep_parents_before_children() {
     let root = Byte32::new([1; 32]);

@@ -177,11 +177,11 @@ fn commit_recovery_candidates(
     }
     let mut edits = Vec::with_capacity(tx.state.owners.len().saturating_add(retained.len()));
     for (hash, entry) in &tx.state.owners {
-        edits.push(OwnerEdit::new(
-            *hash,
-            Some(Arc::clone(entry)),
-            retained.remove(hash),
-        ));
+        if let Some(edit) =
+            OwnerEdit::from_pair(*hash, Some(Arc::clone(entry)), retained.remove(hash))?
+        {
+            edits.push(edit);
+        }
     }
     edits.extend(retained.into_iter().map(|(h, e)| OwnerEdit::insert(h, e)));
     let mut effects = vec![Effect::reset()];
@@ -220,31 +220,22 @@ pub(in crate::authority) fn commit_recover_bounded(
     // detached transactions which survived compaction participate in recovery.
     let mut replaced = attached;
     replaced.extend(compacted_detached.iter().map(|tx| hash_key(tx.hash_ref())));
-    let mut priority = None;
-    loop {
-        let (version, mut candidates) = {
-            let state = store.open_state_read()?;
-            if let Err(err) = check_view_counter(state.view) {
-                drop(state);
-                return fault_on_err(store, Err(err));
-            }
-            let version = (state.view, state.mutation_epoch());
-            let candidates =
-                collect_recovery_candidates(&state, snapshot, &replaced, &compacted_detached);
-            (version, candidates)
-        };
-        order_recovery_candidates(&mut candidates, snapshot)?;
-
-        let result = store.commit_reorg_releasing(&mut priority, |tx| {
+    let (_, batch) = store.commit_reorg_retry(
+        || {
+            let (version, mut candidates) = {
+                let state = store.open_state_read()?;
+                check_view_counter(state.view)?;
+                let version = (state.view, state.mutation_epoch());
+                let candidates =
+                    collect_recovery_candidates(&state, snapshot, &replaced, &compacted_detached);
+                (version, candidates)
+            };
+            order_recovery_candidates(&mut candidates, snapshot)?;
+            Ok((version, candidates))
+        },
+        |tx, (version, candidates)| {
             commit_recovery_candidates(store, tx, version, candidates, snapshot, &attached_views)
-        });
-        match result {
-            Err(Error::Stale) => {
-                if priority.is_none() {
-                    priority = Some(store.enter_reorg_priority());
-                }
-            }
-            result => return result.map(|(_, batch)| batch),
-        }
-    }
+        },
+    )?;
+    Ok(batch)
 }

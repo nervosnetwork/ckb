@@ -81,22 +81,6 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-struct ParallelPanicInjectionGuard(Option<usize>);
-
-#[cfg(test)]
-impl Drop for ParallelPanicInjectionGuard {
-    fn drop(&mut self) {
-        INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(|slot| slot.set(self.0));
-    }
-}
-
-#[cfg(test)]
-fn inject_parallel_worker_panic(chunk: usize) -> ParallelPanicInjectionGuard {
-    let previous = INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(|slot| slot.replace(Some(chunk)));
-    ParallelPanicInjectionGuard(previous)
-}
-
 fn parallel_filter_map<T: Send, R: Send>(
     items: Vec<T>,
     threshold: usize,
@@ -239,7 +223,7 @@ impl ChainFacts {
     ) -> Result<Self, Error> {
         let tx_count: usize = attached_blocks
             .iter()
-            .map(|block| block.transactions().len())
+            .map(|block| block.transactions_iter().len())
             .sum();
         let mut attached = fast_hash_set(tx_count);
         let mut spent = out_point_set(tx_count);
@@ -372,44 +356,46 @@ fn propagate_accepted_descendants<T>(
 }
 
 fn reconcile_existing_owner(
-    hash: &[u8; 32],
-    entry: &Arc<Entry>,
+    hash: [u8; 32],
+    entry: Arc<Entry>,
     attached: &FastHashSet<[u8; 32]>,
     recovery: &FastHashSet<[u8; 32]>,
     previous: &Snapshot,
     next_snapshot: &Snapshot,
-) -> Result<Option<Arc<Entry>>, Error> {
-    if attached.contains(hash) {
-        return Ok(None);
+) -> Result<Option<OwnerEdit>, Error> {
+    if attached.contains(&hash) {
+        return Ok(Some(OwnerEdit::remove(hash, entry)));
     }
     if let Some(value) = entry.accepted() {
-        if !recovery.contains(hash) {
+        if !recovery.contains(&hash) {
             if value.parents.iter().any(|parent| attached.contains(parent)) {
-                let mut updated = value.clone();
-                updated.parents.retain(|parent| !attached.contains(parent));
-                return Ok(Some(entry.try_with_phase(Phase::Accepted(updated))?));
+                let mut parents = value.parents.clone();
+                parents.retain(|parent| !attached.contains(parent));
+                return Ok(Some(OwnerEdit::update_accepted_parents(entry, parents)?));
             }
-            return Ok(Some(Arc::clone(entry)));
+            return Ok(None);
         }
-        return Ok(Some(Entry::try_new(
+        let next = Entry::try_new(
             Arc::clone(&entry.transaction),
             entry.arrival,
             Source::Recovery,
             Phase::Resolve,
-        )?));
+        )?;
+        return Ok(Some(OwnerEdit::replace(hash, entry, next)?));
     }
-    let Some(next_source) = current_source(entry, previous, next_snapshot) else {
-        return Ok(None);
+    let Some(next_source) = current_source(&entry, previous, next_snapshot) else {
+        return Ok(Some(OwnerEdit::remove(hash, entry)));
     };
     if next_source == entry.source && !matches!(entry.phase, Phase::Verify(_)) {
-        return Ok(Some(Arc::clone(entry)));
+        return Ok(None);
     }
-    Ok(Some(Entry::try_new(
+    let next = Entry::try_new(
         Arc::clone(&entry.transaction),
         entry.arrival,
         next_source,
         Phase::Resolve,
-    )?))
+    )?;
+    Ok(Some(OwnerEdit::replace(hash, entry, next)?))
 }
 
 struct ReconcilePlan {
@@ -640,21 +626,6 @@ fn reconcile_touched_owners(
             continue;
         };
         let detached = detached_entries.remove(&hash);
-        let next = if impacts.conflicts.contains_key(&hash) {
-            None
-        } else {
-            match detached {
-                Some(detached) => Some(detached),
-                None => reconcile_existing_owner(
-                    &hash,
-                    &entry,
-                    &ctx.facts.attached,
-                    &impacts.recovery,
-                    &state.snapshot,
-                    ctx.snapshot,
-                )?,
-            }
-        };
         if ctx.facts.attached.contains(&hash) {
             if let Some(peer) = entry.preaccepted_peer() {
                 effects.push(Effect::relay_ok(Some(peer), hash));
@@ -679,18 +650,29 @@ fn reconcile_touched_owners(
                 Reject::Resolve(OutPointError::Dead(point.clone())),
                 callback,
             )?);
-        } else if entry.accepted().is_some()
-            && next
-                .as_deref()
-                .is_none_or(|after| after.accepted().is_none())
-        {
-            demoted_accepted.push(hash);
         }
-        if !next
-            .as_ref()
-            .is_some_and(|after| Arc::ptr_eq(after, &entry))
-        {
-            edits.push(OwnerEdit::new(hash, Some(entry), next));
+        let edit = if impacts.conflicts.contains_key(&hash) {
+            Some(OwnerEdit::remove(hash, entry))
+        } else if let Some(detached) = detached {
+            OwnerEdit::from_pair(hash, Some(entry), Some(detached))?
+        } else {
+            reconcile_existing_owner(
+                hash,
+                entry,
+                &ctx.facts.attached,
+                &impacts.recovery,
+                &state.snapshot,
+                ctx.snapshot,
+            )?
+        };
+        if let Some(edit) = edit {
+            if !ctx.facts.attached.contains(&hash)
+                && !impacts.conflicts.contains_key(&hash)
+                && edit.retires_accepted()
+            {
+                demoted_accepted.push(hash);
+            }
+            edits.push(edit);
         }
     }
     if demoted_accepted.len() > MAX_POOL_MUTATION_CANDIDATES {
@@ -787,15 +769,12 @@ pub(super) fn commit_reconcile(
         config,
     };
     let mut detached_arrivals = FastHashMap::default();
-    let mut priority_guard = None;
-
-    loop {
-        let plan_result = {
+    let (_, batch) = store.commit_reorg_retry(
+        || {
             let state = store.open_state_read()?;
             plan_reconcile(&state, store, &ctx, &mut detached_arrivals)
-        };
-        let plan = fault_on_err(store, plan_result)?;
-        let result = store.commit_reorg_releasing(&mut priority_guard, |tx| {
+        },
+        |tx, plan| {
             plan.validate(tx.state, &facts, snapshot)?;
             tx.commit_edits(plan.edits, plan.wake_keys, plan.effects, Class::Critical)?;
             tx.apply_lifecycle(
@@ -804,15 +783,7 @@ pub(super) fn commit_reconcile(
                 &attached_views,
             );
             Ok(())
-        });
-        match result {
-            Ok((_, batch)) => return Ok(batch),
-            Err(Error::Stale) => {
-                if priority_guard.is_none() {
-                    priority_guard = Some(store.enter_reorg_priority());
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
+        },
+    )?;
+    Ok(batch)
 }

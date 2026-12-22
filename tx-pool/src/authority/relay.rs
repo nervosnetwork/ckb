@@ -264,16 +264,6 @@ pub(super) struct RelayReceiver {
     inner: Arc<RelayMailboxInner>,
 }
 
-#[cfg(test)]
-pub(super) fn authority_relay_mailbox(
-    max_items: usize,
-    max_bytes: usize,
-    max_parents: usize,
-) -> Result<(RelaySink, RelayReceiver), RelayMailboxConfigError> {
-    let minimum_bytes = minimum_relay_mailbox_bytes(max_parents)?;
-    authority_relay_mailbox_with_minimum(max_items, max_bytes, minimum_bytes)
-}
-
 fn authority_relay_mailbox_with_minimum(
     max_items: usize,
     max_bytes: usize,
@@ -433,18 +423,6 @@ impl RelayReceiver {
             crate::metrics::relay_queue(state.queue.len(), self.inner.max_items);
         }
         drained
-    }
-}
-
-#[cfg(test)]
-impl RelayReceiver {
-    pub(in crate::authority) fn observation(&self) -> (usize, usize) {
-        let state = self.inner.state.lock();
-        (state.queue.len(), state.bytes)
-    }
-
-    pub(in crate::authority) fn corrupt_bytes_for_test(&self, bytes: usize) {
-        self.inner.state.lock().bytes = bytes;
     }
 }
 
@@ -625,3 +603,7 @@ fn relay_result_bytes(result: &TxVerificationResult) -> Option<usize> {
         | TxVerificationResult::GenerationReset => Some(envelope),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/authority/relay.rs"]
+mod tests;

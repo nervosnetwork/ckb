@@ -1,34 +1,17 @@
 //! Owns interruptible VM work and charges execution-thread CPU time.
 
 use super::cpu_clock::CpuTime;
-use crate::{
-    authority::service::{ComputePool, PermitLease},
-    util::block_offload,
-};
+use crate::authority::service::{ComputePool, PermitLease};
 use ckb_script::{
     ChunkCommand, RunMode, Scheduler, SchedulerRunner, VM_INTERRUPTED_MESSAGE,
     types::{DebugPrinter, Machine, TerminatedResult},
 };
-#[cfg(test)]
-use ckb_snapshot::Snapshot;
-#[cfg(test)]
-use ckb_store::data_loader_wrapper::DataLoaderWrapper;
 use ckb_types::core::Cycle;
 use ckb_verification::{CellDataProvider, ExtensionProvider, HeaderProvider};
 use ckb_vm::{Error, machine::Pause};
 use futures_util::FutureExt;
-use std::{
-    future::Future,
-    io,
-    panic::AssertUnwindSafe,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-};
-use tokio::{
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
+use std::{future::Future, io, panic::AssertUnwindSafe, time::Duration};
+use tokio::sync::{oneshot, watch};
 
 #[cfg(test)]
 #[path = "../tests/verification/execution.rs"]
@@ -37,7 +20,7 @@ mod tests;
 pub(super) struct VmRunner<'a> {
     pub command: &'a mut watch::Receiver<ChunkCommand>,
     pub remaining: Option<Duration>,
-    pub compute: Option<&'a ComputePool>,
+    pub compute: &'a ComputePool,
     pub permit: Option<PermitLease<'a>>,
 }
 
@@ -165,48 +148,33 @@ impl VmRunner<'_> {
         let pause = Pause::new();
         let child_pause = pause.clone();
         let (started, start) = oneshot::channel();
-        let handle = if let Some(compute) = self.compute {
-            let (done_tx, done_rx) = oneshot::channel();
-            let task = Box::new(move || {
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                    if child_pause.has_interrupted() {
-                        return Ok((execute, Err(Error::Pause), Ok(Duration::ZERO)));
-                    }
-                    if limit.is_some() {
-                        let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
-                        let _ = started.send(monitor);
-                        let result = execute(child_pause);
-                        let elapsed = clock.elapsed();
-                        Ok((execute, result, elapsed))
-                    } else {
-                        let result = execute(child_pause);
-                        Ok((execute, result, Ok(Duration::ZERO)))
-                    }
-                }));
-                let _ = done_tx.send(outcome);
-            });
-            if let Err((_, task)) = compute.push_permitted(task) {
-                drop(task);
-                return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
-            }
-            SliceHandle::Compute(done_rx)
-        } else {
-            SliceHandle::Tokio(tokio::spawn(async move {
-                let measured = block_offload(|| {
-                    if limit.is_some() {
-                        let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
-                        let _ = started.send(monitor);
-                        let result = execute(child_pause);
-                        Ok((result, clock.elapsed()))
-                    } else {
-                        let result = execute(child_pause);
-                        Ok((result, Ok(Duration::ZERO)))
-                    }
-                });
-                measured.map(|(result, elapsed)| (execute, result, elapsed))
-            }))
+        let (done_tx, done_rx) = oneshot::channel();
+        let task = Box::new(move || {
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                if child_pause.has_interrupted() {
+                    return Ok((execute, Err(Error::Pause), Ok(Duration::ZERO)));
+                }
+                if limit.is_some() {
+                    let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
+                    let _ = started.send(monitor);
+                    let result = execute(child_pause);
+                    let elapsed = clock.elapsed();
+                    Ok((execute, result, elapsed))
+                } else {
+                    let result = execute(child_pause);
+                    Ok((execute, result, Ok(Duration::ZERO)))
+                }
+            }));
+            let _ = done_tx.send(outcome);
+        });
+        if let Err((_, task)) = self.compute.push_permitted(task) {
+            drop(task);
+            return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
+        }
+        let child = VmTask {
+            pause,
+            handle: done_rx,
         };
-        let child = VmTask { pause, handle };
         // Off-CPU waiting may postpone checks, but cannot itself request Pause.
         // This future survives command changes and completes at most once.
         let monitor = async move {
@@ -256,34 +224,20 @@ async fn wait_for_cpu_budget(
     }
 }
 
-enum SliceHandle<T> {
-    Tokio(JoinHandle<T>),
-    Compute(oneshot::Receiver<std::thread::Result<T>>),
-}
-
-impl<T> Future for SliceHandle<T> {
-    type Output = Result<T, Error>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.get_mut() {
-            Self::Tokio(handle) => Pin::new(handle).poll(cx).map(|completed| match completed {
-                Ok(value) => Ok(value),
-                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(_) => Err(Error::External(VM_INTERRUPTED_MESSAGE.into())),
-            }),
-            Self::Compute(rx) => Pin::new(rx).poll(cx).map(|completed| match completed {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(payload)) => std::panic::resume_unwind(payload),
-                Err(_) => Err(Error::External(VM_INTERRUPTED_MESSAGE.into())),
-            }),
-        }
+fn unwrap_slice_outcome<T>(
+    completed: Result<std::thread::Result<T>, oneshot::error::RecvError>,
+) -> Result<T, Error> {
+    match completed {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(_) => Err(Error::External(VM_INTERRUPTED_MESSAGE.into())),
     }
 }
 
 /// Dropping the caller interrupts and cancels the slice it owns.
 struct VmTask<T> {
     pause: Pause,
-    handle: SliceHandle<T>,
+    handle: oneshot::Receiver<std::thread::Result<T>>,
 }
 
 impl<T> VmTask<T> {
@@ -300,13 +254,13 @@ impl<T> VmTask<T> {
         loop {
             tokio::select! {
                 biased;
-                result = &mut self.handle => return result,
+                completed = &mut self.handle => return unwrap_slice_outcome(completed),
                 observed = &mut monitor => {
                     if let Err(error) = observed {
                         // Completion can occur after the first join poll. A
                         // failed read of the old thread must not stop a resume.
-                        if let Some(result) = (&mut self.handle).now_or_never() {
-                            return result;
+                        if let Some(completed) = (&mut self.handle).now_or_never() {
+                            return unwrap_slice_outcome(completed);
                         }
                         ckb_logger::warn!("VM CPU monitoring failed: {error}");
                         *desired = ChunkCommand::Stop;
@@ -329,8 +283,5 @@ impl<T> VmTask<T> {
 impl<T> Drop for VmTask<T> {
     fn drop(&mut self) {
         self.pause.interrupt();
-        if let SliceHandle::Tokio(handle) = &self.handle {
-            handle.abort();
-        }
     }
 }

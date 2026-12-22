@@ -11,7 +11,6 @@ pub(crate) mod tests;
 use crate::{
     authority::service::{ComputePool, PermitLease, current_worker_pause},
     error::Reject,
-    util::block_offload_future,
 };
 use ckb_chain_spec::consensus::{Consensus, TYPE_ID_CODE_HASH};
 use ckb_dao::DaoCalculator;
@@ -22,8 +21,6 @@ use ckb_script::{
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 use ckb_store::data_loader_wrapper::AsDataLoader;
-#[cfg(test)]
-use ckb_types::packed::Byte32;
 use ckb_types::{
     core::{
         Capacity, Cycle, FeeRate, ScriptHashType, TransactionView, cell::ResolvedTransaction,
@@ -221,7 +218,7 @@ fn map_compute_dispatch_error(error: crate::authority::service::Error) -> Reject
 pub(crate) struct VerifyRuntime<'a> {
     pub(crate) cache: &'a RwLock<TxVerificationCache>,
     pub(crate) command_rx: &'a mut watch::Receiver<ChunkCommand>,
-    pub(crate) compute: Option<&'a ComputePool>,
+    pub(crate) compute: &'a ComputePool,
     pub(crate) permit: Option<PermitLease<'a>>,
     #[cfg(any(test, feature = "internal"))]
     pub(crate) before_prepare: Option<Box<dyn FnOnce() + Send>>,
@@ -231,7 +228,7 @@ impl<'a> VerifyRuntime<'a> {
     pub(crate) fn new(
         cache: &'a RwLock<TxVerificationCache>,
         command_rx: &'a mut watch::Receiver<ChunkCommand>,
-        compute: Option<&'a ComputePool>,
+        compute: &'a ComputePool,
     ) -> Self {
         Self {
             cache,
@@ -243,45 +240,10 @@ impl<'a> VerifyRuntime<'a> {
         }
     }
 
-    pub(crate) fn with_permit(
-        cache: &'a RwLock<TxVerificationCache>,
-        command_rx: &'a mut watch::Receiver<ChunkCommand>,
-        compute: Option<&'a ComputePool>,
-        permit: PermitLease<'a>,
-    ) -> Self {
-        Self {
-            cache,
-            command_rx,
-            compute,
-            permit: Some(permit),
-            #[cfg(any(test, feature = "internal"))]
-            before_prepare: None,
-        }
+    pub(crate) fn with_permit(mut self, permit: PermitLease<'a>) -> Self {
+        self.permit = Some(permit);
+        self
     }
-}
-
-/// Pool expiry and RPC metadata use the time verification starts, after waiting
-/// for the proof cache and before contextual checks or VM execution.
-#[cfg(test)]
-pub(crate) async fn verify_rtx(
-    snapshot: Arc<Snapshot>,
-    rtx: Arc<ResolvedTransaction>,
-    tx_env: Arc<TxVerifyEnv>,
-    cache: &RwLock<TxVerificationCache>,
-    max_cycles: Cycle,
-    command_rx: &mut watch::Receiver<ChunkCommand>,
-    cpu_time: Option<Duration>,
-) -> Result<(ScriptVerificationOutcome, u64), Reject> {
-    verify_rtx_with_compute(
-        snapshot,
-        rtx,
-        tx_env,
-        max_cycles,
-        cpu_time,
-        VerifyRuntime::new(cache, command_rx, None),
-    )
-    .await
-    .map(|(outcome, timestamp, _)| (outcome, timestamp))
 }
 
 /// Pool verification returning `(outcome, start_timestamp_ms, vm_cpu_spent)`.
@@ -310,51 +272,6 @@ pub(crate) async fn verify_rtx_with_compute(
         runtime,
     )
     .await
-}
-
-fn run_dao_preflight<DL>(
-    rtx: Arc<ResolvedTransaction>,
-    consensus: Arc<Consensus>,
-    data_loader: DL,
-    #[cfg(any(test, feature = "internal"))] before_prepare: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<(), Reject>
-where
-    DL: CellDataProvider
-        + HeaderProvider
-        + ExtensionProvider
-        + HeaderFieldsProvider
-        + EpochProvider
-        + Clone,
-{
-    #[cfg(any(test, feature = "internal"))]
-    if let Some(hook) = before_prepare {
-        hook();
-    }
-    DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
-        .verify()
-        .map_err(Reject::Verification)
-}
-
-fn finish_verified_run(
-    outcome: Option<ScriptVerificationOutcome>,
-    timestamp: u64,
-    cpu_time: Option<Duration>,
-    remaining: Option<Duration>,
-) -> Result<(ScriptVerificationOutcome, u64, Duration), Reject> {
-    match cpu_time {
-        Some(budget) => {
-            let spent = budget.saturating_sub(remaining.unwrap_or(Duration::ZERO));
-            crate::metrics::record_verify_cpu_budget_ratio(spent, budget);
-            let outcome = outcome.ok_or(Reject::ExcessiveVerifyTime)?;
-            Ok((outcome, timestamp, spent))
-        }
-        None => {
-            let outcome = outcome.ok_or_else(|| {
-                Reject::Verification(ckb_script::ScriptError::Interrupts.unknown_source().into())
-            })?;
-            Ok((outcome, timestamp, Duration::ZERO))
-        }
-    }
 }
 
 pub(crate) async fn verify_rtx_with_loader<DL>(
@@ -396,49 +313,43 @@ where
         Err(_) => cache.read().await.lookup(verifier.cache_key()),
     };
     let timestamp = ckb_systemtime::unix_time_as_millis();
-    let prepare = move || {
-        run_dao_preflight(
-            rtx,
-            consensus,
-            data_loader,
+    let prepared = compute
+        .run_permitted(move || {
             #[cfg(any(test, feature = "internal"))]
-            before_prepare,
-        )?;
-        verifier
-            .prepare_for_runner(max_cycles, cache_entry)
-            .map_err(Reject::Verification)
-    };
-    if let Some(compute) = compute {
-        let prepared = compute
-            .run_permitted(prepare)
-            .await
-            .map_err(map_compute_dispatch_error)??;
-        let mut runner = execution::VmRunner {
-            command: command_rx,
-            remaining: cpu_time,
-            compute: Some(compute),
-            permit,
-        };
-        let outcome = prepared
-            .verify_with_runner(&mut runner)
-            .await
-            .map_err(Reject::Verification)?;
-        finish_verified_run(outcome, timestamp, cpu_time, runner.remaining)
-    } else {
-        block_offload_future(async move {
-            let prepared = prepare()?;
-            let mut runner = execution::VmRunner {
-                command: command_rx,
-                remaining: cpu_time,
-                compute: None,
-                permit,
-            };
-            let outcome = prepared
-                .verify_with_runner(&mut runner)
-                .await
+            if let Some(hook) = before_prepare {
+                hook();
+            }
+            DaoScriptSizeVerifier::new(rtx, consensus, data_loader)
+                .verify()
                 .map_err(Reject::Verification)?;
-            finish_verified_run(outcome, timestamp, cpu_time, runner.remaining)
+            verifier
+                .prepare_for_runner(max_cycles, cache_entry)
+                .map_err(Reject::Verification)
         })
         .await
+        .map_err(map_compute_dispatch_error)??;
+    let mut runner = execution::VmRunner {
+        command: command_rx,
+        remaining: cpu_time,
+        compute,
+        permit,
+    };
+    let outcome = prepared
+        .verify_with_runner(&mut runner)
+        .await
+        .map_err(Reject::Verification)?;
+    match cpu_time {
+        Some(budget) => {
+            let spent = budget.saturating_sub(runner.remaining.unwrap_or(Duration::ZERO));
+            crate::metrics::record_verify_cpu_budget_ratio(spent, budget);
+            let outcome = outcome.ok_or(Reject::ExcessiveVerifyTime)?;
+            Ok((outcome, timestamp, spent))
+        }
+        None => {
+            let outcome = outcome.ok_or_else(|| {
+                Reject::Verification(ckb_script::ScriptError::Interrupts.unknown_source().into())
+            })?;
+            Ok((outcome, timestamp, Duration::ZERO))
+        }
     }
 }

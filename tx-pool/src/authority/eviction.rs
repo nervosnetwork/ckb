@@ -7,7 +7,7 @@ use super::{
     budget::Amount,
     membership::{Aggregate, affected_count},
     model::{Accepted, Entry, Error, Status},
-    state::AuthorityState,
+    state::{AuthorityState, OwnerEdit},
 };
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
@@ -15,8 +15,6 @@ use crate::{
     util::{FastHashMap, FastHashSet, fast_hash_map},
 };
 use ckb_types::core::{FeeRate, tx_pool::get_transaction_weight};
-#[cfg(test)]
-use ckb_types::{packed::Byte32, prelude::Unpack};
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 
@@ -38,7 +36,7 @@ impl EvictionKey {
         }
     }
 
-    fn at_status(self, status: Status) -> EvictionRank {
+    pub(super) fn at_status(self, status: Status) -> EvictionRank {
         EvictionRank {
             status,
             fee: self.fee,
@@ -73,20 +71,7 @@ pub(super) struct EvictionRank {
 }
 
 impl EvictionRank {
-    #[cfg(test)]
-    pub(super) fn for_accepted(
-        value: &Accepted,
-        status: Status,
-        descendants: Aggregate,
-        arrival: u64,
-        hash: &Byte32,
-    ) -> Self {
-        EvictionKey::new(value, arrival, hash.unpack())
-            .at_status(status)
-            .with_descendants(descendants)
-    }
-
-    fn with_descendants(self, descendants: Aggregate) -> Self {
+    pub(super) fn with_descendants(self, descendants: Aggregate) -> Self {
         let descendants_rate = FeeRate::calculate(
             descendants.fee(),
             get_transaction_weight(descendants.bytes, descendants.cycles),
@@ -96,47 +81,6 @@ impl EvictionRank {
             descendants: descendants.count,
             ..self
         }
-    }
-}
-
-/// The minimum advances as cheaper statuses leave the virtual pool.
-/// Proposed is already the last status, so its population is immaterial.
-struct RemainingStatuses {
-    pending: usize,
-    gap: usize,
-}
-
-impl RemainingStatuses {
-    fn new(state: &AuthorityState) -> Result<Self, Error> {
-        let pending = state
-            .pending_count()
-            .ok_or(Error::Fault("inconsistent proposal counts"))?;
-        Ok(Self {
-            pending,
-            gap: state.gap_count,
-        })
-    }
-
-    fn minimum(&self) -> Status {
-        if self.pending > 0 {
-            Status::Pending
-        } else if self.gap > 0 {
-            Status::Gap
-        } else {
-            Status::Proposed
-        }
-    }
-
-    fn remove(&mut self, status: Status) -> Result<(), Error> {
-        let count = match status {
-            Status::Pending => &mut self.pending,
-            Status::Gap => &mut self.gap,
-            Status::Proposed => return Ok(()),
-        };
-        *count = count
-            .checked_sub(1)
-            .ok_or(Error::Fault("inconsistent proposal counts"))?;
-        Ok(())
     }
 }
 
@@ -162,12 +106,6 @@ enum SelectedVictim {
     Family(Vec<[u8; 32]>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProtectedUpdate {
-    Subtract,
-    Keep,
-}
-
 /// Pre-derived metadata for the admission candidate being protected and ranked
 /// during capacity eviction.
 pub(super) struct EvictionCandidate<'a> {
@@ -187,11 +125,12 @@ struct EvictionPlanner<'a> {
     candidate_bound: EvictionRank,
     candidate_own: Aggregate,
     candidate_rank: EvictionRank,
-    late_entries: &'a FastHashMap<[u8; 32], Arc<Entry>>,
+    late_entries: &'a FastHashMap<[u8; 32], OwnerEdit>,
     late_descendants: &'a FastHashSet<[u8; 32]>,
     removed: &'a mut FastHashSet<[u8; 32]>,
     excess: Amount,
-    remaining: RemainingStatuses,
+    remaining_pending: usize,
+    remaining_gap: usize,
     all_pending: bool,
     seek_pending: bool,
     first_pending: Option<&'a EvictionKey>,
@@ -215,7 +154,7 @@ impl<'a> EvictionPlanner<'a> {
     fn new(
         state: &'a AuthorityState,
         candidate: EvictionCandidate<'a>,
-        late_entries: &'a FastHashMap<[u8; 32], Arc<Entry>>,
+        late_entries: &'a FastHashMap<[u8; 32], OwnerEdit>,
         late_descendants: &'a FastHashSet<[u8; 32]>,
         removed: &'a mut FastHashSet<[u8; 32]>,
         excess: Amount,
@@ -224,9 +163,19 @@ impl<'a> EvictionPlanner<'a> {
         let candidate_accepted = candidate.entry.accepted().ok_or(Error::Stale)?;
         let candidate_status = candidate.status;
         let candidate_own = candidate.own;
-        let remaining = RemainingStatuses::new(state)?;
+        let remaining_pending = state
+            .pending_count()
+            .ok_or(Error::Fault("inconsistent proposal counts"))?;
+        let remaining_gap = state.gap_count;
+        let min_status = if remaining_pending > 0 {
+            Status::Pending
+        } else if remaining_gap > 0 {
+            Status::Gap
+        } else {
+            Status::Proposed
+        };
         // Replacements can only raise the minimum. Reject before building families.
-        if candidate_status < remaining.minimum() {
+        if candidate_status < min_status {
             return Err(capacity_rejection(candidate_accepted).into());
         }
         let candidate_bound =
@@ -264,7 +213,8 @@ impl<'a> EvictionPlanner<'a> {
             late_descendants,
             removed,
             excess,
-            remaining,
+            remaining_pending,
+            remaining_gap,
             all_pending,
             seek_pending,
             first_pending: None,
@@ -279,6 +229,28 @@ impl<'a> EvictionPlanner<'a> {
         planner.candidate_rank = planner.compute_candidate_rank()?;
         planner.account_initial_removals_and_late_descendants()?;
         Ok(planner)
+    }
+
+    fn minimum_status(&self) -> Status {
+        if self.remaining_pending > 0 {
+            Status::Pending
+        } else if self.remaining_gap > 0 {
+            Status::Gap
+        } else {
+            Status::Proposed
+        }
+    }
+
+    fn decrement_status(&mut self, status: Status) -> Result<(), Error> {
+        let count = match status {
+            Status::Pending => &mut self.remaining_pending,
+            Status::Gap => &mut self.remaining_gap,
+            Status::Proposed => return Ok(()),
+        };
+        *count = count
+            .checked_sub(1)
+            .ok_or(Error::Fault("inconsistent proposal counts"))?;
+        Ok(())
     }
 
     fn reject(&self) -> Error {
@@ -305,13 +277,13 @@ impl<'a> EvictionPlanner<'a> {
         &mut self,
         hash: &[u8; 32],
         own: Aggregate,
-        protected: ProtectedUpdate,
+        subtract_protected: bool,
     ) -> Result<(), Error> {
         self.state
             .strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
         for &ancestor in &self.anc_scratch {
             if let Some(total) = self.protected_totals.get_mut(&ancestor) {
-                if protected == ProtectedUpdate::Subtract {
+                if subtract_protected {
                     *total = total
                         .checked_sub(own)
                         .ok_or(Error::Fault("aggregate underflow"))?;
@@ -348,14 +320,9 @@ impl<'a> EvictionPlanner<'a> {
                         continue;
                     };
                     if !self.all_pending {
-                        self.remaining
-                            .remove(old.status(&entry.transaction, snapshot))?;
+                        self.decrement_status(old.status(&entry.transaction, snapshot))?;
                     }
-                    self.invalidate_ancestors(
-                        &hash,
-                        Aggregate::one(old),
-                        ProtectedUpdate::Subtract,
-                    )?;
+                    self.invalidate_ancestors(&hash, Aggregate::one(old), true)?;
                 }
             }
         }
@@ -393,6 +360,10 @@ impl<'a> EvictionPlanner<'a> {
         *hash == self.candidate_hash || self.removed.contains(hash) || self.skipped.contains(hash)
     }
 
+    fn exceeds_budget(&self, extra_touched: usize) -> bool {
+        self.base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES
+    }
+
     fn try_select_leaf(
         &mut self,
         bound: EvictionRank,
@@ -402,9 +373,7 @@ impl<'a> EvictionPlanner<'a> {
         selected: &mut Option<SelectedVictim>,
     ) -> bool {
         let extra_touched = usize::from(!self.late_descendants.contains(&bound.hash));
-        if remaining_budget == 0
-            || self.base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES
-        {
+        if remaining_budget == 0 || self.exceeds_budget(extra_touched) {
             self.skipped.insert(bound.hash);
             return false;
         }
@@ -427,9 +396,7 @@ impl<'a> EvictionPlanner<'a> {
         let unchanged = !self.affected.contains(&bound.hash);
         let unchanged_rank = if unchanged {
             let live_agg = self.state.descendant_aggregate(&bound.hash)?;
-            if self.late_descendants.is_empty()
-                && self.base_touched.saturating_add(live_agg.count) > MAX_POOL_MUTATION_CANDIDATES
-            {
+            if self.late_descendants.is_empty() && self.exceeds_budget(live_agg.count) {
                 self.skipped.insert(bound.hash);
                 return Ok(());
             }
@@ -467,7 +434,7 @@ impl<'a> EvictionPlanner<'a> {
                 .filter(|hash| !self.late_descendants.contains(*hash))
                 .count()
         };
-        if self.base_touched.saturating_add(extra_touched) > MAX_POOL_MUTATION_CANDIDATES {
+        if self.exceeds_budget(extra_touched) {
             self.skipped.insert(bound.hash);
             return Ok(());
         }
@@ -489,7 +456,7 @@ impl<'a> EvictionPlanner<'a> {
     }
 
     fn find_next_victim(&mut self) -> Result<Option<SelectedVictim>, Error> {
-        let min_status = self.remaining.minimum();
+        let min_status = self.minimum_status();
         if self.candidate_status < min_status {
             return Err(self.reject());
         }
@@ -562,13 +529,15 @@ impl<'a> EvictionPlanner<'a> {
         let entry = self
             .late_entries
             .get(&hash)
-            .or_else(|| self.state.owners.get(&hash))
+            .and_then(OwnerEdit::after)
+            .or_else(|| self.state.owners.get(&hash).map(Arc::as_ref))
             .ok_or(Error::Stale)?;
         self.excess = self.excess.positive_difference(entry.charge());
         let accepted = entry.accepted().ok_or(Error::Stale)?;
         if !self.all_pending && self.excess != Amount::default() {
-            self.remaining
-                .remove(accepted.status(&entry.transaction, self.state.snapshot.as_ref()))?;
+            self.decrement_status(
+                accepted.status(&entry.transaction, self.state.snapshot.as_ref()),
+            )?;
         }
         let is_late = self.late_descendants.contains(&hash);
         if !is_late {
@@ -578,19 +547,24 @@ impl<'a> EvictionPlanner<'a> {
             let own = Aggregate::one(accepted);
             // A late descendant belongs to every protected family,
             // including ancestors it did not have in the live graph.
-            let protected_update = if is_late {
+            if is_late {
                 for total in self.protected_totals.values_mut() {
                     *total = total
                         .checked_sub(own)
                         .ok_or(Error::Fault("aggregate underflow"))?;
                 }
-                ProtectedUpdate::Keep
-            } else {
-                ProtectedUpdate::Subtract
-            };
-            self.invalidate_ancestors(&hash, own, protected_update)?;
+            }
+            self.invalidate_ancestors(&hash, own, !is_late)?;
         }
         Ok(is_late)
+    }
+
+    fn retire_family(&mut self, family: Vec<[u8; 32]>) -> Result<bool, Error> {
+        let mut changed = false;
+        for hash in family {
+            changed |= self.retire_member(hash)?;
+        }
+        Ok(changed)
     }
 
     fn run(mut self) -> Result<Option<EvictionKey>, Error> {
@@ -606,19 +580,9 @@ impl<'a> EvictionPlanner<'a> {
                         .state
                         .descendants_bounded(&root, self.removed, limit)?
                         .ok_or(Error::Fault("unchanged eviction family"))?;
-                    let mut changed = false;
-                    for hash in family {
-                        changed |= self.retire_member(hash)?;
-                    }
-                    changed
+                    self.retire_family(family)?
                 }
-                SelectedVictim::Family(family) => {
-                    let mut changed = false;
-                    for hash in family {
-                        changed |= self.retire_member(hash)?;
-                    }
-                    changed
-                }
+                SelectedVictim::Family(family) => self.retire_family(family)?,
             };
             if late_changed {
                 self.candidate_rank = self.compute_candidate_rank()?;
@@ -641,7 +605,7 @@ impl<'a> EvictionPlanner<'a> {
 pub(super) fn select_victims(
     state: &AuthorityState,
     candidate: EvictionCandidate<'_>,
-    late_entries: &FastHashMap<[u8; 32], Arc<Entry>>,
+    late_entries: &FastHashMap<[u8; 32], OwnerEdit>,
     late_descendants: &FastHashSet<[u8; 32]>,
     removed: &mut FastHashSet<[u8; 32]>,
     excess: Amount,

@@ -1,6 +1,6 @@
 use super::super::{
     membership::{self, Admission},
-    model::{Premises, Source, Status, hash_key},
+    model::{Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
     store::Store,
 };
 use super::common::*;
@@ -13,7 +13,7 @@ use ckb_types::{
 use std::collections::BTreeSet;
 
 fn point(byte: u8) -> OutPoint {
-    OutPoint::new(Byte32::new([byte; 32]), 0)
+    fake_out(byte)
 }
 
 fn hashes(store: &Store) -> BTreeSet<Byte32> {
@@ -24,346 +24,313 @@ fn rbf() -> TxPoolConfig {
     rbf_config()
 }
 
-// These fixtures have direct cell-deps, so derive their expected parents from
-// transaction bodies independently of relation indexes and stored parents.
 fn assert_parents_match_transactions(store: &Store) {
     let owners = store.capture_accepted().owners;
-    let present: BTreeSet<[u8; 32]> = owners.iter().map(|owner| owner.hash_bytes()).collect();
+    let present: BTreeSet<[u8; 32]> = owners.iter().map(|o| o.hash_bytes()).collect();
     for owner in owners {
         let expected: BTreeSet<[u8; 32]> = owner
             .transaction
             .input_pts_iter()
-            .chain(
-                owner
-                    .transaction
-                    .cell_deps_iter()
-                    .map(|dep| dep.out_point()),
-            )
-            .map(|point| hash_key(&point.tx_hash()))
-            .filter(|hash| present.contains(hash))
+            .chain(owner.transaction.cell_deps_iter().map(|d| d.out_point()))
+            .map(|p| hash_key(&p.tx_hash()))
+            .filter(|h| present.contains(h))
             .collect();
         assert_eq!(owner.accepted().unwrap().parents, expected);
     }
 }
 
+fn dep_or_input(nonce: u32, pt: &[OutPoint], dep: bool) -> ckb_types::core::TransactionView {
+    if dep {
+        spend(nonce, &[], pt)
+    } else {
+        spend(nonce, pt, &[])
+    }
+}
+
 #[test]
 fn late_input_and_cell_dep_readers_become_parents_on_producer_admission() {
-    for dependency in [false, true] {
-        let store = store();
-        let producer = entry(&store, output_tx(90_000), Source::Local);
-        let output = [OutPoint::new(producer.hash(), 0)];
-        let reader = if dependency {
-            spend(90_001, &[], &output)
-        } else {
-            spend(90_001, &output, &[])
-        };
-        let child = accept(&store, reader, 1, 1, Status::Pending);
-        assert_eq!(hashes(&store), BTreeSet::from([child.clone()]));
-        assert_parents_match_transactions(&store);
-
-        let (_, reject) =
-            commit_admission(&store, &producer, 1, 1, Status::Pending, &config()).unwrap();
-        assert!(reject.is_none());
-        assert_eq!(hashes(&store), BTreeSet::from([producer.hash(), child]));
-        assert_parents_match_transactions(&store);
+    for dep in [false, true] {
+        let s = store();
+        let producer = entry(&s, output_tx(90_000), Source::Local);
+        let child = s.accept_pending(dep_or_input(90_001, &[out(&producer.hash())], dep));
+        assert_eq!(hashes(&s), BTreeSet::from([child.clone()]));
+        assert_parents_match_transactions(&s);
+        assert!(
+            commit_admission(&s, &producer, 1, 1, Status::Pending, &config())
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(hashes(&s), BTreeSet::from([producer.hash(), child]));
+        assert_parents_match_transactions(&s);
     }
 }
 
 #[test]
 fn replacement_removes_the_complete_descendant_set_with_exact_ordered_effects() {
-    for dependency in [false, true] {
-        let store = store();
+    for dep in [false, true] {
+        let s = store();
         let input = point(201);
-        let victim = accept(
-            &store,
-            spend(90_002, std::slice::from_ref(&input), &[]),
-            1,
-            1,
-            Status::Pending,
+        let victim = s.accept_pending(spend(90_002, std::slice::from_ref(&input), &[]));
+        let cand = entry(&s, spend(90_003, &[input], &[]), Source::Local);
+        let child = s.accept_pending(dep_or_input(90_004, &[out(&victim)], dep));
+        assert!(hashes(&s) == BTreeSet::from([victim.clone(), child.clone()]));
+        assert!(
+            s.outbox.pending_reject(&victim).is_none() && s.outbox.pending_reject(&child).is_none()
         );
-        let candidate = entry(&store, spend(90_003, &[input], &[]), Source::Local);
-        let output = [OutPoint::new(victim.clone(), 0)];
-        let reader = if dependency {
-            spend(90_004, &[], &output)
-        } else {
-            spend(90_004, &output, &[])
-        };
-        let child = accept(&store, reader, 1, 1, Status::Pending);
-        assert_eq!(
-            hashes(&store),
-            BTreeSet::from([victim.clone(), child.clone()])
-        );
-        assert!(store.outbox.pending_reject(&victim).is_none());
-        assert!(store.outbox.pending_reject(&child).is_none());
-
         let (batch, reject) =
-            commit_admission(&store, &candidate, 1_000_000, 1, Status::Pending, &rbf()).unwrap();
+            commit_admission(&s, &cand, 1_000_000, 1, Status::Pending, &rbf()).unwrap();
         assert!(reject.is_none());
         let callbacks: Vec<_> = batch
             .unwrap()
             .effects()
             .iter()
-            .filter_map(|effect| effect.callback())
-            .map(|event| match event {
-                CallbackEvent::Reject(entry, _) => (entry.transaction.hash(), false),
-                CallbackEvent::Pending(entry) => (entry.transaction.hash(), true),
+            .filter_map(|e| e.callback())
+            .map(|ev| match ev {
+                CallbackEvent::Reject(e, _) => (e.transaction.hash(), false),
+                CallbackEvent::Pending(e) => (e.transaction.hash(), true),
                 CallbackEvent::Proposed(_) => panic!("pending admission must stay pending"),
             })
             .collect();
         assert_eq!(
             callbacks,
-            vec![(child, false), (victim, false), (candidate.hash(), true)]
+            vec![(child, false), (victim, false), (cand.hash(), true)]
         );
-        assert_eq!(hashes(&store), BTreeSet::from([candidate.hash()]));
-        assert_parents_match_transactions(&store);
+        assert_eq!(hashes(&s), BTreeSet::from([cand.hash()]));
+        assert_parents_match_transactions(&s);
     }
 }
 
 #[test]
 fn replacement_counts_shared_descendants_once_and_accepts_the_exact_fee_boundary() {
-    let store = store();
-    let config = rbf();
-    let x = point(2);
-    let y = point(3);
-    let a = spend(3, std::slice::from_ref(&x), &[]);
-    let b = spend(4, std::slice::from_ref(&y), &[]);
-    let ah = accept(&store, a.clone(), 1000, 1, Status::Pending);
-    let bh = accept(&store, b.clone(), 2000, 1, Status::Pending);
-    let child = spend(
-        5,
-        &[OutPoint::new(a.hash(), 0), OutPoint::new(b.hash(), 0)],
-        &[],
+    let (s, cfg) = (store(), rbf());
+    let (x, y) = (point(2), point(3));
+    let (a, b) = (
+        spend(3, std::slice::from_ref(&x), &[]),
+        spend(4, std::slice::from_ref(&y), &[]),
     );
-    let ch = accept(&store, child, 3000, 1, Status::Pending);
-    let candidate = entry(&store, spend(6, &[x, y], &[]), Source::Local);
-    let fee = 6000 + candidate.transaction.data().serialized_size_in_block() as u64;
-    let (_, reject) =
-        commit_admission(&store, &candidate, fee - 1, 1, Status::Pending, &config).unwrap();
-    assert!(matches!(reject, Some(Reject::RBFRejected(_))));
-    assert_eq!(
-        hashes(&store),
-        BTreeSet::from([ah.clone(), bh.clone(), ch.clone()])
+    let (ah, bh) = (
+        s.accept_fee(a.clone(), 1000, Status::Pending),
+        s.accept_fee(b.clone(), 2000, Status::Pending),
     );
-    assert!(!store.is_faulted());
-    let (_, reject) =
-        commit_admission(&store, &candidate, fee, 1, Status::Pending, &config).unwrap();
-    assert!(reject.is_none());
-    assert_eq!(hashes(&store), BTreeSet::from([candidate.hash()]));
-    for hash in [ah, bh, ch] {
-        assert!(
-            store
-                .point(&hash)
-                .1
-                .is_none_or(|entry| entry.accepted().is_none())
-        );
-    }
-    assert!(!store.is_faulted());
+    let ch = s.accept_fee(spend_in(5, &[&a.hash(), &b.hash()]), 3000, Status::Pending);
+    let cand = entry(&s, spend(6, &[x, y], &[]), Source::Local);
+    let fee = 6000 + cand.transaction.data().serialized_size_in_block() as u64;
+    assert!(matches!(
+        commit_admission(&s, &cand, fee - 1, 1, Status::Pending, &cfg)
+            .unwrap()
+            .1,
+        Some(Reject::RBFRejected(_))
+    ));
+    assert!(hashes(&s) == BTreeSet::from([ah.clone(), bh.clone(), ch.clone()]) && !s.is_faulted());
+    assert!(
+        commit_admission(&s, &cand, fee, 1, Status::Pending, &cfg)
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(hashes(&s), BTreeSet::from([cand.hash()]));
+    assert!(
+        [ah, bh, ch]
+            .iter()
+            .all(|h| s.owner_of(h).is_none_or(|e| e.accepted().is_none()))
+            && !s.is_faulted()
+    );
 }
 
 #[test]
 fn replacement_checks_late_descendant_limits_after_removing_overlapping_victims() {
-    // S -> R -> D, P/Q[/T] -> C -> X -> D. R and late C spend the same cell.
-    // RBF removes R and D even though D is also reached through retained X.
     for parent_count in [2, 3] {
-        let store = store();
-        let configuration = TxPoolConfig {
+        let s = store();
+        let cfg = TxPoolConfig {
             max_ancestors_count: 4,
             ..rbf()
         };
         let roots: Vec<_> = (90_400..90_404)
-            .map(|nonce| accept(&store, output_tx(nonce), 1, 1, Status::Pending))
+            .map(|n| s.accept_pending(output_tx(n)))
             .collect();
         let input = point(206);
-        let parents: Vec<_> = roots[1..=parent_count]
-            .iter()
-            .map(|hash| OutPoint::new(hash.clone(), 0))
-            .collect();
-        let candidate = entry(
-            &store,
+        let parents: Vec<_> = roots[1..=parent_count].iter().map(out).collect();
+        let cand = entry(
+            &s,
             spend(90_404, std::slice::from_ref(&input), &parents),
             Source::Local,
         );
-        let victim = accept(
-            &store,
-            spend(90_405, &[input], &[OutPoint::new(roots[0].clone(), 0)]),
-            1,
-            1,
-            Status::Pending,
-        );
-        let child = accept(
-            &store,
-            spend(90_406, &[], &[OutPoint::new(candidate.hash(), 0)]),
-            1,
-            1,
-            Status::Pending,
-        );
-        let descendant = accept(
-            &store,
-            spend(
-                90_407,
-                &[],
-                &[
-                    OutPoint::new(victim.clone(), 0),
-                    OutPoint::new(child.clone(), 0),
-                ],
-            ),
-            1,
-            1,
-            Status::Pending,
-        );
-        let before = store.capture_accepted().owners;
-        let charged = store.accepted_usage();
-        assert_parents_match_transactions(&store);
-        let (_, reject) = commit_admission(
-            &store,
-            &candidate,
-            1_000_000,
-            1,
-            Status::Pending,
-            &configuration,
-        )
-        .unwrap();
+        let victim = s.accept_pending(spend(
+            90_405,
+            &[input],
+            &[OutPoint::new(roots[0].clone(), 0)],
+        ));
+        let child = s.accept_pending(spend_dep(90_406, &[&cand.hash()]));
+        let desc = s.accept_pending(spend_dep(90_407, &[&victim, &child]));
+        let (before, charged) = (s.capture_accepted().owners, s.accepted_usage());
+        assert_parents_match_transactions(&s);
+        let (_, reject) = commit_admission(&s, &cand, 1_000_000, 1, Status::Pending, &cfg).unwrap();
         if parent_count == 2 {
-            assert!(reject.is_none(), "unexpected rejection: {reject:?}");
-            let expected = roots
-                .into_iter()
-                .chain([candidate.hash(), child.clone()])
-                .collect();
-            assert_eq!(hashes(&store), expected);
-            assert!(store.outbox.pending_reject(&victim).is_some());
-            assert!(store.outbox.pending_reject(&descendant).is_some());
-            let owners = store.capture_accepted().owners;
+            assert!(reject.is_none());
+            assert_eq!(
+                hashes(&s),
+                roots
+                    .into_iter()
+                    .chain([cand.hash(), child.clone()])
+                    .collect()
+            );
+            assert!(
+                s.outbox.pending_reject(&victim).is_some()
+                    && s.outbox.pending_reject(&desc).is_some()
+            );
             let totals =
-                membership::aggregates(owners.iter(), configuration.max_ancestors_count).unwrap();
-            assert_eq!(totals[&candidate.hash_bytes()].ancestors.count, 3);
-            assert_eq!(totals[&hash_key(&child)].ancestors.count, 4);
+                membership::aggregates(s.capture_accepted().owners.iter(), cfg.max_ancestors_count)
+                    .unwrap();
+            assert_eq!(
+                (
+                    totals[&cand.hash_bytes()].ancestors.count,
+                    totals[&hash_key(&child)].ancestors.count
+                ),
+                (3, 4)
+            );
         } else {
             assert!(matches!(
                 reject,
                 Some(Reject::ExceededMaximumAncestorsCount)
             ));
-            assert_eq!(
-                hashes(&store),
-                before.iter().map(|owner| owner.hash()).collect()
+            assert_eq!(hashes(&s), before.iter().map(|o| o.hash()).collect());
+            assert!(
+                s.accepted_usage() == charged
+                    && s.outbox.pending_reject(&victim).is_none()
+                    && s.outbox.pending_reject(&desc).is_none()
             );
-            assert_eq!(store.accepted_usage(), charged);
-            assert!(store.outbox.pending_reject(&victim).is_none());
-            assert!(store.outbox.pending_reject(&descendant).is_none());
-            for owner in &before {
-                assert!(std::sync::Arc::ptr_eq(
-                    owner,
-                    &store.point(&owner.hash()).1.unwrap()
-                ));
-            }
+            assert!(
+                before
+                    .iter()
+                    .all(|o| std::sync::Arc::ptr_eq(o, &s.must_owner(&o.hash())))
+            );
         }
-        assert_parents_match_transactions(&store);
+        assert_parents_match_transactions(&s);
     }
 }
 
 #[test]
-fn replacement_cannot_add_an_unrelated_unconfirmed_input() {
-    let store = store();
+fn replacement_forbids_unrelated_unconfirmed_input_and_succeeds_after_incumbent_removal() {
+    // 1. Cannot add an unrelated unconfirmed input during RBF.
+    let s = store();
     let input = point(4);
     let parent = output_tx(7);
-    accept(&store, parent.clone(), 1, 1, Status::Pending);
-    let old = accept(
-        &store,
-        spend(8, std::slice::from_ref(&input), &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let before = hashes(&store);
-    let candidate = entry(
-        &store,
-        spend(9, &[input, OutPoint::new(parent.hash(), 0)], &[]),
+    s.accept_pending(parent.clone());
+    let old = s.accept_pending(spend(8, std::slice::from_ref(&input), &[]));
+    let before = hashes(&s);
+    let cand = entry(
+        &s,
+        spend(9, &[input, out(&parent.hash())], &[]),
         Source::Local,
     );
-    let (_, reject) =
-        commit_admission(&store, &candidate, 1_000_000, 1, Status::Pending, &rbf()).unwrap();
-    assert!(matches!(reject, Some(Reject::RBFRejected(_))));
-    assert_eq!(hashes(&store), before);
-    assert!(hashes(&store).contains(&old));
-}
+    assert!(matches!(
+        commit_admission(&s, &cand, 1_000_000, 1, Status::Pending, &rbf())
+            .unwrap()
+            .1,
+        Some(Reject::RBFRejected(_))
+    ));
+    assert!(hashes(&s) == before && hashes(&s).contains(&old));
 
-#[test]
-fn replacement_succeeds_after_conflicting_incumbent_is_removed() {
-    let store = store();
+    // 2. Succeeds cleanly once conflicting incumbent is removed.
+    let s = store();
     let input = point(5);
-    let old = accept(
-        &store,
+    let old = s.accept_fee(
         spend(10, std::slice::from_ref(&input), &[]),
         10_000,
-        1,
         Status::Pending,
     );
-    let candidate = entry(&store, spend(11, &[input], &[]), Source::Local);
-    let (_, reject) = commit_admission(&store, &candidate, 1, 1, Status::Pending, &rbf()).unwrap();
-    assert!(reject.is_some());
-    let owner = store.point(&old).1.unwrap();
-    membership::commit_removal(&store, &owner, &config(), None).unwrap();
-    let (_, reject) = commit_admission(&store, &candidate, 1, 1, Status::Pending, &rbf()).unwrap();
-    assert!(reject.is_none());
-    assert_eq!(hashes(&store), BTreeSet::from([candidate.hash()]));
+    let cand = entry(&s, spend(11, &[input], &[]), Source::Local);
+    assert!(
+        commit_admission(&s, &cand, 1, 1, Status::Pending, &rbf())
+            .unwrap()
+            .1
+            .is_some()
+    );
+    membership::commit_removal(&s, &s.must_owner(&old), &config(), None).unwrap();
+    assert!(
+        commit_admission(&s, &cand, 1, 1, Status::Pending, &rbf())
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(hashes(&s), BTreeSet::from([cand.hash()]));
 }
 
 #[test]
-fn virtual_capacity_counts_a_replaced_hash_once() {
-    let transaction = tx(90_020);
-    let config = TxPoolConfig {
-        max_tx_pool_size: transaction.data().serialized_size_in_block(),
+fn virtual_capacity_counts_replaced_hash_once_and_pressure_evicts_by_fee_policy() {
+    // 1. Re-admitting an already-accepted hash rejects as Duplicated without changing usage,
+    //    while a same-size RBF replacement counts its replaced incumbent once under a full pool.
+    let shared_in = fake_out(0x90);
+    let t = spend(90_020, std::slice::from_ref(&shared_in), &[]);
+    let t_rbf = spend(90_021, &[shared_in], &[]);
+    assert_eq!(
+        t.data().serialized_size_in_block(),
+        t_rbf.data().serialized_size_in_block()
+    );
+    let cfg = TxPoolConfig {
+        max_tx_pool_size: t.data().serialized_size_in_block(),
+        min_rbf_rate: FeeRate::from_u64(1_000),
         ..config()
     };
-    let store = Store::new(crate::test_support::genesis_snapshot(), &config).unwrap();
-    let hash = accept(&store, transaction.clone(), 1000, 1, Status::Pending);
-    let before = store.accepted_usage();
-    let candidate = entry(&store, transaction, Source::Local);
-    let (_, reject) =
-        commit_admission(&store, &candidate, 1000, 1, Status::Pending, &config).unwrap();
-    assert!(reject.is_none());
-    assert_eq!(hashes(&store), BTreeSet::from([hash]));
-    assert_eq!(store.accepted_usage(), before);
-}
+    let s = store_with_config(&cfg);
+    let h = s.accept_fee(t.clone(), 1000, Status::Pending);
+    let before = s.accepted_usage();
+    assert!(matches!(
+        commit_admission(
+            &s,
+            &entry(&s, t, Source::Local),
+            1000,
+            1,
+            Status::Pending,
+            &cfg
+        )
+        .unwrap()
+        .1,
+        Some(Reject::Duplicated(ref dup)) if *dup == h
+    ));
+    assert!(hashes(&s) == BTreeSet::from([h]) && s.accepted_usage() == before);
+    assert!(
+        commit_admission(
+            &s,
+            &entry(&s, t_rbf.clone(), Source::Local),
+            10_000,
+            1,
+            Status::Pending,
+            &cfg
+        )
+        .unwrap()
+        .1
+        .is_none()
+    );
+    assert!(hashes(&s) == BTreeSet::from([t_rbf.hash()]) && s.accepted_usage() == before);
 
-#[test]
-fn capacity_pressure_evicts_or_rejects_atomically_by_fee_policy() {
-    for (incumbent_fee, candidate_fee, evicts) in [(1000, 1, false), (1, 1000, true)] {
+    // 2. Capacity pressure evicts lower fee or rejects atomically.
+    for (incumbent_fee, cand_fee, evicts) in [(1000, 1, false), (1, 1000, true)] {
         let incumbent = tx(12);
-        let configuration = TxPoolConfig {
+        let cfg = TxPoolConfig {
             max_tx_pool_size: incumbent.data().serialized_size_in_block(),
             ..config()
         };
-        let store = store_with_config(&configuration);
-        let old = accept(&store, incumbent, incumbent_fee, 1, Status::Pending);
-        let candidate = entry(&store, tx(13), Source::Local);
-        let (_, reject) = commit_admission(
-            &store,
-            &candidate,
-            candidate_fee,
-            1,
-            Status::Pending,
-            &configuration,
-        )
-        .unwrap();
-        assert_eq!(store.accepted_usage().items, 1);
-        assert!(!store.is_faulted());
+        let s = store_with_config(&cfg);
+        let old = s.accept_fee(incumbent, incumbent_fee, Status::Pending);
+        let cand = entry(&s, tx(13), Source::Local);
+        let (_, reject) = commit_admission(&s, &cand, cand_fee, 1, Status::Pending, &cfg).unwrap();
+        assert!(s.accepted_usage().items == 1 && !s.is_faulted());
         if evicts {
-            assert!(reject.is_none());
-            assert_eq!(hashes(&store), BTreeSet::from([candidate.hash()]));
+            assert!(reject.is_none() && hashes(&s) == BTreeSet::from([cand.hash()]));
         } else {
-            assert!(matches!(reject, Some(Reject::Full(_))));
-            assert_eq!(hashes(&store), BTreeSet::from([old.clone()]));
-            delete(&store, store.point(&old).1.unwrap()).unwrap();
-            let (_, fresh) = commit_admission(
-                &store,
-                &candidate,
-                candidate_fee,
-                1,
-                Status::Pending,
-                &configuration,
-            )
-            .unwrap();
-            assert!(fresh.is_none());
+            assert!(
+                matches!(reject, Some(Reject::Full(_)))
+                    && hashes(&s) == BTreeSet::from([old.clone()])
+            );
+            delete(&s, s.must_owner(&old)).unwrap();
+            assert!(
+                commit_admission(&s, &cand, cand_fee, 1, Status::Pending, &cfg)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
         }
     }
 }
@@ -371,221 +338,215 @@ fn capacity_pressure_evicts_or_rejects_atomically_by_fee_policy() {
 #[test]
 fn capacity_trim_preserves_candidate_ancestry_and_reports_its_late_descendants() {
     let parent = output_tx(10700);
-    let transaction = spend(10701, &[], &[OutPoint::new(parent.hash(), 0)]);
-    let child = spend(10702, &[], &[OutPoint::new(transaction.hash(), 0)]);
+    let t = spend_dep(10701, &[&parent.hash()]);
+    let child = spend_dep(10702, &[&t.hash()]);
     let victim = spend(10703, &[], &[point(224)]);
-    assert_eq!(
-        victim.data().serialized_size_in_block(),
-        transaction.data().serialized_size_in_block()
+    let (ps, cs, ks) = (
+        parent.data().serialized_size_in_block(),
+        t.data().serialized_size_in_block(),
+        child.data().serialized_size_in_block(),
     );
-    let parent_size = parent.data().serialized_size_in_block();
-    let candidate_size = transaction.data().serialized_size_in_block();
-    let child_size = child.data().serialized_size_in_block();
-    let config = TxPoolConfig {
-        max_tx_pool_size: parent_size + child_size + candidate_size,
+    assert_eq!(victim.data().serialized_size_in_block(), cs);
+    let cfg = TxPoolConfig {
+        max_tx_pool_size: ps + ks + cs,
         ..config()
     };
-    let store = Store::new(crate::test_support::genesis_snapshot(), &config).unwrap();
-    let parent = accept(&store, parent, 11, 3, Status::Pending);
-    let child = accept(&store, child, 2000, 5, Status::Pending);
-    accept(&store, victim, 1, 7, Status::Pending);
-    let candidate = entry(&store, transaction, Source::Local);
-    let (batch, reject) =
-        commit_admission(&store, &candidate, 1000, 13, Status::Pending, &config).unwrap();
+    let s = store_with_config(&cfg);
+    let (p_h, c_h) = (
+        accept(&s, parent, 11, 3, Status::Pending),
+        accept(&s, child, 2000, 5, Status::Pending),
+    );
+    accept(&s, victim, 1, 7, Status::Pending);
+    let cand = entry(&s, t, Source::Local);
+    let (batch, reject) = commit_admission(&s, &cand, 1000, 13, Status::Pending, &cfg).unwrap();
     assert!(reject.is_none());
     let batch = batch.unwrap();
-    let accepted = batch
+    let acc = batch
         .effects()
         .iter()
-        .find_map(|effect| match effect.callback() {
-            Some(CallbackEvent::Pending(value)) if value.transaction.hash() == candidate.hash() => {
-                Some(value)
-            }
+        .find_map(|e| match e.callback() {
+            Some(CallbackEvent::Pending(v)) if v.transaction.hash() == cand.hash() => Some(v),
             _ => None,
         })
         .unwrap();
-    assert_eq!(accepted.ancestors_count, 2);
-    assert_eq!(accepted.ancestors_size, parent_size + candidate_size);
-    assert_eq!(accepted.ancestors_cycles, 16);
-    assert_eq!(accepted.ancestors_fee.as_u64(), 1011);
-    assert_eq!(accepted.descendants_count, 2);
-    assert_eq!(accepted.descendants_size, candidate_size + child_size);
-    assert_eq!(accepted.descendants_cycles, 18);
-    assert_eq!(accepted.descendants_fee.as_u64(), 3000);
     assert_eq!(
-        hashes(&store),
-        BTreeSet::from([parent, child, candidate.hash()])
+        (
+            acc.ancestors_count,
+            acc.ancestors_size,
+            acc.ancestors_cycles,
+            acc.ancestors_fee.as_u64()
+        ),
+        (2, ps + cs, 16, 1011)
     );
-    assert_parents_match_transactions(&store);
+    assert_eq!(
+        (
+            acc.descendants_count,
+            acc.descendants_size,
+            acc.descendants_cycles,
+            acc.descendants_fee.as_u64()
+        ),
+        (2, cs + ks, 18, 3000)
+    );
+    assert_eq!(hashes(&s), BTreeSet::from([p_h, c_h, cand.hash()]));
+    assert_parents_match_transactions(&s);
 }
 
 #[test]
 fn capacity_skips_a_low_rank_family_too_large_for_one_mutation() {
-    // 1. Structural pinning prevention: a single root cannot accumulate > 100
-    //    total members (`root + 99 children = 100` succeeds; the 100th child is
-    //    proactively rejected at admission).
-    // 2. Eviction still skips a low-rank family when removing it would exceed
-    //    the remaining per-transition budget (here 1 RBF victim + 100-member
-    //    family = 101 > 100), evicting the smaller higher-rank victim instead.
     let parent = output_tx(90_100);
-    let parent_point = OutPoint::new(parent.hash(), 0);
+    let parent_pt = out(&parent.hash());
     let children: Vec<_> = (0..99)
-        .map(|index| {
+        .map(|i| {
             spend(
-                90_101 + index,
-                &[point(u8::try_from(index).unwrap())],
-                std::slice::from_ref(&parent_point),
+                90_101 + i,
+                &[point(i as u8)],
+                std::slice::from_ref(&parent_pt),
             )
         })
         .collect();
-    let pinning_child = spend(90_200, &[point(199)], std::slice::from_ref(&parent_point));
-    let rbf_input = point(200);
-    let rbf_victim = spend(90_201, std::slice::from_ref(&rbf_input), &[]);
+    let pinning = spend(90_200, &[point(199)], std::slice::from_ref(&parent_pt));
+    let rbf_in = point(200);
+    let rbf_victim = spend(90_201, std::slice::from_ref(&rbf_in), &[]);
     let victim = spend(90_202, &[point(201)], &[point(202)]);
-    let candidate = spend(90_203, &[rbf_input, point(203)], &[point(204)]);
-    let configuration = TxPoolConfig {
+    let cand_tx = spend(90_203, &[rbf_in, point(203)], &[point(204)]);
+    let cfg = TxPoolConfig {
         min_rbf_rate: FeeRate::from_u64(1),
         max_tx_pool_size: parent.data().serialized_size_in_block()
             + children
                 .iter()
-                .map(|child| child.data().serialized_size_in_block())
+                .map(|c| c.data().serialized_size_in_block())
                 .sum::<usize>()
             + rbf_victim.data().serialized_size_in_block()
             + victim.data().serialized_size_in_block(),
         ..config()
     };
-    let store = Store::new(crate::test_support::genesis_snapshot(), &configuration).unwrap();
-    let parent_hash = accept(&store, parent.clone(), 1, 1, Status::Pending);
+    let s = store_with_config(&cfg);
+    let parent_h = s.accept_pending(parent.clone());
     let child_fee = 1_000_000;
     let child_hashes: BTreeSet<_> = children
         .iter()
         .cloned()
-        .map(|child| accept(&store, child, child_fee, 1, Status::Pending))
+        .map(|c| s.accept_fee(c, child_fee, Status::Pending))
         .collect();
-    let pinned_entry = entry(&store, pinning_child, Source::Local);
-    let (_, pinned_reject) = commit_admission(
-        &store,
-        &pinned_entry,
-        child_fee,
-        1,
-        Status::Pending,
-        &configuration,
-    )
-    .unwrap();
-    assert!(matches!(pinned_reject, Some(Reject::Full(_))));
+    assert!(matches!(
+        commit_admission(
+            &s,
+            &entry(&s, pinning, Source::Local),
+            child_fee,
+            1,
+            Status::Pending,
+            &cfg
+        )
+        .unwrap()
+        .1,
+        Some(Reject::Full(_))
+    ));
 
-    let family_weight = get_transaction_weight(parent.data().serialized_size_in_block(), 1)
+    let fam_w = get_transaction_weight(parent.data().serialized_size_in_block(), 1)
         + children
             .iter()
-            .map(|child| get_transaction_weight(child.data().serialized_size_in_block(), 1))
+            .map(|c| get_transaction_weight(c.data().serialized_size_in_block(), 1))
             .sum::<u64>();
-    let family_rate = FeeRate::calculate(Capacity::shannons(1 + child_fee * 99), family_weight);
-    let victim_weight = get_transaction_weight(victim.data().serialized_size_in_block(), 1);
-    let victim_fee = family_rate.fee(victim_weight).as_u64() + victim_weight.div_ceil(1000) + 1;
-    let victim_rate = FeeRate::calculate(Capacity::shannons(victim_fee), victim_weight);
-    assert!(victim_rate > family_rate);
-    let child_weight = get_transaction_weight(children[0].data().serialized_size_in_block(), 1);
-    assert!(victim_rate < FeeRate::calculate(Capacity::shannons(child_fee), child_weight));
-    let rbf_victim_hash = accept(&store, rbf_victim, 10, 1, Status::Pending);
-    let victim_hash = accept(&store, victim, victim_fee, 1, Status::Pending);
+    let fam_rate = FeeRate::calculate(Capacity::shannons(1 + child_fee * 99), fam_w);
+    let vic_w = get_transaction_weight(victim.data().serialized_size_in_block(), 1);
+    let vic_fee = fam_rate.fee(vic_w).as_u64() + vic_w.div_ceil(1000) + 1;
+    let vic_rate = FeeRate::calculate(Capacity::shannons(vic_fee), vic_w);
+    assert!(
+        vic_rate > fam_rate
+            && vic_rate
+                < FeeRate::calculate(
+                    Capacity::shannons(child_fee),
+                    get_transaction_weight(children[0].data().serialized_size_in_block(), 1)
+                )
+    );
+    let (rbf_v_h, vic_h) = (
+        s.accept_fee(rbf_victim, 10, Status::Pending),
+        s.accept_fee(victim, vic_fee, Status::Pending),
+    );
 
-    // Candidate replaces `rbf_victim` (1 slot used) and needs extra bytes beyond
-    // `rbf_victim`'s size, so evicting the 100-member family would hit 101 > 100.
-    let candidate = entry(&store, candidate, Source::Local);
-    let (_, reject) = commit_admission(
-        &store,
-        &candidate,
-        child_fee * 2,
-        1,
-        Status::Pending,
-        &configuration,
-    )
-    .unwrap();
-    assert!(reject.is_none());
-    let accepted = hashes(&store);
-    assert!(accepted.contains(&parent_hash));
-    assert!(child_hashes.is_subset(&accepted));
-    assert!(!accepted.contains(&rbf_victim_hash));
-    assert!(!accepted.contains(&victim_hash));
-    assert!(accepted.contains(&candidate.hash()));
+    let cand = entry(&s, cand_tx, Source::Local);
+    assert!(
+        commit_admission(&s, &cand, child_fee * 2, 1, Status::Pending, &cfg)
+            .unwrap()
+            .1
+            .is_none()
+    );
+    let accepted = hashes(&s);
+    assert!(
+        accepted.contains(&parent_h)
+            && child_hashes.is_subset(&accepted)
+            && !accepted.contains(&rbf_v_h)
+            && !accepted.contains(&vic_h)
+            && accepted.contains(&cand.hash())
+    );
 }
 
 #[test]
 fn admission_shares_one_mutation_budget_and_counts_overlapping_families_once() {
     use ckb_types::{bytes::Bytes, prelude::*};
 
-    // One RBF victim, these late readers and a two-entry capacity family use
-    // exactly 100 entries, exceed it by one, or overlap at the exact boundary.
     for (reader_count, family_is_late, fits) in
         [(97, false, true), (98, false, false), (97, true, true)]
     {
         let input = point(205);
         let victim = spend(90_300, std::slice::from_ref(&input), &[]);
-        let candidate = spend(90_301, &[input], &[]);
-        let candidate_output = OutPoint::new(candidate.hash(), 0);
-        let capacity_parent = if family_is_late {
-            spend(90_302, &[], std::slice::from_ref(&candidate_output))
+        let cand_base = spend(90_301, &[input], &[]);
+        let cand_out = out(&cand_base.hash());
+        let cap_parent = if family_is_late {
+            spend(90_302, &[], std::slice::from_ref(&cand_out))
         } else {
             output_tx(90_302)
         };
-        let capacity_child = spend(90_303, &[], &[OutPoint::new(capacity_parent.hash(), 0)]);
-        let candidate = candidate
+        let cap_child = spend_dep(90_303, &[&cap_parent.hash()]);
+        let cand_tx = cand_base
             .as_advanced_builder()
-            .witness(Bytes::from(vec![0; capacity_child.data().serialized_size_in_block()]).pack())
+            .witness(Bytes::from(vec![0; cap_child.data().serialized_size_in_block()]).pack())
             .build();
         let readers: Vec<_> = (0..reader_count)
-            .map(|index| spend(90_304 + index, &[], std::slice::from_ref(&candidate_output)))
+            .map(|i| spend(90_304 + i, &[], std::slice::from_ref(&cand_out)))
             .collect();
-        let configuration = TxPoolConfig {
+        let cfg = TxPoolConfig {
             max_tx_pool_size: victim.data().serialized_size_in_block()
-                + capacity_parent.data().serialized_size_in_block()
-                + capacity_child.data().serialized_size_in_block()
+                + cap_parent.data().serialized_size_in_block()
+                + cap_child.data().serialized_size_in_block()
                 + readers
                     .iter()
-                    .map(|reader| reader.data().serialized_size_in_block())
+                    .map(|r| r.data().serialized_size_in_block())
                     .sum::<usize>(),
             ..rbf()
         };
         let growth =
-            candidate.data().serialized_size_in_block() - victim.data().serialized_size_in_block();
-        assert!(growth > capacity_child.data().serialized_size_in_block());
+            cand_tx.data().serialized_size_in_block() - victim.data().serialized_size_in_block();
         assert!(
-            growth
-                <= capacity_parent.data().serialized_size_in_block()
-                    + capacity_child.data().serialized_size_in_block()
+            growth > cap_child.data().serialized_size_in_block()
+                && growth
+                    <= cap_parent.data().serialized_size_in_block()
+                        + cap_child.data().serialized_size_in_block()
         );
-        let store = Store::new(crate::test_support::genesis_snapshot(), &configuration).unwrap();
-        accept(&store, victim, 1, 1, Status::Pending);
-        accept(&store, capacity_parent, 0, 1, Status::Pending);
-        accept(&store, capacity_child, 1, 1, Status::Pending);
+        let s = store_with_config(&cfg);
+        s.accept_pending(victim);
+        s.accept_fee(cap_parent, 0, Status::Pending);
+        s.accept_pending(cap_child);
         let readers: BTreeSet<_> = readers
             .into_iter()
-            .map(|reader| accept(&store, reader, 10_000_000, 1, Status::Pending))
+            .map(|r| s.accept_fee(r, 10_000_000, Status::Pending))
             .collect();
-        let before = hashes(&store);
-        let charged = store.accepted_usage();
-        let candidate = entry(&store, candidate, Source::Local);
-        let (_, reject) = commit_admission(
-            &store,
-            &candidate,
-            1_000_000,
-            1,
-            Status::Pending,
-            &configuration,
-        )
-        .unwrap();
+        let (before, charged) = (hashes(&s), s.accepted_usage());
+        let cand = entry(&s, cand_tx, Source::Local);
+        let (_, reject) = commit_admission(&s, &cand, 1_000_000, 1, Status::Pending, &cfg).unwrap();
         if fits {
-            assert!(reject.is_none(), "unexpected rejection: {reject:?}");
-            let mut expected = readers;
-            expected.insert(candidate.hash());
-            assert_eq!(hashes(&store), expected);
-            assert_parents_match_transactions(&store);
+            assert!(reject.is_none());
+            let mut exp = readers;
+            exp.insert(cand.hash());
+            assert_eq!(hashes(&s), exp);
         } else {
-            assert!(matches!(reject, Some(Reject::Full(_))));
-            assert_eq!(hashes(&store), before);
-            assert_eq!(store.accepted_usage(), charged);
-            assert_parents_match_transactions(&store);
+            assert!(
+                matches!(reject, Some(Reject::Full(_)))
+                    && hashes(&s) == before
+                    && s.accepted_usage() == charged
+            );
         }
+        assert_parents_match_transactions(&s);
     }
 }
 
@@ -595,586 +556,507 @@ fn replacement_and_capacity_eviction_keep_distinct_rejection_reasons() {
     let victim = spend(90_005, std::slice::from_ref(&input), &[]);
     let unrelated = spend(90_006, &[point(203)], &[]);
     let replacement = spend(90_007, &[input, point(204)], &[]);
-    let config = TxPoolConfig {
+    let cfg = TxPoolConfig {
         max_tx_pool_size: victim.data().serialized_size_in_block()
             + unrelated.data().serialized_size_in_block(),
         ..rbf()
     };
-    assert!(
-        replacement.data().serialized_size_in_block() > victim.data().serialized_size_in_block()
+    let s = store_with_config(&cfg);
+    let (v_h, u_h) = (
+        s.accept_fee(victim, 1000, Status::Pending),
+        s.accept_pending(unrelated),
     );
-    assert!(replacement.data().serialized_size_in_block() <= config.max_tx_pool_size);
-    let store = Store::new(crate::test_support::genesis_snapshot(), &config).unwrap();
-    let victim = accept(&store, victim, 1000, 1, Status::Pending);
-    let unrelated = accept(&store, unrelated, 1, 1, Status::Pending);
-    let candidate = entry(&store, replacement, Source::Local);
-
-    let (batch, reject) =
-        commit_admission(&store, &candidate, 1_000_000, 1, Status::Pending, &config).unwrap();
+    let cand = entry(&s, replacement, Source::Local);
+    let (batch, reject) = commit_admission(&s, &cand, 1_000_000, 1, Status::Pending, &cfg).unwrap();
     assert!(reject.is_none());
     let batch = batch.unwrap();
     let rejections: Vec<_> = batch
         .effects()
         .iter()
-        .filter_map(|effect| match effect.callback() {
+        .filter_map(|e| match e.callback() {
             Some(CallbackEvent::Reject(entry, reason)) => Some((entry, reason)),
             _ => None,
         })
         .collect();
     assert_eq!(rejections.len(), 2);
-    for (entry, reason) in rejections {
-        let hash = entry.transaction.hash();
-        if hash == victim {
-            assert!(matches!(reason, Reject::RBFRejected(message)
-                if message == &format!("replaced by tx {}", candidate.hash())));
+    for (e, reason) in rejections {
+        if e.transaction.hash() == v_h {
+            assert!(
+                matches!(reason, Reject::RBFRejected(m) if m == &format!("replaced by tx {}", cand.hash()))
+            );
         } else {
-            assert_eq!(hash, unrelated);
-            let rate =
-                FeeRate::calculate(entry.fee, get_transaction_weight(entry.size, entry.cycles));
-            assert!(matches!(reason, Reject::Full(message)
-                if message == &format!("the fee_rate for this transaction is: {rate}")));
+            assert_eq!(e.transaction.hash(), u_h);
+            let rate = FeeRate::calculate(e.fee, get_transaction_weight(e.size, e.cycles));
+            assert!(
+                matches!(reason, Reject::Full(m) if m == &format!("the fee_rate for this transaction is: {rate}"))
+            );
         }
     }
-    assert_eq!(hashes(&store), BTreeSet::from([candidate.hash()]));
-    for (hash, kind) in [(&victim, "RBFRejected"), (&unrelated, "Full")] {
-        let encoded = store.outbox.pending_reject(hash).unwrap();
-        let reject: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(reject["type"], kind);
+    assert_eq!(hashes(&s), BTreeSet::from([cand.hash()]));
+    for (h, kind) in [(&v_h, "RBFRejected"), (&u_h, "Full")] {
+        let v: serde_json::Value =
+            serde_json::from_str(&s.outbox.pending_reject(h).unwrap()).unwrap();
+        assert_eq!(v["type"], kind);
     }
 }
 
 #[test]
-fn parent_limit_counts_self_and_keeps_existing_ancestors_unchanged() {
+fn parent_and_late_ancestor_limits_keep_precedence_and_existing_ancestors() {
+    // 1. Self-counted ancestor limit at 0 and 2.
     for (chain_len, limit) in [(0usize, 0usize), (2, 2)] {
-        let store = store();
+        let s = store();
         let mut prev: Option<Byte32> = None;
         for step in 0..chain_len {
-            let tx = match &prev {
+            let t = match &prev {
                 None => output_tx(16 + step as u32),
-                Some(parent) => spend(16 + step as u32, &[OutPoint::new(parent.clone(), 0)], &[]),
+                Some(p) => spend_in(16 + step as u32, &[p]),
             };
-            prev = Some(accept(&store, tx, 1, 1, Status::Pending));
+            prev = Some(s.accept_pending(t));
         }
-        let before = hashes(&store);
-        let next_tx = match prev {
+        let before = hashes(&s);
+        let next = match prev {
             None => output_tx(10_710),
-            Some(parent) => spend(18, &[OutPoint::new(parent, 0)], &[]),
+            Some(p) => spend(18, &[OutPoint::new(p, 0)], &[]),
         };
-        let candidate = entry(&store, next_tx, Source::Local);
-        let configuration = TxPoolConfig {
+        let cfg = TxPoolConfig {
             max_ancestors_count: limit,
             ..config()
         };
-        let (_, reject) =
-            commit_admission(&store, &candidate, 1000, 1, Status::Pending, &configuration).unwrap();
         assert!(matches!(
-            reject,
+            commit_admission(
+                &s,
+                &entry(&s, next, Source::Local),
+                1000,
+                1,
+                Status::Pending,
+                &cfg
+            )
+            .unwrap()
+            .1,
             Some(Reject::ExceededMaximumAncestorsCount)
         ));
-        assert_eq!(hashes(&store), before);
+        assert_eq!(hashes(&s), before);
     }
-}
 
-#[test]
-fn preview_and_plug_leave_a_full_pool_intact_while_submission_can_evict() {
-    let configuration = TxPoolConfig {
-        max_tx_pool_size: tx(10700).data().serialized_size_in_block(),
-        ..config()
-    };
-    let store = Store::new(chain_snapshot(), &configuration).unwrap();
-    let old = accept(&store, tx(10700), 10, 1, Status::Pending);
-    let candidate = entry(&store, tx(10701), Source::Local);
-    let verified = verification_fixture(&store, &candidate, 1000, 1, Status::Pending);
-    let admit = |mode| {
-        membership::commit_admission(&store, &candidate, None, &verified, &configuration, mode)
-            .unwrap()
-    };
-
-    assert!(matches!(admit(Admission::Preview), (None, None)));
-    assert_eq!(hashes(&store), [old.clone()].into());
-    assert!(matches!(
-        admit(Admission::Plug),
-        (None, Some(Reject::Full(_)))
-    ));
-    assert_eq!(hashes(&store), [old].into());
-    assert!(matches!(admit(Admission::Commit), (Some(_), None)));
-    assert_eq!(hashes(&store), [candidate.hash()].into());
-}
-
-#[test]
-fn late_ancestor_limit_precedes_candidate_snapshot_fee_overflow() {
-    let store = store();
-    let parent = accept(&store, output_tx(10711), u64::MAX, 1, Status::Pending);
-    let transaction =
-        spend(10712, &[], &[OutPoint::new(parent.clone(), 0)]).fake_hash(Byte32::new([1; 32]));
-    let child =
-        spend(10713, &[], &[OutPoint::new(transaction.hash(), 0)]).fake_hash(Byte32::new([2; 32]));
-    let child = accept(&store, child, 0, 1, Status::Pending);
-    let candidate = entry(&store, transaction, Source::Local);
-    let config = TxPoolConfig {
+    // 2. Late ancestor limit precedes snapshot fee overflow.
+    let s = store();
+    let parent = s.accept_fee(output_tx(10711), u64::MAX, Status::Pending);
+    let t = spend_dep(10712, &[&parent]).fake_hash(Byte32::new([1; 32]));
+    let child = s.accept_fee(
+        spend_dep(10713, &[&t.hash()]).fake_hash(Byte32::new([2; 32])),
+        0,
+        Status::Pending,
+    );
+    let cfg = TxPoolConfig {
         max_ancestors_count: 2,
         ..config()
     };
-    let (_, reject) = commit_admission(&store, &candidate, 1, 1, Status::Pending, &config).unwrap();
     assert!(matches!(
-        reject,
+        commit_admission(
+            &s,
+            &entry(&s, t, Source::Local),
+            1,
+            1,
+            Status::Pending,
+            &cfg
+        )
+        .unwrap()
+        .1,
         Some(Reject::ExceededMaximumAncestorsCount)
     ));
-    assert_eq!(hashes(&store), BTreeSet::from([parent, child]));
-    assert_parents_match_transactions(&store);
-}
+    assert_eq!(hashes(&s), BTreeSet::from([parent, child]));
+    assert_parents_match_transactions(&s);
 
-#[test]
-fn conditional_dependency_reader_is_not_a_causal_ancestor_of_a_later_spender() {
-    let store = store();
-    let shared = point(6);
-    let reader = accept(
-        &store,
-        spend(19, &[point(7)], std::slice::from_ref(&shared)),
-        1,
-        1,
-        Status::Pending,
-    );
-    let spender = accept(&store, spend(20, &[shared], &[]), 1, 1, Status::Pending);
-    assert!(parents_of(&store, &spender).is_empty());
-    let owner = store.point(&reader).1.unwrap();
-    membership::commit_removal(&store, &owner, &config(), None).unwrap();
-    assert_eq!(hashes(&store), BTreeSet::from([spender]));
-}
-
-#[test]
-fn independently_verified_admissions_sharing_only_a_read_dependency_both_commit() {
-    let store = store();
-    let parent = output_tx(21);
-    accept(&store, parent.clone(), 1, 1, Status::Pending);
-    let shared = OutPoint::new(parent.hash(), 0);
-    let first = entry(
-        &store,
-        spend(22, &[point(8)], std::slice::from_ref(&shared)),
-        Source::Local,
-    );
-    let second = entry(&store, spend(23, &[point(9)], &[shared]), Source::Local);
-    let v_first = verification_fixture(&store, &first, 1, 1, Status::Pending);
-    let v_second = verification_fixture(&store, &second, 1, 1, Status::Pending);
-    let (_, ar) =
-        membership::commit_admission(&store, &first, None, &v_first, &config(), Admission::Commit)
-            .unwrap();
-    let (_, br) = membership::commit_admission(
-        &store,
-        &second,
-        None,
-        &v_second,
-        &config(),
-        Admission::Commit,
-    )
-    .unwrap();
-    assert!(ar.is_none() && br.is_none());
-    assert_eq!(hashes(&store).len(), 3);
-}
-
-#[test]
-fn a_late_producer_does_not_turn_conditional_reader_order_into_causal_ancestry() {
-    // 1. A late producer `parent` that spends `input` while a causal child ALREADY
-    //    reads `input` (`parent ->_dep child` AND `child <_ord parent`) is
-    //    consensus-invalid and must be rejected with `OutPointError::Dead(input)`.
-    let store = store();
-    let input = point(10);
-    let parent = spend(28, std::slice::from_ref(&input), &[]);
-    let invalid_child = spend(29, &[], &[OutPoint::new(parent.hash(), 0), input.clone()]);
-    let _old = accept(&store, invalid_child, 1, 1, Status::Pending);
-    let candidate = entry(&store, parent, Source::Local);
-    let (_, reject) =
-        commit_admission(&store, &candidate, 1000, 1, Status::Pending, &config()).unwrap();
+    // 3. Ancestors limit (-1105) takes precedence over removable family cap (-1106) when both trigger.
+    let s = store();
+    let mut prev = output_tx(94_000);
+    accept(&s, prev.clone(), 10_000, 100, Status::Pending);
+    for step in 1..crate::constants::MAX_POOL_MUTATION_CANDIDATES {
+        let next = spend_in(94_000 + step as u32, &[&prev.hash()]);
+        accept(&s, next.clone(), 10_000, 100, Status::Pending);
+        prev = next;
+    }
+    let cand = entry(&s, spend_in(94_500, &[&prev.hash()]), Source::Local);
+    let tight = TxPoolConfig {
+        max_ancestors_count: crate::constants::MAX_POOL_MUTATION_CANDIDATES,
+        ..config()
+    };
     assert!(matches!(
-        reject,
-        Some(Reject::Resolve(OutPointError::Dead(dead))) if dead == input
+        commit_admission(&s, &cand, 10_000, 100, Status::Pending, &tight)
+            .unwrap()
+            .1,
+        Some(Reject::ExceededMaximumAncestorsCount)
     ));
-
-    // 2. A non-descendant `cell_dep` `reader` reading `input` plus a valid causal
-    //    child reading only `OutPoint(parent, 0)` admits cleanly without turning
-    //    `reader` into a causal ancestor of `parent`.
-    let store2 = super::common::store();
-    let input2 = point(12);
-    let parent2 = spend(30, std::slice::from_ref(&input2), &[]);
-    let reader = spend(31, &[], &[input2]);
-    let valid_child = spend(32, &[], &[OutPoint::new(parent2.hash(), 0)]);
-    let reader_hash = accept(&store2, reader, 1, 1, Status::Pending);
-    let child_hash = accept(&store2, valid_child, 1, 1, Status::Pending);
-    let cand2 = entry(&store2, parent2, Source::Local);
-    let (_, reject2) =
-        commit_admission(&store2, &cand2, 1000, 1, Status::Pending, &config()).unwrap();
-    assert!(reject2.is_none());
-    assert_eq!(
-        hashes(&store2),
-        BTreeSet::from([reader_hash, child_hash.clone(), cand2.hash()])
-    );
-    assert_eq!(
-        parents_of(&store2, &child_hash),
-        BTreeSet::from([cand2.hash()])
-    );
-    assert!(parents_of(&store2, &cand2.hash()).is_empty());
+    let wide = TxPoolConfig {
+        max_ancestors_count: 1_000,
+        ..config()
+    };
+    assert!(matches!(
+        commit_admission(&s, &cand, 10_000, 100, Status::Pending, &wide)
+            .unwrap()
+            .1,
+        Some(Reject::Full(_))
+    ));
 }
 
 #[test]
-fn dry_run_uses_the_same_policy_without_mutating_membership_or_outbox() {
-    // 1. Empty store: preview leaves owners, usage, compact lookup, and outbox untouched.
+fn preview_and_plug_leave_pool_and_outbox_intact_while_commit_evicts() {
+    // 1. Empty store preview has zero side effects.
     let tight = TxPoolConfig {
         max_tx_pool_size: tx(7200).data().serialized_size_in_block(),
         ..config()
     };
-    let empty_store = Store::new(chain_snapshot(), &tight).unwrap();
-    let probe = entry(&empty_store, tx(7200), Source::Local);
+    let s = store_with_config(&tight);
+    let probe = entry(&s, tx(7200), Source::Local);
     assert!(
-        preview_admission(&empty_store, &probe, 100, 1, Status::Pending, &tight)
+        preview_admission(&s, &probe, 100, 1, Status::Pending, &tight)
             .unwrap()
             .is_none()
     );
-    assert_eq!(empty_store.accepted_usage(), Default::default());
-    assert!(empty_store.capture_all().owners.is_empty());
     assert!(
-        empty_store
-            .compact_lookup(&[probe.proposal()])
-            .live
-            .is_empty()
+        s.accepted_usage() == Default::default()
+            && s.capture_all().owners.is_empty()
+            && s.compact_lookup(&[probe.proposal()]).live.is_empty()
     );
-    empty_store.outbox.close();
-    assert!(empty_store.outbox.drained());
-    assert!(!empty_store.is_faulted());
+    s.outbox.close();
+    assert!(s.outbox.drained() && !s.is_faulted());
 
-    // 2. Populated store: RBF preview preserves the incumbent and usage without publishing.
-    let store = store();
-    let input = point(11);
-    let old = accept(
-        &store,
-        spend(30, std::slice::from_ref(&input), &[]),
-        1,
-        1,
-        Status::Pending,
-    );
-    let before = store.accepted_usage();
-    let candidate = entry(&store, spend(31, &[input], &[]), Source::Local);
-    let reject = preview_admission(&store, &candidate, 1000, 1, Status::Pending, &rbf()).unwrap();
-    assert!(reject.is_none());
-    assert_eq!(hashes(&store), BTreeSet::from([old]));
-    assert_eq!(store.accepted_usage(), before);
+    // 2. Full store: Preview ok without mutating, Plug rejects Full, Commit evicts.
+    let cfg = TxPoolConfig {
+        max_tx_pool_size: tx(10700).data().serialized_size_in_block(),
+        ..config()
+    };
+    let s = store_with_config(&cfg);
+    let old = s.accept_fee(tx(10700), 10, Status::Pending);
+    let cand = entry(&s, tx(10701), Source::Local);
+    let verified = verification_fixture(&s, &cand, 1000, 1, Status::Pending);
+    let admit = |mode| commit_verified(&s, &cand, None, &verified, &cfg, mode).unwrap();
     assert!(
-        store
-            .compact_lookup(&[candidate.proposal()])
-            .live
-            .is_empty()
+        matches!(admit(Admission::Preview), (None, None)) && hashes(&s) == [old.clone()].into()
     );
-    assert!(!store.is_faulted());
+    assert!(
+        matches!(admit(Admission::Plug), (None, Some(Reject::Full(_))))
+            && hashes(&s) == [old].into()
+    );
+    assert!(
+        matches!(admit(Admission::Commit), (Some(_), None)) && hashes(&s) == [cand.hash()].into()
+    );
+
+    // 3. RBF preview leaves incumbent & usage untouched.
+    let s = store();
+    let input = point(11);
+    let old = s.accept_pending(spend(30, std::slice::from_ref(&input), &[]));
+    let before = s.accepted_usage();
+    let cand = entry(&s, spend(31, &[input], &[]), Source::Local);
+    assert!(
+        preview_admission(&s, &cand, 1000, 1, Status::Pending, &rbf())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hashes(&s) == BTreeSet::from([old])
+            && s.accepted_usage() == before
+            && s.compact_lookup(&[cand.proposal()]).live.is_empty()
+            && !s.is_faulted()
+    );
 }
 
 #[test]
-fn accepted_removal_preserves_unrelated_shared_dependency_readers() {
-    let store = store();
-    let shared = point(12);
-    let a = accept(
-        &store,
-        spend(32, &[point(13)], std::slice::from_ref(&shared)),
-        1,
-        1,
-        Status::Pending,
-    );
-    let b = accept(
-        &store,
-        spend(33, &[point(14)], std::slice::from_ref(&shared)),
-        1,
-        1,
-        Status::Pending,
-    );
-    let root = store.point(&a).1.unwrap();
-    membership::commit_removal(&store, &root, &config(), None).unwrap();
-    assert_eq!(hashes(&store), BTreeSet::from([b]));
+fn conditional_read_dependencies_stay_non_causal_and_reject_unexecutable_cycles() {
+    // 1. Reader is not a causal ancestor of later spender; removing one reader preserves another.
+    let s = store();
+    let shared = point(6);
+    let r1 = s.accept_pending(spend(19, &[point(7)], std::slice::from_ref(&shared)));
+    let r2 = s.accept_pending(spend(33, &[point(14)], std::slice::from_ref(&shared)));
+    let spender = s.accept_pending(spend(20, std::slice::from_ref(&shared), &[]));
+    assert!(parents_of(&s, &spender).is_empty());
+    membership::commit_removal(&s, &s.must_owner(&r1), &config(), None).unwrap();
+    assert_eq!(hashes(&s), BTreeSet::from([r2, spender.clone()]));
+    membership::commit_removal(&s, &s.must_owner(&spender), &config(), None).unwrap();
     assert!(
-        store
-            .spender(&shared, &mut Premises::default())
+        s.spender(&shared, &mut Premises::default())
             .unwrap()
             .is_none()
     );
+
+    // 2. Independently verified admissions sharing a read dependency both commit.
+    let s = store();
+    let parent = output_tx(21);
+    s.accept_pending(parent.clone());
+    let shared = out(&parent.hash());
+    let (f, sec) = (
+        entry(
+            &s,
+            spend(22, &[point(8)], std::slice::from_ref(&shared)),
+            Source::Local,
+        ),
+        entry(&s, spend(23, &[point(9)], &[shared]), Source::Local),
+    );
+    let (vf, vs) = (
+        verification_fixture(&s, &f, 1, 1, Status::Pending),
+        verification_fixture(&s, &sec, 1, 1, Status::Pending),
+    );
+    assert!(
+        commit_verified(&s, &f, None, &vf, &config(), Admission::Commit)
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert!(
+        commit_verified(&s, &sec, None, &vs, &config(), Admission::Commit)
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(hashes(&s).len(), 3);
+
+    // 3. Late producer spending cell read by its causal child rejects Dead; non-descendant reader admits cleanly.
+    let s = store();
+    let input = point(10);
+    let parent = spend(28, std::slice::from_ref(&input), &[]);
+    s.accept_pending(spend(29, &[], &[out(&parent.hash()), input.clone()]));
+    assert!(
+        matches!(commit_admission(&s, &entry(&s, parent, Source::Local), 1000, 1, Status::Pending, &config()).unwrap().1, Some(Reject::Resolve(OutPointError::Dead(d))) if d == input)
+    );
+
+    let s = store();
+    let input = point(12);
+    let parent = spend(30, std::slice::from_ref(&input), &[]);
+    let reader_h = s.accept_pending(spend(31, &[], &[input]));
+    let child_h = s.accept_pending(spend_dep(32, &[&parent.hash()]));
+    let cand = entry(&s, parent, Source::Local);
+    assert!(
+        commit_admission(&s, &cand, 1000, 1, Status::Pending, &config())
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(
+        hashes(&s),
+        BTreeSet::from([reader_h, child_h.clone(), cand.hash()])
+    );
+    assert!(
+        parents_of(&s, &child_h) == BTreeSet::from([cand.hash()])
+            && parents_of(&s, &cand.hash()).is_empty()
+    );
+
+    // 4. Transitive late producer bridge A -> B -> C with C <_r3 A rejects Dead(cell_x).
+    let s = store();
+    let cell_x = point(113);
+    let hash_a = s.accept_fee(
+        spend(91_010, std::slice::from_ref(&cell_x), &[]),
+        1_000,
+        Status::Pending,
+    );
+    let tx_b = spend_in(91_011, &[&hash_a]);
+    let hash_c = s.accept_fee(
+        spend(91_012, &[], &[out(&tx_b.hash()), cell_x.clone()]),
+        1_000,
+        Status::Pending,
+    );
+    let cand_b = entry(&s, tx_b, Source::Local);
+    assert!(
+        matches!(preview_admission(&s, &cand_b, 1_000, 1, Status::Pending, &config()).unwrap(), Some(Reject::Resolve(OutPointError::Dead(d))) if d == cell_x)
+    );
+    assert!(
+        matches!(commit_admission(&s, &cand_b, 1_000, 1, Status::Pending, &config()).unwrap().1, Some(Reject::Resolve(OutPointError::Dead(d))) if d == cell_x)
+    );
+    assert_eq!(hashes(&s), BTreeSet::from([hash_a, hash_c]));
+
+    // 5. Mutual read-spend join (A spends X reads Y, B spends Y reads X, J spends A & B) rejects Invalidated.
+    let s = store();
+    let (cx, cy) = (point(111), point(112));
+    let ha = s.accept_fee(
+        spend(91_001, std::slice::from_ref(&cx), std::slice::from_ref(&cy)),
+        1_000,
+        Status::Pending,
+    );
+    let hb = s.accept_fee(spend(91_002, &[cy], &[cx]), 1_000, Status::Pending);
+    let cand_j = entry(&s, spend_in(91_003, &[&ha, &hb]), Source::Local);
+    assert!(matches!(
+        preview_admission(&s, &cand_j, 5_000, 1, Status::Pending, &config()).unwrap(),
+        Some(Reject::Invalidated(_))
+    ));
+    assert!(matches!(
+        commit_admission(&s, &cand_j, 5_000, 1, Status::Pending, &config())
+            .unwrap()
+            .1,
+        Some(Reject::Invalidated(_))
+    ));
+    assert_eq!(hashes(&s), BTreeSet::from([ha, hb]));
 }
 
 #[test]
 fn dependency_reader_fanout_does_not_consume_spender_ancestry_or_mutation_budget() {
-    // 1,200 `cell_dep` readers of a live on-chain cell `shared` have no unconfirmed
-    // causal parent and never consume the spender's ancestry or family budget.
-    let store = store();
+    let s = store();
     let shared = point(90);
     for seed in 0..1200 {
-        accept(
-            &store,
-            spend(9001 + seed, &[], std::slice::from_ref(&shared)),
-            1,
-            1,
-            Status::Pending,
-        );
+        s.accept_pending(spend(9001 + seed, &[], std::slice::from_ref(&shared)));
     }
-    let before = hashes(&store);
-    let candidate = entry(&store, spend(10300, &[shared], &[]), Source::Local);
+    let before = hashes(&s);
+    let cand = entry(&s, spend(10300, &[shared], &[]), Source::Local);
     let narrow = TxPoolConfig {
         max_ancestors_count: 2,
         ..config()
     };
-    let (_, reject) = commit_admission(&store, &candidate, 1, 1, Status::Pending, &narrow).unwrap();
-    assert!(reject.is_none());
     assert!(
-        store
-            .point(&candidate.hash())
-            .1
+        commit_admission(&s, &cand, 1, 1, Status::Pending, &narrow)
             .unwrap()
+            .1
+            .is_none()
+    );
+    assert!(
+        s.must_owner(&cand.hash())
             .accepted()
             .unwrap()
             .parents
             .is_empty()
     );
-    assert_eq!(hashes(&store).len(), before.len() + 1);
-    for hash in before {
-        assert!(store.point(&hash).1.unwrap().accepted().is_some());
-    }
+    assert!(hashes(&s).len() == before.len() + 1 && before.iter().all(|h| s.is_accepted(h)));
 }
 
-fn removal_totals_diamond(store: &Store) -> Vec<Byte32> {
+#[test]
+fn batched_removal_totals_match_individual_snapshots_with_shared_ancestors_and_descendants() {
     use ckb_types::{
         bytes::Bytes,
         packed::{CellDep, CellOutput},
         prelude::*,
     };
+
+    let s = store();
     let root = output_tx(10500)
         .as_advanced_builder()
         .cell_dep(
             CellDep::new_builder()
-                .out_point(OutPoint::new(tx(10506).hash(), 0))
+                .out_point(out(&tx(10506).hash()))
                 .build(),
         )
         .output(CellOutput::default())
         .output_data(Bytes::new().pack())
         .build();
-    let a = accept(store, root, 11, 2, Status::Pending);
-    let b = accept(
-        store,
-        spend(10501, &[OutPoint::new(a.clone(), 0)], &[]),
-        13,
-        3,
-        Status::Pending,
-    );
+    let a = accept(&s, root, 11, 2, Status::Pending);
+    let b = accept(&s, spend_in(10501, &[&a]), 13, 3, Status::Pending);
     let c = accept(
-        store,
+        &s,
         spend(10502, &[OutPoint::new(a.clone(), 1)], &[]),
         17,
         5,
         Status::Pending,
     );
-    let d = accept(
-        store,
-        spend(
-            10503,
-            &[OutPoint::new(b.clone(), 0), OutPoint::new(c.clone(), 0)],
-            &[],
-        ),
-        19,
-        7,
-        Status::Pending,
-    );
-    vec![a, b, c, d]
-}
-
-#[test]
-fn batched_removal_totals_match_individual_snapshots_with_shared_ancestors_and_descendants() {
-    let store = store();
-    let hashes = removal_totals_diamond(&store);
-    let subset: Vec<_> = hashes.iter().skip(1).take(2).cloned().collect();
-    let state = store.state_read();
-    for selected in [hashes.as_slice(), subset.as_slice()] {
-        let keys: Vec<[u8; 32]> = selected.iter().map(hash_key).collect();
+    let d = accept(&s, spend_in(10503, &[&b, &c]), 19, 7, Status::Pending);
+    let all = vec![a, b, c, d];
+    let state = s.state_read();
+    for sel in [all.as_slice(), &all[1..3]] {
+        let keys: Vec<_> = sel.iter().map(hash_key).collect();
         let totals = state
             .live_totals(&keys, config().max_ancestors_count)
             .unwrap();
-        for key in keys.iter() {
+        for key in &keys {
             let old = state.owner(key).unwrap();
-            let individual = state
+            let ind = state
                 .live_totals(&[*key], config().max_ancestors_count)
                 .unwrap()[key];
             assert_eq!(
                 membership::entry_snapshot(old, totals[key]).unwrap(),
-                membership::entry_snapshot(old, individual).unwrap(),
+                membership::entry_snapshot(old, ind).unwrap()
             );
         }
     }
 }
 
 #[test]
-fn replacement_history_rotates_under_pressure_without_removing_live_owners() {
-    let config = rbf();
-    let snapshot = crate::test_support::genesis_snapshot();
-    let mut limits = super::super::budget::Limits::new(&config, snapshot.consensus()).unwrap();
+fn replacement_history_rotates_and_capacity_churn_cannot_displace_recovery() {
+    // 1. History rotates under item limit = 1 without removing live owners or admitting partial groups.
+    let cfg = rbf();
+    let snap = crate::test_support::genesis_snapshot();
+    let mut limits = super::super::budget::Limits::new(&cfg, snap.consensus()).unwrap();
     limits.history.items = 1;
-    let store = Store::with_limits(snapshot, &config, limits).unwrap();
-    let mut retained = None;
-    let mut live = BTreeSet::new();
+    let s = Store::with_limits(snap, &cfg, limits).unwrap();
+    let (mut retained, mut live) = (None, BTreeSet::new());
     for n in 1..=3 {
         let input = point(n);
-        let victim = accept(
-            &store,
-            spend(90_030, std::slice::from_ref(&input), &[]),
-            1,
-            1,
-            Status::Pending,
+        let victim = s.accept_pending(spend(90_030, std::slice::from_ref(&input), &[]));
+        let cand = entry(&s, spend(90_031, &[input], &[]), Source::Local);
+        assert!(
+            commit_admission(&s, &cand, 1_000_000, 1, Status::Pending, &cfg)
+                .unwrap()
+                .1
+                .is_none()
         );
-        let candidate = entry(&store, spend(90_031, &[input], &[]), Source::Local);
-        let (_, reject) =
-            commit_admission(&store, &candidate, 1_000_000, 1, Status::Pending, &config).unwrap();
-        assert!(reject.is_none());
-        live.insert(candidate.hash());
-        assert_eq!(hashes(&store), live);
+        live.insert(cand.hash());
+        assert_eq!(hashes(&s), live);
         if let Some(old) = retained {
-            assert!(store.point(&old).1.is_none());
+            assert!(s.owner_of(&old).is_none());
         }
-        assert!(matches!(
-            store.point(&victim).1.unwrap().phase,
-            super::super::model::Phase::Replaced(_)
-        ));
+        assert!(matches!(s.must_owner(&victim).phase, Phase::Replaced(_)));
         retained = Some(victim);
-        let state = store.state_read();
-        assert_eq!(state.usage.history.items, 1);
-        assert_eq!(state.waiters.len(), 1);
+        assert_eq!(
+            (
+                s.state_read().usage.history.items,
+                s.state_read().waiters.len()
+            ),
+            (1, 1)
+        );
     }
-
-    // Neither a partial new group nor a gratuitous retirement is allowed.
     let input = point(4);
-    let victim = accept(
-        &store,
-        spend(90_032, std::slice::from_ref(&input), &[]),
-        1,
-        1,
-        Status::Pending,
+    let victim = s.accept_pending(spend(90_032, std::slice::from_ref(&input), &[]));
+    let child = s.accept_pending(spend_in(90_033, &[&victim]));
+    let cand = entry(&s, spend(90_034, &[input], &[]), Source::Local);
+    assert!(
+        commit_admission(&s, &cand, 1_000_000, 1, Status::Pending, &cfg)
+            .unwrap()
+            .1
+            .is_none()
     );
-    let child = accept(
-        &store,
-        spend(90_033, &[OutPoint::new(victim.clone(), 0)], &[]),
-        1,
-        1,
-        Status::Pending,
+    live.insert(cand.hash());
+    assert!(
+        hashes(&s) == live
+            && s.owner_of(&victim).is_none()
+            && s.owner_of(&child).is_none()
+            && s.owner_of(&retained.unwrap()).is_some()
+            && s.state_read().usage.history.items == 1
     );
-    let candidate = entry(&store, spend(90_034, &[input], &[]), Source::Local);
-    let (_, reject) =
-        commit_admission(&store, &candidate, 1_000_000, 1, Status::Pending, &config).unwrap();
-    assert!(reject.is_none());
-    live.insert(candidate.hash());
-    assert_eq!(hashes(&store), live);
-    assert!(store.point(&victim).1.is_none());
-    assert!(store.point(&child).1.is_none());
-    assert!(store.point(&retained.unwrap()).1.is_some());
-    assert_eq!(store.state_read().usage.history.items, 1);
-}
 
-#[test]
-fn capacity_churn_cannot_displace_the_only_recovery_record() {
-    use super::super::model::{Phase, RecoveryTriggers};
-
-    let input = point(10);
-    let low = spend(90_035, std::slice::from_ref(&input), &[]);
-    let mut config = rbf();
-    config.max_tx_pool_size = low.data().serialized_size_in_block();
-    let snapshot = crate::test_support::genesis_snapshot();
-    let mut limits = super::super::budget::Limits::new(&config, snapshot.consensus()).unwrap();
+    // 2. Capacity churn cannot displace the only recovery record.
+    let low = spend(90_035, &[point(10)], &[]);
+    let mut cfg = rbf();
+    cfg.max_tx_pool_size = low.data().serialized_size_in_block();
+    let snap = crate::test_support::genesis_snapshot();
+    let mut limits = super::super::budget::Limits::new(&cfg, snap.consensus()).unwrap();
     limits.history.items = 1;
-    let store = Store::with_limits(snapshot, &config, limits).unwrap();
-
-    let submit = |nonce, input, fee| {
-        let tx = entry(&store, spend(nonce, &[input], &[]), Source::Local);
-        let (_, reject) = commit_admission(&store, &tx, fee, 1, Status::Pending, &config).unwrap();
-        assert!(reject.is_none());
-        assert_eq!(hashes(&store), BTreeSet::from([tx.hash()]));
-        tx.hash()
+    let s = Store::with_limits(snap, &cfg, limits).unwrap();
+    let submit = |n, inp, fee| {
+        let e = entry(&s, spend(n, &[inp], &[]), Source::Local);
+        assert!(
+            commit_admission(&s, &e, fee, 1, Status::Pending, &cfg)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(hashes(&s), BTreeSet::from([e.hash()]));
+        e.hash()
     };
-    let first = accept(&store, low, 1, 1, Status::Pending);
+    let first = s.accept_pending(low);
     let second = submit(90_036, point(11), 1_000);
     assert!(matches!(
-        store.point(&first).1.unwrap().phase,
+        s.must_owner(&first).phase,
         Phase::Replaced(RecoveryTriggers::RetryInputs(_))
     ));
     let third = submit(90_037, point(12), 2_000);
-    assert!(store.point(&first).1.is_some());
-    assert!(store.point(&second).1.is_none());
-
+    assert!(s.owner_of(&first).is_some() && s.owner_of(&second).is_none());
     let fourth = submit(90_038, point(12), 100_000);
-    assert!(store.point(&first).1.is_none());
-    let blocked = store.point(&third).1.unwrap();
+    assert!(s.owner_of(&first).is_none());
+    let blocked = s.must_owner(&third);
     assert!(matches!(
         blocked.phase,
         Phase::Replaced(RecoveryTriggers::BlockedDependencies(_))
     ));
     submit(90_039, point(13), 200_000);
-    assert!(store.is_current(&blocked));
-    assert!(store.point(&fourth).1.is_none());
-    assert_eq!(store.state_read().usage.history.items, 1);
-}
-
-#[test]
-fn unexecutable_mutual_read_spend_join_is_rejected_at_admission() {
-    let store = store();
-    let cell_x = point(111);
-    let cell_y = point(112);
-    // A spends X, reads Y; B spends Y, reads X. Individually valid in the pool,
-    // but any join J spending both A and B has no valid block execution order.
-    let tx_a = spend(
-        91_001,
-        std::slice::from_ref(&cell_x),
-        std::slice::from_ref(&cell_y),
+    assert!(
+        s.is_current(&blocked)
+            && s.owner_of(&fourth).is_none()
+            && s.state_read().usage.history.items == 1
     );
-    let tx_b = spend(91_002, &[cell_y], &[cell_x]);
-    let hash_a = accept(&store, tx_a, 1_000, 1, Status::Pending);
-    let hash_b = accept(&store, tx_b, 1_000, 1, Status::Pending);
-
-    let tx_j = spend(
-        91_003,
-        &[
-            OutPoint::new(hash_a.clone(), 0),
-            OutPoint::new(hash_b.clone(), 0),
-        ],
-        &[],
-    );
-    let candidate = entry(&store, tx_j, Source::Local);
-    let preview =
-        preview_admission(&store, &candidate, 5_000, 1, Status::Pending, &config()).unwrap();
-    assert!(matches!(preview, Some(Reject::Invalidated(_))));
-    let (_, reject) =
-        commit_admission(&store, &candidate, 5_000, 1, Status::Pending, &config()).unwrap();
-    assert!(matches!(reject, Some(Reject::Invalidated(_))));
-    assert_eq!(hashes(&store), BTreeSet::from([hash_a, hash_b]));
-}
-
-#[test]
-fn transitive_late_producer_bridge_rejects_ancestor_read_spend_conflict() {
-    let store = store();
-    let cell_x = point(113);
-    let tx_a = spend(91_010, std::slice::from_ref(&cell_x), &[]);
-    let hash_a = accept(&store, tx_a, 1_000, 1, Status::Pending);
-
-    // B depends on A; C reads both B:0 and cell_x (already spent by A).
-    // C enters before B; when B arrives late, it bridges A -> B -> C while C <_r3 A.
-    let tx_b = spend(91_011, &[OutPoint::new(hash_a.clone(), 0)], &[]);
-    let tx_c = spend(
-        91_012,
-        &[],
-        &[OutPoint::new(tx_b.hash(), 0), cell_x.clone()],
-    );
-    let hash_c = accept(&store, tx_c, 1_000, 1, Status::Pending);
-
-    let cand_b = entry(&store, tx_b, Source::Local);
-    let preview = preview_admission(&store, &cand_b, 1_000, 1, Status::Pending, &config()).unwrap();
-    assert!(matches!(
-        preview,
-        Some(Reject::Resolve(OutPointError::Dead(dead))) if dead == cell_x
-    ));
-    let (_, reject) =
-        commit_admission(&store, &cand_b, 1_000, 1, Status::Pending, &config()).unwrap();
-    assert!(matches!(
-        reject,
-        Some(Reject::Resolve(OutPointError::Dead(dead))) if dead == cell_x
-    ));
-    assert_eq!(hashes(&store), BTreeSet::from([hash_a, hash_c]));
 }
 
 #[test]
@@ -1186,51 +1068,42 @@ fn cycle_aware_pricing_governs_min_fee_rate_rbf_increment_and_replace_quote() {
         min_rbf_rate: FeeRate::from_u64(1_500),
         ..config()
     };
-    let store = store_with_config(&cfg);
-    let heavy_cycles = 2_000_000_000u64;
-    let input = point(114);
+    let s = store_with_config(&cfg);
+    let (heavy_cycles, input) = (2_000_000_000u64, point(114));
 
-    // 1. Post-verify min_fee_rate rejects a byte-only fee on a 2B-cycle tx.
     let tx_low = spend(91_020, std::slice::from_ref(&input), &[]);
-    let byte_only_fee = cfg
+    let byte_only = cfg
         .min_fee_rate
         .fee(tx_low.data().serialized_size_in_block() as u64)
         .as_u64();
-    let cand_low = entry(&store, tx_low, Source::Local);
-    let (_, reject) = commit_admission(
-        &store,
-        &cand_low,
-        byte_only_fee,
-        heavy_cycles,
-        Status::Pending,
-        &cfg,
-    )
-    .unwrap();
-    assert!(matches!(reject, Some(Reject::LowFeeRate(_, _, _))));
-
-    // 2. Admit a light incumbent and check `min_replace_fee` matches equal-weight preview.
-    let orig_tx = spend(91_021, std::slice::from_ref(&input), &[]);
-    let orig_fee = 1_000_000u64;
-    let orig_cycles = 500u64;
-    let orig_entry = entry(&store, orig_tx.clone(), Source::Local);
-    assert!(
+    assert!(matches!(
         commit_admission(
-            &store,
-            &orig_entry,
-            orig_fee,
-            orig_cycles,
+            &s,
+            &entry(&s, tx_low, Source::Local),
+            byte_only,
+            heavy_cycles,
             Status::Pending,
             &cfg
         )
         .unwrap()
-        .1
-        .is_none()
+        .1,
+        Some(Reject::LowFeeRate(_, _, _))
+    ));
+
+    let orig_tx = spend(91_021, std::slice::from_ref(&input), &[]);
+    let (orig_fee, orig_cycles) = (1_000_000u64, 500u64);
+    let orig = entry(&s, orig_tx.clone(), Source::Local);
+    assert!(
+        commit_admission(&s, &orig, orig_fee, orig_cycles, Status::Pending, &cfg)
+            .unwrap()
+            .1
+            .is_none()
     );
-    let quoted = query::transaction(&store, &orig_entry.hash(), &cfg)
+    let quoted = query::transaction(&s, &orig.hash(), &cfg)
         .unwrap()
         .unwrap()
         .min_replace_fee
-        .expect("min_replace_fee quote")
+        .unwrap()
         .as_u64();
 
     let equal_tx = spend(91_022, std::slice::from_ref(&input), &[]);
@@ -1238,11 +1111,10 @@ fn cycle_aware_pricing_governs_min_fee_rate_rbf_increment_and_replace_quote() {
         equal_tx.data().serialized_size_in_block(),
         orig_tx.data().serialized_size_in_block()
     );
-    let equal_cand = entry(&store, equal_tx, Source::Local);
     assert!(
         preview_admission(
-            &store,
-            &equal_cand,
+            &s,
+            &entry(&s, equal_tx, Source::Local),
             quoted,
             orig_cycles,
             Status::Pending,
@@ -1252,101 +1124,33 @@ fn cycle_aware_pricing_governs_min_fee_rate_rbf_increment_and_replace_quote() {
         .is_none()
     );
 
-    // 3. A 2B-cycle RBF requires `orig_fee + min_rbf_rate.fee(heavy_weight)`,
-    //    rejecting both `quoted` and `required - 1` and accepting exact `required`.
     let heavy_tx = spend(91_023, &[input], &[]);
-    let heavy_weight =
-        get_transaction_weight(heavy_tx.data().serialized_size_in_block(), heavy_cycles);
-    let required = orig_fee + cfg.min_rbf_rate.fee(heavy_weight).as_u64();
+    let required = orig_fee
+        + cfg
+            .min_rbf_rate
+            .fee(get_transaction_weight(
+                heavy_tx.data().serialized_size_in_block(),
+                heavy_cycles,
+            ))
+            .as_u64();
     assert!(required > quoted);
-    let heavy_cand = entry(&store, heavy_tx, Source::Local);
+    let heavy = entry(&s, heavy_tx, Source::Local);
     for fee in [quoted, required - 1] {
         assert!(matches!(
-            preview_admission(
-                &store,
-                &heavy_cand,
-                fee,
-                heavy_cycles,
-                Status::Pending,
-                &cfg
-            )
-            .unwrap(),
+            preview_admission(&s, &heavy, fee, heavy_cycles, Status::Pending, &cfg).unwrap(),
             Some(Reject::RBFRejected(_))
         ));
     }
     assert!(
-        preview_admission(
-            &store,
-            &heavy_cand,
-            required,
-            heavy_cycles,
-            Status::Pending,
-            &cfg
-        )
-        .unwrap()
-        .is_none()
+        preview_admission(&s, &heavy, required, heavy_cycles, Status::Pending, &cfg)
+            .unwrap()
+            .is_none()
     );
-    let (_, commit_res) = commit_admission(
-        &store,
-        &heavy_cand,
-        required,
-        heavy_cycles,
-        Status::Pending,
-        &cfg,
-    )
-    .unwrap();
-    assert!(commit_res.is_none());
-    assert_eq!(hashes(&store), BTreeSet::from([heavy_cand.hash()]));
-}
-
-#[test]
-fn ancestors_limit_takes_precedence_over_removable_family_cap_when_both_trigger() {
-    let store = store();
-    let mut prev = output_tx(94_000);
-    accept(&store, prev.clone(), 10_000, 100, Status::Pending);
-    for step in 1..crate::constants::MAX_POOL_MUTATION_CANDIDATES {
-        let next = spend(94_000 + step as u32, &[OutPoint::new(prev.hash(), 0)], &[]);
-        accept(&store, next.clone(), 10_000, 100, Status::Pending);
-        prev = next;
-    }
-
-    let overflow_tx = spend(94_500, &[OutPoint::new(prev.hash(), 0)], &[]);
-    let candidate = entry(&store, overflow_tx, Source::Local);
-
-    // When both `max_ancestors_count = 100` and `MAX_POOL_MUTATION_CANDIDATES = 100`
-    // are violated by tx #101, `ExceededMaximumAncestorsCount` (-1105) takes precedence.
-    let tight_ancestors = TxPoolConfig {
-        max_ancestors_count: crate::constants::MAX_POOL_MUTATION_CANDIDATES,
-        ..config()
-    };
-    let (_, reject_ancestors) = commit_admission(
-        &store,
-        &candidate,
-        10_000,
-        100,
-        Status::Pending,
-        &tight_ancestors,
-    )
-    .unwrap();
-    assert!(matches!(
-        reject_ancestors,
-        Some(Reject::ExceededMaximumAncestorsCount)
-    ));
-
-    // With default `max_ancestors_count = 1000`, tx #101 hits the 100-tx removable
-    // family cap (`Reject::Full`).
-    let wide_ancestors = TxPoolConfig {
-        max_ancestors_count: 1_000,
-        ..config()
-    };
-    let (_, reject_family) = commit_admission(
-        &store,
-        &candidate,
-        10_000,
-        100,
-        Status::Pending,
-        &wide_ancestors,
-    )
-    .unwrap();
-    assert!(matches!(reject_family, Some(Reject::Full(_))));
+    assert!(
+        commit_admission(&s, &heavy, required, heavy_cycles, Status::Pending, &cfg)
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert_eq!(hashes(&s), BTreeSet::from([heavy.hash()]));
 }

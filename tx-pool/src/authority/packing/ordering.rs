@@ -246,19 +246,6 @@ impl Selection<'_> {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn read_before_spend(&self) -> Result<Vec<(usize, usize)>, PackingError> {
-        if self.no_spent_deps {
-            return Ok(Vec::new());
-        }
-        conditional_edges(
-            self.candidates
-                .iter()
-                .enumerate()
-                .map(|(index, candidate)| (index, candidate.accepted)),
-        )
-    }
-
     /// Keep the selected fee order unless a selected reader would follow its
     /// spender. Conditional edges and the induced execution graph are derived
     /// exclusively over `selected` in local coordinates `0..selected.len()`.
@@ -266,23 +253,10 @@ impl Selection<'_> {
         clippy::indexing_slicing,
         reason = "Selected indices belong to `self.candidates`; induced graphs use local coordinates `0..selected.len()`."
     )]
-    pub(super) fn order_selected_with_indices(
-        &self,
-        selected: Vec<usize>,
-    ) -> Result<(Vec<crate::TxEntry>, Vec<usize>), PackingError> {
-        let project = |indices: Vec<usize>| {
-            let entries = indices
-                .iter()
-                .map(|&index| {
-                    let candidate = &self.candidates[index];
-                    candidate.accepted.projection(&candidate.owner.transaction)
-                })
-                .collect();
-            (entries, indices)
-        };
+    pub(super) fn order_selected(&self, selected: Vec<usize>) -> Result<Vec<usize>, PackingError> {
         let count = selected.len();
         if self.no_spent_deps || count < 2 {
-            return Ok(project(selected));
+            return Ok(selected);
         }
         let mut edges = conditional_edges(
             selected
@@ -291,7 +265,7 @@ impl Selection<'_> {
                 .map(|(pos, &index)| (pos, self.candidates[index].accepted)),
         )?;
         if !edges.iter().any(|&(reader, spender)| reader > spender) {
-            return Ok(project(selected));
+            return Ok(selected);
         }
         // Deduplicate conditional edges first so `SplitLinks` packs each node's
         // conditional prefix and causal suffix into one compact adjacency table
@@ -320,11 +294,10 @@ impl Selection<'_> {
         } else {
             CycleBreaker::break_cycles(&graph, &mut active, &ordered.ordered)?
         };
-        let indices: Vec<usize> = final_positions
+        Ok(final_positions
             .into_iter()
             .map(|pos| selected[pos])
-            .collect();
-        Ok(project(indices))
+            .collect())
     }
 }
 
@@ -411,19 +384,22 @@ impl TopologicalOrder {
     }
 }
 
-/// Reusable scratch state for breaking conditional cycles strictly inside the
-/// unemitted residual subgraph `V \ emitted`.
+/// Reusable scratch state for breaking conditional cycles via monotonic SCC
+/// shrinking strictly inside the unemitted residual subgraph `V \ emitted`.
 ///
-/// Any node emitted by Kahn's algorithm has no incoming edges from the residual
-/// set and cannot lie on a cycle or be a causal descendant of any residual
-/// node; therefore the residual subgraph shrinks monotonically across rounds.
+/// Deleting nodes and incident edges can only split or dissolve existing
+/// strongly connected components — never merge components or pull acyclic
+/// singleton components back into a cycle. Each round therefore prunes every
+/// singleton SCC from the cycle-search mask (while keeping it `active` for the
+/// final block), drops chosen cycle roots together with their full causal
+/// closure across `active`, and restricts the next round strictly to surviving
+/// members of nontrivial SCCs. Once acyclic, one final full-block priority sort
+/// restores exact deterministic order for unlocked higher-priority transactions.
 struct CycleBreaker {
-    indegree: Vec<usize>,
     visited: Vec<bool>,
-    ready: Vec<usize>,
+    dfs_stack: Vec<(usize, usize)>,
     finish: Vec<usize>,
     stack: Vec<usize>,
-    component: Vec<usize>,
     dropped: Vec<usize>,
 }
 
@@ -434,66 +410,93 @@ struct CycleBreaker {
 impl CycleBreaker {
     fn new(node_count: usize, residual_len: usize) -> Self {
         Self {
-            indegree: vec![0usize; node_count],
             visited: vec![false; node_count],
-            ready: Vec::with_capacity(residual_len),
+            dfs_stack: Vec::with_capacity(residual_len),
             finish: Vec::with_capacity(residual_len),
             stack: Vec::with_capacity(residual_len),
-            component: Vec::new(),
             dropped: Vec::new(),
         }
     }
 
-    /// Break conditional cycles strictly inside the unemitted residual subgraph,
-    /// then run one final full-block priority sort over surviving nodes so
-    /// unlocked higher-priority transactions regain their exact position.
     fn break_cycles(
         graph: &SplitLinks,
         active: &mut [bool],
         emitted: &[usize],
+    ) -> Result<Vec<usize>, PackingError> {
+        Self::break_cycles_inner(
+            graph,
+            active,
+            emitted,
+            MAX_CONDITIONAL_CYCLE_ROUNDS,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn break_cycles_inner(
+        graph: &SplitLinks,
+        active: &mut [bool],
+        emitted: &[usize],
+        max_single_drop_rounds: usize,
+        #[cfg(test)] mut round_drops: Option<&mut Vec<Vec<usize>>>,
     ) -> Result<Vec<usize>, PackingError> {
         let links = graph.links();
         let count = links.len();
         if active.len() != count {
             return Err(PackingError::Projection);
         }
-        let mut in_residual = active.to_vec();
+        let mut in_cycle_search = active.to_vec();
         for &pos in emitted {
             if pos >= count {
                 return Err(PackingError::Projection);
             }
-            in_residual[pos] = false;
+            in_cycle_search[pos] = false;
         }
-        let mut residual_nodes: Vec<usize> = (0..count).filter(|&pos| in_residual[pos]).collect();
-        if residual_nodes.is_empty() {
+        let mut cycle_candidates: Vec<usize> =
+            (0..count).filter(|&pos| in_cycle_search[pos]).collect();
+        if cycle_candidates.is_empty() {
             return Err(PackingError::Projection);
         }
-        let parents = links.reversed_subset(&in_residual, &residual_nodes)?;
-        let mut breaker = Self::new(count, residual_nodes.len());
+        let parents = links.reversed_subset(&in_cycle_search, &cycle_candidates)?;
+        let mut breaker = Self::new(count, cycle_candidates.len());
 
-        // Up to `MAX_CONDITIONAL_CYCLE_ROUNDS` single-drop passes plus 1 bulk
+        // Up to `max_single_drop_rounds` single-drop passes plus 1 bulk
         // root-retaining fallback pass; final priority order runs once below.
-        for round in 1..=MAX_CONDITIONAL_CYCLE_ROUNDS + 1 {
-            if round > 1 {
-                breaker.peel_residual(links, &mut in_residual, &mut residual_nodes)?;
-                if residual_nodes.is_empty() {
-                    break;
+        for round in 1..=max_single_drop_rounds.saturating_add(1) {
+            let keep_root_only = round > max_single_drop_rounds;
+            let has_cycles = breaker.find_drop_roots(
+                &mut in_cycle_search,
+                &cycle_candidates,
+                links,
+                &parents,
+                keep_root_only,
+            )?;
+            if !has_cycles {
+                if round == 1 {
+                    return Err(PackingError::Projection);
                 }
+                break;
             }
-            breaker.find_drop_roots(&in_residual, &residual_nodes, links, &parents, round)?;
-            if graph.has_causal() {
-                breaker.drop_descendants(active, Some(&mut in_residual), |node| {
-                    graph.causal_children(node)
-                })?;
-            } else {
-                for &root in &breaker.dropped {
-                    active[root] = false;
-                    in_residual[root] = false;
-                }
-                breaker.dropped.clear();
+            #[cfg(test)]
+            let before_drop = round_drops.is_some().then(|| active.to_vec());
+            breaker.drop_descendants(active, Some(&mut in_cycle_search), |node| {
+                graph.causal_children(node)
+            })?;
+            #[cfg(test)]
+            if let (Some(log), Some(before)) = (round_drops.as_deref_mut(), before_drop) {
+                log.push(
+                    (0..count)
+                        .filter(|&node| before[node] && !active[node])
+                        .collect(),
+                );
             }
-            residual_nodes.retain(|&node| in_residual[node]);
-            if residual_nodes.is_empty() {
+            if keep_root_only {
+                // Bulk fallback retains at most one root per nontrivial SCC, so
+                // no cycles can remain after dropping its causal closure.
+                break;
+            }
+            cycle_candidates.retain(|&node| in_cycle_search[node]);
+            if cycle_candidates.len() < 2 {
                 break;
             }
         }
@@ -505,151 +508,122 @@ impl CycleBreaker {
         Ok(final_order.ordered)
     }
 
-    /// Remove acyclic nodes from `residual_nodes` using plain Kahn peeling
-    /// strictly within the induced residual subgraph (no priority heap, O(|R|+|E(R)|)).
-    fn peel_residual(
-        &mut self,
-        links: &Links,
-        in_residual: &mut [bool],
-        residual_nodes: &mut Vec<usize>,
-    ) -> Result<(), PackingError> {
-        for &node in residual_nodes.iter() {
-            self.indegree[node] = 0;
-        }
-        for &parent in residual_nodes.iter() {
-            for &child in &links[parent] {
-                if in_residual[child] {
-                    self.indegree[child] = self.indegree[child]
-                        .checked_add(1)
-                        .ok_or(PackingError::Arithmetic)?;
-                }
-            }
-        }
-        self.ready.clear();
-        for &node in residual_nodes.iter() {
-            if self.indegree[node] == 0 {
-                self.ready.push(node);
-            }
-        }
-        while let Some(node) = self.ready.pop() {
-            in_residual[node] = false;
-            for &child in &links[node] {
-                if !in_residual[child] {
-                    continue;
-                }
-                self.indegree[child] = self.indegree[child]
-                    .checked_sub(1)
-                    .ok_or(PackingError::Projection)?;
-                if self.indegree[child] == 0 {
-                    self.ready.push(child);
-                }
-            }
-        }
-        residual_nodes.retain(|&node| in_residual[node]);
-        Ok(())
-    }
-
-    /// Iterative Kosaraju traversal strictly over `nodes` (`active` mask),
-    /// extracting cycle drop roots directly into `self.dropped` without
-    /// materializing `Vec<Vec<usize>>` or scanning inactive nodes.
+    /// Iterative Kosaraju traversal strictly over `nodes` (`in_search` mask),
+    /// pruning resolved 1- and 2-node SCC survivors from `in_search` and
+    /// extracting cycle drop roots directly into `self.dropped`.
     ///
-    /// Local indices `0..active.len()` equal greedy selection positions: the
-    /// largest index in a cycle is a causal leaf within it, and the smallest is
-    /// a causal root. Within `MAX_CONDITIONAL_CYCLE_ROUNDS` we drop the largest
-    /// index of each nontrivial SCC; after that bound we retain only the
-    /// smallest index of each nontrivial SCC.
+    /// `self.visited` hands off state directly between Pass 1 and Pass 2:
+    /// Pass 1 marks discovered nodes `true` as it pushes them onto `finish`,
+    /// and Pass 2 visits only `true` nodes while clearing each mark back to
+    /// `false`, leaving `self.visited` all-`false` for the next round without
+    /// explicit reset passes.
     fn find_drop_roots(
         &mut self,
-        active: &[bool],
+        in_search: &mut [bool],
         nodes: &[usize],
         children: &Links,
         parents: &Links,
-        round: usize,
-    ) -> Result<(), PackingError> {
+        keep_root_only: bool,
+    ) -> Result<bool, PackingError> {
         let len = children.len();
-        if active.len() != len || parents.len() != len || self.visited.len() != len {
+        if in_search.len() != len
+            || parents.len() != len
+            || self.visited.len() != len
+            || nodes.iter().any(|&node| node >= len)
+        {
             return Err(PackingError::Projection);
         }
-        for &node in nodes {
-            if node >= len {
-                return Err(PackingError::Projection);
-            }
-            self.visited[node] = false;
-        }
+        debug_assert!(self.visited.iter().all(|&seen| !seen));
         self.finish.clear();
-        // Per-node neighbor cursor bounds Pass-1 DFS stack strictly to O(|nodes|)
-        // even on dense conditional-dependency graphs.
-        let mut dfs_stack = Vec::with_capacity(nodes.len());
+        self.dfs_stack.clear();
+        // Per-node neighbor cursor offset keeps Pass-1 DFS stack strictly
+        // O(|nodes|) with zero per-round reallocation.
         for &start in nodes {
-            if !active[start] || self.visited[start] {
+            if !in_search[start] || self.visited[start] {
                 continue;
             }
             self.visited[start] = true;
-            dfs_stack.push((start, children[start].iter()));
-            while let Some((index, edges)) = dfs_stack.last_mut() {
-                let node = *index;
-                if let Some(&child) = edges.find(|&&child| active[child] && !self.visited[child]) {
-                    self.visited[child] = true;
-                    dfs_stack.push((child, children[child].iter()));
-                } else {
-                    dfs_stack.pop();
+            self.dfs_stack.push((start, 0));
+            while let Some((node, cursor)) = self.dfs_stack.last_mut() {
+                let node = *node;
+                let row = &children[node];
+                let mut pushed = false;
+                while let Some(&child) = row.get(*cursor) {
+                    *cursor = cursor.saturating_add(1);
+                    if in_search[child] && !self.visited[child] {
+                        self.visited[child] = true;
+                        self.dfs_stack.push((child, 0));
+                        pushed = true;
+                        break;
+                    }
+                }
+                if !pushed {
+                    self.dfs_stack.pop();
                     self.finish.push(node);
                 }
             }
         }
 
-        let keep_root_only = round > MAX_CONDITIONAL_CYCLE_ROUNDS;
-
-        for &node in nodes {
-            self.visited[node] = false;
-        }
         self.dropped.clear();
         self.stack.clear();
         for &start in self.finish.iter().rev() {
-            if self.visited[start] {
+            if !self.visited[start] {
                 continue;
             }
-            self.visited[start] = true;
+            self.visited[start] = false;
             self.stack.push(start);
-            self.component.clear();
+            let base = self.dropped.len();
             let mut count = 0usize;
             let mut min_node = start;
+            let mut min_pos = base;
             let mut max_node = start;
             while let Some(index) = self.stack.pop() {
                 count = count.saturating_add(1);
-                min_node = min_node.min(index);
-                max_node = max_node.max(index);
                 if keep_root_only {
-                    self.component.push(index);
+                    let pos = self.dropped.len();
+                    self.dropped.push(index);
+                    if index < min_node {
+                        min_node = index;
+                        min_pos = pos;
+                    }
+                } else {
+                    min_node = min_node.min(index);
+                    max_node = max_node.max(index);
                 }
                 for &parent in parents[index].iter().rev() {
-                    if !active[parent] {
-                        continue;
-                    }
-                    let seen = &mut self.visited[parent];
-                    if !*seen {
-                        *seen = true;
+                    // Only nodes discovered in Pass 1 (`in_search` and not yet
+                    // assigned to an earlier SCC) still carry `visited == true`.
+                    let pending = &mut self.visited[parent];
+                    if *pending {
+                        *pending = false;
                         self.stack.push(parent);
                     }
                 }
             }
-            if count > 1 {
-                if keep_root_only {
-                    self.dropped.extend(
-                        self.component
-                            .iter()
-                            .copied()
-                            .filter(|&pos| pos != min_node),
-                    );
-                } else {
+            match count {
+                1 => {
+                    // Singleton SCC cannot be part of any remaining cycle.
+                    if keep_root_only {
+                        self.dropped.truncate(base);
+                    }
+                    in_search[start] = false;
+                }
+                2 if !keep_root_only => {
+                    // Dropping `max_node` leaves only `min_node`, which cannot
+                    // re-enter any cycle once its sole SCC partner exits.
+                    self.dropped.push(max_node);
+                    in_search[min_node] = false;
+                }
+                _ if keep_root_only => {
+                    self.dropped.swap_remove(min_pos);
+                }
+                _ => {
                     self.dropped.push(max_node);
                 }
             }
         }
-        if self.dropped.is_empty() {
-            return Err(PackingError::Projection);
-        }
-        Ok(())
+        debug_assert!(self.visited.iter().all(|&seen| !seen));
+        Ok(!self.dropped.is_empty())
     }
 
     fn drop_descendants<'a>(
@@ -668,7 +642,8 @@ impl CycleBreaker {
             return Err(PackingError::Projection);
         }
         // Mark all roots before traversing, then mark each discovered child
-        // before pushing so shared descendants queue once.
+        // across `active` (even if it already exited `mirror`/cycle-search) so
+        // the full causal closure is removed and shared descendants queue once.
         for &root in &self.dropped {
             active[root] = false;
             if let Some(m) = mirror.as_deref_mut() {
@@ -688,37 +663,6 @@ impl CycleBreaker {
         }
         Ok(())
     }
-}
-
-#[cfg(test)]
-fn strongly_connected_drop_roots(
-    active: &[bool],
-    children: &Links,
-    parents: &Links,
-    round: usize,
-) -> Result<Vec<usize>, PackingError> {
-    let nodes: Vec<usize> = active
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &is_active)| is_active.then_some(index))
-        .collect();
-    let mut breaker = CycleBreaker::new(children.len(), nodes.len());
-    breaker.find_drop_roots(active, &nodes, children, parents, round)?;
-    Ok(breaker.dropped)
-}
-
-#[cfg(test)]
-fn drop_package_descendants(
-    active: &mut [bool],
-    roots: Vec<usize>,
-    package_children: &Links,
-) -> Result<(), PackingError> {
-    if active.len() != package_children.len() {
-        return Err(PackingError::Projection);
-    }
-    let mut breaker = CycleBreaker::new(0, 0);
-    breaker.dropped = roots;
-    breaker.drop_descendants(active, None, |node| &package_children[node])
 }
 
 #[cfg(test)]

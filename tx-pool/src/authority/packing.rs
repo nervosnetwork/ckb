@@ -5,18 +5,14 @@ mod cache;
 mod graph;
 mod ordering;
 mod run;
-mod traversal;
 
-pub(super) use cache::{Cache, PackedOwners, ValidatedDao};
+pub(super) use cache::{Cache, ValidatedDao};
 pub(super) use ordering::executable;
 
 use super::model::{self, Accepted, Error, Status};
 use super::ranks;
 use super::store::DependencyFacts;
-use crate::component::{
-    entry::TxEntry,
-    sort_key::{AncestorRank, TransactionPriority},
-};
+use crate::component::sort_key::{AncestorRank, TransactionPriority};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{Capacity, Cycle, TransactionView},
@@ -27,7 +23,6 @@ use graph::{Graph, Links, SplitLinks};
 use ordering::CausalOrder;
 use run::{PackingCompleteness, PackingRun};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
-use traversal::Traversal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PackingError {
@@ -127,20 +122,6 @@ pub(super) struct Selection<'a> {
     no_spent_deps: bool,
 }
 impl<'a> Selection<'a> {
-    #[cfg(any(test, feature = "internal"))]
-    pub(super) fn new(
-        owners: &'a [Arc<model::Entry>],
-        snapshot: &Snapshot,
-        max_ancestors: usize,
-    ) -> Result<Self, Error> {
-        Self::new_with_facts(
-            owners,
-            Some(snapshot),
-            max_ancestors,
-            DependencyFacts::default(),
-        )
-    }
-
     pub(super) fn new_with_facts(
         owners: &'a [Arc<model::Entry>],
         snapshot: Option<&Snapshot>,
@@ -383,21 +364,7 @@ type PackageOrderKey<'a> = (
 );
 
 fn leaf_order_key<'a>(index: usize, candidate: &'a Candidate<'_>) -> PackageOrderKey<'a> {
-    let accepted = candidate.accepted;
-    (
-        TransactionPriority {
-            score: ranks::ancestor_rank(
-                accepted,
-                1,
-                accepted.fee,
-                accepted.size,
-                accepted.scripts.cycles(),
-            ),
-            arrival: candidate.arrival,
-            hash: candidate.hash(),
-        },
-        Reverse(index),
-    )
+    package_order_key(index, candidate, PackageAggregate::one(candidate))
 }
 
 fn package_order_key<'a>(
@@ -405,9 +372,6 @@ fn package_order_key<'a>(
     candidate: &'a Candidate<'_>,
     aggregate: PackageAggregate,
 ) -> PackageOrderKey<'a> {
-    if aggregate.entries == 1 {
-        return leaf_order_key(index, candidate);
-    }
     (
         TransactionPriority {
             score: ranks::ancestor_rank(
@@ -424,62 +388,37 @@ fn package_order_key<'a>(
     )
 }
 
-/// Packing output paired with the packing algorithm's cross-limit validity proof.
-struct PackedSelection {
-    transactions: Vec<TxEntry>,
-    indices: Vec<usize>,
-    completeness: PackingCompleteness,
+/// Ordered candidate indices paired with the packing algorithm's cross-limit
+/// validity proof.
+pub(super) struct PackedIndices {
+    pub(super) indices: Vec<usize>,
+    pub(super) completeness: PackingCompleteness,
 }
 
 /// Prepared block-packing view over an immutable [`Selection`]. Conditional
 /// read-before-spend constraints are derived and applied only after block
 /// membership is fixed.
 pub(super) struct BlockSelection<'selection, 'owner> {
-    selection: &'selection Selection<'owner>,
+    pub(super) selection: &'selection Selection<'owner>,
     order: Option<CausalOrder>,
 }
 
 impl BlockSelection<'_, '_> {
-    #[cfg(test)]
-    pub(super) fn proposal_short_ids(&self, limit: u64) -> Vec<ProposalShortId> {
-        self.selection.proposal_short_ids_with_indices(limit).0
-    }
-
-    #[cfg(any(test, feature = "internal"))]
-    pub(super) fn pack_transactions(
+    pub(super) fn pack_indices(
         self,
         limits: TemplatePackingLimits,
-    ) -> Result<Vec<TxEntry>, PackingError> {
-        self.pack_transactions_with_indices(limits)
-            .map(|packed| packed.transactions)
+    ) -> Result<PackedIndices, PackingError> {
+        self.pack_indices_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
     }
 
-    fn pack_transactions_with_indices(
-        self,
-        limits: TemplatePackingLimits,
-    ) -> Result<PackedSelection, PackingError> {
-        self.pack_transactions_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
-    }
-
-    #[cfg(test)]
-    fn pack_transactions_with_failure_bound(
+    fn pack_indices_bounded(
         self,
         limits: TemplatePackingLimits,
         max_consecutive_failures: usize,
-    ) -> Result<Vec<TxEntry>, PackingError> {
-        self.pack_transactions_bounded(limits, max_consecutive_failures)
-            .map(|packed| packed.transactions)
-    }
-
-    fn pack_transactions_bounded(
-        self,
-        limits: TemplatePackingLimits,
-        max_consecutive_failures: usize,
-    ) -> Result<PackedSelection, PackingError> {
+    ) -> Result<PackedIndices, PackingError> {
         let outcome = if let Some(order) = &self.order {
             let Some(run) = PackingRun::new(self.selection, order, limits)? else {
-                return Ok(PackedSelection {
-                    transactions: Vec::new(),
+                return Ok(PackedIndices {
                     indices: Vec::new(),
                     completeness: PackingCompleteness::from_counts(0, order.eligible.len(), 0, 0),
                 });
@@ -488,11 +427,8 @@ impl BlockSelection<'_, '_> {
         } else {
             run::pack_independent(self.selection, limits, max_consecutive_failures)?
         };
-        let (transactions, indices) = self
-            .selection
-            .order_selected_with_indices(outcome.selected)?;
-        Ok(PackedSelection {
-            transactions,
+        let indices = self.selection.order_selected(outcome.selected)?;
+        Ok(PackedIndices {
             indices,
             completeness: outcome.completeness,
         })

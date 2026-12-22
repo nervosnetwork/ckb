@@ -6,7 +6,7 @@
 
 use super::{
     Batch,
-    effect::{DiagnosticLog, Effect, Rejection, bounded_text},
+    effect::{Effect, Rejection, bounded_text},
 };
 use crate::{
     authority::relay::{RelayMailboxDisposition, RelaySink},
@@ -191,11 +191,11 @@ impl Endpoints {
     fn publish_rejection(
         &mut self,
         rejection: &Rejection,
-        log_diagnostic: DiagnosticLog,
+        log_diagnostic: bool,
         recent_mode: RecentWriteMode,
     ) {
         rejection.class.record();
-        if log_diagnostic == DiagnosticLog::Emit {
+        if log_diagnostic {
             rejection.log();
         }
         if recent_mode == RecentWriteMode::Inline
@@ -269,7 +269,7 @@ impl Endpoints {
                 }
             }
             Effect::PeerBanned(banned) => {
-                self.publish_rejection(&banned.rejection, DiagnosticLog::Emit, recent_mode);
+                self.publish_rejection(&banned.rejection, true, recent_mode);
                 if !self.ban_disabled
                     && run_endpoint("network_ban", || {
                         if let Some(duration) =

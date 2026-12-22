@@ -1,31 +1,20 @@
 //! Bounded ingress payloads and ordered chain-control protocol definitions.
 
-use crate::{constants::ResidencyLimits, service::Request};
+use crate::constants::ResidencyLimits;
+use crate::util::FixedSizePackedEntity;
 use ckb_app_config::TxPoolConfig;
 use ckb_channel::oneshot;
 use ckb_error::AnyError;
-use ckb_jsonrpc_types::BlockTemplate;
-use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
-    core::{
-        BlockView, Cycle, FeeRate, TransactionView,
-        tx_pool::{
-            EntryCompleted, Reject, TRANSACTION_SIZE_LIMIT, TransactionWithStatus, TxStatus,
-        },
-    },
-    packed::{Byte32, ProposalShortId},
+    bytes::Bytes,
+    core::{BlockView, Cycle, TransactionView, tx_pool::TRANSACTION_SIZE_LIMIT},
 };
-use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
-
-pub(crate) type BlockTemplateResult = Result<BlockTemplate, AnyError>;
-pub(crate) type SubmitTxResult = Result<(), Reject>;
-pub(crate) type TestAcceptTxResult = Result<EntryCompleted, Reject>;
-pub(crate) type GetTxStatusResult = Result<(TxStatus, Option<Cycle>), AnyError>;
-pub(crate) type GetTransactionWithStatusResult = Result<TransactionWithStatus, AnyError>;
-pub(crate) type FetchTxsWithCyclesResult = crate::authority::query::AcceptedTransactionsWithCycles;
-pub(crate) type FeeEstimatesResult = Result<FeeRate, AnyError>;
+use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Debug)]
 pub(crate) struct BoundedTransaction {
@@ -65,12 +54,6 @@ impl BoundedTransaction {
     }
 }
 
-/// Canonical finite proposal-ID carrier. Public APIs keep their existing
-/// collection signatures, but arbitrary-capacity caller containers never
-/// cross the service boundary.
-#[derive(Debug)]
-pub(crate) struct BoundedProposalIds(Vec<ProposalShortId>);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoundedIdentifierSequenceError {
     TooMany { actual: usize, maximum: usize },
@@ -79,115 +62,75 @@ pub(crate) enum BoundedIdentifierSequenceError {
 }
 
 impl std::fmt::Display for BoundedIdentifierSequenceError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooMany { actual, maximum } => write!(
-                formatter,
-                "identifier request has {actual} items; maximum is {maximum}"
-            ),
-            Self::Arithmetic => formatter.write_str("identifier request size is not representable"),
-            Self::Allocation => formatter.write_str("identifier request allocation unavailable"),
+            Self::TooMany { actual, maximum } => {
+                write!(
+                    f,
+                    "identifier request has {actual} items; maximum is {maximum}"
+                )
+            }
+            Self::Arithmetic => f.write_str("identifier request size is not representable"),
+            Self::Allocation => f.write_str("identifier request allocation unavailable"),
         }
     }
 }
 
 impl std::error::Error for BoundedIdentifierSequenceError {}
 
-impl From<crate::util::FixedPackedSequenceError> for BoundedIdentifierSequenceError {
-    fn from(error: crate::util::FixedPackedSequenceError) -> Self {
-        match error {
-            crate::util::FixedPackedSequenceError::Arithmetic => Self::Arithmetic,
-            crate::util::FixedPackedSequenceError::Allocation => Self::Allocation,
-        }
+/// Normalize a finite fixed-size packed identifier sequence into one shared
+/// exact backing buffer, rejecting oversized caller containers before copying.
+fn bound_fixed_ids_with_limit<T: FixedSizePackedEntity + Ord>(
+    ids: impl ExactSizeIterator<Item = T>,
+    maximum: usize,
+    sort: bool,
+) -> Result<Vec<T>, BoundedIdentifierSequenceError> {
+    let count = ids.len();
+    if count > maximum {
+        return Err(BoundedIdentifierSequenceError::TooMany {
+            actual: count,
+            maximum,
+        });
     }
+    let item_bytes = T::TOTAL_SIZE;
+    let total_bytes = count
+        .checked_mul(item_bytes)
+        .ok_or(BoundedIdentifierSequenceError::Arithmetic)?;
+
+    let mut backing = Vec::new();
+    backing
+        .try_reserve_exact(total_bytes)
+        .map_err(|_| BoundedIdentifierSequenceError::Allocation)?;
+    for value in ids {
+        if value.as_slice().len() != item_bytes {
+            return Err(BoundedIdentifierSequenceError::Arithmetic);
+        }
+        backing.extend_from_slice(value.as_slice());
+    }
+    if backing.len() != total_bytes {
+        return Err(BoundedIdentifierSequenceError::Arithmetic);
+    }
+
+    let mut backing = Bytes::from(backing);
+    let mut compact = Vec::new();
+    compact
+        .try_reserve_exact(count)
+        .map_err(|_| BoundedIdentifierSequenceError::Allocation)?;
+    // The checked total and fixed entity size prove every split is in bounds.
+    for _ in 0..count {
+        compact.push(T::new_unchecked(backing.split_to(item_bytes)));
+    }
+    if sort {
+        compact.sort_unstable();
+    }
+    Ok(compact)
 }
 
-impl BoundedProposalIds {
-    pub(crate) fn try_from_vec(
-        ids: Vec<ProposalShortId>,
-    ) -> Result<Self, BoundedIdentifierSequenceError> {
-        Self::try_from_iter_with_limit(
-            ids.into_iter(),
-            ckb_constant::sync::MAX_RELAY_TXS_NUM_PER_BATCH,
-        )
-    }
-
-    pub(crate) fn try_from_set(
-        ids: HashSet<ProposalShortId>,
-    ) -> Result<Self, BoundedIdentifierSequenceError> {
-        let mut bounded = Self::try_from_iter_with_limit(
-            ids.into_iter(),
-            ckb_constant::sync::MAX_RELAY_TXS_NUM_PER_BATCH,
-        )?;
-        bounded.0.sort_unstable();
-        Ok(bounded)
-    }
-
-    #[cfg(test)]
-    fn try_from_vec_with_limit(
-        ids: Vec<ProposalShortId>,
-        maximum: usize,
-    ) -> Result<Self, BoundedIdentifierSequenceError> {
-        Self::try_from_iter_with_limit(ids.into_iter(), maximum)
-    }
-
-    fn try_from_iter_with_limit(
-        ids: impl ExactSizeIterator<Item = ProposalShortId>,
-        maximum: usize,
-    ) -> Result<Self, BoundedIdentifierSequenceError> {
-        let actual = ids.len();
-        if actual > maximum {
-            return Err(BoundedIdentifierSequenceError::TooMany { actual, maximum });
-        }
-        Ok(Self(crate::util::try_compact_fixed_packed(ids)?))
-    }
-
-    pub(super) fn into_vec(self) -> Vec<ProposalShortId> {
-        self.0
-    }
-}
-
-/// Canonical finite full-transaction-hash carrier for relay lookup. The raw
-/// 32-byte identity is preserved end to end; proposal short IDs belong only to
-/// compact-block and proposal protocol paths and cannot cross this boundary.
-#[derive(Debug)]
-pub(crate) struct BoundedTransactionHashes(Vec<Byte32>);
-
-impl BoundedTransactionHashes {
-    pub(crate) fn try_from_set(
-        hashes: HashSet<Byte32>,
-    ) -> Result<Self, BoundedIdentifierSequenceError> {
-        Self::try_from_iter_with_limit(
-            hashes.into_iter(),
-            ckb_constant::sync::MAX_RELAY_TXS_NUM_PER_BATCH,
-        )
-    }
-
-    fn try_from_iter_with_limit(
-        hashes: impl ExactSizeIterator<Item = Byte32>,
-        maximum: usize,
-    ) -> Result<Self, BoundedIdentifierSequenceError> {
-        let actual = hashes.len();
-        if actual > maximum {
-            return Err(BoundedIdentifierSequenceError::TooMany { actual, maximum });
-        }
-        let mut normalized = crate::util::try_compact_fixed_packed(hashes)?;
-        normalized.sort_unstable();
-        Ok(Self(normalized))
-    }
-
-    pub(super) fn into_vec(self) -> Vec<Byte32> {
-        self.0
-    }
-}
-
-/// Relay transaction batch proven safe to retain across bounded admission.
-///
-/// Its limits match the protocol constants used by the relayer so the upstream
-/// network proof cannot be lost at the tx-pool boundary.
-#[derive(Debug)]
-pub(crate) struct NotifyTxBatch {
-    transactions: Vec<BoundedTransaction>,
+pub(crate) fn bound_fixed_ids<T: FixedSizePackedEntity + Ord>(
+    ids: impl ExactSizeIterator<Item = T>,
+    sort: bool,
+) -> Result<Vec<T>, BoundedIdentifierSequenceError> {
+    bound_fixed_ids_with_limit(ids, ckb_constant::sync::MAX_RELAY_TXS_NUM_PER_BATCH, sort)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -200,28 +143,28 @@ enum RelayTxBatchError {
 }
 
 impl std::fmt::Display for RelayTxBatchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooMany { actual, maximum } => {
                 write!(
-                    formatter,
+                    f,
                     "relay transaction batch has {actual} items; maximum is {maximum}"
                 )
             }
             Self::TooLarge { actual, maximum } => {
                 write!(
-                    formatter,
+                    f,
                     "relay transaction batch has {actual} bytes; maximum is {maximum}"
                 )
             }
-            Self::TransactionTooLarge { actual, maximum } => write!(
-                formatter,
-                "relay transaction has {actual} serialized bytes; maximum is {maximum}"
-            ),
-            Self::SizeOverflow => formatter.write_str("relay transaction batch size overflowed"),
-            Self::Allocation => {
-                formatter.write_str("relay transaction batch allocation unavailable")
+            Self::TransactionTooLarge { actual, maximum } => {
+                write!(
+                    f,
+                    "relay transaction has {actual} serialized bytes; maximum is {maximum}"
+                )
             }
+            Self::SizeOverflow => f.write_str("relay transaction batch size overflowed"),
+            Self::Allocation => f.write_str("relay transaction batch allocation unavailable"),
         }
     }
 }
@@ -239,99 +182,56 @@ impl From<BoundedTransactionError> for RelayTxBatchError {
     }
 }
 
-fn validate_relay_batch<'a>(
-    mut transactions: impl ExactSizeIterator<Item = &'a TransactionView>,
-    max_count: usize,
-    max_bytes: usize,
-) -> Result<(), RelayTxBatchError> {
-    let actual = transactions.len();
-    if actual > max_count {
+fn bound_relay_batch<T, U>(
+    items: Vec<T>,
+    tx_ref: impl Fn(&T) -> &TransactionView,
+    convert: impl Fn(T) -> Result<U, RelayTxBatchError>,
+) -> Result<Vec<U>, AnyError> {
+    let max_count = ckb_constant::sync::MAX_RELAY_TXS_NUM_PER_BATCH;
+    let max_bytes = ckb_constant::sync::MAX_RELAY_TXS_BYTES_PER_BATCH;
+    if items.len() > max_count {
         return Err(RelayTxBatchError::TooMany {
-            actual,
+            actual: items.len(),
             maximum: max_count,
-        });
+        }
+        .into());
     }
-    let bytes = transactions.try_fold(0usize, |total, tx| {
+    let bytes = items.iter().try_fold(0usize, |total, item| {
         total
-            .checked_add(tx.data().total_size())
+            .checked_add(tx_ref(item).data().total_size())
             .ok_or(RelayTxBatchError::SizeOverflow)
     })?;
     if bytes > max_bytes {
         return Err(RelayTxBatchError::TooLarge {
             actual: bytes,
             maximum: max_bytes,
-        });
-    }
-    Ok(())
-}
-
-impl NotifyTxBatch {
-    pub(crate) fn try_new(txs: Vec<TransactionView>) -> Result<Self, AnyError> {
-        Self::try_new_with_limits(
-            txs,
-            ckb_constant::sync::MAX_RELAY_TXS_NUM_PER_BATCH,
-            ckb_constant::sync::MAX_RELAY_TXS_BYTES_PER_BATCH,
-        )
-        .map_err(Into::into)
-    }
-
-    fn try_new_with_limits(
-        txs: Vec<TransactionView>,
-        max_count: usize,
-        max_bytes: usize,
-    ) -> Result<Self, RelayTxBatchError> {
-        validate_relay_batch(txs.iter(), max_count, max_bytes)?;
-        let mut transactions = Vec::new();
-        transactions
-            .try_reserve_exact(txs.len())
-            .map_err(|_| RelayTxBatchError::Allocation)?;
-        for tx in txs {
-            transactions.push(BoundedTransaction::try_new(tx)?);
         }
-        Ok(Self { transactions })
+        .into());
     }
-
-    pub(crate) fn into_transactions(self) -> Vec<BoundedTransaction> {
-        self.transactions
+    let mut bounded = Vec::new();
+    bounded
+        .try_reserve_exact(items.len())
+        .map_err(|_| RelayTxBatchError::Allocation)?;
+    for item in items {
+        bounded.push(convert(item)?);
     }
+    Ok(bounded)
 }
 
-/// One network relay message retained under one bounded controller admission slot.
-#[derive(Debug)]
-pub(crate) struct RemoteTxSubmissionBatch {
-    submissions: Vec<(BoundedTransaction, Cycle)>,
-    peer: PeerIndex,
+pub(crate) fn bound_notify_txs(
+    txs: Vec<TransactionView>,
+) -> Result<Vec<BoundedTransaction>, AnyError> {
+    bound_relay_batch(txs, |tx| tx, |tx| Ok(BoundedTransaction::try_new(tx)?))
 }
 
-impl RemoteTxSubmissionBatch {
-    pub(crate) fn try_new(
-        submissions: Vec<(TransactionView, Cycle)>,
-        peer: PeerIndex,
-    ) -> Result<Self, AnyError> {
-        validate_relay_batch(
-            submissions.iter().map(|(tx, _)| tx),
-            ckb_constant::sync::MAX_RELAY_TXS_NUM_PER_BATCH,
-            ckb_constant::sync::MAX_RELAY_TXS_BYTES_PER_BATCH,
-        )?;
-        let mut bounded = Vec::new();
-        bounded
-            .try_reserve_exact(submissions.len())
-            .map_err(|_| RelayTxBatchError::Allocation)?;
-        for (tx, declared_cycles) in submissions {
-            bounded.push((
-                BoundedTransaction::try_new(tx).map_err(RelayTxBatchError::from)?,
-                declared_cycles,
-            ));
-        }
-        Ok(Self {
-            submissions: bounded,
-            peer,
-        })
-    }
-
-    pub(crate) fn into_parts(self) -> (PeerIndex, Vec<(BoundedTransaction, Cycle)>) {
-        (self.peer, self.submissions)
-    }
+pub(crate) fn bound_remote_txs(
+    submissions: Vec<(TransactionView, Cycle)>,
+) -> Result<Vec<(BoundedTransaction, Cycle)>, AnyError> {
+    bound_relay_batch(
+        submissions,
+        |(tx, _)| tx,
+        |(tx, cycles)| Ok((BoundedTransaction::try_new(tx)?, cycles)),
+    )
 }
 
 /// Total result of handing one bounded network batch to tx-pool authority.
@@ -382,78 +282,40 @@ impl RemoteTxBatchOutcome {
     }
 }
 
-mod administration {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+/// Shared public-administration gate across every cloneable controller.
+#[derive(Clone)]
+pub(crate) struct AdministrationGate {
+    occupied: Arc<AtomicBool>,
+}
 
-    /// Shared public-administration gate across every cloneable controller.
-    #[derive(Clone)]
-    pub(crate) struct AdministrationGate {
-        occupied: Arc<AtomicBool>,
-    }
-
-    impl AdministrationGate {
-        pub(crate) fn new() -> Self {
-            Self {
-                occupied: Arc::new(AtomicBool::new(false)),
-            }
-        }
-
-        pub(in crate::service) fn try_acquire(&self) -> Option<AdminAdmission> {
-            self.occupied
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .ok()
-                .map(|_| AdminAdmission { gate: self.clone() })
+impl AdministrationGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            occupied: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Unique public-administration admission across every cloneable controller.
-    ///
-    /// The capability is moved into the ordered command and held through its
-    /// execution. Its sealed representation prevents a clear from entering the
-    /// reliable lane without first reserving the sole public payload slot.
-    #[must_use = "an admitted administration must be sent or released"]
-    pub(crate) struct AdminAdmission {
-        gate: AdministrationGate,
-    }
-
-    impl Drop for AdminAdmission {
-        fn drop(&mut self) {
-            self.gate.occupied.store(false, Ordering::SeqCst);
-        }
-    }
-
-    /// An ordered public command that owns the sole admission capability.
-    #[must_use = "an admitted administration must be consumed by the ordered driver"]
-    pub(crate) struct AdmittedAdministration<R> {
-        // Declared before `request` so dropping an unexecuted command on
-        // shutdown releases the gate before waking the caller's responder.
-        admission: AdminAdmission,
-        request: R,
-    }
-
-    impl<R> AdmittedAdministration<R> {
-        pub(in crate::service) fn new(admission: AdminAdmission, request: R) -> Self {
-            Self { admission, request }
-        }
-
-        pub(crate) fn into_parts(self) -> (AdminAdmission, R) {
-            (self.admission, self.request)
-        }
+    pub(in crate::service) fn try_acquire(&self) -> Option<AdminAdmission> {
+        self.occupied
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| AdminAdmission(self.clone()))
     }
 }
 
-pub(crate) use administration::{AdministrationGate, AdmittedAdministration};
+/// Unique public-administration capability moved into `ChainControl::Clear`.
+#[must_use = "an admitted administration must be sent or released"]
+pub(crate) struct AdminAdmission(AdministrationGate);
+
+impl Drop for AdminAdmission {
+    fn drop(&mut self) {
+        self.0.occupied.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Maximum logical fork charge in one ordered reorg command.
 ///
-/// The accepted and pre-pool budgets set a policy limit for serialized block
-/// bytes and BlockView slots. Larger forks request snapshot-based generation
-/// replacement. This is not a physical residency count: cached hashes and shared
-/// backing are uncharged. Production chain loaders and network decoders supply
-/// normally constructed block views; this boundary normalizes their containers.
+/// Larger forks request snapshot-based generation replacement.
 #[derive(Clone, Copy)]
 pub(crate) struct ChainReorgPayloadLimit(usize);
 
@@ -464,8 +326,7 @@ impl ChainReorgPayloadLimit {
     }
 }
 
-/// Sealed ordered chain input. Detailed forks have passed the logical charge
-/// limit and container normalization. Oversize, overflow or allocation failure
+/// Sealed ordered chain input. Oversize, overflow or allocation failure
 /// carries only the snapshot needed for safe empty-generation replacement.
 pub(crate) struct ChainReorgArgs {
     snapshot: Arc<Snapshot>,
@@ -534,16 +395,23 @@ impl ChainReorgArgs {
     }
 }
 
-/// Chain completion and generation controls, independent of direct transaction
-/// admission which may be awaiting verification resume.
-///
-/// Keeping these commands on one bounded ordered lane prevents a clear that
-/// follows an installed chain transition from being overtaken by that
-/// transition's detached-transaction recovery.
+/// Ordered chain completion and administration commands on one bounded lane.
 pub(crate) enum ChainControl {
-    Reconcile(SyncRequest<ChainReorgArgs, ()>),
-    UpdateIBDState(SyncRequest<bool, ()>),
-    Clear(AdmittedAdministration<SyncRequest<ClearScope, ()>>),
+    Reconcile {
+        args: ChainReorgArgs,
+        reply: oneshot::Sender<()>,
+    },
+    UpdateIBDState {
+        in_ibd: bool,
+        reply: oneshot::Sender<()>,
+    },
+    Clear {
+        // Declared before `reply` so dropping an unexecuted command on
+        // shutdown releases the gate before waking the caller.
+        admission: AdminAdmission,
+        scope: ClearScope,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// Ordinary administration acts on the tip installed when the command runs.
@@ -554,9 +422,6 @@ pub(crate) enum ClearScope {
     Unaccepted,
     ResetTo(Arc<Snapshot>),
 }
-
-/// Synchronous request using the `ckb_channel` oneshot responder.
-pub(crate) type SyncRequest<A, T> = Request<oneshot::Sender<T>, A>;
 
 #[cfg(test)]
 #[path = "../tests/service/support.rs"]

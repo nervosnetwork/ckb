@@ -32,6 +32,7 @@ mod store;
 mod template;
 mod waiting;
 
+pub(crate) use model::Entry;
 pub(crate) use template::TemplateSource;
 
 #[cfg(test)]

@@ -11,23 +11,6 @@ use ckb_store::ChainStore;
 pub(crate) const MAX_CANDIDATE_UNCLES: usize = 128;
 pub(crate) const MAX_PER_HEIGHT: usize = 10;
 
-/// Monotonic version of candidate changes that can alter uncle selection.
-///
-/// Stale-candidate pruning is deliberately version-neutral: the paired chain
-/// cut already proves that those candidates cannot occur in the template, and
-/// every later chain change advances the independent chain source. Accepted
-/// insertions and explicit removals do advance this version.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct CandidateUncleVersion(u64);
-
-impl CandidateUncleVersion {
-    const INITIAL: Self = Self(0);
-
-    fn next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CandidateUncleMutationError {
     Allocation,
@@ -75,50 +58,26 @@ impl BoundedCandidateUncle {
     }
 }
 
-struct CandidateInsertion {
-    number: BlockNumber,
-    evict: Option<BlockNumber>,
-    next_version: CandidateUncleVersion,
-}
-
 /// Candidate uncles container
 #[derive(Clone)]
 pub struct CandidateUncles {
     map: BTreeMap<BlockNumber, HashSet<UncleBlockView>>,
-    source_version: CandidateUncleVersion,
+    /// Monotonic version of insertions/removals; stale-candidate pruning is version-neutral.
+    source_version: u64,
 }
 
-/// Read-only uncle selection produced from one candidate-cache snapshot.
-///
-/// Selection must not mutate the live cache: an optimistic template build may
-/// later fail validation at publication. Stale candidates are pruned only when
-/// `Driver::publish` validates the template source and commits.
-pub(crate) struct PreparedUncles {
-    selected: Vec<UncleBlockView>,
-    prune: CandidateUnclePrune,
-}
-
-/// Sealed cleanup capability produced only by uncle preparation.
-///
-/// It pairs candidates proven stale on the preparation's chain cut with the
-/// candidate-cache version that must still match at publication.
+/// Sealed cleanup plan pairing stale candidates with the `source_version`
+/// that must still match at publication.
 pub(crate) struct CandidateUnclePrune {
     stale: Vec<UncleBlockView>,
-    source: CandidateUncleVersion,
+    source: u64,
 }
 
-/// Fallibly captured, read-only candidate population. The live map remains
-/// the sole mutation authority; template preparation needs only this bounded
-/// value sequence and its exact monotonic source version.
+/// Fallibly captured, read-only candidate population paired with its exact
+/// monotonic source version.
 pub(crate) struct CandidateUncleSnapshot {
     candidates: Vec<UncleBlockView>,
-    source: CandidateUncleVersion,
-}
-
-impl PreparedUncles {
-    pub(crate) fn into_parts(self) -> (Vec<UncleBlockView>, CandidateUnclePrune) {
-        (self.selected, self.prune)
-    }
+    source: u64,
 }
 
 impl CandidateUncles {
@@ -126,7 +85,7 @@ impl CandidateUncles {
     pub fn new() -> CandidateUncles {
         CandidateUncles {
             map: BTreeMap::new(),
-            source_version: CandidateUncleVersion::INITIAL,
+            source_version: 0,
         }
     }
 
@@ -134,9 +93,6 @@ impl CandidateUncles {
     /// If the map did not have this value present, true is returned.
     /// If the map did have this value present, false is returned.
     pub fn insert(&mut self, uncle: UncleBlockView) -> bool {
-        // Compatibility adapter for the historical public container API. The
-        // production channel and detached-chain recovery both pass bounded
-        // candidates to `try_insert_bounded`.
         self.try_insert(uncle).is_ok_and(|inserted| inserted)
     }
 
@@ -144,11 +100,11 @@ impl CandidateUncles {
         &mut self,
         uncle: UncleBlockView,
     ) -> Result<bool, CandidateUncleMutationError> {
-        let Some(insertion) = self.plan_insert(&uncle)? else {
+        let Some((number, evict, next_version)) = self.plan_insert(&uncle)? else {
             return Ok(false);
         };
         let uncle = BoundedCandidateUncle::try_new(uncle, usize::MAX)?;
-        self.apply_insert(insertion, uncle.into_uncle());
+        self.apply_insert(number, evict, next_version, uncle.into_uncle());
         Ok(true)
     }
 
@@ -156,23 +112,20 @@ impl CandidateUncles {
         &mut self,
         uncle: BoundedCandidateUncle,
     ) -> Result<bool, CandidateUncleMutationError> {
-        let Some(insertion) = self.plan_insert(uncle.as_uncle())? else {
+        let Some((number, evict, next_version)) = self.plan_insert(uncle.as_uncle())? else {
             return Ok(false);
         };
-        self.apply_insert(insertion, uncle.into_uncle());
+        self.apply_insert(number, evict, next_version, uncle.into_uncle());
         Ok(true)
     }
 
     fn plan_insert(
         &self,
         uncle: &UncleBlockView,
-    ) -> Result<Option<CandidateInsertion>, CandidateUncleMutationError> {
+    ) -> Result<Option<(BlockNumber, Option<BlockNumber>, u64)>, CandidateUncleMutationError> {
         let number: BlockNumber = uncle.header().number();
-        // Validate the target bucket before changing global capacity. The old
-        // order evicted the lowest-height set first, then discovered that a
-        // duplicate higher uncle (or a full target height) could not be
-        // inserted. Replaying one rejected candidate could therefore erase
-        // unrelated valid uncles at no residency cost.
+        // Validate the target bucket before evicting any lower-height set so a
+        // rejected duplicate/full-height candidate never erases valid uncles.
         if self
             .map
             .get(&number)
@@ -183,8 +136,6 @@ impl CandidateUncles {
         let mut evict = None;
         if self.len() >= MAX_CANDIDATE_UNCLES {
             let Some(first_key) = self.map.keys().next().copied() else {
-                // `len` is derived from `map`, so this branch is
-                // unconstructible through the type's private mutation API.
                 return Ok(None);
             };
             if number > first_key {
@@ -193,28 +144,20 @@ impl CandidateUncles {
                 return Ok(None);
             }
         }
-
         let next_version = self
             .source_version
-            .next()
+            .checked_add(1)
             .ok_or(CandidateUncleMutationError::SourceVersionExhausted)?;
-
-        Ok(Some(CandidateInsertion {
-            number,
-            evict,
-            next_version,
-        }))
+        Ok(Some((number, evict, next_version)))
     }
 
-    // Both callers retain exclusive access between planning and applying.
-    // The target has room and does not contain this uncle; compaction changes
-    // only its backing allocation. No rejection remains after the first edit.
-    fn apply_insert(&mut self, insertion: CandidateInsertion, uncle: UncleBlockView) {
-        let CandidateInsertion {
-            number,
-            evict,
-            next_version,
-        } = insertion;
+    fn apply_insert(
+        &mut self,
+        number: BlockNumber,
+        evict: Option<BlockNumber>,
+        next_version: u64,
+        uncle: UncleBlockView,
+    ) {
         self.map.entry(number).or_default().insert(uncle);
         if let Some(first_key) = evict {
             self.map.remove(&first_key);
@@ -271,19 +214,23 @@ impl CandidateUncles {
         uncle: &UncleBlockView,
     ) -> Result<bool, CandidateUncleMutationError> {
         let number: BlockNumber = uncle.header().number();
-
-        if !self.map.get(&number).is_some_and(|set| set.contains(uncle)) {
+        let Entry::Occupied(mut entry) = self.map.entry(number) else {
+            return Ok(false);
+        };
+        if !entry.get().contains(uncle) {
             return Ok(false);
         }
         let next_version = self
             .source_version
-            .next()
+            .checked_add(1)
             .ok_or(CandidateUncleMutationError::SourceVersionExhausted)?;
-        let removed = self.remove_without_version(uncle);
-        if removed {
-            self.source_version = next_version;
+        let set = entry.get_mut();
+        set.remove(uncle);
+        if set.is_empty() {
+            entry.remove();
         }
-        Ok(removed)
+        self.source_version = next_version;
+        Ok(true)
     }
 
     fn remove_without_version(&mut self, uncle: &UncleBlockView) -> bool {
@@ -298,22 +245,6 @@ impl CandidateUncles {
             }
         }
         false
-    }
-
-    /// Get uncles from snapshot and current states.
-    // A block B1 is considered to be the uncle of another block B2 if all of the following conditions are met:
-    // (1) they are in the same epoch, sharing the same difficulty;
-    // (2) height(B2) > height(B1);
-    // (3) B1's parent is either B2's ancestor or embedded in B2 or its ancestors as an uncle;
-    // and (4) B2 is the first block in its chain to refer to B1.
-    #[cfg(any(test, feature = "internal"))]
-    pub(crate) fn prepare_uncles(
-        &self,
-        snapshot: &Snapshot,
-        current_epoch_ext: &EpochExt,
-    ) -> Result<PreparedUncles, CandidateUncleMutationError> {
-        self.try_snapshot()?
-            .prepare_uncles(snapshot, current_epoch_ext)
     }
 
     /// Apply cleanup only while its candidate source is current. The caller
@@ -332,24 +263,6 @@ impl CandidateUncles {
         }
         Ok(plan.stale)
     }
-
-    /// Exercise the complete successful-publication behavior from a
-    /// cross-crate test without exposing internal read-only preparation or
-    /// version-checked pruning primitives in production builds.
-    #[cfg(feature = "internal")]
-    #[doc(hidden)]
-    pub fn prepare_and_commit_for_test(
-        &mut self,
-        snapshot: &Snapshot,
-        current_epoch_ext: &EpochExt,
-    ) -> Option<Vec<UncleBlockView>> {
-        let (selected, prune) = self
-            .prepare_uncles(snapshot, current_epoch_ext)
-            .ok()?
-            .into_parts();
-        self.try_prune(prune).ok()?;
-        Some(selected)
-    }
 }
 
 impl CandidateUncleSnapshot {
@@ -357,15 +270,15 @@ impl CandidateUncleSnapshot {
         self,
         snapshot: &Snapshot,
         current_epoch_ext: &EpochExt,
-    ) -> Result<PreparedUncles, CandidateUncleMutationError> {
+    ) -> Result<(Vec<UncleBlockView>, CandidateUnclePrune), CandidateUncleMutationError> {
         let Some(candidate_number) = snapshot.tip_number().checked_add(1) else {
-            return Ok(PreparedUncles {
-                selected: Vec::new(),
-                prune: CandidateUnclePrune {
+            return Ok((
+                Vec::new(),
+                CandidateUnclePrune {
                     stale: Vec::new(),
                     source: self.source,
                 },
-            });
+            ));
         };
         let epoch_number = current_epoch_ext.number();
         let max_uncles_num = snapshot.consensus().max_uncles_num();
@@ -403,13 +316,13 @@ impl CandidateUncleSnapshot {
             }
         }
 
-        Ok(PreparedUncles {
-            selected: uncles,
-            prune: CandidateUnclePrune {
+        Ok((
+            uncles,
+            CandidateUnclePrune {
                 stale: removed,
                 source: self.source,
             },
-        })
+        ))
     }
 }
 

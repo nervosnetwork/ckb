@@ -54,19 +54,12 @@ pub(in crate::authority) enum RelayRejectPolicy {
     Suppress,
 }
 
-/// Controls whether publishing a rejection emits a debug diagnostic log line.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DiagnosticLog {
-    Emit,
-    Suppress,
-}
-
 #[derive(Clone)]
 pub(in crate::authority) struct RejectedEffect {
     pub(super) rejection: Rejection,
     pub(super) callback: Option<CallbackEvent>,
     pub(super) relay: Option<TxVerificationResult>,
-    pub(super) log_diagnostic: DiagnosticLog,
+    pub(super) log_diagnostic: bool,
 }
 
 #[derive(Clone)]
@@ -179,16 +172,6 @@ impl Rejection {
 }
 
 impl Effect {
-    #[cfg(test)]
-    pub(in crate::authority) fn accepted(
-        entry: TxEntrySnapshot,
-        status: Status,
-        peer: Option<PeerIndex>,
-    ) -> Self {
-        let hash = compact_packed(&entry.transaction.hash());
-        Self::accepted_with_hash(entry, hash, status, peer)
-    }
-
     pub(in crate::authority) fn accepted_with_hash(
         entry: TxEntrySnapshot,
         compact_hash: Byte32,
@@ -213,11 +196,6 @@ impl Effect {
             Status::Proposed => CallbackEvent::Proposed(entry),
             Status::Pending | Status::Gap => CallbackEvent::Pending(entry),
         }))
-    }
-
-    #[cfg(test)]
-    pub(in crate::authority) fn relay(result: TxVerificationResult) -> Self {
-        Self::Relay(result)
     }
 
     /// Emit a compact relay acceptance acknowledgement using an owned 32-byte
@@ -308,11 +286,7 @@ impl Effect {
     ) -> Result<Self, Error> {
         // Preserve policy bits before detaching dynamically owned diagnostics.
         let allow_relay = reject.is_allowed_relay() && !matches!(reject, Reject::Duplicated(_));
-        let log_diagnostic = if accepted.is_some() && matches!(reject, Reject::RBFRejected(_)) {
-            DiagnosticLog::Suppress
-        } else {
-            DiagnosticLog::Emit
-        };
+        let log_diagnostic = !(accepted.is_some() && matches!(reject, Reject::RBFRejected(_)));
         let rejection = Rejection::with_recent(hash, reject)?;
         let relay_result = if !relay {
             None
@@ -372,7 +346,7 @@ impl Effect {
             rejection,
             callback: None,
             relay,
-            log_diagnostic: DiagnosticLog::Emit,
+            log_diagnostic: true,
         }))
         .with_rejection_context(source, None, usage, limits)
     }

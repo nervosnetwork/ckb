@@ -1,50 +1,87 @@
-use super::super::{
-    budget::AccountUsage,
-    model::{Error, FullReason, Source, Status},
-    store::Store,
+use super::{Account, AccountUsage, ActiveBudget, Amount, Limits};
+use crate::{
+    authority::{
+        model::{Error, FullReason, Phase, Source, Status},
+        state::OwnerEdit,
+        store::Store,
+        tests::common::*,
+    },
+    constants::ResidencyLimits,
 };
-use super::common::*;
-use std::{
-    future::Future,
-    sync::Arc,
-    task::{Context, Waker},
-};
+use ckb_app_config::TxPoolConfig;
+use ckb_chain_spec::consensus::Consensus;
+use ckb_network::PeerIndex;
+use std::{collections::BTreeMap, sync::Arc};
 
-#[test]
-fn inline_account_usage_tracks_admission_and_exact_owner_release() {
-    let store = store();
-    let candidate = entry(&store, tx(12), Source::Local);
-    let mut active_changed = std::pin::pin!(store.budget.active_changed.notified());
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(active_changed.as_mut().poll(&mut context).is_pending());
-    let (_, reject) =
-        commit_admission(&store, &candidate, 1, 1, Status::Pending, &config()).unwrap();
-    assert!(reject.is_none());
-    let accepted = store.point(&candidate.hash()).1.unwrap();
-    let charge = accepted.charge();
-    assert_eq!(store.accepted_usage(), charge);
-    delete(&store, accepted).unwrap();
-    assert_eq!(store.accepted_usage().items, 0);
-    assert!(active_changed.as_mut().poll(&mut context).is_pending());
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::authority) struct OwnerUsage {
+    pub(in crate::authority) accepted: Amount,
+    pub(in crate::authority) pipeline: Amount,
+    pub(in crate::authority) remote: Amount,
+    pub(in crate::authority) history: Amount,
+    pub(in crate::authority) peers: BTreeMap<PeerIndex, Amount>,
+}
+
+impl AccountUsage {
+    pub(in crate::authority) fn to_owner_usage(&self) -> OwnerUsage {
+        OwnerUsage {
+            accepted: self.accepted,
+            pipeline: self.pipeline,
+            remote: self.remote,
+            history: self.history,
+            peers: self.peers.iter().map(|(k, v)| (*k, *v)).collect(),
+        }
+    }
+}
+
+impl Limits {
+    pub(in crate::authority) fn new(
+        config: &TxPoolConfig,
+        consensus: &Consensus,
+    ) -> Result<Self, Error> {
+        Self::with_runtime_workers(config, consensus, None)
+    }
+
+    pub(in crate::authority) fn with_residency(
+        config: &TxPoolConfig,
+        consensus: &Consensus,
+        residency: ResidencyLimits,
+    ) -> Result<Self, Error> {
+        Self::with_residency_for_runtime(config, consensus, residency, None)
+    }
+}
+
+impl ActiveBudget {
+    pub(in crate::authority) fn active_is_empty_for_test(&self) -> bool {
+        let active = self.active.lock();
+        active.total == 0 && active.remote == 0 && active.peers.is_empty()
+    }
 }
 
 #[test]
-fn invalid_owner_release_returns_fault_and_store_fault_wakes_active_waiters() {
+fn inline_account_usage_and_fault_signaling_track_exact_owner_release() {
     let store = store();
-    let candidate = entry(&store, tx(13), Source::Local);
-    let mut changed = std::pin::pin!(store.budget.active_changed.notified());
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(changed.as_mut().poll(&mut context).is_pending());
+    let candidate = entry(&store, tx(12), Source::Local);
+    let mut active_changed = NotifiedProbe::new(&store.budget.active_changed);
+    assert!(!active_changed.is_ready());
+    let (_, reject) =
+        commit_admission(&store, &candidate, 1, 1, Status::Pending, &config()).unwrap();
+    assert!(reject.is_none());
+    let accepted = store.must_owner(&candidate.hash());
+    assert_eq!(store.accepted_usage(), accepted.charge());
+    delete(&store, accepted).unwrap();
+    assert_eq!(store.accepted_usage().items, 0);
+    assert!(!active_changed.is_ready());
 
-    // Releasing an owner that was never charged fails with a structural fault.
-    let usage = AccountUsage::default();
-    let edit = crate::authority::state::OwnerEdit::remove(candidate.hash_bytes(), candidate);
+    // Releasing an uncharged owner fails with a structural fault; store.fault() wakes active waiters.
+    let uncharged = entry(&store, tx(13), Source::Local);
+    let edit = OwnerEdit::remove(uncharged.hash_bytes(), uncharged);
     assert!(matches!(
-        usage.plan_edits(&[edit], &store.budget.limits),
+        AccountUsage::default().plan_edits(&[edit], &store.budget.limits),
         Err(Error::Fault("quota counter"))
     ));
     store.fault();
-    assert!(changed.as_mut().poll(&mut context).is_ready());
+    assert!(active_changed.is_ready());
     assert!(store.budget.faulted());
     assert!(matches!(
         store.budget.active(Source::Local),
@@ -54,7 +91,6 @@ fn invalid_owner_release_returns_fault_and_store_fault_wakes_active_waiters() {
 
 #[test]
 fn resource_coordinates_match_wide_arithmetic_at_every_machine_boundary() {
-    use super::super::budget::Amount;
     let values = [
         0u64,
         1,
@@ -66,28 +102,28 @@ fn resource_coordinates_match_wide_arithmetic_at_every_machine_boundary() {
     ];
     for a in values {
         for b in values {
-            for coordinate in 0..5 {
-                let make = |value: u64| {
+            for coord in 0..5 {
+                let make = |v: u64| {
                     let mut amount = Amount::default();
-                    match coordinate {
-                        0 => amount.items = value as usize,
-                        1 => amount.bytes = value as usize,
-                        2 => amount.edges = value as usize,
-                        3 => amount.serialized = value as usize,
-                        _ => amount.cycles = value,
+                    match coord {
+                        0 => amount.items = v as usize,
+                        1 => amount.bytes = v as usize,
+                        2 => amount.edges = v as usize,
+                        3 => amount.serialized = v as usize,
+                        _ => amount.cycles = v,
                     }
                     amount
                 };
-                let maximum = if coordinate == 4 {
+                let max = if coord == 4 {
                     u64::MAX as u128
                 } else {
                     usize::MAX as u128
                 };
-                let (a, b) = (a.min(maximum as u64), b.min(maximum as u64));
+                let (a, b) = (a.min(max as u64), b.min(max as u64));
                 let sum = a as u128 + b as u128;
                 assert_eq!(
                     make(a).checked_add(make(b)),
-                    (sum <= maximum).then(|| make(sum as u64))
+                    (sum <= max).then(|| make(sum as u64))
                 );
                 assert_eq!(make(a).checked_sub(make(b)), (a >= b).then(|| make(a - b)));
                 assert_eq!(make(a).fits(make(b)), a <= b);
@@ -100,12 +136,11 @@ fn resource_coordinates_match_wide_arithmetic_at_every_machine_boundary() {
 fn active_pipeline_reserves_execution_population_within_the_derived_budget() {
     let snapshot = crate::test_support::genesis_snapshot();
     for workers in [0, 1, 2, 8, 16] {
-        let mut configuration = config();
-        configuration.max_tx_verify_workers = workers;
-        let total_bytes =
-            crate::constants::ResidencyLimits::from_pool_size(configuration.max_tx_pool_size)
-                .unwrap()
-                .pipeline;
+        let mut cfg = config();
+        cfg.max_tx_verify_workers = workers;
+        let total_bytes = crate::constants::ResidencyLimits::from_pool_size(cfg.max_tx_pool_size)
+            .unwrap()
+            .pipeline;
 
         for runtime_workers in [None, Some(2), Some(workers + 5), Some(workers + 6)] {
             let expected_active =
@@ -115,8 +150,7 @@ fn active_pipeline_reserves_execution_population_within_the_derived_budget() {
                     workers + 2
                 };
             let store =
-                Store::with_runtime_workers(Arc::clone(&snapshot), &configuration, runtime_workers)
-                    .unwrap();
+                Store::with_runtime_workers(Arc::clone(&snapshot), &cfg, runtime_workers).unwrap();
             let limits = &store.budget.limits;
             assert_eq!(limits.concurrency.active_jobs, expected_active);
             assert_eq!(limits.per_job.bytes, total_bytes / 4 / (workers + 1));
@@ -132,14 +166,13 @@ fn active_pipeline_reserves_execution_population_within_the_derived_budget() {
                 assert_eq!(limits.pipeline.bytes, total_bytes / 2);
             }
             let mut remote_jobs: Vec<_> = (0..=workers)
-                .map(|index| store.budget.active(remote(index % 4, 1)).unwrap())
+                .map(|i| store.budget.active(remote(i % 4, 1)).unwrap())
                 .collect();
             assert!(matches!(
                 store.budget.active(remote(5, 1)),
                 Err(Error::Full(FullReason::Other("remote active work")))
             ));
-            let trusted_extra = expected_active - (workers + 1);
-            let trusted: Vec<_> = (0..trusted_extra)
+            let trusted: Vec<_> = (0..expected_active - (workers + 1))
                 .map(|_| store.budget.active(Source::Local).unwrap())
                 .collect();
             assert!(matches!(
@@ -165,42 +198,29 @@ fn active_pipeline_reserves_execution_population_within_the_derived_budget() {
 }
 
 #[test]
-fn serialized_capacity_keeps_its_units_and_small_pools_keep_execution_room() {
+fn serialized_capacity_and_invalid_policy_configs_enforced_before_ownership() {
     let snapshot = crate::test_support::genesis_snapshot();
     for serialized in [0, 2_000, 180_000_000, 360_000_000] {
-        let configuration = ckb_app_config::TxPoolConfig {
+        let cfg = ckb_app_config::TxPoolConfig {
             max_tx_pool_size: serialized,
             max_tx_verify_workers: 2,
             ..Default::default()
         };
-        let limits = super::super::budget::Limits::new(&configuration, snapshot.consensus())
-            .expect("old serialized pool sizes remain usable");
         let scale = if serialized > 180_000_000 { 2 } else { 1 };
-        assert_eq!(limits.accepted.serialized, serialized);
-        assert_eq!(limits.accepted.bytes, 1_000_000_000 * scale);
-        assert_eq!(limits.per_job.bytes, 32_000_000 * scale);
-        assert_eq!(
-            limits.pipeline.bytes + limits.per_job.bytes * 4,
-            384_000_000 * scale
-        );
-        let high_limits = super::super::budget::Limits::with_runtime_workers(
-            &configuration,
-            snapshot.consensus(),
-            Some(8),
-        )
-        .expect("high-concurrency runtime reserves second local headroom slot");
-        assert_eq!(high_limits.concurrency.active_jobs, 5);
-        assert_eq!(high_limits.per_job.bytes, 32_000_000 * scale);
-        assert_eq!(
-            high_limits.pipeline.bytes + high_limits.per_job.bytes * 5,
-            384_000_000 * scale
-        );
+        for (rt_workers, active_jobs) in [(None, 4usize), (Some(8), 5)] {
+            let limits =
+                Limits::with_runtime_workers(&cfg, snapshot.consensus(), rt_workers).unwrap();
+            assert_eq!(limits.accepted.serialized, serialized);
+            assert_eq!(limits.accepted.bytes, 1_000_000_000 * scale);
+            assert_eq!(limits.concurrency.active_jobs, active_jobs);
+            assert_eq!(limits.per_job.bytes, 32_000_000 * scale);
+            assert_eq!(
+                limits.pipeline.bytes + limits.per_job.bytes * active_jobs,
+                384_000_000 * scale
+            );
+        }
     }
-}
-
-#[test]
-fn unusable_time_pipeline_and_per_job_policies_are_rejected_before_ownership() {
-    let configs = [
+    for cfg in [
         ckb_app_config::TxPoolConfig {
             max_tx_verify_time_ms: 0,
             ..config()
@@ -217,18 +237,16 @@ fn unusable_time_pipeline_and_per_job_policies_are_rejected_before_ownership() {
             max_ancestors_count: 0,
             ..config()
         },
-    ];
-    let snapshot = crate::test_support::genesis_snapshot();
-    for cfg in configs {
+    ] {
         assert!(Store::new(Arc::clone(&snapshot), &cfg).is_err());
     }
     assert!(
-        super::super::budget::Limits::with_residency(
+        Limits::with_residency(
             &config(),
             snapshot.consensus(),
             crate::constants::ResidencyLimits {
                 accepted: 32_000_000,
-                pipeline: 1,
+                pipeline: 1
             },
         )
         .is_err()
@@ -237,126 +255,82 @@ fn unusable_time_pipeline_and_per_job_policies_are_rejected_before_ownership() {
 
 #[test]
 fn plan_edits_and_apply_transition_handles_local_single_peer_multi_peer_and_underflow() {
-    use super::super::{
-        budget::{Account, AccountUsage, Limits},
-        model::{Error, Phase, RemoteOrigin, Source},
-        state::OwnerEdit,
-    };
-    use ckb_network::PeerIndex;
-    use std::time::Instant;
-
-    let remote = |peer: PeerIndex| Source::Remote {
-        origin: RemoteOrigin {
-            peer,
-            deadline: Instant::now(),
-        },
-        cycles: Some(100),
-    };
     let snapshot = crate::test_support::genesis_snapshot();
-    let cfg = config();
-    let limits = Limits::new(&cfg, snapshot.consensus()).unwrap();
+    let limits = Limits::new(&config(), snapshot.consensus()).unwrap();
     let pool = store();
-
-    let p1 = PeerIndex::from(1);
-    let p2 = PeerIndex::from(2);
-    let p3 = PeerIndex::from(3);
-
+    let (p1, p2) = (PeerIndex::from(1), PeerIndex::from(2));
     let e_local = entry(&pool, output_tx(9_600), Source::Local);
-    let e_p1 = entry(&pool, output_tx(9_601), remote(p1));
-    let e_p2 = entry(&pool, output_tx(9_602), remote(p2));
-    let e_p3 = entry(&pool, output_tx(9_603), remote(p3));
-    let e_p1_small = entry(&pool, tx(9_604), remote(p1));
+    let e_p1 = entry(&pool, output_tx(9_601), remote(1, 100));
+    let e_p2 = entry(&pool, output_tx(9_602), remote(2, 100));
+    let e_p3 = entry(&pool, output_tx(9_603), remote(3, 100));
+    let e_p1_small = entry(&pool, tx(9_604), remote(1, 100));
+    let e_p1_eq = entry(&pool, output_tx(9_605), remote(1, 100));
+    assert_eq!(e_p1_eq.charge(), e_p1.charge());
 
     let mut usage = AccountUsage::default();
+    let apply = |u: &mut AccountUsage, edits: &[OwnerEdit]| {
+        u.apply_transition(u.plan_edits(edits, &limits).unwrap())
+    };
 
-    // 1. Local insert (0 peers): no capacity returned.
-    let t = usage
-        .plan_edits(
-            &[OwnerEdit::insert(
-                e_local.hash_bytes(),
-                Arc::clone(&e_local),
-            )],
-            &limits,
-        )
-        .unwrap();
-    assert!(!usage.apply_transition(t));
+    // 1. Local insert; 2. Single-peer insert; 3. Equal-charge same-peer swap (no capacity returned).
+    assert!(!apply(
+        &mut usage,
+        &[OwnerEdit::insert(
+            e_local.hash_bytes(),
+            Arc::clone(&e_local)
+        )]
+    ));
     assert_eq!(usage.pipeline, e_local.charge());
     assert!(usage.peers.is_empty());
-
-    // 2. Single-peer remote insert (PeerTransitions::One): zero extra peers.
-    let t = usage
-        .plan_edits(
-            &[OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1))],
-            &limits,
-        )
-        .unwrap();
-    assert!(!usage.apply_transition(t));
+    assert!(!apply(
+        &mut usage,
+        &[OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1))]
+    ));
     assert_eq!(usage.get(Account::Peer(p1)), e_p1.charge());
+    assert!(!apply(
+        &mut usage,
+        &[
+            OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
+            OwnerEdit::insert(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
+        ]
+    ));
 
-    // 3. Equal-charge replacement on same peer: returned_capacity == false.
-    let e_p1_eq = entry(&pool, output_tx(9_605), remote(p1));
-    assert_eq!(e_p1_eq.charge(), e_p1.charge());
-    let t = usage
-        .plan_edits(
-            &[
-                OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
-                OwnerEdit::insert(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
-            ],
-            &limits,
-        )
-        .unwrap();
-    assert!(!usage.apply_transition(t));
-    assert_eq!(usage.get(Account::Peer(p1)), e_p1_eq.charge());
+    // 4. Cross-peer swap (p1 -> p2) returns capacity on p1.
+    assert!(apply(
+        &mut usage,
+        &[
+            OwnerEdit::remove(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
+            OwnerEdit::insert(e_p2.hash_bytes(), Arc::clone(&e_p2)),
+        ]
+    ));
+    assert!(!usage.peers.contains_key(&p1) && usage.get(Account::Peer(p2)) == e_p2.charge());
 
-    // 4. Cross-peer swap (p1 -> p2) of identical charge returns capacity on p1.
-    let t = usage
-        .plan_edits(
-            &[
-                OwnerEdit::remove(e_p1_eq.hash_bytes(), Arc::clone(&e_p1_eq)),
-                OwnerEdit::insert(e_p2.hash_bytes(), Arc::clone(&e_p2)),
-            ],
-            &limits,
-        )
-        .unwrap();
-    assert!(usage.apply_transition(t));
-    assert!(!usage.peers.contains_key(&p1));
-    assert_eq!(usage.get(Account::Peer(p2)), e_p2.charge());
-
-    // 5. Multi-peer batch (3 peers: PeerTransitions::Many) + shrinking replacement.
-    let t = usage
-        .plan_edits(
-            &[
-                OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1)),
-                OwnerEdit::insert(e_p3.hash_bytes(), Arc::clone(&e_p3)),
-            ],
-            &limits,
-        )
-        .unwrap();
-    assert!(!usage.apply_transition(t));
+    // 5. Multi-peer batch (3 peers) + shrinking replacement on p1.
+    assert!(!apply(
+        &mut usage,
+        &[
+            OwnerEdit::insert(e_p1.hash_bytes(), Arc::clone(&e_p1)),
+            OwnerEdit::insert(e_p3.hash_bytes(), Arc::clone(&e_p3)),
+        ]
+    ));
     assert_eq!(usage.peers.len(), 3);
-
-    // Shrink p1 while keeping p2/p3: returns capacity.
-    let t = usage
-        .plan_edits(
-            &[
-                OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
-                OwnerEdit::insert(e_p1_small.hash_bytes(), Arc::clone(&e_p1_small)),
-            ],
-            &limits,
-        )
-        .unwrap();
-    assert!(usage.apply_transition(t));
+    assert!(apply(
+        &mut usage,
+        &[
+            OwnerEdit::remove(e_p1.hash_bytes(), Arc::clone(&e_p1)),
+            OwnerEdit::insert(e_p1_small.hash_bytes(), Arc::clone(&e_p1_small)),
+        ]
+    ));
     assert_eq!(usage.get(Account::Peer(p1)), e_p1_small.charge());
 
-    // 6. Strict raw-deduction underflow check: even when old == new, deducting an
-    //    unaccounted entry from an empty usage must report Fault("quota counter").
-    let empty = AccountUsage::default();
-    let underflow = empty.plan_edits(
-        &[OwnerEdit::new(
+    // 6. Strict raw-deduction underflow check even when old == new.
+    let underflow = AccountUsage::default().plan_edits(
+        &[OwnerEdit::replace(
             e_local.hash_bytes(),
-            Some(Arc::clone(&e_local)),
-            Some(e_local.with_phase(Phase::Resolve)),
-        )],
+            Arc::clone(&e_local),
+            e_local.with_phase(Phase::Resolve),
+        )
+        .unwrap()],
         &limits,
     );
     assert!(matches!(underflow, Err(Error::Fault("quota counter"))));

@@ -3,15 +3,11 @@
 
 use super::{
     model::{Entry, Error, hash_key},
-    packing::{Cache, PackedOwners, TemplatePackingLimits, ValidatedDao},
-    store::{Captured, Store, read_rwlock_until},
+    packing::{Cache, TemplatePackingLimits, ValidatedDao},
+    store::{Store, read_rwlock_until},
 };
 use crate::{
-    block_assembler::{
-        BlockAssembler, BlockTemplate, CandidateUnclePrune, CheckedPositions, CurrentTemplate,
-        FittedOptionalContent,
-    },
-    component::entry::TxEntry,
+    block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate, TemplateWork},
     error::BlockAssemblerError,
     util::block_offload,
 };
@@ -20,10 +16,7 @@ use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 use ckb_systemtime::unix_time_as_millis;
-use ckb_types::{
-    core::{EpochExt, TransactionView},
-    packed::Bytes as PackedBytes,
-};
+use ckb_types::{core::TransactionView, packed::Bytes as PackedBytes};
 use ckb_verification::cache::{ScriptVerificationProof, TxVerificationCache};
 use std::{
     sync::{
@@ -59,62 +52,35 @@ pub(crate) struct TemplateSource {
 }
 
 impl TemplateSource {
-    /// Build template validity sources and script proofs in one positional pass.
-    ///
-    /// `proposal_owners` (all `Pending`) and `packed_owners` (all `Proposed`)
-    /// are disjoint, and `kept` holds strictly increasing positions into both
-    /// `selected` and `packed_owners`. Accessing both directly by position
-    /// avoids hash scanning while verifying bounds, order, and owner identity.
+    /// Build template validity sources and script proofs directly from the
+    /// disjoint proposal (`Pending`) and final selected (`Proposed`) owners.
     fn from_selected<'s>(
         view: u64,
         removal_revision: u64,
         proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        selected: &[TxEntry],
-        packed_owners: &PackedOwners<'_>,
-        kept: &CheckedPositions,
-    ) -> Result<(Self, Vec<ScriptVerificationProof>), Error> {
+        selected: &[Arc<Entry>],
+    ) -> (Self, Vec<ScriptVerificationProof>) {
         let proposal_iter = proposal_owners.into_iter();
         let mut selected_owners =
-            Vec::with_capacity(proposal_iter.size_hint().0.saturating_add(kept.len()));
+            Vec::with_capacity(proposal_iter.size_hint().0.saturating_add(selected.len()));
         for owner in proposal_iter {
             selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
         }
-        let mut proofs = Vec::with_capacity(kept.len());
-        let mut prev_pos: Option<usize> = None;
-        for pos in kept.iter() {
-            let ordered = prev_pos.is_none_or(|prev| pos > prev);
-            prev_pos = Some(pos);
-            let Some(tx) = ordered.then(|| selected.get(pos)).flatten() else {
-                return Err(Error::Fault(
-                    "selected transaction outside template candidates",
-                ));
-            };
-            let target = hash_key(tx.transaction().hash_ref());
-            let Some(owner) = packed_owners
-                .get(pos)
-                .filter(|owner| owner.hash_bytes() == target)
-            else {
-                ckb_logger::error!(
-                    "selected transaction {} is outside template candidates",
-                    tx.transaction().hash_ref()
-                );
-                return Err(Error::Fault(
-                    "selected transaction outside template candidates",
-                ));
-            };
+        let mut proofs = Vec::with_capacity(selected.len());
+        for owner in selected {
             if let Some(proof) = owner.accepted().and_then(|a| a.scripts.proof()) {
                 proofs.push(proof);
             }
-            selected_owners.push((target, Arc::downgrade(owner)));
+            selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
         }
-        Ok((
+        (
             Self {
                 view,
                 removal_revision,
                 selected_owners,
             },
             proofs,
-        ))
+        )
     }
 }
 
@@ -122,15 +88,6 @@ impl TemplateSource {
 struct MandatoryParts {
     cellbase: TransactionView,
     extension: Option<PackedBytes>,
-}
-
-/// Selected block payloads ready for DAO calculation and template assembly.
-struct TemplatePayload<'t> {
-    mandatory: MandatoryParts,
-    selected: &'t [TxEntry],
-    validated_dao: &'t mut Option<ValidatedDao>,
-    optional: FittedOptionalContent,
-    prune: CandidateUnclePrune,
 }
 
 /// One build and the exact sources that authorize its publication and pruning.
@@ -188,11 +145,6 @@ impl Driver {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn set_build_response_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.build_response_hook.lock() = hook;
-    }
-
     pub(super) fn start(self: &Arc<Self>, tasks: &mut JoinSet<Result<(), Error>>) {
         tasks.spawn(Arc::clone(self).run());
         if self.assembler.notifications_enabled() {
@@ -245,7 +197,7 @@ impl Driver {
         };
         let valid = match self
             .store
-            .read_template_until(&current.source, deadline, || ())
+            .read_template_at(&current.source, Some(deadline), || ())
         {
             Ok(()) => true,
             Err(Error::Stale) => false,
@@ -277,20 +229,6 @@ impl Driver {
             .into();
         check_deadline(deadline)?;
         Ok(output)
-    }
-
-    /// Validate only the currently published work and materialize its response
-    /// within `deadline`. A stale or absent source leaves refresh scheduling
-    /// to the waiting reader.
-    #[cfg(test)]
-    pub(super) fn current(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<JsonBlockTemplate>, Error> {
-        let Some(current) = self.current_validated(deadline)? else {
-            return Ok(None);
-        };
-        self.materialize_response(&current, deadline).map(Some)
     }
 
     pub(super) async fn read(
@@ -350,15 +288,14 @@ impl Driver {
             .next_epoch_ext(snapshot.tip_header(), &snapshot.borrow_as_data_loader())
             .ok_or(BlockAssemblerError::MissingTipEpoch)?
             .epoch();
-        let (prepared_uncles, prune) = self
-            .assembler
-            .prepare_uncles(snapshot, &epoch)
-            .map_err(|error| {
-                BuildError::Assembly(
-                    ckb_error::OtherError::new(format!("uncle preparation: {error:?}")).into(),
-                )
-            })?
-            .into_parts();
+        let (prepared_uncles, prune) =
+            self.assembler
+                .prepare_uncles(snapshot, &epoch)
+                .map_err(|error| {
+                    BuildError::Assembly(
+                        ckb_error::OtherError::new(format!("uncle preparation: {error:?}")).into(),
+                    )
+                })?;
         let mandatory = self.mandatory_parts(captured.view, snapshot)?;
         let maximum = BlockAssembler::max_block_bytes(snapshot)?;
         let fixed_size = BlockAssembler::basic_block_size(
@@ -386,94 +323,61 @@ impl Driver {
                 .ok_or(BlockAssemblerError::Overflow)?,
             snapshot.consensus().max_block_cycles(),
         );
-        let (selected, validated_dao, packed_owners) =
-            packing.pack_transactions(&selection, &captured, self.max_ancestors, limits)?;
+        let (packed_owners, validated_dao) =
+            packing.pack_owners(&selection, &captured, self.max_ancestors, limits)?;
+        let cellbase_hash = hash_key(&mandatory.cellbase.witness_hash());
+        // Compute DAO only when not already validated for this exact
+        // `(view, proposed_revision, cellbase, selected)` cut.
+        let (dao, filtered) = match validated_dao
+            .as_ref()
+            .and_then(|cached| cached.dao_for(cellbase_hash))
+        {
+            Some(dao) => (dao, None),
+            None => {
+                let result = BlockAssembler::calc_dao(
+                    snapshot,
+                    &epoch,
+                    mandatory.cellbase.clone(),
+                    &packed_owners,
+                    &self.assembler.cell_liveness_memo,
+                )?;
+                if result.filtered.is_none() {
+                    *validated_dao = Some(ValidatedDao::new(cellbase_hash, result.dao.clone()));
+                }
+                (result.dao, result.filtered)
+            }
+        };
+        let final_owners = filtered.as_deref().unwrap_or(&packed_owners);
         let candidates = selection.candidates();
         let proposal_owners = proposal_indices
             .iter()
             .take(optional.proposals.len())
             .filter_map(|&idx| candidates.get(idx).map(|c| c.owner()));
-        self.assemble_template(
-            &captured,
-            &epoch,
-            TemplatePayload {
-                mandatory,
-                selected,
-                validated_dao,
-                optional,
-                prune,
-            },
-            proposal_owners,
-            &packed_owners,
-        )
-    }
-
-    fn assemble_template<'s>(
-        &self,
-        captured: &Captured,
-        epoch: &EpochExt,
-        payload: TemplatePayload<'_>,
-        proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        packed_owners: &PackedOwners<'_>,
-    ) -> Result<PreparedTemplate, BuildError> {
-        let TemplatePayload {
-            mandatory,
-            selected,
-            validated_dao,
-            optional,
-            prune,
-        } = payload;
-        let snapshot = &captured.snapshot;
-        let cellbase_hash = hash_key(&mandatory.cellbase.witness_hash());
-        // Compute DAO only when not already validated for this exact
-        // `(view, proposed_revision, cellbase, selected)` cut.
-        let (dao, kept) = match validated_dao
-            .as_ref()
-            .and_then(|cached| cached.dao_for(cellbase_hash))
-        {
-            Some(dao) => (dao, CheckedPositions::All(selected.len())),
-            None => {
-                let (dao, kept) = BlockAssembler::calc_dao(
-                    snapshot,
-                    epoch,
-                    mandatory.cellbase.clone(),
-                    selected,
-                    &self.assembler.cell_liveness_memo,
-                )?;
-                if kept.is_all() {
-                    *validated_dao = Some(ValidatedDao::new(cellbase_hash, dao.clone()));
-                }
-                (dao, kept)
-            }
-        };
         let (source, proofs) = TemplateSource::from_selected(
             captured.view,
             captured.accepted_detach_revision,
             proposal_owners,
-            selected,
-            packed_owners,
-            &kept,
-        )?;
+            final_owners,
+        );
         // Work IDs and timestamp belong to this publication attempt, not the
         // reused mandatory parts.
-        let template = BlockTemplate::new(
-            snapshot,
-            epoch,
-            mandatory.cellbase,
-            BlockAssembler::next_work_id(&self.assembler.work_id)?,
-            dao,
-            unix_time_as_millis(),
+        let work_id = BlockAssembler::next_work_id(&self.assembler.work_id)?;
+        let current = CurrentTemplate::build(
+            TemplateWork {
+                snapshot,
+                epoch: &epoch,
+                cellbase: mandatory.cellbase,
+                extension: mandatory.extension,
+                work_id,
+                dao,
+                current_time: unix_time_as_millis(),
+            },
+            final_owners,
+            &optional,
+            source,
         )?;
         Ok(PreparedTemplate {
-            current: Arc::new(CurrentTemplate::build(
-                template,
-                mandatory.extension,
-                selected,
-                &kept,
-                &optional.proposals,
-                &optional.uncles,
-                source,
-            )),
+            current: Arc::new(current),
             prune,
             proofs,
         })

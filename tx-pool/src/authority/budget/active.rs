@@ -19,10 +19,10 @@ use tokio::sync::Notify;
 // Every active permit reserves the same immutable per_job envelope. Counts
 // therefore bound items, bytes and edges together; owner quotas live in AuthorityState.
 #[derive(Default)]
-struct Active {
-    total: usize,
-    remote: usize,
-    peers: BTreeMap<PeerIndex, usize>,
+pub(super) struct Active {
+    pub(super) total: usize,
+    pub(super) remote: usize,
+    pub(super) peers: BTreeMap<PeerIndex, usize>,
 }
 
 impl Active {
@@ -94,7 +94,7 @@ impl Drop for ActivePermit {
 
 pub(in crate::authority) struct ActiveBudget {
     pub(in crate::authority) limits: Limits,
-    active: Mutex<Active>,
+    pub(super) active: Mutex<Active>,
     faulted: Arc<AtomicBool>,
     pub(in crate::authority) active_changed: Notify,
     capacity_signal: OnceLock<CapacitySignal>,
@@ -134,7 +134,7 @@ impl ActiveBudget {
         }
         let mut active = self.active.lock();
         let total = active.next_total(&self.limits)?;
-        let cpu = try_cpu().ok_or(Error::Full(FullReason::Active))?;
+        let cpu = try_cpu().ok_or(Error::Full("active computation".into()))?;
         active.total = total;
         Ok((
             cpu,
@@ -158,11 +158,5 @@ impl ActiveBudget {
             budget: Arc::clone(self),
             peer,
         })
-    }
-
-    #[cfg(test)]
-    pub(in crate::authority) fn active_is_empty_for_test(&self) -> bool {
-        let active = self.active.lock();
-        active.total == 0 && active.remote == 0 && active.peers.is_empty()
     }
 }

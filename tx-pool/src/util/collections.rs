@@ -1,13 +1,12 @@
 //! Fast keyed hash collections for cryptographic digests and outpoints, plus
 //! bounded TTL deadline caches.
 //!
-//! - [`FastHashMap`] / [`FastHashSet`] use [`HashKeyBuildHasher`], mixing up to
-//!   128 bits of digest/prefix bytes with a per-process CSPRNG-initialized key
-//!   via 128-bit folded multiplication.
-//! - [`OutPointMap`] / [`OutPointSet`] use [`OutPointBuildHasher`], mixing the
-//!   transaction digest prefix and Fibonacci-multiplied output index with the
-//!   same per-process random key so offline cross-node collision grinding
-//!   cannot target either unverified wire maps or accepted pool indexes.
+//! - [`FastHashMap`] / [`FastHashSet`] and [`OutPointMap`] / [`OutPointSet`]
+//!   share [`HashKeyBuildHasher`], mixing up to 128 bits of digest/prefix bytes
+//!   (and Fibonacci-multiplied output indices for 36-byte outpoints) with a
+//!   per-process CSPRNG-initialized key via 128-bit folded multiplication so
+//!   offline cross-node collision grinding cannot target either unverified wire
+//!   maps or accepted pool indexes.
 //! - [`DeadlineCache`] pairs a bounded `LruCache<K, Instant>` with a lock-free
 //!   maximum-deadline horizon (`AtomicU64`) so expired entries never keep
 //!   hot callers pinned on the mutex slow path.
@@ -112,7 +111,12 @@ impl Hasher for HashKeyHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let lo = read_le_u64_padded(bytes);
-        let hi = bytes.get(8..).map_or(0, read_le_u64_padded);
+        let mut hi = bytes.get(8..).map_or(0, read_le_u64_padded);
+        if bytes.len() == 36
+            && let Some(tail) = bytes.last_chunk::<4>()
+        {
+            hi ^= u64::from(u32::from_le_bytes(*tail)).wrapping_mul(FIBONACCI_HASH_MULTIPLIER_U64);
+        }
         self.state ^= folded_multiply(lo ^ self.k0, hi ^ self.k1);
     }
 }
@@ -133,69 +137,6 @@ pub(crate) fn fast_hash_map<K, V>(capacity: usize) -> FastHashMap<K, V> {
 #[inline]
 pub(crate) fn fast_hash_set<K>(capacity: usize) -> FastHashSet<K> {
     FastHashSet::with_capacity_and_hasher(capacity, HashKeyBuildHasher::default())
-}
-
-/// Per-process randomized fast hasher for packed `OutPointKey`s
-/// (`[tx_hash(32B) | index_le(4B)]`).
-#[derive(Clone, Copy)]
-pub(crate) struct OutPointBuildHasher {
-    k0: u64,
-    k1: u64,
-}
-
-impl Default for OutPointBuildHasher {
-    #[inline]
-    fn default() -> Self {
-        let [k0, k1] = process_hash_keys();
-        Self { k0, k1 }
-    }
-}
-
-pub(crate) struct OutPointHasher {
-    state: u64,
-    k0: u64,
-    k1: u64,
-}
-
-impl BuildHasher for OutPointBuildHasher {
-    type Hasher = OutPointHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        OutPointHasher {
-            state: 0,
-            k0: self.k0,
-            k1: self.k1,
-        }
-    }
-}
-
-impl Hasher for OutPointHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.state
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        if bytes.len() == 36
-            && let (Some(head), Some(tail)) = (bytes.first_chunk::<16>(), bytes.last_chunk::<4>())
-        {
-            let lo = u64::from_le_bytes([
-                head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
-            ]);
-            let hi = u64::from_le_bytes([
-                head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
-            ]);
-            let idx = u64::from(u32::from_le_bytes(*tail));
-            let mixed = hi ^ idx.wrapping_mul(FIBONACCI_HASH_MULTIPLIER_U64);
-            self.state ^= folded_multiply(lo ^ self.k0, mixed ^ self.k1);
-        } else {
-            let lo = read_le_u64_padded(bytes);
-            let hi = bytes.get(8..).map_or(0, read_le_u64_padded);
-            self.state ^= folded_multiply(lo ^ self.k0, hi ^ self.k1);
-        }
-    }
 }
 
 /// Compact stack-owned 36-byte outpoint key (`tx_hash[0..32] || index_le[32..36]`).
@@ -243,21 +184,21 @@ impl OutPointKey {
 }
 
 /// Fast per-process-seeded `HashMap` keyed by packed `OutPointKey`s.
-pub(crate) type OutPointMap<K, V> = HashMap<K, V, OutPointBuildHasher>;
+pub(crate) type OutPointMap<K, V> = FastHashMap<K, V>;
 
 /// Fast per-process-seeded `HashSet` keyed by packed `OutPointKey`s.
-pub(crate) type OutPointSet<K> = HashSet<K, OutPointBuildHasher>;
+pub(crate) type OutPointSet<K> = FastHashSet<K>;
 
 /// Allocate an [`OutPointMap`] with pre-reserved `capacity`.
 #[inline]
 pub(crate) fn out_point_map<K, V>(capacity: usize) -> OutPointMap<K, V> {
-    OutPointMap::with_capacity_and_hasher(capacity, OutPointBuildHasher::default())
+    fast_hash_map(capacity)
 }
 
 /// Allocate an [`OutPointSet`] with pre-reserved `capacity`.
 #[inline]
 pub(crate) fn out_point_set<K>(capacity: usize) -> OutPointSet<K> {
-    OutPointSet::with_capacity_and_hasher(capacity, OutPointBuildHasher::default())
+    fast_hash_set(capacity)
 }
 
 /// Bounded, non-persistent TTL cache with a lock-free expiry horizon fast path.
@@ -324,26 +265,29 @@ impl<K: Eq + Hash> DeadlineCache<K> {
         self.max_deadline_nanos.fetch_max(encoded, Ordering::AcqRel);
     }
 
-    pub(crate) fn record(&self, key: K, deadline: Instant) {
+    fn record_deadline(&self, key: K, deadline: Instant, keep_max: bool) {
         let mut entries = self.entries.lock();
         if entries.cap() == 0 {
             return;
         }
-        entries.put(key, deadline);
-        self.raise_horizon(deadline);
+        let next = if keep_max {
+            entries
+                .peek(&key)
+                .copied()
+                .map_or(deadline, |existing| existing.max(deadline))
+        } else {
+            deadline
+        };
+        entries.put(key, next);
+        self.raise_horizon(next);
+    }
+
+    pub(crate) fn record(&self, key: K, deadline: Instant) {
+        self.record_deadline(key, deadline, false);
     }
 
     pub(crate) fn record_max(&self, key: K, deadline: Instant) {
-        let mut entries = self.entries.lock();
-        if entries.cap() == 0 {
-            return;
-        }
-        let next = entries
-            .peek(&key)
-            .copied()
-            .map_or(deadline, |existing| existing.max(deadline));
-        entries.put(key, next);
-        self.raise_horizon(next);
+        self.record_deadline(key, deadline, true);
     }
 
     pub(crate) fn is_active(&self, key: &K, now: Instant) -> bool {
