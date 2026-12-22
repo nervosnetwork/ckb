@@ -166,7 +166,7 @@ fn commit_recovery_candidates(
             .is_some_and(|peer| tx.state().is_peer_banned(peer, tx.now()))
             && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
     });
-    tx.limits().retain_fitting(&mut entries)?;
+    tx.limits().retain_fitting(&mut entries);
 
     let mut retained: FastHashMap<[u8; 32], Arc<Entry>> = fast_hash_map(entries.len());
     for entry in entries {

@@ -375,21 +375,8 @@ impl Limits {
     }
 
     /// Select a bounded recovery population in the caller's dependency order.
-    pub(super) fn retain_fitting(&self, entries: &mut Vec<Arc<Entry>>) -> Result<(), Error> {
+    pub(super) fn retain_fitting(&self, entries: &mut Vec<Arc<Entry>>) {
         let mut usage = AccountUsage::default();
-        let mut failure = None;
-        entries.retain(|entry| {
-            if failure.is_some() {
-                return false;
-            }
-            match usage.try_add_entry(entry, self) {
-                Ok(fits) => fits,
-                Err(error) => {
-                    failure = Some(error);
-                    false
-                }
-            }
-        });
-        failure.map_or(Ok(()), Err)
+        entries.retain(|entry| usage.try_add_entry(entry, self));
     }
 }

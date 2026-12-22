@@ -443,12 +443,16 @@ fn concurrent_insert_pop_transition_and_remove_preserve_queue_len() {
         let prod_entries = &entries;
         let producer = scope.spawn(move || {
             for round in 0..40usize {
-                for entry in prod_entries {
-                    q_prod.insert(entry);
-                    if round % 3 == 0 {
-                        let replaced = entry.with_phase(entry.phase.clone());
-                        q_prod.transition(Some(entry), Some(&replaced));
-                        q_prod.remove(&replaced);
+                if round % 5 == 0 {
+                    q_prod.insert_resolve_batch(prod_entries);
+                } else {
+                    for entry in prod_entries {
+                        q_prod.insert(entry);
+                        if round % 3 == 0 {
+                            let replaced = entry.with_phase(entry.phase.clone());
+                            q_prod.transition(Some(entry), Some(&replaced));
+                            q_prod.remove(&replaced);
+                        }
                     }
                 }
             }

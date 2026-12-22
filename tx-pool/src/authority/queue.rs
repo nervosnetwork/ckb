@@ -217,13 +217,20 @@ impl Queues {
         self.paced_peers.record_max(peer, deadline);
     }
 
-    fn increment_len(&self, stage: WorkStage) {
+    fn add_len(&self, stage: WorkStage, count: usize) {
+        if count == 0 {
+            return;
+        }
         // Publish `verify_len` before `total_len` so any caller observing
         // non-empty work via `total_len` also sees `has_verify_work()`.
         if stage == WorkStage::Verify {
-            self.verify_len.fetch_add(1, AtomicOrdering::AcqRel);
+            self.verify_len.fetch_add(count, AtomicOrdering::AcqRel);
         }
-        self.total_len.fetch_add(1, AtomicOrdering::AcqRel);
+        self.total_len.fetch_add(count, AtomicOrdering::AcqRel);
+    }
+
+    fn increment_len(&self, stage: WorkStage) {
+        self.add_len(stage, 1);
     }
 
     fn decrement_len(&self, stage: WorkStage) {
@@ -317,6 +324,25 @@ impl Queues {
         if lane.insert(&placement, entry) {
             self.increment_len(placement.stage);
         }
+    }
+
+    /// Enqueue a batch of freshly installed `Phase::Resolve` entries under one
+    /// resolve-lane lock and one atomic length publish.
+    pub(super) fn insert_resolve_batch(&self, entries: &[Arc<Entry>]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut lane = self.resolve.lock();
+        let mut added = 0usize;
+        for entry in entries {
+            if let Some(placement) = self.placement(entry) {
+                debug_assert_eq!(placement.stage, WorkStage::Resolve);
+                if lane.insert(&placement, entry) {
+                    added = added.saturating_add(1);
+                }
+            }
+        }
+        self.add_len(WorkStage::Resolve, added);
     }
 
     pub(super) fn remove(&self, entry: &Arc<Entry>) {

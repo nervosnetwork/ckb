@@ -3,8 +3,8 @@
 
 use super::{BUDGET_COOLDOWN_TTL, Store};
 use crate::authority::{
-    budget::{Limits, UsageTransition},
-    model::{Entry, Error, OutPointKey, Status},
+    budget::Limits,
+    model::{Entry, Error, OutPointKey, Source, Status},
     notice::{Batch, Class, Effect},
     state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
 };
@@ -153,24 +153,24 @@ impl Commit<'_> {
         self.commit_batch(EditBatch::many(edits), wake_keys, effects, class)
     }
 
-    /// Commit pre-screened, pre-budgeted `Phase::Resolve` inserts directly,
-    /// reusing the verified `UsageTransition` built during prefix screening.
-    pub(in crate::authority) fn commit_staged_inserts(
+    /// Install the longest contiguous fresh, unbanned, within-budget
+    /// `Phase::Resolve` prefix directly under this write lock and one
+    /// resolve-lane mutex, leaving uncommitted tail entries for off-lock drop.
+    pub(in crate::authority) fn commit_fresh_resolve_prefix(
         &mut self,
-        edits: Vec<OwnerEdit>,
-        usage: UsageTransition,
-    ) -> Result<(), Error> {
-        debug_assert!(edits.iter().all(|edit| {
-            edit.before().is_none()
-                && edit.after().is_some_and(|entry| {
-                    matches!(entry.phase, crate::authority::model::Phase::Resolve)
-                })
-        }));
-        self.state.apply_edits(
-            EditBatch::many(edits),
-            Vec::new(),
-            usage,
-            &self.store.queues,
+        prepared: &[Arc<Entry>],
+    ) -> usize {
+        let store = self.store;
+        let now = self.now;
+        self.state.install_fresh_resolve_prefix(
+            prepared,
+            &store.budget.limits,
+            now,
+            |entry| {
+                !(matches!(entry.source, Source::Remote { .. })
+                    && store.is_tx_budget_cooled_down(&entry.transaction, now))
+            },
+            &store.queues,
             &mut self.outcome,
         )
     }

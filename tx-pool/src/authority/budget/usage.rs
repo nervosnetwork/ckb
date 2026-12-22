@@ -90,67 +90,6 @@ pub(in crate::authority) struct UsageTransition {
     returned_capacity: bool,
 }
 
-impl UsageTransition {
-    /// Start an identity transition from the live balances so a caller that
-    /// already screens fresh `Phase::Resolve` inserts can stage them directly
-    /// into the final balances without a second preflight pass.
-    pub(in crate::authority) fn unchanged(usage: &AccountUsage) -> Self {
-        Self {
-            next_fixed: [usage.accepted, usage.pipeline, usage.remote, usage.history],
-            peers: PeerTransitions::None,
-            returned_capacity: false,
-        }
-    }
-
-    /// Try staging one fresh preaccepted insert (`Pipeline`, optional `Remote`
-    /// and at most one `Peer`) onto this transition. Returns `false` without
-    /// modifying `self` if any limit would be exceeded or a second peer appears.
-    pub(in crate::authority) fn try_stage_insert(
-        &mut self,
-        base: &AccountUsage,
-        entry: &Entry,
-        limits: &Limits,
-    ) -> bool {
-        let mut next_fixed = self.next_fixed;
-        let mut peer_slot = match self.peers {
-            PeerTransitions::None => None,
-            PeerTransitions::One(peer, used) => Some((peer, used)),
-            PeerTransitions::Many(_) => return false,
-        };
-        let fits =
-            |cur: Amount, add: Amount, lim: Amount| cur.checked_add(add).filter(|v| v.fits(lim));
-        for (account, charge) in owner_accounts(entry).into_iter().flatten() {
-            match account {
-                Account::Pipeline => match fits(next_fixed[1], charge, limits.pipeline) {
-                    Some(v) => next_fixed[1] = v,
-                    None => return false,
-                },
-                Account::Remote => match fits(next_fixed[2], charge, limits.remote) {
-                    Some(v) => next_fixed[2] = v,
-                    None => return false,
-                },
-                Account::Peer(peer) => {
-                    let current = match peer_slot {
-                        Some((p, used)) if p == peer => used,
-                        Some(_) => return false,
-                        None => base.get(Account::Peer(peer)),
-                    };
-                    match fits(current, charge, limits.peer) {
-                        Some(v) => peer_slot = Some((peer, v)),
-                        None => return false,
-                    }
-                }
-                Account::Accepted | Account::History => return false,
-            }
-        }
-        self.next_fixed = next_fixed;
-        if let Some((peer, used)) = peer_slot {
-            self.peers = PeerTransitions::One(peer, used);
-        }
-        true
-    }
-}
-
 impl AccountUsage {
     pub(in crate::authority) fn get(&self, account: Account) -> Amount {
         match account {
@@ -163,27 +102,27 @@ impl AccountUsage {
     }
 
     /// Try charging `entry` against all of its routed accounts under `limits`.
-    /// Returns `Ok(false)` without mutating `self` if any account would exceed
-    /// its limit, or `Err` on arithmetic overflow.
-    pub(super) fn try_add_entry(&mut self, entry: &Entry, limits: &Limits) -> Result<bool, Error> {
+    /// Returns `false` without mutating `self` if any account would overflow or
+    /// exceed its finite limit.
+    pub(in crate::authority) fn try_add_entry(&mut self, entry: &Entry, limits: &Limits) -> bool {
         let mut staged = [None; 3];
         for (slot, (account, charge)) in staged
             .iter_mut()
             .zip(owner_accounts(entry).into_iter().flatten())
         {
-            let projected = self
+            let Some(projected) = self
                 .get(account)
                 .checked_add(charge)
-                .ok_or(Error::Full("recovery accounting arithmetic".into()))?;
-            if !projected.fits(limits.for_account(account)) {
-                return Ok(false);
-            }
+                .filter(|amount| amount.fits(limits.for_account(account)))
+            else {
+                return false;
+            };
             *slot = Some((account, projected));
         }
         for (account, next) in staged.into_iter().flatten() {
             self.set(account, next);
         }
-        Ok(true)
+        true
     }
 
     fn set(&mut self, account: Account, value: Amount) {

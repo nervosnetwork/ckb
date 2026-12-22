@@ -2,7 +2,6 @@
 //! committed atomically against `AuthorityState`.
 
 use super::{
-    budget::UsageTransition,
     jobs::Resolution,
     model::{
         Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Source, hash_key, proposal_key,
@@ -67,17 +66,6 @@ fn validate_ingress_tx(
 /// network relay or proposal batch, balancing lock amortization with reorg preemption.
 pub(super) const INGRESS_BATCH_CHUNK: usize = 32;
 
-fn is_fresh_in_state(
-    state: &AuthorityState,
-    now: Instant,
-    peer: Option<PeerIndex>,
-    hash: [u8; 32],
-) -> bool {
-    !peer.is_some_and(|p| state.is_peer_banned(p, now))
-        && state.owner(&hash).is_none()
-        && !state.proposals.contains_key(&proposal_key(&hash))
-}
-
 fn is_fresh_unbanned(
     state: &AuthorityState,
     now: Instant,
@@ -87,7 +75,7 @@ fn is_fresh_unbanned(
 ) -> bool {
     // `proposal_key(&hash)` is `hash[..10]`, so tracking proposal keys already
     // rejects both duplicate full hashes and short-ID collisions in one set.
-    is_fresh_in_state(state, now, peer, hash) && seen_proposals.insert(proposal_key(&hash))
+    state.is_fresh_for_peer(now, peer, hash) && seen_proposals.insert(proposal_key(&hash))
 }
 
 /// Fast-path chunked ingress for fresh, valid transactions in a uniform-source
@@ -144,31 +132,12 @@ pub(super) fn commit_ingress_chunk(
         if store.budget.limits.fits_per_job(&entry).is_err() {
             break;
         }
-        prepared.push((entry.hash_bytes(), entry));
+        prepared.push(entry);
     }
     if prepared.is_empty() {
         return Ok(0);
     }
-    let (committed, _) = store.commit_with(|tx| {
-        let mut usage = UsageTransition::unchanged(&tx.state().usage);
-        let mut edits = Vec::with_capacity(prepared.len());
-        // Pre-screening already proved `prepared` has distinct hashes and proposal IDs.
-        for (hash, entry) in prepared {
-            if (matches!(entry.source, Source::Remote { .. })
-                && tx.is_tx_budget_cooled_down(&entry.transaction))
-                || !is_fresh_in_state(tx.state(), tx.now(), entry.preaccepted_peer(), hash)
-                || !usage.try_stage_insert(&tx.state().usage, &entry, tx.limits())
-            {
-                break;
-            }
-            edits.push(OwnerEdit::insert(entry));
-        }
-        let count = edits.len();
-        if count > 0 {
-            tx.commit_staged_inserts(edits, usage)?;
-        }
-        Ok(count)
-    })?;
+    let (committed, _) = store.commit_with(|tx| Ok(tx.commit_fresh_resolve_prefix(&prepared)))?;
     Ok(committed)
 }
 

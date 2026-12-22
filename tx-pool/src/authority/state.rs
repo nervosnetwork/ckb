@@ -402,6 +402,62 @@ impl AuthorityState {
         self.bans.get(&peer).is_some_and(|until| *until > now)
     }
 
+    /// True iff `hash` (and its proposal short ID) is absent from live owners
+    /// and its optional remote peer is not banned at `now`.
+    pub(super) fn is_fresh_for_peer(
+        &self,
+        now: Instant,
+        peer: Option<PeerIndex>,
+        hash: [u8; 32],
+    ) -> bool {
+        !peer.is_some_and(|p| self.is_peer_banned(p, now))
+            && self.owner(&hash).is_none()
+            && !self.proposals.contains_key(&proposal_key(&hash))
+    }
+
+    /// Install the longest contiguous fresh, unbanned, within-budget
+    /// `Phase::Resolve` prefix directly into live indexes and the resolve queue
+    /// under one resolve-lane lock, returning the committed prefix length.
+    pub(super) fn install_fresh_resolve_prefix(
+        &mut self,
+        prepared: &[Arc<Entry>],
+        limits: &super::budget::Limits,
+        now: Instant,
+        mut can_admit: impl FnMut(&Entry) -> bool,
+        queues: &Queues,
+        outcome: &mut CommitOutcome,
+    ) -> usize {
+        let mut count = 0usize;
+        for entry in prepared {
+            let hash = entry.hash_bytes();
+            if !matches!(entry.phase, super::model::Phase::Resolve)
+                || !can_admit(entry)
+                || !self.is_fresh_for_peer(now, entry.preaccepted_peer(), hash)
+                || !self.usage.try_add_entry(entry, limits)
+            {
+                break;
+            }
+            self.preaccepted_owners.insert(hash);
+            if let Some(deadline) = entry.preaccepted_deadline() {
+                self.deadlines.insert((deadline, hash));
+            }
+            if let Some(peer) = entry.preaccepted_peer() {
+                self.peer_members.entry(peer).or_default().insert(hash);
+            }
+            self.proposals.insert(proposal_key(&hash), hash);
+            self.owners.insert(hash, Arc::clone(entry));
+            count = count.saturating_add(1);
+        }
+        if count > 0 {
+            if let Some(committed) = prepared.get(..count) {
+                queues.insert_resolve_batch(committed);
+            }
+            outcome.work_ready = true;
+            self.record_mutation(None);
+        }
+        count
+    }
+
     pub(super) fn validate_premises(&self, view: u64, premises: &Premises) -> Result<(), Error> {
         if self.view != view {
             return Err(Error::Stale);
