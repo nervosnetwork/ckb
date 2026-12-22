@@ -238,13 +238,29 @@ impl Store {
         self.state.try_read()
     }
 
-    pub(super) fn check_open(&self, allow_stopped: bool) -> Result<(), Error> {
+    pub(super) fn check_open_with(
+        &self,
+        allow_stopped: bool,
+        fault_context: &'static str,
+    ) -> Result<(), Error> {
         if self.is_faulted() {
-            Err(Error::Fault("closed generation"))
+            Err(Error::Fault(fault_context))
         } else if !allow_stopped && self.is_stopped() {
             Err(Error::Closed)
         } else {
             Ok(())
+        }
+    }
+
+    pub(super) fn check_open(&self, allow_stopped: bool) -> Result<(), Error> {
+        self.check_open_with(allow_stopped, "closed generation")
+    }
+
+    pub(super) fn should_continue(&self, fault_context: &'static str) -> Result<bool, Error> {
+        if self.is_faulted() {
+            Err(Error::Fault(fault_context))
+        } else {
+            Ok(!self.is_stopped())
         }
     }
 

@@ -166,13 +166,7 @@ impl Driver {
     }
 
     fn check_store_live(&self, context: &'static str) -> Result<(), Error> {
-        if self.store.is_faulted() {
-            Err(Error::Fault(context))
-        } else if self.store.is_stopped() {
-            Err(Error::Closed)
-        } else {
-            Ok(())
-        }
+        self.store.check_open_with(false, context)
     }
 
     /// Validate only the currently published template handle against the store,
@@ -482,10 +476,7 @@ impl Driver {
                 requested.set(self.requested.notified());
                 requested.as_mut().enable();
             }
-            if self.store.is_faulted() {
-                return Err(Error::Fault("template generation"));
-            }
-            if self.store.is_stopped() {
+            if !self.store.should_continue("template generation")? {
                 return Ok(());
             }
             let outcome = self.rebuild(&mut packing);
@@ -526,11 +517,11 @@ impl Driver {
         let mut cooling = false;
         loop {
             let changed = self.store.changed.notified();
-            if self.store.is_stopped() {
+            if !self
+                .store
+                .should_continue("miner notification generation")?
+            {
                 return Ok(());
-            }
-            if self.store.is_faulted() {
-                return Err(Error::Fault("miner notification generation"));
             }
             // Leave the publication permit pending until the next delivery
             // slot. Notify coalesces intermediate templates into the latest.

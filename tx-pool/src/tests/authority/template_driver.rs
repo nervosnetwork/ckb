@@ -959,3 +959,12 @@ async fn template_reuses_validated_dao_across_pending_churn_and_recomputes_on_pr
     );
     assert!(after.json.transactions.len() == 1 && after.json.dao == fresh.json.dao);
 }
+
+#[tokio::test]
+async fn notify_task_reports_fault_even_when_stopped() {
+    let driver = canonical_fixture();
+    driver.store.fault();
+    driver.store.stop();
+    let err = Arc::clone(&driver).notify().await.unwrap_err();
+    assert!(matches!(err, Error::Fault("miner notification generation")));
+}

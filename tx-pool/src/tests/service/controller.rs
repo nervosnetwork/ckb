@@ -615,3 +615,121 @@ async fn cold_start_worker_spawn_failure_returns_reject_full_on_fast_path() {
     assert!(matches!(outcome, Err(crate::error::Reject::Full(_))));
     assert!(!pool.is_faulted());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
+    use crate::authority::tests::common::{
+        CallbackGate, ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
+    };
+    use ckb_types::core::FeeRate;
+
+    let mut cfg = TxPoolConfig {
+        min_fee_rate: FeeRate::zero(),
+        min_rbf_rate: FeeRate::zero(),
+        max_tx_verify_workers: 1,
+        ..TxPoolConfig::default()
+    };
+    cfg.recent_reject = Default::default();
+
+    // 1. Pause/resume and proof-cache contention fall back without unbudgeted residency
+    //    and release `RequestPermit` before waking the caller.
+    let (consensus, funding) = funded_test_genesis(8, 200_000_000_000);
+    let (_chain, snapshot) = chain_store(consensus);
+    let harness = ServiceHarness::start(cfg.clone(), Arc::clone(&snapshot), None).await;
+    let limit = harness.pool.active_jobs_limit_for_test();
+
+    // Suspended: fast path falls back immediately with zero active budget held.
+    harness.controller.suspend_chunk_process().unwrap();
+    let paused_txs: Vec<_> = (0..3u32)
+        .map(|i| funded_tx(OutPoint::new(funding.clone(), i), 199_000_000_000))
+        .collect();
+    let mut paused_tasks: Vec<_> = paused_txs
+        .iter()
+        .cloned()
+        .map(|tx| {
+            let c = harness.controller.clone();
+            tokio::spawn(async move { c.submit_local_tx_async(tx).await })
+        })
+        .collect();
+    wait_until(|| harness.controller.gate.inflight() == paused_tasks.len()).await;
+    assert_eq!(harness.pool.active_total_for_test(), 0);
+    harness.controller.continue_chunk_process().unwrap();
+    for task in paused_tasks.drain(..) {
+        within(task).await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(harness.pool.active_total_for_test(), 0);
+    assert_eq!(harness.controller.gate.inflight(), 0);
+
+    // Proof-cache write-locked: fast path hits NeedsAsyncVerify, drops heavy state,
+    // and budgeted async path stays strictly within `active_jobs`.
+    let cache = harness.pool.cache_for_test();
+    let cache_guard = cache.write().await;
+    let contended_txs: Vec<_> = (3..6u32)
+        .map(|i| funded_tx(OutPoint::new(funding.clone(), i), 199_000_000_000))
+        .collect();
+    let contended_tasks: Vec<_> = contended_txs
+        .iter()
+        .cloned()
+        .map(|tx| {
+            let c = harness.controller.clone();
+            tokio::spawn(async move { c.submit_local_tx_async(tx).await })
+        })
+        .collect();
+    wait_until(|| harness.controller.gate.inflight() == contended_tasks.len()).await;
+    assert!(harness.pool.active_total_for_test() <= limit);
+    drop(cache_guard);
+    for task in contended_tasks {
+        within(task).await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(harness.pool.active_total_for_test(), 0);
+    assert_eq!(harness.controller.gate.inflight(), 0);
+    assert_eq!(
+        harness.controller.get_tx_pool_info().unwrap().pending_size,
+        6
+    );
+
+    // Shutdown while falling back under cache contention releases all permits cleanly.
+    let cache_guard = cache.write().await;
+    let shutdown_tx = funded_tx(OutPoint::new(funding.clone(), 6), 199_000_000_000);
+    let shutdown_task = {
+        let c = harness.controller.clone();
+        tokio::spawn(async move { c.submit_local_tx_async(shutdown_tx).await })
+    };
+    wait_until(|| harness.controller.gate.inflight() == 1).await;
+    harness.controller.stop();
+    drop(cache_guard);
+    let outcome = within(shutdown_task).await.unwrap();
+    assert!(outcome.is_err());
+    within(harness.generation).await.unwrap();
+    assert_eq!(harness.pool.active_total_for_test(), 0);
+    assert_eq!(harness.controller.gate.inflight(), 0);
+
+    // 2. NoticeOutbox backpressure via blocked callback keeps active budget bounded
+    //    and commits every transaction once publication unblocks.
+    let (consensus, funding) = funded_test_genesis(4, 200_000_000_000);
+    let (_chain, snapshot) = chain_store(consensus);
+    let (gate, pending_cb) = CallbackGate::pending();
+    let harness = ServiceHarness::start_with(cfg, snapshot, None, |b| {
+        b.register_pending(pending_cb);
+    })
+    .await;
+    let first = {
+        let c = harness.controller.clone();
+        let tx = funded_tx(OutPoint::new(funding.clone(), 0), 199_000_000_000);
+        tokio::spawn(async move { c.submit_local_tx_async(tx).await })
+    };
+    gate.wait_entered();
+    let second = {
+        let c = harness.controller.clone();
+        let tx = funded_tx(OutPoint::new(funding.clone(), 1), 199_000_000_000);
+        tokio::spawn(async move { c.submit_local_tx_async(tx).await })
+    };
+    wait_until(|| harness.controller.gate.inflight() == 2).await;
+    assert!(harness.pool.active_total_for_test() <= harness.pool.active_jobs_limit_for_test());
+    gate.release();
+    within(first).await.unwrap().unwrap().unwrap();
+    within(second).await.unwrap().unwrap().unwrap();
+    assert_eq!(harness.pool.active_total_for_test(), 0);
+    assert_eq!(harness.controller.gate.inflight(), 0);
+    harness.stop().await;
+}

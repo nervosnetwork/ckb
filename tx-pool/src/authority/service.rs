@@ -433,13 +433,7 @@ impl Pool {
     }
 
     pub(crate) fn open(&self) -> Result<(), Error> {
-        if self.store.is_faulted() {
-            Err(Error::Fault("closed generation"))
-        } else if self.store.is_stopped() {
-            Err(Error::Closed)
-        } else {
-            Ok(())
-        }
+        self.store.check_open(false)
     }
 
     pub(crate) fn close_outbox(&self) {
@@ -797,10 +791,7 @@ impl Pool {
             let changed = self.store.changed.notified();
             let room = self.store.outbox.room.notified();
             tokio::pin!(changed, room);
-            if self.store.is_faulted() {
-                return Err(Error::Fault("maintenance generation"));
-            }
-            if self.store.is_stopped() {
+            if !self.store.should_continue("maintenance generation")? {
                 return Ok(());
             }
             let wake_result = match waiting::commit_wake(&self.store, &mut wake_cursor) {

@@ -182,18 +182,19 @@ impl Commit<'_> {
         next_snapshot: Arc<Snapshot>,
         proposals: Option<&[([u8; ProposalShortId::TOTAL_SIZE], Status, Status)]>,
         attached_blocks: &[Arc<BlockView>],
-    ) {
+    ) -> Result<(), Error> {
         self.state
-            .apply_lifecycle(next_snapshot, proposals, attached_blocks, &mut self.outcome);
+            .apply_lifecycle(next_snapshot, proposals, attached_blocks, &mut self.outcome)
     }
 
     pub(in crate::authority) fn replace_generation(
         &mut self,
         next_snapshot: Arc<Snapshot>,
     ) -> Result<(), Error> {
+        let next_view = self.state.next_view()?;
         self.reserve_effects(vec![Effect::reset()], Class::Critical)?;
         self.state
-            .replace_generation(next_snapshot, self.queues, &mut self.outcome);
+            .replace_generation(next_snapshot, next_view, self.queues, &mut self.outcome);
         Ok(())
     }
 

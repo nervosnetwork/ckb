@@ -992,11 +992,8 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
         assert_eq!(start(), Some(hash_key(&next_tx)));
         let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
         let changes = [(id.unpack(), Status::Proposed, Status::Pending)];
-        pool.commit_reorg(|tx| {
-            tx.apply_lifecycle(after, incremental.then_some(&changes[..]), &[]);
-            Ok(())
-        })
-        .unwrap();
+        pool.commit_reorg(|tx| tx.apply_lifecycle(after, incremental.then_some(&changes[..]), &[]))
+            .unwrap();
         assert_eq!(start(), None);
         let fresh = pool.accept_fee(output_tx(5127), 120, Status::Pending);
         assert_eq!(start(), Some(hash_key(&low)));
@@ -1033,11 +1030,8 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
             ids(Status::Proposed),
         );
         let changes = [(id.unpack(), before, after)];
-        s.commit_reorg(|tx| {
-            tx.apply_lifecycle(next, incremental.then_some(&changes[..]), &[]);
-            Ok(())
-        })
-        .unwrap();
+        s.commit_reorg(|tx| tx.apply_lifecycle(next, incremental.then_some(&changes[..]), &[]))
+            .unwrap();
         let order = match after {
             Status::Pending => [&hash, &pending, &gap],
             Status::Gap => [&pending, &hash, &gap],
@@ -1517,8 +1511,7 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                         Vec::new(),
                         Class::Trusted,
                     )?;
-                    tx.apply_lifecycle(Arc::clone(&next), changes.as_deref(), &[]);
-                    Ok(())
+                    tx.apply_lifecycle(Arc::clone(&next), changes.as_deref(), &[])
                 })
                 .unwrap();
                 assert!(

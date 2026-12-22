@@ -119,6 +119,39 @@ fn clear_if_owner<K: Eq + Hash>(
     }
 }
 
+fn checked_inc(counter: &mut usize, context: &'static str) -> Result<(), Error> {
+    *counter = counter.checked_add(1).ok_or(Error::Fault(context))?;
+    Ok(())
+}
+
+fn checked_dec(counter: &mut usize, context: &'static str) -> Result<(), Error> {
+    *counter = counter.checked_sub(1).ok_or(Error::Fault(context))?;
+    Ok(())
+}
+
+fn adjust_proposal_bands(
+    gap_count: &mut usize,
+    proposed_count: &mut usize,
+    before: Option<Status>,
+    after: Option<Status>,
+) -> Result<(), Error> {
+    if let Some(status) = before {
+        match status {
+            Status::Gap => checked_dec(gap_count, "proposal band count")?,
+            Status::Proposed => checked_dec(proposed_count, "proposal band count")?,
+            Status::Pending => {}
+        }
+    }
+    if let Some(status) = after {
+        match status {
+            Status::Gap => checked_inc(gap_count, "proposal band count")?,
+            Status::Proposed => checked_inc(proposed_count, "proposal band count")?,
+            Status::Pending => {}
+        }
+    }
+    Ok(())
+}
+
 /// Remove `hash` from `map[key]`; drop the entry and return `true` iff it became empty.
 fn remove_reader<K: Eq + Hash>(
     map: &mut HashMap<K, ReaderSet, impl BuildHasher>,
@@ -335,6 +368,26 @@ impl AuthorityState {
         self.owners.get(self.proposals.get(id)?)
     }
 
+    pub(super) fn next_view(&self) -> Result<u64, Error> {
+        self.view.checked_add(1).ok_or(Error::Fault("view counter"))
+    }
+
+    pub(super) fn add_proposal_band(&mut self, status: Status) -> Result<(), Error> {
+        match status {
+            Status::Gap => checked_inc(&mut self.gap_count, "proposal band count"),
+            Status::Proposed => checked_inc(&mut self.proposed_count, "proposal band count"),
+            Status::Pending => Ok(()),
+        }
+    }
+
+    pub(super) fn remove_proposal_band(&mut self, status: Status) -> Result<(), Error> {
+        match status {
+            Status::Gap => checked_dec(&mut self.gap_count, "proposal band count"),
+            Status::Proposed => checked_dec(&mut self.proposed_count, "proposal band count"),
+            Status::Pending => Ok(()),
+        }
+    }
+
     pub(super) fn pending_count(&self) -> Option<usize> {
         self.usage
             .accepted
@@ -403,17 +456,14 @@ impl AuthorityState {
 
     /// Advance proposal-band counts and pending ranks, install the new snapshot,
     /// and cache committed hashes as one lifecycle cut.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Each changed accepted owner is counted once in its exact previous band and view overflow is prechecked."
-    )]
     pub(super) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         proposals: Option<&[([u8; ProposalShortId::TOTAL_SIZE], Status, Status)]>,
         attached_blocks: &[Arc<BlockView>],
         outcome: &mut CommitOutcome,
-    ) {
+    ) -> Result<(), Error> {
+        let next_view = self.next_view()?;
         self.pending_eviction_start = None;
         if let Some(changes) = proposals {
             for (id, before, after) in changes {
@@ -432,10 +482,12 @@ impl AuthorityState {
                 if before == after {
                     continue;
                 }
-                self.gap_count = self.gap_count - usize::from(before == Status::Gap)
-                    + usize::from(after == Status::Gap);
-                self.proposed_count = self.proposed_count - usize::from(before == Status::Proposed)
-                    + usize::from(after == Status::Proposed);
+                adjust_proposal_bands(
+                    &mut self.gap_count,
+                    &mut self.proposed_count,
+                    Some(before),
+                    Some(after),
+                )?;
                 if before == Status::Proposed {
                     self.invalidate_ranks(&mut outcome.retired.ranks);
                 } else if after == Status::Proposed
@@ -448,17 +500,25 @@ impl AuthorityState {
         } else {
             self.gap_count = 0;
             self.proposed_count = 0;
+            let mut gap_count = 0usize;
+            let mut proposed_count = 0usize;
             for owner in self.owners.values() {
                 if let Some(accepted) = owner.accepted() {
-                    let status = accepted.status(&owner.transaction, &next_snapshot);
-                    self.gap_count += usize::from(status == Status::Gap);
-                    self.proposed_count += usize::from(status == Status::Proposed);
+                    match accepted.status(&owner.transaction, &next_snapshot) {
+                        Status::Gap => checked_inc(&mut gap_count, "proposal band count")?,
+                        Status::Proposed => {
+                            checked_inc(&mut proposed_count, "proposal band count")?
+                        }
+                        Status::Pending => {}
+                    }
                 }
             }
+            self.gap_count = gap_count;
+            self.proposed_count = proposed_count;
             self.invalidate_ranks(&mut outcome.retired.ranks);
         }
         outcome.retired.snapshot = Some(std::mem::replace(&mut self.snapshot, next_snapshot));
-        self.view += 1;
+        self.view = next_view;
         self.proposed_revision = self.proposed_revision.wrapping_add(1);
         self.record_mutation(None);
         for block in attached_blocks {
@@ -470,22 +530,20 @@ impl AuthorityState {
         outcome.template_changed = true;
         outcome.maintenance_ready = true;
         outcome.work_ready = true;
+        Ok(())
     }
 
     /// Replace the entire generation on `ClearScope::All` while advancing the
     /// lifecycle view. Displaced state returns in `Retired` for off-lock drop.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "View overflow is prechecked before replacement."
-    )]
     pub(super) fn replace_generation(
         &mut self,
         next_snapshot: Arc<Snapshot>,
+        next_view: u64,
         queues: &Queues,
         outcome: &mut CommitOutcome,
     ) {
         let mut fresh = Self::new(next_snapshot);
-        fresh.view = self.view + 1;
+        fresh.view = next_view;
         fresh.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         fresh.proposed_revision = self.proposed_revision.wrapping_add(1);
         fresh.bans = std::mem::take(&mut self.bans);

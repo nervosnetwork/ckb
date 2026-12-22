@@ -48,13 +48,6 @@ const PARALLEL_OWNER_SCAN_THRESHOLD: usize = 512;
 /// Upper bound on scoped helper threads per reorg pass to avoid starving I/O.
 const MAX_PARALLEL_REORG_THREADS: usize = 4;
 
-fn check_view_counter(view: u64) -> Result<(), Error> {
-    if view == u64::MAX {
-        return Err(Error::Fault("view counter"));
-    }
-    Ok(())
-}
-
 fn attached_block_views(attached_blocks: &VecDeque<BlockView>) -> Vec<Arc<BlockView>> {
     attached_blocks
         .iter()
@@ -417,7 +410,7 @@ impl ReconcilePlan {
         facts: &ChainFacts,
         snapshot: &Snapshot,
     ) -> Result<(), Error> {
-        check_view_counter(state.view)?;
+        state.next_view()?;
         if state.view != self.base_view {
             return Err(Error::Stale);
         }
@@ -694,7 +687,7 @@ fn plan_reconcile(
     ctx: &ReconcileContext<'_>,
     detached_arrivals: &mut FastHashMap<[u8; 32], u64>,
 ) -> Result<ReconcilePlan, Error> {
-    check_view_counter(state.view)?;
+    state.next_view()?;
     let proposals = proposal_status_changes(state, ctx.snapshot);
     let rules_changed = script_rules(&state.snapshot) != *ctx.next_rules;
     let can_tolerate_disjoint_leaves =
@@ -781,7 +774,7 @@ pub(super) fn commit_reconcile(
                 Arc::clone(snapshot),
                 plan.proposals.as_deref(),
                 &attached_views,
-            );
+            )?;
             Ok(())
         },
     )?;

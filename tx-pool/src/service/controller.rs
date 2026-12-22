@@ -234,8 +234,12 @@ fn build_local_fast_task(
                 return LocalStep::Finished;
             }
         };
-        match std::panic::catch_unwind(AssertUnwindSafe(|| worker_pool.try_execute_local_fast(tx)))
+        match std::panic::catch_unwind(AssertUnwindSafe(|| worker_pool.try_execute_local_fast(&tx)))
         {
+            Ok(LocalFastOutcome::RetryCapacity) => {
+                pending = Some((tx, permit, reply_tx, direct, handle));
+                LocalStep::RetryOnCapacity
+            }
             Ok(LocalFastOutcome::Done(result)) => {
                 let settled = direct.guard().settle_error(&worker_pool, result);
                 drop(permit);
@@ -254,17 +258,20 @@ fn build_local_fast_task(
                 });
                 LocalStep::Finished
             }
-            Ok(LocalFastOutcome::RetryCapacity(tx)) => {
-                pending = Some((tx, permit, reply_tx, direct, handle));
-                LocalStep::RetryOnCapacity
-            }
-            Ok(LocalFastOutcome::FallbackAsync(handoff)) => {
+            Ok(LocalFastOutcome::FallbackAsync) => {
                 handle.spawn(async move {
-                    let _permit = permit;
                     let res = direct
                         .guard()
-                        .run_async(&worker_pool, worker_pool.submit_local_handoff(*handoff))
+                        .run_async(&worker_pool, async {
+                            worker_pool
+                                .submit_local(tx)
+                                .await
+                                .map(|result| result.map(|_| ()))
+                        })
                         .await;
+                    // Release admission accounting before signalling the caller
+                    // so normal completions see `inflight` freed.
+                    drop(permit);
                     let _ = reply_tx.send(LocalFastReply::Done(res));
                 });
                 LocalStep::Finished

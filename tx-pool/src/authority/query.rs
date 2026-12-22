@@ -498,15 +498,15 @@ impl DetailMeta {
         }
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Inclusive ancestor aggregates always include the queried transaction itself."
-    )]
     fn into_info(
         self,
         ancestors: Aggregate,
         ranks: Option<&RankedPriorities>,
     ) -> Result<PoolTxDetailInfo, Error> {
+        let ancestors_count = ancestors
+            .count
+            .checked_sub(1)
+            .ok_or(Error::Fault("ancestor count"))?;
         let score = ranks::score_parts(self.fee, self.size, self.cycles, ancestors)?;
         let rank_in_pending = if self.status == Status::Proposed {
             0
@@ -527,7 +527,7 @@ impl DetailMeta {
             pending_count: self.pending_count,
             proposed_count: self.proposed_count,
             descendants_count: self.descendants_count,
-            ancestors_count: ancestors.count - 1,
+            ancestors_count,
             score_sortkey: score.into(),
         })
     }

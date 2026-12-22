@@ -266,3 +266,20 @@ impl Pool {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl super::Pool {
+    pub(crate) fn active_total_for_test(&self) -> usize {
+        self.store.budget.active_total()
+    }
+
+    pub(crate) fn active_jobs_limit_for_test(&self) -> usize {
+        self.store.budget.limits.concurrency.active_jobs
+    }
+
+    pub(crate) fn cache_for_test(
+        &self,
+    ) -> Arc<tokio::sync::RwLock<ckb_verification::cache::TxVerificationCache>> {
+        Arc::clone(&self.cache)
+    }
+}

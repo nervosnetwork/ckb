@@ -557,3 +557,47 @@ fn worker_and_maintenance_notification_contracts() {
         );
     }
 }
+
+#[test]
+fn preflight_edits_faults_on_before_mismatch_and_duplicate_hash() {
+    use super::super::{notice::Class, state::OwnerEdit};
+
+    let s = store();
+    let existing = entry(&s, tx(9101), Source::Local);
+    insert(&s, Arc::clone(&existing));
+    let other = entry(&s, tx(9102), Source::Local);
+
+    // 1. Inserting over an existing owner without matching `before` faults before mutation.
+    let result = s.commit_with(|tx| {
+        tx.commit_edits(
+            vec![OwnerEdit::insert(
+                existing.hash_bytes(),
+                Arc::clone(&existing),
+            )],
+            Vec::new(),
+            Vec::new(),
+            Class::Trusted,
+        )
+    });
+    assert!(matches!(
+        result,
+        Err(Error::Fault("edit before-owner mismatch"))
+    ));
+    assert!(s.is_faulted());
+
+    // 2. Duplicate hash within one batch faults before mutation.
+    let s = store();
+    let result = s.commit_with(|tx| {
+        tx.commit_edits(
+            vec![
+                OwnerEdit::insert(other.hash_bytes(), Arc::clone(&other)),
+                OwnerEdit::insert(other.hash_bytes(), Arc::clone(&other)),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Class::Trusted,
+        )
+    });
+    assert!(matches!(result, Err(Error::Fault("duplicate edit hash"))));
+    assert!(s.is_faulted() && s.owner_of(&other.hash()).is_none());
+}

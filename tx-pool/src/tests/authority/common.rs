@@ -365,8 +365,7 @@ pub(in crate::authority) fn install_snapshot(
             .proposals()
             .status_changes_raw(next.proposals(), tx.state.usage.accepted.items)
             .map(Iterator::collect);
-        tx.apply_lifecycle(next, proposals.as_deref(), &attached_blocks);
-        Ok(())
+        tx.apply_lifecycle(next, proposals.as_deref(), &attached_blocks)
     })?;
     Ok(batch)
 }
@@ -984,9 +983,14 @@ impl<T> Drop for Gate<T> {
 }
 
 /// Deterministic blocking callback gate: signals once entered and blocks until `release()`.
-pub(in crate::authority) struct CallbackGate(Gate<()>);
+pub(crate) struct CallbackGate(Gate<()>);
 
 impl CallbackGate {
+    pub(crate) fn pending() -> (Self, crate::callback::PendingCallback) {
+        let (gate, arrive) = Gate::pair();
+        (Self(gate), Box::new(move |_| arrive(())))
+    }
+
     pub(in crate::authority) fn on_pending(callbacks: &mut Callbacks) -> Self {
         Self::on_pending_when(callbacks, |_| true)
     }
@@ -1010,11 +1014,11 @@ impl CallbackGate {
         Self(gate)
     }
 
-    pub(in crate::authority) fn wait_entered(&self) {
+    pub(crate) fn wait_entered(&self) {
         self.0.wait("callback gate entered");
     }
 
-    pub(in crate::authority) fn release(&self) {
+    pub(crate) fn release(&self) {
         self.0.release();
     }
 }

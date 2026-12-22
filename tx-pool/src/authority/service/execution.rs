@@ -344,10 +344,7 @@ impl Pool {
                 let work = self.store.work.notified();
                 let memory = self.store.budget.active_changed.notified();
                 tokio::pin!(work, memory);
-                if self.store.is_faulted() {
-                    return Err(Error::Fault("worker generation"));
-                }
-                if self.store.is_stopped() {
+                if !self.store.should_continue("worker generation")? {
                     return Ok(());
                 }
                 let selected = if self.store.has_queued_work() {

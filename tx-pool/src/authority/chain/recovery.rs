@@ -1,9 +1,7 @@
 //! Generation clearing and bounded fallback recovery when detailed chain
 //! reconciliation exceeds pipeline or notice limits.
 
-use super::{
-    attached_block_views, check_view_counter, current_source, extract_detached_txs, fault_on_err,
-};
+use super::{attached_block_views, current_source, extract_detached_txs, fault_on_err};
 use crate::{
     authority::{
         model::{Entry, Error, Phase, Source, hash_key, proposal_key},
@@ -25,7 +23,7 @@ pub(in crate::authority) fn commit_clear(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let _priority = store.enter_reorg_priority();
     let (_, batch) = store.commit_reorg(|tx| {
-        check_view_counter(tx.state.view)?;
+        tx.state.next_view()?;
         match scope {
             ClearScope::All => tx.replace_generation(Arc::clone(&tx.state.snapshot)),
             ClearScope::ResetTo(snapshot) => tx.replace_generation(snapshot),
@@ -39,8 +37,7 @@ pub(in crate::authority) fn commit_clear(
                     .map(|(hash, entry)| OwnerEdit::remove(*hash, Arc::clone(entry)))
                     .collect();
                 tx.commit_edits(edits, Vec::new(), vec![Effect::reset()], Class::Critical)?;
-                tx.apply_lifecycle(next_snapshot, Some(&[]), &[]);
-                Ok(())
+                tx.apply_lifecycle(next_snapshot, Some(&[]), &[])
             }
         }
     })?;
@@ -190,8 +187,7 @@ fn commit_recovery_candidates(
     }
     tx.commit_edits(edits, Vec::new(), effects, Class::Critical)?;
     // Recovery moves every retained owner back to Resolve.
-    tx.apply_lifecycle(Arc::clone(snapshot), Some(&[]), attached_views);
-    Ok(())
+    tx.apply_lifecycle(Arc::clone(snapshot), Some(&[]), attached_views)
 }
 
 /// Bounded fallback when detailed reconciliation exceeds pipeline or notice limits.
@@ -224,7 +220,7 @@ pub(in crate::authority) fn commit_recover_bounded(
         || {
             let (version, mut candidates) = {
                 let state = store.open_state_read()?;
-                check_view_counter(state.view)?;
+                state.next_view()?;
                 let version = (state.view, state.mutation_epoch());
                 let candidates =
                     collect_recovery_candidates(&state, snapshot, &replaced, &compacted_detached);

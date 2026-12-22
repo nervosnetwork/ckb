@@ -1,8 +1,8 @@
 //! Owner edit preflight validation and atomic index transitions for [`AuthorityState`].
 
 use super::{
-    AuthorityState, CommitOutcome, clear_if_owner, descendants::PreparedGraphUpdate, insert_reader,
-    remove_reader,
+    AuthorityState, CommitOutcome, checked_dec, checked_inc, clear_if_owner,
+    descendants::PreparedGraphUpdate, insert_reader, remove_reader,
 };
 use crate::{
     authority::{
@@ -295,6 +295,8 @@ impl EditBatch {
     }
 }
 
+type WaiterEntry = ([u8; 32], Arc<Entry>);
+
 #[derive(Default)]
 struct RevisionFlags {
     touches_accepted: bool,
@@ -326,7 +328,17 @@ impl AuthorityState {
         let mut new_accepted_spenders = 0usize;
         let mut touches_accepted = false;
         let mut detaches_accepted = false;
+        let mut seen_hashes = (edits.len() > 1).then(|| fast_hash_map(edits.len()));
         for edit in edits {
+            let actual = self.owners.get(&edit.hash);
+            if actual.map(Arc::as_ptr) != edit.before_arc().map(Arc::as_ptr) {
+                return Err(Error::Fault("edit before-owner mismatch"));
+            }
+            if let Some(map) = &mut seen_hashes
+                && map.insert(edit.hash, edit).is_some()
+            {
+                return Err(Error::Fault("duplicate edit hash"));
+            }
             let had_accepted = edit.before_accepted().is_some();
             let has_accepted = edit.after_accepted().is_some();
             touches_accepted |= had_accepted || has_accepted;
@@ -361,7 +373,13 @@ impl AuthorityState {
             }
         }
         if new_owners > 0 {
-            self.preflight_owner_conflicts(edits, new_owners, new_accepted_spenders, now)?;
+            self.preflight_owner_conflicts(
+                edits,
+                seen_hashes.as_ref(),
+                new_owners,
+                new_accepted_spenders,
+                now,
+            )?;
         }
         self.usage.plan_edits(edits, limits)
     }
@@ -369,23 +387,13 @@ impl AuthorityState {
     fn preflight_owner_conflicts(
         &self,
         edits: &[OwnerEdit],
+        changes: Option<&FastHashMap<[u8; 32], &OwnerEdit>>,
         new_owners: usize,
         new_accepted_spenders: usize,
         now: Instant,
     ) -> Result<(), Error> {
-        let multi = edits.len() > 1;
-        let mut changes: Option<FastHashMap<[u8; 32], &OwnerEdit>> = None;
-        let mut edit_for = |hash: &[u8; 32]| -> Option<&OwnerEdit> {
-            changes
-                .get_or_insert_with(|| {
-                    let mut map = fast_hash_map(edits.len());
-                    for edit in edits {
-                        map.insert(edit.hash, edit);
-                    }
-                    map
-                })
-                .get(hash)
-                .copied()
+        let edit_for = |hash: &[u8; 32]| -> Option<&OwnerEdit> {
+            changes.and_then(|map| map.get(hash).copied())
         };
         let mut new_proposals = if new_owners > 1 {
             fast_hash_map(new_owners)
@@ -406,7 +414,8 @@ impl AuthorityState {
                 .get(&proposal)
                 .filter(|other| **other != edit.hash)
                 .is_some_and(|other| {
-                    !multi || edit_for(other).is_none_or(|other_edit| other_edit.after().is_some())
+                    changes.is_none()
+                        || edit_for(other).is_none_or(|other_edit| other_edit.after().is_some())
                 });
             let batch_proposal_conflict = new_owners > 1
                 && new_proposals
@@ -429,7 +438,7 @@ impl AuthorityState {
                         .get(&key)
                         .filter(|other| **other != edit.hash)
                         .is_some_and(|other| {
-                            !multi
+                            changes.is_none()
                                 || edit_for(other)
                                     .is_none_or(|other_edit| !other_edit.retires_accepted())
                         });
@@ -511,7 +520,7 @@ impl AuthorityState {
                 &mut new_wait_entries,
                 &mut revisions,
                 outcome,
-            );
+            )?;
         }
 
         if let Some(update) = descendants_update {
@@ -558,7 +567,7 @@ impl AuthorityState {
         new_wait_entries: &mut Vec<([u8; 32], Arc<Entry>)>,
         revisions: &mut RevisionFlags,
         outcome: &mut CommitOutcome,
-    ) {
+    ) -> Result<(), Error> {
         let hash = edit.hash;
         let (before, after, ancestors, after_status_hint) = match edit.transition {
             OwnerTransition::UpdateAcceptedParents { before, after } => {
@@ -570,7 +579,7 @@ impl AuthorityState {
                     revisions,
                     outcome,
                 );
-                return;
+                return Ok(());
             }
             OwnerTransition::Insert(after) => (None, Some(after), None, None),
             OwnerTransition::Remove(before) => (Some(before), None, None, None),
@@ -633,13 +642,15 @@ impl AuthorityState {
                 == after.as_deref().and_then(Entry::preaccepted_peer),
         };
         if let Some(old) = &before {
-            self.detach_owner(hash, old, before_status, flags, queues, outcome);
+            self.detach_owner(hash, old, before_status, flags, queues, outcome)?;
         }
         if let Some(new) = after
-            && let Some(waiter) = self.attach_owner(hash, new, after_status, flags, queues, outcome)
+            && let Some(waiter) =
+                self.attach_owner(hash, new, after_status, flags, queues, outcome)?
         {
             new_wait_entries.push(waiter);
         }
+        Ok(())
     }
 
     fn apply_parent_update(
@@ -680,10 +691,6 @@ impl AuthorityState {
         }
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Exact owner membership bounds phase and spent-dep counts; silent saturation would hide invariant drift."
-    )]
     fn detach_owner(
         &mut self,
         hash: [u8; 32],
@@ -692,7 +699,7 @@ impl AuthorityState {
         flags: EditFlags,
         queues: &Queues,
         outcome: &mut CommitOutcome,
-    ) {
+    ) -> Result<(), Error> {
         if WorkStage::for_phase(&old.phase).is_some() {
             queues.remove(old);
         }
@@ -719,8 +726,7 @@ impl AuthorityState {
         match &old.phase {
             Phase::Accepted(accepted) => {
                 if let Some(status) = before_status {
-                    self.gap_count -= usize::from(status == Status::Gap);
-                    self.proposed_count -= usize::from(status == Status::Proposed);
+                    self.remove_proposal_band(status)?;
                 }
                 self.accepted_times.remove(&(accepted.timestamp, hash));
                 let key = EvictionKey::new(accepted, old.arrival, hash);
@@ -730,14 +736,14 @@ impl AuthorityState {
                     if clear_if_owner(&mut self.spenders, key, hash)
                         && self.cell_deps.contains_key(&key)
                     {
-                        self.spent_deps_count -= 1;
+                        checked_dec(&mut self.spent_deps_count, "spent dep count")?;
                     }
                 }
                 for key in accepted.dep_keys() {
                     if remove_reader(&mut self.cell_deps, key, &hash)
                         && self.spenders.contains_key(&key)
                     {
-                        self.spent_deps_count -= 1;
+                        checked_dec(&mut self.spent_deps_count, "spent dep count")?;
                     }
                 }
                 for &parent in &accepted.parents {
@@ -757,12 +763,9 @@ impl AuthorityState {
                 outcome.retired.owners.push(retired);
             }
         }
+        Ok(())
     }
 
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Exact owner membership bounds phase and spent-dep counts; silent saturation would hide invariant drift."
-    )]
     fn attach_owner(
         &mut self,
         hash: [u8; 32],
@@ -771,7 +774,7 @@ impl AuthorityState {
         flags: EditFlags,
         queues: &Queues,
         outcome: &mut CommitOutcome,
-    ) -> Option<([u8; 32], Arc<Entry>)> {
+    ) -> Result<Option<WaiterEntry>, Error> {
         if !flags.same_preaccepted && new.preaccepted() {
             self.preaccepted_owners.insert(hash);
         }
@@ -792,8 +795,7 @@ impl AuthorityState {
         match &new.phase {
             Phase::Accepted(accepted) => {
                 if let Some(status) = after_status {
-                    self.gap_count += usize::from(status == Status::Gap);
-                    self.proposed_count += usize::from(status == Status::Proposed);
+                    self.add_proposal_band(status)?;
                 }
                 self.accepted_times.insert((accepted.timestamp, hash));
                 let key = EvictionKey::new(accepted, new.arrival, hash);
@@ -807,14 +809,14 @@ impl AuthorityState {
                     let key = OutPointKey::from_out_point(&cell.out_point);
                     let had_spender = self.spenders.insert(key, hash).is_some();
                     if !had_spender && self.cell_deps.contains_key(&key) {
-                        self.spent_deps_count += 1;
+                        checked_inc(&mut self.spent_deps_count, "spent dep count")?;
                     }
                 }
                 for key in accepted.dep_keys() {
                     if insert_reader(&mut self.cell_deps, key, hash)
                         && self.spenders.contains_key(&key)
                     {
-                        self.spent_deps_count += 1;
+                        checked_inc(&mut self.spent_deps_count, "spent dep count")?;
                     }
                 }
                 for &parent in &accepted.parents {
@@ -838,6 +840,6 @@ impl AuthorityState {
         if let Some(retired) = self.owners.insert(hash, new) {
             outcome.retired.owners.push(retired);
         }
-        new_waiter
+        Ok(new_waiter)
     }
 }
