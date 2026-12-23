@@ -1,7 +1,7 @@
 //! Dependency waiter index, preflight checks, registration and monotonic
 //! wake-pass pagination for [`AuthorityState`].
 
-use super::{AuthorityState, CommitOutcome, OwnerEdit};
+use super::{AuthorityState, CommitOutcome, change::OwnerEdit};
 use crate::core::entry::{Entry, Error, OutPointKey, Phase};
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::Entry as MapEntry},

@@ -1,6 +1,6 @@
 //! Inline owner accounting stored directly inside `AuthorityState`.
 
-use super::edits::OwnerEdit;
+use super::change::OwnerEdit;
 use crate::{
     core::{
         entry::{Amount, Entry, Error, Phase},

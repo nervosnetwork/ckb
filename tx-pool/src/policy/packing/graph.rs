@@ -6,10 +6,9 @@ use super::{Candidate, PackageAggregate, PackingError};
 use crate::{
     core::{
         entry::Error,
-        graph::{Links, check_acyclic},
+        graph::{CausalGraph, Links},
     },
     error::Reject,
-    util::fast_hash_map,
 };
 
 pub(super) struct Graph {
@@ -35,55 +34,28 @@ impl Graph {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn build_links(
         candidates: &[Candidate<'_>],
     ) -> Result<(Links, Links, Vec<usize>), Error> {
-        let len = candidates.len();
-        let mut positions = fast_hash_map(len);
-        let mut edge_count = 0usize;
-        for (index, candidate) in candidates.iter().enumerate() {
-            if positions
-                .insert(candidate.owner.hash_bytes(), index)
-                .is_some()
-            {
-                return Err(PackingError::Projection.into());
-            }
-            edge_count = edge_count
-                .checked_add(candidate.accepted.parents.len())
-                .ok_or(PackingError::Arithmetic)?;
-        }
-        let mut offsets = Vec::with_capacity(len.saturating_add(1));
-        offsets.push(0);
-        let mut edges = Vec::with_capacity(edge_count);
-        let mut indegree = Vec::with_capacity(len);
-        for candidate in candidates {
-            indegree.push(candidate.accepted.parents.len());
-            for parent in &candidate.accepted.parents {
-                edges.push(*positions.get(parent).ok_or(PackingError::Projection)?);
-            }
-            offsets.push(edges.len());
-        }
-        drop(positions);
-        // Parent rows retain accepted.parents' hash order. Transposition visits
-        // children by candidate index, matching the original child row order.
-        let parents = Links::from_validated_parts(offsets, edges)?;
-        let children = parents.reversed()?;
-        Ok((parents, children, indegree))
-    }
-
-    pub(super) fn check_acyclic(
-        children: &Links,
-        indegree: Vec<usize>,
-    ) -> Result<Vec<usize>, PackingError> {
-        check_acyclic(children, indegree)
+        let dag = CausalGraph::build(
+            candidates,
+            |candidate| candidate.owner.hash_bytes(),
+            |candidate| &candidate.accepted.parents,
+        )?;
+        Ok((dag.parents, dag.children, dag.indegree))
     }
 
     pub(super) fn build_topology(
         candidates: &[Candidate<'_>],
     ) -> Result<(Links, Links, Vec<usize>), Error> {
-        let (parents, children, indegree) = Self::build_links(candidates)?;
-        let topological = Self::check_acyclic(&children, indegree)?;
-        Ok((parents, children, topological))
+        CausalGraph::build(
+            candidates,
+            |candidate| candidate.owner.hash_bytes(),
+            |candidate| &candidate.accepted.parents,
+        )?
+        .check_acyclic()
+        .map_err(Error::from)
     }
 
     pub(super) fn new(candidates: &[Candidate<'_>], max_ancestors: usize) -> Result<Self, Error> {

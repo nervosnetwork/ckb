@@ -1,7 +1,7 @@
 //! Conditional read-before-spend edges, joint executability checks,
 //! prioritized topological ordering, and persistence replay ordering.
 
-use super::{GraphError, Links, check_acyclic};
+use super::{CausalGraph, GraphError, Links, check_acyclic};
 use crate::{
     core::{
         capture::DependencyFacts,
@@ -184,34 +184,14 @@ pub(crate) fn replay_transactions(
             dependencies.no_spent_deps,
         )?);
     }
-    let len = accepted_owners.len();
-    let mut positions = fast_hash_map(len);
-    let mut edge_count = 0usize;
-    for (index, (owner, accepted)) in accepted_owners.iter().enumerate() {
-        if positions.insert(owner.hash_bytes(), index).is_some() {
-            return Err(GraphError::Projection.into());
-        }
-        edge_count = edge_count
-            .checked_add(accepted.parents.len())
-            .ok_or(GraphError::Arithmetic)?;
-    }
-    let mut offsets = Vec::with_capacity(len.saturating_add(1));
-    offsets.push(0);
-    let mut edges = Vec::with_capacity(edge_count);
-    let mut indegree = Vec::with_capacity(len);
-    for (_, accepted) in &accepted_owners {
-        indegree.push(accepted.parents.len());
-        for parent in &accepted.parents {
-            edges.push(*positions.get(parent).ok_or(GraphError::Projection)?);
-        }
-        offsets.push(edges.len());
-    }
-    drop(positions);
-    let parents = Links::from_validated_parts(offsets, edges)?;
-    let children = parents.reversed()?;
+    let dag = CausalGraph::build(
+        &accepted_owners,
+        |(owner, _)| owner.hash_bytes(),
+        |(_, accepted)| &accepted.parents,
+    )?;
     Ok(replay_order(
         &accepted_owners,
-        Some((&children, indegree)),
+        Some((&dag.children, dag.indegree)),
         dependencies.no_spent_deps,
     )?)
 }

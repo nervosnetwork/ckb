@@ -6,13 +6,14 @@
 //! displaced payloads in `Retired` for destruction after lock release.
 
 mod accounting;
+mod change;
 mod descendants;
 mod edits;
 mod waiters;
 
-pub(crate) use accounting::{AccountUsage, UsageTransition};
+pub(crate) use accounting::AccountUsage;
+pub(crate) use change::{EditBatch, OwnerEdit};
 pub(crate) use descendants::sum_ancestors_with_scratch;
-pub(crate) use edits::{EditBatch, OwnerEdit};
 pub(crate) use waiters::{WAKE_PAGE, WaitRow};
 
 use super::{

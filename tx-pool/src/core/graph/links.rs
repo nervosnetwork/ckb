@@ -1,8 +1,10 @@
-//! Compact CSR graph adjacency (`Links`, `SplitLinks`) and Kahn acyclicity
-//! validation shared by admission executability, persistence replay, and packing.
+//! Compact CSR graph adjacency (`Links`, `SplitLinks`), unified causal-graph
+//! builder (`CausalGraph`), and Kahn acyclicity validation shared by admission
+//! executability, persistence replay, and packing.
 
 use super::GraphError;
-use std::ops::Index;
+use crate::util::fast_hash_map;
+use std::{collections::BTreeSet, ops::Index};
 
 /// Immutable adjacency with every endpoint in `0..len()`. Construction checks
 /// external edges; traversal can use their indices in equally sized work arrays.
@@ -11,25 +13,68 @@ pub(crate) struct Links {
     edges: Vec<usize>,
 }
 
-impl Links {
-    pub(crate) fn from_validated_parts(
-        offsets: Vec<usize>,
-        edges: Vec<usize>,
+/// Validated immutable causal graph (`parents` CSR, transposed `children` CSR,
+/// and exact per-node `indegree`), guaranteed by construction to have matching
+/// node counts and all endpoints strictly within `0..len`.
+pub(crate) struct CausalGraph {
+    pub(crate) parents: Links,
+    pub(crate) children: Links,
+    pub(crate) indegree: Vec<usize>,
+}
+
+impl CausalGraph {
+    /// Build a validated causal graph directly from borrowed `(hash, parents)`
+    /// views. Rejects duplicate identities, missing parents, and edge-count
+    /// overflow in one pass; parent rows retain `BTreeSet` hash order and
+    /// transposed child rows retain ascending candidate-index order.
+    pub(crate) fn build<'a, T>(
+        items: &'a [T],
+        hash_of: impl Fn(&'a T) -> [u8; 32],
+        parents_of: impl Fn(&'a T) -> &'a BTreeSet<[u8; 32]>,
     ) -> Result<Self, GraphError> {
-        let valid_offsets = !offsets.is_empty()
-            && offsets.first() == Some(&0)
-            && offsets.last() == Some(&edges.len())
-            && offsets.windows(2).all(|w| w.first() <= w.get(1));
-        if !valid_offsets {
-            return Err(GraphError::Projection);
+        let len = items.len();
+        let mut positions = fast_hash_map(len);
+        let mut edge_count = 0usize;
+        for (index, item) in items.iter().enumerate() {
+            if positions.insert(hash_of(item), index).is_some() {
+                return Err(GraphError::Projection);
+            }
+            edge_count = edge_count
+                .checked_add(parents_of(item).len())
+                .ok_or(GraphError::Arithmetic)?;
         }
-        let len = offsets.len().saturating_sub(1);
-        if edges.iter().any(|&to| to >= len) {
-            return Err(GraphError::Projection);
+        let mut offsets = Vec::with_capacity(len.saturating_add(1));
+        offsets.push(0);
+        let mut edges = Vec::with_capacity(edge_count);
+        let mut indegree = Vec::with_capacity(len);
+        for item in items {
+            let item_parents = parents_of(item);
+            indegree.push(item_parents.len());
+            for parent in item_parents {
+                edges.push(*positions.get(parent).ok_or(GraphError::Projection)?);
+            }
+            offsets.push(edges.len());
         }
-        Ok(Self { offsets, edges })
+        drop(positions);
+        // Construction guarantees offsets[0] == 0, monotonic offsets ending at
+        // edges.len(), len == items.len() == indegree.len(), and every edge
+        // drawn from `positions` in `0..len`.
+        let parents = Links { offsets, edges };
+        let children = parents.reversed()?;
+        Ok(Self {
+            parents,
+            children,
+            indegree,
+        })
     }
 
+    pub(crate) fn check_acyclic(self) -> Result<(Links, Links, Vec<usize>), GraphError> {
+        let topological = check_acyclic(&self.children, self.indegree)?;
+        Ok((self.parents, self.children, topological))
+    }
+}
+
+impl Links {
     pub(crate) fn is_empty(&self) -> bool {
         self.edges.is_empty()
     }

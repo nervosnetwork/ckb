@@ -13,7 +13,7 @@ pub(crate) use ancestors::{
     accepted, aggregates, aggregates_slice, causal_cycle, entry_snapshot, overflow,
     visit_ancestors, walk_ancestor_keys,
 };
-pub(crate) use links::{Links, SplitLinks, check_acyclic};
+pub(crate) use links::{CausalGraph, Links, SplitLinks, check_acyclic};
 #[cfg(test)]
 pub(crate) use ordering::replay_order;
 pub(crate) use ordering::{TopologicalOrder, conditional_edges, executable, replay_transactions};

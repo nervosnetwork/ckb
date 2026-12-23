@@ -1,7 +1,7 @@
 //! Accepted transaction graph traversal and O(1)-read descendant
 //! closure aggregate maintenance for [`AuthorityState`].
 
-use super::{AuthorityState, OwnerEdit, ReaderSet};
+use super::{AuthorityState, ReaderSet, change::OwnerEdit};
 use crate::core::entry::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals};
 use crate::util::{FastHashSet, fast_hash_set};
 use std::collections::hash_map::Entry as MapEntry;
