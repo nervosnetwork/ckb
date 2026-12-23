@@ -72,7 +72,7 @@ impl AcceptedResolution {
         })
     }
 
-    pub(crate) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
+    pub(in crate::core) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
         self.deps.iter().map(|dep| dep.out_point)
     }
 
@@ -157,7 +157,7 @@ fn cell_meta_payload_bytes(cell: &CellMeta) -> usize {
 /// that can independently extend their lifetime. Saturation turns impossible
 /// arithmetic overflow into a value that every finite residency budget
 /// rejects, rather than wrapping into an undercharge.
-pub(crate) fn resolved_transaction_charge_bytes(
+pub(in crate::core) fn resolved_transaction_charge_bytes(
     tx_size: usize,
     rtx: &ResolvedTransaction,
 ) -> usize {
@@ -191,7 +191,7 @@ pub(crate) fn resolved_transaction_charge_bytes(
 // measurements. Keeping them explicit makes admission independent of the
 // current collection representation and charges compact dep-group references
 // for their expanded retained footprint.
-pub(crate) const ACCEPTED_ENTRY_INDEX_BASE_CHARGE: usize = 1_024;
+pub(in crate::core) const ACCEPTED_ENTRY_INDEX_BASE_CHARGE: usize = 1_024;
 const ACCEPTED_INPUT_INDEX_CHARGE: usize = 256;
 const ACCEPTED_DEP_INDEX_CHARGE: usize = 384;
 const ACCEPTED_HEADER_INDEX_CHARGE: usize = 128;

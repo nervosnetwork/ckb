@@ -1,9 +1,9 @@
 //! Public controller protocol and the unified tx-pool service boundary.
 
 pub(crate) mod builder;
-pub(crate) mod controller;
-pub(crate) mod gate;
-pub(crate) mod message;
+pub(in crate::service) mod controller;
+pub(in crate::service) mod gate;
+pub(in crate::service) mod message;
 
 #[cfg(any(test, feature = "internal"))]
 #[path = "tests/service/internal.rs"]
@@ -14,11 +14,13 @@ pub use crate::policy::query::TxPoolInputSnapshot;
 pub use crate::runtime::pool::LocalRemovalCompetingProgress;
 pub use builder::TxPoolServiceBuilder;
 pub use controller::TxPoolController;
-pub(crate) use gate::{AdmissionLane, RequestGate};
+pub(in crate::service) use gate::AdmissionLane;
+pub(crate) use gate::RequestGate;
 pub use message::RemoteTxBatchOutcome;
+pub(in crate::service) use message::{AdministrationGate, bound_fixed_ids};
 pub(crate) use message::{
-    AdministrationGate, BoundedTransaction, BoundedTransactionError, ChainControl, ChainReorgArgs,
-    ChainReorgPayloadLimit, bound_fixed_ids, bound_notify_txs, bound_remote_txs,
+    BoundedTransaction, BoundedTransactionError, ChainControl, ChainReorgArgs,
+    ChainReorgPayloadLimit, bound_notify_txs, bound_remote_txs,
 };
 
 use ckb_types::packed::Byte32;
@@ -29,11 +31,11 @@ pub(crate) const ORDINARY_REQUEST_CAPACITY: usize = 512;
 
 /// Reserved controller read capacity so saturated ordinary admission cannot
 /// block pure queries or nested publisher callbacks.
-pub(crate) const READ_REQUEST_CAPACITY: usize = 16;
+pub(in crate::service) const READ_REQUEST_CAPACITY: usize = 16;
 
 /// Ordered chain/generation controls are never dropped and retain at most one
 /// queued command beyond the generation-owned consumer.
-pub(crate) const CHAIN_CONTROL_CHANNEL_SIZE: usize = 1;
+pub(in crate::service) const CHAIN_CONTROL_CHANNEL_SIZE: usize = 1;
 
 /// Sole nonblocking receiver for the bounded committed relay projection.
 pub struct TxVerificationResultReceiver(crate::runtime::relay::RelayDrain);

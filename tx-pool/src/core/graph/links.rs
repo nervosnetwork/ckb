@@ -284,7 +284,7 @@ impl Index<usize> for Links {
 }
 
 /// Validate causal acyclicity via Kahn traversal, returning one topological order.
-pub(crate) fn check_acyclic(
+pub(in crate::core) fn check_acyclic(
     children: &Links,
     indegree: Vec<usize>,
 ) -> Result<Vec<usize>, GraphError> {

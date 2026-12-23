@@ -18,7 +18,7 @@ use std::sync::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BoundedIdentifierSequenceError {
+pub(in crate::service) enum BoundedIdentifierSequenceError {
     TooMany { actual: usize, maximum: usize },
     Arithmetic,
     Allocation,
@@ -89,7 +89,7 @@ fn bound_fixed_ids_with_limit<T: FixedSizePackedEntity + Ord>(
     Ok(compact)
 }
 
-pub(crate) fn bound_fixed_ids<T: FixedSizePackedEntity + Ord>(
+pub(in crate::service) fn bound_fixed_ids<T: FixedSizePackedEntity + Ord>(
     ids: impl ExactSizeIterator<Item = T>,
     sort: bool,
 ) -> Result<Vec<T>, BoundedIdentifierSequenceError> {
@@ -247,12 +247,12 @@ impl RemoteTxBatchOutcome {
 
 /// Shared public-administration gate across every cloneable controller.
 #[derive(Clone)]
-pub(crate) struct AdministrationGate {
+pub(in crate::service) struct AdministrationGate {
     occupied: Arc<AtomicBool>,
 }
 
 impl AdministrationGate {
-    pub(crate) fn new() -> Self {
+    pub(in crate::service) fn new() -> Self {
         Self {
             occupied: Arc::new(AtomicBool::new(false)),
         }

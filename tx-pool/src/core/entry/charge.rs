@@ -9,11 +9,11 @@ use std::collections::HashSet;
 
 /// Conservative per-index-slot footprint used to size edge budgets and
 /// per-owner preaccepted/parent-link charges.
-pub(crate) const INDEX_SLOT_BYTES: usize = 160;
-pub(crate) const PIPELINE_ITEM_BASE_BYTES: usize = 768;
-pub(crate) const ENTRY_BYTES: usize = PIPELINE_ITEM_BASE_BYTES + INDEX_SLOT_BYTES * 5;
-pub(crate) const EDGE_BYTES: usize = INDEX_SLOT_BYTES * 7;
-pub(crate) const PARENT_EDGE_BYTES: usize = INDEX_SLOT_BYTES;
+pub(in crate::core) const INDEX_SLOT_BYTES: usize = 160;
+pub(in crate::core) const PIPELINE_ITEM_BASE_BYTES: usize = 768;
+pub(in crate::core) const ENTRY_BYTES: usize = PIPELINE_ITEM_BASE_BYTES + INDEX_SLOT_BYTES * 5;
+pub(in crate::core) const EDGE_BYTES: usize = INDEX_SLOT_BYTES * 7;
+pub(in crate::core) const PARENT_EDGE_BYTES: usize = INDEX_SLOT_BYTES;
 
 /// Multi-dimensional resource footprint for one owner or account ledger.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,7 +64,11 @@ impl Amount {
             && self.cycles <= limit.cycles
     }
 
-    pub(crate) fn retention_share(self, numerator: usize, denominator: usize) -> Option<Self> {
+    pub(in crate::core) fn retention_share(
+        self,
+        numerator: usize,
+        denominator: usize,
+    ) -> Option<Self> {
         // Subquotas partition retained resources; serialized bytes and cycles
         // keep the whole-pool ceilings rather than becoming peer admission policy.
         Some(Self {
@@ -146,7 +150,7 @@ fn finish_preaccepted_amount(base_bytes: usize, edges: usize) -> Result<Amount, 
 }
 
 /// Charge for a resolved `Phase::Verify` owner without allocating a temporary `Entry`.
-pub(crate) fn compute_resolved_amount(
+pub(in crate::core) fn compute_resolved_amount(
     tx: &TransactionView,
     rtx: &ckb_types::core::cell::ResolvedTransaction,
 ) -> Result<Amount, Error> {
@@ -215,7 +219,10 @@ pub(crate) fn compute_accepted_base_amount(
 
 /// Complete an accepted owner's resident charge from its precomputed base
 /// charge and final parent count in O(1).
-pub(crate) fn finish_accepted_amount(base: Amount, parent_count: usize) -> Result<Amount, Error> {
+pub(in crate::core) fn finish_accepted_amount(
+    base: Amount,
+    parent_count: usize,
+) -> Result<Amount, Error> {
     let edges = base
         .edges
         .checked_add(parent_count)
@@ -237,7 +244,7 @@ pub(crate) fn finish_accepted_amount(base: Amount, parent_count: usize) -> Resul
 
 /// Adjust an accepted owner's resident charge in O(1) when only its live pool
 /// parent set changes (`old_parents` -> `new_parents`).
-pub(crate) fn adjust_parent_charge(
+pub(in crate::core) fn adjust_parent_charge(
     charge: Amount,
     old_parents: usize,
     new_parents: usize,
@@ -267,7 +274,10 @@ pub(crate) fn adjust_parent_charge(
     })
 }
 
-pub(crate) fn compute_owner_amount(tx: &TransactionView, phase: &Phase) -> Result<Amount, Error> {
+pub(in crate::core) fn compute_owner_amount(
+    tx: &TransactionView,
+    phase: &Phase,
+) -> Result<Amount, Error> {
     match phase {
         Phase::Accepted(accepted) => {
             let base = compute_accepted_base_amount(

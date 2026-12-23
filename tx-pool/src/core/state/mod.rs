@@ -11,10 +11,10 @@ mod descendants;
 mod edits;
 mod waiters;
 
-pub(crate) use accounting::AccountUsage;
+pub(in crate::core) use accounting::AccountUsage;
 pub(crate) use change::{EditBatch, OwnerEdit};
 pub(crate) use descendants::sum_ancestors_with_scratch;
-pub(crate) use waiters::{WAKE_PAGE, WaitRow};
+pub(in crate::core) use waiters::{WAKE_PAGE, WaitRow};
 
 use super::{
     entry::{
@@ -36,9 +36,10 @@ use std::{
     time::Instant,
 };
 
-pub(crate) const COMMITTED_HASH_CACHE_CAPACITY: usize = 100_000;
-pub(crate) type CommittedHashes = lru::LruCache<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>;
-pub(crate) type RawProposalChange = ([u8; ProposalShortId::TOTAL_SIZE], Status, Status);
+pub(in crate::core) const COMMITTED_HASH_CACHE_CAPACITY: usize = 100_000;
+pub(in crate::core) type CommittedHashes =
+    lru::LruCache<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>;
+pub(in crate::core) type RawProposalChange = ([u8; ProposalShortId::TOTAL_SIZE], Status, Status);
 
 /// Precomputed proposal-window transitions applied inside `AuthorityState::apply_lifecycle`.
 pub(crate) enum LifecycleProposals {
@@ -168,20 +169,20 @@ fn remove_reader<K: Eq + Hash>(
 
 /// Displaced payloads kept alive until the authority write lock is released.
 #[derive(Default)]
-pub(crate) struct Retired {
-    pub(crate) owners: Vec<Arc<Entry>>,
-    pub(crate) state: Option<Box<AuthorityState>>,
-    pub(crate) queues: Option<RetiredQueues>,
-    pub(crate) snapshot: Option<Arc<Snapshot>>,
-    pub(crate) ranks: Option<RankedPriorities>,
+pub(in crate::core) struct Retired {
+    pub(in crate::core) owners: Vec<Arc<Entry>>,
+    pub(in crate::core) state: Option<Box<AuthorityState>>,
+    pub(in crate::core) queues: Option<RetiredQueues>,
+    pub(in crate::core) snapshot: Option<Arc<Snapshot>>,
+    pub(in crate::core) ranks: Option<RankedPriorities>,
 }
 
 /// Bounded fork recovery payload selected in place and installed into a fresh
 /// generation by [`AuthorityState::replace_generation`].
-pub(crate) struct RecoverySeed<'a> {
-    pub(crate) attached_blocks: &'a [Arc<BlockView>],
-    pub(crate) entries: &'a [Arc<Entry>],
-    pub(crate) usage: AccountUsage,
+pub(in crate::core) struct RecoverySeed<'a> {
+    pub(in crate::core) attached_blocks: &'a [Arc<BlockView>],
+    pub(in crate::core) entries: &'a [Arc<Entry>],
+    pub(in crate::core) usage: AccountUsage,
 }
 
 impl<'a> RecoverySeed<'a> {
@@ -191,7 +192,7 @@ impl<'a> RecoverySeed<'a> {
     ///
     /// Unselected entries remain in the tail of `candidates` so the caller's
     /// plan drops them strictly after `state.write()` unlocks.
-    pub(crate) fn select(
+    pub(in crate::core) fn select(
         candidates: &'a mut [Arc<Entry>],
         attached_blocks: &'a [Arc<BlockView>],
         state: &AuthorityState,
@@ -231,10 +232,10 @@ impl<'a> RecoverySeed<'a> {
 /// Summary of post-lock notifications required after a committed mutation.
 #[derive(Default)]
 pub(crate) struct CommitOutcome {
-    pub(crate) template_changed: bool,
-    pub(crate) maintenance_ready: bool,
-    pub(crate) work_ready: bool,
-    pub(crate) retired: Retired,
+    pub(in crate::core) template_changed: bool,
+    pub(in crate::core) maintenance_ready: bool,
+    pub(in crate::core) work_ready: bool,
+    pub(in crate::core) retired: Retired,
 }
 
 pub(crate) const MAX_RECENT_LEAF_INSERTS: usize = 256;
@@ -259,7 +260,7 @@ pub(crate) struct AuthorityState {
     pub(crate) dirty_wakes: BTreeSet<OutPointKey>,
     /// Monotonic high-water mark across retired `WaitRow` lifetimes so a newly
     /// recreated row never aliases an in-flight wake page's pass number.
-    pub(crate) wake_epoch: u64,
+    pub(in crate::core) wake_epoch: u64,
     pub(crate) waiting_owners: BTreeSet<[u8; 32]>,
     pub(crate) preaccepted_owners: FastHashSet<[u8; 32]>,
     pub(crate) peer_members: HashMap<PeerIndex, BTreeSet<[u8; 32]>>,
@@ -273,7 +274,7 @@ pub(crate) struct AuthorityState {
     pub(crate) proposed_count: usize,
     pub(crate) accepted_revision: u64,
     pub(crate) accepted_detach_revision: u64,
-    pub(crate) proposed_revision: u64,
+    pub(in crate::core) proposed_revision: u64,
     pub(crate) eviction_bounds: BTreeSet<EvictionKey>,
     /// All lower keys are outside Pending in this view. Removing entries
     /// preserves that fact, even when the boundary itself is evicted.
@@ -380,7 +381,7 @@ impl AuthorityState {
             .filter(|ranks| ranks.covers(limit))
     }
 
-    pub(crate) fn invalidate_ranks(&mut self, retired: &mut Option<RankedPriorities>) {
+    pub(in crate::core) fn invalidate_ranks(&mut self, retired: &mut Option<RankedPriorities>) {
         if let Some(old) = self.unproposed_ranks.take()
             && retired.is_none()
         {
@@ -422,7 +423,7 @@ impl AuthorityState {
         self.view.checked_add(1).ok_or(Error::Fault("view counter"))
     }
 
-    pub(crate) fn add_proposal_band(&mut self, status: Status) -> Result<(), Error> {
+    pub(in crate::core) fn add_proposal_band(&mut self, status: Status) -> Result<(), Error> {
         match status {
             Status::Gap => checked_inc(&mut self.gap_count, "proposal band count"),
             Status::Proposed => checked_inc(&mut self.proposed_count, "proposal band count"),
@@ -430,7 +431,7 @@ impl AuthorityState {
         }
     }
 
-    pub(crate) fn remove_proposal_band(&mut self, status: Status) -> Result<(), Error> {
+    pub(in crate::core) fn remove_proposal_band(&mut self, status: Status) -> Result<(), Error> {
         match status {
             Status::Gap => checked_dec(&mut self.gap_count, "proposal band count"),
             Status::Proposed => checked_dec(&mut self.proposed_count, "proposal band count"),
@@ -476,7 +477,7 @@ impl AuthorityState {
     /// Install the longest contiguous fresh, unbanned, within-budget
     /// `Phase::Resolve` prefix directly into live indexes and the resolve queue
     /// under one resolve-lane lock, returning the committed prefix length.
-    pub(crate) fn install_fresh_resolve_prefix(
+    pub(in crate::core) fn install_fresh_resolve_prefix(
         &mut self,
         prepared: &[Arc<Entry>],
         limits: &Limits,
@@ -544,7 +545,7 @@ impl AuthorityState {
         spender.into_iter().chain(deps)
     }
 
-    pub(crate) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant, now: Instant) {
+    pub(in crate::core) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant, now: Instant) {
         self.bans.retain(|_, until| *until > now);
         if self.bans.len() >= crate::constants::PEER_BAN_FENCE_CAPACITY
             && !self.bans.contains_key(&peer)
@@ -600,7 +601,7 @@ impl AuthorityState {
 
     /// Advance proposal-band counts and pending ranks, install the new snapshot,
     /// and cache committed hashes as one lifecycle cut.
-    pub(crate) fn apply_lifecycle(
+    pub(in crate::core) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         next_view: u64,
@@ -646,7 +647,7 @@ impl AuthorityState {
     /// Replace the entire generation while advancing `view`, optionally
     /// seeding it from a bounded fork recovery. Displaced state and queues
     /// return in `Retired` for off-lock drop.
-    pub(crate) fn replace_generation(
+    pub(in crate::core) fn replace_generation(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         next_view: u64,

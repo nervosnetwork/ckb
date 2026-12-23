@@ -72,7 +72,7 @@ impl EvictionRank {
     }
 }
 
-pub(crate) fn own_fee_rate(value: &Accepted) -> FeeRate {
+pub(in crate::core) fn own_fee_rate(value: &Accepted) -> FeeRate {
     FeeRate::calculate(
         value.fee,
         get_transaction_weight(value.size, value.scripts.cycles()),
@@ -162,7 +162,7 @@ pub(crate) struct RankedPriorities {
 }
 
 impl RankedPriorities {
-    pub(crate) fn covers(&self, limit: usize) -> bool {
+    pub(in crate::core) fn covers(&self, limit: usize) -> bool {
         self.longest <= limit
     }
 
@@ -180,7 +180,7 @@ impl RankedPriorities {
 
     /// Apply one accepted owner transition incrementally. Returns `false` when
     /// the projection cannot remain exact and must be retired by the caller.
-    pub(crate) fn update(
+    pub(in crate::core) fn update(
         &mut self,
         before: Option<(&Entry, Status)>,
         after: Option<(&Entry, Status)>,
@@ -238,7 +238,7 @@ impl RankedPriorities {
 
     /// Retire one pending entry in O(log chunks + chunk_len) without a full
     /// scan. Returns `false` if the member was missing or inconsistent.
-    pub(crate) fn remove(&mut self, owner: &Entry) -> bool {
+    pub(in crate::core) fn remove(&mut self, owner: &Entry) -> bool {
         let hash = owner.hash_bytes();
         let Some(sum) = self.by_hash.remove(&hash) else {
             return false;

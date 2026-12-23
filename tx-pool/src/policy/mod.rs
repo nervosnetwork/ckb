@@ -7,7 +7,7 @@
 //! imports.
 
 pub(crate) mod chain;
-pub(crate) mod eviction;
+pub(in crate::policy) mod eviction;
 pub(crate) mod ingress;
 pub(crate) mod membership;
 pub(crate) mod packing;

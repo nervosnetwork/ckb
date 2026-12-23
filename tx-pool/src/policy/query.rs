@@ -319,7 +319,7 @@ pub(crate) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
 }
 
 #[cfg(test)]
-pub(crate) fn detail(
+pub(in crate::policy) fn detail(
     store: &Store,
     hash: &Byte32,
     config: &TxPoolConfig,
@@ -487,14 +487,14 @@ pub(crate) fn estimate_fee(
 
 /// Coherent pool counters captured under one short read guard.
 pub(crate) struct Summary {
-    pub(crate) snapshot: Arc<Snapshot>,
-    pub(crate) accepted: Amount,
-    pub(crate) waiting: usize,
+    pub(in crate::policy) snapshot: Arc<Snapshot>,
+    pub(in crate::policy) accepted: Amount,
+    pub(in crate::policy) waiting: usize,
     #[cfg(test)]
-    pub(crate) gap: usize,
-    pub(crate) proposed: usize,
+    pub(in crate::policy) gap: usize,
+    pub(in crate::policy) proposed: usize,
     pub(crate) queued: usize,
-    pub(crate) last_updated: u64,
+    pub(in crate::policy) last_updated: u64,
 }
 
 /// Copyable per-owner metadata captured in O(1) under `state.read()` so cold
@@ -642,7 +642,7 @@ impl<'a> DetailView<'a> {
 }
 
 pub(crate) struct CompactLookup {
-    pub(crate) snapshot: Arc<Snapshot>,
+    pub(in crate::policy) snapshot: Arc<Snapshot>,
     pub(crate) live: Vec<(ProposalShortId, Arc<Entry>)>,
     pub(crate) committed: Vec<(ProposalShortId, [u8; 32])>,
 }

@@ -156,7 +156,7 @@ impl TxPoolServiceBuilder {
         self.pool.recent_reject_db()
     }
 
-    pub(crate) fn build_recent_reject(config: &TxPoolConfig) -> Option<RecentReject> {
+    pub(in crate::service) fn build_recent_reject(config: &TxPoolConfig) -> Option<RecentReject> {
         if config.recent_reject.as_os_str().is_empty() {
             warn!("Recent reject database is disabled!");
             return None;
@@ -182,10 +182,7 @@ impl TxPoolServiceBuilder {
         drop(self.start_inner(network));
     }
 
-    pub(in crate::service) fn start_inner<N: TxPoolNetwork>(
-        self,
-        network: N,
-    ) -> tokio::task::JoinHandle<()> {
+    pub(crate) fn start_inner<N: TxPoolNetwork>(self, network: N) -> tokio::task::JoinHandle<()> {
         crate::runtime::verification::calibration::initialize();
         let handle = self.handle.clone();
         let network: TxPoolNetworkHandle = Arc::new(network);

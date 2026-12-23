@@ -69,7 +69,7 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    pub(crate) fn new(outbox: Arc<Outbox>) -> Arc<Self> {
+    pub(in crate::runtime) fn new(outbox: Arc<Outbox>) -> Arc<Self> {
         Arc::new(Self {
             outbox,
             endpoints: Mutex::new(None),
@@ -207,7 +207,7 @@ impl Publisher {
     /// Borrow the exclusive publisher without blocking and drain a leading
     /// ready non-blocking FIFO prefix, flat-combining contended callers onto
     /// the active holder without waking `TxPoolPublisher` unless needed.
-    pub(crate) fn drain_nonblocking_or_defer(&self) {
+    pub(in crate::runtime) fn drain_nonblocking_or_defer(&self) {
         for attempt in 0..2 {
             let Some(mut publisher) = self.try_lock_endpoints(attempt == 0) else {
                 if attempt > 0 {
@@ -279,7 +279,7 @@ impl Publisher {
     /// Run the sole publisher on one dedicated OS thread (falling back to
     /// Tokio's blocking pool if OS thread creation fails) so synchronous
     /// endpoints never stall async runtime workers.
-    pub(crate) fn spawn_dedicated(
+    pub(in crate::runtime) fn spawn_dedicated(
         self: Arc<Self>,
         handle: &ckb_async_runtime::Handle,
         endpoints: Endpoints,

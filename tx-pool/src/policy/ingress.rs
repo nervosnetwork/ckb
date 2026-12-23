@@ -595,7 +595,7 @@ fn ban_malformed_peer_locked(
 
 /// Shared locked rejection helper used by ingress, resolution, worker failure
 /// and membership admission rejections.
-pub(crate) fn commit_rejection_locked(
+pub(in crate::policy) fn commit_rejection_locked(
     tx: &mut Commit<'_>,
     target: RejectTarget<'_>,
     reject: Reject,

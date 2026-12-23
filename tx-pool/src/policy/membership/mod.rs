@@ -10,7 +10,7 @@ mod validation;
 #[cfg(test)]
 pub(crate) use crate::core::graph::aggregates;
 use crate::core::graph::{affected_count, entry_snapshot};
-pub(crate) use graph::removal_order;
+pub(in crate::policy) use graph::removal_order;
 
 use super::{eviction, ingress};
 use crate::{

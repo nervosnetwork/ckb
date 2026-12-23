@@ -26,7 +26,7 @@ pub(crate) fn causal_cycle(hash: &Byte32) -> Error {
 }
 
 /// Visit each owner with its distinct ancestors, including itself.
-pub(crate) fn visit_ancestors<T: Deref<Target = Entry>>(
+pub(in crate::core) fn visit_ancestors<T: Deref<Target = Entry>>(
     entries: &[T],
     max_ancestors: usize,
     mut visit: impl FnMut(usize, &Entry, &Accepted, &[usize], Aggregate) -> Result<(), Error>,

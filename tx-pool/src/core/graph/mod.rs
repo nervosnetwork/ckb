@@ -9,11 +9,13 @@ mod ancestors;
 mod links;
 mod ordering;
 
+pub(in crate::core) use ancestors::visit_ancestors;
 pub(crate) use ancestors::{
     accepted, aggregates, aggregates_slice, causal_cycle, entry_snapshot, overflow,
-    visit_ancestors, walk_ancestor_keys,
+    walk_ancestor_keys,
 };
-pub(crate) use links::{CausalGraph, Links, SplitLinks, check_acyclic};
+pub(in crate::core) use links::check_acyclic;
+pub(crate) use links::{CausalGraph, Links, SplitLinks};
 #[cfg(test)]
 pub(crate) use ordering::replay_order;
 pub(crate) use ordering::{TopologicalOrder, conditional_edges, executable, replay_transactions};

@@ -15,7 +15,7 @@ pub(crate) use crate::core::{
     outbox::{Batch, RelaySink},
 };
 pub(crate) use crate::policy::query::AcceptedTransactionsWithCycles;
-pub(crate) use crate::runtime::publisher::Endpoints;
+pub(in crate::runtime) use crate::runtime::publisher::Endpoints;
 use crate::{
     callback::Callbacks,
     component::recent_reject::RecentReject,
@@ -66,7 +66,7 @@ mod submission;
 
 #[cfg(any(test, feature = "internal"))]
 #[path = "../../tests/authority/internal.rs"]
-pub(crate) mod internal;
+pub(in crate::runtime) mod internal;
 
 #[cfg(test)]
 #[path = "../../tests/authority/execution.rs"]
@@ -91,7 +91,7 @@ impl fmt::Display for LocalRemovalCompetingProgress {
 impl std::error::Error for LocalRemovalCompetingProgress {}
 
 /// Bounded relay notification mailbox capacity between the publisher and relayer.
-pub(crate) const RELAY_MAILBOX_MAX_ITEMS: usize = 512;
+pub(in crate::runtime) const RELAY_MAILBOX_MAX_ITEMS: usize = 512;
 /// Maximum concurrent heavy pool-scan reads (all-IDs, entry-info,
 /// input-snapshot, fee estimation, and cold detail ranking rebuilds).
 const MAX_CONCURRENT_HEAVY_READS: usize = 2;

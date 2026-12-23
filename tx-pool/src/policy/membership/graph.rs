@@ -25,7 +25,7 @@ pub(super) fn state_ancestors(
 /// Descendant-before-parent topological order over a descendant-closed `removed`
 /// set, returning borrowed owners directly using `state.children` counts and
 /// breaking ties by smallest full hash so removal callbacks stay deterministic.
-pub(crate) fn removal_order<'a>(
+pub(in crate::policy) fn removal_order<'a>(
     state: &'a AuthorityState,
     removed: &FastHashSet<[u8; 32]>,
 ) -> Result<Vec<&'a Arc<Entry>>, Error> {

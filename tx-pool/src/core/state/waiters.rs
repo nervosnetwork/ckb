@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) const WAKE_PAGE: usize = 32;
+pub(in crate::core) const WAKE_PAGE: usize = 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct WakeCursor {
@@ -27,7 +27,7 @@ pub(crate) struct WaitRow {
 }
 
 impl WaitRow {
-    pub(crate) fn wake_candidates(
+    pub(in crate::core) fn wake_candidates(
         &self,
         pass: u64,
         after: Option<&[u8; 32]>,
@@ -207,7 +207,12 @@ impl AuthorityState {
         Ok(true)
     }
 
-    pub(crate) fn advance_wake(&mut self, key: &OutPointKey, pass: u64, after: Option<[u8; 32]>) {
+    pub(in crate::core) fn advance_wake(
+        &mut self,
+        key: &OutPointKey,
+        pass: u64,
+        after: Option<[u8; 32]>,
+    ) {
         let MapEntry::Occupied(mut entry) = self.waiters.entry(*key) else {
             return;
         };

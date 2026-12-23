@@ -189,7 +189,7 @@ impl AuthorityState {
     }
 
     /// Collect all strict live ancestors of an accepted owner (`|anc| <= max_ancestors_count`).
-    pub(crate) fn strict_ancestors(&self, hash: &[u8; 32]) -> FastHashSet<[u8; 32]> {
+    pub(in crate::core) fn strict_ancestors(&self, hash: &[u8; 32]) -> FastHashSet<[u8; 32]> {
         let mut ancestors = FastHashSet::default();
         let mut stack = Vec::new();
         self.strict_ancestors_into(hash, &mut ancestors, &mut stack);

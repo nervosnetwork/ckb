@@ -170,7 +170,7 @@ impl OwnerEdit {
         self.before_accepted().is_some() || self.after_accepted().is_some()
     }
 
-    pub(crate) fn ancestors(&self) -> Option<Aggregate> {
+    pub(in crate::core) fn ancestors(&self) -> Option<Aggregate> {
         match self.transition {
             OwnerTransition::Admit { ancestors, .. } => Some(ancestors),
             _ => None,

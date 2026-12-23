@@ -16,10 +16,9 @@ mod tests;
 
 use crate::error::BlockAssemblerError;
 use crate::util::block_offload;
+pub(crate) use candidate_uncles::BoundedCandidateUncle;
 pub use candidate_uncles::CandidateUncles;
-pub(crate) use candidate_uncles::{
-    BoundedCandidateUncle, CandidateUncleMutationError, CandidateUnclePrune,
-};
+pub(in crate::runtime) use candidate_uncles::{CandidateUncleMutationError, CandidateUnclePrune};
 use cell_liveness::CellLivenessMemo;
 use ckb_app_config::BlockAssemblerConfig;
 use ckb_error::{AnyError, InternalErrorKind};
@@ -47,7 +46,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-pub(crate) use template::{CurrentTemplate, TemplateWork};
+pub(in crate::runtime) use template::{CurrentTemplate, TemplateWork};
 
 /// Single source of truth for optional block-template byte budgets: derives
 /// the exact proposal-slot cap once and fits compatible uncles into the
@@ -110,7 +109,10 @@ impl OptionalContentBudget {
         })
     }
 
-    pub(crate) fn remaining_tx_bytes(self, optional: &FittedOptionalContent) -> Option<usize> {
+    pub(in crate::runtime) fn remaining_tx_bytes(
+        self,
+        optional: &FittedOptionalContent,
+    ) -> Option<usize> {
         self.max_block_bytes.checked_sub(optional.total_size)
     }
 }
@@ -121,7 +123,7 @@ impl OptionalContentBudget {
 pub(crate) struct FittedOptionalContent {
     pub(crate) proposals: Vec<ProposalShortId>,
     pub(crate) uncles: Vec<UncleBlockView>,
-    pub(crate) total_size: usize,
+    pub(in crate::runtime) total_size: usize,
 }
 
 /// Shared immutable facts across both stages of one template build pass
@@ -142,21 +144,21 @@ struct TemplateContext<'a> {
 /// [`FittedTemplate`], encoding the build order
 /// (`begin_template -> fit_proposals -> calc_dao -> finish`) in types so
 /// calling `finish` before fitting or fitting twice is impossible to express.
-pub(crate) struct TemplateDraft<'a> {
+pub(in crate::runtime) struct TemplateDraft<'a> {
     context: TemplateContext<'a>,
     budget: OptionalContentBudget,
     prepared_uncles: Vec<UncleBlockView>,
 }
 
 impl<'a> TemplateDraft<'a> {
-    pub(crate) fn proposal_slots(&self) -> usize {
+    pub(in crate::runtime) fn proposal_slots(&self) -> usize {
         self.budget.proposal_slots()
     }
 
     /// Fit `proposals` and compatible candidate uncles into this block's byte
     /// budget, consuming the draft and returning a [`FittedTemplate`] carrying
     /// the remaining transaction packing limits.
-    pub(crate) fn fit_proposals(
+    pub(in crate::runtime) fn fit_proposals(
         self,
         proposals: Vec<ProposalShortId>,
     ) -> Result<FittedTemplate<'a>, BlockAssemblerError> {
@@ -181,7 +183,7 @@ impl<'a> TemplateDraft<'a> {
 /// Block template after proposals and uncles have been fitted against the
 /// block byte budget, exposing remaining transaction limits, DAO validation,
 /// and finalization.
-pub(crate) struct FittedTemplate<'a> {
+pub(in crate::runtime) struct FittedTemplate<'a> {
     context: TemplateContext<'a>,
     optional: FittedOptionalContent,
     tx_bytes: usize,
@@ -190,11 +192,11 @@ pub(crate) struct FittedTemplate<'a> {
 
 impl FittedTemplate<'_> {
     /// Remaining `(serialized_bytes, cycles)` capacity available for packed transactions.
-    pub(crate) fn tx_limits(&self) -> (usize, u64) {
+    pub(in crate::runtime) fn tx_limits(&self) -> (usize, u64) {
         (self.tx_bytes, self.tx_cycles)
     }
 
-    pub(crate) fn cellbase_hash(&self) -> [u8; 32] {
+    pub(in crate::runtime) fn cellbase_hash(&self) -> [u8; 32] {
         self.context.cellbase.witness_hash().unpack()
     }
 
@@ -239,30 +241,34 @@ impl FittedTemplate<'_> {
 /// Block generator
 #[derive(Clone)]
 pub struct BlockAssembler {
-    pub(crate) config: Arc<BlockAssemblerConfig>,
-    pub(crate) work_id: Arc<AtomicU64>,
+    pub(in crate::runtime) config: Arc<BlockAssemblerConfig>,
+    pub(in crate::runtime) work_id: Arc<AtomicU64>,
     /// Bounded optional uncle cache. Preparation clones its bounded candidate
     /// snapshot under this short synchronous lock and performs chain lookups
     /// after releasing it. Pruning occurs only during a successful template
     /// publication.
-    pub(crate) candidate_uncles: Arc<Mutex<CandidateUncles>>,
+    pub(in crate::runtime) candidate_uncles: Arc<Mutex<CandidateUncles>>,
     /// Published template and its validated source, absent until first publication.
     /// Readers clone the inner `Arc` under a read lock; updaters build without
     /// holding the lock, then swap the `Arc` under a write lock.
-    pub(crate) current: Arc<RwLock<Option<Arc<CurrentTemplate>>>>,
+    pub(in crate::runtime) current: Arc<RwLock<Option<Arc<CurrentTemplate>>>>,
     /// Shared per-tip memo of chain-cell liveness for `calc_dao`. Its short
     /// synchronous critical sections never cross `.await`.
-    pub(crate) cell_liveness_memo: Arc<Mutex<CellLivenessMemo>>,
+    pub(in crate::runtime) cell_liveness_memo: Arc<Mutex<CellLivenessMemo>>,
     poster: Option<Arc<Client<HttpConnector, Full<bytes::Bytes>>>>,
 }
 
 impl BlockAssembler {
-    pub(crate) fn max_block_bytes(snapshot: &Snapshot) -> Result<usize, BlockAssemblerError> {
+    pub(in crate::runtime) fn max_block_bytes(
+        snapshot: &Snapshot,
+    ) -> Result<usize, BlockAssemblerError> {
         usize::try_from(snapshot.consensus().max_block_bytes())
             .map_err(|_| BlockAssemblerError::Overflow)
     }
 
-    pub(crate) fn next_epoch(snapshot: &Snapshot) -> Result<EpochExt, BlockAssemblerError> {
+    pub(in crate::runtime) fn next_epoch(
+        snapshot: &Snapshot,
+    ) -> Result<EpochExt, BlockAssemblerError> {
         snapshot
             .consensus()
             .next_epoch_ext(snapshot.tip_header(), &snapshot.borrow_as_data_loader())
@@ -331,7 +337,7 @@ impl BlockAssembler {
     /// Begin staging one template build for `(snapshot, view)`, reusing
     /// view-scoped cellbase and extension payloads when `self.current` matches
     /// `view`.
-    pub(crate) fn begin_template<'a>(
+    pub(in crate::runtime) fn begin_template<'a>(
         &'a self,
         snapshot: &'a Snapshot,
         view: u64,
@@ -373,25 +379,25 @@ impl BlockAssembler {
         })
     }
 
-    pub(crate) fn insert_uncle(
+    pub(in crate::runtime) fn insert_uncle(
         &self,
         uncle: BoundedCandidateUncle,
     ) -> Result<bool, CandidateUncleMutationError> {
         self.candidate_uncles.lock().try_insert_bounded(uncle)
     }
 
-    pub(crate) fn current_view(&self) -> Option<u64> {
+    pub(in crate::runtime) fn current_view(&self) -> Option<u64> {
         self.current
             .read()
             .as_ref()
             .map(|current| current.source.view())
     }
 
-    pub(crate) fn update_interval_millis(&self) -> u64 {
+    pub(in crate::runtime) fn update_interval_millis(&self) -> u64 {
         self.config.update_interval_millis
     }
 
-    pub(crate) fn publish_template(
+    pub(in crate::runtime) fn publish_template(
         &self,
         prune: CandidateUnclePrune,
         current: &Arc<CurrentTemplate>,
@@ -402,7 +408,9 @@ impl BlockAssembler {
         Ok((pruned, self.current.write().replace(Arc::clone(current))))
     }
 
-    pub(crate) fn next_work_id(work_id: &AtomicU64) -> Result<u64, BlockAssemblerError> {
+    pub(in crate::runtime) fn next_work_id(
+        work_id: &AtomicU64,
+    ) -> Result<u64, BlockAssemblerError> {
         work_id
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 value.checked_add(1)
@@ -410,7 +418,7 @@ impl BlockAssembler {
             .map_err(|_| BlockAssemblerError::CounterExhausted("work id"))
     }
 
-    pub(crate) fn build_cellbase_witness(
+    pub(in crate::runtime) fn build_cellbase_witness(
         config: &BlockAssemblerConfig,
         snapshot: &Snapshot,
     ) -> CellbaseWitness {
@@ -445,7 +453,7 @@ impl BlockAssembler {
     /// Miner specify own lock in cellbase witness.
     /// The cellbase have only one output,
     /// miner should collect the block reward for finalize target H(max(0, c - w_far - 1))
-    pub(crate) fn build_cellbase(
+    pub(in crate::runtime) fn build_cellbase(
         config: &BlockAssemblerConfig,
         snapshot: &Snapshot,
     ) -> Result<TransactionView, AnyError> {
@@ -479,7 +487,9 @@ impl BlockAssembler {
         }
     }
 
-    pub(crate) fn build_extension(snapshot: &Snapshot) -> Result<Option<packed::Bytes>, AnyError> {
+    pub(in crate::runtime) fn build_extension(
+        snapshot: &Snapshot,
+    ) -> Result<Option<packed::Bytes>, AnyError> {
         let tip_header = snapshot.tip_header();
         // The use of the epoch number of the tip here leads to an off-by-one bug,
         // so be careful, it needs to be preserved for consistency reasons and not fixed directly.
@@ -498,7 +508,7 @@ impl BlockAssembler {
         }
     }
 
-    pub(crate) fn prepare_uncles(
+    pub(in crate::runtime) fn prepare_uncles(
         &self,
         snapshot: &Snapshot,
         current_epoch: &EpochExt,
@@ -553,7 +563,7 @@ impl BlockAssembler {
             .collect()
     }
 
-    pub(crate) fn basic_block_size<'a>(
+    pub(in crate::runtime) fn basic_block_size<'a>(
         cellbase: Transaction,
         uncles: &[UncleBlockView],
         proposals: impl Iterator<Item = &'a ProposalShortId>,

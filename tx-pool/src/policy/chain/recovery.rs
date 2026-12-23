@@ -222,7 +222,7 @@ pub(super) fn commit_recover_bounded_fork(
 }
 
 #[cfg(test)]
-pub(crate) fn commit_recover_bounded(
+pub(in crate::policy) fn commit_recover_bounded(
     store: &Store,
     command: &ChainReorgArgs,
 ) -> Result<Option<Arc<Batch>>, Error> {

@@ -22,7 +22,7 @@ use std::cell::RefCell;
 /// Only the chain-snapshot fallback is memoized: the in-block overlay
 /// (`TransactionsChecker`) changes on every update and is always evaluated
 /// fresh.
-pub(crate) struct CellLivenessMemo {
+pub(in crate::runtime) struct CellLivenessMemo {
     tip_hash: Option<Byte32>,
     /// The entry cap follows the block byte limit. Refreshing hits and evicting
     /// one least-recently-used key preserves hot lookups through bounded churn.
@@ -32,7 +32,7 @@ pub(crate) struct CellLivenessMemo {
 }
 
 impl CellLivenessMemo {
-    pub(crate) fn for_block_bytes(max_block_bytes: usize) -> Self {
+    pub(in crate::runtime) fn for_block_bytes(max_block_bytes: usize) -> Self {
         // Set the bound without eagerly reserving a maximum-sized hash table.
         let mut inner = LruCache::with_hasher(0, HashKeyBuildHasher::default());
         inner.resize(max_block_bytes.div_ceil(OutPoint::TOTAL_SIZE).max(1));
@@ -42,7 +42,7 @@ impl CellLivenessMemo {
         }
     }
 
-    pub(crate) fn prepare_tip(&mut self, snapshot: &Snapshot) {
+    pub(in crate::runtime) fn prepare_tip(&mut self, snapshot: &Snapshot) {
         let tip_hash = snapshot.tip_hash();
         if self.tip_hash.as_ref() != Some(&tip_hash) {
             self.tip_hash = Some(tip_hash);
@@ -50,7 +50,7 @@ impl CellLivenessMemo {
         }
     }
 
-    pub(crate) fn get_or_load_for_current_tip(
+    pub(in crate::runtime) fn get_or_load_for_current_tip(
         &mut self,
         snapshot: &Snapshot,
         out_point: &OutPoint,
@@ -68,10 +68,10 @@ impl CellLivenessMemo {
 /// Cell checker that memoizes the chain-snapshot fallback per tip while
 /// evaluating the in-block overlay fresh on every call. Callers acquire the
 /// memo lock and call [`CellLivenessMemo::prepare_tip`] once per template build.
-pub(crate) struct MemoizedChecker<'a, 'b> {
-    pub(crate) transactions_checker: &'a TransactionsChecker,
-    pub(crate) snapshot: &'a Snapshot,
-    pub(crate) memo: &'a RefCell<&'b mut CellLivenessMemo>,
+pub(in crate::runtime) struct MemoizedChecker<'a, 'b> {
+    pub(in crate::runtime) transactions_checker: &'a TransactionsChecker,
+    pub(in crate::runtime) snapshot: &'a Snapshot,
+    pub(in crate::runtime) memo: &'a RefCell<&'b mut CellLivenessMemo>,
 }
 
 impl CellChecker for MemoizedChecker<'_, '_> {

@@ -31,13 +31,13 @@ const HISTORY_MAX_BYTES: usize = 50_000_000;
 /// A bounded observation made while preparing a rejection.
 #[derive(Clone, Copy)]
 pub(crate) struct AccountSnapshot {
-    pub(crate) account: &'static str,
-    pub(crate) usage: Amount,
-    pub(crate) limit: Amount,
+    pub(in crate::core) account: &'static str,
+    pub(in crate::core) usage: Amount,
+    pub(in crate::core) limit: Amount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Account {
+pub(in crate::core) enum Account {
     Accepted,
     Pipeline,
     Remote,
@@ -46,7 +46,7 @@ pub(crate) enum Account {
 }
 
 impl Account {
-    pub(crate) fn full_reason(self) -> FullReason {
+    pub(in crate::core) fn full_reason(self) -> FullReason {
         match self {
             Self::Accepted => FullReason::Accepted,
             Self::Pipeline => FullReason::Pipeline,
@@ -84,7 +84,7 @@ pub(crate) struct ConcurrencyPlan {
     pub(crate) bg_compute: usize,
     pub(crate) local_headroom: usize,
     pub(crate) total_compute: usize,
-    pub(crate) remote_active_jobs: usize,
+    pub(in crate::core) remote_active_jobs: usize,
     pub(crate) active_jobs: usize,
 }
 
@@ -140,19 +140,19 @@ impl ConcurrencyPlan {
 pub(crate) struct Limits {
     pub(crate) accepted: Amount,
     pub(crate) pipeline: Amount,
-    pub(crate) remote: Amount,
-    pub(crate) peer: Amount,
+    pub(in crate::core) remote: Amount,
+    pub(in crate::core) peer: Amount,
     pub(crate) history: Amount,
     pub(crate) concurrency: ConcurrencyPlan,
-    pub(crate) peer_active_jobs: usize,
+    pub(in crate::core) peer_active_jobs: usize,
     pub(crate) per_job: MaterializationLimits,
     pub(crate) workers: usize,
-    pub(crate) max_block_bytes: usize,
-    pub(crate) max_owners: usize,
+    pub(in crate::core) max_block_bytes: usize,
+    pub(in crate::core) max_owners: usize,
 }
 
 impl Limits {
-    pub(crate) fn with_runtime_workers(
+    pub(in crate::core) fn with_runtime_workers(
         config: &TxPoolConfig,
         consensus: &Consensus,
         runtime_workers: Option<usize>,
@@ -249,7 +249,7 @@ impl Limits {
         })
     }
 
-    pub(crate) fn for_account(&self, account: Account) -> Amount {
+    pub(in crate::core) fn for_account(&self, account: Account) -> Amount {
         match account {
             Account::Accepted => self.accepted,
             Account::Pipeline => self.pipeline,
@@ -277,6 +277,6 @@ impl Limits {
 
 #[cfg(test)]
 #[path = "../tests/authority/budget.rs"]
-pub(crate) mod tests;
+pub(in crate::core) mod tests;
 #[cfg(test)]
 pub(crate) use tests::OwnerUsage;

@@ -82,7 +82,7 @@ impl TraversalPass<'_> {
 
 /// Authoritative cross-limit validity domain produced by the packing algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PackingCompleteness {
+pub(in crate::policy) enum PackingCompleteness {
     /// Every eligible `Proposed` transaction was packed before conditional
     /// ordering (`used_bytes`/`used_cycles` are the exact pre-ordering totals).
     /// Any `limits >= (used_bytes, used_cycles)` produces the same initial heap,

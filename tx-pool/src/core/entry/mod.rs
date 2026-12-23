@@ -4,14 +4,13 @@
 mod charge;
 mod resolution;
 
-pub(crate) use charge::{
-    Amount, ENTRY_BYTES, INDEX_SLOT_BYTES, PIPELINE_ITEM_BASE_BYTES, adjust_parent_charge,
-    compute_accepted_base_amount, compute_owner_amount, compute_resolved_amount,
-    compute_unresolved_amount, finish_accepted_amount,
+pub(crate) use charge::{Amount, compute_accepted_base_amount, compute_unresolved_amount};
+pub(in crate::core) use charge::{
+    ENTRY_BYTES, INDEX_SLOT_BYTES, PIPELINE_ITEM_BASE_BYTES, adjust_parent_charge,
+    compute_owner_amount, compute_resolved_amount, finish_accepted_amount,
 };
-pub(crate) use resolution::{
-    ACCEPTED_ENTRY_INDEX_BASE_CHARGE, AcceptedResolution, materialize_pool_cell,
-};
+pub(in crate::core) use resolution::ACCEPTED_ENTRY_INDEX_BASE_CHARGE;
+pub(crate) use resolution::{AcceptedResolution, materialize_pool_cell};
 
 use crate::error::Reject;
 pub(crate) use crate::util::OutPointKey;
@@ -229,7 +228,7 @@ impl Source {
         matches!(self, Self::Recovery | Self::Local)
     }
 
-    pub(crate) fn priority(self) -> u8 {
+    pub(in crate::core) fn priority(self) -> u8 {
         match self {
             Self::Recovery | Self::Local => 0,
             Self::Proposal { .. } => 1,
@@ -254,7 +253,10 @@ pub(crate) fn proposal_key(hash: &[u8; 32]) -> [u8; ProposalShortId::TOTAL_SIZE]
     id
 }
 
-pub(crate) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<Entry>>) -> bool {
+pub(in crate::core) fn matches_weak(
+    expected: &Option<Weak<Entry>>,
+    current: Option<&Arc<Entry>>,
+) -> bool {
     expected.as_ref().map(Weak::as_ptr) == current.map(Arc::as_ptr)
 }
 
@@ -288,7 +290,7 @@ pub(crate) struct Premises {
 }
 
 impl Premises {
-    pub(crate) fn reserve(&mut self, points: usize) {
+    pub(in crate::core) fn reserve(&mut self, points: usize) {
         self.owners.reserve(points);
         self.spenders.reserve(points);
     }
@@ -298,11 +300,15 @@ impl Premises {
         self.has_spent
     }
 
-    pub(crate) fn owners(&self) -> impl Iterator<Item = (&[u8; 32], &Option<Weak<Entry>>)> {
+    pub(in crate::core) fn owners(
+        &self,
+    ) -> impl Iterator<Item = (&[u8; 32], &Option<Weak<Entry>>)> {
         self.owners.iter()
     }
 
-    pub(crate) fn spenders(&self) -> impl Iterator<Item = (&OutPointKey, &Option<[u8; 32]>)> {
+    pub(in crate::core) fn spenders(
+        &self,
+    ) -> impl Iterator<Item = (&OutPointKey, &Option<[u8; 32]>)> {
         self.spenders.iter()
     }
 
@@ -311,7 +317,7 @@ impl Premises {
         self.spenders.get(key).copied()
     }
 
-    pub(crate) fn observe_owner_key(
+    pub(in crate::core) fn observe_owner_key(
         &mut self,
         key: [u8; 32],
         entry: Option<&Arc<Entry>>,
@@ -353,7 +359,7 @@ impl Premises {
         Ok(())
     }
 
-    pub(crate) fn observe_spender_key(
+    pub(in crate::core) fn observe_spender_key(
         &mut self,
         key: OutPointKey,
         spender: Option<[u8; 32]>,
@@ -384,7 +390,7 @@ pub(crate) struct LiveResolvedGuard(Arc<std::sync::atomic::AtomicUsize>);
 
 #[cfg(test)]
 impl LiveResolvedGuard {
-    pub(crate) fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+    pub(in crate::core) fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Self(Arc::clone(counter))
     }
@@ -497,7 +503,7 @@ impl Verified {
     }
 
     #[cfg(any(test, feature = "internal"))]
-    pub(crate) fn from_fixture(
+    pub(in crate::core) fn from_fixture(
         resolved: Arc<Resolved>,
         cycles: u64,
         timestamp: u64,
@@ -655,7 +661,7 @@ impl RecoveryTriggers {
 
     /// Creating policy-only history is not a retry reason. A blocked owner
     /// can use that event only if the dependency has no final spender.
-    pub(crate) fn defer_creation_event(&self, spent: bool) -> bool {
+    pub(in crate::core) fn defer_creation_event(&self, spent: bool) -> bool {
         match self {
             Self::BlockedDependencies(_) => spent,
             Self::RetryInputs(_) => true,
@@ -731,7 +737,10 @@ impl Entry {
     /// Construct an accepted successor with an updated live pool parent set in
     /// O(1), preserving every other field and its resolved cell charge without
     /// cloning the previous parent set.
-    pub(crate) fn try_with_parents(&self, parents: BTreeSet<[u8; 32]>) -> Result<Arc<Self>, Error> {
+    pub(in crate::core) fn try_with_parents(
+        &self,
+        parents: BTreeSet<[u8; 32]>,
+    ) -> Result<Arc<Self>, Error> {
         let accepted = self
             .accepted()
             .ok_or(Error::Fault("parent update requires accepted owner"))?;
@@ -821,7 +830,7 @@ impl Entry {
             .flatten()
     }
 
-    pub(crate) fn preaccepted_deadline(&self) -> Option<Instant> {
+    pub(in crate::core) fn preaccepted_deadline(&self) -> Option<Instant> {
         self.preaccepted().then(|| self.source.deadline()).flatten()
     }
 

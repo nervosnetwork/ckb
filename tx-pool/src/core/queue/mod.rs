@@ -1,7 +1,8 @@
 //! Two factual queues with separate locks. Pop releases its lane before acquiring owner guards.
 mod active;
 
-pub(crate) use active::{ActiveBudget, ActivePermit};
+pub(in crate::core) use active::ActiveBudget;
+pub(crate) use active::ActivePermit;
 
 use super::entry::{Entry, Error, FullReason, Phase, Source};
 use crate::{error::Reject, util::DeadlineCache};
@@ -68,7 +69,7 @@ pub(crate) enum WorkStage {
 }
 
 impl WorkStage {
-    pub(crate) fn for_phase(phase: &Phase) -> Option<Self> {
+    pub(in crate::core) fn for_phase(phase: &Phase) -> Option<Self> {
         match phase {
             Phase::Resolve => Some(Self::Resolve),
             Phase::Verify(_) => Some(Self::Verify),
@@ -171,7 +172,7 @@ impl OwnerQueue {
 }
 
 /// Drained queue lanes kept alive until post-lock drop frees their `BTreeMap`s.
-pub(crate) struct RetiredQueues {
+pub(in crate::core) struct RetiredQueues {
     _resolve: Lane,
     _verify: Lane,
 }
@@ -254,7 +255,7 @@ impl Queues {
     /// served immediately. Production callers invoke this strictly under
     /// `Store`'s commit write lock (`Commit::pace_peer`) so full generation
     /// resets linearize cleanly with pacing updates.
-    pub(crate) fn pace_peer_at(&self, peer: PeerIndex, delay: Duration, now: Instant) {
+    pub(in crate::core) fn pace_peer_at(&self, peer: PeerIndex, delay: Duration, now: Instant) {
         if delay.is_zero() {
             return;
         }
@@ -269,12 +270,12 @@ impl Queues {
     }
 
     #[cfg(test)]
-    pub(crate) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
+    pub(in crate::core) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
         std::mem::take(&mut *self.pace_events.lock())
     }
 
     #[cfg(test)]
-    pub(crate) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
+    pub(in crate::core) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
         self.pace_peer_at(peer, delay, Instant::now());
     }
 
@@ -308,11 +309,11 @@ impl Queues {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(in crate::core) fn is_empty(&self) -> bool {
         self.total_len.load(AtomicOrdering::Acquire) == 0
     }
 
-    pub(crate) fn has_verify_work(&self) -> bool {
+    pub(in crate::core) fn has_verify_work(&self) -> bool {
         self.verify_len.load(AtomicOrdering::Acquire) > 0
     }
 
@@ -324,7 +325,7 @@ impl Queues {
     /// Retire resolve and verify lanes while keeping per-peer pacing policy
     /// intact (used by bounded fork recovery, where queued transactions must
     /// re-resolve without forgetting peers' recent heavy VM CPU usage).
-    pub(crate) fn take_lanes(&self) -> RetiredQueues {
+    pub(in crate::core) fn take_lanes(&self) -> RetiredQueues {
         let mut resolve = self.resolve.lock();
         let mut verify = self.verify.lock();
         let taken_resolve = std::mem::take(&mut *resolve);
@@ -339,7 +340,7 @@ impl Queues {
 
     /// Retire both lanes and reset peer pacing state (used by full generation
     /// clear/reset).
-    pub(crate) fn take(&self) -> RetiredQueues {
+    pub(in crate::core) fn take(&self) -> RetiredQueues {
         let retired = self.take_lanes();
         self.paced_peers.clear();
         retired
@@ -387,7 +388,7 @@ impl Queues {
         })
     }
 
-    pub(crate) fn insert(&self, entry: &Arc<Entry>) {
+    pub(in crate::core) fn insert(&self, entry: &Arc<Entry>) {
         let Some(placement) = self.placement(entry) else {
             return;
         };
@@ -399,7 +400,7 @@ impl Queues {
 
     /// Enqueue a batch of freshly installed `Phase::Resolve` entries under one
     /// resolve-lane lock and one atomic length publish.
-    pub(crate) fn insert_resolve_batch(&self, entries: &[Arc<Entry>]) {
+    pub(in crate::core) fn insert_resolve_batch(&self, entries: &[Arc<Entry>]) {
         if entries.is_empty() {
             return;
         }
@@ -416,7 +417,7 @@ impl Queues {
         self.add_len(WorkStage::Resolve, added);
     }
 
-    pub(crate) fn remove(&self, entry: &Arc<Entry>) {
+    pub(in crate::core) fn remove(&self, entry: &Arc<Entry>) {
         let Some(stage) = WorkStage::for_phase(&entry.phase) else {
             return;
         };
@@ -438,7 +439,7 @@ impl Queues {
     /// Skips key construction and lane locking when the old stage is already
     /// empty, and reuses a single lane mutex when `before` and `after` occupy
     /// the same work stage.
-    pub(crate) fn transition(
+    pub(in crate::core) fn transition(
         &self,
         before: Option<&Arc<Entry>>,
         after: Option<&Arc<Entry>>,
@@ -482,7 +483,7 @@ impl Queues {
 
     /// Active memory/peer capacity is reserved before removing the exact item.
     /// Neither this queue nor the budget mutex ever waits for an owner lock.
-    pub(crate) fn pop(
+    pub(in crate::core) fn pop(
         &self,
         stage: WorkStage,
         selection: WorkSelection,

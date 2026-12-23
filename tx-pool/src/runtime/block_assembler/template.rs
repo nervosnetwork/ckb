@@ -15,27 +15,27 @@ use ckb_types::{
 };
 use std::sync::Arc;
 
-pub(crate) struct CurrentTemplate {
-    pub(crate) json: JsonBlockTemplate,
-    pub(crate) cellbase: TransactionView,
-    pub(crate) extension: Option<Bytes>,
-    pub(crate) source: TemplateSource,
+pub(in crate::runtime) struct CurrentTemplate {
+    pub(in crate::runtime) json: JsonBlockTemplate,
+    pub(in crate::runtime) cellbase: TransactionView,
+    pub(in crate::runtime) extension: Option<Bytes>,
+    pub(in crate::runtime) source: TemplateSource,
 }
 
-pub(crate) struct TemplateWork<'a> {
-    pub(crate) snapshot: &'a Snapshot,
-    pub(crate) epoch: &'a EpochExt,
-    pub(crate) cellbase: TransactionView,
-    pub(crate) extension: Option<Bytes>,
-    pub(crate) work_id: u64,
-    pub(crate) dao: Byte32,
-    pub(crate) current_time: u64,
+pub(in crate::runtime) struct TemplateWork<'a> {
+    pub(in crate::runtime) snapshot: &'a Snapshot,
+    pub(in crate::runtime) epoch: &'a EpochExt,
+    pub(in crate::runtime) cellbase: TransactionView,
+    pub(in crate::runtime) extension: Option<Bytes>,
+    pub(in crate::runtime) work_id: u64,
+    pub(in crate::runtime) dao: Byte32,
+    pub(in crate::runtime) current_time: u64,
 }
 
 impl CurrentTemplate {
     /// Validate candidate block header bounds (number, monotonic timestamp,
     /// uncle limit) for `snapshot` and `current_time`.
-    pub(crate) fn header_bounds(
+    pub(in crate::runtime) fn header_bounds(
         snapshot: &Snapshot,
         current_time: u64,
     ) -> Result<(BlockNumber, u64, u64), BlockAssemblerError> {
@@ -58,7 +58,7 @@ impl CurrentTemplate {
 
     /// Assemble the published JSON-RPC template directly from borrowed final
     /// accepted owners, proposals and uncles without cloning transaction views.
-    pub(crate) fn build(
+    pub(in crate::runtime) fn build(
         work: TemplateWork<'_>,
         selected: &[Arc<Entry>],
         optional: &FittedOptionalContent,

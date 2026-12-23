@@ -7,7 +7,7 @@ mod ordering;
 mod run;
 
 #[cfg(test)]
-pub(crate) use crate::core::graph::replay_transactions;
+pub(in crate::policy) use crate::core::graph::replay_transactions;
 pub(crate) use cache::Cache;
 
 use crate::{
@@ -63,7 +63,7 @@ impl<'a> Candidate<'a> {
             .collect()
     }
 
-    pub(crate) fn hash(&self) -> &Byte32 {
+    pub(in crate::policy) fn hash(&self) -> &Byte32 {
         self.hash
     }
 
@@ -114,7 +114,7 @@ impl<'a> Selection<'a> {
         &self.candidates
     }
 
-    pub(crate) fn is_independent(&self) -> bool {
+    pub(in crate::policy) fn is_independent(&self) -> bool {
         match &self.graph {
             SelectionGraph::Independent => true,
             SelectionGraph::Dag(graph) => graph.parents.is_empty(),
@@ -154,7 +154,7 @@ impl<'a> Selection<'a> {
         }
     }
 
-    pub(crate) fn candidates_by_score(&self) -> impl Iterator<Item = &Candidate<'a>> {
+    pub(in crate::policy) fn candidates_by_score(&self) -> impl Iterator<Item = &Candidate<'a>> {
         let mut priority = self.priority(None);
         std::iter::from_fn(move || {
             priority
@@ -170,7 +170,7 @@ impl<'a> Selection<'a> {
         clippy::indexing_slicing,
         reason = "Selection construction guarantees graph.parents.len() == candidates.len() and all priority/parent indices lie in 0..candidates.len()."
     )]
-    pub(crate) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
+    pub(in crate::policy) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
         if limit == 0 {
             return Vec::new();
         }
@@ -244,7 +244,7 @@ impl<'a> Selection<'a> {
         self.pack_indices_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
     }
 
-    pub(crate) fn pack_indices_bounded(
+    pub(in crate::policy) fn pack_indices_bounded(
         &self,
         limits: TemplatePackingLimits,
         max_consecutive_failures: usize,

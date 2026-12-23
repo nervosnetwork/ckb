@@ -73,7 +73,7 @@ enum RecvStep {
 }
 
 impl RelayDrain {
-    pub(crate) fn new(receiver: RelayReceiver, store: &Arc<Store>) -> Self {
+    pub(in crate::runtime) fn new(receiver: RelayReceiver, store: &Arc<Store>) -> Self {
         Self {
             receiver,
             store: Arc::downgrade(store),

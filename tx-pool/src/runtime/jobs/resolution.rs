@@ -97,18 +97,18 @@ fn cell_charge_bytes(output_size: usize, data_bytes: usize) -> Result<usize, Err
 /// Opaque single-lock resolution observation pairing its sorted `points` with
 /// the matching `ResolutionObservation` and `Premises` so callers cannot mix
 /// mismatched point slices or observations.
-pub(crate) struct PrefetchedResolution {
+pub(in crate::runtime) struct PrefetchedResolution {
     points: Vec<OutPointKey>,
     obs: ResolutionObservation,
     premises: Premises,
 }
 
 /// Completed resolution paired with the single-lock observation header.
-pub(crate) struct ResolvedObservation {
-    pub(crate) view: u64,
-    pub(crate) snapshot: Arc<Snapshot>,
-    pub(crate) before: Option<Arc<Entry>>,
-    pub(crate) resolution: Resolution,
+pub(in crate::runtime) struct ResolvedObservation {
+    pub(in crate::runtime) view: u64,
+    pub(in crate::runtime) snapshot: Arc<Snapshot>,
+    pub(in crate::runtime) before: Option<Arc<Entry>>,
+    pub(in crate::runtime) resolution: Resolution,
 }
 
 impl PrefetchedResolution {
@@ -143,7 +143,7 @@ impl PrefetchedResolution {
         (self.obs.view, self.obs.snapshot, self.obs.before)
     }
 
-    pub(crate) fn resolve(
+    pub(in crate::runtime) fn resolve(
         self,
         store: &Store,
         entry: &Entry,

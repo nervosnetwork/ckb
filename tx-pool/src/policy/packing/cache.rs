@@ -193,7 +193,7 @@ impl<'captured> PackingSession<'_, 'captured> {
     }
 
     #[cfg(test)]
-    pub(crate) fn selection(&self) -> &Selection<'captured> {
+    pub(in crate::policy) fn selection(&self) -> &Selection<'captured> {
         &self.selection
     }
 
@@ -263,7 +263,7 @@ impl Cache {
     }
 
     #[cfg(test)]
-    pub(crate) fn selection<'a>(
+    pub(in crate::policy) fn selection<'a>(
         &mut self,
         owners: &'a [Arc<model::Entry>],
         snapshot: &Snapshot,
@@ -280,7 +280,7 @@ impl Cache {
     }
 
     #[cfg(test)]
-    pub(crate) fn cached_packed(
+    pub(in crate::policy) fn cached_packed(
         &self,
         view: u64,
         proposed_revision: u64,

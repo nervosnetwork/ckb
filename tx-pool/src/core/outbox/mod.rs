@@ -151,7 +151,7 @@ impl Batch {
         self.charge.bytes
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
+    pub(in crate::core) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
 
@@ -195,7 +195,7 @@ impl Batch {
 }
 
 pub(crate) struct OutboxState {
-    pub(crate) queue: VecDeque<Arc<Batch>>,
+    pub(in crate::core) queue: VecDeque<Arc<Batch>>,
     pub(crate) budget: NoticeBudget,
     pending: BTreeMap<Byte32, Weak<Batch>>,
     closed: bool,
@@ -402,7 +402,10 @@ impl Outbox {
         .ok_or_else(|| Error::Full("notice configuration arithmetic".into()))
     }
 
-    pub(crate) fn new(limits: &Limits, faulted: Arc<AtomicBool>) -> Result<Arc<Self>, Error> {
+    pub(in crate::core) fn new(
+        limits: &Limits,
+        faulted: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, Error> {
         let (budget, [remote_batch, trusted_batch, critical_batch]) =
             Self::compute_budgets(limits)?;
         let mut queue = VecDeque::new();
@@ -435,7 +438,7 @@ impl Outbox {
     /// single outbox lock. On any failure before append, `prepared` stays
     /// untouched in place so retry or off-lock drop never rebuilds or destroys
     /// effects inside `state.write()`.
-    pub(crate) fn commit_prepared(
+    pub(in crate::core) fn commit_prepared(
         self: &Arc<Self>,
         prepared: &mut Option<PreparedBatch>,
     ) -> Result<Option<Arc<Batch>>, Error> {

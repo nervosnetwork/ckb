@@ -8,7 +8,7 @@ mod recovery;
 
 pub(crate) use recovery::commit_clear;
 #[cfg(test)]
-pub(crate) use recovery::commit_recover_bounded;
+pub(in crate::policy) use recovery::commit_recover_bounded;
 
 use crate::{
     constants::{MAX_POOL_MUTATION_CANDIDATES, ResidencyLimits},
@@ -156,7 +156,7 @@ pub(crate) trait ReorgExecutor {
 /// Pure sequential executor for policy execution without OS threads.
 #[cfg(test)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct SequentialReorgExecutor;
+pub(in crate::policy) struct SequentialReorgExecutor;
 
 #[cfg(test)]
 impl ReorgExecutor for SequentialReorgExecutor {
@@ -907,7 +907,7 @@ pub(crate) fn commit_reconcile(
 }
 
 #[cfg(test)]
-pub(crate) fn commit_reconcile_with(
+pub(in crate::policy) fn commit_reconcile_with(
     store: &Store,
     command: &ChainReorgArgs,
     config: &TxPoolConfig,

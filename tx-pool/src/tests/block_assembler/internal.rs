@@ -9,7 +9,7 @@ use ckb_types::core::{EpochExt, UncleBlockView};
 
 impl CandidateUncles {
     /// Get uncles from snapshot and current states.
-    pub(crate) fn prepare_uncles(
+    pub(in crate::runtime) fn prepare_uncles(
         &self,
         snapshot: &Snapshot,
         current_epoch_ext: &EpochExt,

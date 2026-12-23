@@ -426,7 +426,7 @@ impl Drop for RelayReceiver {
     }
 }
 
-pub(crate) fn relay_result_bytes(result: &TxVerificationResult) -> Option<usize> {
+pub(in crate::core) fn relay_result_bytes(result: &TxVerificationResult) -> Option<usize> {
     match result {
         TxVerificationResult::UnknownParents { parents, .. } => {
             parent_frontier_bytes(parents.capacity())

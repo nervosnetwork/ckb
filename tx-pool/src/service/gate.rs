@@ -22,14 +22,14 @@ const STATE_CLOSED: u8 = 2;
 /// and replay callbacks use their own bounded read lane so saturated external
 /// pre-start readers can never starve a callback running on the publisher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionLane {
+pub(in crate::service) enum AdmissionLane {
     Ordinary,
     Read,
     CallbackRead,
 }
 
 impl AdmissionLane {
-    pub(crate) fn for_read() -> Self {
+    pub(in crate::service) fn for_read() -> Self {
         if crate::callback::in_callback() {
             Self::CallbackRead
         } else {
@@ -37,7 +37,7 @@ impl AdmissionLane {
         }
     }
 
-    pub(crate) fn for_ordinary() -> Self {
+    pub(in crate::service) fn for_ordinary() -> Self {
         if crate::callback::in_callback() {
             Self::CallbackRead
         } else {
@@ -47,7 +47,7 @@ impl AdmissionLane {
 
     /// Nested replay/publication callbacks may execute read-only work before
     /// external intake opens; external lanes always wait for `STATE_OPEN`.
-    pub(crate) fn allows_prestart(self) -> bool {
+    pub(in crate::service) fn allows_prestart(self) -> bool {
         matches!(self, Self::CallbackRead)
     }
 }
@@ -67,21 +67,21 @@ pub(crate) struct RequestGate {
 
 /// RAII slot proving a direct request holds bounded admission capacity and is
 /// tracked by the shutdown drain barrier.
-pub(crate) struct RequestPermit {
+pub(in crate::service) struct RequestPermit {
     gate: Arc<RequestGate>,
     lane: AdmissionLane,
 }
 
 impl RequestPermit {
-    pub(crate) fn lane(&self) -> AdmissionLane {
+    pub(in crate::service) fn lane(&self) -> AdmissionLane {
         self.lane
     }
 
-    pub(crate) async fn wait_ready(&self) -> Result<(), AnyError> {
+    pub(in crate::service) async fn wait_ready(&self) -> Result<(), AnyError> {
         self.gate.wait_ready(self.lane).await
     }
 
-    pub(crate) fn wait_ready_blocking(&self, handle: &Handle) -> Result<(), AnyError> {
+    pub(in crate::service) fn wait_ready_blocking(&self, handle: &Handle) -> Result<(), AnyError> {
         if let Some(ready) = self.gate.poll_ready(self.lane) {
             return ready;
         }
@@ -113,11 +113,11 @@ impl Drop for RequestPermit {
 }
 
 // Preserve the legacy `TrySendError` message wording expected by external callers and tests.
-pub(crate) fn closed_gate_error() -> AnyError {
+pub(in crate::service) fn closed_gate_error() -> AnyError {
     OtherError::new("TrySendError channel closed".to_owned()).into()
 }
 
-pub(crate) fn full_gate_error() -> AnyError {
+pub(in crate::service) fn full_gate_error() -> AnyError {
     OtherError::new("TrySendError no available capacity".to_owned()).into()
 }
 
@@ -151,7 +151,7 @@ impl RequestGate {
             .is_ok()
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    pub(in crate::service) fn is_open(&self) -> bool {
         self.state.load(Ordering::SeqCst) == STATE_OPEN
     }
 
@@ -178,7 +178,7 @@ impl RequestGate {
 
     /// Permanently close request intake, release pre-start waiters, and notify
     /// the drain barrier immediately if no requests are currently in flight.
-    pub(crate) fn close(&self) {
+    pub(in crate::service) fn close(&self) {
         self.state.store(STATE_CLOSED, Ordering::SeqCst);
         self.state_changed.notify_waiters();
         if self.inflight.load(Ordering::SeqCst) == 0 {
@@ -187,7 +187,7 @@ impl RequestGate {
     }
 
     /// Synchronously admit one direct request on its bounded lane.
-    pub(crate) fn try_admit(
+    pub(in crate::service) fn try_admit(
         self: &Arc<Self>,
         lane: AdmissionLane,
     ) -> Result<RequestPermit, AnyError> {
@@ -230,7 +230,7 @@ impl RequestGate {
 
     /// Wait until the service has finished startup replay (or immediately
     /// proceed when `lane.allows_prestart()` holds for nested replay callbacks).
-    pub(crate) async fn wait_ready(&self, lane: AdmissionLane) -> Result<(), AnyError> {
+    pub(in crate::service) async fn wait_ready(&self, lane: AdmissionLane) -> Result<(), AnyError> {
         loop {
             let notified = self.state_changed.notified();
             if let Some(ready) = self.poll_ready(lane) {
@@ -242,7 +242,7 @@ impl RequestGate {
 
     /// Wait until every admitted direct request has exited and dropped its
     /// `RequestPermit`. Must be called after `close()`.
-    pub(crate) async fn wait_drained(&self) {
+    pub(in crate::service) async fn wait_drained(&self) {
         loop {
             let notified = self.drained.notified();
             if self.inflight.load(Ordering::SeqCst) == 0 {

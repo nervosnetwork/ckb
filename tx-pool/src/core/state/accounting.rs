@@ -17,7 +17,7 @@ use std::collections::HashMap;
 /// - `Replaced`: `History` + `Pipeline`.
 /// - Preaccepted (`Resolve`/`Verify`/`Waiting`): `Pipeline` plus optional
 ///   `Remote` and `Peer(p)`.
-pub(crate) fn owner_accounts(entry: &Entry) -> [Option<(Account, Amount)>; 3] {
+pub(in crate::core) fn owner_accounts(entry: &Entry) -> [Option<(Account, Amount)>; 3] {
     let amount = entry.charge();
     match &entry.phase {
         Phase::Accepted(_) => [Some((Account::Accepted, amount)), None, None],
@@ -46,10 +46,10 @@ pub(crate) fn owner_accounts(entry: &Entry) -> [Option<(Account, Amount)>; 3] {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AccountUsage {
     pub(crate) accepted: Amount,
-    pub(crate) pipeline: Amount,
-    pub(crate) remote: Amount,
+    pub(in crate::core) pipeline: Amount,
+    pub(in crate::core) remote: Amount,
     pub(crate) history: Amount,
-    pub(crate) peers: HashMap<PeerIndex, Amount>,
+    pub(in crate::core) peers: HashMap<PeerIndex, Amount>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -119,7 +119,7 @@ pub(crate) struct UsageTransition {
 }
 
 impl AccountUsage {
-    pub(crate) fn get(&self, account: Account) -> Amount {
+    pub(in crate::core) fn get(&self, account: Account) -> Amount {
         match account {
             Account::Accepted => self.accepted,
             Account::Pipeline => self.pipeline,
@@ -132,7 +132,7 @@ impl AccountUsage {
     /// Try charging `entry` against all of its routed accounts under `limits`.
     /// Returns `false` without mutating `self` if any account would overflow or
     /// exceed its finite limit.
-    pub(crate) fn try_add_entry(&mut self, entry: &Entry, limits: &Limits) -> bool {
+    pub(in crate::core) fn try_add_entry(&mut self, entry: &Entry, limits: &Limits) -> bool {
         let mut staged = [None; 3];
         for (slot, (account, charge)) in staged
             .iter_mut()
@@ -273,7 +273,7 @@ impl AccountUsage {
     /// Install a preflight-verified [`UsageTransition`] in O(1) for fixed
     /// accounts and single-peer updates, returning `true` if net capacity was
     /// freed in any account.
-    pub(crate) fn apply_transition(&mut self, transition: UsageTransition) -> bool {
+    pub(in crate::core) fn apply_transition(&mut self, transition: UsageTransition) -> bool {
         let [accepted, pipeline, remote, history] = transition.next_fixed;
         self.accepted = accepted;
         self.pipeline = pipeline;

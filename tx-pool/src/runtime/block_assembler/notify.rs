@@ -16,12 +16,12 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 impl BlockAssembler {
-    pub(crate) fn notifications_enabled(&self) -> bool {
+    pub(in crate::runtime) fn notifications_enabled(&self) -> bool {
         self.config.update_interval_millis != 0
             && (self.poster.is_some() || !self.config.notify_scripts.is_empty())
     }
 
-    pub(crate) async fn notify(&self) {
+    pub(in crate::runtime) async fn notify(&self) {
         let current = self.current.read().clone();
         let Some(template_json) = current
             .as_ref()

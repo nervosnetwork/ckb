@@ -27,17 +27,17 @@ use tokio_util::sync::CancellationToken;
 /// with zero reference-count traffic.
 #[derive(Clone)]
 pub(crate) struct DirectContext {
-    pub(crate) pool: Weak<Pool>,
+    pub(in crate::service) pool: Weak<Pool>,
     pub(crate) gate: Arc<RequestGate>,
-    pub(crate) signal: CancellationToken,
+    pub(in crate::service) signal: CancellationToken,
 }
 
 impl DirectContext {
-    pub(crate) fn upgrade(&self) -> Result<Arc<Pool>, AnyError> {
+    pub(in crate::service) fn upgrade(&self) -> Result<Arc<Pool>, AnyError> {
         self.pool.upgrade().ok_or_else(|| Error::Closed.into())
     }
 
-    pub(crate) fn escalate_fault(&self, pool: &Pool) {
+    pub(in crate::service) fn escalate_fault(&self, pool: &Pool) {
         pool.fault();
         self.gate.close();
         self.signal.cancel();

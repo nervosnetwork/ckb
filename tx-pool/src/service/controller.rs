@@ -57,12 +57,12 @@ use tokio::sync::mpsc;
 #[derive(Clone)]
 pub struct TxPoolController {
     pub(crate) direct: DirectContext,
-    pub(crate) chain_control_sender: mpsc::Sender<ChainControl>,
+    pub(in crate::service) chain_control_sender: mpsc::Sender<ChainControl>,
     pub(crate) verification_command: VerificationControl,
-    pub(crate) handle: Handle,
-    pub(crate) administration_gate: AdministrationGate,
-    pub(crate) chain_reorg_payload_limit: ChainReorgPayloadLimit,
-    pub(crate) candidate_uncle_payload_limit: usize,
+    pub(in crate::service) handle: Handle,
+    pub(in crate::service) administration_gate: AdministrationGate,
+    pub(in crate::service) chain_reorg_payload_limit: ChainReorgPayloadLimit,
+    pub(in crate::service) candidate_uncle_payload_limit: usize,
 }
 
 impl TxPoolController {
@@ -331,7 +331,7 @@ impl TxPoolController {
         self.get_block_template_at(deadline)
     }
 
-    pub(crate) fn get_block_template_at(
+    pub(in crate::service) fn get_block_template_at(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {

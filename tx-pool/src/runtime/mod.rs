@@ -18,5 +18,5 @@ pub(crate) mod jobs;
 pub(crate) mod pool;
 pub(crate) mod publisher;
 pub(crate) mod relay;
-pub(crate) mod template;
+pub(in crate::runtime) mod template;
 pub(crate) mod verification;

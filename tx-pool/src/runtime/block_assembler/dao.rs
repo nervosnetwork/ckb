@@ -32,7 +32,7 @@ impl BlockAssembler {
     /// Materializes [`ResolvedTransaction`] transiently only for this check and
     /// DAO calculation, avoiding persistent resolved projections in the packing
     /// cache and allocating zero extra owner vectors even when candidates fail.
-    pub(crate) fn calc_dao(
+    pub(in crate::runtime) fn calc_dao(
         snapshot: &Snapshot,
         current_epoch: &EpochExt,
         cellbase: TransactionView,

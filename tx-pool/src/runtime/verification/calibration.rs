@@ -27,11 +27,11 @@ const SAMPLE_CYCLES: u64 = 5_000_000;
 const SIGNIFICANT_CALIBRATION_SHIFT_DIVISOR: u64 = 5;
 /// Periodic trusted recalibration cadence so nodes adapt if host CPU frequency
 /// shifts (e.g. cloud burst credits or heterogeneous P/E-core migration).
-pub(crate) const PROACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+pub(in crate::runtime) const PROACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 /// Rate-limited trusted recalibration cooldown after an actual network
 /// `ExcessiveVerifyTime` refusal so throttling heals promptly without DoS
 /// amplification (<0.05% CPU ceiling).
-pub(crate) const PRESSURE_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+pub(in crate::runtime) const PRESSURE_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Machine-local measurements, without transaction-pool policy or peer input.
 #[derive(Clone, Copy, Debug)]
@@ -298,14 +298,14 @@ impl CalibrationStore {
     }
 }
 
-pub(crate) struct RefreshGuard<'a> {
+pub(in crate::runtime) struct RefreshGuard<'a> {
     store: &'a CalibrationStore,
 }
 
 impl RefreshGuard<'_> {
     /// Execute a single trusted synthetic recalibration off the async runtime
     /// and publish the refreshed timing atomically.
-    pub(crate) fn run(self) {
+    pub(in crate::runtime) fn run(self) {
         let timing = CalibrationStore::measure_and_build();
         self.store.commit_refresh(timing, Instant::now());
     }
@@ -326,7 +326,7 @@ pub(crate) fn initialize() {
 
 /// Claim a single-flight trusted recalibration slot if the current calibration
 /// is at least `min_age` old. Returns `None` when fresh or already in flight.
-pub(crate) fn try_begin_refresh(min_age: Duration) -> Option<RefreshGuard<'static>> {
+pub(in crate::runtime) fn try_begin_refresh(min_age: Duration) -> Option<RefreshGuard<'static>> {
     #[cfg(test)]
     if USE_NETWORK_CAP.get().is_some() {
         return None;
@@ -340,13 +340,17 @@ static USE_NETWORK_CAP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// Lifecycle tests use a fixed, bounded CPU budget instead of a hardware timing
 /// assertion. Nextest isolates this choice from calibration and budget tests.
 #[cfg(test)]
-pub(crate) fn use_network_cap_for_test() {
+pub(in crate::runtime) fn use_network_cap_for_test() {
     USE_NETWORK_CAP
         .set(())
         .expect("configure once before service startup");
 }
 
-pub(crate) fn for_workload(cycles: u64, script_groups: usize, cap: Duration) -> Duration {
+pub(in crate::runtime) fn for_workload(
+    cycles: u64,
+    script_groups: usize,
+    cap: Duration,
+) -> Duration {
     #[cfg(test)]
     if USE_NETWORK_CAP.get().is_some() {
         return cap;

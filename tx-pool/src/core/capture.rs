@@ -33,7 +33,7 @@ pub(crate) struct Captured {
 /// O(1) validation without scanning `selected_owners`.
 pub(crate) struct TemplateSource {
     pub(crate) view: u64,
-    pub(crate) removal_revision: u64,
+    pub(in crate::core) removal_revision: u64,
     pub(crate) selected_owners: Vec<([u8; 32], Weak<Entry>)>,
 }
 

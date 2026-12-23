@@ -20,7 +20,7 @@ pub(crate) struct WorkClaim {
 impl WorkClaim {
     /// `Store` constructs this only from an item removed by its queue. The
     /// active reservation and non-`Clone` claim carry that selection to completion.
-    pub(crate) fn new(
+    pub(in crate::core) fn new(
         store: Arc<Store>,
         entry: Arc<Entry>,
         view: u64,

@@ -153,7 +153,7 @@ impl VerificationControl {
         Ok(())
     }
 
-    pub(crate) fn stop(&self) {
+    pub(in crate::runtime) fn stop(&self) {
         let mut flags = self.0.flags.lock();
         flags.stopped = true;
         self.0.background.send_replace(ChunkCommand::Stop);
@@ -180,7 +180,7 @@ pub(crate) struct ComputePermit {
 }
 
 impl ComputePermit {
-    pub(crate) fn new(permit: OwnedSemaphorePermit, signal: CapacitySignal) -> Self {
+    pub(in crate::runtime) fn new(permit: OwnedSemaphorePermit, signal: CapacitySignal) -> Self {
         Self {
             permit: Some(permit),
             signal,
@@ -200,14 +200,14 @@ impl Drop for ComputePermit {
 /// Borrows a background worker's optional [`ComputePermit`] across `VmRunner`
 /// slices so `ChunkCommand::Suspend` releases `self.cpu` back to local RPCs
 /// and re-acquires it before resuming VM execution.
-pub(crate) struct PermitLease<'a> {
+pub(in crate::runtime) struct PermitLease<'a> {
     permit: &'a mut Option<ComputePermit>,
     semaphore: &'a Arc<Semaphore>,
     signal: CapacitySignal,
 }
 
 impl<'a> PermitLease<'a> {
-    pub(crate) fn new(
+    pub(in crate::runtime) fn new(
         permit: &'a mut Option<ComputePermit>,
         semaphore: &'a Arc<Semaphore>,
         signal: CapacitySignal,
@@ -219,15 +219,15 @@ impl<'a> PermitLease<'a> {
         }
     }
 
-    pub(crate) fn is_held(&self) -> bool {
+    pub(in crate::runtime) fn is_held(&self) -> bool {
         self.permit.is_some()
     }
 
-    pub(crate) fn release(&mut self) {
+    pub(in crate::runtime) fn release(&mut self) {
         drop(self.permit.take());
     }
 
-    pub(crate) async fn acquire(&mut self) -> Result<(), ()> {
+    pub(in crate::runtime) async fn acquire(&mut self) -> Result<(), ()> {
         if self.permit.is_some() {
             return Ok(());
         }
@@ -249,7 +249,7 @@ thread_local! {
 
 /// Return the reusable VM [`Pause`] token belonging to the current `ComputePool`
 /// OS worker thread, if executing on one.
-pub(crate) fn current_worker_pause() -> Option<Pause> {
+pub(in crate::runtime) fn current_worker_pause() -> Option<Pause> {
     WORKER_PAUSE.with(|slot| slot.borrow().clone())
 }
 
@@ -262,13 +262,13 @@ type ComputeTask = Box<dyn FnOnce() + Send + 'static>;
 
 /// Pending synchronous work dispatched onto [`ComputePool`] for a caller that
 /// already holds a [`ComputePermit`]. Resumes worker panics on poll completion.
-pub(crate) struct PermittedTask<T> {
+pub(in crate::runtime) struct PermittedTask<T> {
     rx: tokio::sync::oneshot::Receiver<std::thread::Result<T>>,
 }
 
 #[cfg(test)]
 impl<T> PermittedTask<T> {
-    pub(crate) fn from_receiver(
+    pub(in crate::runtime) fn from_receiver(
         rx: tokio::sync::oneshot::Receiver<std::thread::Result<T>>,
     ) -> Self {
         Self { rx }
@@ -399,18 +399,19 @@ impl Shared {
 /// capacity-waiting `ComputePool` workers resume immediately after capacity is
 /// released, without snowballing into async fallback tasks.
 #[derive(Clone)]
-pub(crate) struct CapacitySignal {
+pub(in crate::runtime) struct CapacitySignal {
     shared: Arc<Shared>,
 }
 
 impl CapacitySignal {
-    pub(crate) fn notify(&self) {
+    pub(in crate::runtime) fn notify(&self) {
         self.shared.notify_capacity();
     }
 }
 
 #[cfg(test)]
-pub(crate) type SpawnHook = Arc<dyn Fn(usize) -> Option<std::io::Result<()>> + Send + Sync>;
+pub(in crate::runtime) type SpawnHook =
+    Arc<dyn Fn(usize) -> Option<std::io::Result<()>> + Send + Sync>;
 
 /// Bounded lazy-spawning OS worker pool owned by one `Pool` generation.
 ///
@@ -422,7 +423,7 @@ pub(crate) type SpawnHook = Arc<dyn Fn(usize) -> Option<std::io::Result<()>> + S
 /// The first worker is established and committed in the same `queue` transition
 /// that accepts the caller's task, so a cold-start thread creation failure can
 /// only return that caller's own task and never strands acknowledged work.
-pub(crate) struct ComputePool {
+pub(in crate::runtime) struct ComputePool {
     shared: Arc<Shared>,
     first_worker: Mutex<()>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -431,7 +432,7 @@ pub(crate) struct ComputePool {
 }
 
 impl ComputePool {
-    pub(crate) fn new(max_threads: usize) -> Self {
+    pub(in crate::runtime) fn new(max_threads: usize) -> Self {
         let max_threads = max_threads.max(1);
         let worker_pauses: Arc<[Pause]> = (0..max_threads).map(|_| Pause::new()).collect();
         Self {
@@ -462,17 +463,17 @@ impl ComputePool {
         }
     }
 
-    pub(crate) fn worker_pauses(&self) -> Arc<[Pause]> {
+    pub(in crate::runtime) fn worker_pauses(&self) -> Arc<[Pause]> {
         Arc::clone(&self.shared.worker_pauses)
     }
 
-    pub(crate) fn signal(&self) -> CapacitySignal {
+    pub(in crate::runtime) fn signal(&self) -> CapacitySignal {
         CapacitySignal {
             shared: Arc::clone(&self.shared),
         }
     }
 
-    pub(crate) fn notify_capacity(&self) {
+    pub(in crate::runtime) fn notify_capacity(&self) {
         self.shared.notify_capacity();
     }
 
@@ -595,14 +596,17 @@ impl ComputePool {
         self.push_task(task)
     }
 
-    pub(crate) fn push_local(&self, task: LocalTask) -> Result<(), (ComputeError, LocalTask)> {
+    pub(in crate::runtime) fn push_local(
+        &self,
+        task: LocalTask,
+    ) -> Result<(), (ComputeError, LocalTask)> {
         self.push_task(task)
     }
 
     /// Enqueue a synchronous closure on a dedicated worker for a caller that
     /// already holds a [`ComputePermit`], returning a [`PermittedTask`] handle
     /// that can be polled alongside cancellation/timeout futures.
-    pub(crate) fn spawn_permitted<T: Send + 'static>(
+    pub(in crate::runtime) fn spawn_permitted<T: Send + 'static>(
         &self,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> Result<PermittedTask<T>, ComputeError> {
@@ -619,7 +623,7 @@ impl ComputePool {
 
     /// Execute a synchronous closure on a dedicated worker for a caller that
     /// already holds a [`ComputePermit`], propagating panics to the caller.
-    pub(crate) async fn run_permitted<T: Send + 'static>(
+    pub(in crate::runtime) async fn run_permitted<T: Send + 'static>(
         &self,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, ComputeError> {

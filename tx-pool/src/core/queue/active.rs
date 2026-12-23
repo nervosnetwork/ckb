@@ -21,10 +21,10 @@ use tokio::sync::Notify;
 // Every active permit reserves the same immutable per_job envelope. Counts
 // therefore bound items, bytes and edges together; owner quotas live in AuthorityState.
 #[derive(Default)]
-pub(crate) struct Active {
-    pub(crate) total: usize,
-    pub(crate) remote: usize,
-    pub(crate) peers: BTreeMap<PeerIndex, usize>,
+pub(in crate::core) struct Active {
+    pub(in crate::core) total: usize,
+    pub(in crate::core) remote: usize,
+    pub(in crate::core) peers: BTreeMap<PeerIndex, usize>,
 }
 
 impl Active {
@@ -96,14 +96,14 @@ impl Drop for ActivePermit {
 
 pub(crate) struct ActiveBudget {
     pub(crate) limits: Limits,
-    pub(crate) active: Mutex<Active>,
+    pub(in crate::core) active: Mutex<Active>,
     faulted: Arc<AtomicBool>,
     pub(crate) active_changed: Notify,
     capacity_wake: OnceLock<CapacityWake>,
 }
 
 impl ActiveBudget {
-    pub(crate) fn new(limits: Limits, faulted: Arc<AtomicBool>) -> Arc<Self> {
+    pub(in crate::core) fn new(limits: Limits, faulted: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             limits,
             active: Mutex::new(Active::default()),

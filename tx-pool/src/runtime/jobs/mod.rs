@@ -20,7 +20,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{RwLock, watch};
 
 mod resolution;
-pub(crate) use resolution::{PrefetchedResolution, resolve};
+pub(in crate::runtime) use resolution::PrefetchedResolution;
+pub(crate) use resolution::resolve;
 
 /// Synchronous local verification executed inside the caller's existing
 /// compute or offloaded blocking frame, avoiding a second runtime offload and

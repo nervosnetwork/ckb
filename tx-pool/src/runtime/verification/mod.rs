@@ -6,7 +6,7 @@ mod execution;
 
 #[cfg(test)]
 #[path = "../../tests/verification/mod.rs"]
-pub(crate) mod tests;
+pub(in crate::runtime) mod tests;
 
 use crate::{
     error::Reject,
@@ -41,7 +41,7 @@ use tokio::sync::{RwLock, watch};
 /// Deduplicates canonical Molecule script byte slices directly (bijective with
 /// `calc_script_hash()`, avoiding per-script Blake2b hashing) while retaining
 /// standard SipHash `HashSet` resistance against attacker-controlled script args.
-pub(crate) fn script_group_count(rtx: &ResolvedTransaction) -> usize {
+pub(in crate::runtime) fn script_group_count(rtx: &ResolvedTransaction) -> usize {
     let type_id_hash = TYPE_ID_CODE_HASH.as_bytes();
     let type_hash_type: u8 = ScriptHashType::Type.into();
     let is_type_id = |script: ScriptReader<'_>| {
@@ -71,7 +71,7 @@ pub(crate) fn script_group_count(rtx: &ResolvedTransaction) -> usize {
     locks.len().saturating_add(types.len()).max(1)
 }
 
-pub(crate) fn check_tx_fee_with_min_fee_rate(
+pub(in crate::runtime) fn check_tx_fee_with_min_fee_rate(
     snapshot: &Snapshot,
     rtx: &ResolvedTransaction,
     tx_size: usize,
@@ -171,7 +171,7 @@ where
 /// verification is running. Returns `None` if the cache lock is contended or
 /// `VerificationControl` interrupts execution via the worker's reusable
 /// [`Pause`] token, allowing the caller to fall back cleanly to async `VmRunner`.
-pub(crate) fn try_verify_rtx_sync(
+pub(in crate::runtime) fn try_verify_rtx_sync(
     snapshot: &Arc<Snapshot>,
     rtx: &Arc<ResolvedTransaction>,
     tx_env: Arc<TxVerifyEnv>,
@@ -228,17 +228,17 @@ fn map_compute_dispatch_error(error: ComputeError) -> Reject {
 }
 
 /// Borrowed verification runtime resources shared across contextual checks and VM execution.
-pub(crate) struct VerifyRuntime<'a> {
-    pub(crate) cache: &'a RwLock<TxVerificationCache>,
-    pub(crate) command_rx: &'a mut watch::Receiver<ChunkCommand>,
-    pub(crate) compute: &'a ComputePool,
-    pub(crate) permit: Option<PermitLease<'a>>,
+pub(in crate::runtime) struct VerifyRuntime<'a> {
+    pub(in crate::runtime) cache: &'a RwLock<TxVerificationCache>,
+    pub(in crate::runtime) command_rx: &'a mut watch::Receiver<ChunkCommand>,
+    pub(in crate::runtime) compute: &'a ComputePool,
+    pub(in crate::runtime) permit: Option<PermitLease<'a>>,
     #[cfg(any(test, feature = "internal"))]
-    pub(crate) before_prepare: Option<Box<dyn FnOnce() + Send>>,
+    pub(in crate::runtime) before_prepare: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<'a> VerifyRuntime<'a> {
-    pub(crate) fn new(
+    pub(in crate::runtime) fn new(
         cache: &'a RwLock<TxVerificationCache>,
         command_rx: &'a mut watch::Receiver<ChunkCommand>,
         compute: &'a ComputePool,
@@ -253,7 +253,7 @@ impl<'a> VerifyRuntime<'a> {
         }
     }
 
-    pub(crate) fn with_permit(mut self, permit: PermitLease<'a>) -> Self {
+    pub(in crate::runtime) fn with_permit(mut self, permit: PermitLease<'a>) -> Self {
         self.permit = Some(permit);
         self
     }
@@ -265,7 +265,7 @@ impl<'a> VerifyRuntime<'a> {
 /// (DAO check, time-relative/header checks, cell-dep data-hash loading, and
 /// script grouping) and budgeted VM slices run on the pool's dedicated
 /// `ComputePool` workers rather than blocking Tokio runtime worker threads.
-pub(crate) async fn verify_rtx_with_compute(
+pub(in crate::runtime) async fn verify_rtx_with_compute(
     snapshot: Arc<Snapshot>,
     rtx: Arc<ResolvedTransaction>,
     tx_env: Arc<TxVerifyEnv>,
@@ -287,7 +287,7 @@ pub(crate) async fn verify_rtx_with_compute(
     .await
 }
 
-pub(crate) async fn verify_rtx_with_loader<DL>(
+pub(in crate::runtime) async fn verify_rtx_with_loader<DL>(
     consensus: Arc<Consensus>,
     data_loader: DL,
     rtx: Arc<ResolvedTransaction>,

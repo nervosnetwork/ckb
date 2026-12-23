@@ -8,7 +8,7 @@
 mod claim;
 mod commit;
 
-pub(crate) use super::entry::materialize_pool_cell;
+pub(in crate::core) use super::entry::materialize_pool_cell;
 pub(crate) use claim::WorkClaim;
 #[cfg(test)]
 pub(crate) use commit::OffLockDropGuard;
@@ -184,7 +184,7 @@ const BUDGET_COOLDOWN_TTL: Duration = Duration::from_secs(30);
 type CooldownKey = ([u8; 32], [u8; 32]);
 
 #[cfg(test)]
-pub(crate) type RankRebuildObserverHook = Arc<dyn Fn(usize) + Send + Sync>;
+pub(in crate::core) type RankRebuildObserverHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 /// Acyclic lock hierarchy:
 ///   1. `state: RwLock<AuthorityState>`
@@ -353,7 +353,7 @@ impl Store {
 
     /// Publish the terminal fault flag synchronously (safe to call while
     /// holding `state.write()` before releasing the lock).
-    pub(crate) fn mark_faulted(&self) {
+    pub(in crate::core) fn mark_faulted(&self) {
         if !self.faulted.swap(true, Ordering::SeqCst) {
             crate::metrics::record_failure(crate::metrics::FailureBoundary::TypedFault);
         }

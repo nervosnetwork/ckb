@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 
-pub(crate) const MAX_CANDIDATE_UNCLES: usize = 128;
-pub(crate) const MAX_PER_HEIGHT: usize = 10;
+pub(in crate::runtime) const MAX_CANDIDATE_UNCLES: usize = 128;
+pub(in crate::runtime) const MAX_PER_HEIGHT: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CandidateUncleMutationError {
@@ -53,7 +53,7 @@ impl BoundedCandidateUncle {
         &self.0
     }
 
-    pub(crate) fn into_uncle(self) -> UncleBlockView {
+    pub(in crate::runtime) fn into_uncle(self) -> UncleBlockView {
         self.0
     }
 }
@@ -68,14 +68,14 @@ pub struct CandidateUncles {
 
 /// Sealed cleanup plan pairing stale candidates with the `source_version`
 /// that must still match at publication.
-pub(crate) struct CandidateUnclePrune {
+pub(in crate::runtime) struct CandidateUnclePrune {
     stale: Vec<UncleBlockView>,
     source: u64,
 }
 
 /// Fallibly captured, read-only candidate population paired with its exact
 /// monotonic source version.
-pub(crate) struct CandidateUncleSnapshot {
+pub(in crate::runtime) struct CandidateUncleSnapshot {
     candidates: Vec<UncleBlockView>,
     source: u64,
 }
@@ -96,7 +96,7 @@ impl CandidateUncles {
         self.try_insert(uncle).is_ok_and(|inserted| inserted)
     }
 
-    pub(crate) fn try_insert(
+    pub(in crate::runtime) fn try_insert(
         &mut self,
         uncle: UncleBlockView,
     ) -> Result<bool, CandidateUncleMutationError> {
@@ -108,7 +108,7 @@ impl CandidateUncles {
         Ok(true)
     }
 
-    pub(crate) fn try_insert_bounded(
+    pub(in crate::runtime) fn try_insert_bounded(
         &mut self,
         uncle: BoundedCandidateUncle,
     ) -> Result<bool, CandidateUncleMutationError> {
@@ -189,7 +189,7 @@ impl CandidateUncles {
         self.map.values().flat_map(HashSet::iter)
     }
 
-    pub(crate) fn try_snapshot(
+    pub(in crate::runtime) fn try_snapshot(
         &self,
     ) -> Result<CandidateUncleSnapshot, CandidateUncleMutationError> {
         let mut candidates = Vec::new();
@@ -209,7 +209,7 @@ impl CandidateUncles {
             .is_ok_and(|removed| removed)
     }
 
-    pub(crate) fn try_remove_by_number(
+    pub(in crate::runtime) fn try_remove_by_number(
         &mut self,
         uncle: &UncleBlockView,
     ) -> Result<bool, CandidateUncleMutationError> {
@@ -245,7 +245,7 @@ impl CandidateUncles {
     /// separately validates the chain cut and publishes under the same guards.
     /// Return payloads on success or source mismatch for destruction after
     /// guards open. Version-neutral removal keeps equivalent plans valid.
-    pub(crate) fn try_prune(
+    pub(in crate::runtime) fn try_prune(
         &mut self,
         plan: CandidateUnclePrune,
     ) -> Result<Vec<UncleBlockView>, CandidateUnclePrune> {
@@ -260,7 +260,7 @@ impl CandidateUncles {
 }
 
 impl CandidateUncleSnapshot {
-    pub(crate) fn prepare_uncles(
+    pub(in crate::runtime) fn prepare_uncles(
         self,
         snapshot: &Snapshot,
         current_epoch_ext: &EpochExt,
