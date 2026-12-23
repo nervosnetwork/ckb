@@ -1,14 +1,12 @@
 //! On-disk pool snapshot capture, persistence write serialization, and startup replay.
 
-use super::{
-    super::{
-        model::{Entry, Phase, Source},
-        packing,
-        store::Captured,
-    },
-    Error, Pool,
-};
+use super::{Error, Pool};
 use crate::{
+    core::{
+        capture::Captured,
+        entry::{Entry, Phase, Source},
+        graph::replay_transactions,
+    },
     persisted::{PersistenceSnapshot, PreparedReplay, write_snapshot},
     service::BoundedTransaction,
     util::block_offload,
@@ -78,7 +76,7 @@ pub(super) fn persistence_snapshot(captured: Captured) -> Result<PersistenceSnap
         dependencies,
         ..
     } = captured;
-    let accepted = packing::replay_transactions(&owners, dependencies)?;
+    let accepted = replay_transactions(&owners, dependencies)?;
     let recovery = recovery_transactions(owners, &snapshot);
     Ok(PersistenceSnapshot::new(accepted, recovery))
 }

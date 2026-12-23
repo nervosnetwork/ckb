@@ -1,6 +1,6 @@
 //! Retained-payload materialization and conservative resident-byte charges.
 
-use super::model::{Entry, Error, OutPointKey, hash_key};
+use super::{Entry, Error, OutPointKey, VerifiedScripts, hash_key};
 use crate::{component::entry::TxEntry, util::compact_packed};
 use ckb_types::{
     bytes::Bytes,
@@ -21,10 +21,10 @@ const POOL_CELL_META_OVERHEAD_BYTES: usize = 256;
 /// Only the outpoint, optional on-chain block hash (for reorg invalidation and
 /// pool-producer detection), and dep-group flag are needed after VM verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CompactDep {
-    pub(super) out_point: OutPointKey,
-    pub(super) block_hash: Option<[u8; 32]>,
-    pub(super) is_dep_group: bool,
+pub(crate) struct CompactDep {
+    pub(crate) out_point: OutPointKey,
+    pub(crate) block_hash: Option<[u8; 32]>,
+    pub(crate) is_dep_group: bool,
 }
 
 impl CompactDep {
@@ -46,13 +46,13 @@ impl CompactDep {
 /// duplicating `Entry.transaction`. Full [`ResolvedTransaction`] values are
 /// reconstructed on demand only for transactions packed into a block template.
 #[derive(Clone, Debug)]
-pub(super) struct AcceptedResolution {
-    pub(super) inputs: Box<[CellMeta]>,
-    pub(super) deps: Box<[CompactDep]>,
+pub(crate) struct AcceptedResolution {
+    pub(crate) inputs: Box<[CellMeta]>,
+    pub(crate) deps: Box<[CompactDep]>,
 }
 
 impl AcceptedResolution {
-    pub(super) fn from_resolved(resolved: &ResolvedTransaction) -> Arc<Self> {
+    pub(crate) fn from_resolved(resolved: &ResolvedTransaction) -> Arc<Self> {
         let inputs = resolved.resolved_inputs.clone().into_boxed_slice();
         let mut deps = Vec::with_capacity(
             resolved
@@ -72,14 +72,14 @@ impl AcceptedResolution {
         })
     }
 
-    pub(super) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
+    pub(crate) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
         self.deps.iter().map(|dep| dep.out_point)
     }
 
     /// Reconstruct a [`ResolvedTransaction`] for block-template `check` and
     /// `DaoCalculator` evaluation. Neither reads dependency metadata beyond
     /// each dependency cell's `out_point`.
-    pub(super) fn to_resolved_transaction(
+    pub(crate) fn to_resolved_transaction(
         &self,
         transaction: &TransactionView,
     ) -> ResolvedTransaction {
@@ -106,7 +106,7 @@ impl AcceptedResolution {
 }
 
 /// Copy one accepted pool cell output/data within `byte_limit` outside any lock.
-pub(super) fn materialize_pool_cell(
+pub(crate) fn materialize_pool_cell(
     owner: &Entry,
     point: &OutPoint,
     index: u32,
@@ -191,7 +191,7 @@ pub(crate) fn resolved_transaction_charge_bytes(
 // measurements. Keeping them explicit makes admission independent of the
 // current collection representation and charges compact dep-group references
 // for their expanded retained footprint.
-pub(super) const ACCEPTED_ENTRY_INDEX_BASE_CHARGE: usize = 1_024;
+pub(crate) const ACCEPTED_ENTRY_INDEX_BASE_CHARGE: usize = 1_024;
 const ACCEPTED_INPUT_INDEX_CHARGE: usize = 256;
 const ACCEPTED_DEP_INDEX_CHARGE: usize = 384;
 const ACCEPTED_HEADER_INDEX_CHARGE: usize = 128;
@@ -231,7 +231,7 @@ pub(super) fn accepted_transaction_charge_bytes(
 
     bytes
         .saturating_add(ACCEPTED_ENTRY_INDEX_BASE_CHARGE)
-        .saturating_add(std::mem::size_of::<super::model::VerifiedScripts>())
+        .saturating_add(std::mem::size_of::<VerifiedScripts>())
         .saturating_add(input_count.saturating_mul(ACCEPTED_INPUT_INDEX_CHARGE))
         .saturating_add(dep_count.saturating_mul(ACCEPTED_DEP_INDEX_CHARGE))
         .saturating_add(header_count.saturating_mul(ACCEPTED_HEADER_INDEX_CHARGE))

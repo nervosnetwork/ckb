@@ -1,10 +1,10 @@
 //! Proposal-window phase deltas and post-edit callback emission for chain reconciliation.
 
 use crate::{
-    authority::{
-        membership,
-        model::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals, Status},
-        notice::Effect,
+    core::{
+        entry::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals, Status},
+        graph::{aggregates, entry_snapshot},
+        outbox::Effect,
         state::{AuthorityState, LifecycleProposals, OwnerEdit, sum_ancestors_with_scratch},
     },
     error::Reject,
@@ -130,7 +130,7 @@ impl<'a> SurvivingGraph<'a> {
             }
             component.push(entry);
         }
-        membership::aggregates(component.into_iter(), max_ancestors)
+        aggregates(component.into_iter(), max_ancestors)
     }
 }
 
@@ -241,7 +241,7 @@ pub(super) fn prepare_proposal_updates(
                 single_totals(value)
             };
             effects.push(Effect::projected(
-                membership::entry_snapshot(entry, totals)?,
+                entry_snapshot(entry, totals)?,
                 after_status,
             ));
         }
@@ -261,7 +261,7 @@ pub(super) fn prepare_proposal_updates(
             .copied()
             .unwrap_or_else(|| single_totals(value));
         effects.push(Effect::projected(
-            membership::entry_snapshot(entry, totals)?,
+            entry_snapshot(entry, totals)?,
             after_status,
         ));
     }

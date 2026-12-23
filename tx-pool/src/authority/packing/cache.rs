@@ -9,9 +9,9 @@ use super::{
     TemplatePackingLimits,
 };
 use crate::{
-    authority::{
-        model::{self, Error, Status},
-        store::{Captured, DependencyFacts},
+    core::{
+        capture::{Captured, DependencyFacts},
+        entry::{self as model, Error, Status},
     },
     util::FastHashMap,
 };

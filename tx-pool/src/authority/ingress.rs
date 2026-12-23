@@ -1,17 +1,21 @@
 //! Direct ingress, resolution settlement, capacity refusal and peer revocation
 //! committed atomically against `AuthorityState`.
 
-use super::{
-    jobs::{Job, Resolution},
-    model::{
-        Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Resolved, Source, hash_key,
-        proposal_key,
+use crate::{
+    core::{
+        entry::{
+            Entry, Error, FullReason, Phase, Premises, RemoteOrigin, Resolution, Resolved, Source,
+            hash_key, proposal_key,
+        },
+        outbox::{Batch, Class, Effect, PreparedBatch, RelayRejectPolicy},
+        queue::peer_pacing_for_timeout,
+        state::{AuthorityState, OwnerEdit},
+        store::{Commit, CommitNotice, Store, WorkClaim},
     },
-    notice::{Batch, Effect, PreparedBatch, RelayRejectPolicy},
-    state::{AuthorityState, OwnerEdit},
-    store::{Commit, CommitNotice, Store},
+    error::Reject,
+    util::FastHashSet,
+    verification::non_contextual_verify,
 };
-use crate::{error::Reject, util::FastHashSet, verification::non_contextual_verify};
 use ckb_chain_spec::consensus::{Consensus, MAX_BLOCK_INTERVAL};
 use ckb_network::PeerIndex;
 use ckb_types::{
@@ -41,7 +45,7 @@ pub(super) fn remote_source_at(peer: PeerIndex, cycles: Cycle, deadline: Instant
     }
 }
 
-pub(super) fn remote_source(peer: PeerIndex, cycles: Cycle) -> Result<Source, Error> {
+pub(crate) fn remote_source(peer: PeerIndex, cycles: Cycle) -> Result<Source, Error> {
     Ok(remote_source_at(peer, cycles, remote_deadline()?))
 }
 
@@ -205,7 +209,7 @@ fn candidate_relay_policy(state: &AuthorityState, hash: &[u8; 32]) -> RelayRejec
 
 /// Validate a received transaction off-lock, then retain, acknowledge or
 /// promote its live owner atomically under one short write guard.
-pub(super) fn commit_ingress(
+pub(crate) fn commit_ingress(
     store: &Store,
     transaction: Arc<TransactionView>,
     source: Source,
@@ -214,7 +218,7 @@ pub(super) fn commit_ingress(
     let validity = validate_ingress_tx(snapshot.consensus(), &transaction, source);
     let hash = transaction.hash();
     let hash_bytes = hash_key(&hash);
-    let effect_class = source.notice_class();
+    let effect_class = Class::from_source(source);
 
     let (_, batch) = store.commit_with(|tx| {
         if let Source::Remote { origin, .. } = source {
@@ -292,7 +296,7 @@ pub(super) fn commit_ingress(
 /// authoritative `(store, entry, view)` context at commit time. Waiting notices
 /// stay inside `PreparedBatch` until outbox quota reservation succeeds so retries
 /// neither rebuild nor drop `HashSet<Byte32>` inside `state.write()`.
-pub(super) enum ResolutionChange {
+pub(crate) enum ResolutionChange {
     Verify {
         after: Arc<Entry>,
         resolved: Arc<Resolved>,
@@ -309,7 +313,7 @@ pub(super) enum ResolutionChange {
 }
 
 impl ResolutionChange {
-    pub(super) fn prepare(before: &Arc<Entry>, result: Resolution) -> Result<Self, Error> {
+    pub(crate) fn prepare(before: &Arc<Entry>, result: Resolution) -> Result<Self, Error> {
         match result {
             Resolution::Rejected(reject, premises) => Ok(Self::Reject { reject, premises }),
             Resolution::Ready(resolved) => {
@@ -319,7 +323,7 @@ impl ResolutionChange {
             Resolution::Waiting(keys, premises) => {
                 let after = before.try_with_phase(Phase::Waiting(keys))?;
                 let effects = Effect::waiting(&after).into_iter().collect();
-                let notice = PreparedBatch::new(effects, before.source.notice_class())?;
+                let notice = PreparedBatch::new(effects, Class::from_source(before.source))?;
                 Ok(Self::Wait {
                     after,
                     premises,
@@ -329,12 +333,12 @@ impl ResolutionChange {
         }
     }
 
-    pub(super) fn commit(&mut self, job: &Job) -> Result<Option<Arc<Batch>>, Error> {
+    pub(super) fn commit(&mut self, job: &WorkClaim) -> Result<Option<Arc<Batch>>, Error> {
         self.commit_at(&job.store, &job.entry, job.view)
     }
 
     #[cfg(test)]
-    pub(super) fn commit_for_test(
+    pub(crate) fn commit_for_test(
         &mut self,
         store: &Store,
         entry: &Arc<Entry>,
@@ -394,15 +398,12 @@ pub(super) fn commit_capacity_refusal(
     let hash_bytes = hash_key(hash);
     let (_, batch) = store.commit_with(|tx| {
         let relay_policy = candidate_relay_policy(tx.state(), &hash_bytes);
-        let effect = Effect::capacity_refused(
-            hash,
-            reason,
-            source,
-            &tx.state().usage,
-            tx.limits(),
-            relay_policy,
-        );
-        tx.commit_effects(vec![effect], source.notice_class())
+        let accounts = tx
+            .state()
+            .usage
+            .rejection_snapshot(tx.limits(), source.residency_peer());
+        let effect = Effect::capacity_refused(hash, reason, source, accounts, relay_policy);
+        tx.commit_effects(vec![effect], Class::from_source(source))
     })?;
     Ok(batch)
 }
@@ -428,7 +429,7 @@ pub(super) fn commit_rejection(
     })
     .flatten();
     let pacing = matches!(target, RejectTarget::Current(_))
-        .then(|| super::queue::peer_pacing_for_timeout(target.source(), &reject))
+        .then(|| peer_pacing_for_timeout(target.source(), &reject))
         .flatten();
     let (_, batch) = store.commit_with(|tx| {
         tx.state().validate_premises(view, premises)?;
@@ -458,7 +459,7 @@ fn ban_malformed_peer_locked(
     peer: PeerIndex,
     hash: &Byte32,
     reject: Reject,
-    effect_class: super::notice::Class,
+    effect_class: Class,
 ) -> Result<(), Error> {
     let peer_hashes: Vec<[u8; 32]> = tx
         .state()
@@ -530,7 +531,7 @@ pub(super) fn commit_rejection_locked(
 ) -> Result<(), Error> {
     let source = target.source();
     let hash = target.hash();
-    let effect_class = source.notice_class();
+    let effect_class = Class::from_source(source);
     if reject.is_malformed_tx()
         && let Source::Remote {
             origin,
@@ -546,8 +547,11 @@ pub(super) fn commit_rejection_locked(
         reject,
         source,
         target.owner().map(Arc::as_ref),
-        &tx.state().usage,
-        tx.limits(),
+        || {
+            tx.state()
+                .usage
+                .rejection_snapshot(tx.limits(), source.residency_peer())
+        },
         relay_policy,
     )?;
     match target {

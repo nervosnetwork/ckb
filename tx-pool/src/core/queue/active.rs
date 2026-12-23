@@ -1,9 +1,11 @@
 //! Active off-lock job slot reservations (`ActiveBudget` and `ActivePermit`).
 
-use super::Limits;
 use crate::{
-    authority::model::{Error, FullReason, Source},
-    compute::CapacitySignal,
+    core::{
+        entry::{Error, FullReason, Source},
+        limits::Limits,
+    },
+    util::CapacityWake,
 };
 use ckb_network::PeerIndex;
 use ckb_util::parking_lot::Mutex;
@@ -19,10 +21,10 @@ use tokio::sync::Notify;
 // Every active permit reserves the same immutable per_job envelope. Counts
 // therefore bound items, bytes and edges together; owner quotas live in AuthorityState.
 #[derive(Default)]
-pub(super) struct Active {
-    pub(super) total: usize,
-    pub(super) remote: usize,
-    pub(super) peers: BTreeMap<PeerIndex, usize>,
+pub(crate) struct Active {
+    pub(crate) total: usize,
+    pub(crate) remote: usize,
+    pub(crate) peers: BTreeMap<PeerIndex, usize>,
 }
 
 impl Active {
@@ -75,7 +77,7 @@ impl Active {
 
 /// One non-Clone activity envelope, held through computation and settlement.
 /// Its original peer identity stays fixed even if the owner is superseded.
-pub(in crate::authority) struct ActivePermit {
+pub(crate) struct ActivePermit {
     budget: Arc<ActiveBudget>,
     peer: Option<PeerIndex>,
 }
@@ -86,51 +88,48 @@ impl Drop for ActivePermit {
             self.budget.faulted.store(true, Ordering::SeqCst);
         }
         self.budget.active_changed.notify_waiters();
-        if let Some(signal) = self.budget.capacity_signal.get() {
-            signal.notify();
+        if let Some(wake) = self.budget.capacity_wake.get() {
+            wake();
         }
     }
 }
 
-pub(in crate::authority) struct ActiveBudget {
-    pub(in crate::authority) limits: Limits,
-    pub(super) active: Mutex<Active>,
+pub(crate) struct ActiveBudget {
+    pub(crate) limits: Limits,
+    pub(crate) active: Mutex<Active>,
     faulted: Arc<AtomicBool>,
-    pub(in crate::authority) active_changed: Notify,
-    capacity_signal: OnceLock<CapacitySignal>,
+    pub(crate) active_changed: Notify,
+    capacity_wake: OnceLock<CapacityWake>,
 }
 
 impl ActiveBudget {
-    pub(in crate::authority) fn new(limits: Limits, faulted: Arc<AtomicBool>) -> Arc<Self> {
+    pub(crate) fn new(limits: Limits, faulted: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             limits,
             active: Mutex::new(Active::default()),
             faulted,
             active_changed: Notify::new(),
-            capacity_signal: OnceLock::new(),
+            capacity_wake: OnceLock::new(),
         })
     }
 
-    pub(in crate::authority) fn attach_capacity_signal(
-        &self,
-        signal: CapacitySignal,
-    ) -> Result<(), Error> {
-        self.capacity_signal
-            .set(signal)
+    pub(crate) fn attach_capacity_wake(&self, wake: CapacityWake) -> Result<(), Error> {
+        self.capacity_wake
+            .set(wake)
             .map_err(|_| Error::Fault("capacity signal already attached"))
     }
 
-    pub(in crate::authority) fn faulted(&self) -> bool {
+    pub(crate) fn faulted(&self) -> bool {
         self.faulted.load(Ordering::SeqCst)
     }
 
-    pub(in crate::authority) fn active_total(&self) -> usize {
+    pub(crate) fn active_total(&self) -> usize {
         self.active.lock().total
     }
 
     /// Reserve both resources or neither. The CPU probe must be nonblocking.
     /// Refunding a partial reservation would wake this same waiting worker.
-    pub(in crate::authority) fn try_local_with<T>(
+    pub(crate) fn try_local_with<T>(
         self: &Arc<Self>,
         try_cpu: impl FnOnce() -> Option<T>,
     ) -> Result<(T, ActivePermit), Error> {
@@ -150,10 +149,7 @@ impl ActiveBudget {
         ))
     }
 
-    pub(in crate::authority) fn active(
-        self: &Arc<Self>,
-        source: Source,
-    ) -> Result<ActivePermit, Error> {
+    pub(crate) fn active(self: &Arc<Self>, source: Source) -> Result<ActivePermit, Error> {
         if self.faulted() {
             return Err(Error::Fault("quota counter"));
         }

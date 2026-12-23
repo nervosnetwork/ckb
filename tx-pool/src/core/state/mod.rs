@@ -5,23 +5,24 @@
 //! Every mutation runs in pure memory under one short write guard and returns
 //! displaced payloads in `Retired` for destruction after lock release.
 
+mod accounting;
 mod descendants;
 mod edits;
 mod waiters;
 
-pub(super) use descendants::sum_ancestors_with_scratch;
-pub(super) use edits::{EditBatch, OwnerEdit};
-pub(super) use waiters::{WAKE_PAGE, WaitRow};
+pub(crate) use accounting::{AccountUsage, UsageTransition};
+pub(crate) use descendants::sum_ancestors_with_scratch;
+pub(crate) use edits::{EditBatch, OwnerEdit};
+pub(crate) use waiters::{WAKE_PAGE, WaitRow};
 
 use super::{
-    budget::{AccountUsage, Limits},
-    eviction::EvictionKey,
-    model::{
-        Accepted, Aggregate, Entry, Error, OutPointKey, Premises, Status, matches_weak,
+    entry::{
+        Accepted, Aggregate, Entry, Error, OutPointKey, Phase, Premises, Status, matches_weak,
         proposal_key,
     },
+    limits::Limits,
     queue::{Queues, RetiredQueues},
-    ranks::RankedPriorities,
+    ranks::{EvictionKey, RankedPriorities},
 };
 use crate::util::{FastHashMap, FastHashSet, fast_hash_set};
 use ckb_network::PeerIndex;
@@ -34,13 +35,12 @@ use std::{
     time::Instant,
 };
 
-pub(super) const COMMITTED_HASH_CACHE_CAPACITY: usize = 100_000;
-pub(super) type CommittedHashes = lru::LruCache<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>;
-pub(in crate::authority) type RawProposalChange =
-    ([u8; ProposalShortId::TOTAL_SIZE], Status, Status);
+pub(crate) const COMMITTED_HASH_CACHE_CAPACITY: usize = 100_000;
+pub(crate) type CommittedHashes = lru::LruCache<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>;
+pub(crate) type RawProposalChange = ([u8; ProposalShortId::TOTAL_SIZE], Status, Status);
 
 /// Precomputed proposal-window transitions applied inside `AuthorityState::apply_lifecycle`.
-pub(in crate::authority) enum LifecycleProposals {
+pub(crate) enum LifecycleProposals {
     /// Bounded short-ID delta from `ProposalView::status_changes_raw`, looked up
     /// against the post-edit `proposals` map (covering short-ID handoffs).
     Raw(Vec<RawProposalChange>),
@@ -51,13 +51,13 @@ pub(in crate::authority) enum LifecycleProposals {
 }
 
 impl LifecycleProposals {
-    pub(in crate::authority) const EMPTY: Self = Self::Raw(Vec::new());
+    pub(crate) const EMPTY: Self = Self::Raw(Vec::new());
 }
 
 /// Compact reader/child set: zero heap allocation for the common singleton
 /// case and O(1) insert/remove for heavily shared system cell-deps.
 #[derive(Debug)]
-pub(super) enum ReaderSet {
+pub(crate) enum ReaderSet {
     One([u8; 32]),
     Many(FastHashSet<[u8; 32]>),
 }
@@ -89,14 +89,14 @@ impl ReaderSet {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::One(_) => 1,
             Self::Many(set) => set.len(),
         }
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = &[u8; 32]> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8; 32]> + '_ {
         let (one, many) = match self {
             Self::One(hash) => (Some(hash), None),
             Self::Many(set) => (None, Some(set.iter())),
@@ -167,20 +167,20 @@ fn remove_reader<K: Eq + Hash>(
 
 /// Displaced payloads kept alive until the authority write lock is released.
 #[derive(Default)]
-pub(super) struct Retired {
-    pub(super) owners: Vec<Arc<Entry>>,
-    pub(super) state: Option<Box<AuthorityState>>,
-    pub(super) queues: Option<RetiredQueues>,
-    pub(super) snapshot: Option<Arc<Snapshot>>,
-    pub(super) ranks: Option<RankedPriorities>,
+pub(crate) struct Retired {
+    pub(crate) owners: Vec<Arc<Entry>>,
+    pub(crate) state: Option<Box<AuthorityState>>,
+    pub(crate) queues: Option<RetiredQueues>,
+    pub(crate) snapshot: Option<Arc<Snapshot>>,
+    pub(crate) ranks: Option<RankedPriorities>,
 }
 
 /// Bounded fork recovery payload selected in place and installed into a fresh
 /// generation by [`AuthorityState::replace_generation`].
-pub(super) struct RecoverySeed<'a> {
-    pub(super) attached_blocks: &'a [Arc<BlockView>],
-    pub(super) entries: &'a [Arc<Entry>],
-    pub(super) usage: AccountUsage,
+pub(crate) struct RecoverySeed<'a> {
+    pub(crate) attached_blocks: &'a [Arc<BlockView>],
+    pub(crate) entries: &'a [Arc<Entry>],
+    pub(crate) usage: AccountUsage,
 }
 
 impl<'a> RecoverySeed<'a> {
@@ -190,7 +190,7 @@ impl<'a> RecoverySeed<'a> {
     ///
     /// Unselected entries remain in the tail of `candidates` so the caller's
     /// plan drops them strictly after `state.write()` unlocks.
-    pub(super) fn select(
+    pub(crate) fn select(
         candidates: &'a mut [Arc<Entry>],
         attached_blocks: &'a [Arc<BlockView>],
         state: &AuthorityState,
@@ -229,64 +229,64 @@ impl<'a> RecoverySeed<'a> {
 
 /// Summary of post-lock notifications required after a committed mutation.
 #[derive(Default)]
-pub(super) struct CommitOutcome {
-    pub(super) template_changed: bool,
-    pub(super) maintenance_ready: bool,
-    pub(super) work_ready: bool,
-    pub(super) retired: Retired,
+pub(crate) struct CommitOutcome {
+    pub(crate) template_changed: bool,
+    pub(crate) maintenance_ready: bool,
+    pub(crate) work_ready: bool,
+    pub(crate) retired: Retired,
 }
 
-pub(super) const MAX_RECENT_LEAF_INSERTS: usize = 256;
+pub(crate) const MAX_RECENT_LEAF_INSERTS: usize = 256;
 
-pub(super) struct AuthorityState {
-    pub(super) snapshot: Arc<Snapshot>,
-    pub(super) view: u64,
+pub(crate) struct AuthorityState {
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) view: u64,
     mutation_epoch: u64,
     recent_leaf_inserts: VecDeque<[u8; 32]>,
-    pub(super) owners: FastHashMap<[u8; 32], Arc<Entry>>,
-    pub(super) proposals: FastHashMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>,
-    pub(super) spenders: FastHashMap<OutPointKey, [u8; 32]>,
-    pub(super) cell_deps: FastHashMap<OutPointKey, ReaderSet>,
+    pub(crate) owners: FastHashMap<[u8; 32], Arc<Entry>>,
+    pub(crate) proposals: FastHashMap<[u8; ProposalShortId::TOTAL_SIZE], [u8; 32]>,
+    pub(crate) spenders: FastHashMap<OutPointKey, [u8; 32]>,
+    pub(crate) cell_deps: FastHashMap<OutPointKey, ReaderSet>,
     /// Exact cardinality of `spenders.keys() ∩ cell_deps.keys()`, maintained in
     /// O(1) so template packing skips read-before-spend scanning whenever zero.
-    pub(super) spent_deps_count: usize,
-    pub(super) children: FastHashMap<[u8; 32], ReaderSet>,
+    pub(crate) spent_deps_count: usize,
+    pub(crate) children: FastHashMap<[u8; 32], ReaderSet>,
     /// Live descendant closure aggregates for accepted owners with at least one
     /// accepted child (`count > 1`). Leaves are omitted (`Aggregate::one`).
-    pub(super) descendants: FastHashMap<[u8; 32], Aggregate>,
-    pub(super) waiters: FastHashMap<OutPointKey, WaitRow>,
-    pub(super) dirty_wakes: BTreeSet<OutPointKey>,
+    pub(crate) descendants: FastHashMap<[u8; 32], Aggregate>,
+    pub(crate) waiters: FastHashMap<OutPointKey, WaitRow>,
+    pub(crate) dirty_wakes: BTreeSet<OutPointKey>,
     /// Monotonic high-water mark across retired `WaitRow` lifetimes so a newly
     /// recreated row never aliases an in-flight wake page's pass number.
-    pub(super) wake_epoch: u64,
-    pub(super) waiting_owners: BTreeSet<[u8; 32]>,
-    pub(super) preaccepted_owners: FastHashSet<[u8; 32]>,
-    pub(super) peer_members: HashMap<PeerIndex, BTreeSet<[u8; 32]>>,
-    pub(super) bans: HashMap<PeerIndex, Instant>,
-    pub(super) deadlines: BTreeSet<(Instant, [u8; 32])>,
-    pub(super) accepted_times: BTreeSet<(u64, [u8; 32])>,
+    pub(crate) wake_epoch: u64,
+    pub(crate) waiting_owners: BTreeSet<[u8; 32]>,
+    pub(crate) preaccepted_owners: FastHashSet<[u8; 32]>,
+    pub(crate) peer_members: HashMap<PeerIndex, BTreeSet<[u8; 32]>>,
+    pub(crate) bans: HashMap<PeerIndex, Instant>,
+    pub(crate) deadlines: BTreeSet<(Instant, [u8; 32])>,
+    pub(crate) accepted_times: BTreeSet<(u64, [u8; 32])>,
     /// Optional recovery records, oldest original arrival first.
-    pub(super) history_by_arrival: BTreeSet<(u64, [u8; 32])>,
-    pub(super) usage: AccountUsage,
-    pub(super) gap_count: usize,
-    pub(super) proposed_count: usize,
-    pub(super) accepted_revision: u64,
-    pub(super) accepted_detach_revision: u64,
-    pub(super) proposed_revision: u64,
-    pub(super) eviction_bounds: BTreeSet<EvictionKey>,
+    pub(crate) history_by_arrival: BTreeSet<(u64, [u8; 32])>,
+    pub(crate) usage: AccountUsage,
+    pub(crate) gap_count: usize,
+    pub(crate) proposed_count: usize,
+    pub(crate) accepted_revision: u64,
+    pub(crate) accepted_detach_revision: u64,
+    pub(crate) proposed_revision: u64,
+    pub(crate) eviction_bounds: BTreeSet<EvictionKey>,
     /// All lower keys are outside Pending in this view. Removing entries
     /// preserves that fact, even when the boundary itself is evicted.
-    pub(super) pending_eviction_start: Option<EvictionKey>,
-    pub(super) unproposed_ranks: Option<RankedPriorities>,
-    pub(super) committed: CommittedHashes,
+    pub(crate) pending_eviction_start: Option<EvictionKey>,
+    pub(crate) unproposed_ranks: Option<RankedPriorities>,
+    pub(crate) committed: CommittedHashes,
     #[cfg(test)]
-    pub(super) strict_ancestor_walks: std::sync::atomic::AtomicUsize,
+    pub(crate) strict_ancestor_walks: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    pub(super) ancestor_sum_calls: std::sync::atomic::AtomicUsize,
+    pub(crate) ancestor_sum_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl AuthorityState {
-    pub(super) fn new(snapshot: Arc<Snapshot>) -> Self {
+    pub(crate) fn new(snapshot: Arc<Snapshot>) -> Self {
         Self {
             snapshot,
             view: 0,
@@ -326,7 +326,7 @@ impl AuthorityState {
         }
     }
 
-    pub(super) fn mutation_epoch(&self) -> u64 {
+    pub(crate) fn mutation_epoch(&self) -> u64 {
         self.mutation_epoch
     }
 
@@ -345,7 +345,7 @@ impl AuthorityState {
     }
 
     /// A gap means a non-leaf edit or an overwritten insertion. Either needs a new plan.
-    pub(super) fn leaf_inserts_since(
+    pub(crate) fn leaf_inserts_since(
         &self,
         epoch: u64,
     ) -> Result<impl Iterator<Item = &[u8; 32]>, Error> {
@@ -359,27 +359,27 @@ impl AuthorityState {
         Ok(self.recent_leaf_inserts.range(start..))
     }
 
-    pub(super) fn owner(&self, hash: &[u8; 32]) -> Option<&Arc<Entry>> {
+    pub(crate) fn owner(&self, hash: &[u8; 32]) -> Option<&Arc<Entry>> {
         self.owners.get(hash)
     }
 
-    pub(super) fn accepted_owner(&self, hash: &[u8; 32]) -> Option<&Accepted> {
+    pub(crate) fn accepted_owner(&self, hash: &[u8; 32]) -> Option<&Accepted> {
         self.owners.get(hash).and_then(|entry| entry.accepted())
     }
 
-    pub(super) fn is_owner(&self, entry: &Arc<Entry>) -> bool {
+    pub(crate) fn is_owner(&self, entry: &Arc<Entry>) -> bool {
         self.owners
             .get(&entry.hash_bytes())
             .is_some_and(|current| Arc::ptr_eq(current, entry))
     }
 
-    pub(super) fn unproposed_ranks(&self, limit: usize) -> Option<&RankedPriorities> {
+    pub(crate) fn unproposed_ranks(&self, limit: usize) -> Option<&RankedPriorities> {
         self.unproposed_ranks
             .as_ref()
             .filter(|ranks| ranks.covers(limit))
     }
 
-    pub(super) fn invalidate_ranks(&mut self, retired: &mut Option<RankedPriorities>) {
+    pub(crate) fn invalidate_ranks(&mut self, retired: &mut Option<RankedPriorities>) {
         if let Some(old) = self.unproposed_ranks.take()
             && retired.is_none()
         {
@@ -389,7 +389,7 @@ impl AuthorityState {
 
     /// Snapshot live owners into a flat `Vec`, avoiding per-entry filtering
     /// whenever every owner in `self.owners` is already accepted.
-    pub(super) fn collect_owners(&self, accepted_only: bool) -> Vec<Arc<Entry>> {
+    pub(crate) fn collect_owners(&self, accepted_only: bool) -> Vec<Arc<Entry>> {
         let all_accepted = self.usage.accepted.items == self.owners.len();
         let capacity = if accepted_only {
             self.usage.accepted.items
@@ -410,18 +410,18 @@ impl AuthorityState {
         owners
     }
 
-    pub(super) fn proposal_owner(
+    pub(crate) fn proposal_owner(
         &self,
         id: &[u8; ProposalShortId::TOTAL_SIZE],
     ) -> Option<&Arc<Entry>> {
         self.owners.get(self.proposals.get(id)?)
     }
 
-    pub(super) fn next_view(&self) -> Result<u64, Error> {
+    pub(crate) fn next_view(&self) -> Result<u64, Error> {
         self.view.checked_add(1).ok_or(Error::Fault("view counter"))
     }
 
-    pub(super) fn add_proposal_band(&mut self, status: Status) -> Result<(), Error> {
+    pub(crate) fn add_proposal_band(&mut self, status: Status) -> Result<(), Error> {
         match status {
             Status::Gap => checked_inc(&mut self.gap_count, "proposal band count"),
             Status::Proposed => checked_inc(&mut self.proposed_count, "proposal band count"),
@@ -429,7 +429,7 @@ impl AuthorityState {
         }
     }
 
-    pub(super) fn remove_proposal_band(&mut self, status: Status) -> Result<(), Error> {
+    pub(crate) fn remove_proposal_band(&mut self, status: Status) -> Result<(), Error> {
         match status {
             Status::Gap => checked_dec(&mut self.gap_count, "proposal band count"),
             Status::Proposed => checked_dec(&mut self.proposed_count, "proposal band count"),
@@ -438,7 +438,7 @@ impl AuthorityState {
     }
 
     /// Accepted owners strictly in `Status::Pending` (excluding `Gap` and `Proposed`).
-    pub(super) fn pending_only_count(&self) -> Option<usize> {
+    pub(crate) fn pending_only_count(&self) -> Option<usize> {
         self.usage
             .accepted
             .items
@@ -448,20 +448,20 @@ impl AuthorityState {
 
     /// Accepted owners not yet `Status::Proposed` (`Pending + Gap`, matching
     /// RPC `PoolTxDetailInfo::pending_count` and `unproposed_ranks`).
-    pub(super) fn unproposed_count(&self) -> usize {
+    pub(crate) fn unproposed_count(&self) -> usize {
         self.usage
             .accepted
             .items
             .saturating_sub(self.proposed_count)
     }
 
-    pub(super) fn is_peer_banned(&self, peer: PeerIndex, now: Instant) -> bool {
+    pub(crate) fn is_peer_banned(&self, peer: PeerIndex, now: Instant) -> bool {
         self.bans.get(&peer).is_some_and(|until| *until > now)
     }
 
     /// True iff `hash` (and its proposal short ID) is absent from live owners
     /// and its optional remote peer is not banned at `now`.
-    pub(super) fn is_fresh_for_peer(
+    pub(crate) fn is_fresh_for_peer(
         &self,
         now: Instant,
         peer: Option<PeerIndex>,
@@ -475,10 +475,10 @@ impl AuthorityState {
     /// Install the longest contiguous fresh, unbanned, within-budget
     /// `Phase::Resolve` prefix directly into live indexes and the resolve queue
     /// under one resolve-lane lock, returning the committed prefix length.
-    pub(super) fn install_fresh_resolve_prefix(
+    pub(crate) fn install_fresh_resolve_prefix(
         &mut self,
         prepared: &[Arc<Entry>],
-        limits: &super::budget::Limits,
+        limits: &Limits,
         now: Instant,
         mut can_admit: impl FnMut(&Entry) -> bool,
         queues: &Queues,
@@ -487,7 +487,7 @@ impl AuthorityState {
         let mut count = 0usize;
         for entry in prepared {
             let hash = entry.hash_bytes();
-            if !matches!(entry.phase, super::model::Phase::Resolve)
+            if !matches!(entry.phase, Phase::Resolve)
                 || !can_admit(entry)
                 || !self.is_fresh_for_peer(now, entry.preaccepted_peer(), hash)
                 || !self.usage.try_add_entry(entry, limits)
@@ -508,7 +508,7 @@ impl AuthorityState {
         count
     }
 
-    pub(super) fn validate_premises(&self, view: u64, premises: &Premises) -> Result<(), Error> {
+    pub(crate) fn validate_premises(&self, view: u64, premises: &Premises) -> Result<(), Error> {
         if self.view != view {
             return Err(Error::Stale);
         }
@@ -528,7 +528,7 @@ impl AuthorityState {
     /// Iterate over all accepted input and cell-dep readers of `point` in O(k)
     /// without allocating. `ReaderSet` already deduplicates `cell_deps`, so at
     /// most the sole `spender` can overlap with it.
-    pub(super) fn accepted_readers(
+    pub(crate) fn accepted_readers(
         &self,
         point: &OutPointKey,
     ) -> impl Iterator<Item = [u8; 32]> + '_ {
@@ -543,7 +543,7 @@ impl AuthorityState {
         spender.into_iter().chain(deps)
     }
 
-    pub(super) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant, now: Instant) {
+    pub(crate) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant, now: Instant) {
         self.bans.retain(|_, until| *until > now);
         if self.bans.len() >= crate::constants::PEER_BAN_FENCE_CAPACITY
             && !self.bans.contains_key(&peer)
@@ -599,7 +599,7 @@ impl AuthorityState {
 
     /// Advance proposal-band counts and pending ranks, install the new snapshot,
     /// and cache committed hashes as one lifecycle cut.
-    pub(super) fn apply_lifecycle(
+    pub(crate) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         next_view: u64,
@@ -645,7 +645,7 @@ impl AuthorityState {
     /// Replace the entire generation while advancing `view`, optionally
     /// seeding it from a bounded fork recovery. Displaced state and queues
     /// return in `Retired` for off-lock drop.
-    pub(super) fn replace_generation(
+    pub(crate) fn replace_generation(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         next_view: u64,
@@ -694,7 +694,7 @@ impl AuthorityState {
         outcome.work_ready = true;
     }
 
-    pub(super) fn last_updated(&self) -> u64 {
+    pub(crate) fn last_updated(&self) -> u64 {
         self.accepted_times
             .last()
             .map_or(0, |(timestamp, _)| *timestamp)

@@ -205,7 +205,7 @@ async fn persistence_replay_keeps_readers_before_spenders() {
             )
             .unwrap();
             let publisher = handle.spawn(
-                Arc::clone(&pool.store.outbox)
+                Arc::clone(&pool.publisher)
                     .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
             );
             if restarting {

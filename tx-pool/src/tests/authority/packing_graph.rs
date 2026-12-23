@@ -502,10 +502,10 @@ fn overlapping_ancestor_closures_preserve_the_thousand_entry_boundary() {
 fn live_eviction_ranks(
     owners: &[Arc<Entry>],
     snap: &Arc<Snapshot>,
-) -> Result<Vec<crate::authority::eviction::EvictionRank>, Error> {
-    use crate::authority::{
-        eviction::EvictionRank,
+) -> Result<Vec<crate::core::ranks::EvictionRank>, Error> {
+    use crate::core::{
         queue::Queues,
+        ranks::EvictionRank,
         state::{AuthorityState, CommitOutcome, EditBatch, OwnerEdit},
     };
     let mut state = AuthorityState::new(Arc::clone(snap));
@@ -867,10 +867,7 @@ fn graph_cache_lifecycle_invalidation_proposal_views_and_duplicate_inputs() {
         }
         let sel = Selection::new(&owners, &snap, 2).unwrap();
         assert!(matches!(
-            super::replay_transactions(
-                &owners,
-                crate::authority::store::DependencyFacts::default()
-            ),
+            super::replay_transactions(&owners, crate::core::capture::DependencyFacts::default()),
             Err(Error::Fault("template graph"))
         ));
         if status == Status::Proposed {

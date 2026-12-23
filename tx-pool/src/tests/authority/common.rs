@@ -4,19 +4,24 @@
 //! verification data. Canonical validity needs separate checks with real chain
 //! cells and the production verifier.
 use super::super::{
-    jobs::Verified,
     membership,
-    model::{Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status},
-    notice::{Batch, Endpoints},
     pool::{BackgroundHandles, Pool},
-    relay::{RelayDrain, RelayReceiver, RelaySink},
-    state::OwnerEdit,
-    store::{Store, VerifyObserverHook},
+    relay::RelayDrain,
 };
 use crate::{
     TxEntry,
     callback::Callbacks,
+    core::{
+        entry::{
+            Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status,
+            Verified,
+        },
+        outbox::{Batch, RelayReceiver, RelaySink},
+        state::OwnerEdit,
+        store::{Store, VerifyObserverHook},
+    },
     error::Reject,
+    runtime::publisher::Endpoints,
     service::{BoundedTransaction, ChainControl, TxVerificationResult},
     test_support::DummyTxPoolNetwork,
 };
@@ -63,8 +68,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Nextest gives each caller its own process and logger. Keep the capture
 /// bounded so a diagnostic loop fails instead of hiding unbounded retention.
-pub(in crate::authority) fn capture_rejections() -> &'static ckb_util::Mutex<Vec<serde_json::Value>>
-{
+pub(crate) fn capture_rejections() -> &'static ckb_util::Mutex<Vec<serde_json::Value>> {
     use ckb_logger::internal::{LevelFilter, Log, Metadata, Record};
     static RECORDS: std::sync::OnceLock<ckb_util::Mutex<Vec<serde_json::Value>>> =
         std::sync::OnceLock::new();
@@ -92,12 +96,12 @@ pub(in crate::authority) fn capture_rejections() -> &'static ckb_util::Mutex<Vec
     records
 }
 
-pub(in crate::authority) fn diagnostic_hash(hash: &Byte32) -> String {
+pub(crate) fn diagnostic_hash(hash: &Byte32) -> String {
     let hash: ckb_types::H256 = hash.unpack();
     format!("{hash:x}")
 }
 
-pub(in crate::authority) fn config() -> TxPoolConfig {
+pub(crate) fn config() -> TxPoolConfig {
     TxPoolConfig {
         min_fee_rate: FeeRate::zero(),
         min_rbf_rate: FeeRate::zero(),
@@ -108,18 +112,18 @@ pub(in crate::authority) fn config() -> TxPoolConfig {
     }
 }
 
-pub(in crate::authority) fn rbf_config() -> TxPoolConfig {
+pub(crate) fn rbf_config() -> TxPoolConfig {
     TxPoolConfig {
         min_rbf_rate: FeeRate::from_u64(1_000),
         ..config()
     }
 }
 
-pub(in crate::authority) fn store_with_config(configuration: &TxPoolConfig) -> Arc<Store> {
+pub(crate) fn store_with_config(configuration: &TxPoolConfig) -> Arc<Store> {
     Store::new(crate::test_support::genesis_snapshot(), configuration).unwrap()
 }
 
-pub(in crate::authority) fn store() -> Arc<Store> {
+pub(crate) fn store() -> Arc<Store> {
     store_with_pipeline_limit(
         crate::test_support::genesis_snapshot(),
         &config(),
@@ -128,7 +132,7 @@ pub(in crate::authority) fn store() -> Arc<Store> {
 }
 
 /// Exercise resource accounting with controlled fixture residency.
-pub(in crate::authority) fn store_with_pipeline_limit(
+pub(crate) fn store_with_pipeline_limit(
     snapshot: Arc<Snapshot>,
     config: &TxPoolConfig,
     pipeline: usize,
@@ -149,11 +153,11 @@ pub(in crate::authority) fn store_with_pipeline_limit(
     Store::with_limits(snapshot, config, limits).expect("fixture store initializes")
 }
 
-pub(in crate::authority) fn tx(nonce: u32) -> TransactionView {
+pub(crate) fn tx(nonce: u32) -> TransactionView {
     TransactionBuilder::default().version(nonce).build()
 }
 
-pub(in crate::authority) fn output_tx(nonce: u32) -> TransactionView {
+pub(crate) fn output_tx(nonce: u32) -> TransactionView {
     TransactionBuilder::default()
         .version(nonce)
         .output(CellOutput::default())
@@ -161,11 +165,7 @@ pub(in crate::authority) fn output_tx(nonce: u32) -> TransactionView {
         .build()
 }
 
-pub(in crate::authority) fn spend(
-    nonce: u32,
-    inputs: &[OutPoint],
-    deps: &[OutPoint],
-) -> TransactionView {
+pub(crate) fn spend(nonce: u32, inputs: &[OutPoint], deps: &[OutPoint]) -> TransactionView {
     TransactionBuilder::default()
         .version(nonce)
         .inputs(inputs.iter().cloned().map(|point| CellInput::new(point, 0)))
@@ -179,38 +179,32 @@ pub(in crate::authority) fn spend(
         .build()
 }
 
-pub(in crate::authority) fn out(hash: &Byte32) -> OutPoint {
+pub(crate) fn out(hash: &Byte32) -> OutPoint {
     OutPoint::new(hash.clone(), 0)
 }
 
-pub(in crate::authority) fn fake_out(byte: u8) -> OutPoint {
+pub(crate) fn fake_out(byte: u8) -> OutPoint {
     OutPoint::new(Byte32::new([byte; 32]), 0)
 }
 
-pub(in crate::authority) fn spend_in(nonce: u32, inputs: &[&Byte32]) -> TransactionView {
+pub(crate) fn spend_in(nonce: u32, inputs: &[&Byte32]) -> TransactionView {
     let pts: Vec<_> = inputs.iter().map(|h| out(h)).collect();
     spend(nonce, &pts, &[])
 }
 
-pub(in crate::authority) fn spend_dep(nonce: u32, deps: &[&Byte32]) -> TransactionView {
+pub(crate) fn spend_dep(nonce: u32, deps: &[&Byte32]) -> TransactionView {
     let pts: Vec<_> = deps.iter().map(|h| out(h)).collect();
     spend(nonce, &[], &pts)
 }
 
-pub(in crate::authority) fn block_with(
-    txs: impl IntoIterator<Item = TransactionView>,
-) -> BlockView {
+pub(crate) fn block_with(txs: impl IntoIterator<Item = TransactionView>) -> BlockView {
     BlockBuilder::default()
         .transaction(tx(0))
         .transactions(txs)
         .build()
 }
 
-pub(in crate::authority) fn entry(
-    store: &Store,
-    transaction: TransactionView,
-    source: Source,
-) -> Arc<Entry> {
+pub(crate) fn entry(store: &Store, transaction: TransactionView, source: Source) -> Arc<Entry> {
     Entry::try_new(
         Arc::new(transaction),
         store.next_arrival().unwrap(),
@@ -220,20 +214,18 @@ pub(in crate::authority) fn entry(
     .unwrap()
 }
 
-pub(in crate::authority) fn op_key(point: &OutPoint) -> OutPointKey {
+pub(crate) fn op_key(point: &OutPoint) -> OutPointKey {
     OutPointKey::from_out_point(point)
 }
 
-pub(in crate::authority) fn op_keys(
-    points: impl IntoIterator<Item = OutPoint>,
-) -> BTreeSet<OutPointKey> {
+pub(crate) fn op_keys(points: impl IntoIterator<Item = OutPoint>) -> BTreeSet<OutPointKey> {
     points
         .into_iter()
         .map(|p| OutPointKey::from_out_point(&p))
         .collect()
 }
 
-pub(in crate::authority) fn commit_edits(
+pub(crate) fn commit_edits(
     store: &Store,
     edits: Vec<OwnerEdit>,
     extra_wakes: Vec<OutPoint>,
@@ -259,9 +251,9 @@ pub(in crate::authority) fn commit_edits(
     Ok(batch)
 }
 
-pub(in crate::authority) type OwnerTransition = (Option<Arc<Entry>>, Option<Arc<Entry>>);
+pub(crate) type OwnerTransition = (Option<Arc<Entry>>, Option<Arc<Entry>>);
 
-pub(in crate::authority) fn commit_pairs(
+pub(crate) fn commit_pairs(
     store: &Store,
     pairs: Vec<OwnerTransition>,
 ) -> Result<Option<Arc<Batch>>, Error> {
@@ -298,11 +290,11 @@ pub(in crate::authority) fn commit_pairs(
     Ok(batch)
 }
 
-pub(in crate::authority) fn insert(store: &Store, entry: Arc<Entry>) {
+pub(crate) fn insert(store: &Store, entry: Arc<Entry>) {
     commit_edits(store, vec![OwnerEdit::insert(entry)], Vec::new()).unwrap();
 }
 
-pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Phase) -> Arc<Entry> {
+pub(crate) fn replace(store: &Store, before: Arc<Entry>, phase: Phase) -> Arc<Entry> {
     let hash = before.hash_bytes();
     let after = before.with_phase(phase);
     if before.accepted().is_some() && after.accepted().is_some() {
@@ -328,7 +320,7 @@ pub(in crate::authority) fn replace(store: &Store, before: Arc<Entry>, phase: Ph
     after
 }
 
-pub(in crate::authority) fn lifecycle_proposals_for_state(
+pub(crate) fn lifecycle_proposals_for_state(
     state: &crate::authority::state::AuthorityState,
     next: &Snapshot,
 ) -> super::super::state::LifecycleProposals {
@@ -352,7 +344,7 @@ pub(in crate::authority) fn lifecycle_proposals_for_state(
     super::super::state::LifecycleProposals::Owners(owner_changes)
 }
 
-pub(in crate::authority) fn install_snapshot(
+pub(crate) fn install_snapshot(
     store: &Store,
     next: Arc<Snapshot>,
     attached_blocks: Vec<Arc<ckb_types::core::BlockView>>,
@@ -373,17 +365,17 @@ pub(in crate::authority) fn install_snapshot(
 
 /// Declarative target-state parameters for direct single-commit test admission.
 #[derive(Clone, Copy)]
-pub(in crate::authority) struct AcceptSpec {
-    pub(in crate::authority) fee: u64,
-    pub(in crate::authority) cycles: u64,
-    pub(in crate::authority) status: Option<Status>,
-    pub(in crate::authority) size: Option<usize>,
-    pub(in crate::authority) timestamp: u64,
-    pub(in crate::authority) source: Source,
+pub(crate) struct AcceptSpec {
+    pub(crate) fee: u64,
+    pub(crate) cycles: u64,
+    pub(crate) status: Option<Status>,
+    pub(crate) size: Option<usize>,
+    pub(crate) timestamp: u64,
+    pub(crate) source: Source,
 }
 
 impl AcceptSpec {
-    pub(in crate::authority) fn new(fee: u64, cycles: u64) -> Self {
+    pub(crate) fn new(fee: u64, cycles: u64) -> Self {
         Self {
             fee,
             cycles,
@@ -394,32 +386,32 @@ impl AcceptSpec {
         }
     }
 
-    pub(in crate::authority) fn status(mut self, status: Status) -> Self {
+    pub(crate) fn status(mut self, status: Status) -> Self {
         self.status = Some(status);
         self
     }
 
-    pub(in crate::authority) fn forced(mut self, status: Option<Status>) -> Self {
+    pub(crate) fn forced(mut self, status: Option<Status>) -> Self {
         self.status = status;
         self
     }
 
-    pub(in crate::authority) fn unforced(mut self) -> Self {
+    pub(crate) fn unforced(mut self) -> Self {
         self.status = None;
         self
     }
 
-    pub(in crate::authority) fn live(mut self) -> Self {
+    pub(crate) fn live(mut self) -> Self {
         self.timestamp = ckb_systemtime::unix_time_as_millis();
         self
     }
 
-    pub(in crate::authority) fn size(mut self, size: usize) -> Self {
+    pub(crate) fn size(mut self, size: usize) -> Self {
         self.size = Some(size);
         self
     }
 
-    pub(in crate::authority) fn timestamp(mut self, timestamp: u64) -> Self {
+    pub(crate) fn timestamp(mut self, timestamp: u64) -> Self {
         self.timestamp = timestamp;
         self
     }
@@ -427,7 +419,7 @@ impl AcceptSpec {
 
 /// Supply cells, fees, cycles, timestamp, size, and optional status override
 /// directly on `Verified` without post-commit rewrites.
-pub(in crate::authority) fn verification_fixture_spec(
+pub(crate) fn verification_fixture_spec(
     store: &Store,
     candidate: &Entry,
     spec: AcceptSpec,
@@ -488,7 +480,7 @@ pub(in crate::authority) fn verification_fixture_spec(
 
 /// Supply cells, fees and cycles for owner-state tests without running resolution
 /// or script verification. Canonical verification tests use real chain cells.
-pub(in crate::authority) fn verification_fixture(
+pub(crate) fn verification_fixture(
     store: &Store,
     candidate: &Entry,
     fee: u64,
@@ -503,11 +495,7 @@ pub(in crate::authority) fn verification_fixture(
 }
 
 /// Seed accepted ownership with exact target metadata in one single commit.
-pub(in crate::authority) fn accept_spec(
-    store: &Store,
-    transaction: TransactionView,
-    spec: AcceptSpec,
-) -> Byte32 {
+pub(crate) fn accept_spec(store: &Store, transaction: TransactionView, spec: AcceptSpec) -> Byte32 {
     let arrival = store.next_arrival().unwrap();
     let candidate =
         Entry::try_new(Arc::new(transaction), arrival, spec.source, Phase::Resolve).unwrap();
@@ -526,7 +514,7 @@ pub(in crate::authority) fn accept_spec(
 }
 
 /// Commit admission with synthetic verification; membership policy is production code.
-pub(in crate::authority) fn commit_admission(
+pub(crate) fn commit_admission(
     store: &Store,
     candidate: &Arc<Entry>,
     fee: u64,
@@ -543,14 +531,14 @@ pub(in crate::authority) fn commit_admission(
 
 /// Test selector for [`commit_verified`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::authority) enum Admission {
+pub(crate) enum Admission {
     Commit,
     Preview,
     Plug,
 }
 
 /// Commit or preview an already-verified candidate in one shot.
-pub(in crate::authority) fn commit_verified(
+pub(crate) fn commit_verified(
     store: &Store,
     candidate: &Arc<Entry>,
     before: Option<Arc<Entry>>,
@@ -573,7 +561,7 @@ pub(in crate::authority) fn commit_verified(
 }
 
 /// Preview admission without mutating live pool state or queuing effects.
-pub(in crate::authority) fn preview_admission(
+pub(crate) fn preview_admission(
     store: &Store,
     candidate: &Arc<Entry>,
     fee: u64,
@@ -595,7 +583,7 @@ pub(in crate::authority) fn preview_admission(
 }
 
 /// Seed accepted ownership through the real admission and commit paths.
-pub(in crate::authority) fn accept(
+pub(crate) fn accept(
     store: &Store,
     transaction: TransactionView,
     fee: u64,
@@ -608,7 +596,7 @@ pub(in crate::authority) fn accept(
     candidate.hash()
 }
 
-pub(in crate::authority) fn chain_snapshot() -> Arc<Snapshot> {
+pub(crate) fn chain_snapshot() -> Arc<Snapshot> {
     static CHAIN: OnceLock<(MockStore, Arc<Snapshot>)> = OnceLock::new();
     Arc::clone(
         &CHAIN
@@ -723,7 +711,7 @@ pub(crate) fn template_snapshot_with_child(child_timestamp: Option<u64>) -> Arc<
     )
 }
 
-pub(in crate::authority) fn template_snapshot_with_consensus(
+pub(crate) fn template_snapshot_with_consensus(
     child_timestamp: Option<u64>,
     consensus: Arc<Consensus>,
 ) -> Arc<Snapshot> {
@@ -767,7 +755,7 @@ pub(in crate::authority) fn template_snapshot_with_consensus(
     ))
 }
 
-pub(in crate::authority) fn remote(peer: usize, cycles: u64) -> Source {
+pub(crate) fn remote(peer: usize, cycles: u64) -> Source {
     Source::Remote {
         origin: RemoteOrigin {
             peer: PeerIndex::from(peer),
@@ -777,19 +765,11 @@ pub(in crate::authority) fn remote(peer: usize, cycles: u64) -> Source {
     }
 }
 
-pub(in crate::authority) fn delete(
-    store: &Store,
-    entry: Arc<Entry>,
-) -> Result<Option<Arc<Batch>>, Error> {
+pub(crate) fn delete(store: &Store, entry: Arc<Entry>) -> Result<Option<Arc<Batch>>, Error> {
     commit_edits(store, vec![OwnerEdit::remove(entry)], Vec::new())
 }
 
-pub(in crate::authority) fn queued(
-    store: &Store,
-    nonce: u32,
-    source: Source,
-    fee: u64,
-) -> Arc<Entry> {
+pub(crate) fn queued(store: &Store, nonce: u32, source: Source, fee: u64) -> Arc<Entry> {
     let owner = entry(store, tx(nonce), source);
     let rtx = Arc::new(ResolvedTransaction {
         transaction: owner.transaction.as_ref().clone(),
@@ -809,7 +789,7 @@ pub(in crate::authority) fn queued(
     owner.with_phase(Phase::Verify(resolved))
 }
 
-pub(in crate::authority) fn accepted_hashes(store: &Store) -> BTreeSet<Byte32> {
+pub(crate) fn accepted_hashes(store: &Store) -> BTreeSet<Byte32> {
     store
         .capture_accepted()
         .owners
@@ -818,7 +798,7 @@ pub(in crate::authority) fn accepted_hashes(store: &Store) -> BTreeSet<Byte32> {
         .collect()
 }
 
-pub(in crate::authority) fn parents_of(store: &Store, hash: &Byte32) -> BTreeSet<Byte32> {
+pub(crate) fn parents_of(store: &Store, hash: &Byte32) -> BTreeSet<Byte32> {
     store
         .point(hash)
         .1
@@ -834,7 +814,7 @@ pub(in crate::authority) fn parents_of(store: &Store, hash: &Byte32) -> BTreeSet
 
 /// Seed an accepted transaction stamped with the current wall-clock timestamp
 /// in one single commit so maintenance expiry tasks treat it as live.
-pub(in crate::authority) fn accept_live(
+pub(crate) fn accept_live(
     store: &Store,
     transaction: TransactionView,
     fee: u64,
@@ -849,10 +829,7 @@ pub(in crate::authority) fn accept_live(
 }
 
 /// Install a new `ProposalView` on the current tip header.
-pub(in crate::authority) fn install_proposals(
-    store: &Store,
-    proposals: ckb_proposal_table::ProposalView,
-) {
+pub(crate) fn install_proposals(store: &Store, proposals: ckb_proposal_table::ProposalView) {
     let (_, base) = store.snapshot();
     install_snapshot(
         store,
@@ -864,7 +841,7 @@ pub(in crate::authority) fn install_proposals(
 
 /// Accept a fixture transaction in one commit whose proposal status follows the
 /// live `ProposalView` (no forced status override).
-pub(in crate::authority) fn accept_unforced(
+pub(crate) fn accept_unforced(
     store: &Store,
     transaction: TransactionView,
     fee: u64,
@@ -873,7 +850,7 @@ pub(in crate::authority) fn accept_unforced(
     accept_spec(store, transaction, AcceptSpec::new(fee, cycles).unforced())
 }
 
-pub(in crate::authority) fn bounded(tx: TransactionView) -> BoundedTransaction {
+pub(crate) fn bounded(tx: TransactionView) -> BoundedTransaction {
     BoundedTransaction::try_new(tx).unwrap()
 }
 
@@ -896,7 +873,7 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + '
     within(tokio::task::spawn_blocking(f)).await.unwrap()
 }
 
-pub(in crate::authority) fn endpoints(sink: RelaySink, callbacks: Callbacks) -> Endpoints {
+pub(crate) fn endpoints(sink: RelaySink, callbacks: Callbacks) -> Endpoints {
     Endpoints::new(
         Arc::new(DummyTxPoolNetwork),
         sink,
@@ -906,7 +883,7 @@ pub(in crate::authority) fn endpoints(sink: RelaySink, callbacks: Callbacks) -> 
     )
 }
 
-pub(in crate::authority) fn pool_with_store(
+pub(crate) fn pool_with_store(
     configuration: TxPoolConfig,
     store: Arc<Store>,
 ) -> (Arc<Pool>, RelaySink, RelayDrain, Handle) {
@@ -923,18 +900,18 @@ pub(in crate::authority) fn pool_with_store(
     (pool, sink, drain, handle)
 }
 
-pub(in crate::authority) fn pool_with_config(
+pub(crate) fn pool_with_config(
     configuration: TxPoolConfig,
 ) -> (Arc<Pool>, RelaySink, RelayDrain, Handle) {
     let store = store_with_pipeline_limit(chain_snapshot(), &configuration, 64_000_000);
     pool_with_store(configuration, store)
 }
 
-pub(in crate::authority) fn pool_fixture() -> (Arc<Pool>, RelaySink, RelayDrain, Handle) {
+pub(crate) fn pool_fixture() -> (Arc<Pool>, RelaySink, RelayDrain, Handle) {
     pool_with_config(config())
 }
 
-pub(in crate::authority) fn pool_with_pipeline(
+pub(crate) fn pool_with_pipeline(
     configuration: TxPoolConfig,
     pipeline: usize,
 ) -> (Arc<Pool>, RelaySink, RelayDrain, Handle) {
@@ -942,23 +919,23 @@ pub(in crate::authority) fn pool_with_pipeline(
     pool_with_store(configuration, store)
 }
 
-pub(in crate::authority) fn spawn_publisher(
+pub(crate) fn spawn_publisher(
     pool: &Pool,
     sink: RelaySink,
     callbacks: Callbacks,
 ) -> JoinHandle<Result<(), Error>> {
     tokio::spawn(
-        Arc::clone(&pool.store.outbox).run(endpoints(sink, callbacks), CancellationToken::new()),
+        Arc::clone(&pool.publisher).run(endpoints(sink, callbacks), CancellationToken::new()),
     )
 }
 
-pub(in crate::authority) type BgHandles = (
+pub(crate) type BgHandles = (
     JoinSet<Result<(), Error>>,
     JoinHandle<Result<(), Error>>,
     mpsc::Sender<ChainControl>,
 );
 
-pub(in crate::authority) fn start_bg(
+pub(crate) fn start_bg(
     pool: &Arc<Pool>,
     handle: &Handle,
     sink: RelaySink,
@@ -1027,7 +1004,7 @@ pub(crate) fn funded_test_genesis(
     (consensus, funding_hash)
 }
 
-pub(in crate::authority) async fn shutdown_pool(
+pub(crate) async fn shutdown_pool(
     pool: &Pool,
     mut tasks: JoinSet<Result<(), Error>>,
     publisher: JoinHandle<Result<(), Error>>,
@@ -1097,11 +1074,11 @@ impl<T> Drop for Gate<T> {
 pub(crate) struct CallbackGate(Gate<()>);
 
 impl CallbackGate {
-    pub(in crate::authority) fn on_pending(callbacks: &mut Callbacks) -> Self {
+    pub(crate) fn on_pending(callbacks: &mut Callbacks) -> Self {
         Self::on_pending_when(callbacks, |_| true)
     }
 
-    pub(in crate::authority) fn on_pending_when(
+    pub(crate) fn on_pending_when(
         callbacks: &mut Callbacks,
         pred: impl Fn(&crate::component::entry::TxEntrySnapshot) -> bool + Send + Sync + 'static,
     ) -> Self {
@@ -1114,7 +1091,7 @@ impl CallbackGate {
         Self(gate)
     }
 
-    pub(in crate::authority) fn on_reject(callbacks: &mut Callbacks) -> Self {
+    pub(crate) fn on_reject(callbacks: &mut Callbacks) -> Self {
         let (gate, arrive) = Gate::pair();
         callbacks.register_reject(Box::new(move |_, _| arrive(())));
         Self(gate)
@@ -1136,7 +1113,7 @@ pub(crate) struct CommitPause {
 }
 
 impl CommitPause {
-    pub(in crate::authority) fn on_hit(store: &Arc<Store>, target_hit: usize) -> Self {
+    pub(crate) fn on_hit(store: &Arc<Store>, target_hit: usize) -> Self {
         let (gate, arrive) = Gate::pair();
         let hits = AtomicUsize::new(0);
         *store.before_commit.lock() = Some(Arc::new(move || {
@@ -1171,18 +1148,16 @@ impl Drop for CommitPause {
 }
 
 /// Enabled `tokio::sync::Notify` probe polled synchronously with `Waker::noop()`.
-pub(in crate::authority) struct NotifiedProbe<'a>(
-    std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>,
-);
+pub(crate) struct NotifiedProbe<'a>(std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>);
 
 impl<'a> NotifiedProbe<'a> {
-    pub(in crate::authority) fn new(notify: &'a tokio::sync::Notify) -> Self {
+    pub(crate) fn new(notify: &'a tokio::sync::Notify) -> Self {
         let mut fut = Box::pin(notify.notified());
         fut.as_mut().enable();
         Self(fut)
     }
 
-    pub(in crate::authority) fn is_ready(&mut self) -> bool {
+    pub(crate) fn is_ready(&mut self) -> bool {
         self.0
             .as_mut()
             .poll(&mut std::task::Context::from_waker(Waker::noop()))
@@ -1190,11 +1165,11 @@ impl<'a> NotifiedProbe<'a> {
     }
 }
 
-pub(in crate::authority) fn poll_now<F: Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
+pub(crate) fn poll_now<F: Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
     std::pin::Pin::new(fut).poll(&mut std::task::Context::from_waker(Waker::noop()))
 }
 
-pub(in crate::authority) fn sync_pool(store: Arc<Store>) -> Arc<Pool> {
+pub(crate) fn sync_pool(store: Arc<Store>) -> Arc<Pool> {
     Pool::with_store(
         config(),
         store,
@@ -1278,10 +1253,10 @@ impl ServiceHarness {
 }
 
 /// Blocking rendezvous installed on a `verify_observer` / `preview_observer` hook.
-pub(in crate::authority) struct ObserverRendezvous(Gate<Byte32>);
+pub(crate) struct ObserverRendezvous(Gate<Byte32>);
 
 impl ObserverRendezvous {
-    pub(in crate::authority) fn install(
+    pub(crate) fn install(
         slot: &Mutex<Option<VerifyObserverHook>>,
         targets: impl IntoIterator<Item = Byte32>,
     ) -> Self {
@@ -1295,35 +1270,35 @@ impl ObserverRendezvous {
         Self(gate)
     }
 
-    pub(in crate::authority) fn wait_count(&self, count: usize) -> Vec<Byte32> {
+    pub(crate) fn wait_count(&self, count: usize) -> Vec<Byte32> {
         (0..count)
             .map(|_| self.0.wait("observer rendezvous reached"))
             .collect()
     }
 
-    pub(in crate::authority) fn release(&self) {
+    pub(crate) fn release(&self) {
         self.0.release();
     }
 }
 
 /// Reusable `Wake` counter for polling futures deterministically.
 #[derive(Default)]
-pub(in crate::authority) struct WakeCounter(AtomicUsize);
+pub(crate) struct WakeCounter(AtomicUsize);
 
 impl WakeCounter {
-    pub(in crate::authority) fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self(AtomicUsize::new(0)))
     }
 
-    pub(in crate::authority) fn wakes(&self) -> usize {
+    pub(crate) fn wakes(&self) -> usize {
         self.0.load(Ordering::SeqCst)
     }
 
-    pub(in crate::authority) fn take(&self) -> usize {
+    pub(crate) fn take(&self) -> usize {
         self.0.swap(0, Ordering::SeqCst)
     }
 
-    pub(in crate::authority) fn waker(self: &Arc<Self>) -> Waker {
+    pub(crate) fn waker(self: &Arc<Self>) -> Waker {
         Waker::from(Arc::clone(self))
     }
 }
@@ -1339,7 +1314,7 @@ impl Wake for WakeCounter {
 }
 
 /// Drain `receiver` and assert it yields exactly `expected` rejected hashes in order.
-pub(in crate::authority) fn assert_relayed_rejects(receiver: &RelayReceiver, expected: &[Byte32]) {
+pub(crate) fn assert_relayed_rejects(receiver: &RelayReceiver, expected: &[Byte32]) {
     let mut actual = Vec::with_capacity(expected.len());
     while let Some(result) = receiver.try_recv() {
         match result {
@@ -1350,7 +1325,7 @@ pub(in crate::authority) fn assert_relayed_rejects(receiver: &RelayReceiver, exp
     assert_eq!(actual, expected);
 }
 
-pub(in crate::authority) fn arm_once_before_commit(
+pub(crate) fn arm_once_before_commit(
     pool: &Arc<Pool>,
     f: impl Fn(&Arc<Pool>) + Send + Sync + 'static,
 ) {
@@ -1362,31 +1337,27 @@ pub(in crate::authority) fn arm_once_before_commit(
     }));
 }
 
-pub(in crate::authority) fn fund(pool: &Pool, nonce: u32) -> TransactionView {
+pub(crate) fn fund(pool: &Pool, nonce: u32) -> TransactionView {
     let parent = funded_parent(nonce, 20_000_000_000);
     accept_live(&pool.store, parent.clone(), 1, 1, Status::Pending);
     funded_tx(out(&parent.hash()), 19_999_999_000)
 }
 
-pub(in crate::authority) fn drain_relay(drain: &RelayDrain) -> Vec<TxVerificationResult> {
+pub(crate) fn drain_relay(drain: &RelayDrain) -> Vec<TxVerificationResult> {
     std::iter::from_fn(|| drain.try_recv()).collect()
 }
 
-pub(in crate::authority) async fn drain_outbox(pool: &Pool, sink: RelaySink) {
+pub(crate) async fn drain_outbox(pool: &Pool, sink: RelaySink) {
     pool.close_outbox();
     within(
-        Arc::clone(&pool.store.outbox)
+        Arc::clone(&pool.publisher)
             .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
     )
     .await
     .unwrap();
 }
 
-pub(in crate::authority) async fn observe(
-    pool: &Pool,
-    hash: &Byte32,
-    check: impl Fn(&Entry) -> bool,
-) {
+pub(crate) async fn observe(pool: &Pool, hash: &Byte32, check: impl Fn(&Entry) -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let changed = pool.store.changed.notified();
@@ -1414,7 +1385,7 @@ pub(in crate::authority) async fn observe(
     });
 }
 
-pub(in crate::authority) async fn observe_absent(pool: &Pool, hash: &Byte32) {
+pub(crate) async fn observe_absent(pool: &Pool, hash: &Byte32) {
     within(async {
         loop {
             let changed = pool.store.changed.notified();
@@ -1431,48 +1402,39 @@ pub(in crate::authority) async fn observe_absent(pool: &Pool, hash: &Byte32) {
 }
 
 impl Store {
-    pub(in crate::authority) fn owner_of(&self, hash: &Byte32) -> Option<Arc<Entry>> {
+    pub(crate) fn owner_of(&self, hash: &Byte32) -> Option<Arc<Entry>> {
         self.point(hash).1
     }
 
-    pub(in crate::authority) fn must_owner(&self, hash: &Byte32) -> Arc<Entry> {
+    pub(crate) fn must_owner(&self, hash: &Byte32) -> Arc<Entry> {
         self.point(hash).1.unwrap()
     }
 
-    pub(in crate::authority) fn is_accepted(&self, hash: &Byte32) -> bool {
+    pub(crate) fn is_accepted(&self, hash: &Byte32) -> bool {
         self.point(hash)
             .1
             .is_some_and(|entry| entry.accepted().is_some())
     }
 
-    pub(in crate::authority) fn accept_pending(&self, tx: TransactionView) -> Byte32 {
+    pub(crate) fn accept_pending(&self, tx: TransactionView) -> Byte32 {
         accept(self, tx, 1, 1, Status::Pending)
     }
 
-    pub(in crate::authority) fn accept_proposed(&self, tx: TransactionView) -> Byte32 {
+    pub(crate) fn accept_proposed(&self, tx: TransactionView) -> Byte32 {
         accept(self, tx, 1, 1, Status::Proposed)
     }
 
-    pub(in crate::authority) fn accept_fee(
-        &self,
-        tx: TransactionView,
-        fee: u64,
-        status: Status,
-    ) -> Byte32 {
+    pub(crate) fn accept_fee(&self, tx: TransactionView, fee: u64, status: Status) -> Byte32 {
         accept(self, tx, fee, 1, status)
     }
 
-    pub(in crate::authority) fn accept_status(
-        &self,
-        tx: TransactionView,
-        status: Status,
-    ) -> Byte32 {
+    pub(crate) fn accept_status(&self, tx: TransactionView, status: Status) -> Byte32 {
         accept(self, tx, 1, 1, status)
     }
 }
 
 impl Pool {
-    pub(in crate::authority) async fn local_ok(
+    pub(crate) async fn local_ok(
         &self,
         tx: TransactionView,
     ) -> ckb_types::core::tx_pool::EntryCompleted {
@@ -1482,14 +1444,14 @@ impl Pool {
             .unwrap()
     }
 
-    pub(in crate::authority) async fn local_err(&self, tx: TransactionView) -> Reject {
+    pub(crate) async fn local_err(&self, tx: TransactionView) -> Reject {
         within(self.submit_local(bounded(tx)))
             .await
             .unwrap()
             .unwrap_err()
     }
 
-    pub(in crate::authority) async fn preview_ok(
+    pub(crate) async fn preview_ok(
         &self,
         tx: TransactionView,
     ) -> ckb_types::core::tx_pool::EntryCompleted {
@@ -1499,14 +1461,14 @@ impl Pool {
             .unwrap()
     }
 
-    pub(in crate::authority) async fn preview_err(&self, tx: TransactionView) -> Reject {
+    pub(crate) async fn preview_err(&self, tx: TransactionView) -> Reject {
         within(self.test_accept(bounded(tx)))
             .await
             .unwrap()
             .unwrap_err()
     }
 
-    pub(in crate::authority) async fn remote_ok(
+    pub(crate) async fn remote_ok(
         &self,
         tx: TransactionView,
         cycles: ckb_types::core::Cycle,
@@ -1517,7 +1479,7 @@ impl Pool {
             .unwrap();
     }
 
-    pub(in crate::authority) async fn observe_accepted(&self, hash: &Byte32) {
+    pub(crate) async fn observe_accepted(&self, hash: &Byte32) {
         observe(self, hash, |entry| entry.accepted().is_some()).await;
     }
 }

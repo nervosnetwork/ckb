@@ -7,33 +7,35 @@
 mod graph;
 mod validation;
 
-pub(super) use graph::{
-    aggregates, aggregates_slice, entry_snapshot, removal_order, visit_ancestors,
-};
+#[cfg(test)]
+pub(super) use crate::core::graph::aggregates;
+use crate::core::graph::{affected_count, entry_snapshot};
+pub(super) use graph::removal_order;
 
-use super::{
-    budget::{Amount, Limits, compute_accepted_base_amount},
-    eviction::{self, EvictionKey},
-    ingress,
-    jobs::Verified,
-    model::{
-        Accepted, Aggregate, Entry, Error, NeighborhoodTotals, OutPointKey, Phase,
-        RecoveryTriggers, Source, Status,
-    },
-    notice::{Batch, Class, Effect},
-    residency::AcceptedResolution,
-    state::{AuthorityState, EditBatch, OwnerEdit},
-    store::{CommitNotice, PublishMode, Store},
-};
+use super::{eviction, ingress};
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
+    core::{
+        entry::{
+            Accepted, AcceptedResolution, Aggregate, Amount, Entry, Error, NeighborhoodTotals,
+            OutPointKey, Phase, RecoveryTriggers, Source, Status, Verified,
+            compute_accepted_base_amount,
+        },
+        graph::{accepted, causal_cycle, overflow, walk_ancestor_keys},
+        limits::Limits,
+        outbox::{ActivatedBatch, Batch, Class, Effect},
+        queue::peer_pacing_for_cpu,
+        ranks::{EvictionKey, capacity_rejection},
+        state::{AuthorityState, EditBatch, OwnerEdit},
+        store::{CommitNotice, Store},
+    },
     error::Reject,
     util::{FastHashMap, FastHashSet, compact_packed, fast_hash_map},
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_types::packed::Byte32;
 use ckb_verification::transaction_depends_on_time;
-use graph::{accepted, causal_cycle, overflow, state_ancestors, walk_ancestor_keys};
+use graph::state_ancestors;
 use std::{collections::BTreeSet, sync::Arc};
 use validation::{
     RbfConflicts, enforce_post_verify_min_fee_rate, rbf, resolve_pool_parents,
@@ -97,8 +99,7 @@ fn build_history_entry(
     )?))
 }
 
-/// Membership admission policy. Post-lock publication strategy is controlled
-/// separately by [`PublishMode`].
+/// Membership admission policy.
 #[derive(Clone, Copy)]
 enum Admission<'a> {
     /// Admit or reject a live submission, carrying its detached compact relay
@@ -137,9 +138,9 @@ impl<'a> Admission<'a> {
 
 /// Committed membership decision paired with any reserved post-lock notice batch.
 #[must_use]
-pub(super) struct AdmissionReceipt {
+pub(super) struct AdmissionReceipt<B = Arc<Batch>> {
     pub(super) verdict: Result<(), Reject>,
-    pub(super) notice: Option<Arc<Batch>>,
+    pub(super) notice: Option<B>,
 }
 
 struct AdmissionFacts<'a> {
@@ -211,27 +212,32 @@ impl<'a> PreparedAdmissionInput<'a> {
         })
     }
 
-    /// Commit this prepared candidate using [`PublishMode::Standard`].
+    /// Commit this prepared candidate with standard background publication.
     pub(super) fn commit(
         &mut self,
         store: &Store,
         before: Option<Arc<Entry>>,
     ) -> Result<AdmissionReceipt, Error> {
-        self.commit_with_publish(store, before, PublishMode::Standard)
-    }
-
-    /// Commit this prepared candidate with an explicit [`PublishMode`].
-    pub(super) fn commit_with_publish(
-        &mut self,
-        store: &Store,
-        before: Option<Arc<Entry>>,
-        publish: PublishMode,
-    ) -> Result<AdmissionReceipt, Error> {
         let relay_hash = self
             .compact_hash
             .get_or_insert_with(|| compact_packed(self.facts.candidate.transaction.hash_ref()));
         self.facts
-            .commit_mode(store, before, Admission::Commit { relay_hash }, publish)
+            .commit_standard(store, before, Admission::Commit { relay_hash })
+    }
+
+    /// Commit this prepared candidate and return an RAII [`ActivatedBatch`]
+    /// so `runtime::publisher::Publisher` may attempt inline non-blocking
+    /// publication before waking the background publisher.
+    pub(super) fn commit_deferred(
+        &mut self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+    ) -> Result<AdmissionReceipt<ActivatedBatch>, Error> {
+        let relay_hash = self
+            .compact_hash
+            .get_or_insert_with(|| compact_packed(self.facts.candidate.transaction.hash_ref()));
+        self.facts
+            .commit_deferred(store, before, Admission::Commit { relay_hash })
     }
 
     /// Seed an internal fixture without displacing existing owners or emitting effects.
@@ -241,37 +247,24 @@ impl<'a> PreparedAdmissionInput<'a> {
         store: &Store,
         before: Option<Arc<Entry>>,
     ) -> Result<AdmissionReceipt, Error> {
-        self.facts
-            .commit_mode(store, before, Admission::Plug, PublishMode::Standard)
+        self.facts.commit_standard(store, before, Admission::Plug)
     }
 }
 
 impl AdmissionFacts<'_> {
-    fn commit_mode(
+    fn execute_commit(
         &self,
-        store: &Store,
+        tx: &mut crate::core::store::Commit<'_>,
         before: Option<Arc<Entry>>,
         admission: Admission<'_>,
-        publish: PublishMode,
-    ) -> Result<AdmissionReceipt, Error> {
-        let pacing = admission
-            .is_submission()
-            .then(|| {
-                super::queue::peer_pacing_for_cpu(self.candidate.source, self.verified.spent_cpu())
-            })
-            .flatten();
-        let (verdict, notice) = store.commit_with_publish(publish, |tx| {
-            let retire = before
-                .as_ref()
-                .filter(|entry| Arc::ptr_eq(entry, self.candidate))
-                .cloned();
-            let outcome = match plan_admission_transition(
-                tx.state(),
-                tx.limits(),
-                before,
-                self,
-                admission,
-            )? {
+        pacing: Option<(ckb_network::PeerIndex, std::time::Duration)>,
+    ) -> Result<Result<(), Reject>, Error> {
+        let retire = before
+            .as_ref()
+            .filter(|entry| Arc::ptr_eq(entry, self.candidate))
+            .cloned();
+        let outcome =
+            match plan_admission_transition(tx.state(), tx.limits(), before, self, admission)? {
                 PlannedAdmission::Rejected(reject) => {
                     if admission.is_submission() {
                         let target = match &retire {
@@ -289,16 +282,48 @@ impl AdmissionFacts<'_> {
                     tx.commit(
                         edits,
                         Vec::new(),
-                        CommitNotice::Effects(effects, self.candidate.source.notice_class()),
+                        CommitNotice::Effects(effects, Class::from_source(self.candidate.source)),
                     )?;
                     Ok(())
                 }
             };
-            if let Some((peer, delay)) = pacing {
-                tx.pace_peer(peer, delay);
-            }
-            Ok(outcome)
-        })?;
+        if let Some((peer, delay)) = pacing {
+            tx.pace_peer(peer, delay);
+        }
+        Ok(outcome)
+    }
+
+    fn pacing(
+        &self,
+        admission: Admission<'_>,
+    ) -> Option<(ckb_network::PeerIndex, std::time::Duration)> {
+        admission
+            .is_submission()
+            .then(|| peer_pacing_for_cpu(self.candidate.source, self.verified.spent_cpu()))
+            .flatten()
+    }
+
+    fn commit_standard(
+        &self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+        admission: Admission<'_>,
+    ) -> Result<AdmissionReceipt, Error> {
+        let pacing = self.pacing(admission);
+        let (verdict, notice) =
+            store.commit_with(|tx| self.execute_commit(tx, before, admission, pacing))?;
+        Ok(AdmissionReceipt { verdict, notice })
+    }
+
+    fn commit_deferred(
+        &self,
+        store: &Store,
+        before: Option<Arc<Entry>>,
+        admission: Admission<'_>,
+    ) -> Result<AdmissionReceipt<ActivatedBatch>, Error> {
+        let pacing = self.pacing(admission);
+        let (verdict, notice) =
+            store.commit_deferred(|tx| self.execute_commit(tx, before, admission, pacing))?;
         Ok(AdmissionReceipt { verdict, notice })
     }
 }
@@ -313,17 +338,6 @@ struct PreparedAdmission {
     removed: FastHashSet<[u8; 32]>,
     late_entries: FastHashMap<[u8; 32], OwnerEdit>,
     late_descendants: FastHashSet<[u8; 32]>,
-}
-
-/// Late descendants share the mutation budget with victims. Removing a
-/// late descendant never releases a slot during the same admission.
-pub(super) fn affected_count(
-    removed: &FastHashSet<[u8; 32]>,
-    late_descendants: &FastHashSet<[u8; 32]>,
-) -> usize {
-    removed
-        .len()
-        .saturating_add(late_descendants.difference(removed).count())
 }
 
 struct LateReaders {
@@ -791,7 +805,7 @@ fn plan_multi_edit_admission(
             let reason = if prepared.conflicts.victims.contains(hash) {
                 Reject::RBFRejected(format!("replaced by tx {}", prepared.admitted.hash()))
             } else {
-                eviction::capacity_rejection(accepted(old)?)
+                capacity_rejection(accepted(old)?)
             };
             Ok(RemovalEffect::Reject(reason))
         },
@@ -910,7 +924,7 @@ fn plan_admission_transition(
 }
 
 /// Remove a live owner (and its accepted descendants, leaf-first) atomically.
-pub(super) fn commit_removal(
+pub(crate) fn commit_removal(
     store: &Store,
     root: &Arc<Entry>,
     config: &TxPoolConfig,

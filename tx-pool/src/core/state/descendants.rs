@@ -2,7 +2,7 @@
 //! closure aggregate maintenance for [`AuthorityState`].
 
 use super::{AuthorityState, OwnerEdit, ReaderSet};
-use crate::authority::model::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals};
+use crate::core::entry::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals};
 use crate::util::{FastHashSet, fast_hash_set};
 use std::collections::hash_map::Entry as MapEntry;
 
@@ -29,7 +29,7 @@ pub(super) struct PreparedGraphUpdate {
 
 /// Single authoritative inclusive ancestor-closure sum over any accepted graph
 /// view, reusing caller-owned traversal scratch buffers.
-pub(in crate::authority) fn sum_ancestors_with_scratch<'a>(
+pub(crate) fn sum_ancestors_with_scratch<'a>(
     hash: &[u8; 32],
     own: &'a Accepted,
     limit: usize,
@@ -115,7 +115,7 @@ impl AuthorityState {
     }
 
     /// Bounded descendant closure of `root`, excluding `excluded`, in DFS visit order.
-    pub(in crate::authority) fn descendants_bounded(
+    pub(crate) fn descendants_bounded(
         &self,
         root: &[u8; 32],
         excluded: &FastHashSet<[u8; 32]>,
@@ -128,7 +128,7 @@ impl AuthorityState {
     }
 
     /// Unbounded descendant closure of `root`, excluding `excluded`.
-    pub(in crate::authority) fn descendants_unbounded(
+    pub(crate) fn descendants_unbounded(
         &self,
         root: &[u8; 32],
         excluded: Option<&FastHashSet<[u8; 32]>>,
@@ -139,11 +139,7 @@ impl AuthorityState {
 
     /// Return the exact live descendant closure aggregate (including `hash`
     /// itself) for a validated accepted owner in O(1), without re-probing `owners`.
-    pub(in crate::authority) fn descendant_aggregate_for(
-        &self,
-        hash: &[u8; 32],
-        value: &Accepted,
-    ) -> Aggregate {
+    pub(crate) fn descendant_aggregate_for(&self, hash: &[u8; 32], value: &Accepted) -> Aggregate {
         self.descendants
             .get(hash)
             .copied()
@@ -152,10 +148,7 @@ impl AuthorityState {
 
     /// Return the exact live descendant closure aggregate (including `hash`
     /// itself) for an accepted owner in O(1).
-    pub(in crate::authority) fn descendant_aggregate(
-        &self,
-        hash: &[u8; 32],
-    ) -> Result<Aggregate, Error> {
+    pub(crate) fn descendant_aggregate(&self, hash: &[u8; 32]) -> Result<Aggregate, Error> {
         if let Some(&aggregate) = self.descendants.get(hash) {
             return Ok(aggregate);
         }
@@ -165,7 +158,7 @@ impl AuthorityState {
 
     /// Collect all strict live ancestors of an accepted owner (`|anc| <= max_ancestors_count`)
     /// into caller-owned scratch buffers to avoid per-node heap allocations.
-    pub(in crate::authority) fn strict_ancestors_into(
+    pub(crate) fn strict_ancestors_into(
         &self,
         hash: &[u8; 32],
         ancestors: &mut FastHashSet<[u8; 32]>,
@@ -196,7 +189,7 @@ impl AuthorityState {
     }
 
     /// Collect all strict live ancestors of an accepted owner (`|anc| <= max_ancestors_count`).
-    pub(in crate::authority) fn strict_ancestors(&self, hash: &[u8; 32]) -> FastHashSet<[u8; 32]> {
+    pub(crate) fn strict_ancestors(&self, hash: &[u8; 32]) -> FastHashSet<[u8; 32]> {
         let mut ancestors = FastHashSet::default();
         let mut stack = Vec::new();
         self.strict_ancestors_into(hash, &mut ancestors, &mut stack);
@@ -204,14 +197,14 @@ impl AuthorityState {
     }
 
     /// Count strict accepted descendants of a validated accepted owner in O(1).
-    pub(in crate::authority) fn descendant_count_for(&self, root: &[u8; 32]) -> usize {
+    pub(crate) fn descendant_count_for(&self, root: &[u8; 32]) -> usize {
         self.descendants
             .get(root)
             .map_or(0, |aggregate| aggregate.count.saturating_sub(1))
     }
 
     /// Bounded descendant closure of multiple `roots`, excluding `excluded`.
-    pub(in crate::authority) fn descendants_of_roots(
+    pub(crate) fn descendants_of_roots(
         &self,
         roots: impl IntoIterator<Item = [u8; 32]>,
         excluded: Option<&FastHashSet<[u8; 32]>>,
@@ -223,7 +216,7 @@ impl AuthorityState {
     /// Every strict ancestor is a key in `descendants`. A current rank
     /// index also bounds ancestry for all accepted owners, including Proposed.
     /// If neither proves the limit, the caller must check the affected graph.
-    pub(in crate::authority) fn certifies_ancestor_limit(&self, limit: usize) -> bool {
+    pub(crate) fn certifies_ancestor_limit(&self, limit: usize) -> bool {
         self.descendants.len() < limit || self.unproposed_ranks(limit).is_some()
     }
 
@@ -270,11 +263,7 @@ impl AuthorityState {
 
     /// Inclusive ancestor aggregate for one accepted owner, reusing the warm
     /// pending-rank index when current and within `limit`.
-    pub(in crate::authority) fn ancestor_sum(
-        &self,
-        owner: &Entry,
-        limit: usize,
-    ) -> Result<Aggregate, Error> {
+    pub(crate) fn ancestor_sum(&self, owner: &Entry, limit: usize) -> Result<Aggregate, Error> {
         let hash = owner.hash_bytes();
         let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
@@ -283,7 +272,7 @@ impl AuthorityState {
 
     /// Neighborhood totals for one already-resolved accepted owner, reusing
     /// caller-owned ancestor traversal buffers with zero map lookups.
-    pub(in crate::authority) fn live_total_with_scratch(
+    pub(crate) fn live_total_with_scratch(
         &self,
         hash: &[u8; 32],
         entry: &Entry,

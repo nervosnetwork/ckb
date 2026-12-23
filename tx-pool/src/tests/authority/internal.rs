@@ -1,13 +1,17 @@
 //! Cross-crate `feature = "internal"` and test-only authority fixtures isolated
 //! outside production source files.
 
-use super::super::{
-    jobs::Verified,
-    model::{self, Error, OutPointKey, Premises, Resolved, Status},
-    packing::{PackingError, Selection, TemplatePackingLimits},
-    store::{DependencyFacts, Store},
+use super::super::packing::{Selection, TemplatePackingLimits};
+use crate::{
+    TxEntry,
+    core::{
+        capture::DependencyFacts,
+        entry::{self as model, Error, OutPointKey, Premises, Resolved, Status, Verified},
+        graph::GraphError as PackingError,
+        store::Store,
+    },
+    util::compact_packed,
 };
-use crate::{TxEntry, util::compact_packed};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     bytes::Bytes,
@@ -18,13 +22,14 @@ use ckb_types::{
 use std::{collections::BTreeSet, sync::Arc};
 
 #[cfg(feature = "internal")]
-use super::super::{
-    membership,
-    model::{Entry, Phase, Source},
-    store::Captured,
-};
+use super::super::membership;
 #[cfg(feature = "internal")]
 use super::Pool;
+#[cfg(feature = "internal")]
+use crate::core::{
+    capture::Captured,
+    entry::{Entry, Phase, Source},
+};
 #[cfg(feature = "internal")]
 use crate::{service::BoundedTransaction, util::block_offload};
 

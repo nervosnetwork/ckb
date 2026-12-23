@@ -6,36 +6,27 @@ mod graph;
 mod ordering;
 mod run;
 
+#[cfg(test)]
+pub(super) use crate::core::graph::replay_transactions;
 pub(super) use cache::Cache;
-pub(super) use ordering::executable;
 
-use super::model::{self, Accepted, Error, Status};
-use super::ranks;
-use super::store::DependencyFacts;
-use crate::component::sort_key::{AncestorRank, TransactionPriority};
+use crate::{
+    component::sort_key::{AncestorRank, TransactionPriority},
+    core::{
+        capture::DependencyFacts,
+        entry::{self as model, Accepted, Error, Status},
+        graph::{GraphError as PackingError, Links, SplitLinks},
+        ranks,
+    },
+};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
-    core::{Capacity, Cycle, TransactionView},
+    core::{Capacity, Cycle},
     packed::{Byte32, ProposalShortIdReader},
 };
-use graph::{Graph, Links, SplitLinks};
+use graph::Graph;
 use run::{PackOutcome, PackingCompleteness, PackingRun};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PackingError {
-    Arithmetic,
-    Projection,
-    CausalCycle,
-}
-impl From<PackingError> for Error {
-    fn from(error: PackingError) -> Self {
-        match error {
-            PackingError::Arithmetic => Error::Full("template arithmetic".into()),
-            PackingError::Projection | PackingError::CausalCycle => Error::Fault("template graph"),
-        }
-    }
-}
 
 pub(super) struct Candidate<'a> {
     hash: &'a Byte32,
@@ -86,28 +77,6 @@ enum SelectionGraph {
     /// edge/topological/ancestor arrays allocated.
     Independent,
     Dag(Arc<Graph>),
-}
-
-/// Build persistence replay order directly from accepted owners without
-/// computing miner selection ancestor aggregates.
-pub(in crate::authority) fn replay_transactions(
-    owners: &[Arc<model::Entry>],
-    dependencies: DependencyFacts,
-) -> Result<Vec<TransactionView>, Error> {
-    let candidates = Candidate::capture_with(owners, |_| Status::Pending);
-    if dependencies.no_pool_parents {
-        return Ok(ordering::replay_order(
-            &candidates,
-            None,
-            dependencies.no_spent_deps,
-        )?);
-    }
-    let (_, children, indegree) = Graph::build_links(&candidates)?;
-    Ok(ordering::replay_order(
-        &candidates,
-        Some((&children, indegree)),
-        dependencies.no_spent_deps,
-    )?)
 }
 
 /// Candidate order is the graph's node order. Construction either compiles that

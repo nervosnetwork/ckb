@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Exercise the same registry and text encoder as the HTTP exporter, including
 /// the metric name and its complete label set rather than only gauge handles.
-pub(in crate::authority) fn exported_entries() -> [i64; 3] {
+pub(crate) fn exported_entries() -> [i64; 3] {
     ckb_metrics::handle().expect("metrics enabled for this isolated test");
     let mut bytes = Vec::new();
     ckb_metrics::TextEncoder::new()

@@ -1,19 +1,21 @@
 //! Direct and queued submission, removal and internal fixture admission.
 
 use super::{
-    super::{
-        budget::ActivePermit,
-        ingress,
-        jobs::{self, Resolution, Verified},
-        membership,
-        model::{Entry, Error, FullReason, Phase, Premises, Resolved, Source, hash_key},
-        notice::Batch,
-        store::{PublishMode, Store},
-    },
+    super::{ingress, jobs, membership},
     FastCapacityError, Pool,
 };
 use crate::{
     compute::ComputePermit,
+    core::{
+        entry::{
+            Entry, Error, FullReason, Phase, Premises, Resolution, Resolved, Source, Verified,
+            hash_key,
+        },
+        outbox::Batch,
+        queue::ActivePermit,
+        state::OwnerEdit,
+        store::{CommitNotice, Store},
+    },
     error::Reject,
     service::{BoundedTransaction, LocalRemovalCompetingProgress},
     verification::non_contextual_verify,
@@ -259,8 +261,19 @@ impl Pool {
     ) -> Result<membership::AdmissionReceipt, Error> {
         match decision {
             LocalDecision::Admit(verified) => {
-                membership::PreparedAdmissionInput::new(&ctx.candidate, &verified, &self.config)?
-                    .commit_with_publish(&self.store, ctx.before, PublishMode::Inline)
+                let receipt = membership::PreparedAdmissionInput::new(
+                    &ctx.candidate,
+                    &verified,
+                    &self.config,
+                )?
+                .commit_deferred(&self.store, ctx.before)?;
+                let notice = receipt
+                    .notice
+                    .map(|activated| self.publisher.publish_nonblocking_or_defer(activated));
+                Ok(membership::AdmissionReceipt {
+                    verdict: receipt.verdict,
+                    notice,
+                })
             }
             LocalDecision::Reject(reject, premises) => {
                 let notice = ingress::commit_rejection(
@@ -761,9 +774,9 @@ impl Pool {
                 return Err(Error::Stale);
             }
             tx.commit(
-                super::super::state::OwnerEdit::insert(Arc::clone(&after)),
+                OwnerEdit::insert(Arc::clone(&after)),
                 Vec::new(),
-                super::super::store::CommitNotice::None,
+                CommitNotice::None,
             )
         });
         drop((after, resolved, ctx));

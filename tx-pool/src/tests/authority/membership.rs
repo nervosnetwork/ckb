@@ -959,8 +959,8 @@ fn batched_removal_totals_match_individual_snapshots_with_shared_ancestors_and_d
                 .live_totals(&[*key], config().max_ancestors_count)
                 .unwrap()[key];
             assert_eq!(
-                membership::entry_snapshot(old, totals[key]).unwrap(),
-                membership::entry_snapshot(old, ind).unwrap()
+                crate::core::graph::entry_snapshot(old, totals[key]).unwrap(),
+                crate::core::graph::entry_snapshot(old, ind).unwrap()
             );
         }
     }

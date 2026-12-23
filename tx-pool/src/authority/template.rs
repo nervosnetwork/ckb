@@ -1,23 +1,25 @@
 //! One template driver builds outside Store guards and publishes only while
 //! its lifecycle, selected owners and uncle source remain current.
 
-use super::{
-    model::{Entry, Error},
-    packing::{Cache, TemplatePackingLimits},
-    store::{Store, read_rwlock_until},
-};
+use super::packing::{Cache, TemplatePackingLimits};
 use crate::{
     block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate},
+    core::{
+        capture::TemplateSource,
+        entry::Error,
+        store::{Store, read_rwlock_until_sync},
+    },
     error::BlockAssemblerError,
     util::block_offload,
 };
 use ckb_error::{AnyError, prelude::thiserror};
 use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
 use ckb_systemtime::unix_time_as_millis;
+use ckb_util::parking_lot::{RwLock as ParkingRwLock, RwLockReadGuard};
 use ckb_verification::cache::{ScriptVerificationProof, TxVerificationCache};
 use std::{
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -26,6 +28,21 @@ use tokio::{
     sync::{Notify, RwLock},
     task::JoinSet,
 };
+
+/// Acquire a `parking_lot::RwLock` read guard bounded by `deadline`,
+/// offloading only when contended.
+fn read_rwlock_until<'a, T>(
+    lock: &'a ParkingRwLock<T>,
+    deadline: tokio::time::Instant,
+    timeout_reason: &'static str,
+    check_open: impl Fn() -> Result<(), Error>,
+) -> Result<RwLockReadGuard<'a, T>, Error> {
+    if let Some(guard) = lock.try_read() {
+        check_open()?;
+        return Ok(guard);
+    }
+    block_offload(|| read_rwlock_until_sync(lock, deadline, timeout_reason, check_open))
+}
 
 /// Cap same-tip background template coalescing at 100 ms even when miner
 /// delivery notifications are disabled (`update_interval_millis == 0`).
@@ -36,53 +53,6 @@ fn check_deadline(deadline: tokio::time::Instant) -> Result<(), Error> {
         return Err(Error::Full("template refresh timeout".into()));
     }
     Ok(())
-}
-
-/// Validity follows the lifecycle and selected transaction/proposal owners.
-/// When `removal_revision` matches `AuthorityState::accepted_detach_revision`,
-/// no previously accepted owner could have been removed or replaced, enabling
-/// O(1) validation without scanning `selected_owners`.
-pub(crate) struct TemplateSource {
-    pub(super) view: u64,
-    pub(super) removal_revision: u64,
-    pub(super) selected_owners: Vec<([u8; 32], Weak<Entry>)>,
-}
-
-impl TemplateSource {
-    pub(crate) fn view(&self) -> u64 {
-        self.view
-    }
-
-    /// Build template validity sources and script proofs directly from the
-    /// disjoint proposal (`Pending`) and final selected (`Proposed`) owners.
-    fn from_selected<'s>(
-        view: u64,
-        removal_revision: u64,
-        proposal_owners: impl IntoIterator<Item = &'s Arc<Entry>>,
-        selected: &[Arc<Entry>],
-    ) -> (Self, Vec<ScriptVerificationProof>) {
-        let proposal_iter = proposal_owners.into_iter();
-        let mut selected_owners =
-            Vec::with_capacity(proposal_iter.size_hint().0.saturating_add(selected.len()));
-        for owner in proposal_iter {
-            selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
-        }
-        let mut proofs = Vec::with_capacity(selected.len());
-        for owner in selected {
-            if let Some(proof) = owner.accepted().and_then(|a| a.scripts.proof()) {
-                proofs.push(proof);
-            }
-            selected_owners.push((owner.hash_bytes(), Arc::downgrade(owner)));
-        }
-        (
-            Self {
-                view,
-                removal_revision,
-                selected_owners,
-            },
-            proofs,
-        )
-    }
 }
 
 /// One build and the exact sources that authorize its publication and pruning.
@@ -179,13 +149,18 @@ impl Driver {
         let Some(current) = current else {
             return Ok(None);
         };
-        let valid = match self
-            .store
-            .read_template_at(&current.source, Some(deadline), || ())
-        {
-            Ok(()) => true,
-            Err(Error::Stale) => false,
-            Err(error) => return Err(error),
+        let valid = match self.store.try_read_template_at(&current.source, || ()) {
+            Some(Ok(())) => true,
+            Some(Err(Error::Stale)) => false,
+            Some(Err(error)) => return Err(error),
+            None => match block_offload(|| {
+                self.store
+                    .read_template_at_until(&current.source, deadline, || ())
+            }) {
+                Ok(()) => true,
+                Err(Error::Stale) => false,
+                Err(error) => return Err(error),
+            },
         };
         check_deadline(deadline)?;
         Ok(valid.then_some(current))
@@ -295,7 +270,7 @@ impl Driver {
             }
         }
         let retired: Result<_, CandidateUnclePrune> =
-            self.store.read_template_at(&current.source, None, || {
+            self.store.read_template_at(&current.source, || {
                 self.assembler.publish_template(prune, &current)
             })?;
         // A stale plan also owns uncle payloads; discard it only after the

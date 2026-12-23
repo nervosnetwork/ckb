@@ -1,8 +1,9 @@
 //! Two factual queues with separate locks. Pop releases its lane before acquiring owner guards.
-use super::{
-    budget::{ActiveBudget, ActivePermit},
-    model::{Entry, Error, FullReason, Phase, Source},
-};
+mod active;
+
+pub(crate) use active::{ActiveBudget, ActivePermit};
+
+use super::entry::{Entry, Error, FullReason, Phase, Source};
 use crate::{error::Reject, util::DeadlineCache};
 use ckb_app_config::VerifyOrdering;
 use ckb_network::PeerIndex;
@@ -27,7 +28,7 @@ const PEER_PACING_MAX_DELAY: Duration = Duration::from_secs(2);
 
 /// Compute the work-conserving soft pacing penalty for a completed remote
 /// transaction verification that consumed heavy VM CPU.
-pub(super) fn peer_pacing_for_cpu(
+pub(crate) fn peer_pacing_for_cpu(
     source: Source,
     spent: Duration,
 ) -> Option<(PeerIndex, Duration)> {
@@ -46,7 +47,7 @@ pub(super) fn peer_pacing_for_cpu(
 
 /// Compute the work-conserving soft pacing penalty for a remote transaction
 /// that exhausted the per-transaction VM CPU time budget.
-pub(super) fn peer_pacing_for_timeout(
+pub(crate) fn peer_pacing_for_timeout(
     source: Source,
     reject: &Reject,
 ) -> Option<(PeerIndex, Duration)> {
@@ -61,13 +62,13 @@ pub(super) fn peer_pacing_for_timeout(
 
 /// The queue projection of a runnable owner phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WorkStage {
+pub(crate) enum WorkStage {
     Resolve,
     Verify,
 }
 
 impl WorkStage {
-    pub(super) fn for_phase(phase: &Phase) -> Option<Self> {
+    pub(crate) fn for_phase(phase: &Phase) -> Option<Self> {
         match phase {
             Phase::Resolve => Some(Self::Resolve),
             Phase::Verify(_) => Some(Self::Verify),
@@ -78,7 +79,7 @@ impl WorkStage {
 
 /// A worker's selection range. `Any` compares both queues by their normal key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WorkSelection {
+pub(crate) enum WorkSelection {
     SmallOnly,
     Any,
 }
@@ -170,7 +171,7 @@ impl OwnerQueue {
 }
 
 /// Drained queue lanes kept alive until post-lock drop frees their `BTreeMap`s.
-pub(super) struct RetiredQueues {
+pub(crate) struct RetiredQueues {
     _resolve: Lane,
     _verify: Lane,
 }
@@ -220,7 +221,7 @@ impl Lane {
     }
 }
 
-pub(super) struct Queues {
+pub(crate) struct Queues {
     resolve: Mutex<Lane>,
     verify: Mutex<Lane>,
     total_len: AtomicUsize,
@@ -233,7 +234,7 @@ pub(super) struct Queues {
 }
 
 impl Queues {
-    pub(super) fn new(order: VerifyOrdering, large_threshold: u64) -> Self {
+    pub(crate) fn new(order: VerifyOrdering, large_threshold: u64) -> Self {
         Self {
             resolve: Mutex::new(Lane::default()),
             verify: Mutex::new(Lane::default()),
@@ -253,7 +254,7 @@ impl Queues {
     /// served immediately. Production callers invoke this strictly under
     /// `Store`'s commit write lock (`Commit::pace_peer`) so full generation
     /// resets linearize cleanly with pacing updates.
-    pub(super) fn pace_peer_at(&self, peer: PeerIndex, delay: Duration, now: Instant) {
+    pub(crate) fn pace_peer_at(&self, peer: PeerIndex, delay: Duration, now: Instant) {
         if delay.is_zero() {
             return;
         }
@@ -263,17 +264,17 @@ impl Queues {
         #[cfg(test)]
         self.pace_events
             .lock()
-            .push((peer, super::store::in_state_write_for_test()));
+            .push((peer, crate::util::in_state_write_for_test()));
         self.paced_peers.record(peer, deadline);
     }
 
     #[cfg(test)]
-    pub(super) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
+    pub(crate) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
         std::mem::take(&mut *self.pace_events.lock())
     }
 
     #[cfg(test)]
-    pub(super) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
+    pub(crate) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
         self.pace_peer_at(peer, delay, Instant::now());
     }
 
@@ -307,23 +308,23 @@ impl Queues {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.total_len.load(AtomicOrdering::Acquire) == 0
     }
 
-    pub(super) fn has_verify_work(&self) -> bool {
+    pub(crate) fn has_verify_work(&self) -> bool {
         self.verify_len.load(AtomicOrdering::Acquire) > 0
     }
 
     /// Remaining work in both queues; selected jobs have already been removed.
-    pub(super) fn queued_len(&self) -> usize {
+    pub(crate) fn queued_len(&self) -> usize {
         self.total_len.load(AtomicOrdering::Acquire)
     }
 
     /// Retire resolve and verify lanes while keeping per-peer pacing policy
     /// intact (used by bounded fork recovery, where queued transactions must
     /// re-resolve without forgetting peers' recent heavy VM CPU usage).
-    pub(super) fn take_lanes(&self) -> RetiredQueues {
+    pub(crate) fn take_lanes(&self) -> RetiredQueues {
         let mut resolve = self.resolve.lock();
         let mut verify = self.verify.lock();
         let taken_resolve = std::mem::take(&mut *resolve);
@@ -338,7 +339,7 @@ impl Queues {
 
     /// Retire both lanes and reset peer pacing state (used by full generation
     /// clear/reset).
-    pub(super) fn take(&self) -> RetiredQueues {
+    pub(crate) fn take(&self) -> RetiredQueues {
         let retired = self.take_lanes();
         self.paced_peers.clear();
         retired
@@ -386,7 +387,7 @@ impl Queues {
         })
     }
 
-    pub(super) fn insert(&self, entry: &Arc<Entry>) {
+    pub(crate) fn insert(&self, entry: &Arc<Entry>) {
         let Some(placement) = self.placement(entry) else {
             return;
         };
@@ -398,7 +399,7 @@ impl Queues {
 
     /// Enqueue a batch of freshly installed `Phase::Resolve` entries under one
     /// resolve-lane lock and one atomic length publish.
-    pub(super) fn insert_resolve_batch(&self, entries: &[Arc<Entry>]) {
+    pub(crate) fn insert_resolve_batch(&self, entries: &[Arc<Entry>]) {
         if entries.is_empty() {
             return;
         }
@@ -415,7 +416,7 @@ impl Queues {
         self.add_len(WorkStage::Resolve, added);
     }
 
-    pub(super) fn remove(&self, entry: &Arc<Entry>) {
+    pub(crate) fn remove(&self, entry: &Arc<Entry>) {
         let Some(stage) = WorkStage::for_phase(&entry.phase) else {
             return;
         };
@@ -437,7 +438,7 @@ impl Queues {
     /// Skips key construction and lane locking when the old stage is already
     /// empty, and reuses a single lane mutex when `before` and `after` occupy
     /// the same work stage.
-    pub(super) fn transition(
+    pub(crate) fn transition(
         &self,
         before: Option<&Arc<Entry>>,
         after: Option<&Arc<Entry>>,
@@ -481,7 +482,7 @@ impl Queues {
 
     /// Active memory/peer capacity is reserved before removing the exact item.
     /// Neither this queue nor the budget mutex ever waits for an owner lock.
-    pub(super) fn pop(
+    pub(crate) fn pop(
         &self,
         stage: WorkStage,
         selection: WorkSelection,
@@ -570,5 +571,5 @@ impl Queues {
 }
 
 #[cfg(test)]
-#[path = "../tests/authority/queue.rs"]
+#[path = "../../tests/authority/queue.rs"]
 mod tests;

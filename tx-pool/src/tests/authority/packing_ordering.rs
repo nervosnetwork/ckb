@@ -1,6 +1,11 @@
 use super::*;
-use crate::authority::store::Captured;
-use crate::authority::{model::Status, tests::common};
+use crate::{
+    authority::tests::common,
+    core::{
+        capture::{Captured, DependencyFacts},
+        entry::{OutPointKey, Status},
+    },
+};
 use ckb_snapshot::Snapshot;
 use ckb_types::packed::{Byte32, OutPoint};
 use std::{collections::BTreeSet, sync::Arc};
@@ -268,11 +273,8 @@ fn precedence_subsets_sccs_proposals_and_replay_preserve_graph_contracts() {
     // 4. Replay retains conditional cycles in causal order across every phase.
     for phase in [Status::Pending, Status::Gap, Status::Proposed] {
         let (owners, _, hashes) = mixed_owners(phase);
-        let replay = super::super::replay_transactions(
-            &owners,
-            crate::authority::store::DependencyFacts::default(),
-        )
-        .unwrap();
+        let replay =
+            super::super::replay_transactions(&owners, DependencyFacts::default()).unwrap();
         assert!(
             replay.len() == owners.len()
                 && owners
@@ -869,7 +871,7 @@ fn lazy_selected_conditional_ordering_matches_full_pool_oracle_across_limits() {
 
 #[test]
 fn mixed_replay_preserves_conditional_priority_and_rejects_causal_cycles() {
-    use crate::authority::store::DependencyFacts;
+    use crate::core::capture::DependencyFacts;
 
     let store = common::store();
     let (shared_dep, overlap_dep) = (
@@ -928,12 +930,13 @@ fn mixed_replay_preserves_conditional_priority_and_rejects_causal_cycles() {
             .is_empty()
     );
     let (_, children, indegree) = Graph::build_links(&cands).unwrap();
+    let members: Vec<_> = cands.iter().map(|c| (c.owner(), c.accepted)).collect();
     assert_eq!(
-        replay_order(&cands, Some((&children, indegree.clone())), true),
+        crate::core::graph::replay_order(&members, Some((&children, indegree.clone())), true),
         Err(PackingError::CausalCycle)
     );
     assert_eq!(
-        replay_order(&cands, Some((&children, indegree)), false),
+        crate::core::graph::replay_order(&members, Some((&children, indegree)), false),
         Err(PackingError::CausalCycle)
     );
     for no_spent_deps in [true, false] {

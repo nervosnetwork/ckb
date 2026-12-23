@@ -346,7 +346,7 @@ async fn proposal_promotion_reuses_valid_resolution_rechecks_producers_and_guard
         let source = ingress::remote_source(92.into(), 1).unwrap();
         ingress::commit_ingress(&store, Arc::new(t.clone()), source).unwrap();
         let before = store.must_owner(&t.hash());
-        let (_, jobs::Resolution::Ready(resolved)) =
+        let (_, crate::core::entry::Resolution::Ready(resolved)) =
             jobs::resolve(&store, &before, &config(), None).unwrap()
         else {
             panic!("funded transaction resolves");
@@ -426,7 +426,7 @@ async fn proposal_promotion_reuses_valid_resolution_rechecks_producers_and_guard
             t.clone(),
             ingress::remote_source(93.into(), 1).unwrap(),
         );
-        let (_, jobs::Resolution::Ready(mut resolved)) =
+        let (_, crate::core::entry::Resolution::Ready(mut resolved)) =
             jobs::resolve(&store, &before, &config(), None).unwrap()
         else {
             panic!("funded transaction resolves");

@@ -8,17 +8,87 @@
 //! duplicate priority structs in memory.
 
 use super::{
-    membership,
-    model::{Accepted, Aggregate, Entry, Error, Status},
+    entry::{Accepted, Aggregate, Entry, Error, Status},
+    graph,
 };
 use crate::component::sort_key::{AncestorRank, AncestorsScoreSortKey, TransactionPriority};
+use crate::error::Reject;
 use crate::util::{FastHashMap, fast_hash_map};
 use ckb_snapshot::Snapshot;
-use ckb_types::core::{Capacity, tx_pool::get_transaction_weight};
+use ckb_types::core::{Capacity, FeeRate, tx_pool::get_transaction_weight};
+
+/// The stable part of the eviction order. At any fixed status a leaf has this
+/// rank relative to other leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EvictionKey {
+    fee: FeeRate,
+    arrival: u64,
+    pub(crate) hash: [u8; 32],
+}
+
+impl EvictionKey {
+    pub(crate) fn new(value: &Accepted, arrival: u64, hash: [u8; 32]) -> Self {
+        Self {
+            fee: own_fee_rate(value),
+            arrival,
+            hash,
+        }
+    }
+
+    pub(crate) fn at_status(self, status: Status) -> EvictionRank {
+        EvictionRank {
+            status,
+            fee: self.fee,
+            descendants: 1,
+            arrival: self.arrival,
+            hash: self.hash,
+        }
+    }
+}
+
+/// Smaller ranks are evicted first: pending before gap before proposed, then
+/// lower fee rate, fewer descendants, earlier arrival and smaller hash.
+/// Capacity trimming selects the minimum eligible family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EvictionRank {
+    pub(crate) status: Status,
+    pub(crate) fee: FeeRate,
+    pub(crate) descendants: usize,
+    pub(crate) arrival: u64,
+    pub(crate) hash: [u8; 32],
+}
+
+impl EvictionRank {
+    pub(crate) fn with_descendants(self, descendants: Aggregate) -> Self {
+        let descendants_rate = FeeRate::calculate(
+            descendants.fee(),
+            get_transaction_weight(descendants.bytes, descendants.cycles),
+        );
+        Self {
+            fee: self.fee.max(descendants_rate),
+            descendants: descendants.count,
+            ..self
+        }
+    }
+}
+
+pub(crate) fn own_fee_rate(value: &Accepted) -> FeeRate {
+    FeeRate::calculate(
+        value.fee,
+        get_transaction_weight(value.size, value.scripts.cycles()),
+    )
+}
+
+/// Capacity refusals report the owner's own rate, even when its family
+/// determined the eviction order.
+pub(crate) fn capacity_rejection(value: &Accepted) -> Reject {
+    let rate = own_fee_rate(value);
+    Reject::Full(format!("the fee_rate for this transaction is: {rate}"))
+}
 
 type Priority = TransactionPriority<[u8; 32], AncestorRank>;
 
-pub(super) fn ancestor_rank(
+pub(crate) fn ancestor_rank(
     value: &Accepted,
     entries: usize,
     ancestors_fee: Capacity,
@@ -39,7 +109,7 @@ pub(super) fn ancestor_rank(
     }
 }
 
-pub(super) fn score_parts(
+pub(crate) fn score_parts(
     fee: Capacity,
     size: usize,
     cycles: u64,
@@ -56,7 +126,7 @@ pub(super) fn score_parts(
 }
 
 #[cfg(test)]
-pub(super) fn score(
+pub(crate) fn score(
     value: &Accepted,
     ancestors: Aggregate,
 ) -> Result<AncestorsScoreSortKey, Error> {
@@ -85,18 +155,18 @@ const CHUNK_SPLIT: usize = CHUNK_TARGET * 2;
 const MAX_INLINE_CHUNKS: usize = 256;
 
 #[derive(Default)]
-pub(super) struct RankedPriorities {
+pub(crate) struct RankedPriorities {
     longest: usize,
     chunks: Vec<Vec<Priority>>,
     by_hash: FastHashMap<[u8; 32], Aggregate>,
 }
 
 impl RankedPriorities {
-    pub(super) fn covers(&self, limit: usize) -> bool {
+    pub(crate) fn covers(&self, limit: usize) -> bool {
         self.longest <= limit
     }
 
-    pub(super) fn ancestors(&self, limit: usize, hash: &[u8; 32]) -> Option<Aggregate> {
+    pub(crate) fn ancestors(&self, limit: usize, hash: &[u8; 32]) -> Option<Aggregate> {
         self.covers(limit)
             .then(|| self.by_hash.get(hash).copied())
             .flatten()
@@ -104,13 +174,13 @@ impl RankedPriorities {
 
     /// A rank query sums chunk lengths after its binary search. Bound that
     /// work on an async worker even after sparse removals.
-    pub(super) fn fits_inline(&self) -> bool {
+    pub(crate) fn fits_inline(&self) -> bool {
         self.chunks.len() <= MAX_INLINE_CHUNKS
     }
 
     /// Apply one accepted owner transition incrementally. Returns `false` when
     /// the projection cannot remain exact and must be retired by the caller.
-    pub(super) fn update(
+    pub(crate) fn update(
         &mut self,
         before: Option<(&Entry, Status)>,
         after: Option<(&Entry, Status)>,
@@ -168,7 +238,7 @@ impl RankedPriorities {
 
     /// Retire one pending entry in O(log chunks + chunk_len) without a full
     /// scan. Returns `false` if the member was missing or inconsistent.
-    pub(super) fn remove(&mut self, owner: &Entry) -> bool {
+    pub(crate) fn remove(&mut self, owner: &Entry) -> bool {
         let hash = owner.hash_bytes();
         let Some(sum) = self.by_hash.remove(&hash) else {
             return false;
@@ -192,7 +262,7 @@ impl RankedPriorities {
         true
     }
 
-    pub(super) fn rank(
+    pub(crate) fn rank(
         &self,
         hash: [u8; 32],
         arrival: u64,
@@ -224,7 +294,7 @@ impl RankedPriorities {
     /// Rebuild the complete pending rank index off-lock from a captured accepted
     /// cut, returning both the index and the queried `target` transaction's
     /// inclusive ancestor aggregate from the same single traversal.
-    pub(super) fn rebuild(
+    pub(crate) fn rebuild(
         owners: &[std::sync::Arc<Entry>],
         snapshot: &Snapshot,
         limit: usize,
@@ -236,7 +306,7 @@ impl RankedPriorities {
         let mut pending = Vec::with_capacity(pending_count);
         let mut by_hash = fast_hash_map(pending_count);
         let mut target_ancestors = None;
-        membership::visit_ancestors(owners, limit, |_, owner, value, _, sum| {
+        graph::visit_ancestors(owners, limit, |_, owner, value, _, sum| {
             longest = longest.max(sum.count);
             if owner.hash_bytes() == *target {
                 target_ancestors = Some(sum);

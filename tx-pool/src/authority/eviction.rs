@@ -3,99 +3,28 @@
 //! The index stores only the owner's fee rate and tie-breakers. The proposal
 //! window and surviving descendants determine its rank at eviction time.
 
-use super::{
-    budget::Amount,
-    membership::affected_count,
-    model::{Accepted, Aggregate, Entry, Error, Status},
-    state::{AuthorityState, OwnerEdit},
-};
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
-    error::Reject,
+    core::{
+        entry::{Accepted, Aggregate, Amount, Entry, Error, Status},
+        graph::affected_count,
+        ranks::{EvictionKey, EvictionRank, capacity_rejection},
+        state::{AuthorityState, OwnerEdit},
+    },
     util::{FastHashMap, FastHashSet, fast_hash_map},
 };
-use ckb_types::core::{FeeRate, tx_pool::get_transaction_weight};
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 
-/// The stable part of the order. At any fixed status a leaf has this rank
-/// relative to other leaves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct EvictionKey {
-    fee: FeeRate,
-    arrival: u64,
-    pub(super) hash: [u8; 32],
-}
-
-impl EvictionKey {
-    pub(super) fn new(value: &Accepted, arrival: u64, hash: [u8; 32]) -> Self {
-        Self {
-            fee: own_fee_rate(value),
-            arrival,
-            hash,
-        }
-    }
-
-    pub(super) fn at_status(self, status: Status) -> EvictionRank {
-        EvictionRank {
-            status,
-            fee: self.fee,
-            descendants: 1,
-            arrival: self.arrival,
-            hash: self.hash,
-        }
-    }
-
-    fn in_view(self, state: &AuthorityState) -> Result<EvictionRank, Error> {
-        let owner = state
-            .owner(&self.hash)
-            .ok_or(Error::Fault("eviction bound missing owner"))?;
-        let status = owner
-            .accepted()
-            .ok_or(Error::Stale)?
-            .status(&owner.transaction, &state.snapshot);
-        Ok(self.at_status(status))
-    }
-}
-
-/// Smaller ranks are evicted first: pending before gap before proposed, then
-/// lower fee rate, fewer descendants, earlier arrival and smaller hash.
-/// Capacity trimming selects the minimum eligible family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct EvictionRank {
-    pub(super) status: Status,
-    pub(super) fee: FeeRate,
-    pub(super) descendants: usize,
-    pub(super) arrival: u64,
-    pub(super) hash: [u8; 32],
-}
-
-impl EvictionRank {
-    pub(super) fn with_descendants(self, descendants: Aggregate) -> Self {
-        let descendants_rate = FeeRate::calculate(
-            descendants.fee(),
-            get_transaction_weight(descendants.bytes, descendants.cycles),
-        );
-        Self {
-            fee: self.fee.max(descendants_rate),
-            descendants: descendants.count,
-            ..self
-        }
-    }
-}
-
-pub(super) fn own_fee_rate(value: &Accepted) -> FeeRate {
-    FeeRate::calculate(
-        value.fee,
-        get_transaction_weight(value.size, value.scripts.cycles()),
-    )
-}
-
-/// Capacity refusals report the owner's own rate, even when its family
-/// determined the eviction order.
-pub(super) fn capacity_rejection(value: &Accepted) -> Reject {
-    let rate = own_fee_rate(value);
-    Reject::Full(format!("the fee_rate for this transaction is: {rate}"))
+fn eviction_key_in_view(key: EvictionKey, state: &AuthorityState) -> Result<EvictionRank, Error> {
+    let owner = state
+        .owner(&key.hash)
+        .ok_or(Error::Fault("eviction bound missing owner"))?;
+    let status = owner
+        .accepted()
+        .ok_or(Error::Stale)?
+        .status(&owner.transaction, &state.snapshot);
+    Ok(key.at_status(status))
 }
 
 enum SelectedVictim {
@@ -561,7 +490,7 @@ impl<'a> EvictionPlanner<'a> {
             let bound = if self.impact.all_pending || min_status == Status::Proposed {
                 lower
             } else {
-                key.in_view(self.state)?
+                eviction_key_in_view(*key, self.state)?
             };
             if bound.status > self.candidate_status {
                 continue;

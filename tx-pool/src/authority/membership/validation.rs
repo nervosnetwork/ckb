@@ -5,18 +5,14 @@
 //!   checks (`validate_backing`, `validate_read_before_spend_backing`, `validate_order`),
 //! - Per-root removable family budget enforcement (`validate_family_budget`).
 
-use super::{
-    component_limit,
-    graph::{overflow, state_ancestors},
-};
+use super::{component_limit, graph::state_ancestors};
 use crate::{
-    authority::{
-        jobs::Verified,
-        model::{Accepted, Entry, Error, OutPointKey, hash_key},
-        packing,
+    constants::MAX_POOL_MUTATION_CANDIDATES,
+    core::{
+        entry::{Accepted, Entry, Error, OutPointKey, Verified, hash_key},
+        graph::{executable, overflow},
         state::AuthorityState,
     },
-    constants::MAX_POOL_MUTATION_CANDIDATES,
     error::Reject,
     util::FastHashSet,
 };
@@ -303,7 +299,7 @@ pub(super) fn validate_order<'a>(
         .iter()
         .map(|hash| lookup(hash).map(|accepted| (*hash, accepted)))
         .collect::<Result<Vec<_>, Error>>()?;
-    if !packing::executable(&owners)? {
+    if !executable(&owners)? {
         return Err(Reject::Invalidated(
             "required transactions have incompatible cell read and spend order".into(),
         )

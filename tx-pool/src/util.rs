@@ -111,6 +111,40 @@ impl<F: FnOnce()> Drop for OnDrop<F> {
     }
 }
 
+/// Lock-free wake hook attached by runtime compute pools to active-job budgets
+/// so capacity release resumes waiting workers without coupling `core` to
+/// `runtime::compute`.
+pub(crate) type CapacityWake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+mod test_lock_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static IN_STATE_WRITE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) struct StateWriteTestGuard;
+
+    impl Drop for StateWriteTestGuard {
+        fn drop(&mut self) {
+            IN_STATE_WRITE.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    pub(crate) fn enter_state_write_for_test() -> StateWriteTestGuard {
+        IN_STATE_WRITE.with(|depth| depth.set(depth.get().saturating_add(1)));
+        StateWriteTestGuard
+    }
+
+    pub(crate) fn in_state_write_for_test() -> bool {
+        IN_STATE_WRITE.with(|depth| depth.get() > 0)
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_lock_probe::{enter_state_write_for_test, in_state_write_for_test};
+
 #[cfg(test)]
 #[path = "tests/util.rs"]
 mod util_tests;

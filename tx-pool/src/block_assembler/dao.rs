@@ -5,7 +5,7 @@
 
 use super::BlockAssembler;
 use super::cell_liveness::{CellLivenessMemo, MemoizedChecker};
-use crate::authority::Entry;
+use crate::core::entry::Entry;
 use ckb_dao::DaoCalculator;
 use ckb_error::{AnyError, InternalErrorKind};
 use ckb_logger::debug;

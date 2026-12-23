@@ -5,22 +5,23 @@
 //! `Outbox`. All I/O, VM verification, template construction, callbacks and
 //! payload drops happen outside the lock.
 
+mod claim;
 mod commit;
 
-pub(super) use super::residency::materialize_pool_cell;
-pub(super) use commit::{Commit, CommitNotice, PublishMode};
+pub(crate) use super::entry::materialize_pool_cell;
+pub(crate) use claim::WorkClaim;
 #[cfg(test)]
-pub(super) use commit::{OffLockDropGuard, in_state_write_for_test};
+pub(crate) use commit::OffLockDropGuard;
+pub(crate) use commit::{Commit, CommitNotice};
 
 use super::{
-    budget::{ActiveBudget, Limits},
-    jobs::Job,
-    model::{Entry, Error, OutPointKey, Premises, hash_key},
-    notice::Outbox,
-    queue::{Queues, WorkSelection, WorkStage},
+    capture::{Captured, DependencyFacts, TemplateSource},
+    entry::{Entry, Error, OutPointKey, Premises, hash_key},
+    limits::Limits,
+    outbox::Outbox,
+    queue::{ActiveBudget, Queues, WorkSelection, WorkStage},
     ranks::RankedPriorities,
     state::{AuthorityState, WAKE_PAGE},
-    template::TemplateSource,
 };
 use crate::util::{DeadlineCache, FastHashMap};
 use ckb_app_config::TxPoolConfig;
@@ -47,22 +48,22 @@ use std::{
 use tokio::sync::Notify;
 
 #[cfg(test)]
-#[path = "../tests/authority/concurrency.rs"]
+#[path = "../../tests/authority/concurrency.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "../tests/authority/state_transitions.rs"]
+#[path = "../../tests/authority/state_transitions.rs"]
 mod transition_tests;
 
 /// Single-lock batched read observation for transaction resolution.
 ///
 /// Only accepted pool producers actually found in `state.owners` are stored in
 /// `pool_owners`, so normal on-chain transactions allocate zero prefetch maps.
-pub(super) struct ResolutionObservation {
-    pub(super) view: u64,
-    pub(super) snapshot: Arc<Snapshot>,
-    pub(super) before: Option<Arc<Entry>>,
-    pub(super) pool_owners: FastHashMap<[u8; 32], Arc<Entry>>,
+pub(crate) struct ResolutionObservation {
+    pub(crate) view: u64,
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) before: Option<Arc<Entry>>,
+    pub(crate) pool_owners: FastHashMap<[u8; 32], Arc<Entry>>,
 }
 
 fn observe_point<'a>(
@@ -77,27 +78,6 @@ fn observe_point<'a>(
     Ok(owner.filter(|entry| entry.accepted().is_some()))
 }
 
-/// Coherent snapshot of owners without retaining any authority lock.
-pub(super) struct Captured {
-    pub(super) view: u64,
-    pub(super) snapshot: Arc<Snapshot>,
-    pub(super) owners: Vec<Arc<Entry>>,
-    pub(super) accepted_count: usize,
-    pub(super) proposed_count: usize,
-    pub(super) accepted_revision: u64,
-    pub(super) accepted_detach_revision: u64,
-    pub(super) proposed_revision: u64,
-    pub(super) dependencies: DependencyFacts,
-}
-
-/// Independent proofs from the same cut as the accepted owners. An
-/// uncertified relationship must be derived from the captured bodies.
-#[derive(Clone, Copy, Default)]
-pub(super) struct DependencyFacts {
-    pub(super) no_pool_parents: bool,
-    pub(super) no_spent_deps: bool,
-}
-
 /// Dual rotating cursors across `deadlines` and `accepted_times` sharing one
 /// bounded per-tick expiry budget.
 ///
@@ -105,7 +85,7 @@ pub(super) struct DependencyFacts {
 /// expired entries (preventing starvation even under continuous arrival), while
 /// unused capacity is borrowed by the other index with zero duplicates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ExpiryCursors {
+pub(crate) struct ExpiryCursors {
     deadline: Option<(Instant, [u8; 32])>,
     accepted: Option<(u64, [u8; 32])>,
 }
@@ -157,13 +137,13 @@ fn fill_expired<T: Copy + Ord>(
     }
 }
 /// Snapshot of one dirty dependency's wake page for off-lock DB checks.
-pub(super) struct WakePageSnapshot {
-    pub(super) view: u64,
-    pub(super) snapshot: Arc<Snapshot>,
-    pub(super) key: OutPointKey,
-    pub(super) pass: u64,
-    pub(super) after: Option<[u8; 32]>,
-    pub(super) entries: Vec<Arc<Entry>>,
+pub(crate) struct WakePageSnapshot {
+    pub(crate) view: u64,
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) key: OutPointKey,
+    pub(crate) pass: u64,
+    pub(crate) after: Option<[u8; 32]>,
+    pub(crate) entries: Vec<Arc<Entry>>,
 }
 
 #[cfg(test)]
@@ -176,35 +156,28 @@ pub type VerifyObserverHook = Arc<dyn Fn(&Byte32) + Send + Sync>;
 /// and paused Tokio clock deadlines are observed promptly.
 const RWLOCK_POLL_SLICE: Duration = Duration::from_millis(5);
 
-/// Acquire a `parking_lot::RwLock` read guard bounded by `deadline`.
-///
-/// Uncontended reads return immediately without offloading; contended reads
-/// offload and wait in bounded slices so shutdown, faults and deadline expiry
-/// (including paused Tokio clocks) are observed promptly.
-pub(super) fn read_rwlock_until<'a, T>(
+/// Synchronously poll a contended `parking_lot::RwLock` until `deadline`,
+/// checking `check_open` and deadline expiry (including paused Tokio clocks)
+/// on every slice. Callers on async workers should attempt `try_read()` first
+/// and wrap this helper in `block_offload` only on contention.
+pub(crate) fn read_rwlock_until_sync<'a, T>(
     lock: &'a RwLock<T>,
     deadline: tokio::time::Instant,
     timeout_reason: &'static str,
     check_open: impl Fn() -> Result<(), Error>,
 ) -> Result<RwLockReadGuard<'a, T>, Error> {
-    if let Some(guard) = lock.try_read() {
+    loop {
         check_open()?;
-        return Ok(guard);
-    }
-    crate::util::block_offload(|| {
-        loop {
-            check_open()?;
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(Error::Full(timeout_reason.into()));
-            }
-            let slice = remaining.min(RWLOCK_POLL_SLICE);
-            if let Some(guard) = lock.try_read_for(slice) {
-                check_open()?;
-                return Ok(guard);
-            }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Full(timeout_reason.into()));
         }
-    })
+        let slice = remaining.min(RWLOCK_POLL_SLICE);
+        if let Some(guard) = lock.try_read_for(slice) {
+            check_open()?;
+            return Ok(guard);
+        }
+    }
 }
 
 const BUDGET_COOLDOWN_CAPACITY: usize = 1_024;
@@ -215,7 +188,7 @@ const BUDGET_COOLDOWN_TTL: Duration = Duration::from_secs(30);
 type CooldownKey = ([u8; 32], [u8; 32]);
 
 #[cfg(test)]
-pub(super) type RankRebuildObserverHook = Arc<dyn Fn(usize) + Send + Sync>;
+pub(crate) type RankRebuildObserverHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 /// Acyclic lock hierarchy:
 ///   1. `state: RwLock<AuthorityState>`
@@ -224,15 +197,15 @@ pub(super) type RankRebuildObserverHook = Arc<dyn Fn(usize) + Send + Sync>;
 ///      - `outbox.state`
 ///      - `budget_cooldown`
 ///      - template publication (`candidate_uncles -> current`)
-pub(super) struct Store {
+pub(crate) struct Store {
     #[cfg(test)]
-    pub(super) before_commit: Mutex<Option<BeforeCommitHook>>,
+    pub(crate) before_commit: Mutex<Option<BeforeCommitHook>>,
     #[cfg(any(test, feature = "internal"))]
-    pub(super) verify_observer: Mutex<Option<VerifyObserverHook>>,
+    pub(crate) verify_observer: Mutex<Option<VerifyObserverHook>>,
     #[cfg(test)]
-    pub(super) preview_observer: Mutex<Option<VerifyObserverHook>>,
+    pub(crate) preview_observer: Mutex<Option<VerifyObserverHook>>,
     #[cfg(test)]
-    pub(super) rank_rebuild_observer: Mutex<Option<RankRebuildObserverHook>>,
+    pub(crate) rank_rebuild_observer: Mutex<Option<RankRebuildObserverHook>>,
     #[cfg(test)]
     live_resolved: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -242,19 +215,19 @@ pub(super) struct Store {
     arrival: AtomicU64,
     stopped: AtomicBool,
     faulted: Arc<AtomicBool>,
-    pub(super) budget: Arc<ActiveBudget>,
-    pub(super) outbox: Arc<Outbox>,
+    pub(crate) budget: Arc<ActiveBudget>,
+    pub(crate) outbox: Arc<Outbox>,
     queues: Queues,
     budget_cooldown: DeadlineCache<CooldownKey>,
-    pub(super) changed: Notify,
-    pub(super) template_changed: Notify,
+    pub(crate) changed: Notify,
+    pub(crate) template_changed: Notify,
     /// Publication or a terminal state. Readers must wake even if the driver exits.
-    pub(super) template_updated: Notify,
-    pub(super) work: Notify,
+    pub(crate) template_updated: Notify,
+    pub(crate) work: Notify,
 }
 
 impl Store {
-    pub(super) fn with_runtime_workers(
+    pub(crate) fn with_runtime_workers(
         snapshot: Arc<Snapshot>,
         config: &TxPoolConfig,
         runtime_workers: Option<usize>,
@@ -263,7 +236,7 @@ impl Store {
         Self::with_limits(snapshot, config, limits)
     }
 
-    pub(super) fn with_limits(
+    pub(crate) fn with_limits(
         snapshot: Arc<Snapshot>,
         config: &TxPoolConfig,
         limits: Limits,
@@ -300,15 +273,15 @@ impl Store {
         }))
     }
 
-    pub(super) fn state_read(&self) -> RwLockReadGuard<'_, AuthorityState> {
+    pub(crate) fn state_read(&self) -> RwLockReadGuard<'_, AuthorityState> {
         self.state.read()
     }
 
-    pub(super) fn try_state_read(&self) -> Option<RwLockReadGuard<'_, AuthorityState>> {
+    pub(crate) fn try_state_read(&self) -> Option<RwLockReadGuard<'_, AuthorityState>> {
         self.state.try_read()
     }
 
-    pub(super) fn check_open_with(
+    pub(crate) fn check_open_with(
         &self,
         allow_stopped: bool,
         fault_context: &'static str,
@@ -320,11 +293,11 @@ impl Store {
         }
     }
 
-    pub(super) fn check_open(&self, allow_stopped: bool) -> Result<(), Error> {
+    pub(crate) fn check_open(&self, allow_stopped: bool) -> Result<(), Error> {
         self.check_open_with(allow_stopped, "closed generation")
     }
 
-    pub(super) fn should_continue(&self, fault_context: &'static str) -> Result<bool, Error> {
+    pub(crate) fn should_continue(&self, fault_context: &'static str) -> Result<bool, Error> {
         // Sample `stopped` before `faulted` so `Pool::fault()` (`faulted = true`
         // followed by `stopped = true`) can never be observed as a clean stop.
         let stopped = self.is_stopped();
@@ -335,24 +308,13 @@ impl Store {
         }
     }
 
-    pub(super) fn open_state_read(&self) -> Result<RwLockReadGuard<'_, AuthorityState>, Error> {
+    pub(crate) fn open_state_read(&self) -> Result<RwLockReadGuard<'_, AuthorityState>, Error> {
         let state = self.state.read();
         self.check_open(true)?;
         Ok(state)
     }
 
-    /// Acquire `state.read()` bounded by `deadline`, checking fault/stop and
-    /// virtual/wall-clock expiry if a writer holds the lock.
-    fn open_state_read_until(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<RwLockReadGuard<'_, AuthorityState>, Error> {
-        read_rwlock_until(&self.state, deadline, "template refresh timeout", || {
-            self.check_open(false)
-        })
-    }
-
-    pub(super) fn is_tx_budget_cooled_down(&self, tx: &TransactionView, now: Instant) -> bool {
+    pub(crate) fn is_tx_budget_cooled_down(&self, tx: &TransactionView, now: Instant) -> bool {
         self.budget_cooldown.has_active(now)
             && self.budget_cooldown.is_active(
                 &(hash_key(tx.hash_ref()), hash_key(&tx.witness_hash())),
@@ -361,25 +323,25 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub(super) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
+    pub(crate) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
         self.queues.pace_peer(peer, delay);
     }
 
     #[cfg(test)]
-    pub(super) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
+    pub(crate) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
         self.queues.take_pace_events()
     }
 
-    pub(super) fn view(&self) -> u64 {
+    pub(crate) fn view(&self) -> u64 {
         self.state.read().view
     }
 
-    pub(super) fn snapshot(&self) -> (u64, Arc<Snapshot>) {
+    pub(crate) fn snapshot(&self) -> (u64, Arc<Snapshot>) {
         let state = self.state.read();
         (state.view, Arc::clone(&state.snapshot))
     }
 
-    pub(super) fn next_arrival(&self) -> Result<u64, Error> {
+    pub(crate) fn next_arrival(&self) -> Result<u64, Error> {
         match self
             .arrival
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -395,13 +357,13 @@ impl Store {
 
     /// Publish the terminal fault flag synchronously (safe to call while
     /// holding `state.write()` before releasing the lock).
-    pub(super) fn mark_faulted(&self) {
+    pub(crate) fn mark_faulted(&self) {
         if !self.faulted.swap(true, Ordering::SeqCst) {
             crate::metrics::record_failure(crate::metrics::FailureBoundary::TypedFault);
         }
     }
 
-    pub(super) fn fault(&self) {
+    pub(crate) fn fault(&self) {
         self.mark_faulted();
         self.changed.notify_waiters();
         self.template_changed.notify_waiters();
@@ -414,25 +376,25 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub(super) fn arrival_counter_for_test(&self) -> u64 {
+    pub(crate) fn arrival_counter_for_test(&self) -> u64 {
         self.arrival.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
-    pub(super) fn track_live_resolved(&self) -> super::model::LiveResolvedGuard {
-        super::model::LiveResolvedGuard::new(&self.live_resolved)
+    pub(crate) fn track_live_resolved(&self) -> super::entry::LiveResolvedGuard {
+        super::entry::LiveResolvedGuard::new(&self.live_resolved)
     }
 
     #[cfg(test)]
-    pub(super) fn live_resolved_for_test(&self) -> usize {
+    pub(crate) fn live_resolved_for_test(&self) -> usize {
         self.live_resolved.load(Ordering::SeqCst)
     }
 
-    pub(super) fn is_faulted(&self) -> bool {
+    pub(crate) fn is_faulted(&self) -> bool {
         self.faulted.load(Ordering::SeqCst)
     }
 
-    pub(super) fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.work.notify_waiters();
         self.changed.notify_waiters();
@@ -440,15 +402,15 @@ impl Store {
         self.template_updated.notify_waiters();
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    pub(super) fn is_current(&self, entry: &Arc<Entry>) -> bool {
+    pub(crate) fn is_current(&self, entry: &Arc<Entry>) -> bool {
         self.state.read().is_owner(entry)
     }
 
-    pub(super) fn get(
+    pub(crate) fn get(
         &self,
         hash: &Byte32,
         premises: &mut Premises,
@@ -460,7 +422,7 @@ impl Store {
 
     /// Observe chain view, snapshot, optional own entry, and every prefetched
     /// outpoint's spender/producer under one single short `state.read()`.
-    pub(super) fn observe_resolution(
+    pub(crate) fn observe_resolution(
         &self,
         own_hash: Option<&Byte32>,
         points: &[OutPointKey],
@@ -489,7 +451,7 @@ impl Store {
         })
     }
 
-    pub(super) fn observe_point_premises(
+    pub(crate) fn observe_point_premises(
         &self,
         key: OutPointKey,
         premises: &mut Premises,
@@ -498,7 +460,7 @@ impl Store {
     }
 
     /// Observe spender/producer under one short read lock, then copy detached payload off-lock.
-    pub(super) fn resolve_pool_cell(
+    pub(crate) fn resolve_pool_cell(
         &self,
         point: &OutPoint,
         byte_limit: usize,
@@ -512,11 +474,11 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub(super) fn check_premises(&self, view: u64, premises: &Premises) -> Result<(), Error> {
+    pub(crate) fn check_premises(&self, view: u64, premises: &Premises) -> Result<(), Error> {
         self.open_state_read()?.validate_premises(view, premises)
     }
 
-    pub(super) fn validate_preview_premises(
+    pub(crate) fn validate_preview_premises(
         &self,
         view: u64,
         premises: &Premises,
@@ -526,7 +488,7 @@ impl Store {
         self.open_state_read()?.validate_premises(view, premises)
     }
 
-    pub(super) fn snapshot_checked(
+    pub(crate) fn snapshot_checked(
         &self,
         view: u64,
         premises: &Premises,
@@ -536,7 +498,7 @@ impl Store {
         Ok(Arc::clone(&state.snapshot))
     }
 
-    pub(super) fn check_accepted_revision(
+    pub(crate) fn check_accepted_revision(
         &self,
         view: u64,
         accepted_revision: u64,
@@ -549,19 +511,11 @@ impl Store {
         }
     }
 
-    /// Validate a `TemplateSource` under one short read guard (optionally
-    /// bounded by `deadline`) and run `publish`. O(1) when
-    /// `accepted_detach_revision` is unchanged since template capture.
-    pub(super) fn read_template_at<R>(
-        &self,
+    fn validate_template_guard<R>(
+        state: &AuthorityState,
         source: &TemplateSource,
-        deadline: Option<tokio::time::Instant>,
         publish: impl FnOnce() -> R,
     ) -> Result<R, Error> {
-        let state = match deadline {
-            Some(deadline) => self.open_state_read_until(deadline)?,
-            None => self.open_state_read()?,
-        };
         if state.view != source.view {
             return Err(Error::Stale);
         }
@@ -579,11 +533,51 @@ impl Store {
         Ok(publish())
     }
 
-    pub(super) fn capture_all(&self) -> Captured {
+    /// Validate a `TemplateSource` under one short blocking read guard and run
+    /// `publish`. O(1) when `accepted_detach_revision` is unchanged.
+    pub(crate) fn read_template_at<R>(
+        &self,
+        source: &TemplateSource,
+        publish: impl FnOnce() -> R,
+    ) -> Result<R, Error> {
+        let state = self.open_state_read()?;
+        Self::validate_template_guard(&state, source, publish)
+    }
+
+    /// Non-blocking template validation fast path returning `None` when
+    /// `state` is write-contended so runtime callers can offload only on contention.
+    pub(crate) fn try_read_template_at<R>(
+        &self,
+        source: &TemplateSource,
+        publish: impl FnOnce() -> R,
+    ) -> Option<Result<R, Error>> {
+        let state = self.state.try_read()?;
+        Some(
+            self.check_open(false)
+                .and_then(|()| Self::validate_template_guard(&state, source, publish)),
+        )
+    }
+
+    /// Pure-sync deadline-bounded template validation for contended callers
+    /// (invoked inside `block_offload` by `runtime::template`).
+    pub(crate) fn read_template_at_until<R>(
+        &self,
+        source: &TemplateSource,
+        deadline: tokio::time::Instant,
+        publish: impl FnOnce() -> R,
+    ) -> Result<R, Error> {
+        let state =
+            read_rwlock_until_sync(&self.state, deadline, "template refresh timeout", || {
+                self.check_open(false)
+            })?;
+        Self::validate_template_guard(&state, source, publish)
+    }
+
+    pub(crate) fn capture_all(&self) -> Captured {
         self.capture(false)
     }
 
-    pub(super) fn capture_accepted(&self) -> Captured {
+    pub(crate) fn capture_accepted(&self) -> Captured {
         self.capture(true)
     }
 
@@ -608,7 +602,7 @@ impl Store {
         }
     }
 
-    pub(super) fn install_unproposed_ranks(
+    pub(crate) fn install_unproposed_ranks(
         &self,
         view: u64,
         accepted_revision: u64,
@@ -629,7 +623,7 @@ impl Store {
 
     /// Capture both entry-band and residency counters under one short read
     /// guard and publish them after lock release.
-    pub(super) fn publish_metrics(&self) {
+    pub(crate) fn publish_metrics(&self) {
         if ckb_metrics::handle().is_none() {
             return;
         }
@@ -666,23 +660,23 @@ impl Store {
         );
     }
 
-    pub(super) fn has_queued_work(&self) -> bool {
+    pub(crate) fn has_queued_work(&self) -> bool {
         !self.queues.is_empty()
     }
 
-    pub(super) fn queued_len(&self) -> usize {
+    pub(crate) fn queued_len(&self) -> usize {
         self.queues.queued_len()
     }
 
-    pub(super) fn has_verify_work(&self) -> bool {
+    pub(crate) fn has_verify_work(&self) -> bool {
         self.queues.has_verify_work()
     }
 
-    pub(super) fn pop(
+    pub(crate) fn pop(
         self: &Arc<Self>,
         stage: WorkStage,
         selection: WorkSelection,
-    ) -> Result<Option<Job>, Error> {
+    ) -> Result<Option<WorkClaim>, Error> {
         if self.is_stopped() {
             return Ok(None);
         }
@@ -693,10 +687,10 @@ impl Store {
             let state = self.state.read();
             state.is_owner(&entry).then_some(state.view)
         };
-        Ok(view.map(|view| Job::new(Arc::clone(self), entry, view, permit)))
+        Ok(view.map(|view| WorkClaim::new(Arc::clone(self), entry, view, permit)))
     }
 
-    pub(super) fn wake_page(&self, cursor: &mut Option<OutPointKey>) -> Option<WakePageSnapshot> {
+    pub(crate) fn wake_page(&self, cursor: &mut Option<OutPointKey>) -> Option<WakePageSnapshot> {
         let state = self.state.read();
         let key = *cursor
             .as_ref()
@@ -733,7 +727,7 @@ impl Store {
         })
     }
 
-    pub(super) fn expired(
+    pub(crate) fn expired(
         &self,
         now: Instant,
         accepted_before: u64,
@@ -789,7 +783,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub(super) fn run_preview_observer(&self, hash: &Byte32) {
+    pub(crate) fn run_preview_observer(&self, hash: &Byte32) {
         let hook = self.preview_observer.lock().clone();
         if let Some(hook) = hook {
             hook(hash);
@@ -797,13 +791,13 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub(super) fn record_resolve_prefetched(&self) {
+    pub(crate) fn record_resolve_prefetched(&self) {
         self.resolve_prefetched_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(test)]
-    pub(super) fn resolve_prefetched_calls(&self) -> usize {
+    pub(crate) fn resolve_prefetched_calls(&self) -> usize {
         self.resolve_prefetched_calls
             .load(std::sync::atomic::Ordering::SeqCst)
     }

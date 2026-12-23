@@ -1,15 +1,15 @@
 //! Owner edit preflight validation and atomic index transitions for [`AuthorityState`].
 
 use super::{
-    AuthorityState, CommitOutcome, checked_dec, checked_inc, clear_if_owner,
+    AuthorityState, CommitOutcome, UsageTransition, checked_dec, checked_inc, clear_if_owner,
     descendants::PreparedGraphUpdate, insert_reader, remove_reader,
 };
 use crate::{
-    authority::{
-        budget::{Limits, UsageTransition},
-        eviction::EvictionKey,
-        model::{Accepted, Aggregate, Entry, Error, OutPointKey, Phase, Status, proposal_key},
+    core::{
+        entry::{Accepted, Aggregate, Entry, Error, OutPointKey, Phase, Status, proposal_key},
+        limits::Limits,
         queue::Queues,
+        ranks::EvictionKey,
     },
     util::{FastHashMap, FastHashSet, fast_hash_map},
 };
@@ -47,30 +47,27 @@ enum OwnerTransition {
 /// Sealed constructors derive the owner hash directly from the entries and make
 /// arbitrary `Accepted -> Accepted` drift unrepresentable: accepted owners can
 /// only adjust live pool parents via [`OwnerEdit::update_accepted_parents`].
-pub(in crate::authority) struct OwnerEdit {
-    pub(in crate::authority) hash: [u8; 32],
+pub(crate) struct OwnerEdit {
+    pub(crate) hash: [u8; 32],
     transition: OwnerTransition,
 }
 
 impl OwnerEdit {
-    pub(in crate::authority) fn insert(after: Arc<Entry>) -> Self {
+    pub(crate) fn insert(after: Arc<Entry>) -> Self {
         Self {
             hash: after.hash_bytes(),
             transition: OwnerTransition::Insert(after),
         }
     }
 
-    pub(in crate::authority) fn remove(before: Arc<Entry>) -> Self {
+    pub(crate) fn remove(before: Arc<Entry>) -> Self {
         Self {
             hash: before.hash_bytes(),
             transition: OwnerTransition::Remove(before),
         }
     }
 
-    pub(in crate::authority) fn replace(
-        before: Arc<Entry>,
-        after: Arc<Entry>,
-    ) -> Result<Self, Error> {
+    pub(crate) fn replace(before: Arc<Entry>, after: Arc<Entry>) -> Result<Self, Error> {
         let hash = before.hash_bytes();
         if hash != after.hash_bytes() {
             return Err(Error::Fault("edit hash mismatch"));
@@ -85,7 +82,7 @@ impl OwnerEdit {
     }
 
     #[cfg(test)]
-    pub(in crate::authority) fn from_pair(
+    pub(crate) fn from_pair(
         before: Option<Arc<Entry>>,
         after: Option<Arc<Entry>>,
     ) -> Result<Option<Self>, Error> {
@@ -98,7 +95,7 @@ impl OwnerEdit {
         }
     }
 
-    pub(in crate::authority) fn admit(
+    pub(crate) fn admit(
         before: Option<Arc<Entry>>,
         after: Arc<Entry>,
         ancestors: Aggregate,
@@ -124,7 +121,7 @@ impl OwnerEdit {
         })
     }
 
-    pub(in crate::authority) fn update_accepted_parents(
+    pub(crate) fn update_accepted_parents(
         before: Arc<Entry>,
         parents: BTreeSet<[u8; 32]>,
     ) -> Result<Self, Error> {
@@ -135,7 +132,7 @@ impl OwnerEdit {
         })
     }
 
-    pub(in crate::authority) fn before_arc(&self) -> Option<&Arc<Entry>> {
+    pub(crate) fn before_arc(&self) -> Option<&Arc<Entry>> {
         match &self.transition {
             OwnerTransition::Insert(_) => None,
             OwnerTransition::Remove(before)
@@ -145,7 +142,7 @@ impl OwnerEdit {
         }
     }
 
-    pub(in crate::authority) fn after_arc(&self) -> Option<&Arc<Entry>> {
+    pub(crate) fn after_arc(&self) -> Option<&Arc<Entry>> {
         match &self.transition {
             OwnerTransition::Remove(_) => None,
             OwnerTransition::Insert(after)
@@ -155,27 +152,27 @@ impl OwnerEdit {
         }
     }
 
-    pub(in crate::authority) fn before(&self) -> Option<&Entry> {
+    pub(crate) fn before(&self) -> Option<&Entry> {
         self.before_arc().map(Arc::as_ref)
     }
 
-    pub(in crate::authority) fn after(&self) -> Option<&Entry> {
+    pub(crate) fn after(&self) -> Option<&Entry> {
         self.after_arc().map(Arc::as_ref)
     }
 
-    pub(in crate::authority) fn before_accepted(&self) -> Option<&Accepted> {
+    pub(crate) fn before_accepted(&self) -> Option<&Accepted> {
         self.before().and_then(Entry::accepted)
     }
 
-    pub(in crate::authority) fn after_accepted(&self) -> Option<&Accepted> {
+    pub(crate) fn after_accepted(&self) -> Option<&Accepted> {
         self.after().and_then(Entry::accepted)
     }
 
-    pub(in crate::authority) fn affects_accepted(&self) -> bool {
+    pub(crate) fn affects_accepted(&self) -> bool {
         self.before_accepted().is_some() || self.after_accepted().is_some()
     }
 
-    pub(in crate::authority) fn ancestors(&self) -> Option<Aggregate> {
+    pub(crate) fn ancestors(&self) -> Option<Aggregate> {
         match self.transition {
             OwnerTransition::Admit { ancestors, .. } => Some(ancestors),
             _ => None,
@@ -191,14 +188,14 @@ impl OwnerEdit {
         }
     }
 
-    pub(in crate::authority) fn is_parent_update(&self) -> bool {
+    pub(crate) fn is_parent_update(&self) -> bool {
         matches!(
             self.transition,
             OwnerTransition::UpdateAcceptedParents { .. }
         )
     }
 
-    pub(in crate::authority) fn retires_accepted(&self) -> bool {
+    pub(crate) fn retires_accepted(&self) -> bool {
         self.before_accepted().is_some() && self.after_accepted().is_none()
     }
 }
@@ -206,7 +203,7 @@ impl OwnerEdit {
 /// Stack-first batch of owner edits carrying an optional eviction boundary hint.
 /// Keeping `One` and `Many` as disjoint enum variants keeps `EditBatch` compact
 /// on the single-owner fast path with zero heap allocation.
-pub(in crate::authority) enum EditBatch {
+pub(crate) enum EditBatch {
     One(OwnerEdit),
     Many {
         edits: Vec<OwnerEdit>,
@@ -227,11 +224,11 @@ impl From<Vec<OwnerEdit>> for EditBatch {
 }
 
 impl EditBatch {
-    pub(in crate::authority) fn many(edits: Vec<OwnerEdit>) -> Self {
+    pub(crate) fn many(edits: Vec<OwnerEdit>) -> Self {
         Self::many_with_first_pending(edits, None)
     }
 
-    pub(in crate::authority) fn many_with_first_pending(
+    pub(crate) fn many_with_first_pending(
         edits: Vec<OwnerEdit>,
         first_pending: Option<EvictionKey>,
     ) -> Self {
@@ -241,7 +238,7 @@ impl EditBatch {
         }
     }
 
-    pub(in crate::authority) fn as_slice(&self) -> &[OwnerEdit] {
+    pub(crate) fn as_slice(&self) -> &[OwnerEdit] {
         match self {
             Self::One(edit) => std::slice::from_ref(edit),
             Self::Many { edits, .. } => edits,
@@ -269,7 +266,7 @@ impl AuthorityState {
     /// Check all recoverable preflight conditions BEFORE reserving outbox
     /// notices or mutating live state, returning the verified net account
     /// transition for [`Self::apply_edits`].
-    pub(in crate::authority) fn preflight_edits(
+    pub(crate) fn preflight_edits(
         &self,
         edits: &[OwnerEdit],
         limits: &Limits,
@@ -411,7 +408,7 @@ impl AuthorityState {
     /// 1. For each edit detach its old owner, install its replacement and update indexes.
     /// 2. Register new `Waiting`/`Replaced` rows against the final `spenders` table.
     /// 3. Fire dependency wakes when waiters exist.
-    pub(in crate::authority) fn apply_edits(
+    pub(crate) fn apply_edits(
         &mut self,
         mut batch: EditBatch,
         mut extra_wake_keys: Vec<OutPointKey>,

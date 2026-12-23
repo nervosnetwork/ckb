@@ -1,17 +1,20 @@
 //! Public values derived from coherent immutable owners. Full projections are
 //! called only while a service read slot owns their bounded scratch lifetime.
-use super::{
-    budget::Amount,
-    membership,
-    model::{
-        Accepted, Aggregate, Entry, Error, NeighborhoodTotals, OutPointKey, Phase, Status, hash_key,
+use super::packing::Selection;
+use crate::{
+    core::{
+        capture::Captured,
+        entry::{
+            Accepted, Aggregate, Amount, Entry, Error, NeighborhoodTotals, OutPointKey, Phase,
+            Status, hash_key,
+        },
+        graph::aggregates_slice,
+        ranks::{self, RankedPriorities},
+        state::AuthorityState,
+        store::Store,
     },
-    packing::Selection,
-    ranks::{self, RankedPriorities},
-    state::AuthorityState,
-    store::{Captured, Store},
+    util::compact_packed,
 };
-use crate::util::compact_packed;
 use ckb_app_config::TxPoolConfig;
 use ckb_fee_estimator::FeeSample;
 use ckb_snapshot::Snapshot;
@@ -154,7 +157,7 @@ pub(super) fn transaction(
     }))
 }
 
-pub(super) fn summary(store: &Store, config: &TxPoolConfig) -> Result<TxPoolInfo, Error> {
+pub(crate) fn summary(store: &Store, config: &TxPoolConfig) -> Result<TxPoolInfo, Error> {
     let summary = store.capture_summary();
     Ok(TxPoolInfo {
         tip_hash: summary.snapshot.tip_hash(),
@@ -221,20 +224,14 @@ pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
     let totals = if dependencies.no_pool_parents {
         None
     } else if owners.len() == accepted_count {
-        Some(membership::aggregates_slice(
-            &owners,
-            config.max_ancestors_count,
-        )?)
+        Some(aggregates_slice(&owners, config.max_ancestors_count)?)
     } else {
         let accepted: Vec<&Entry> = owners
             .iter()
             .filter(|owner| owner.accepted().is_some())
             .map(Arc::as_ref)
             .collect();
-        Some(membership::aggregates_slice(
-            &accepted,
-            config.max_ancestors_count,
-        )?)
+        Some(aggregates_slice(&accepted, config.max_ancestors_count)?)
     };
     let mut totals_iter = totals.map(IntoIterator::into_iter);
     let status_lookup = snapshot.proposals().status_lookup(accepted_count);
@@ -610,16 +607,16 @@ impl<'a> DetailView<'a> {
     }
 }
 
-pub(super) struct CompactLookup {
-    pub(super) snapshot: Arc<Snapshot>,
-    pub(super) live: Vec<(ProposalShortId, Arc<Entry>)>,
-    pub(super) committed: Vec<(ProposalShortId, [u8; 32])>,
+pub(crate) struct CompactLookup {
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) live: Vec<(ProposalShortId, Arc<Entry>)>,
+    pub(crate) committed: Vec<(ProposalShortId, [u8; 32])>,
 }
 
 impl Store {
     /// Keep unknown, committed-only and capacity-evicted IDs in input
     /// order, including repeats. A blocked replacement still has to wait.
-    pub(super) fn filter_fresh_proposals(
+    pub(crate) fn filter_fresh_proposals(
         &self,
         mut ids: Vec<ProposalShortId>,
     ) -> Vec<ProposalShortId> {
@@ -632,7 +629,7 @@ impl Store {
         ids
     }
 
-    pub(super) fn compact_lookup(&self, ids: &[ProposalShortId]) -> CompactLookup {
+    pub(crate) fn compact_lookup(&self, ids: &[ProposalShortId]) -> CompactLookup {
         let mut live = Vec::with_capacity(ids.len());
         let mut committed = Vec::new();
         let state = self.state_read();

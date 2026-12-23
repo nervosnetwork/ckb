@@ -200,7 +200,7 @@ impl FittedTemplate<'_> {
 
     pub(crate) fn calc_dao(
         &self,
-        owners: &mut Vec<Arc<crate::authority::Entry>>,
+        owners: &mut Vec<Arc<crate::core::entry::Entry>>,
     ) -> Result<packed::Byte32, AnyError> {
         BlockAssembler::calc_dao(
             self.context.snapshot,
@@ -213,9 +213,9 @@ impl FittedTemplate<'_> {
 
     pub(crate) fn finish(
         self,
-        selected: &[Arc<crate::authority::Entry>],
+        selected: &[Arc<crate::core::entry::Entry>],
         dao: packed::Byte32,
-        source: crate::authority::TemplateSource,
+        source: crate::core::capture::TemplateSource,
     ) -> Result<(Arc<CurrentTemplate>, CandidateUnclePrune), BlockAssemblerError> {
         let work_id = BlockAssembler::next_work_id(&self.context.assembler.work_id)?;
         let current = CurrentTemplate::build(

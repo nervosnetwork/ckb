@@ -2,10 +2,10 @@
 //! post-lock effect activation for [`Store`].
 
 use super::{BUDGET_COOLDOWN_TTL, Store};
-use crate::authority::{
-    budget::Limits,
-    model::{Entry, Error, OutPointKey, Source},
-    notice::{Batch, Class, Effect, PreparedBatch},
+use crate::core::{
+    entry::{Entry, Error, OutPointKey, Source},
+    limits::Limits,
+    outbox::{ActivatedBatch, Batch, Class, Effect, PreparedBatch},
     state::{
         AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit, RecoverySeed,
     },
@@ -55,7 +55,7 @@ impl ReorgGate {
     }
 }
 
-pub(in crate::authority) struct ReorgPriorityGuard<'a> {
+pub(crate) struct ReorgPriorityGuard<'a> {
     gate: &'a ReorgGate,
 }
 
@@ -75,25 +75,20 @@ impl Drop for ReorgPriorityGuard<'_> {
 /// Pre-built [`PreparedBatch`]es stay owned by the caller across `Error::Full`
 /// and `Error::Stale` retries so heavy effect payloads are neither rebuilt nor
 /// dropped while holding `AuthorityState`'s write lock.
-pub(in crate::authority) enum CommitNotice<'a> {
+pub(crate) enum CommitNotice<'a> {
     None,
     Effects(Vec<Effect>, Class),
     Prepared(&'a mut Option<PreparedBatch>),
 }
 
-#[cfg(test)]
-thread_local! {
-    static IN_STATE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Test-only drop probe asserting that heavy prepared plans are never dropped
 /// while the calling thread still holds `AuthorityState`'s write lock.
 #[cfg(test)]
-pub(in crate::authority) struct OffLockDropGuard;
+pub(crate) struct OffLockDropGuard;
 
 #[cfg(test)]
 impl OffLockDropGuard {
-    pub(in crate::authority) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self
     }
 }
@@ -102,15 +97,10 @@ impl OffLockDropGuard {
 impl Drop for OffLockDropGuard {
     fn drop(&mut self) {
         assert!(
-            !IN_STATE_WRITE.with(std::cell::Cell::get),
+            !crate::util::in_state_write_for_test(),
             "reorg plan must drop strictly after releasing state.write()"
         );
     }
-}
-
-#[cfg(test)]
-pub(in crate::authority) fn in_state_write_for_test() -> bool {
-    IN_STATE_WRITE.with(std::cell::Cell::get)
 }
 
 /// Exclusive single-writer transaction context inside [`Store::commit_with`].
@@ -118,7 +108,7 @@ pub(in crate::authority) fn in_state_write_for_test() -> bool {
 /// `state` stays private so every mutation passes through a verified capability
 /// method (`preflight -> reserve -> apply`), making bypassed preflight or
 /// unlogged index writes unrepresentable outside this module.
-pub(in crate::authority) struct Commit<'a> {
+pub(crate) struct Commit<'a> {
     store: &'a Store,
     state: &'a mut AuthorityState,
     now: Instant,
@@ -151,20 +141,20 @@ impl PendingEdits<'_> {
 }
 
 impl Commit<'_> {
-    pub(in crate::authority) fn state(&self) -> &AuthorityState {
+    pub(crate) fn state(&self) -> &AuthorityState {
         self.state
     }
 
     #[cfg(test)]
-    pub(in crate::authority) fn state_mut(&mut self) -> &mut AuthorityState {
+    pub(crate) fn state_mut(&mut self) -> &mut AuthorityState {
         self.state
     }
 
-    pub(in crate::authority) fn limits(&self) -> &Limits {
+    pub(crate) fn limits(&self) -> &Limits {
         &self.store.budget.limits
     }
 
-    pub(in crate::authority) fn now(&self) -> Instant {
+    pub(crate) fn now(&self) -> Instant {
         self.now
     }
 
@@ -237,7 +227,7 @@ impl Commit<'_> {
     /// Pre-commit errors (`Stale`, `Full`, `Rejected`) return before mutating
     /// live state; internal errors during state installation return
     /// unrecoverable `Error::Fault`.
-    pub(in crate::authority) fn commit(
+    pub(crate) fn commit(
         &mut self,
         edits: impl Into<EditBatch>,
         wake_keys: Vec<OutPointKey>,
@@ -249,10 +239,7 @@ impl Commit<'_> {
     /// Install the longest contiguous fresh, unbanned, within-budget
     /// `Phase::Resolve` prefix directly under this write lock and one
     /// resolve-lane mutex, leaving uncommitted tail entries for off-lock drop.
-    pub(in crate::authority) fn commit_fresh_resolve_prefix(
-        &mut self,
-        prepared: &[Arc<Entry>],
-    ) -> usize {
+    pub(crate) fn commit_fresh_resolve_prefix(&mut self, prepared: &[Arc<Entry>]) -> usize {
         let store = self.store;
         let now = self.now;
         self.state.install_fresh_resolve_prefix(
@@ -268,7 +255,7 @@ impl Commit<'_> {
         )
     }
 
-    pub(in crate::authority) fn commit_effects(
+    pub(crate) fn commit_effects(
         &mut self,
         effects: Vec<Effect>,
         class: Class,
@@ -283,7 +270,7 @@ impl Commit<'_> {
     /// Any pre-commit failure (`Stale`, `Full`, `Rejected`) leaves `edits`,
     /// `wake_keys`, and `notice` intact for off-lock drop or retry; internal
     /// errors once state installation begins return unrecoverable `Error::Fault`.
-    pub(in crate::authority) fn commit_lifecycle(
+    pub(crate) fn commit_lifecycle(
         &mut self,
         edits: &mut Vec<OwnerEdit>,
         wake_keys: &mut Vec<OutPointKey>,
@@ -304,7 +291,7 @@ impl Commit<'_> {
     }
 
     /// Replace the entire generation with an empty state while advancing `view`.
-    pub(in crate::authority) fn replace_generation(
+    pub(crate) fn replace_generation(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         notice: CommitNotice<'_>,
@@ -325,7 +312,7 @@ impl Commit<'_> {
     /// hash cache and peer pacing, record `attached_blocks`, filter `candidates`
     /// in place via [`RecoverySeed::select`] (leaving rejected payloads in the
     /// tail for off-lock drop), and bulk-install the surviving prefix.
-    pub(in crate::authority) fn replace_generation_for_recovery(
+    pub(crate) fn replace_generation_for_recovery(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         attached_blocks: &[Arc<BlockView>],
@@ -351,31 +338,22 @@ impl Commit<'_> {
         Ok(())
     }
 
-    pub(in crate::authority) fn advance_wake(
-        &mut self,
-        key: &OutPointKey,
-        pass: u64,
-        after: Option<[u8; 32]>,
-    ) {
+    pub(crate) fn advance_wake(&mut self, key: &OutPointKey, pass: u64, after: Option<[u8; 32]>) {
         self.state.advance_wake(key, pass, after);
     }
 
-    pub(in crate::authority) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant) {
+    pub(crate) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant) {
         self.state.apply_ban(peer, deadline, self.now);
     }
 
     /// Record work-conserving soft pacing for `peer` atomically under this
     /// commit's write lock so full generation resets linearize cleanly with
     /// pacing updates.
-    pub(in crate::authority) fn pace_peer(&mut self, peer: PeerIndex, delay: Duration) {
+    pub(crate) fn pace_peer(&mut self, peer: PeerIndex, delay: Duration) {
         self.store.queues.pace_peer_at(peer, delay, self.now);
     }
 
-    pub(in crate::authority) fn record_budget_cooldown(
-        &mut self,
-        tx_hash: [u8; 32],
-        witness_hash: [u8; 32],
-    ) {
+    pub(crate) fn record_budget_cooldown(&mut self, tx_hash: [u8; 32], witness_hash: [u8; 32]) {
         if let Some(deadline) = self.now.checked_add(BUDGET_COOLDOWN_TTL) {
             self.store
                 .budget_cooldown
@@ -383,53 +361,48 @@ impl Commit<'_> {
         }
     }
 
-    pub(in crate::authority) fn is_tx_budget_cooled_down(&self, tx: &TransactionView) -> bool {
+    pub(crate) fn is_tx_budget_cooled_down(&self, tx: &TransactionView) -> bool {
         self.store.is_tx_budget_cooled_down(tx, self.now)
     }
 }
 
-/// Post-lock publication mode exposed to ordinary authority mutations.
-///
-/// Reorg execution stays private to `Store::commit_reorg*` so admission
-/// callers cannot bypass reorg waiting or clear budget cooldowns.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::authority) enum PublishMode {
-    /// Activate outbox via the background publisher.
-    Standard,
-    /// Settle non-blocking batches inline on the submitting thread.
-    Inline,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitMode {
-    Ordinary(PublishMode),
+    Standard,
+    DeferredWake,
     Reorg,
 }
 
 impl Store {
-    pub(in crate::authority) fn enter_reorg_priority(&self) -> ReorgPriorityGuard<'_> {
+    pub(crate) fn enter_reorg_priority(&self) -> ReorgPriorityGuard<'_> {
         self.reorg.enter()
     }
 
-    pub(in crate::authority) fn commit_with<T>(
+    pub(crate) fn commit_with<T>(
         &self,
-        operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
-    ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_with_publish(PublishMode::Standard, operation)
-    }
-
-    pub(in crate::authority) fn commit_with_publish<T>(
-        &self,
-        publish: PublishMode,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
         self.reorg.wait_if_pending();
-        self.commit_inner(operation, None, CommitMode::Ordinary(publish))
+        self.commit_inner(operation, None, CommitMode::Standard)
+    }
+
+    /// Commit an ordinary mutation and mark any outbox batch ready while
+    /// returning an RAII [`ActivatedBatch`] so `runtime::publisher::Publisher`
+    /// may attempt cooperative inline non-blocking publication before waking
+    /// the background publisher thread.
+    pub(crate) fn commit_deferred<T>(
+        &self,
+        operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
+    ) -> Result<(T, Option<ActivatedBatch>), Error> {
+        self.reorg.wait_if_pending();
+        let (value, batch) = self.commit_inner(operation, None, CommitMode::DeferredWake)?;
+        let activated = batch.map(|batch| ActivatedBatch::new(batch, Arc::clone(&self.outbox)));
+        Ok((value, activated))
     }
 
     /// Execute a read-only admission preview under `state.read()`, never
     /// taking `state.write()`. Preserves reorg priority and fault propagation.
-    pub(in crate::authority) fn preview_with<T>(
+    pub(crate) fn preview_with<T>(
         &self,
         operation: impl FnOnce(&AuthorityState, &Limits, Instant) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -449,14 +422,14 @@ impl Store {
         result
     }
 
-    pub(in crate::authority) fn commit_reorg<T>(
+    pub(crate) fn commit_reorg<T>(
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
         self.commit_inner(operation, None, CommitMode::Reorg)
     }
 
-    pub(in crate::authority) fn commit_reorg_retry<P, T>(
+    pub(crate) fn commit_reorg_retry<P, T>(
         &self,
         mut plan: impl FnMut() -> Result<P, Error>,
         mut apply: impl FnMut(&mut Commit<'_>, &mut P) -> Result<T, Error>,
@@ -508,10 +481,7 @@ impl Store {
         let result = {
             let mut state = self.state.write();
             #[cfg(test)]
-            let _write_flag = {
-                IN_STATE_WRITE.with(|flag| flag.set(true));
-                crate::util::OnDrop::new(|| IN_STATE_WRITE.with(|flag| flag.set(false)))
-            };
+            let _write_flag = crate::util::enter_state_write_for_test();
             let now = Instant::now();
             if write_wait_start.is_some() {
                 write_hold_start = Some(now);
@@ -567,12 +537,10 @@ impl Store {
                 return Err(error);
             }
         };
-        if let Some(batch) = &batch {
-            if mode == CommitMode::Ordinary(PublishMode::Inline) {
-                batch.activate_nonblocking(&self.outbox);
-            } else {
-                batch.activate(&self.outbox);
-            }
+        if let Some(batch) = &batch
+            && mode != CommitMode::DeferredWake
+        {
+            batch.activate(&self.outbox);
         }
         if outcome.template_changed {
             self.template_changed.notify_waiters();

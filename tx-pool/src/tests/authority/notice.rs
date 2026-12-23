@@ -1,15 +1,18 @@
 use super::*;
 use crate::{
     RecentReject,
-    authority::{
-        model::{Phase, RemoteOrigin, Source, Status},
-        relay::RelayReceiver,
-        tests::common::*,
-    },
+    authority::tests::common::*,
     callback::{CallbackEvent, Callbacks},
     constants::MAX_TX_POOL_REJECT_DESCRIPTION_BYTES,
+    core::{
+        entry::{FullReason, Phase, RemoteOrigin, Source, Status},
+        graph::entry_snapshot,
+        outbox::{
+            Class, MAX_DYNAMIC_REJECT_TEXT_BYTES, RelayReceiver, RelayRejectPolicy,
+            TxVerificationResult, bound_reject_diagnostic, production_authority_relay_mailbox,
+        },
+    },
     error::Reject,
-    service::TxVerificationResult,
     test_support::DummyTxPoolNetwork,
 };
 use ckb_fee_estimator::FeeEstimator;
@@ -21,137 +24,55 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct OutboxQuotaHold {
-    outbox: Arc<Outbox>,
-    class: Class,
-    charge: Charge,
-}
-
-impl Drop for OutboxQuotaHold {
-    fn drop(&mut self) {
-        let mut state = self.outbox.state.lock();
-        for quota in state.budget.charged_by(self.class) {
-            quota.used = quota.used.sub(self.charge).unwrap();
-        }
-        drop(state);
-        self.outbox.room.notify_waiters();
-    }
-}
-
-impl Effect {
-    pub(in crate::authority) fn accepted(
-        entry: crate::component::entry::TxEntrySnapshot,
-        status: Status,
-        peer: Option<ckb_network::PeerIndex>,
-    ) -> Self {
-        let hash = compact_packed(&entry.transaction.hash());
-        Self::accepted_with_hash(entry, hash, status, peer)
-    }
-
-    pub(in crate::authority) fn relay(result: TxVerificationResult) -> Self {
-        Self::Relay(result)
-    }
-}
-
-impl Outbox {
-    pub(in crate::authority) fn idle_for_test(&self) -> bool {
-        let state = self.state.lock();
-        let b = &state.budget;
-        state.queue.is_empty()
-            && state.pending.is_empty()
-            && [b.remote.used, b.ordinary.used, b.total.used]
-                .into_iter()
-                .all(|c| c.items == 0 && c.bytes == 0)
-    }
-
-    pub(in crate::authority) fn drain_for_test(&self) {
-        let mut state = self.state.lock();
-        while let Some(batch) = state.queue.pop_front() {
-            self.release(&batch, &mut state);
-        }
-        state.pending.clear();
-        drop(state);
-        self.room.notify_waiters();
-    }
-
-    pub(in crate::authority) fn hold_quota_for_test(
-        self: &Arc<Self>,
-        class: Class,
-    ) -> impl Drop + use<> {
-        let charge = Charge { items: 1, bytes: 1 };
-        let mut state = self.state.lock();
-        state.reserve_quota(charge, class).unwrap();
-        OutboxQuotaHold {
-            outbox: Arc::clone(self),
-            class,
-            charge,
-        }
-    }
-
-    pub(in crate::authority) fn exhaust_quota_for_test(
-        self: &Arc<Self>,
-        class: Class,
-    ) -> impl Drop + use<> {
-        let mut state = self.state.lock();
-        let remaining_items = state
-            .budget
-            .charged_by(class)
-            .map(|quota| quota.limit.items.saturating_sub(quota.used.items))
-            .min()
-            .unwrap_or(0);
-        let charge = Charge {
-            items: remaining_items,
-            bytes: 0,
-        };
-        state.reserve_quota(charge, class).unwrap();
-        OutboxQuotaHold {
-            outbox: Arc::clone(self),
-            class,
-            charge,
-        }
-    }
-
+impl Publisher {
     fn publish_ready(&self, endpoints: &mut Endpoints) -> Result<bool, Error> {
         Ok(self.drain_ready(endpoints, DrainMode::Background)?.progress)
     }
 
-    pub(in crate::authority) async fn run(
+    fn activate_nonblocking(&self, batch: &Arc<Batch>) {
+        self.publish_nonblocking_or_defer(ActivatedBatch::new(
+            Arc::clone(batch),
+            Arc::clone(&self.outbox),
+        ));
+    }
+
+    pub(crate) async fn run(
         self: Arc<Self>,
         endpoints: Endpoints,
         signal: CancellationToken,
     ) -> Result<(), Error> {
         {
-            let mut publisher = self.publisher.lock();
+            let mut publisher = self.endpoints.lock();
             if publisher.is_some() {
                 return Err(Error::Fault("duplicate notice publisher"));
             }
             *publisher = Some(endpoints);
         }
         let mut shutdown = OnDrop::new({
-            let outbox = Arc::clone(&self);
+            let publisher = Arc::clone(&self);
             let signal = signal.clone();
             move || {
                 signal.cancel();
-                let ep = if let Some(mut p) = outbox.publisher.try_lock() {
+                let ep = if let Some(mut p) = publisher.endpoints.try_lock() {
                     p.take()
                 } else {
-                    block_offload(|| outbox.publisher.lock().take())
+                    block_offload(|| publisher.endpoints.lock().take())
                 };
                 drop(ep);
-                outbox.publication_failed();
+                publisher.outbox.publication_failed();
             }
         });
         loop {
-            let changed = self.changed.notified();
+            let changed = self.outbox.changed.notified();
             if self.try_publish()? {
                 continue;
             }
-            if self.drained() {
+            if self.outbox.drained() {
                 shutdown.disarm();
-                drop(self.publisher.lock().take());
+                drop(self.endpoints.lock().take());
                 return Ok(());
             }
-            if self.faulted.load(Ordering::SeqCst) {
+            if self.outbox.is_faulted() {
                 return Err(Error::Fault("notice publisher"));
             }
             changed.await;
@@ -165,8 +86,7 @@ fn fixture_with(
     estimator: FeeEstimator,
 ) -> (Arc<Outbox>, Endpoints, RelayReceiver) {
     let store = store();
-    let (sink, receiver) =
-        super::super::relay::production_authority_relay_mailbox(1024, 128).unwrap();
+    let (sink, receiver) = production_authority_relay_mailbox(1024, 128).unwrap();
     let endpoints = Endpoints::new(
         Arc::new(DummyTxPoolNetwork),
         sink,
@@ -181,15 +101,16 @@ fn fixture(callbacks: Callbacks) -> (Arc<Outbox>, Endpoints, RelayReceiver) {
     fixture_with(callbacks, None, FeeEstimator::new_dummy())
 }
 
-fn installed_outbox(
+fn installed_publisher(
     callbacks: Callbacks,
     recent: Option<Arc<RecentReject>>,
     estimator: FeeEstimator,
-) -> (Arc<Outbox>, RelayReceiver, u64) {
+) -> (Arc<Outbox>, Arc<Publisher>, RelayReceiver, u64) {
     let (outbox, endpoints, receiver) = fixture_with(callbacks, recent, estimator);
-    *outbox.publisher.lock() = Some(endpoints);
-    let epoch = outbox.wake_epoch.load(Ordering::SeqCst);
-    (outbox, receiver, epoch)
+    let publisher = Publisher::new(Arc::clone(&outbox));
+    *publisher.endpoints.lock() = Some(endpoints);
+    let epoch = outbox.wake_epoch();
+    (outbox, publisher, receiver, epoch)
 }
 
 fn effect(nonce: u32) -> Effect {
@@ -202,7 +123,7 @@ fn entry_snap(nonce: u32) -> crate::component::entry::TxEntrySnapshot {
     let s = store();
     let hash = s.accept_pending(output_tx(nonce));
     let owner = s.must_owner(&hash);
-    super::super::membership::entry_snapshot(&owner, Default::default()).unwrap()
+    entry_snapshot(&owner, Default::default()).unwrap()
 }
 
 fn callback_effect(nonce: u32) -> Effect {
@@ -257,8 +178,7 @@ fn removal_notices_follow_owner_phase_and_origin() {
             };
             let owner = accepted.with_source_and_phase(source, phase);
             let eff = if was_accepted {
-                let snap =
-                    super::super::membership::entry_snapshot(&owner, Default::default()).unwrap();
+                let snap = entry_snapshot(&owner, Default::default()).unwrap();
                 Effect::removed_accepted(&owner, Reject::Expiry(0), snap).unwrap()
             } else {
                 Effect::removed_preaccepted(&owner, Reject::Expiry(0)).unwrap()
@@ -292,7 +212,8 @@ async fn fifo_activation_and_direct_publication_respect_head_and_prefix_bound() 
         let second = append(&outbox, vec![effect(3)]);
         second.activate(&outbox);
         outbox.close();
-        let mut publisher = Box::pin(Arc::clone(&outbox).run(endpoints, CancellationToken::new()));
+        let mut publisher =
+            Box::pin(Publisher::new(Arc::clone(&outbox)).run(endpoints, CancellationToken::new()));
         poll_pending(&mut publisher);
         assert!(receiver.try_recv().is_none() && !second.is_published());
         first.activate(&outbox);
@@ -306,7 +227,8 @@ async fn fifo_activation_and_direct_publication_respect_head_and_prefix_bound() 
     // 2. Direct publication respects activation FIFO and PUBLISH_BATCH_LIMIT.
     {
         let (outbox, endpoints, receiver) = fixture(Callbacks::new());
-        let mut owner = Box::pin(Arc::clone(&outbox).run(endpoints, CancellationToken::new()));
+        let pub_handle = Publisher::new(Arc::clone(&outbox));
+        let mut owner = Box::pin(Arc::clone(&pub_handle).run(endpoints, CancellationToken::new()));
         poll_pending(&mut owner);
         let batches: Vec<_> = (0..=PUBLISH_BATCH_LIMIT)
             .map(|i| append(&outbox, vec![effect(1000 + i as u32)]))
@@ -314,9 +236,9 @@ async fn fifo_activation_and_direct_publication_respect_head_and_prefix_bound() 
         for batch in &batches[1..] {
             batch.activate(&outbox);
         }
-        assert!(!outbox.try_publish().unwrap() && receiver.try_recv().is_none());
+        assert!(!pub_handle.try_publish().unwrap() && receiver.try_recv().is_none());
         batches[0].activate(&outbox);
-        assert!(outbox.try_publish().unwrap());
+        assert!(pub_handle.try_publish().unwrap());
         for (i, b) in batches.iter().enumerate() {
             assert_eq!(b.is_published(), i < PUBLISH_BATCH_LIMIT);
         }
@@ -336,7 +258,8 @@ async fn cancelling_the_publisher_joins_a_callback_borrowed_by_a_submitter() {
     let gate = CallbackGate::on_pending(&mut callbacks);
     let (outbox, endpoints, receiver) = fixture(callbacks);
     let signal = CancellationToken::new();
-    let mut future = Box::pin(Arc::clone(&outbox).run(endpoints, signal.clone()));
+    let pub_handle = Publisher::new(Arc::clone(&outbox));
+    let mut future = Box::pin(Arc::clone(&pub_handle).run(endpoints, signal.clone()));
     poll_pending(&mut future);
     let (dropping, cancelled) = tokio::sync::oneshot::channel();
     let (ready, started) = tokio::sync::oneshot::channel();
@@ -357,7 +280,7 @@ async fn cancelling_the_publisher_joins_a_callback_borrowed_by_a_submitter() {
     );
     first.activate(&outbox);
     second.activate(&outbox);
-    let borrowed = Arc::clone(&outbox);
+    let borrowed = Arc::clone(&pub_handle);
     let submitter = tokio::spawn(async move { borrowed.try_publish() });
     gate.wait_entered();
     owner.abort();
@@ -376,7 +299,7 @@ async fn cancelling_the_publisher_joins_a_callback_borrowed_by_a_submitter() {
         unfinished.wait(&outbox).await,
         Err(Error::Fault(_))
     ));
-    assert_eq!(outbox.state.lock().budget.total.used.items, 1);
+    assert_eq!(outbox.state_lock_for_test().budget.total.used.items, 1);
     assert_relayed_rejects(&receiver, &[tx(1040).hash(), tx(1041).hash()]);
     assert!(!outbox.drained());
 }
@@ -390,7 +313,7 @@ fn dropping_an_idle_runtime_retires_the_publisher_endpoints() {
         let _ = &retained;
     }));
     let (outbox, endpoints, _) = fixture(callbacks);
-    let owned = Arc::clone(&outbox);
+    let owned = Publisher::new(Arc::clone(&outbox));
     let (tx_done, rx_done) = std::sync::mpsc::channel();
     let owner = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -408,7 +331,7 @@ fn dropping_an_idle_runtime_retires_the_publisher_endpoints() {
     });
     rx_done.recv_timeout(Duration::from_secs(5)).unwrap();
     owner.join().unwrap();
-    assert!(released.upgrade().is_none() && outbox.faulted.load(Ordering::SeqCst));
+    assert!(released.upgrade().is_none() && outbox.is_faulted());
 }
 
 #[test]
@@ -434,12 +357,12 @@ fn quota_tiers_preserve_headroom_and_refuse_total_saturation_without_leaks() {
         Err(Error::Full(_))
     ));
     outbox.drain_for_test();
-    assert!(outbox.idle_for_test() && !outbox.faulted.load(Ordering::SeqCst));
+    assert!(outbox.idle_for_test() && !outbox.is_faulted());
 
     // 2. Total saturation refuses Remote without retaining partial charges.
     let (outbox, mut endpoints, _) = fixture(Callbacks::new());
     {
-        let mut st = outbox.state.lock();
+        let mut st = outbox.state_lock_for_test();
         st.budget.remote.limit.items = 1;
         st.budget.ordinary.limit.items = 2;
         st.budget.total.limit.items = 3;
@@ -452,13 +375,13 @@ fn quota_tiers_preserve_headroom_and_refuse_total_saturation_without_leaks() {
                 .unwrap()
         })
         .collect();
-    let full_total = outbox.state.lock().budget.total.used;
+    let full_total = outbox.state_lock_for_test().budget.total.used;
     assert!(matches!(
         outbox.commit(vec![effect(1)], Class::Remote),
         Err(Error::Full(FullReason::NoticeOutbox))
     ));
     {
-        let st = outbox.state.lock();
+        let st = outbox.state_lock_for_test();
         assert_eq!(
             (st.budget.remote.used.items, st.budget.remote.used.bytes),
             (0, 0)
@@ -473,13 +396,17 @@ fn quota_tiers_preserve_headroom_and_refuse_total_saturation_without_leaks() {
         );
     }
     critical[0].activate(&outbox);
-    assert!(outbox.publish_ready(&mut endpoints).unwrap());
+    assert!(
+        Publisher::new(Arc::clone(&outbox))
+            .publish_ready(&mut endpoints)
+            .unwrap()
+    );
     outbox
         .commit(vec![effect(1)], Class::Remote)
         .unwrap()
         .unwrap();
     outbox.drain_for_test();
-    assert!(outbox.idle_for_test() && !outbox.faulted.load(Ordering::SeqCst));
+    assert!(outbox.idle_for_test() && !outbox.is_faulted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -502,7 +429,8 @@ async fn pending_rejection_tracks_latest_across_batches_and_within_one_batch() {
     let first = append(&outbox, vec![rej("first")]);
     let second = append(&outbox, vec![rej("second")]);
     first.activate(&outbox);
-    let mut publisher = Box::pin(Arc::clone(&outbox).run(endpoints, CancellationToken::new()));
+    let mut publisher =
+        Box::pin(Publisher::new(Arc::clone(&outbox)).run(endpoints, CancellationToken::new()));
     poll_pending(&mut publisher);
     assert!(first.is_published());
     assert_eq!(
@@ -523,7 +451,7 @@ async fn pending_rejection_tracks_latest_across_batches_and_within_one_batch() {
     );
     batch.activate(&outbox);
     outbox.close();
-    Arc::clone(&outbox)
+    Publisher::new(Arc::clone(&outbox))
         .run(endpoints, CancellationToken::new())
         .await
         .unwrap();
@@ -567,7 +495,7 @@ async fn callback_failure_disables_all_callback_kinds_while_later_relay_drains()
         .activate(&outbox);
     }
     outbox.close();
-    Arc::clone(&outbox)
+    Publisher::new(Arc::clone(&outbox))
         .run(endpoints, CancellationToken::new())
         .await
         .unwrap();
@@ -582,7 +510,7 @@ async fn callback_failure_disables_all_callback_kinds_while_later_relay_drains()
         &receiver,
         &[tx(1).hash(), tx(2).hash(), tx(3).hash(), tx(4).hash()],
     );
-    assert!(outbox.drained() && !outbox.faulted.load(Ordering::SeqCst));
+    assert!(outbox.drained() && !outbox.is_faulted());
 }
 
 #[tokio::test(start_paused = true)]
@@ -647,7 +575,8 @@ async fn recent_write_errors_throttle_settle_batches_and_disable_on_unwind() {
     );
     first.activate(&outbox);
     assert!(outbox.pending_reject(&h1).is_some());
-    let mut publisher = Box::pin(Arc::clone(&outbox).run(endpoints, CancellationToken::new()));
+    let mut publisher =
+        Box::pin(Publisher::new(Arc::clone(&outbox)).run(endpoints, CancellationToken::new()));
     poll_pending(&mut publisher);
     assert!(
         first.is_published()
@@ -666,11 +595,7 @@ async fn recent_write_errors_throttle_settle_batches_and_disable_on_unwind() {
     publisher.await.unwrap();
     second.wait(&outbox).await.unwrap();
     assert!(recent.get(&h2).unwrap().is_some() && recent.get(&h1).unwrap().is_none());
-    assert!(
-        outbox.pending_reject(&h2).is_none()
-            && outbox.drained()
-            && !outbox.faulted.load(Ordering::SeqCst)
-    );
+    assert!(outbox.pending_reject(&h2).is_none() && outbox.drained() && !outbox.is_faulted());
     assert_relayed_rejects(&receiver, std::slice::from_ref(&h2));
 }
 
@@ -760,8 +685,7 @@ async fn rbf_candidate_diagnostic_preserves_victim_callback_and_both_recent_outc
     let records = capture_rejections();
     let s = store();
     let victim = s.accept_pending(output_tx(805));
-    let snap = super::super::membership::entry_snapshot(&s.must_owner(&victim), Default::default())
-        .unwrap();
+    let snap = entry_snapshot(&s.must_owner(&victim), Default::default()).unwrap();
     let candidate = tx(806).hash();
     let reason = Reject::RBFRejected("replacement policy".into());
     let rejected = Arc::new(Mutex::new(Vec::new()));
@@ -777,11 +701,14 @@ async fn rbf_candidate_diagnostic_preserves_victim_callback_and_both_recent_outc
             Effect::candidate_rejected(
                 &candidate,
                 reason.clone(),
-                super::super::ingress::remote_source(17.into(), 1).unwrap(),
+                crate::authority::ingress::remote_source(17.into(), 1).unwrap(),
                 None,
-                &s.state_read().usage,
-                &s.budget.limits,
-                super::RelayRejectPolicy::EmitIfRemote,
+                || {
+                    s.state_read()
+                        .usage
+                        .rejection_snapshot(&s.budget.limits, Some(17.into()))
+                },
+                RelayRejectPolicy::EmitIfRemote,
             )
             .unwrap(),
             Effect::rejected(&victim, reason.clone(), Some(snap), true).unwrap(),
@@ -794,7 +721,7 @@ async fn rbf_candidate_diagnostic_preserves_victim_callback_and_both_recent_outc
     }
     batch.activate(&outbox);
     outbox.close();
-    Arc::clone(&outbox)
+    Publisher::new(Arc::clone(&outbox))
         .run(endpoints, CancellationToken::new())
         .await
         .unwrap();
@@ -814,23 +741,25 @@ async fn rbf_candidate_diagnostic_preserves_victim_callback_and_both_recent_outc
 async fn transient_rejection_diagnostics_require_commit_and_activation() {
     let records = capture_rejections();
     let s = store();
-    let source = super::super::ingress::remote_source(17.into(), 1).unwrap();
+    let source = crate::authority::ingress::remote_source(17.into(), 1).unwrap();
     let hash = tx(803).hash();
     let refusal = || {
         Effect::capacity_refused(
             &hash,
             FullReason::Other("peer pipeline"),
             source,
-            &s.state_read().usage,
-            &s.budget.limits,
-            super::RelayRejectPolicy::EmitIfRemote,
+            s.state_read()
+                .usage
+                .rejection_snapshot(&s.budget.limits, source.residency_peer()),
+            RelayRejectPolicy::EmitIfRemote,
         )
     };
     let (_, mut endpoints, receiver) = fixture(Callbacks::new());
+    let pub_handle = Publisher::new(Arc::clone(&s.outbox));
 
     drop(s.outbox.hold_quota_for_test(Class::Remote));
     assert!(
-        !s.outbox.publish_ready(&mut endpoints).unwrap()
+        !pub_handle.publish_ready(&mut endpoints).unwrap()
             && records.lock().is_empty()
             && s.outbox.idle_for_test()
     );
@@ -850,19 +779,20 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
             &hash,
             FullReason::Other("peer pipeline"),
             source,
-            &tx.state().usage,
-            tx.limits(),
-            super::RelayRejectPolicy::EmitIfRemote,
+            tx.state()
+                .usage
+                .rejection_snapshot(tx.limits(), source.residency_peer()),
+            RelayRejectPolicy::EmitIfRemote,
         );
         tx.commit(
-            crate::authority::state::OwnerEdit::remove(Arc::clone(&owner)),
+            crate::core::state::OwnerEdit::remove(Arc::clone(&owner)),
             Vec::new(),
-            crate::authority::store::CommitNotice::Effects(vec![eff], Class::Remote),
+            crate::core::store::CommitNotice::Effects(vec![eff], Class::Remote),
         )
     });
     assert!(matches!(stale, Err(Error::Stale)));
     assert!(
-        !s.outbox.publish_ready(&mut endpoints).unwrap()
+        !pub_handle.publish_ready(&mut endpoints).unwrap()
             && records.lock().is_empty()
             && s.outbox.idle_for_test()
     );
@@ -870,11 +800,11 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
     let batch = append(&s.outbox, vec![refusal()]);
     assert!(
         s.outbox.pending_reject(&hash).is_none()
-            && !s.outbox.publish_ready(&mut endpoints).unwrap()
+            && !pub_handle.publish_ready(&mut endpoints).unwrap()
             && records.lock().is_empty()
     );
     batch.activate(&s.outbox);
-    assert!(s.outbox.publish_ready(&mut endpoints).unwrap());
+    assert!(pub_handle.publish_ready(&mut endpoints).unwrap());
     batch.wait(&s.outbox).await.unwrap();
     let rec = records.lock()[0].clone();
     assert_eq!(records.lock().len(), 1);
@@ -918,10 +848,9 @@ fn largest_admission_and_missing_parent_notice_shapes_fit_their_reserved_regions
     let s = store();
     let outbox = &s.outbox;
     let hash = s.accept_fee(output_tx(801), 1000, Status::Pending);
-    let selected =
-        super::super::membership::entry_snapshot(&s.must_owner(&hash), Default::default()).unwrap();
-    let mut events = Vec::with_capacity(outbox.remote_batch.effects);
-    for _ in 1..outbox.remote_batch.effects {
+    let selected = entry_snapshot(&s.must_owner(&hash), Default::default()).unwrap();
+    let mut events = Vec::with_capacity(outbox.remote_batch_effects_for_test());
+    for _ in 1..outbox.remote_batch_effects_for_test() {
         events.push(
             Effect::rejected(
                 &hash,
@@ -940,7 +869,7 @@ fn largest_admission_and_missing_parent_notice_shapes_fit_their_reserved_regions
         outbox.commit(events.clone(), class).unwrap().unwrap();
         outbox.drain_for_test();
     }
-    let mut too_many = vec![effect(802); outbox.remote_batch.effects + 1];
+    let mut too_many = vec![effect(802); outbox.remote_batch_effects_for_test() + 1];
     too_many.shrink_to_fit();
     assert!(matches!(
         outbox.commit(too_many, Class::Remote),
@@ -957,20 +886,21 @@ async fn publisher_abort_and_dedicated_cancel_keep_callback_ownership_and_fault_
     let (outbox, endpoints, _) = fixture(callbacks);
     let batch = append(&outbox, vec![callback_effect(803)]);
     batch.activate(&outbox);
-    let publisher = tokio::spawn(Arc::clone(&outbox).run(endpoints, CancellationToken::new()));
+    let publisher =
+        tokio::spawn(Publisher::new(Arc::clone(&outbox)).run(endpoints, CancellationToken::new()));
     gate.wait_entered();
     publisher.abort();
     assert!(
         !publisher.is_finished()
             && !batch.is_published()
-            && outbox.state.lock().budget.total.used.items == 1
+            && outbox.state_lock_for_test().budget.total.used.items == 1
     );
     gate.release();
     assert!(within(publisher).await.unwrap_err().is_cancelled());
     assert!(
         batch.is_published()
-            && outbox.state.lock().budget.total.used.items == 0
-            && outbox.faulted.load(Ordering::SeqCst)
+            && outbox.state_lock_for_test().budget.total.used.items == 0
+            && outbox.is_faulted()
     );
 
     // 2. Cancelling dedicated publisher returns immediately, sets signal+fault, without joining callback.
@@ -981,13 +911,12 @@ async fn publisher_abort_and_dedicated_cancel_keep_callback_ownership_and_fault_
     batch.activate(&outbox);
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let signal = CancellationToken::new();
-    let (publisher, _) = Arc::clone(&outbox).spawn_dedicated(&handle, endpoints, signal.clone());
+    let (publisher, _) =
+        Publisher::new(Arc::clone(&outbox)).spawn_dedicated(&handle, endpoints, signal.clone());
     gate.wait_entered();
     publisher.abort();
     assert!(publisher.await.unwrap_err().is_cancelled());
-    assert!(
-        signal.is_cancelled() && outbox.faulted.load(Ordering::SeqCst) && !batch.is_published()
-    );
+    assert!(signal.is_cancelled() && outbox.is_faulted() && !batch.is_published());
     gate.release();
 }
 
@@ -1018,7 +947,7 @@ async fn publication_selection_excludes_later_activation_and_append() {
             second.activate(&outbox);
         }
         fourth.activate(&outbox);
-        let publishing = Arc::clone(&outbox);
+        let publishing = Publisher::new(Arc::clone(&outbox));
         let op = tokio::spawn(async move { (publishing.publish_ready(&mut endpoints), endpoints) });
         gate.wait_entered();
         second.activate(&outbox);
@@ -1032,7 +961,7 @@ async fn publication_selection_excludes_later_activation_and_append() {
             res.unwrap() && first.is_published() && second.is_published() == (initial_count == 2)
         );
         assert!(!third.is_published() && !fourth.is_published() && !fifth.is_published());
-        Arc::clone(&outbox)
+        Publisher::new(Arc::clone(&outbox))
             .run(endpoints, CancellationToken::new())
             .await
             .unwrap();
@@ -1060,12 +989,14 @@ async fn later_callback_observes_prior_batch_settled_and_released() {
         if !cancel {
             outbox.close();
         }
-        let publisher = tokio::spawn(Arc::clone(&outbox).run(endpoints, CancellationToken::new()));
+        let publisher = tokio::spawn(
+            Publisher::new(Arc::clone(&outbox)).run(endpoints, CancellationToken::new()),
+        );
         gate.wait_entered();
         first.wait(&outbox).await.unwrap();
         assert_eq!(
             (
-                outbox.state.lock().budget.total.used.items,
+                outbox.state_lock_for_test().budget.total.used.items,
                 Arc::strong_count(&first)
             ),
             (1, 1)
@@ -1080,11 +1011,11 @@ async fn later_callback_observes_prior_batch_settled_and_released() {
         gate.release();
         let res = within(publisher).await;
         if cancel {
-            assert!(res.unwrap_err().is_cancelled() && outbox.faulted.load(Ordering::SeqCst));
+            assert!(res.unwrap_err().is_cancelled() && outbox.is_faulted());
             outbox.close();
         } else {
             res.unwrap().unwrap();
-            assert!(!outbox.faulted.load(Ordering::SeqCst));
+            assert!(!outbox.is_faulted());
         }
         assert!(second.is_published() && outbox.drained());
     }
@@ -1120,7 +1051,11 @@ async fn unregistered_callback_prefix_is_bounded_without_a_blocking_boundary() {
     outbox.close();
     tokio::task::LocalSet::new()
         .run_until(async {
-            assert!(outbox.publish_ready(&mut endpoints).unwrap());
+            assert!(
+                Publisher::new(Arc::clone(&outbox))
+                    .publish_ready(&mut endpoints)
+                    .unwrap()
+            );
             assert!(
                 batches[..PUBLISH_BATCH_LIMIT]
                     .iter()
@@ -1128,11 +1063,15 @@ async fn unregistered_callback_prefix_is_bounded_without_a_blocking_boundary() {
             );
             assert!(
                 !batches[PUBLISH_BATCH_LIMIT].is_published()
-                    && outbox.state.lock().budget.total.used.items == 1
+                    && outbox.state_lock_for_test().budget.total.used.items == 1
             );
             assert!(
-                outbox.publish_ready(&mut endpoints).unwrap()
-                    && !outbox.publish_ready(&mut endpoints).unwrap()
+                Publisher::new(Arc::clone(&outbox))
+                    .publish_ready(&mut endpoints)
+                    .unwrap()
+                    && !Publisher::new(Arc::clone(&outbox))
+                        .publish_ready(&mut endpoints)
+                        .unwrap()
             );
         })
         .await;
@@ -1172,7 +1111,11 @@ fn completion_wakes_only_its_batch_and_preserves_multiple_and_cancelled_waiters(
     assert!(counters.iter().all(|c| c.wakes() == 0));
     for (published, batch) in batches.iter().enumerate() {
         batch.activate(&outbox);
-        assert!(outbox.publish_ready(&mut endpoints).unwrap());
+        assert!(
+            Publisher::new(Arc::clone(&outbox))
+                .publish_ready(&mut endpoints)
+                .unwrap()
+        );
         for (idx, ((w, waker), c)) in waiters.iter_mut().zip(&wakers).zip(&counters).enumerate() {
             assert_eq!(
                 c.wakes(),
@@ -1204,7 +1147,11 @@ fn store_fault_and_publisher_cancellation_wake_every_unfinished_batch() {
         let (_, mut endpoints, _) = fixture(Callbacks::new());
         let finished = append(&outbox, vec![effect(920)]);
         finished.activate(&outbox);
-        assert!(outbox.publish_ready(&mut endpoints).unwrap());
+        assert!(
+            Publisher::new(Arc::clone(&outbox))
+                .publish_ready(&mut endpoints)
+                .unwrap()
+        );
         let batches = [
             append(&outbox, vec![effect(921)]),
             append(&outbox, vec![effect(922)]),
@@ -1219,7 +1166,8 @@ fn store_fault_and_publisher_cancellation_wake_every_unfinished_batch() {
                     .is_pending()
             );
         }
-        let mut publisher = Box::pin(Arc::clone(&outbox).run(endpoints, CancellationToken::new()));
+        let mut publisher =
+            Box::pin(Publisher::new(Arc::clone(&outbox)).run(endpoints, CancellationToken::new()));
         poll_pending(&mut publisher);
         if close_first {
             outbox.close();
@@ -1249,7 +1197,7 @@ fn store_fault_and_publisher_cancellation_wake_every_unfinished_batch() {
         ));
         assert!(
             batches.iter().all(|b| !b.is_published())
-                && outbox.state.lock().budget.total.used.items == 2
+                && outbox.state_lock_for_test().budget.total.used.items == 2
                 && !outbox.drained()
         );
     }
@@ -1278,8 +1226,8 @@ async fn release_fault_wakes_later_batch_before_the_next_callback_returns() {
     let (_, mut endpoints, _) = fixture(callbacks);
     first.activate(&outbox);
     second.activate(&outbox);
-    outbox.state.lock().budget.ordinary.used.bytes = 0;
-    let publishing = Arc::clone(&outbox);
+    outbox.state_lock_for_test().budget.ordinary.used.bytes = 0;
+    let publishing = Publisher::new(Arc::clone(&outbox));
     let publisher = tokio::spawn(async move { publishing.publish_ready(&mut endpoints) });
     gate.wait_entered();
     let woke = counter.wakes() > 0;
@@ -1294,38 +1242,36 @@ async fn release_fault_wakes_later_batch_before_the_next_callback_returns() {
             && matches!(first_done, Poll::Ready(Ok(())))
     );
     assert!(second.is_published() && !last.is_published());
-    let st = outbox.state.lock();
+    let st = outbox.state_lock_for_test();
     assert_eq!(
         (st.budget.total.used.items, st.budget.total.used.bytes),
-        (1, last.charge.bytes)
+        (1, last.charge_bytes())
     );
 }
 
 #[test]
 fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_estimators() {
     // 1. try_publish skips idle wakeup, but wakes after publisher contention.
-    let (outbox, _rx, epoch) = installed_outbox(Callbacks::new(), None, FeeEstimator::new_dummy());
+    let (outbox, publisher, _rx, epoch) =
+        installed_publisher(Callbacks::new(), None, FeeEstimator::new_dummy());
     let b = append(&outbox, vec![effect(950)]);
-    b.ready.store(true, Ordering::SeqCst);
-    assert!(
-        outbox.try_publish().unwrap()
-            && b.is_published()
-            && outbox.wake_epoch.load(Ordering::SeqCst) == epoch
-    );
-    let held = outbox.publisher.lock();
-    assert!(!outbox.try_publish().unwrap() && outbox.publisher_contended.load(Ordering::SeqCst));
+    b.mark_ready();
+    assert!(publisher.try_publish().unwrap() && b.is_published() && outbox.wake_epoch() == epoch);
+    let held = publisher.endpoints.lock();
+    assert!(!publisher.try_publish().unwrap() && publisher.contended.load(Ordering::SeqCst));
     drop(held);
     assert!(
-        !outbox.try_publish().unwrap()
-            && outbox.wake_epoch.load(Ordering::SeqCst) == epoch + 1
-            && !outbox.publisher_contended.load(Ordering::SeqCst)
+        !publisher.try_publish().unwrap()
+            && outbox.wake_epoch() == epoch + 1
+            && !publisher.contended.load(Ordering::SeqCst)
     );
 
     // 2. Callback-free accepted batch publishes inline without wakeup.
-    let (outbox, rx, epoch) = installed_outbox(Callbacks::new(), None, FeeEstimator::new_dummy());
+    let (outbox, publisher, rx, epoch) =
+        installed_publisher(Callbacks::new(), None, FeeEstimator::new_dummy());
     let b = append(&outbox, vec![callback_effect(951)]);
-    b.activate_nonblocking(&outbox);
-    assert!(b.is_published() && outbox.wake_epoch.load(Ordering::SeqCst) == epoch);
+    publisher.activate_nonblocking(&b);
+    assert!(b.is_published() && outbox.wake_epoch() == epoch);
     assert_relayed_rejects(&rx, &[tx(951).hash()]);
 
     // 3. Non-blocking head publishes inline while registered-callback follower defers & wakes.
@@ -1335,22 +1281,22 @@ fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_
     cbs.register_pending(Box::new(move |_| {
         c.fetch_add(1, Ordering::SeqCst);
     }));
-    let (outbox, rx, epoch) = installed_outbox(cbs, None, FeeEstimator::new_dummy());
+    let (outbox, publisher, rx, epoch) = installed_publisher(cbs, None, FeeEstimator::new_dummy());
     let (ba, bb) = (
         append(&outbox, vec![effect(962)]),
         append(&outbox, vec![callback_effect(963)]),
     );
-    bb.ready.store(true, Ordering::SeqCst);
-    ba.activate_nonblocking(&outbox);
+    bb.mark_ready();
+    publisher.activate_nonblocking(&ba);
     assert!(
         ba.is_published()
             && !bb.is_published()
             && calls.load(Ordering::SeqCst) == 0
-            && outbox.wake_epoch.load(Ordering::SeqCst) > epoch
+            && outbox.wake_epoch() > epoch
     );
     assert_relayed_rejects(&rx, &[tx(962).hash()]);
     assert!(
-        outbox.try_publish().unwrap()
+        publisher.try_publish().unwrap()
             && bb.is_published()
             && outbox.idle_for_test()
             && calls.load(Ordering::SeqCst) == 1
@@ -1359,8 +1305,8 @@ fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_
     // 4. Recent-reject DB write defers to background publisher.
     let dir = tempfile::tempdir().unwrap();
     let recent = Arc::new(RecentReject::new(dir.path(), 1, 1024 * 1024).unwrap());
-    let (outbox, _, _) =
-        installed_outbox(Callbacks::new(), Some(recent), FeeEstimator::new_dummy());
+    let (outbox, publisher, _, _) =
+        installed_publisher(Callbacks::new(), Some(recent), FeeEstimator::new_dummy());
     let b = append(
         &outbox,
         vec![
@@ -1373,48 +1319,50 @@ fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_
             .unwrap(),
         ],
     );
-    b.activate_nonblocking(&outbox);
-    assert!(!b.is_published() && outbox.try_publish().unwrap() && b.is_published());
+    publisher.activate_nonblocking(&b);
+    assert!(!b.is_published() && publisher.try_publish().unwrap() && b.is_published());
 
     // 5. Out-of-order follower defers; head flat-combines FIFO; lock contention clears on follow-up.
-    let (outbox, rx, epoch) = installed_outbox(Callbacks::new(), None, FeeEstimator::new_dummy());
+    let (outbox, publisher, rx, epoch) =
+        installed_publisher(Callbacks::new(), None, FeeEstimator::new_dummy());
     let (ba, bb) = (
         append(&outbox, vec![callback_effect(960)]),
         append(&outbox, vec![callback_effect(961)]),
     );
-    bb.activate_nonblocking(&outbox);
+    publisher.activate_nonblocking(&bb);
     assert!(
         !ba.is_published()
             && !bb.is_published()
-            && outbox.wake_epoch.load(Ordering::SeqCst) == epoch
+            && outbox.wake_epoch() == epoch
             && rx.try_recv().is_none()
     );
-    ba.activate_nonblocking(&outbox);
+    publisher.activate_nonblocking(&ba);
     assert!(
         ba.is_published()
             && bb.is_published()
             && outbox.idle_for_test()
-            && outbox.wake_epoch.load(Ordering::SeqCst) == epoch
+            && outbox.wake_epoch() == epoch
     );
     assert_relayed_rejects(&rx, &[tx(960).hash(), tx(961).hash()]);
 
-    let (outbox, rx, epoch) = installed_outbox(Callbacks::new(), None, FeeEstimator::new_dummy());
+    let (outbox, publisher, rx, epoch) =
+        installed_publisher(Callbacks::new(), None, FeeEstimator::new_dummy());
     let ba = append(&outbox, vec![effect(964)]);
-    let held = outbox.publisher.lock();
-    ba.activate_nonblocking(&outbox);
+    let held = publisher.endpoints.lock();
+    publisher.activate_nonblocking(&ba);
     assert!(
         !ba.is_published()
-            && outbox.publisher_contended.load(Ordering::SeqCst)
-            && outbox.wake_epoch.load(Ordering::SeqCst) == epoch
+            && publisher.contended.load(Ordering::SeqCst)
+            && outbox.wake_epoch() == epoch
     );
     drop(held);
     let bb = append(&outbox, vec![effect(965)]);
-    bb.activate_nonblocking(&outbox);
+    publisher.activate_nonblocking(&bb);
     assert!(
         ba.is_published()
             && bb.is_published()
-            && !outbox.publisher_contended.load(Ordering::SeqCst)
-            && outbox.wake_epoch.load(Ordering::SeqCst) == epoch
+            && !publisher.contended.load(Ordering::SeqCst)
+            && outbox.wake_epoch() == epoch
     );
     assert_relayed_rejects(&rx, &[tx(964).hash(), tx(965).hash()]);
 
@@ -1442,7 +1390,7 @@ fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_
         Effect::removed_accepted(
             &owner,
             Reject::RBFRejected("replaced".into()),
-            super::super::membership::entry_snapshot(&owner, Default::default()).unwrap(),
+            entry_snapshot(&owner, Default::default()).unwrap(),
         )
         .unwrap()
     };
@@ -1453,21 +1401,18 @@ fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_
         (FeeEstimator::new_confirmation_fraction(), false, false),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
-        let (outbox, _, epoch) = installed_outbox(make_nb(&calls), None, est);
+        let (outbox, publisher, _, epoch) = installed_publisher(make_nb(&calls), None, est);
         let b_rej = append(&outbox, vec![make_rej()]);
-        b_rej.activate_nonblocking(&outbox);
+        publisher.activate_nonblocking(&b_rej);
         assert_eq!(b_rej.is_published(), expect_rej_inline);
         if expect_rej_inline {
-            assert_eq!(outbox.wake_epoch.load(Ordering::SeqCst), epoch);
+            assert_eq!(outbox.wake_epoch(), epoch);
             let b_pend = append(&outbox, vec![callback_effect(973)]);
-            b_pend.activate_nonblocking(&outbox);
+            publisher.activate_nonblocking(&b_pend);
             assert_eq!(b_pend.is_published(), expect_pending_inline);
-            assert_eq!(
-                outbox.wake_epoch.load(Ordering::SeqCst) > epoch,
-                !expect_pending_inline
-            );
+            assert_eq!(outbox.wake_epoch() > epoch, !expect_pending_inline);
         } else {
-            assert!(outbox.wake_epoch.load(Ordering::SeqCst) > epoch);
+            assert!(outbox.wake_epoch() > epoch);
         }
     }
 
@@ -1482,18 +1427,23 @@ fn inline_nonblocking_publish_and_try_publish_respect_boundaries_contention_and_
 async fn nonblocking_inline_publish_concurrent_stress_never_loses_wakeups() {
     let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
     let (outbox, endpoints, _) = fixture(Callbacks::new());
+    let pub_handle = Publisher::new(Arc::clone(&outbox));
     let (publisher, _) =
-        Arc::clone(&outbox).spawn_dedicated(&handle, endpoints, CancellationToken::new());
+        Arc::clone(&pub_handle).spawn_dedicated(&handle, endpoints, CancellationToken::new());
     let barrier = Arc::new(std::sync::Barrier::new(8));
     let threads: Vec<_> = (0..8usize)
         .map(|tid| {
-            let (outbox, barrier) = (Arc::clone(&outbox), Arc::clone(&barrier));
+            let (outbox, pub_handle, barrier) = (
+                Arc::clone(&outbox),
+                Arc::clone(&pub_handle),
+                Arc::clone(&barrier),
+            );
             std::thread::spawn(move || {
                 barrier.wait();
                 (0..64usize)
                     .map(|i| {
                         let b = append(&outbox, vec![effect((tid * 1000 + i) as u32 + 10_000)]);
-                        b.activate_nonblocking(&outbox);
+                        pub_handle.activate_nonblocking(&b);
                         b
                     })
                     .collect::<Vec<_>>()

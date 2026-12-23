@@ -1,12 +1,13 @@
-use super::{Account, AccountUsage, ActiveBudget, Amount, Limits};
+use super::{Account, Limits};
 use crate::{
-    authority::{
-        model::{Error, FullReason, Phase, Source, Status},
-        state::OwnerEdit,
-        store::Store,
-        tests::common::*,
-    },
+    authority::tests::common::*,
     constants::ResidencyLimits,
+    core::{
+        entry::{Amount, Error, FullReason, Phase, Source, Status},
+        queue::ActiveBudget,
+        state::{AccountUsage, OwnerEdit},
+        store::Store,
+    },
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_chain_spec::consensus::Consensus;
@@ -14,16 +15,16 @@ use ckb_network::PeerIndex;
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(in crate::authority) struct OwnerUsage {
-    pub(in crate::authority) accepted: Amount,
-    pub(in crate::authority) pipeline: Amount,
-    pub(in crate::authority) remote: Amount,
-    pub(in crate::authority) history: Amount,
-    pub(in crate::authority) peers: BTreeMap<PeerIndex, Amount>,
+pub(crate) struct OwnerUsage {
+    pub(crate) accepted: Amount,
+    pub(crate) pipeline: Amount,
+    pub(crate) remote: Amount,
+    pub(crate) history: Amount,
+    pub(crate) peers: BTreeMap<PeerIndex, Amount>,
 }
 
 impl AccountUsage {
-    pub(in crate::authority) fn to_owner_usage(&self) -> OwnerUsage {
+    pub(crate) fn to_owner_usage(&self) -> OwnerUsage {
         OwnerUsage {
             accepted: self.accepted,
             pipeline: self.pipeline,
@@ -35,14 +36,11 @@ impl AccountUsage {
 }
 
 impl Limits {
-    pub(in crate::authority) fn new(
-        config: &TxPoolConfig,
-        consensus: &Consensus,
-    ) -> Result<Self, Error> {
+    pub(crate) fn new(config: &TxPoolConfig, consensus: &Consensus) -> Result<Self, Error> {
         Self::with_runtime_workers(config, consensus, None)
     }
 
-    pub(in crate::authority) fn with_residency(
+    pub(crate) fn with_residency(
         config: &TxPoolConfig,
         consensus: &Consensus,
         residency: ResidencyLimits,
@@ -52,7 +50,7 @@ impl Limits {
 }
 
 impl ActiveBudget {
-    pub(in crate::authority) fn active_is_empty_for_test(&self) -> bool {
+    pub(crate) fn active_is_empty_for_test(&self) -> bool {
         let active = self.active.lock();
         active.total == 0 && active.remote == 0 && active.peers.is_empty()
     }

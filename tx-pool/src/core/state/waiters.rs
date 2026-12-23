@@ -2,32 +2,32 @@
 //! wake-pass pagination for [`AuthorityState`].
 
 use super::{AuthorityState, CommitOutcome, OwnerEdit};
-use crate::authority::model::{Entry, Error, OutPointKey, Phase};
+use crate::core::entry::{Entry, Error, OutPointKey, Phase};
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::Entry as MapEntry},
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,
 };
 
-pub(in crate::authority) const WAKE_PAGE: usize = 32;
+pub(crate) const WAKE_PAGE: usize = 32;
 
 #[derive(Clone, Debug)]
-pub(in crate::authority) struct WakeCursor {
-    pub(in crate::authority) pass: u64,
-    pub(in crate::authority) after: Option<[u8; 32]>,
+pub(crate) struct WakeCursor {
+    pub(crate) pass: u64,
+    pub(crate) after: Option<[u8; 32]>,
 }
 
 /// Waiting and replacement-history entries watching one `OutPoint`.
 #[derive(Debug, Default)]
-pub(in crate::authority) struct WaitRow {
+pub(crate) struct WaitRow {
     /// Owner hash -> `wait_after_pass`. An entry can wake only when `pass > wait_after_pass`.
-    pub(in crate::authority) waiters: BTreeMap<[u8; 32], u64>,
-    pub(in crate::authority) wake: Option<WakeCursor>,
-    pub(in crate::authority) next_pass: u64,
+    pub(crate) waiters: BTreeMap<[u8; 32], u64>,
+    pub(crate) wake: Option<WakeCursor>,
+    pub(crate) next_pass: u64,
 }
 
 impl WaitRow {
-    pub(in crate::authority) fn wake_candidates(
+    pub(crate) fn wake_candidates(
         &self,
         pass: u64,
         after: Option<&[u8; 32]>,
@@ -37,7 +37,7 @@ impl WaitRow {
             .filter_map(move |(hash, wait_after)| (pass > *wait_after).then_some(hash))
     }
 
-    pub(in crate::authority) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.waiters.is_empty() && self.wake.is_none()
     }
 }
@@ -184,7 +184,7 @@ impl AuthorityState {
         }
     }
 
-    pub(in crate::authority) fn start_wake(&mut self, key: &OutPointKey) -> Result<bool, Error> {
+    pub(crate) fn start_wake(&mut self, key: &OutPointKey) -> Result<bool, Error> {
         let Some(row) = self.waiters.get_mut(key).filter(|r| !r.waiters.is_empty()) else {
             return Ok(false);
         };
@@ -207,12 +207,7 @@ impl AuthorityState {
         Ok(true)
     }
 
-    pub(in crate::authority) fn advance_wake(
-        &mut self,
-        key: &OutPointKey,
-        pass: u64,
-        after: Option<[u8; 32]>,
-    ) {
+    pub(crate) fn advance_wake(&mut self, key: &OutPointKey, pass: u64, after: Option<[u8; 32]>) {
         let MapEntry::Occupied(mut entry) = self.waiters.entry(*key) else {
             return;
         };

@@ -1,43 +1,14 @@
-//! Checked owner charges, inline authority-state accounting and active-job limits.
-//!
-//! Owner usage lives directly inside `AuthorityState` so every quota check and
-//! live update settles atomically under the same write guard with zero two-phase
-//! reservation locking. Active off-lock work retains its fixed envelope through
-//! `ActivePermit`.
+//! Static capacity bounds, account identities, and concurrency sizing derived
+//! once from configuration and canonical consensus.
 
-mod active;
-mod charges;
-mod usage;
-
-pub(super) use active::{ActiveBudget, ActivePermit};
-pub(super) use charges::{
-    adjust_parent_charge, compute_accepted_base_amount, compute_owner_amount,
-    compute_resolved_amount, compute_unresolved_amount, finish_accepted_amount, owner_accounts,
-};
-pub(super) use usage::{AccountUsage, UsageTransition};
-
-#[cfg(test)]
-#[path = "../tests/authority/budget.rs"]
-pub(super) mod tests;
-#[cfg(test)]
-pub(super) use tests::OwnerUsage;
-
-use super::{
-    model::{Entry, Error, FullReason},
-    residency::ACCEPTED_ENTRY_INDEX_BASE_CHARGE,
+use super::entry::{
+    ACCEPTED_ENTRY_INDEX_BASE_CHARGE, Amount, ENTRY_BYTES, Entry, Error, FullReason,
+    INDEX_SLOT_BYTES, PIPELINE_ITEM_BASE_BYTES,
 };
 use crate::constants::ResidencyLimits;
 use ckb_app_config::TxPoolConfig;
 use ckb_chain_spec::consensus::Consensus;
 use ckb_network::PeerIndex;
-
-/// Conservative per-index-slot footprint used to size edge budgets and
-/// per-owner preaccepted/parent-link charges.
-const INDEX_SLOT_BYTES: usize = 160;
-const PIPELINE_ITEM_BASE_BYTES: usize = 768;
-const ENTRY_BYTES: usize = PIPELINE_ITEM_BASE_BYTES + INDEX_SLOT_BYTES * 5;
-const EDGE_BYTES: usize = INDEX_SLOT_BYTES * 7;
-const PARENT_EDGE_BYTES: usize = INDEX_SLOT_BYTES;
 
 /// Active off-lock jobs reserve one quarter of the raw pipeline budget before
 /// queued residency.
@@ -57,86 +28,16 @@ const HISTORY_PIPELINE_DIVISOR: usize = 16;
 const HISTORY_MAX_ITEMS: usize = 10_000;
 const HISTORY_MAX_BYTES: usize = 50_000_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Amount {
-    pub(super) items: usize,
-    pub(super) bytes: usize,
-    pub(super) edges: usize,
-    pub(super) serialized: usize,
-    pub(super) cycles: u64,
-}
-
 /// A bounded observation made while preparing a rejection.
 #[derive(Clone, Copy)]
-pub(super) struct AccountSnapshot {
-    pub(super) account: &'static str,
-    pub(super) usage: Amount,
-    pub(super) limit: Amount,
-}
-
-impl Amount {
-    pub(super) fn checked_add(self, rhs: Self) -> Option<Self> {
-        Some(Self {
-            items: self.items.checked_add(rhs.items)?,
-            bytes: self.bytes.checked_add(rhs.bytes)?,
-            edges: self.edges.checked_add(rhs.edges)?,
-            serialized: self.serialized.checked_add(rhs.serialized)?,
-            cycles: self.cycles.checked_add(rhs.cycles)?,
-        })
-    }
-
-    pub(super) fn checked_sub(self, rhs: Self) -> Option<Self> {
-        Some(Self {
-            items: self.items.checked_sub(rhs.items)?,
-            bytes: self.bytes.checked_sub(rhs.bytes)?,
-            edges: self.edges.checked_sub(rhs.edges)?,
-            serialized: self.serialized.checked_sub(rhs.serialized)?,
-            cycles: self.cycles.checked_sub(rhs.cycles)?,
-        })
-    }
-
-    pub(super) fn positive_difference(self, rhs: Self) -> Self {
-        Self {
-            items: self.items.saturating_sub(rhs.items),
-            bytes: self.bytes.saturating_sub(rhs.bytes),
-            edges: self.edges.saturating_sub(rhs.edges),
-            serialized: self.serialized.saturating_sub(rhs.serialized),
-            cycles: self.cycles.saturating_sub(rhs.cycles),
-        }
-    }
-
-    pub(super) fn fits(self, limit: Self) -> bool {
-        self.items <= limit.items
-            && self.bytes <= limit.bytes
-            && self.edges <= limit.edges
-            && self.serialized <= limit.serialized
-            && self.cycles <= limit.cycles
-    }
-
-    fn retention_share(self, numerator: usize, denominator: usize) -> Option<Self> {
-        // Subquotas partition retained resources; serialized bytes and cycles
-        // keep the whole-pool ceilings rather than becoming peer admission policy.
-        Some(Self {
-            items: self
-                .items
-                .checked_mul(numerator)?
-                .checked_div(denominator)?,
-            bytes: self
-                .bytes
-                .checked_mul(numerator)?
-                .checked_div(denominator)?,
-            edges: self
-                .edges
-                .checked_mul(numerator)?
-                .checked_div(denominator)?,
-            serialized: self.serialized,
-            cycles: self.cycles,
-        })
-    }
+pub(crate) struct AccountSnapshot {
+    pub(crate) account: &'static str,
+    pub(crate) usage: Amount,
+    pub(crate) limit: Amount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Account {
+pub(crate) enum Account {
     Accepted,
     Pipeline,
     Remote,
@@ -145,7 +46,7 @@ pub(super) enum Account {
 }
 
 impl Account {
-    fn full_reason(self) -> FullReason {
+    pub(crate) fn full_reason(self) -> FullReason {
         match self {
             Self::Accepted => FullReason::Accepted,
             Self::Pipeline => FullReason::Pipeline,
@@ -157,13 +58,13 @@ impl Account {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct MaterializationLimits {
-    pub(super) bytes: usize,
-    pub(super) edges: usize,
+pub(crate) struct MaterializationLimits {
+    pub(crate) bytes: usize,
+    pub(crate) edges: usize,
 }
 
 /// Shared concurrency derivation for both active-job memory budgets
-/// (`Limits`) and runtime compute permits (`pool::Pool`).
+/// (`Limits`) and runtime compute permits (`Pool`).
 ///
 /// - Shared/background compute permits: `bg_compute = max(1, min(W + 1, N))`.
 /// - Remote active-job memory slots: `remote_active_jobs = W + 1`.
@@ -179,16 +80,16 @@ pub(super) struct MaterializationLimits {
 ///   extra slot (`W + 3`) only when the runtime actually grants the second
 ///   trusted local compute permit (`local_headroom == 2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ConcurrencyPlan {
-    pub(super) bg_compute: usize,
-    pub(super) local_headroom: usize,
-    pub(super) total_compute: usize,
-    pub(super) remote_active_jobs: usize,
-    pub(super) active_jobs: usize,
+pub(crate) struct ConcurrencyPlan {
+    pub(crate) bg_compute: usize,
+    pub(crate) local_headroom: usize,
+    pub(crate) total_compute: usize,
+    pub(crate) remote_active_jobs: usize,
+    pub(crate) active_jobs: usize,
 }
 
 impl ConcurrencyPlan {
-    pub(super) fn derive(workers: usize, runtime_workers: Option<usize>) -> Result<Self, Error> {
+    pub(crate) fn derive(workers: usize, runtime_workers: Option<usize>) -> Result<Self, Error> {
         let remote_active_jobs = workers
             .checked_add(1)
             .ok_or_else(|| Self::worker_limit_error(workers))?;
@@ -236,22 +137,22 @@ impl ConcurrencyPlan {
 
 /// Limits are derived once from existing configuration and canonical consensus.
 #[derive(Clone, Debug)]
-pub(super) struct Limits {
-    pub(super) accepted: Amount,
-    pub(super) pipeline: Amount,
-    pub(super) remote: Amount,
-    pub(super) peer: Amount,
-    pub(super) history: Amount,
-    pub(super) concurrency: ConcurrencyPlan,
-    peer_active_jobs: usize,
-    pub(super) per_job: MaterializationLimits,
-    pub(super) workers: usize,
-    pub(super) max_block_bytes: usize,
-    pub(super) max_owners: usize,
+pub(crate) struct Limits {
+    pub(crate) accepted: Amount,
+    pub(crate) pipeline: Amount,
+    pub(crate) remote: Amount,
+    pub(crate) peer: Amount,
+    pub(crate) history: Amount,
+    pub(crate) concurrency: ConcurrencyPlan,
+    pub(crate) peer_active_jobs: usize,
+    pub(crate) per_job: MaterializationLimits,
+    pub(crate) workers: usize,
+    pub(crate) max_block_bytes: usize,
+    pub(crate) max_owners: usize,
 }
 
 impl Limits {
-    pub(super) fn with_runtime_workers(
+    pub(crate) fn with_runtime_workers(
         config: &TxPoolConfig,
         consensus: &Consensus,
         runtime_workers: Option<usize>,
@@ -261,7 +162,7 @@ impl Limits {
         Self::with_residency_for_runtime(config, consensus, residency, runtime_workers)
     }
 
-    pub(super) fn with_residency_for_runtime(
+    pub(crate) fn with_residency_for_runtime(
         config: &TxPoolConfig,
         consensus: &Consensus,
         residency: ResidencyLimits,
@@ -348,7 +249,7 @@ impl Limits {
         })
     }
 
-    pub(super) fn for_account(&self, account: Account) -> Amount {
+    pub(crate) fn for_account(&self, account: Account) -> Amount {
         match account {
             Account::Accepted => self.accepted,
             Account::Pipeline => self.pipeline,
@@ -360,11 +261,11 @@ impl Limits {
 
     /// Check that an owner's retained charge fits within the per-job active
     /// materialization envelope.
-    pub(super) fn fits_per_job(&self, entry: &Entry) -> Result<(), Error> {
+    pub(crate) fn fits_per_job(&self, entry: &Entry) -> Result<(), Error> {
         self.amount_fits_per_job(entry.charge())
     }
 
-    pub(super) fn amount_fits_per_job(&self, amount: Amount) -> Result<(), Error> {
+    pub(crate) fn amount_fits_per_job(&self, amount: Amount) -> Result<(), Error> {
         if amount.bytes > self.per_job.bytes || amount.edges > self.per_job.edges {
             return Err(Error::Full(
                 "transaction exceeds the active materialization envelope".into(),
@@ -373,3 +274,9 @@ impl Limits {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/authority/budget.rs"]
+pub(crate) mod tests;
+#[cfg(test)]
+pub(crate) use tests::OwnerUsage;

@@ -4,21 +4,21 @@ use std::collections::HashSet;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 impl Source {
-    pub(in crate::authority) fn verification_time_limit(
+    pub(crate) fn verification_time_limit(
         self,
         config: &ckb_app_config::TxPoolConfig,
     ) -> Option<Duration> {
-        self.verification_time_limit_for_groups(config, || 1)
+        crate::verification::verification_time_limit_for_groups(self, config, || 1)
     }
 }
 
 impl Entry {
-    pub(in crate::authority) fn with_phase(&self, phase: Phase) -> Arc<Self> {
+    pub(crate) fn with_phase(&self, phase: Phase) -> Arc<Self> {
         self.try_with_phase(phase)
             .expect("test owner phase transition fits arithmetic")
     }
 
-    pub(in crate::authority) fn with_source(&self, source: Source) -> Arc<Self> {
+    pub(crate) fn with_source(&self, source: Source) -> Arc<Self> {
         Self::try_new(
             Arc::clone(&self.transaction),
             self.arrival,
@@ -28,11 +28,7 @@ impl Entry {
         .expect("test owner source transition fits arithmetic")
     }
 
-    pub(in crate::authority) fn with_source_and_phase(
-        &self,
-        source: Source,
-        phase: Phase,
-    ) -> Arc<Self> {
+    pub(crate) fn with_source_and_phase(&self, source: Source, phase: Phase) -> Arc<Self> {
         Self::try_new(Arc::clone(&self.transaction), self.arrival, source, phase)
             .expect("test owner transition fits arithmetic")
     }

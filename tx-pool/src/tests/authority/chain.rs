@@ -144,7 +144,7 @@ fn clear_pipeline_replacement_history_and_tip_mismatch_contracts() {
 
         if wake_before_clear {
             let cur = s.must_owner(&repl.hash());
-            membership::commit_removal(&s, &cur, &cfg, None).unwrap();
+            crate::authority::membership::commit_removal(&s, &cur, &cfg, None).unwrap();
             assert!(crate::authority::waiting::commit_wake(&s, &mut None).unwrap());
             let rec = s.must_owner(&old_h);
             assert!(
@@ -954,7 +954,7 @@ fn recovery_plans_preserve_bounds_proposal_windows_ordering_and_stale_retries() 
 
 #[test]
 fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
-    use crate::authority::{budget::Amount, eviction};
+    use crate::{authority::eviction, core::entry::Amount};
 
     // 1. Consecutive evictions reconsider earlier insertions & demoted owners.
     for incremental in [true, false] {
@@ -2027,7 +2027,7 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
     }
     impl Drop for PlanDropProbe {
         fn drop(&mut self) {
-            if super::super::store::in_state_write_for_test() {
+            if crate::util::in_state_write_for_test() {
                 self.dropped_under_write.store(true, Ordering::SeqCst);
             }
             self.drops.fetch_add(1, Ordering::SeqCst);

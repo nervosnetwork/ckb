@@ -1,16 +1,18 @@
 use super::*;
-use crate::authority::{
-    model::{OutPointKey, Phase, RemoteOrigin, Source},
-    tests::common::*,
+use crate::{
+    authority::tests::common::*,
+    compute::ComputePermit,
+    core::entry::{
+        OutPointKey, Phase, RemoteOrigin, Resolution, Source, Status, verify_env as environment,
+    },
+    verification::tests::{test_compute_pool, verify_rtx},
 };
-use crate::compute::ComputePermit;
-use crate::verification::tests::{test_compute_pool, verify_rtx};
 
 fn resolve(store: &Store, entry: &Entry, config: &TxPoolConfig) -> Result<Resolution, Error> {
     super::resolve(store, entry, config, None).map(|(_, resolution)| resolution)
 }
 
-pub(in crate::authority) async fn verify(
+pub(crate) async fn verify(
     store: &Store,
     entry: &Entry,
     resolved: Arc<Resolved>,

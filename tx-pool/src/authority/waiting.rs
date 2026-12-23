@@ -4,13 +4,16 @@
 //! wake commit then rechecks live pool state and the lifecycle revision under
 //! one short write guard before requeuing ready owners and advancing the cursor.
 
-use super::{
-    model::{Entry, Error, OutPointKey, Phase, Source},
-    notice::{Batch, Class, Effect},
-    state::{AuthorityState, OwnerEdit},
-    store::{CommitNotice, Store, WakePageSnapshot},
+use crate::{
+    core::{
+        entry::{Entry, Error, OutPointKey, Phase, Source},
+        outbox::{Batch, Class, Effect},
+        state::{AuthorityState, OwnerEdit},
+        store::{CommitNotice, Store, WakePageSnapshot},
+    },
+    error::Reject,
+    util::FastHashMap,
 };
-use crate::{error::Reject, util::FastHashMap};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{
@@ -20,14 +23,6 @@ use ckb_types::{
     packed::OutPoint,
 };
 use std::sync::Arc;
-
-/// A trusted missing input can wait only for a known, not-yet-accepted
-/// producer with that exact output. Absence is terminal on its current cut.
-pub(super) fn pending_producer(owner: Option<&Entry>, key: OutPointKey) -> bool {
-    owner.is_some_and(|owner| {
-        owner.preaccepted() && (key.index() as usize) < owner.transaction.outputs().len()
-    })
-}
 
 fn db_available(snapshot: &Snapshot, point: &OutPoint) -> bool {
     matches!(
@@ -176,7 +171,7 @@ fn readiness(
 
 /// Process one dirty dependency page. Returns `Ok(false)` when no dirty wake
 /// exists, or `Ok(true)` after committing transitions and advancing the page.
-pub(super) fn commit_wake(store: &Store, cursor: &mut Option<OutPointKey>) -> Result<bool, Error> {
+pub(crate) fn commit_wake(store: &Store, cursor: &mut Option<OutPointKey>) -> Result<bool, Error> {
     let Some(page) = store.wake_page(cursor) else {
         return Ok(false);
     };

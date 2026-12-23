@@ -100,6 +100,23 @@ pub(crate) fn check_tx_fee_with_min_fee_rate(
     Ok(fee)
 }
 
+pub(crate) fn verification_time_limit_for_groups(
+    source: crate::core::entry::Source,
+    config: &ckb_app_config::TxPoolConfig,
+    script_groups: impl FnOnce() -> usize,
+) -> Option<Duration> {
+    let cap = config.max_tx_verify_time();
+    Some(match source {
+        crate::core::entry::Source::Local | crate::core::entry::Source::Recovery => return None,
+        crate::core::entry::Source::Remote {
+            cycles: Some(cycles),
+            ..
+        } => calibration::for_workload(cycles, script_groups(), cap),
+        crate::core::entry::Source::Remote { cycles: None, .. }
+        | crate::core::entry::Source::Proposal { .. } => cap,
+    })
+}
+
 pub(crate) fn non_contextual_verify(
     consensus: &Consensus,
     tx: &TransactionView,

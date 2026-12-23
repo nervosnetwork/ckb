@@ -33,6 +33,15 @@ pub(crate) enum ComputeError {
     WorkerSpawnFailed,
 }
 
+impl From<ComputeError> for crate::core::entry::Error {
+    fn from(value: ComputeError) -> Self {
+        match value {
+            ComputeError::Closed => Self::Closed,
+            ComputeError::WorkerSpawnFailed => Self::Full("compute worker unavailable".into()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PauseScope {
     External,

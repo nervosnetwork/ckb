@@ -1,18 +1,19 @@
 //! Reconstruct projections from fixture facts after complete owner transitions.
 //! The matrix exercises Store directly; planner sequences exercise its producers.
 use super::*;
-use crate::authority::{
-    budget::{Amount, OwnerUsage},
-    eviction::EvictionKey,
-    model::{
-        Accepted, Aggregate, Phase, Premises, RecoveryTriggers, RemoteOrigin, Source, Status,
-        VerifiedScripts, hash_key,
-    },
-    residency::AcceptedResolution,
-    state::OwnerEdit,
-    tests::common::{
+use crate::{
+    authority::tests::common::{
         Admission, commit_admission, commit_pairs, commit_verified, config, delete, entry, insert,
         op_keys, output_tx, spend, store, store_with_pipeline_limit, verification_fixture,
+    },
+    core::{
+        entry::{
+            Accepted, AcceptedResolution, Aggregate, Amount, Phase, Premises, RecoveryTriggers,
+            RemoteOrigin, Source, Status, VerifiedScripts, hash_key,
+        },
+        limits::OwnerUsage,
+        ranks::EvictionKey,
+        state::OwnerEdit,
     },
 };
 use ckb_network::PeerIndex;
@@ -554,7 +555,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
 
 impl Store {
     /// Reuse the complete projection/account oracle at a quiescent service cut.
-    pub(in crate::authority) fn assert_empty_for_test(&self) {
+    pub(crate) fn assert_empty_for_test(&self) {
         assert_state(self, &[], &[]);
     }
 }
@@ -795,7 +796,10 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
 
 #[test]
 fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_population() {
-    use crate::authority::{ingress, jobs::Resolution, membership, waiting};
+    use crate::{
+        authority::{ingress, membership, waiting},
+        core::entry::Resolution,
+    };
     use ckb_types::core::FeeRate;
 
     let cfg = ckb_app_config::TxPoolConfig {

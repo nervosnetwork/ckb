@@ -1,11 +1,11 @@
 use super::super::{
     ingress,
-    jobs::Resolution,
     model::{Error, OutPointKey, Phase, Premises, RecoveryTriggers, Source, Status},
     store::Store,
     waiting,
 };
 use super::common::*;
+use crate::core::entry::Resolution;
 use ckb_types::packed::OutPoint;
 use std::{collections::BTreeSet, sync::Arc};
 

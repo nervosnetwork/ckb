@@ -1,8 +1,20 @@
-use super::budget::{Amount, adjust_parent_charge, compute_owner_amount, finish_accepted_amount};
-use super::notice::Class;
-use super::residency::AcceptedResolution;
+//! Immutable owner facts, phase payloads, compact accepted resolution,
+//! per-owner resource charges, and off-lock verification outcomes.
+
+mod charge;
+mod resolution;
+
+pub(crate) use charge::{
+    Amount, ENTRY_BYTES, INDEX_SLOT_BYTES, PIPELINE_ITEM_BASE_BYTES, adjust_parent_charge,
+    compute_accepted_base_amount, compute_owner_amount, compute_resolved_amount,
+    compute_unresolved_amount, finish_accepted_amount,
+};
+pub(crate) use resolution::{
+    ACCEPTED_ENTRY_INDEX_BASE_CHARGE, AcceptedResolution, materialize_pool_cell,
+};
+
 use crate::error::Reject;
-pub(super) use crate::util::OutPointKey;
+pub(crate) use crate::util::OutPointKey;
 use crate::util::{FastHashMap, FastHashSet};
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
@@ -11,7 +23,7 @@ use ckb_types::{
     packed::{Byte32, OutPoint, ProposalShortId},
     prelude::Unpack,
 };
-use ckb_verification::cache::ScriptVerificationProof;
+use ckb_verification::{TxVerifyEnv, cache::ScriptVerificationProof};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -21,22 +33,22 @@ use std::{
 
 /// Inclusive causal-closure resource totals for an accepted transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::authority) struct Aggregate {
-    pub(in crate::authority) count: usize,
-    pub(in crate::authority) bytes: usize,
-    pub(in crate::authority) cycles: u64,
-    pub(in crate::authority) fee: u128,
+pub(crate) struct Aggregate {
+    pub(crate) count: usize,
+    pub(crate) bytes: usize,
+    pub(crate) cycles: u64,
+    pub(crate) fee: u128,
 }
 
 /// Both neighborhoods include the accepted owner itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::authority) struct NeighborhoodTotals {
-    pub(in crate::authority) ancestors: Aggregate,
-    pub(in crate::authority) descendants: Aggregate,
+pub(crate) struct NeighborhoodTotals {
+    pub(crate) ancestors: Aggregate,
+    pub(crate) descendants: Aggregate,
 }
 
 impl Aggregate {
-    pub(in crate::authority) fn one(entry: &Accepted) -> Self {
+    pub(crate) fn one(entry: &Accepted) -> Self {
         Self {
             count: 1,
             bytes: entry.size,
@@ -45,7 +57,7 @@ impl Aggregate {
         }
     }
 
-    pub(in crate::authority) fn checked_add(self, rhs: Self) -> Option<Self> {
+    pub(crate) fn checked_add(self, rhs: Self) -> Option<Self> {
         Some(Self {
             count: self.count.checked_add(rhs.count)?,
             bytes: self.bytes.checked_add(rhs.bytes)?,
@@ -54,7 +66,7 @@ impl Aggregate {
         })
     }
 
-    pub(in crate::authority) fn checked_sub(self, rhs: Self) -> Option<Self> {
+    pub(crate) fn checked_sub(self, rhs: Self) -> Option<Self> {
         Some(Self {
             count: self.count.checked_sub(rhs.count)?,
             bytes: self.bytes.checked_sub(rhs.bytes)?,
@@ -63,7 +75,7 @@ impl Aggregate {
         })
     }
 
-    pub(in crate::authority) fn fee(self) -> Capacity {
+    pub(crate) fn fee(self) -> Capacity {
         Capacity::shannons(self.fee.min(u128::from(u64::MAX)) as u64)
     }
 }
@@ -125,30 +137,21 @@ impl From<Reject> for Error {
         Self::Rejected(value)
     }
 }
-impl From<crate::compute::ComputeError> for Error {
-    fn from(value: crate::compute::ComputeError) -> Self {
-        match value {
-            crate::compute::ComputeError::Closed => Self::Closed,
-            crate::compute::ComputeError::WorkerSpawnFailed => {
-                Self::Full("compute worker unavailable".into())
-            }
-        }
-    }
-}
 
 /// Network provenance remains the same fact when a remote transaction becomes
 /// a proposal and, if its proposal window expires, remote work again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RemoteOrigin {
-    pub(super) peer: PeerIndex,
-    pub(super) deadline: Instant,
+pub(crate) struct RemoteOrigin {
+    pub(crate) peer: PeerIndex,
+    pub(crate) deadline: Instant,
 }
 
 /// Origin, retention and computation have different policies. Proposal work
 /// retains its remote peer/deadline, but borrows trusted compute headroom and
-/// drops the remote cycle declaration; the methods below own those decisions.
+/// drops the remote cycle declaration; consumers derive notification class and
+/// verification time budgets from these pure provenance facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Remote {
         origin: RemoteOrigin,
         cycles: Option<Cycle>,
@@ -163,7 +166,7 @@ pub(super) enum Source {
 impl Source {
     /// Proposal priority drops the remote cycle declaration while retaining
     /// the peer and original deadline for a later return to remote policy.
-    pub(super) fn promote_remote(self) -> Self {
+    pub(crate) fn promote_remote(self) -> Self {
         match self {
             Self::Remote { origin, .. } => Self::Proposal {
                 remote: Some(origin),
@@ -173,7 +176,7 @@ impl Source {
     }
 
     /// An originless proposal has no network work to restore after expiry.
-    pub(super) fn after_proposal_window(self) -> Option<Self> {
+    pub(crate) fn after_proposal_window(self) -> Option<Self> {
         match self {
             Self::Proposal {
                 remote: Some(origin),
@@ -186,7 +189,7 @@ impl Source {
         }
     }
 
-    pub(super) fn residency_peer(self) -> Option<PeerIndex> {
+    pub(crate) fn residency_peer(self) -> Option<PeerIndex> {
         match self {
             Self::Remote { origin, .. } => Some(origin.peer),
             Self::Proposal { remote } => remote.map(|origin| origin.peer),
@@ -194,14 +197,14 @@ impl Source {
         }
     }
 
-    pub(super) fn compute_peer(self) -> Option<PeerIndex> {
+    pub(crate) fn compute_peer(self) -> Option<PeerIndex> {
         match self {
             Self::Remote { origin, .. } => Some(origin.peer),
             _ => None,
         }
     }
 
-    pub(super) fn deadline(self) -> Option<Instant> {
+    pub(crate) fn deadline(self) -> Option<Instant> {
         match self {
             Self::Remote { origin, .. } => Some(origin.deadline),
             Self::Proposal { remote } => remote.map(|origin| origin.deadline),
@@ -209,7 +212,7 @@ impl Source {
         }
     }
 
-    pub(super) fn declared_cycles(self) -> Option<Cycle> {
+    pub(crate) fn declared_cycles(self) -> Option<Cycle> {
         match self {
             Self::Remote { cycles, .. } => cycles,
             _ => None,
@@ -218,64 +221,53 @@ impl Source {
 
     /// Locally recovered work needs a retained producer. Network work can arrive
     /// before its producer, independently of proposal or declared-cycle policy.
-    pub(super) fn requires_known_producer(self) -> bool {
+    pub(crate) fn requires_known_producer(self) -> bool {
         matches!(self, Self::Recovery | Self::Local)
     }
 
-    pub(super) fn priority(self) -> u8 {
+    pub(crate) fn priority(self) -> u8 {
         match self {
             Self::Recovery | Self::Local => 0,
             Self::Proposal { .. } => 1,
             Self::Remote { .. } => 2,
         }
     }
-
-    pub(super) fn notice_class(self) -> Class {
-        if matches!(self, Self::Remote { .. }) {
-            Class::Remote
-        } else {
-            Class::Trusted
-        }
-    }
-
-    /// Derive the optional VM CPU-time budget, evaluating `script_groups` only
-    /// for remote transactions with declared cycles that actually scale by
-    /// script-group count.
-    pub(super) fn verification_time_limit_for_groups(
-        self,
-        config: &ckb_app_config::TxPoolConfig,
-        script_groups: impl FnOnce() -> usize,
-    ) -> Option<Duration> {
-        let cap = config.max_tx_verify_time();
-        Some(match self {
-            Self::Local | Self::Recovery => return None,
-            Self::Remote {
-                cycles: Some(cycles),
-                ..
-            } => crate::verification::calibration::for_workload(cycles, script_groups(), cap),
-            Self::Remote { cycles: None, .. } | Self::Proposal { .. } => cap,
-        })
-    }
 }
 
-pub(super) use ckb_proposal_table::ProposalStatus as Status;
+pub(crate) use ckb_proposal_table::ProposalStatus as Status;
 
-pub(super) fn status(snapshot: &Snapshot, proposal: &ProposalShortId) -> Status {
+pub(crate) fn status(snapshot: &Snapshot, proposal: &ProposalShortId) -> Status {
     snapshot.proposals().status(proposal)
 }
 
-pub(super) fn hash_key(hash: &Byte32) -> [u8; 32] {
+pub(crate) fn hash_key(hash: &Byte32) -> [u8; 32] {
     hash.unpack()
 }
 
-pub(super) fn proposal_key(hash: &[u8; 32]) -> [u8; ProposalShortId::TOTAL_SIZE] {
+pub(crate) fn proposal_key(hash: &[u8; 32]) -> [u8; ProposalShortId::TOTAL_SIZE] {
     let mut id = [0u8; ProposalShortId::TOTAL_SIZE];
     id.copy_from_slice(&hash[..ProposalShortId::TOTAL_SIZE]);
     id
 }
 
-pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<Entry>>) -> bool {
+pub(crate) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<Entry>>) -> bool {
     expected.as_ref().map(Weak::as_ptr) == current.map(Arc::as_ptr)
+}
+
+/// Derive the canonical contextual verification environment for `status` at `snapshot`.
+pub(crate) fn verify_env(status: Status, snapshot: &Snapshot) -> TxVerifyEnv {
+    let tip = snapshot.tip_header();
+    let closest = snapshot.consensus().tx_proposal_window().closest();
+    // The oldest proposal in Gap can enter Proposed at the next tip.
+    // A proposal cannot predate block one, even in a long custom window.
+    let age = match status {
+        Status::Pending => return TxVerifyEnv::new_submit(tip),
+        Status::Gap => closest
+            .saturating_sub(2)
+            .min(tip.number().saturating_sub(1)),
+        Status::Proposed => closest.saturating_sub(1),
+    };
+    TxVerifyEnv::new_proposed(tip, age)
 }
 
 /// Minimal off-lock read premises captured during resolution and checked under
@@ -285,37 +277,37 @@ pub(super) fn matches_weak(expected: &Option<Weak<Entry>>, current: Option<&Arc<
 /// need to cross the off-lock boundary; membership, RBF, late parents and
 /// eviction read the live AuthorityState directly under one write guard.
 #[derive(Clone, Debug, Default)]
-pub(in crate::authority) struct Premises {
+pub(crate) struct Premises {
     owners: FastHashMap<[u8; 32], Option<Weak<Entry>>>,
     spenders: FastHashMap<OutPointKey, Option<[u8; 32]>>,
     has_spent: bool,
 }
 
 impl Premises {
-    pub(super) fn reserve(&mut self, points: usize) {
+    pub(crate) fn reserve(&mut self, points: usize) {
         self.owners.reserve(points);
         self.spenders.reserve(points);
     }
 
     #[inline]
-    pub(super) fn has_spent(&self) -> bool {
+    pub(crate) fn has_spent(&self) -> bool {
         self.has_spent
     }
 
-    pub(super) fn owners(&self) -> impl Iterator<Item = (&[u8; 32], &Option<Weak<Entry>>)> {
+    pub(crate) fn owners(&self) -> impl Iterator<Item = (&[u8; 32], &Option<Weak<Entry>>)> {
         self.owners.iter()
     }
 
-    pub(super) fn spenders(&self) -> impl Iterator<Item = (&OutPointKey, &Option<[u8; 32]>)> {
+    pub(crate) fn spenders(&self) -> impl Iterator<Item = (&OutPointKey, &Option<[u8; 32]>)> {
         self.spenders.iter()
     }
 
     #[cfg(test)]
-    pub(super) fn observed_spender(&self, key: &OutPointKey) -> Option<Option<[u8; 32]>> {
+    pub(crate) fn observed_spender(&self, key: &OutPointKey) -> Option<Option<[u8; 32]>> {
         self.spenders.get(key).copied()
     }
 
-    pub(super) fn observe_owner_key(
+    pub(crate) fn observe_owner_key(
         &mut self,
         key: [u8; 32],
         entry: Option<&Arc<Entry>>,
@@ -333,7 +325,7 @@ impl Premises {
         Ok(())
     }
 
-    pub(in crate::authority) fn observe_owner(
+    pub(crate) fn observe_owner(
         &mut self,
         hash: &Byte32,
         entry: Option<&Arc<Entry>>,
@@ -341,7 +333,7 @@ impl Premises {
         self.observe_owner_key(hash_key(hash), entry)
     }
 
-    pub(in crate::authority) fn check_owner(
+    pub(crate) fn check_owner(
         &self,
         hash: &Byte32,
         entry: Option<&Arc<Entry>>,
@@ -357,7 +349,7 @@ impl Premises {
         Ok(())
     }
 
-    pub(super) fn observe_spender_key(
+    pub(crate) fn observe_spender_key(
         &mut self,
         key: OutPointKey,
         spender: Option<[u8; 32]>,
@@ -380,15 +372,15 @@ impl Premises {
 }
 
 /// Test-only RAII counter tracking live off-lock [`Resolved`] allocations for
-/// one [`super::store::Store`] generation so fallback tests can prove heavy
-/// payloads never queue unbudgeted across wait boundaries.
+/// one store generation so fallback tests can prove heavy payloads never queue
+/// unbudgeted across wait boundaries.
 #[cfg(test)]
 #[derive(Debug)]
-pub(super) struct LiveResolvedGuard(Arc<std::sync::atomic::AtomicUsize>);
+pub(crate) struct LiveResolvedGuard(Arc<std::sync::atomic::AtomicUsize>);
 
 #[cfg(test)]
 impl LiveResolvedGuard {
-    pub(super) fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+    pub(crate) fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Self(Arc::clone(counter))
     }
@@ -413,19 +405,19 @@ impl Drop for LiveResolvedGuard {
 /// [`Resolved::charge`]). The snapshot is held only by bounded active work,
 /// never by queued entries.
 #[derive(Clone, Debug)]
-pub(super) struct Resolved {
-    pub(super) transaction: Arc<ResolvedTransaction>,
-    pub(super) fee: Capacity,
-    pub(super) view: u64,
-    pub(super) premises: Premises,
-    pub(super) pool_cells: BTreeSet<OutPointKey>,
+pub(crate) struct Resolved {
+    pub(crate) transaction: Arc<ResolvedTransaction>,
+    pub(crate) fee: Capacity,
+    pub(crate) view: u64,
+    pub(crate) premises: Premises,
+    pub(crate) pool_cells: BTreeSet<OutPointKey>,
     charge: Amount,
     #[cfg(test)]
     _live_guard: Option<LiveResolvedGuard>,
 }
 
 impl Resolved {
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         transaction: Arc<ResolvedTransaction>,
         fee: Capacity,
         view: u64,
@@ -433,8 +425,7 @@ impl Resolved {
         pool_cells: BTreeSet<OutPointKey>,
         #[cfg(test)] live_guard: Option<LiveResolvedGuard>,
     ) -> Result<Arc<Self>, Error> {
-        let charge =
-            super::budget::compute_resolved_amount(&transaction.transaction, &transaction)?;
+        let charge = compute_resolved_amount(&transaction.transaction, &transaction)?;
         Ok(Arc::new(Self {
             transaction,
             fee,
@@ -447,22 +438,128 @@ impl Resolved {
         }))
     }
 
-    pub(super) fn charge(&self) -> Amount {
+    pub(crate) fn charge(&self) -> Amount {
         self.charge
+    }
+}
+
+/// Off-lock resolution outcome consumed by ingress policy.
+pub(crate) enum Resolution {
+    Ready(Arc<Resolved>),
+    Waiting(BTreeSet<OutPointKey>, Premises),
+    Rejected(Reject, Premises),
+}
+
+/// Sealed post-verification outcome.
+///
+/// Only canonical contextual/VM verification supplying a matching opaque
+/// [`ScriptVerificationProof`] from `ckb-verification` (or internal test
+/// fixtures) may construct a [`Verified`] value.
+#[derive(Clone)]
+pub(crate) struct Verified {
+    resolved: Arc<Resolved>,
+    scripts: VerifiedScripts,
+    timestamp: u64,
+    spent_cpu: Duration,
+    #[cfg(any(test, feature = "internal"))]
+    fixture: Option<(Option<Status>, usize)>,
+}
+
+impl Verified {
+    /// Construct from a canonical [`ScriptVerificationProof`], verifying that
+    /// the opaque proof matches `resolved`'s witness hash.
+    pub(crate) fn from_vm(
+        resolved: Arc<Resolved>,
+        proof: ScriptVerificationProof,
+        timestamp: u64,
+        spent_cpu: Duration,
+    ) -> Result<Self, Error> {
+        let expected: [u8; 32] = resolved.transaction.transaction.witness_hash().unpack();
+        if *proof.key().witness_hash() != expected {
+            return Err(Error::Fault("verified proof witness mismatch"));
+        }
+        Ok(Self {
+            resolved,
+            scripts: VerifiedScripts::Vm(proof),
+            timestamp,
+            spent_cpu,
+            #[cfg(any(test, feature = "internal"))]
+            fixture: None,
+        })
+    }
+
+    #[cfg(any(test, feature = "internal"))]
+    pub(crate) fn from_fixture(
+        resolved: Arc<Resolved>,
+        cycles: u64,
+        timestamp: u64,
+        forced_status: Option<Status>,
+        size: usize,
+    ) -> Self {
+        Self {
+            resolved,
+            scripts: VerifiedScripts::Fixture(cycles),
+            timestamp,
+            spent_cpu: Duration::ZERO,
+            fixture: Some((forced_status, size)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_spent_cpu(mut self, spent_cpu: Duration) -> Self {
+        self.spent_cpu = spent_cpu;
+        self
+    }
+
+    pub(crate) fn resolved(&self) -> &Arc<Resolved> {
+        &self.resolved
+    }
+
+    pub(crate) fn cycles(&self) -> u64 {
+        self.scripts.cycles()
+    }
+
+    pub(crate) fn scripts(&self) -> VerifiedScripts {
+        self.scripts
+    }
+
+    pub(crate) fn spent_cpu(&self) -> Duration {
+        self.spent_cpu
+    }
+
+    #[cfg(any(test, feature = "internal"))]
+    pub(crate) fn forced_status(&self) -> Option<Status> {
+        self.fixture.and_then(|(status, _)| status)
+    }
+
+    pub(crate) fn serialized_size(&self) -> usize {
+        #[cfg(any(test, feature = "internal"))]
+        if let Some((_, size)) = self.fixture {
+            return size;
+        }
+        self.resolved
+            .transaction
+            .transaction
+            .data()
+            .serialized_size_in_block()
+    }
+
+    pub(crate) fn timestamp(&self) -> u64 {
+        self.timestamp
     }
 }
 
 /// Retain the canonical script proof for the lifetime of an accepted owner.
 /// A bounded shared cache may evict it before the transaction reaches a block.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum VerifiedScripts {
+pub(crate) enum VerifiedScripts {
     Vm(ScriptVerificationProof),
     #[cfg(any(test, feature = "internal"))]
     Fixture(Cycle),
 }
 
 impl VerifiedScripts {
-    pub(super) fn cycles(self) -> Cycle {
+    pub(crate) fn cycles(self) -> Cycle {
         match self {
             Self::Vm(proof) => proof.cycles(),
             #[cfg(any(test, feature = "internal"))]
@@ -470,7 +567,7 @@ impl VerifiedScripts {
         }
     }
 
-    pub(super) fn proof(self) -> Option<ScriptVerificationProof> {
+    pub(crate) fn proof(self) -> Option<ScriptVerificationProof> {
         match self {
             Self::Vm(proof) => Some(proof),
             #[cfg(any(test, feature = "internal"))]
@@ -480,24 +577,24 @@ impl VerifiedScripts {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Accepted {
-    pub(super) resolution: Arc<AcceptedResolution>,
-    pub(super) scripts: VerifiedScripts,
-    pub(super) fee: Capacity,
-    pub(super) size: usize,
-    pub(super) timestamp: u64,
-    pub(super) parents: BTreeSet<[u8; 32]>,
-    pub(super) context_sensitive: bool,
+pub(crate) struct Accepted {
+    pub(crate) resolution: Arc<AcceptedResolution>,
+    pub(crate) scripts: VerifiedScripts,
+    pub(crate) fee: Capacity,
+    pub(crate) size: usize,
+    pub(crate) timestamp: u64,
+    pub(crate) parents: BTreeSet<[u8; 32]>,
+    pub(crate) context_sensitive: bool,
     #[cfg(any(test, feature = "internal"))]
-    pub(super) forced_status: Option<Status>,
+    pub(crate) forced_status: Option<Status>,
 }
 
 impl Accepted {
-    pub(super) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
+    pub(crate) fn dep_keys(&self) -> impl Iterator<Item = OutPointKey> + '_ {
         self.resolution.dep_keys()
     }
 
-    pub(super) fn status(&self, transaction: &TransactionView, snapshot: &Snapshot) -> Status {
+    pub(crate) fn status(&self, transaction: &TransactionView, snapshot: &Snapshot) -> Status {
         self.status_with(|| {
             snapshot
                 .proposals()
@@ -507,7 +604,7 @@ impl Accepted {
 
     /// A captured population can share one proposal lookup. Synthetic fixtures
     /// retain the same explicit override at every projection boundary.
-    pub(super) fn status_with(&self, canonical: impl FnOnce() -> Status) -> Status {
+    pub(crate) fn status_with(&self, canonical: impl FnOnce() -> Status) -> Status {
         #[cfg(any(test, feature = "internal"))]
         if let Some(status) = self.forced_status {
             return status;
@@ -518,7 +615,7 @@ impl Accepted {
 
 /// Why a replaced owner can recover, including which availability changes matter.
 #[derive(Clone, Debug)]
-pub(super) enum RecoveryTriggers {
+pub(crate) enum RecoveryTriggers {
     /// Every recorded dependency must be available again after replacement.
     BlockedDependencies(BTreeSet<OutPointKey>),
     /// Policy-only eviction retries when any original input becomes available.
@@ -526,13 +623,13 @@ pub(super) enum RecoveryTriggers {
 }
 
 impl RecoveryTriggers {
-    pub(super) fn keys(&self) -> &BTreeSet<OutPointKey> {
+    pub(crate) fn keys(&self) -> &BTreeSet<OutPointKey> {
         match self {
             Self::BlockedDependencies(keys) | Self::RetryInputs(keys) => keys,
         }
     }
 
-    pub(super) fn is_ready(
+    pub(crate) fn is_ready(
         &self,
         mut available: impl FnMut(OutPointKey) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
@@ -550,7 +647,7 @@ impl RecoveryTriggers {
 
     /// Creating policy-only history is not a retry reason. A blocked owner
     /// can use that event only if the dependency has no final spender.
-    pub(super) fn defer_creation_event(&self, spent: bool) -> bool {
+    pub(crate) fn defer_creation_event(&self, spent: bool) -> bool {
         match self {
             Self::BlockedDependencies(_) => spent,
             Self::RetryInputs(_) => true,
@@ -561,7 +658,7 @@ impl RecoveryTriggers {
 /// Projection rules and their independent oracle are indexed under
 /// "Changing a rule safely" in docs/MAINTENANCE.md.
 #[derive(Clone, Debug)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     Resolve,
     Verify(Arc<Resolved>),
     Waiting(BTreeSet<OutPointKey>),
@@ -573,15 +670,15 @@ pub(super) enum Phase {
 /// Its exact resource charge is computed once at construction.
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
-    pub(super) transaction: Arc<TransactionView>,
-    pub(super) arrival: u64,
-    pub(super) source: Source,
-    pub(super) phase: Phase,
+    pub(crate) transaction: Arc<TransactionView>,
+    pub(crate) arrival: u64,
+    pub(crate) source: Source,
+    pub(crate) phase: Phase,
     charge: Amount,
 }
 
 impl Entry {
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         transaction: Arc<TransactionView>,
         arrival: u64,
         source: Source,
@@ -597,7 +694,7 @@ impl Entry {
         }))
     }
 
-    pub(super) fn try_with_phase(&self, phase: Phase) -> Result<Arc<Self>, Error> {
+    pub(crate) fn try_with_phase(&self, phase: Phase) -> Result<Arc<Self>, Error> {
         Self::try_new(
             Arc::clone(&self.transaction),
             self.arrival,
@@ -608,7 +705,7 @@ impl Entry {
 
     /// Construct an accepted successor using a base charge precomputed off-lock,
     /// avoiding repeated cell/byte scans inside `state.write()`.
-    pub(super) fn try_with_accepted(
+    pub(crate) fn try_with_accepted(
         &self,
         accepted: Accepted,
         base_charge: Amount,
@@ -626,7 +723,7 @@ impl Entry {
     /// Construct an accepted successor with an updated live pool parent set in
     /// O(1), preserving every other field and its resolved cell charge without
     /// cloning the previous parent set.
-    pub(super) fn try_with_parents(&self, parents: BTreeSet<[u8; 32]>) -> Result<Arc<Self>, Error> {
+    pub(crate) fn try_with_parents(&self, parents: BTreeSet<[u8; 32]>) -> Result<Arc<Self>, Error> {
         let accepted = self
             .accepted()
             .ok_or(Error::Fault("parent update requires accepted owner"))?;
@@ -651,23 +748,23 @@ impl Entry {
         }))
     }
 
-    pub(super) fn charge(&self) -> Amount {
+    pub(crate) fn charge(&self) -> Amount {
         self.charge
     }
 
-    pub(super) fn hash(&self) -> Byte32 {
+    pub(crate) fn hash(&self) -> Byte32 {
         self.transaction.hash()
     }
 
-    pub(super) fn hash_bytes(&self) -> [u8; 32] {
+    pub(crate) fn hash_bytes(&self) -> [u8; 32] {
         hash_key(self.transaction.hash_ref())
     }
 
-    pub(super) fn proposal(&self) -> ProposalShortId {
+    pub(crate) fn proposal(&self) -> ProposalShortId {
         self.transaction.proposal_short_id()
     }
 
-    pub(super) fn accepted(&self) -> Option<&Accepted> {
+    pub(crate) fn accepted(&self) -> Option<&Accepted> {
         match &self.phase {
             Phase::Accepted(entry) => Some(entry),
             _ => None,
@@ -692,29 +789,35 @@ impl Entry {
 
     /// Capacity eviction has no blocking conflict. A new submission may
     /// retry under normal ingress limits without waiting for an input change.
-    pub(super) fn can_resubmit(&self) -> bool {
+    pub(crate) fn can_resubmit(&self) -> bool {
         matches!(
             self.phase,
             Phase::Replaced(RecoveryTriggers::RetryInputs(_))
         )
     }
 
-    pub(super) fn preaccepted(&self) -> bool {
+    pub(crate) fn preaccepted(&self) -> bool {
         !matches!(self.phase, Phase::Accepted(_) | Phase::Replaced(_))
     }
 
+    /// A trusted missing input can wait only for a known, not-yet-accepted
+    /// producer with that exact output index.
+    pub(crate) fn can_produce_pending(&self, key: OutPointKey) -> bool {
+        self.preaccepted() && (key.index() as usize) < self.transaction.outputs().len()
+    }
+
     /// The retained peer cohort excludes accepted owners and replacement history.
-    pub(super) fn preaccepted_peer(&self) -> Option<PeerIndex> {
+    pub(crate) fn preaccepted_peer(&self) -> Option<PeerIndex> {
         self.preaccepted()
             .then(|| self.source.residency_peer())
             .flatten()
     }
 
-    pub(super) fn preaccepted_deadline(&self) -> Option<Instant> {
+    pub(crate) fn preaccepted_deadline(&self) -> Option<Instant> {
         self.preaccepted().then(|| self.source.deadline()).flatten()
     }
 
-    pub(super) fn wait_keys(&self) -> Option<&BTreeSet<OutPointKey>> {
+    pub(crate) fn wait_keys(&self) -> Option<&BTreeSet<OutPointKey>> {
         match &self.phase {
             Phase::Waiting(keys) => Some(keys),
             Phase::Replaced(triggers) => Some(triggers.keys()),
@@ -724,7 +827,7 @@ impl Entry {
 
     /// Find the first cell dependency of a live owner that appears in `spent`,
     /// returning a compact `OutPoint` suitable for rejection diagnostics.
-    pub(super) fn first_spent(&self, spent: &FastHashSet<OutPointKey>) -> Option<OutPoint> {
+    pub(crate) fn first_spent(&self, spent: &FastHashSet<OutPointKey>) -> Option<OutPoint> {
         match &self.phase {
             Phase::Accepted(value) => value
                 .resolution
@@ -768,5 +871,5 @@ impl Entry {
 }
 
 #[cfg(test)]
-#[path = "../tests/authority/model.rs"]
+#[path = "../../tests/authority/model.rs"]
 mod tests;

@@ -7,9 +7,9 @@ use super::{PreparedFork, current_source};
 #[cfg(test)]
 use crate::service::ChainReorgArgs;
 use crate::{
-    authority::{
-        model::{Entry, Error, Phase, Source, hash_key},
-        notice::{Batch, Class, Effect, PreparedBatch},
+    core::{
+        entry::{Entry, Error, Phase, Source, hash_key},
+        outbox::{Batch, Class, Effect, PreparedBatch},
         state::{AuthorityState, LifecycleProposals, OwnerEdit},
         store::{CommitNotice, Store},
     },
@@ -21,10 +21,7 @@ use ckb_types::core::TransactionView;
 use std::sync::Arc;
 
 /// Commit a clear against the ordered chain view, invalidating older work.
-pub(in crate::authority) fn commit_clear(
-    store: &Store,
-    scope: ClearScope,
-) -> Result<Option<Arc<Batch>>, Error> {
+pub(crate) fn commit_clear(store: &Store, scope: ClearScope) -> Result<Option<Arc<Batch>>, Error> {
     let _priority = store.enter_reorg_priority();
     let (_, batch) = store.commit_reorg(|tx| match scope {
         ClearScope::All => tx.replace_generation(
@@ -82,7 +79,7 @@ struct RecoveryPlan {
     version: (u64, u64),
     entries: Vec<Arc<Entry>>,
     #[cfg(test)]
-    _off_lock_drop: crate::authority::store::OffLockDropGuard,
+    _off_lock_drop: crate::core::store::OffLockDropGuard,
 }
 
 fn collect_recovery_candidates(
@@ -208,7 +205,7 @@ pub(super) fn commit_recover_bounded_fork(
                 version,
                 entries,
                 #[cfg(test)]
-                _off_lock_drop: crate::authority::store::OffLockDropGuard::new(),
+                _off_lock_drop: crate::core::store::OffLockDropGuard::new(),
             })
         },
         |tx, plan| {

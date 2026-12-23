@@ -1,5 +1,11 @@
-use super::*;
-use crate::service::TxVerificationResult;
+use crate::{
+    core::outbox::{
+        RelayMailboxConfigError, RelayMailboxDisposition, RelayReceiver, RelaySink,
+        authority_relay_mailbox_with_minimum, minimum_relay_mailbox_bytes,
+        production_authority_relay_mailbox,
+    },
+    service::TxVerificationResult,
+};
 use ckb_network::PeerIndex;
 use ckb_types::packed::Byte32;
 use futures_util::FutureExt;
@@ -12,17 +18,6 @@ fn authority_relay_mailbox(
 ) -> Result<(RelaySink, RelayReceiver), RelayMailboxConfigError> {
     let minimum_bytes = minimum_relay_mailbox_bytes(max_parents)?;
     authority_relay_mailbox_with_minimum(max_items, max_bytes, minimum_bytes)
-}
-
-impl RelayReceiver {
-    pub(in crate::authority) fn observation(&self) -> (usize, usize) {
-        let state = self.inner.state.lock();
-        (state.queue.len(), state.bytes)
-    }
-
-    pub(in crate::authority) fn corrupt_bytes_for_test(&self, bytes: usize) {
-        self.inner.state.lock().bytes = bytes;
-    }
 }
 
 const TEST_BYTES: usize = 16 * 1024;

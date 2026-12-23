@@ -2,10 +2,10 @@
 //! Tests needing a production module's private items are registered by that module.
 pub(crate) mod common;
 mod contracts;
-pub(in crate::authority) mod entry_metrics;
+pub(crate) mod entry_metrics;
 mod ingress_contracts;
 mod membership;
 mod membership_aggregates;
-pub(in crate::authority) mod oracle;
+pub(crate) mod oracle;
 mod residency;
 mod waiting;

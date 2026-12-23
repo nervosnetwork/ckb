@@ -1,18 +1,17 @@
 //! Worker execution and complete job settlement for the single `Pool`.
 
 use super::{
-    super::{
-        ingress,
-        jobs::{self, Job, Resolution, Verified},
-        membership,
-        model::{Error, Phase, Premises, Resolved},
-        queue::{WorkSelection, WorkStage},
-        state::OwnerEdit,
-    },
+    super::{ingress, jobs, membership},
     Pool,
 };
 use crate::{
     compute::{ComputePermit, PermitLease},
+    core::{
+        entry::{Error, Phase, Premises, Resolution, Resolved, Verified},
+        queue::{WorkSelection, WorkStage},
+        state::OwnerEdit,
+        store::{CommitNotice, WorkClaim},
+    },
     error::Reject,
     verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL},
 };
@@ -28,7 +27,7 @@ enum FullPolicy {
 }
 
 impl Pool {
-    pub(super) async fn requeue(&self, job: &Job) -> Result<(), Error> {
+    pub(super) async fn requeue(&self, job: &WorkClaim) -> Result<(), Error> {
         let after = job.entry.try_with_phase(Phase::Resolve)?;
         while job.current() {
             let result = self.store.commit_with(|tx| {
@@ -36,7 +35,7 @@ impl Pool {
                     return Err(Error::Stale);
                 }
                 let edit = OwnerEdit::replace(Arc::clone(&job.entry), Arc::clone(&after))?;
-                tx.commit(edit, Vec::new(), super::super::store::CommitNotice::None)
+                tx.commit(edit, Vec::new(), CommitNotice::None)
             });
             match result {
                 Ok(_) => return Ok(()),
@@ -49,7 +48,7 @@ impl Pool {
 
     pub(super) async fn reject_job(
         &self,
-        job: &Job,
+        job: &WorkClaim,
         reject: Reject,
         premises: &Premises,
     ) -> Result<(), Error> {
@@ -75,7 +74,7 @@ impl Pool {
     /// `Full`) back to the queue or capacity rejection; fatal errors propagate.
     async fn settle_job_error(
         &self,
-        job: &Job,
+        job: &WorkClaim,
         error: Error,
         full_policy: FullPolicy,
     ) -> Result<(), Error> {
@@ -94,7 +93,11 @@ impl Pool {
         }
     }
 
-    async fn settle_resolution(&self, job: &Job, resolution: Resolution) -> Result<(), Error> {
+    async fn settle_resolution(
+        &self,
+        job: &WorkClaim,
+        resolution: Resolution,
+    ) -> Result<(), Error> {
         let full_policy = if matches!(resolution, Resolution::Rejected(..)) {
             FullPolicy::Propagate
         } else {
@@ -112,7 +115,7 @@ impl Pool {
 
     async fn settle_verification(
         &self,
-        job: &Job,
+        job: &WorkClaim,
         resolved: &Resolved,
         verified: Result<Verified, Error>,
     ) -> Result<(), Error> {
@@ -136,7 +139,7 @@ impl Pool {
     /// `cpu` straight into verification when `fuse_commands` is `Some`.
     pub(super) async fn resolve_job(
         &self,
-        job: &Job,
+        job: &WorkClaim,
         cpu: ComputePermit,
         fuse_commands: Option<&mut watch::Receiver<ChunkCommand>>,
     ) -> Result<(), Error> {
@@ -175,7 +178,11 @@ impl Pool {
         }
     }
 
-    pub(super) async fn accept_job(&self, job: &Job, verified: &Verified) -> Result<(), Error> {
+    pub(super) async fn accept_job(
+        &self,
+        job: &WorkClaim,
+        verified: &Verified,
+    ) -> Result<(), Error> {
         if !job.current() {
             return Ok(());
         }
@@ -210,7 +217,7 @@ impl Pool {
     /// verification jobs.
     async fn verify_and_settle_job(
         &self,
-        job: &Job,
+        job: &WorkClaim,
         resolved: Arc<Resolved>,
         snapshot: Option<Arc<Snapshot>>,
         cpu: ComputePermit,
@@ -240,7 +247,11 @@ impl Pool {
         self.settle_verification(job, &resolved, verified).await
     }
 
-    fn pop_worker_job(&self, primary_stage: WorkStage, index: usize) -> Result<Option<Job>, Error> {
+    fn pop_worker_job(
+        &self,
+        primary_stage: WorkStage,
+        index: usize,
+    ) -> Result<Option<WorkClaim>, Error> {
         let selection = if primary_stage == WorkStage::Verify
             && index == 0
             && self.store.budget.limits.workers > 1

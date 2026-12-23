@@ -1,12 +1,12 @@
 //! Package selection: fees, dependency ordering and block limits.
 use super::TemplatePackingLimits;
-use crate::authority::store::Captured;
 use crate::authority::{
     model::{Entry, Status},
     packing::Selection,
     store::Store,
     tests::common::{self, accept},
 };
+use crate::core::capture::Captured;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     bytes::Bytes,

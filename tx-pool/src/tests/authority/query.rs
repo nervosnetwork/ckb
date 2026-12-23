@@ -1,13 +1,17 @@
 use super::*;
-use crate::authority::{
-    chain::ClearScope,
-    ingress, jobs,
-    model::{Phase, RecoveryTriggers, Source, hash_key},
-    queue::{WorkSelection, WorkStage},
-    ranks,
-    state::OwnerEdit,
-    store::Captured,
-    tests::{common::*, oracle},
+use crate::{
+    authority::{
+        chain::ClearScope,
+        ingress, jobs,
+        tests::{common::*, oracle},
+    },
+    core::{
+        capture::Captured,
+        entry::{Phase, RecoveryTriggers, Resolution, Source, hash_key},
+        queue::{WorkSelection, WorkStage},
+        ranks,
+        state::OwnerEdit,
+    },
 };
 use ckb_proposal_table::ProposalView;
 use ckb_types::{
@@ -21,7 +25,7 @@ use std::{
 };
 
 impl Store {
-    pub(in crate::authority) fn ranked_detail(
+    pub(crate) fn ranked_detail(
         &self,
         hash: &Byte32,
         limit: usize,
@@ -641,7 +645,7 @@ fn visibility_proposals_live_cells_compact_lookup_and_orphans_preserve_phase_bou
         )
         .unwrap();
         let cand = entry(&s, t.clone(), ingress::remote_source(5.into(), 42).unwrap());
-        let (_, jobs::Resolution::Waiting(keys, premises)) =
+        let (_, Resolution::Waiting(keys, premises)) =
             jobs::resolve(&s, &cand, &config(), None).unwrap()
         else {
             panic!()

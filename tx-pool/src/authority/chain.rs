@@ -6,21 +6,23 @@
 mod proposals;
 mod recovery;
 
-pub(super) use crate::service::message::ClearScope;
-pub(super) use recovery::commit_clear;
+pub(crate) use crate::service::message::ClearScope;
+pub(crate) use recovery::commit_clear;
 #[cfg(test)]
 pub(super) use recovery::commit_recover_bounded;
 
-use super::{
-    jobs::environment,
-    membership,
-    model::{Entry, Error, OutPointKey, Phase, Source, Status, hash_key},
-    notice::{Batch, Class, Effect, PreparedBatch},
-    state::{AuthorityState, LifecycleProposals, OwnerEdit},
-    store::{CommitNotice, Store},
-};
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
+    core::{
+        entry::{
+            Accepted, Entry, Error, FullReason, OutPointKey, Phase, Source, Status, hash_key,
+            verify_env,
+        },
+        graph::entry_snapshot,
+        outbox::{Batch, Class, Effect, PreparedBatch},
+        state::{AuthorityState, LifecycleProposals, OwnerEdit},
+        store::{CommitNotice, Store},
+    },
     error::Reject,
     service::{BoundedTransaction, ChainReorgArgs, message::ChainFork},
     util::{FastHashMap, FastHashSet, fast_hash_set},
@@ -323,8 +325,8 @@ impl<'a> PreparedReorg<'a> {
             Self::Reset(snapshot) => commit_clear(store, ClearScope::ResetTo(Arc::clone(snapshot)))
                 .map(|batch| (batch, false)),
             Self::Fork(fork) => match commit_reconcile_fork(store, fork, config) {
-                Err(Error::Full(super::model::FullReason::NoticeOutbox)) => {
-                    Err(Error::Full(super::model::FullReason::NoticeOutbox))
+                Err(Error::Full(FullReason::NoticeOutbox)) => {
+                    Err(Error::Full(FullReason::NoticeOutbox))
                 }
                 Err(Error::Full(_)) => {
                     recovery::commit_recover_bounded_fork(store, fork).map(|batch| (batch, true))
@@ -336,17 +338,10 @@ impl<'a> PreparedReorg<'a> {
 }
 
 fn script_rules(snapshot: &Snapshot) -> ScriptVerificationRules {
-    ScriptVerificationRules::from_env(
-        snapshot.consensus(),
-        &environment(Status::Pending, snapshot),
-    )
+    ScriptVerificationRules::from_env(snapshot.consensus(), &verify_env(Status::Pending, snapshot))
 }
 
-fn owner_needs_recovery(
-    entry: &Entry,
-    value: &super::model::Accepted,
-    fork: &PreparedFork<'_>,
-) -> bool {
+fn owner_needs_recovery(entry: &Entry, value: &Accepted, fork: &PreparedFork<'_>) -> bool {
     value.context_sensitive
         || value.resolution.inputs.iter().any(|cell| {
             // Reattaching a producer preserves its outpoint, but its
@@ -489,7 +484,7 @@ struct ReconcilePlan {
     notice: Option<PreparedBatch>,
     proposals: LifecycleProposals,
     #[cfg(test)]
-    _off_lock_drop: crate::authority::store::OffLockDropGuard,
+    _off_lock_drop: crate::core::store::OffLockDropGuard,
 }
 
 impl ReconcilePlan {
@@ -718,11 +713,7 @@ fn reconcile_touched_owners(
                     &mut anc_seen,
                     &mut anc_stack,
                 )?;
-                Effect::removed_accepted(
-                    &entry,
-                    reject,
-                    membership::entry_snapshot(&entry, totals)?,
-                )?
+                Effect::removed_accepted(&entry, reject, entry_snapshot(&entry, totals)?)?
             } else {
                 Effect::removed_preaccepted(&entry, reject)?
             };
@@ -813,7 +804,7 @@ fn plan_reconcile(
             notice: None,
             proposals,
             #[cfg(test)]
-            _off_lock_drop: crate::authority::store::OffLockDropGuard::new(),
+            _off_lock_drop: crate::core::store::OffLockDropGuard::new(),
         },
         effects,
     ))
@@ -861,7 +852,7 @@ fn commit_reconcile_fork(
 
 /// Reconcile live pool state with one authoritative fork transition.
 #[cfg(test)]
-pub(super) fn commit_reconcile(
+pub(crate) fn commit_reconcile(
     store: &Store,
     command: &ChainReorgArgs,
     config: &TxPoolConfig,

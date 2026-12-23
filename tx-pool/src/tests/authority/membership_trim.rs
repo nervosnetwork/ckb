@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::authority::{
-    eviction::{self, EvictionKey, EvictionRank},
+    eviction,
     model::{Phase, Status, hash_key},
+    ranks::{EvictionKey, EvictionRank},
     tests::common::{self, delete, replace, spend, store},
 };
 use crate::util::{FastHashMap, FastHashSet};

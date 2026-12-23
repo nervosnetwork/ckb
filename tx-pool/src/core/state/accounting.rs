@@ -1,27 +1,55 @@
 //! Inline owner accounting stored directly inside `AuthorityState`.
 
-use super::{Account, AccountSnapshot, Amount, Limits, owner_accounts};
+use super::edits::OwnerEdit;
 use crate::{
-    authority::{
-        model::{Entry, Error},
-        state::OwnerEdit,
+    core::{
+        entry::{Amount, Entry, Error, Phase},
+        limits::{Account, AccountSnapshot, Limits},
     },
     util::{FastHashMap, fast_hash_map},
 };
 use ckb_network::PeerIndex;
 use std::collections::HashMap;
 
+/// Map one live owner's phase and source onto up to three charged accounts.
+///
+/// - `Accepted`: `Accepted` only.
+/// - `Replaced`: `History` + `Pipeline`.
+/// - Preaccepted (`Resolve`/`Verify`/`Waiting`): `Pipeline` plus optional
+///   `Remote` and `Peer(p)`.
+pub(crate) fn owner_accounts(entry: &Entry) -> [Option<(Account, Amount)>; 3] {
+    let amount = entry.charge();
+    match &entry.phase {
+        Phase::Accepted(_) => [Some((Account::Accepted, amount)), None, None],
+        Phase::Replaced(_) => [
+            Some((Account::History, amount)),
+            Some((Account::Pipeline, amount)),
+            None,
+        ],
+        Phase::Resolve | Phase::Verify(_) | Phase::Waiting(_) => {
+            match entry.source.residency_peer() {
+                Some(peer) => [
+                    Some((Account::Pipeline, amount)),
+                    Some((Account::Remote, amount)),
+                    Some((Account::Peer(peer), amount)),
+                ],
+                None => [Some((Account::Pipeline, amount)), None, None],
+            }
+        }
+    }
+}
+
 /// Inline owner accounting owned directly by `AuthorityState`.
 ///
 /// The four fixed accounts sit inline with zero map lookups; peer subquotas
 /// live in a compact map cleaned up whenever a peer reaches zero.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::authority) struct AccountUsage {
-    pub(in crate::authority) accepted: Amount,
-    pub(in crate::authority) pipeline: Amount,
-    pub(in crate::authority) remote: Amount,
-    pub(in crate::authority) history: Amount,
-    pub(in crate::authority) peers: HashMap<PeerIndex, Amount>,
+pub(crate) struct AccountUsage {
+    pub(crate) accepted: Amount,
+    pub(crate) pipeline: Amount,
+    pub(crate) remote: Amount,
+    pub(crate) history: Amount,
+    pub(crate) peers: HashMap<PeerIndex, Amount>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -84,14 +112,14 @@ enum PeerTransitions {
 
 /// Verified net account balances produced during preflight and applied
 /// infallibly during commit.
-pub(in crate::authority) struct UsageTransition {
+pub(crate) struct UsageTransition {
     next_fixed: [Amount; 4],
     peers: PeerTransitions,
     returned_capacity: bool,
 }
 
 impl AccountUsage {
-    pub(in crate::authority) fn get(&self, account: Account) -> Amount {
+    pub(crate) fn get(&self, account: Account) -> Amount {
         match account {
             Account::Accepted => self.accepted,
             Account::Pipeline => self.pipeline,
@@ -104,7 +132,7 @@ impl AccountUsage {
     /// Try charging `entry` against all of its routed accounts under `limits`.
     /// Returns `false` without mutating `self` if any account would overflow or
     /// exceed its finite limit.
-    pub(in crate::authority) fn try_add_entry(&mut self, entry: &Entry, limits: &Limits) -> bool {
+    pub(crate) fn try_add_entry(&mut self, entry: &Entry, limits: &Limits) -> bool {
         let mut staged = [None; 3];
         for (slot, (account, charge)) in staged
             .iter_mut()
@@ -163,7 +191,7 @@ impl AccountUsage {
     /// Tracks the four fixed accounts and a single peer inline on the stack so
     /// both local and single-peer remote commits perform zero heap allocations;
     /// multi-peer batches aggregate in O(P) via `FastHashMap`.
-    pub(in crate::authority) fn plan_edits(
+    pub(crate) fn plan_edits(
         &self,
         edits: &[OwnerEdit],
         limits: &Limits,
@@ -245,7 +273,7 @@ impl AccountUsage {
     /// Install a preflight-verified [`UsageTransition`] in O(1) for fixed
     /// accounts and single-peer updates, returning `true` if net capacity was
     /// freed in any account.
-    pub(in crate::authority) fn apply_transition(&mut self, transition: UsageTransition) -> bool {
+    pub(crate) fn apply_transition(&mut self, transition: UsageTransition) -> bool {
         let [accepted, pipeline, remote, history] = transition.next_fixed;
         self.accepted = accepted;
         self.pipeline = pipeline;
@@ -266,7 +294,7 @@ impl AccountUsage {
     /// A submission can release its own pipeline and history reservations, and
     /// retiring older recovery records releases their exact charges from both
     /// `History` and `Pipeline` before adding the new history records.
-    pub(in crate::authority) fn history_fits(
+    pub(crate) fn history_fits(
         &self,
         added: Amount,
         released_history: Amount,
@@ -292,7 +320,7 @@ impl AccountUsage {
             })
     }
 
-    pub(in crate::authority) fn rejection_snapshot(
+    pub(crate) fn rejection_snapshot(
         &self,
         limits: &Limits,
         peer: Option<PeerIndex>,

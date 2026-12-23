@@ -9,11 +9,11 @@ impl RetiredQueues {
             .sum()
     }
 
-    pub(in crate::authority) fn queued_len(&self) -> usize {
+    pub(crate) fn queued_len(&self) -> usize {
         Self::count(&self._resolve).saturating_add(Self::count(&self._verify))
     }
 
-    pub(in crate::authority) fn lane_len(&self, stage: WorkStage) -> usize {
+    pub(crate) fn lane_len(&self, stage: WorkStage) -> usize {
         match stage {
             WorkStage::Resolve => Self::count(&self._resolve),
             WorkStage::Verify => Self::count(&self._verify),
@@ -23,7 +23,7 @@ impl RetiredQueues {
 
 impl Queues {
     /// Preserve stale Weak entries in the observation so tests can detect them.
-    pub(in crate::authority) fn queued_owners(&self) -> [Vec<Weak<Entry>>; 2] {
+    pub(crate) fn queued_owners(&self) -> [Vec<Weak<Entry>>; 2] {
         [&self.resolve, &self.verify].map(|lane| {
             let lane = lane.lock();
             assert!(

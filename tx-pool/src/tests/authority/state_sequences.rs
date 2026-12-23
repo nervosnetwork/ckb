@@ -6,9 +6,12 @@
 use super::*;
 use crate::authority::chain::ClearScope;
 use crate::authority::tests::common::commit_admission;
-use crate::authority::{chain, ingress, jobs::Resolution, membership, waiting};
 use crate::error::Reject;
 use crate::service::ChainReorgArgs;
+use crate::{
+    authority::{chain, ingress, membership, waiting},
+    core::entry::Resolution,
+};
 use ckb_types::{
     bytes::Bytes,
     core::{BlockBuilder, BlockView, FeeRate, TransactionBuilder, error::OutPointError},

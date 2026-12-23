@@ -1,6 +1,10 @@
 //! Published block template state and direct JSON-RPC assembly.
 
-use crate::{authority::Entry, block_assembler::FittedOptionalContent, error::BlockAssemblerError};
+use crate::{
+    block_assembler::FittedOptionalContent,
+    core::{capture::TemplateSource, entry::Entry},
+    error::BlockAssemblerError,
+};
 use ckb_jsonrpc_types::{
     BlockTemplate as JsonBlockTemplate, CellbaseTemplate, TransactionTemplate, UncleTemplate,
 };
@@ -15,7 +19,7 @@ pub(crate) struct CurrentTemplate {
     pub(crate) json: JsonBlockTemplate,
     pub(crate) cellbase: TransactionView,
     pub(crate) extension: Option<Bytes>,
-    pub(crate) source: crate::authority::TemplateSource,
+    pub(crate) source: TemplateSource,
 }
 
 pub(crate) struct TemplateWork<'a> {
@@ -58,7 +62,7 @@ impl CurrentTemplate {
         work: TemplateWork<'_>,
         selected: &[Arc<Entry>],
         optional: &FittedOptionalContent,
-        source: crate::authority::TemplateSource,
+        source: TemplateSource,
     ) -> Result<Self, BlockAssemblerError> {
         let TemplateWork {
             snapshot,

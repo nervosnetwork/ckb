@@ -1,9 +1,8 @@
 use super::*;
 use crate::authority::{
     chain::ClearScope,
-    ingress,
-    jobs::{self, Resolution},
-    model::{Entry, Phase, Premises, Status, hash_key},
+    ingress, jobs,
+    model::{Entry, Phase, Premises, Resolution, Status, hash_key},
     notice::Class,
     queue::WorkSelection,
     state::OwnerEdit,
@@ -744,8 +743,7 @@ async fn relay_overflow_rechecks_accepted_owners_and_parent_pressure_preserves_a
 
     // 2. Parent pressure rebuilds waiters without invalidating accepted results.
     let (pool, _, _, _) = pool_fixture();
-    let (sink, receiver) =
-        crate::authority::relay::production_authority_relay_mailbox(2, 1).unwrap();
+    let (sink, receiver) = crate::core::outbox::production_authority_relay_mailbox(2, 1).unwrap();
     let drain = RelayDrain::new(receiver, &pool.store);
     let missing = tx(8130).hash();
     insert(
@@ -1282,7 +1280,7 @@ async fn local_rejections_retry_original_owner_changes_before_publication() {
                 let successor = entry(&pool.store, transaction.clone(), Source::Recovery);
                 let dir = tempfile::tempdir().unwrap();
                 let recent = Arc::new(RecentReject::new(dir.path(), 100, 3600).unwrap());
-                let publisher = tokio::spawn(Arc::clone(&pool.store.outbox).run(
+                let publisher = tokio::spawn(Arc::clone(&pool.publisher).run(
                     Endpoints::new(
                         Arc::new(DummyTxPoolNetwork),
                         sink,
@@ -1483,7 +1481,7 @@ async fn local_test_queue_acknowledges_and_retries_original_absence_before_dupli
         .as_advanced_builder()
         .set_cell_deps(vec![])
         .build();
-    let publisher = tokio::spawn(Arc::clone(&pool.store.outbox).run(
+    let publisher = tokio::spawn(Arc::clone(&pool.publisher).run(
         Endpoints::new(
             Arc::new(DummyTxPoolNetwork),
             sink,
@@ -1534,7 +1532,7 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
     let (pool, sink, _, handle) =
         pool_with_store(cfg.clone(), Store::new(chain_snapshot(), &cfg).unwrap());
     let publisher = handle.spawn(
-        Arc::clone(&pool.store.outbox)
+        Arc::clone(&pool.publisher)
             .run(endpoints(sink, Callbacks::new()), CancellationToken::new()),
     );
     for (idx, (dep_type, spend_group)) in [
@@ -1585,7 +1583,7 @@ async fn dependency_readers_follow_admission_order_including_prepared_reads() {
 
         // Prepared plan built before spender wins must fail Stale afterward.
         let delayed = entry(&pool.store, cand.clone(), Source::Local);
-        let (_, jobs::Resolution::Ready(resolved)) =
+        let (_, crate::core::entry::Resolution::Ready(resolved)) =
             jobs::resolve(&pool.store, &delayed, &pool.config, None).unwrap()
         else {
             panic!()
@@ -2985,7 +2983,7 @@ fn maintenance_retries_refused_notice_page_on_refund_and_ignores_refunds_when_id
                 pool.store.outbox.commit(vec![Effect::relay(TxVerificationResult::Reject { tx_hash: filler.clone() })], Class::Trusted).unwrap().unwrap().activate(&pool.store.outbox);
             }
             assert!(matches!(waiting::commit_wake(&pool.store, &mut None), Err(Error::Full(FullReason::NoticeOutbox))));
-            let publisher = Arc::clone(&pool.store.outbox).run(endpoints(sink, Callbacks::new()), CancellationToken::new());
+            let publisher = Arc::clone(&pool.publisher).run(endpoints(sink, Callbacks::new()), CancellationToken::new());
             let maintenance = Arc::clone(&pool).maintain();
             tokio::pin!(publisher, maintenance);
             assert!(futures_util::poll!(maintenance.as_mut()).is_pending() && futures_util::poll!(maintenance.as_mut()).is_pending());
@@ -3591,8 +3589,10 @@ async fn clear_waits_for_its_own_publication_without_running_a_successor_callbac
     let outbox = Arc::clone(&pool.store.outbox);
     let mut callbacks = Callbacks::new();
     let gate = Arc::new(CallbackGate::on_pending(&mut callbacks));
-    let mut publisher =
-        Box::pin(Arc::clone(&outbox).run(endpoints(sink, callbacks), CancellationToken::new()));
+    let mut publisher = Box::pin(
+        crate::runtime::publisher::Publisher::new(Arc::clone(&outbox))
+            .run(endpoints(sink, callbacks), CancellationToken::new()),
+    );
     assert!(futures_util::poll!(publisher.as_mut()).is_pending());
     let mut clear = Box::pin(pool.clear(ClearScope::All));
     assert!(futures_util::poll!(clear.as_mut()).is_pending());
@@ -4122,7 +4122,12 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     // Double-attaching a capacity signal must fail loudly rather than silently
     // leaving a mismatched signal installed.
     assert!(matches!(
-        store.budget.attach_capacity_signal(pool.compute.signal()),
+        {
+            let signal = pool.compute.signal();
+            store
+                .budget
+                .attach_capacity_wake(Arc::new(move || signal.notify()))
+        },
         Err(Error::Fault(_))
     ));
 

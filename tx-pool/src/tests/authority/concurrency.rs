@@ -1,15 +1,15 @@
 use super::*;
 
 impl WakePageSnapshot {
-    pub(in crate::authority) fn key(&self) -> OutPointKey {
+    pub(crate) fn key(&self) -> OutPointKey {
         self.key
     }
 
-    pub(in crate::authority) fn pass(&self) -> u64 {
+    pub(crate) fn pass(&self) -> u64 {
         self.pass
     }
 
-    pub(in crate::authority) fn hashes(&self) -> Vec<[u8; 32]> {
+    pub(crate) fn hashes(&self) -> Vec<[u8; 32]> {
         self.entries
             .iter()
             .map(|entry| entry.hash_bytes())
@@ -18,39 +18,32 @@ impl WakePageSnapshot {
 }
 
 impl Store {
-    pub(in crate::authority) fn new(
-        snapshot: Arc<Snapshot>,
-        config: &TxPoolConfig,
-    ) -> Result<Arc<Self>, Error> {
+    pub(crate) fn new(snapshot: Arc<Snapshot>, config: &TxPoolConfig) -> Result<Arc<Self>, Error> {
         Self::with_runtime_workers(snapshot, config, None)
     }
 
-    pub(in crate::authority) fn reorg_pending(&self) -> bool {
+    pub(crate) fn reorg_pending(&self) -> bool {
         self.reorg.pending.load(Ordering::SeqCst) > 0
     }
 
-    pub(in crate::authority) fn reorg_parked(&self) -> usize {
+    pub(crate) fn reorg_parked(&self) -> usize {
         self.reorg.parked.load(Ordering::SeqCst)
     }
 
-    pub(in crate::authority) fn state_write(
+    pub(crate) fn state_write(
         &self,
     ) -> ckb_util::parking_lot::RwLockWriteGuard<'_, AuthorityState> {
         self.state.write()
     }
 
-    pub(in crate::authority) fn record_budget_cooldown(
-        &self,
-        tx_hash: [u8; 32],
-        witness_hash: [u8; 32],
-    ) {
+    pub(crate) fn record_budget_cooldown(&self, tx_hash: [u8; 32], witness_hash: [u8; 32]) {
         if let Some(deadline) = Instant::now().checked_add(BUDGET_COOLDOWN_TTL) {
             self.budget_cooldown
                 .record((tx_hash, witness_hash), deadline);
         }
     }
 
-    pub(in crate::authority) fn is_budget_cooled_down(
+    pub(crate) fn is_budget_cooled_down(
         &self,
         tx_hash: [u8; 32],
         witness_hash: [u8; 32],
@@ -60,7 +53,7 @@ impl Store {
             .is_active(&(tx_hash, witness_hash), now)
     }
 
-    pub(in crate::authority) fn point(&self, hash: &Byte32) -> (Arc<Snapshot>, Option<Arc<Entry>>) {
+    pub(crate) fn point(&self, hash: &Byte32) -> (Arc<Snapshot>, Option<Arc<Entry>>) {
         let state = self.state.read();
         (
             Arc::clone(&state.snapshot),
@@ -68,19 +61,19 @@ impl Store {
         )
     }
 
-    pub(in crate::authority) fn owner_usage(&self) -> super::super::budget::OwnerUsage {
+    pub(crate) fn owner_usage(&self) -> crate::core::limits::OwnerUsage {
         self.state.read().usage.to_owner_usage()
     }
 
-    pub(in crate::authority) fn accepted_usage(&self) -> super::super::budget::Amount {
+    pub(crate) fn accepted_usage(&self) -> crate::core::entry::Amount {
         self.state.read().usage.accepted
     }
 
-    pub(in crate::authority) fn peer_banned(&self, peer: PeerIndex) -> bool {
+    pub(crate) fn peer_banned(&self, peer: PeerIndex) -> bool {
         self.state.read().is_peer_banned(peer, Instant::now())
     }
 
-    pub(in crate::authority) fn spender(
+    pub(crate) fn spender(
         &self,
         point: &OutPoint,
         premises: &mut Premises,
@@ -838,7 +831,7 @@ fn full_query_waits_for_an_atomic_commit_and_conflicting_inputs_admit_one_winner
             .owners
             .iter()
             .filter(|e| e.accepted().is_some())
-            .fold(crate::authority::budget::Amount::default(), |t, e| {
+            .fold(crate::core::entry::Amount::default(), |t, e| {
                 t.checked_add(e.charge()).unwrap()
             });
         (tot.items, tot.serialized, tot.cycles)

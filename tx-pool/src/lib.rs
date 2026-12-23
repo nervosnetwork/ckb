@@ -79,8 +79,10 @@ mod metrics;
 mod network;
 pub mod service;
 
-// Single-writer authority core, domain policies, and internal Pool runtime
+// Layered internal architecture (core -> policy -> runtime -> service)
 mod authority;
+mod core;
+mod runtime;
 
 // Shared compute workers, verification adapters, mining, and persistence
 pub mod block_assembler;

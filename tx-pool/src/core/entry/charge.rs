@@ -1,14 +1,90 @@
-//! Conservative per-owner charge calculations and account routing.
+//! Conservative per-owner resource amounts and charge calculations.
 
-use super::{Account, Amount, EDGE_BYTES, ENTRY_BYTES, PARENT_EDGE_BYTES};
-use crate::authority::{
-    model::{Entry, Error, OutPointKey, Phase},
-    residency::{
-        AcceptedResolution, accepted_transaction_charge_bytes, resolved_transaction_charge_bytes,
-    },
+use super::{
+    AcceptedResolution, Error, OutPointKey, Phase,
+    resolution::{accepted_transaction_charge_bytes, resolved_transaction_charge_bytes},
 };
 use ckb_types::{core::TransactionView, packed::Byte32};
 use std::collections::HashSet;
+
+/// Conservative per-index-slot footprint used to size edge budgets and
+/// per-owner preaccepted/parent-link charges.
+pub(crate) const INDEX_SLOT_BYTES: usize = 160;
+pub(crate) const PIPELINE_ITEM_BASE_BYTES: usize = 768;
+pub(crate) const ENTRY_BYTES: usize = PIPELINE_ITEM_BASE_BYTES + INDEX_SLOT_BYTES * 5;
+pub(crate) const EDGE_BYTES: usize = INDEX_SLOT_BYTES * 7;
+pub(crate) const PARENT_EDGE_BYTES: usize = INDEX_SLOT_BYTES;
+
+/// Multi-dimensional resource footprint for one owner or account ledger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Amount {
+    pub(crate) items: usize,
+    pub(crate) bytes: usize,
+    pub(crate) edges: usize,
+    pub(crate) serialized: usize,
+    pub(crate) cycles: u64,
+}
+
+impl Amount {
+    pub(crate) fn checked_add(self, rhs: Self) -> Option<Self> {
+        Some(Self {
+            items: self.items.checked_add(rhs.items)?,
+            bytes: self.bytes.checked_add(rhs.bytes)?,
+            edges: self.edges.checked_add(rhs.edges)?,
+            serialized: self.serialized.checked_add(rhs.serialized)?,
+            cycles: self.cycles.checked_add(rhs.cycles)?,
+        })
+    }
+
+    pub(crate) fn checked_sub(self, rhs: Self) -> Option<Self> {
+        Some(Self {
+            items: self.items.checked_sub(rhs.items)?,
+            bytes: self.bytes.checked_sub(rhs.bytes)?,
+            edges: self.edges.checked_sub(rhs.edges)?,
+            serialized: self.serialized.checked_sub(rhs.serialized)?,
+            cycles: self.cycles.checked_sub(rhs.cycles)?,
+        })
+    }
+
+    pub(crate) fn positive_difference(self, rhs: Self) -> Self {
+        Self {
+            items: self.items.saturating_sub(rhs.items),
+            bytes: self.bytes.saturating_sub(rhs.bytes),
+            edges: self.edges.saturating_sub(rhs.edges),
+            serialized: self.serialized.saturating_sub(rhs.serialized),
+            cycles: self.cycles.saturating_sub(rhs.cycles),
+        }
+    }
+
+    pub(crate) fn fits(self, limit: Self) -> bool {
+        self.items <= limit.items
+            && self.bytes <= limit.bytes
+            && self.edges <= limit.edges
+            && self.serialized <= limit.serialized
+            && self.cycles <= limit.cycles
+    }
+
+    pub(crate) fn retention_share(self, numerator: usize, denominator: usize) -> Option<Self> {
+        // Subquotas partition retained resources; serialized bytes and cycles
+        // keep the whole-pool ceilings rather than becoming peer admission policy.
+        Some(Self {
+            items: self
+                .items
+                .checked_mul(numerator)?
+                .checked_div(denominator)?,
+            bytes: self
+                .bytes
+                .checked_mul(numerator)?
+                .checked_div(denominator)?,
+            edges: self
+                .edges
+                .checked_mul(numerator)?
+                .checked_div(denominator)?,
+            serialized: self.serialized,
+            cycles: self.cycles,
+        })
+    }
+}
 
 /// Count unique items without heap allocation when the set fits in `STACK` slots.
 fn count_unique<const STACK: usize, T: Eq + std::hash::Hash>(
@@ -70,7 +146,7 @@ fn finish_preaccepted_amount(base_bytes: usize, edges: usize) -> Result<Amount, 
 }
 
 /// Charge for a resolved `Phase::Verify` owner without allocating a temporary `Entry`.
-pub(in crate::authority) fn compute_resolved_amount(
+pub(crate) fn compute_resolved_amount(
     tx: &TransactionView,
     rtx: &ckb_types::core::cell::ResolvedTransaction,
 ) -> Result<Amount, Error> {
@@ -95,7 +171,7 @@ pub(in crate::authority) fn compute_resolved_amount(
 
 /// Charge for an unresolved preaccepted owner (`Resolve`, `Waiting`, or
 /// `Replaced`) without allocating a temporary `Entry`.
-pub(in crate::authority) fn compute_unresolved_amount(
+pub(crate) fn compute_unresolved_amount(
     tx: &TransactionView,
     wait_keys: usize,
 ) -> Result<Amount, Error> {
@@ -110,7 +186,7 @@ pub(in crate::authority) fn compute_unresolved_amount(
 
 /// Base resident charge for an accepted owner with 0 parents, computed off-lock
 /// so `commit_admission` only adds `parents.len()` inside `state.write()`.
-pub(in crate::authority) fn compute_accepted_base_amount(
+pub(crate) fn compute_accepted_base_amount(
     tx: &TransactionView,
     resolution: &AcceptedResolution,
     size: usize,
@@ -139,10 +215,7 @@ pub(in crate::authority) fn compute_accepted_base_amount(
 
 /// Complete an accepted owner's resident charge from its precomputed base
 /// charge and final parent count in O(1).
-pub(in crate::authority) fn finish_accepted_amount(
-    base: Amount,
-    parent_count: usize,
-) -> Result<Amount, Error> {
+pub(crate) fn finish_accepted_amount(base: Amount, parent_count: usize) -> Result<Amount, Error> {
     let edges = base
         .edges
         .checked_add(parent_count)
@@ -164,7 +237,7 @@ pub(in crate::authority) fn finish_accepted_amount(
 
 /// Adjust an accepted owner's resident charge in O(1) when only its live pool
 /// parent set changes (`old_parents` -> `new_parents`).
-pub(in crate::authority) fn adjust_parent_charge(
+pub(crate) fn adjust_parent_charge(
     charge: Amount,
     old_parents: usize,
     new_parents: usize,
@@ -194,10 +267,7 @@ pub(in crate::authority) fn adjust_parent_charge(
     })
 }
 
-pub(in crate::authority) fn compute_owner_amount(
-    tx: &TransactionView,
-    phase: &Phase,
-) -> Result<Amount, Error> {
+pub(crate) fn compute_owner_amount(tx: &TransactionView, phase: &Phase) -> Result<Amount, Error> {
     match phase {
         Phase::Accepted(accepted) => {
             let base = compute_accepted_base_amount(
@@ -212,24 +282,5 @@ pub(in crate::authority) fn compute_owner_amount(
         Phase::Waiting(keys) => compute_unresolved_amount(tx, keys.len()),
         Phase::Replaced(triggers) => compute_unresolved_amount(tx, triggers.keys().len()),
         Phase::Resolve => compute_unresolved_amount(tx, 0),
-    }
-}
-
-/// One owner charges Accepted, Pipeline+History, or Pipeline plus its remote
-/// and peer accounts. Bounded stack routing with zero allocation.
-pub(in crate::authority) fn owner_accounts(entry: &Entry) -> [Option<(Account, Amount)>; 3] {
-    let amount = entry.charge();
-    let charge = |account| Some((account, amount));
-    if let Some(peer) = entry.preaccepted_peer() {
-        return [
-            charge(Account::Pipeline),
-            charge(Account::Remote),
-            charge(Account::Peer(peer)),
-        ];
-    }
-    match &entry.phase {
-        Phase::Accepted(_) => [charge(Account::Accepted), None, None],
-        Phase::Replaced(_) => [charge(Account::Pipeline), charge(Account::History), None],
-        _ => [charge(Account::Pipeline), None, None],
     }
 }

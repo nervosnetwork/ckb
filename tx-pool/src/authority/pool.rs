@@ -6,31 +6,31 @@
 //! dedicated `Outbox` publisher). Request admission, worker execution, read
 //! queries, and persistence are implemented in sibling submodules.
 
-pub(crate) use super::model::Error;
-pub(crate) use super::notice::{Batch, Endpoints};
 pub(crate) use super::query::AcceptedTransactionsWithCycles;
-pub(crate) use super::relay::{RelayDrain, RelaySink};
+pub(crate) use super::relay::RelayDrain;
+use super::{chain, membership, query, template::Driver, waiting};
 #[cfg(feature = "internal")]
-pub use super::store::VerifyObserverHook;
-use super::{
-    budget::ActivePermit,
-    chain, membership,
-    model::{FullReason, Source},
-    notice::Effect,
-    query,
-    queue::WorkStage,
-    relay::production_authority_relay_mailbox,
-    store::{ExpiryCursors, Store},
-    template::Driver,
-    waiting,
+pub use crate::core::store::VerifyObserverHook;
+pub(crate) use crate::core::{
+    entry::Error,
+    outbox::{Batch, RelaySink},
 };
+pub(crate) use crate::runtime::publisher::Endpoints;
 use crate::{
     block_assembler::{BlockAssembler, BoundedCandidateUncle},
     callback::Callbacks,
     component::recent_reject::RecentReject,
     compute::{ComputeError, ComputePermit, ComputePool, LocalTask, VerificationControl},
+    core::{
+        entry::{FullReason, Source},
+        outbox::{Class, Effect, production_authority_relay_mailbox},
+        queue::{ActivePermit, WorkStage},
+        state::OwnerEdit,
+        store::{CommitNotice, ExpiryCursors, Store},
+    },
     error::Reject,
     network::TxPoolNetworkHandle,
+    runtime::publisher::Publisher,
     service::{ChainControl, ChainReorgArgs},
     util::block_offload,
 };
@@ -92,7 +92,8 @@ pub(crate) struct BackgroundHandles {
 /// Core runtime assembly for one tx-pool service generation.
 pub(crate) struct Pool {
     pub(crate) config: Arc<TxPoolConfig>,
-    pub(super) store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
+    pub(super) publisher: Arc<Publisher>,
     cache: Arc<RwLock<TxVerificationCache>>,
     pub(crate) verification: VerificationControl,
     commands: watch::Receiver<ChunkCommand>,
@@ -162,11 +163,16 @@ impl Pool {
                 config.max_ancestors_count,
             )
         });
-        store.budget.attach_capacity_signal(compute.signal())?;
+        let signal = compute.signal();
+        store
+            .budget
+            .attach_capacity_wake(Arc::new(move || signal.notify()))?;
+        let publisher = Publisher::new(Arc::clone(&store.outbox));
         Ok((
             Arc::new(Self {
                 config: Arc::new(config),
                 store,
+                publisher,
                 cache,
                 verification,
                 commands,
@@ -221,7 +227,7 @@ impl Pool {
         signal: &CancellationToken,
     ) -> BackgroundHandles {
         let (publisher, publisher_exit) =
-            Arc::clone(&self.store.outbox).spawn_dedicated(handle, endpoints, signal.clone());
+            Arc::clone(&self.publisher).spawn_dedicated(handle, endpoints, signal.clone());
         let mut workers = JoinSet::new();
         let worker_count = self.store.budget.limits.workers;
         if worker_count == 0 {
@@ -593,11 +599,11 @@ impl Pool {
                             return Err(Error::Stale);
                         }
                         tx.commit(
-                            super::state::OwnerEdit::remove(Arc::clone(&entry)),
+                            OwnerEdit::remove(Arc::clone(&entry)),
                             Vec::new(),
-                            super::store::CommitNotice::Effects(
+                            CommitNotice::Effects(
                                 vec![Effect::relay_reject(hash)],
-                                entry.source.notice_class(),
+                                Class::from_source(entry.source),
                             ),
                         )
                     })

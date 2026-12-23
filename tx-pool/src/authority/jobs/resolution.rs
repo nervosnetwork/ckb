@@ -2,15 +2,14 @@
 //! Provider failures take precedence over the CellStatus::Unknown used to carry
 //! them through the canonical CellProvider interface.
 
-use super::super::{
-    budget::compute_unresolved_amount,
-    model::{Entry, Error, OutPointKey, Premises, Resolved},
-    residency::materialize_pool_cell,
-    store::{ResolutionObservation, Store},
-    waiting::pending_producer,
-};
-use super::Resolution;
 use crate::{
+    core::{
+        entry::{
+            Entry, Error, OutPointKey, Premises, Resolution, Resolved, compute_unresolved_amount,
+            materialize_pool_cell,
+        },
+        store::{ResolutionObservation, Store},
+    },
     error::Reject,
     util::{FastHashMap, compact_packed},
     verification::check_tx_fee_with_min_fee_rate,
@@ -189,10 +188,10 @@ fn handle_missing_cells(
             if entry.source.requires_known_producer() {
                 for &key in &keys {
                     let tx_hash = ckb_types::packed::Byte32::new(*key.tx_hash());
-                    if !pending_producer(
-                        store.get(&tx_hash, &mut observed.premises)?.as_deref(),
-                        key,
-                    ) {
+                    if !store
+                        .get(&tx_hash, &mut observed.premises)?
+                        .is_some_and(|owner| owner.can_produce_pending(key))
+                    {
                         return Ok(Resolution::Rejected(
                             Reject::Resolve(OutPointError::Unknown(key.to_out_point())),
                             observed.premises,

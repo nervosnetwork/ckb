@@ -4,17 +4,15 @@
 //! fee estimator) isolates panics and I/O errors so a failing observer never
 //! stalls committed authority publication.
 
-use super::{
-    Batch,
-    effect::{Effect, Rejection, bounded_text},
-};
 use crate::{
-    authority::relay::{RelayMailboxDisposition, RelaySink},
     callback::{CallbackEvent, Callbacks},
     component::recent_reject::RecentReject,
     constants::MAX_TX_POOL_REJECT_DESCRIPTION_BYTES,
+    core::outbox::{
+        Batch, Effect, Rejection, RelayMailboxDisposition, RelaySink, TxVerificationResult,
+        bounded_text,
+    },
     network::TxPoolNetworkHandle,
-    service::TxVerificationResult,
     util::block_offload,
 };
 use ckb_fee_estimator::FeeEstimator;
@@ -125,7 +123,7 @@ impl Endpoints {
     }
 
     pub(super) fn batch_is_nonblocking(&self, batch: &Batch) -> bool {
-        batch.effects.iter().all(|effect| match effect {
+        batch.effects().iter().all(|effect| match effect {
             Effect::Accepted { callback, .. } | Effect::Projected(callback) => {
                 !self.blocking_callback_enabled(callback) && !self.estimator_handles_event(callback)
             }

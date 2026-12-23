@@ -1,15 +1,17 @@
 //! Shared pure-math DAG generators, closure helpers, and invariant oracles used
 //! across authority graph, aggregate, eviction, ranking, and packing tests.
-use super::super::{
-    eviction::EvictionKey,
-    model::{
-        Accepted, Aggregate, Entry, NeighborhoodTotals, Phase, Source, Status, VerifiedScripts,
-    },
-    residency::AcceptedResolution,
-    store::Store,
-};
 use super::common::spend;
-use crate::util::FastHashMap;
+use crate::{
+    core::{
+        entry::{
+            Accepted, AcceptedResolution, Aggregate, Entry, NeighborhoodTotals, Phase, Source,
+            Status, VerifiedScripts,
+        },
+        ranks::EvictionKey,
+        store::Store,
+    },
+    util::FastHashMap,
+};
 use ckb_types::{
     bytes::Bytes,
     core::{Capacity, TransactionBuilder, cell::ResolvedTransaction},
@@ -22,7 +24,7 @@ use std::{
 };
 
 /// Decode bitmask `mask` into a forward-acyclic parent list on `0..len`.
-pub(in crate::authority) fn dag(len: usize, mask: usize) -> Vec<Vec<usize>> {
+pub(crate) fn dag(len: usize, mask: usize) -> Vec<Vec<usize>> {
     let mut bit = 0;
     (0..len)
         .map(|child| {
@@ -38,7 +40,7 @@ pub(in crate::authority) fn dag(len: usize, mask: usize) -> Vec<Vec<usize>> {
 }
 
 /// Reachable closure starting from `index` following directed adjacency lists `edges`.
-pub(in crate::authority) fn closure(index: usize, edges: &[Vec<usize>]) -> BTreeSet<usize> {
+pub(crate) fn closure(index: usize, edges: &[Vec<usize>]) -> BTreeSet<usize> {
     let (mut seen, mut stack) = (BTreeSet::new(), vec![index]);
     while let Some(node) = stack.pop() {
         if seen.insert(node) {
@@ -51,7 +53,7 @@ pub(in crate::authority) fn closure(index: usize, edges: &[Vec<usize>]) -> BTree
 /// Build synthetic accepted `Entry` fixtures matching `parents` DAG topology.
 /// When `mixed_edges` is true, parent edges alternate between input and cell_dep
 /// links (with `len` outputs per node); otherwise edges are pure cell_deps.
-pub(in crate::authority) fn dag_entries(
+pub(crate) fn dag_entries(
     parents: &[Vec<usize>],
     mixed_edges: bool,
     metrics: impl Fn(usize, usize) -> (u64, u64, u64),
@@ -107,7 +109,7 @@ pub(in crate::authority) fn dag_entries(
 /// cell deps (plus resolved dep-group members) intersected with the accepted
 /// member set, verifies stored `accepted.parents` agrees, and sums `(count,
 /// bytes, cycles, fee)` with plain Rust checked arithmetic.
-pub(in crate::authority) fn reference_totals_iter<'a>(
+pub(crate) fn reference_totals_iter<'a>(
     entries: impl IntoIterator<Item = &'a Arc<Entry>>,
     max_ancestors: usize,
 ) -> FastHashMap<[u8; 32], NeighborhoodTotals> {
@@ -200,7 +202,7 @@ pub(in crate::authority) fn reference_totals_iter<'a>(
 }
 
 /// Independent brute-force ancestor/descendant neighborhood totals oracle.
-pub(in crate::authority) fn reference_totals(
+pub(crate) fn reference_totals(
     members: &BTreeMap<Byte32, Arc<Entry>>,
     max_ancestors: usize,
 ) -> FastHashMap<[u8; 32], NeighborhoodTotals> {
@@ -209,11 +211,7 @@ pub(in crate::authority) fn reference_totals(
 
 /// Verify every accepted owner's stored descendant aggregate agrees with the
 /// pure set-based independent oracle.
-pub(in crate::authority) fn assert_descendants_oracle(
-    store: &Store,
-    max_ancestors: usize,
-    label: &str,
-) {
+pub(crate) fn assert_descendants_oracle(store: &Store, max_ancestors: usize, label: &str) {
     let state = store.state_read();
     let accepted: Vec<&Arc<Entry>> = state
         .owners
@@ -234,11 +232,7 @@ pub(in crate::authority) fn assert_descendants_oracle(
 /// Verify all core `AuthorityState` derived indexes (proposals, eviction bounds,
 /// band counts, `spent_deps_count`, and descendant aggregates) against pure
 /// independent set computations.
-pub(in crate::authority) fn assert_store_invariants(
-    store: &Store,
-    max_ancestors: usize,
-    label: &str,
-) {
+pub(crate) fn assert_store_invariants(store: &Store, max_ancestors: usize, label: &str) {
     let state = store.state_read();
     assert_eq!(
         state.owners.len(),
