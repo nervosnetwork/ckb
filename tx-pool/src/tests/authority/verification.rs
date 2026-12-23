@@ -796,3 +796,129 @@ async fn canonical_conflicting_input_obeys_replacement_policy_and_preserves_reso
     );
     assert!(store.is_accepted(&cand.hash()) && !store.is_faulted());
 }
+
+#[tokio::test]
+async fn verified_from_vm_rejects_mismatched_script_rules_and_cell_origins() {
+    use ckb_types::core::{
+        EpochNumberWithFraction, HeaderBuilder, TransactionInfo, cell::ResolvedTransaction,
+    };
+    use ckb_verification::{
+        TxVerifyEnv,
+        cache::{ScriptVerificationRules, TxVerificationCacheKey},
+    };
+
+    let (consensus, funding_hash) = funded_test_genesis(2, 20_000_000_000);
+    let (_chain, snapshot) = chain_store(Arc::clone(&consensus));
+    let genesis_hash = snapshot.tip_header().hash();
+    let store = Store::new(Arc::clone(&snapshot), &config()).unwrap();
+
+    // Include genesis as a header_dep so the confirmed input cell's origin is
+    // visible to header/extension syscalls and bound into `cell_origins`.
+    let tx_with_header = funded_tx(OutPoint::new(funding_hash, 0), 19_999_998_000)
+        .as_advanced_builder()
+        .header_dep(genesis_hash.clone())
+        .build();
+    let owner = entry(&store, tx_with_header.clone(), Source::Local);
+    let backing = resolved(&store, &owner, &config());
+    let tx_env = environment(status(&snapshot, &owner.proposal()), &snapshot);
+
+    // Run canonical VM verification (cache miss) and cache-hit reuse to get genuine proofs.
+    let cache = RwLock::new(init_cache());
+    let verified_miss = run_verify(&store, &owner, Arc::clone(&backing), &config(), &cache)
+        .await
+        .expect("canonical VM verification succeeds");
+    let verified_hit = run_verify(&store, &owner, Arc::clone(&backing), &config(), &cache)
+        .await
+        .expect("cached proof reuse succeeds");
+    let proof = verified_miss.scripts().proof().expect("VM proof present");
+    assert_eq!(
+        Some(proof),
+        verified_hit.scripts().proof(),
+        "cache hit and VM execution must preserve identical proof identity"
+    );
+
+    // Positive control: matching (resolved, consensus, tx_env) constructs Verified.
+    assert!(
+        Verified::from_vm(
+            Arc::clone(&backing),
+            proof,
+            snapshot.consensus(),
+            &tx_env,
+            0,
+            Duration::ZERO,
+        )
+        .is_ok()
+    );
+
+    // Negative 1: same witness hash, different ScriptVerificationRules (e.g. post-fork V2 vs V0).
+    let future_header = HeaderBuilder::default()
+        .number(1_000_000u64)
+        .epoch(EpochNumberWithFraction::new(100_000, 0, 1))
+        .build();
+    let tx_env_future = TxVerifyEnv::new_submit(&future_header);
+    assert_ne!(
+        ScriptVerificationRules::from_env(snapshot.consensus(), &tx_env_future),
+        proof.key().script_rules(),
+        "test fixture must exercise distinct script rules"
+    );
+    assert!(matches!(
+        Verified::from_vm(
+            Arc::clone(&backing),
+            proof,
+            snapshot.consensus(),
+            &tx_env_future,
+            0,
+            Duration::ZERO,
+        ),
+        Err(Error::Fault("verified proof identity mismatch"))
+    ));
+
+    // Negative 2: same witness hash and same script rules, different visible cell_origins.
+    let mut alt_rtx: ResolvedTransaction = backing.transaction.as_ref().clone();
+    assert!(
+        alt_rtx.resolved_inputs[0]
+            .transaction_info
+            .as_ref()
+            .is_some_and(|info| info.block_hash == genesis_hash),
+        "original resolved input must carry the visible genesis block origin"
+    );
+    alt_rtx.resolved_inputs[0].transaction_info = Some(TransactionInfo {
+        block_number: 1,
+        block_epoch: EpochNumberWithFraction::new(0, 1, 1000),
+        block_hash: ckb_types::packed::Byte32::new([0x5a; 32]),
+        index: 0,
+    });
+    let alt_resolved = Resolved::try_new(
+        Arc::new(alt_rtx),
+        backing.fee,
+        backing.view,
+        backing.premises.clone(),
+        backing.pool_cells.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        alt_resolved.transaction.transaction.witness_hash(),
+        backing.transaction.transaction.witness_hash(),
+        "witness hash must be identical"
+    );
+    assert_ne!(
+        TxVerificationCacheKey::from_resolved(
+            &alt_resolved.transaction,
+            proof.key().script_rules()
+        ),
+        proof.key(),
+        "visible cell origin change must alter TxVerificationCacheKey"
+    );
+    assert!(matches!(
+        Verified::from_vm(
+            alt_resolved,
+            proof,
+            snapshot.consensus(),
+            &tx_env,
+            0,
+            Duration::ZERO,
+        ),
+        Err(Error::Fault("verified proof identity mismatch"))
+    ));
+}

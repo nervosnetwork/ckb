@@ -16,6 +16,7 @@ pub(crate) use resolution::{
 use crate::error::Reject;
 pub(crate) use crate::util::OutPointKey;
 use crate::util::{FastHashMap, FastHashSet};
+use ckb_chain_spec::consensus::Consensus;
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
@@ -23,7 +24,10 @@ use ckb_types::{
     packed::{Byte32, OutPoint, ProposalShortId},
     prelude::Unpack,
 };
-use ckb_verification::{TxVerifyEnv, cache::ScriptVerificationProof};
+use ckb_verification::{
+    TxVerifyEnv,
+    cache::{ScriptVerificationProof, ScriptVerificationRules, TxVerificationCacheKey},
+};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -466,17 +470,21 @@ pub(crate) struct Verified {
 }
 
 impl Verified {
-    /// Construct from a canonical [`ScriptVerificationProof`], verifying that
-    /// the opaque proof matches `resolved`'s witness hash.
+    /// Construct from a canonical [`ScriptVerificationProof`], verifying the
+    /// full semantic verification identity (`witness_hash`, `script_rules`,
+    /// and visible `cell_origins`) against `(resolved, consensus, tx_env)`.
     pub(crate) fn from_vm(
         resolved: Arc<Resolved>,
         proof: ScriptVerificationProof,
+        consensus: &Consensus,
+        tx_env: &TxVerifyEnv,
         timestamp: u64,
         spent_cpu: Duration,
     ) -> Result<Self, Error> {
-        let expected: [u8; 32] = resolved.transaction.transaction.witness_hash().unpack();
-        if *proof.key().witness_hash() != expected {
-            return Err(Error::Fault("verified proof witness mismatch"));
+        let rules = ScriptVerificationRules::from_env(consensus, tx_env);
+        let expected = TxVerificationCacheKey::from_resolved(&resolved.transaction, rules);
+        if proof.key() != expected {
+            return Err(Error::Fault("verified proof identity mismatch"));
         }
         Ok(Self {
             resolved,

@@ -41,7 +41,7 @@ pub(super) fn try_verify_local_sync(
     let result = try_verify_rtx_sync(
         snapshot,
         &resolved.transaction,
-        environment,
+        Arc::clone(&environment),
         cache,
         local_commands,
         max_cycles,
@@ -53,7 +53,14 @@ pub(super) fn try_verify_local_sync(
             {
                 guard.insert_concurrent(proof);
             }
-            Verified::from_vm(resolved, outcome.proof(), timestamp, Duration::ZERO)
+            Verified::from_vm(
+                resolved,
+                outcome.proof(),
+                snapshot.consensus(),
+                &environment,
+                timestamp,
+                Duration::ZERO,
+            )
         }
         Err(reject) => Err(reject.into()),
     })
@@ -90,9 +97,9 @@ pub(super) async fn verify(
         script_group_count(&resolved.transaction)
     });
     let (outcome, timestamp, spent_cpu) = match verify_rtx_with_compute(
-        snapshot,
+        Arc::clone(&snapshot),
         Arc::clone(&resolved.transaction),
-        environment,
+        Arc::clone(&environment),
         max_cycles,
         time_limit,
         runtime,
@@ -120,7 +127,14 @@ pub(super) async fn verify(
             Err(_) => cache.read().await.insert_concurrent(proof),
         }
     }
-    Verified::from_vm(resolved, outcome.proof(), timestamp, spent_cpu)
+    Verified::from_vm(
+        resolved,
+        outcome.proof(),
+        snapshot.consensus(),
+        &environment,
+        timestamp,
+        spent_cpu,
+    )
 }
 
 #[cfg(test)]
