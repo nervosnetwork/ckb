@@ -117,7 +117,7 @@ impl InputSnapshotCache {
                     .map(|point| compact_packed(&point)),
             );
         }
-        let value = crate::TxPoolInputSnapshot {
+        let value = TxPoolInputSnapshot {
             tip_hash: snapshot.tip_hash(),
             inputs: Arc::new(inputs),
         };

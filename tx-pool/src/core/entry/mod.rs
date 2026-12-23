@@ -24,8 +24,9 @@ use ckb_types::{
     prelude::Unpack,
 };
 use ckb_verification::{
-    TxVerifyEnv,
-    cache::{ScriptVerificationProof, ScriptVerificationRules, TxVerificationCacheKey},
+    CellDataProvider, ContextualTransactionVerifier, EpochProvider, ExtensionProvider,
+    HeaderFieldsProvider, HeaderProvider, TxVerifyEnv,
+    cache::{ScriptVerificationProof, TxVerificationCacheKey},
 };
 use std::{
     collections::BTreeSet,
@@ -475,25 +476,72 @@ pub(crate) struct Verified {
     fixture: Option<(Option<Status>, usize)>,
 }
 
-impl Verified {
-    /// Construct from a canonical [`ScriptVerificationProof`], verifying the
-    /// full semantic verification identity (`witness_hash`, `script_rules`,
-    /// and visible `cell_origins`) against `(resolved, consensus, tx_env)`.
-    pub(crate) fn from_vm(
+/// Sealed binding between one `Arc<Resolved>` and its canonical
+/// [`ContextualTransactionVerifier`] cache key.
+///
+/// Computes `TxVerificationCacheKey::from_resolved` once inside verifier
+/// construction and retains the exact bound identity so cache lookup, VM
+/// execution, and [`Verified`] construction share one unforgeable binding
+/// without recomputing cell-origin hashes.
+pub(crate) struct VerificationContext {
+    resolved: Arc<Resolved>,
+    expected_key: TxVerificationCacheKey,
+}
+
+impl VerificationContext {
+    /// Construct a canonical [`ContextualTransactionVerifier`] for `resolved`
+    /// and bind its full semantic identity (`witness_hash`, `script_rules`, and
+    /// visible `cell_origins`) in one pass.
+    pub(crate) fn bind<DL>(
         resolved: Arc<Resolved>,
+        consensus: Arc<Consensus>,
+        data_loader: DL,
+        tx_env: Arc<TxVerifyEnv>,
+    ) -> (Self, ContextualTransactionVerifier<DL>)
+    where
+        DL: CellDataProvider
+            + HeaderProvider
+            + ExtensionProvider
+            + HeaderFieldsProvider
+            + EpochProvider
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+    {
+        let verifier = ContextualTransactionVerifier::new(
+            Arc::clone(&resolved.transaction),
+            consensus,
+            data_loader,
+            tx_env,
+        );
+        let expected_key = *verifier.cache_key();
+        (
+            Self {
+                resolved,
+                expected_key,
+            },
+            verifier,
+        )
+    }
+
+    pub(crate) fn resolved(&self) -> &Arc<Resolved> {
+        &self.resolved
+    }
+
+    /// Seal a canonical [`ScriptVerificationProof`] against this pre-bound
+    /// verification identity.
+    pub(crate) fn seal(
+        self,
         proof: ScriptVerificationProof,
-        consensus: &Consensus,
-        tx_env: &TxVerifyEnv,
         timestamp: u64,
         spent_cpu: Duration,
-    ) -> Result<Self, Error> {
-        let rules = ScriptVerificationRules::from_env(consensus, tx_env);
-        let expected = TxVerificationCacheKey::from_resolved(&resolved.transaction, rules);
-        if proof.key() != expected {
+    ) -> Result<Verified, Error> {
+        if proof.key() != self.expected_key {
             return Err(Error::Fault("verified proof identity mismatch"));
         }
-        Ok(Self {
-            resolved,
+        Ok(Verified {
+            resolved: self.resolved,
             scripts: VerifiedScripts::Vm(proof),
             timestamp,
             spent_cpu,
@@ -501,7 +549,9 @@ impl Verified {
             fixture: None,
         })
     }
+}
 
+impl Verified {
     #[cfg(any(test, feature = "internal"))]
     pub(in crate::core) fn from_fixture(
         resolved: Arc<Resolved>,

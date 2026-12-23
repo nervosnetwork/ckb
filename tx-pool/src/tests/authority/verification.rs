@@ -845,18 +845,14 @@ async fn verified_from_vm_rejects_mismatched_script_rules_and_cell_origins() {
         "cache hit and VM execution must preserve identical proof identity"
     );
 
-    // Positive control: matching (resolved, consensus, tx_env) constructs Verified.
-    assert!(
-        Verified::from_vm(
-            Arc::clone(&backing),
-            proof,
-            snapshot.consensus(),
-            &tx_env,
-            0,
-            Duration::ZERO,
-        )
-        .is_ok()
+    // Positive control: matching (resolved, consensus, tx_env) seals Verified.
+    let (ctx_ok, _) = VerificationContext::bind(
+        Arc::clone(&backing),
+        snapshot.cloned_consensus(),
+        snapshot.as_data_loader(),
+        Arc::new(tx_env.clone()),
     );
+    assert!(ctx_ok.seal(proof, 0, Duration::ZERO).is_ok());
 
     // Negative 1: same witness hash, different ScriptVerificationRules (e.g. post-fork V2 vs V0).
     let future_header = HeaderBuilder::default()
@@ -869,15 +865,14 @@ async fn verified_from_vm_rejects_mismatched_script_rules_and_cell_origins() {
         proof.key().script_rules(),
         "test fixture must exercise distinct script rules"
     );
+    let (ctx_future, _) = VerificationContext::bind(
+        Arc::clone(&backing),
+        snapshot.cloned_consensus(),
+        snapshot.as_data_loader(),
+        Arc::new(tx_env_future),
+    );
     assert!(matches!(
-        Verified::from_vm(
-            Arc::clone(&backing),
-            proof,
-            snapshot.consensus(),
-            &tx_env_future,
-            0,
-            Duration::ZERO,
-        ),
+        ctx_future.seal(proof, 0, Duration::ZERO),
         Err(Error::Fault("verified proof identity mismatch"))
     ));
 
@@ -918,15 +913,14 @@ async fn verified_from_vm_rejects_mismatched_script_rules_and_cell_origins() {
         proof.key(),
         "visible cell origin change must alter TxVerificationCacheKey"
     );
+    let (ctx_alt, _) = VerificationContext::bind(
+        alt_resolved,
+        snapshot.cloned_consensus(),
+        snapshot.as_data_loader(),
+        Arc::new(tx_env),
+    );
     assert!(matches!(
-        Verified::from_vm(
-            alt_resolved,
-            proof,
-            snapshot.consensus(),
-            &tx_env,
-            0,
-            Duration::ZERO,
-        ),
+        ctx_alt.seal(proof, 0, Duration::ZERO),
         Err(Error::Fault("verified proof identity mismatch"))
     ));
 }

@@ -218,13 +218,7 @@ impl<'a> PreparedAdmissionInput<'a> {
         store: &Store,
         before: Option<Arc<Entry>>,
     ) -> Result<AdmissionReceipt, Error> {
-        let relay_hash = self
-            .compact_hash
-            .get_or_insert_with(|| compact_packed(self.facts.candidate.transaction.hash_ref()));
-        self.facts
-            .commit_with_publish(store, before, Admission::Commit { relay_hash }, |_| {
-                store.outbox.notify_publisher()
-            })
+        self.commit_with_publish(store, before, || store.outbox.notify_publisher())
     }
 
     /// Commit this prepared candidate with a caller-supplied post-lock
@@ -235,7 +229,7 @@ impl<'a> PreparedAdmissionInput<'a> {
         &mut self,
         store: &Store,
         before: Option<Arc<Entry>>,
-        on_activate: impl FnOnce(&Arc<Batch>),
+        on_activate: impl FnOnce(),
     ) -> Result<AdmissionReceipt, Error> {
         let relay_hash = self
             .compact_hash
@@ -252,7 +246,7 @@ impl<'a> PreparedAdmissionInput<'a> {
         before: Option<Arc<Entry>>,
     ) -> Result<AdmissionReceipt, Error> {
         self.facts
-            .commit_with_publish(store, before, Admission::Plug, |_| {
+            .commit_with_publish(store, before, Admission::Plug, || {
                 store.outbox.notify_publisher();
             })
     }
@@ -315,7 +309,7 @@ impl AdmissionFacts<'_> {
         store: &Store,
         before: Option<Arc<Entry>>,
         admission: Admission<'_>,
-        on_activate: impl FnOnce(&Arc<Batch>),
+        on_activate: impl FnOnce(),
     ) -> Result<AdmissionReceipt, Error> {
         let pacing = self.pacing(admission);
         let (verdict, notice) = store.commit_with_publish(

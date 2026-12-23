@@ -3,18 +3,21 @@
 
 use crate::{
     core::{
-        entry::{Entry, Error, Resolved, Source, Verified, status, verify_env},
+        entry::{
+            Entry, Error, Resolved, Source, VerificationContext, Verified, status, verify_env,
+        },
         store::Store,
     },
     error::Reject,
     runtime::verification::{
-        VerifyRuntime, script_group_count, try_verify_rtx_sync, verification_time_limit_for_groups,
-        verify_rtx_with_compute,
+        VerifyRuntime, script_group_count, try_verify_bound_sync,
+        verification_time_limit_for_groups, verify_bound_with_loader,
     },
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
+use ckb_store::data_loader_wrapper::AsDataLoader;
 use ckb_verification::cache::TxVerificationCache;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{RwLock, watch};
@@ -39,10 +42,19 @@ pub(super) fn try_verify_local_sync(
     store.run_verify_observer(entry.transaction.hash_ref());
     let environment = Arc::new(verify_env(status(snapshot, &entry.proposal()), snapshot));
     let max_cycles = snapshot.consensus().max_block_cycles();
-    let result = try_verify_rtx_sync(
-        snapshot,
-        &resolved.transaction,
-        Arc::clone(&environment),
+    let consensus = snapshot.cloned_consensus();
+    let data_loader = snapshot.as_data_loader();
+    let (identity, verifier) = VerificationContext::bind(
+        resolved,
+        Arc::clone(&consensus),
+        data_loader.clone(),
+        environment,
+    );
+    let result = try_verify_bound_sync(
+        consensus,
+        data_loader,
+        &identity.resolved().transaction,
+        verifier,
         cache,
         local_commands,
         max_cycles,
@@ -54,14 +66,7 @@ pub(super) fn try_verify_local_sync(
             {
                 guard.insert_concurrent(proof);
             }
-            Verified::from_vm(
-                resolved,
-                outcome.proof(),
-                snapshot.consensus(),
-                &environment,
-                timestamp,
-                Duration::ZERO,
-            )
+            identity.seal(outcome.proof(), timestamp, Duration::ZERO)
         }
         Err(reject) => Err(reject.into()),
     })
@@ -97,10 +102,20 @@ pub(super) async fn verify(
     let time_limit = verification_time_limit_for_groups(entry.source, config, || {
         script_group_count(&resolved.transaction)
     });
-    let (outcome, timestamp, spent_cpu) = match verify_rtx_with_compute(
-        Arc::clone(&snapshot),
-        Arc::clone(&resolved.transaction),
-        Arc::clone(&environment),
+    let consensus = snapshot.cloned_consensus();
+    let data_loader = snapshot.as_data_loader();
+    let (identity, verifier) = VerificationContext::bind(
+        resolved,
+        Arc::clone(&consensus),
+        data_loader.clone(),
+        environment,
+    );
+    let rtx = Arc::clone(&identity.resolved().transaction);
+    let (outcome, timestamp, spent_cpu) = match verify_bound_with_loader(
+        consensus,
+        data_loader,
+        rtx,
+        verifier,
         max_cycles,
         time_limit,
         runtime,
@@ -128,14 +143,7 @@ pub(super) async fn verify(
             Err(_) => cache.read().await.insert_concurrent(proof),
         }
     }
-    Verified::from_vm(
-        resolved,
-        outcome.proof(),
-        snapshot.consensus(),
-        &environment,
-        timestamp,
-        spent_cpu,
-    )
+    identity.seal(outcome.proof(), timestamp, spent_cpu)
 }
 
 #[cfg(test)]

@@ -261,7 +261,7 @@ impl Pool {
         match decision {
             LocalDecision::Admit(verified) => {
                 membership::PreparedAdmissionInput::new(&ctx.candidate, &verified, &self.config)?
-                    .commit_with_publish(&self.store, ctx.before, |_| {
+                    .commit_with_publish(&self.store, ctx.before, || {
                         self.publisher.drain_nonblocking_or_defer();
                     })
             }

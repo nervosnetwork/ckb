@@ -91,7 +91,7 @@ impl Pool {
     pub(crate) fn input_snapshot_blocking(
         &self,
         handle: &Handle,
-    ) -> Result<crate::TxPoolInputSnapshot, Error> {
+    ) -> Result<crate::policy::query::TxPoolInputSnapshot, Error> {
         self.read_blocking(handle, || self.input_snapshots.capture(&self.store))
     }
 

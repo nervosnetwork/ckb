@@ -381,7 +381,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_with_publish(operation, |_| self.outbox.notify_publisher())
+        self.commit_with_publish(operation, || self.outbox.notify_publisher())
     }
 
     /// Commit an ordinary mutation and invoke `on_activate` strictly after
@@ -391,7 +391,7 @@ impl Store {
     pub(crate) fn commit_with_publish<T>(
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
-        on_activate: impl FnOnce(&Arc<Batch>),
+        on_activate: impl FnOnce(),
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
         self.reorg.wait_if_pending();
         self.commit_inner(operation, None, CommitMode::Standard, on_activate)
@@ -423,7 +423,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_inner(operation, None, CommitMode::Reorg, |_| {
+        self.commit_inner(operation, None, CommitMode::Reorg, || {
             self.outbox.notify_publisher();
         })
     }
@@ -448,7 +448,7 @@ impl Store {
                 |tx| apply(tx, &mut planned),
                 Some(&mut priority_guard),
                 CommitMode::Reorg,
-                |_| self.outbox.notify_publisher(),
+                || self.outbox.notify_publisher(),
             );
             // Release any unconsumed or leftover plan payloads strictly after
             // `state.write()` has unlocked.
@@ -469,7 +469,7 @@ impl Store {
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
         priority_guard: Option<&mut Option<ReorgPriorityGuard<'_>>>,
         mode: CommitMode,
-        on_activate: impl FnOnce(&Arc<Batch>),
+        on_activate: impl FnOnce(),
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
         if self.is_faulted() {
             return Err(Error::Fault("closed generation"));
@@ -541,7 +541,7 @@ impl Store {
         if let Some(batch) = &batch {
             batch.mark_ready();
             let mut wake_guard = crate::util::OnDrop::new(|| self.outbox.notify_publisher());
-            on_activate(batch);
+            on_activate();
             wake_guard.disarm();
         }
         if outcome.template_changed {

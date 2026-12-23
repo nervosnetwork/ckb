@@ -20,15 +20,18 @@ use ckb_script::{
 };
 use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
+#[cfg(test)]
 use ckb_store::data_loader_wrapper::AsDataLoader;
 use ckb_types::{
     core::{Capacity, Cycle, FeeRate, ScriptHashType, cell::ResolvedTransaction},
     packed::ScriptReader,
     prelude::Reader,
 };
+#[cfg(test)]
+use ckb_verification::TxVerifyEnv;
 use ckb_verification::{
     CellDataProvider, ContextualTransactionVerifier, DaoScriptSizeVerifier, EpochProvider,
-    ExtensionProvider, HeaderFieldsProvider, HeaderProvider, TxVerifyEnv,
+    ExtensionProvider, HeaderFieldsProvider, HeaderProvider,
     cache::{ScriptVerificationOutcome, TxVerificationCache},
 };
 use ckb_vm::machine::Pause;
@@ -171,6 +174,7 @@ where
 /// verification is running. Returns `None` if the cache lock is contended or
 /// `VerificationControl` interrupts execution via the worker's reusable
 /// [`Pause`] token, allowing the caller to fall back cleanly to async `VmRunner`.
+#[cfg(test)]
 pub(in crate::runtime) fn try_verify_rtx_sync(
     snapshot: &Arc<Snapshot>,
     rtx: &Arc<ResolvedTransaction>,
@@ -179,6 +183,43 @@ pub(in crate::runtime) fn try_verify_rtx_sync(
     local_commands: &watch::Receiver<ChunkCommand>,
     max_cycles: Cycle,
 ) -> Option<Result<(ScriptVerificationOutcome, u64), Reject>> {
+    let verifier = ContextualTransactionVerifier::new(
+        Arc::clone(rtx),
+        snapshot.cloned_consensus(),
+        snapshot.as_data_loader(),
+        tx_env,
+    );
+    try_verify_bound_sync(
+        snapshot.cloned_consensus(),
+        snapshot.as_data_loader(),
+        rtx,
+        verifier,
+        cache,
+        local_commands,
+        max_cycles,
+    )
+}
+
+pub(in crate::runtime) fn try_verify_bound_sync<DL>(
+    consensus: Arc<Consensus>,
+    data_loader: DL,
+    rtx: &Arc<ResolvedTransaction>,
+    verifier: ContextualTransactionVerifier<DL>,
+    cache: &RwLock<TxVerificationCache>,
+    local_commands: &watch::Receiver<ChunkCommand>,
+    max_cycles: Cycle,
+) -> Option<Result<(ScriptVerificationOutcome, u64), Reject>>
+where
+    DL: CellDataProvider
+        + HeaderProvider
+        + ExtensionProvider
+        + HeaderFieldsProvider
+        + EpochProvider
+        + Send
+        + Sync
+        + Clone
+        + 'static,
+{
     // Dekker barrier against `VerificationControl::{set_paused, stop}`: clear
     // this worker's reusable Pause token BEFORE observing `local_commands`.
     let mut pause = current_worker_pause().unwrap_or_default();
@@ -187,14 +228,6 @@ pub(in crate::runtime) fn try_verify_rtx_sync(
         return None;
     }
     let guard = cache.try_read().ok()?;
-    let consensus = snapshot.cloned_consensus();
-    let data_loader = snapshot.as_data_loader();
-    let verifier = ContextualTransactionVerifier::new(
-        Arc::clone(rtx),
-        Arc::clone(&consensus),
-        data_loader.clone(),
-        tx_env,
-    );
     let cache_entry = guard.lookup(verifier.cache_key());
     drop(guard);
     let timestamp = ckb_systemtime::unix_time_as_millis();
@@ -265,6 +298,7 @@ impl<'a> VerifyRuntime<'a> {
 /// (DAO check, time-relative/header checks, cell-dep data-hash loading, and
 /// script grouping) and budgeted VM slices run on the pool's dedicated
 /// `ComputePool` workers rather than blocking Tokio runtime worker threads.
+#[cfg(test)]
 pub(in crate::runtime) async fn verify_rtx_with_compute(
     snapshot: Arc<Snapshot>,
     rtx: Arc<ResolvedTransaction>,
@@ -287,11 +321,50 @@ pub(in crate::runtime) async fn verify_rtx_with_compute(
     .await
 }
 
+#[cfg(test)]
 pub(in crate::runtime) async fn verify_rtx_with_loader<DL>(
     consensus: Arc<Consensus>,
     data_loader: DL,
     rtx: Arc<ResolvedTransaction>,
     tx_env: Arc<TxVerifyEnv>,
+    max_cycles: Cycle,
+    cpu_time: Option<Duration>,
+    runtime: VerifyRuntime<'_>,
+) -> Result<(ScriptVerificationOutcome, u64, Duration), Reject>
+where
+    DL: CellDataProvider
+        + HeaderProvider
+        + ExtensionProvider
+        + HeaderFieldsProvider
+        + EpochProvider
+        + Send
+        + Sync
+        + Clone
+        + 'static,
+{
+    let verifier = ContextualTransactionVerifier::new(
+        Arc::clone(&rtx),
+        Arc::clone(&consensus),
+        data_loader.clone(),
+        tx_env,
+    );
+    verify_bound_with_loader(
+        consensus,
+        data_loader,
+        rtx,
+        verifier,
+        max_cycles,
+        cpu_time,
+        runtime,
+    )
+    .await
+}
+
+pub(in crate::runtime) async fn verify_bound_with_loader<DL>(
+    consensus: Arc<Consensus>,
+    data_loader: DL,
+    rtx: Arc<ResolvedTransaction>,
+    verifier: ContextualTransactionVerifier<DL>,
     max_cycles: Cycle,
     cpu_time: Option<Duration>,
     runtime: VerifyRuntime<'_>,
@@ -315,12 +388,6 @@ where
         #[cfg(any(test, feature = "internal"))]
         before_prepare,
     } = runtime;
-    let verifier = ContextualTransactionVerifier::new(
-        Arc::clone(&rtx),
-        Arc::clone(&consensus),
-        data_loader.clone(),
-        tx_env,
-    );
     let cache_entry = match cache.try_read() {
         Ok(guard) => guard.lookup(verifier.cache_key()),
         Err(_) => cache.read().await.lookup(verifier.cache_key()),
