@@ -6,7 +6,7 @@ use crate::sst_rebuild::{
 };
 use ckb_db::{ReadOnlyDB, RocksDB, Schema};
 use ckb_db_migration::{DefaultMigration, Migrations};
-use ckb_db_schema::{COLUMN_META, legacy};
+use ckb_db_schema::{COLUMN_META, META_TIP_HEADER_KEY, MIGRATION_VERSION_KEY, legacy};
 use ckb_error::Error;
 use ckb_types::core::hardfork::HardForks;
 use std::cmp::Ordering;
@@ -61,7 +61,7 @@ impl Migrate {
         promoting_marker_path(path).exists()
     }
 
-    /// Open read only db
+    /// Open the configured read-only view without mistaking a hidden WAL for an empty DB.
     pub fn open_read_only_db(&self) -> Result<Option<ReadOnlyDB>, Error> {
         let Some(schema) = RocksDB::detect_schema(&self.path)? else {
             return Ok(None);
@@ -70,11 +70,30 @@ impl Migrate {
             Schema::V1 => COLUMN_META,
             Schema::Legacy => legacy::COLUMN_META,
         };
-        ReadOnlyDB::open_cf_with_options_file(
+        let Some(db) = ReadOnlyDB::open_cf_with_options_file(
             &self.path,
-            vec![meta_col],
+            [meta_col],
             self.options_file.as_deref(),
-        )
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let has_metadata = |db: &ReadOnlyDB| -> Result<bool, Error> {
+            Ok(db.get_pinned_default(MIGRATION_VERSION_KEY)?.is_some()
+                || db.get_pinned(meta_col, META_TIP_HEADER_KEY)?.is_some())
+        };
+        if self.options_file.is_some() && !has_metadata(&db)? {
+            // The version or tip may still be in the original WAL after a wal_dir change.
+            // Use the local view only as a cross-check, never as a replacement.
+            let local = ReadOnlyDB::open_cf(&self.path, [meta_col])?;
+            if let Some(local) = local
+                && has_metadata(&local)?
+            {
+                self.check_wal_dir()?;
+            }
+        }
+        Ok(Some(db))
     }
 
     /// Validate that any configured `options_file` does not place `wal_dir` outside `self.path`.

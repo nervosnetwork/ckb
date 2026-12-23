@@ -779,6 +779,80 @@ fn test_sst_rebuild_ingests_to_bottommost_l6_and_guards_paths_and_cutover_lock()
     }
 }
 
+fn escape_opt_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "\\\\")
+}
+
+fn write_unflushed_options(file: &std::path::Path, wal_dir: Option<&std::path::Path>) {
+    let wal = wal_dir
+        .map(|dir| format!("wal_dir={}\n", escape_opt_path(dir)))
+        .unwrap_or_default();
+    std::fs::write(
+        file,
+        format!("[DBOptions]\n{wal}avoid_flush_during_shutdown=true\n\n[CFOptions \"default\"]\nwrite_buffer_size=67108864\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_read_only_check_distinguishes_empty_db_from_hidden_local_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let external = root.join("external");
+    std::fs::create_dir(&external).unwrap();
+    let local_opts = root.join("local.db-options");
+    let external_opts = root.join("external.db-options");
+    write_unflushed_options(&local_opts, None);
+    write_unflushed_options(&external_opts, Some(&external));
+
+    let open = |name: &str| {
+        RocksDB::open(
+            &DBConfig {
+                path: root.join(name),
+                options_file: Some(local_opts.clone()),
+                ..Default::default()
+            },
+            Schema::Legacy,
+        )
+    };
+    let check = |name: &str| -> Result<_, ckb_error::Error> {
+        let mg = Migrate::new(root.join(name), HardForks::new_dev())
+            .with_options_file(Some(external_opts.clone()));
+        let db = mg.open_read_only_db()?.unwrap();
+        Ok(mg.check(&db, false))
+    };
+
+    drop(open("empty"));
+    open("unrelated")
+        .put_default_sync(b"other", b"value")
+        .unwrap();
+    for name in ["empty", "unrelated"] {
+        assert_eq!(check(name).unwrap(), std::cmp::Ordering::Equal);
+    }
+
+    open("version")
+        .put_default_sync(MIGRATION_VERSION_KEY, b"20231101000000")
+        .unwrap();
+
+    // Unversioned legacy databases are identified by their tip alone.
+    {
+        let db = open("tip");
+        let mut batch = db.new_write_batch();
+        batch
+            .put(legacy::COLUMN_META, META_TIP_HEADER_KEY, &[1; 32])
+            .unwrap();
+        db.write_sync(&batch).unwrap();
+    }
+
+    for name in ["version", "tip"] {
+        let err = check(name).unwrap_err();
+        assert!(
+            err.to_string().contains("separate wal_dir"),
+            "{name}: {err}"
+        );
+    }
+}
+
 #[test]
 fn test_sst_rebuild_migrates_synced_unflushed_wal_and_rejects_separate_wal_dir() {
     // Part A: Synced writes that stay in the WAL (not flushed to SST) must be migrated.
@@ -789,11 +863,7 @@ fn test_sst_rebuild_migrates_synced_unflushed_wal_and_rejects_separate_wal_dir()
             .unwrap();
         let db_path = tmp_dir.as_ref().join("db");
         let opts_file = tmp_dir.as_ref().join("unflushed.db-options");
-        std::fs::write(
-            &opts_file,
-            "[DBOptions]\navoid_flush_during_shutdown=true\n\n[CFOptions \"default\"]\nwrite_buffer_size=67108864\n",
-        )
-        .unwrap();
+        write_unflushed_options(&opts_file, None);
 
         let genesis = BlockBuilder::default()
             .transaction(
@@ -975,16 +1045,8 @@ fn test_sst_rebuild_migrates_synced_unflushed_wal_and_rejects_separate_wal_dir()
         let db_path = tmp_dir.as_ref().join("db");
         let wal_dir = tmp_dir.as_ref().join("external_wal");
         std::fs::create_dir_all(&wal_dir).unwrap();
-        let escape_opt_path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "\\\\");
         let opts_file = tmp_dir.as_ref().join("separate-wal.db-options");
-        std::fs::write(
-            &opts_file,
-            format!(
-                "[DBOptions]\nwal_dir={}\navoid_flush_during_shutdown=true\n\n[CFOptions \"default\"]\nwrite_buffer_size=67108864\n",
-                escape_opt_path(&wal_dir)
-            ),
-        )
-        .unwrap();
+        write_unflushed_options(&opts_file, Some(&wal_dir));
 
         let config = DBConfig {
             path: db_path.clone(),
@@ -1046,7 +1108,9 @@ fn test_sst_rebuild_migrates_synced_unflushed_wal_and_rejects_separate_wal_dir()
         // `ckb migrate --force` (`open_bulk_load_db`) must also reject separate wal_dir before
         // opening the database writable, while read-only inspection honors options_file.
         let mg = Migrate::new(&db_path, HardForks::new_dev()).with_options_file(Some(opts_file));
-        assert!(mg.open_read_only_db().unwrap().is_some());
+        let view = mg.open_read_only_db().unwrap().unwrap();
+        assert_eq!(mg.check(&view, false), std::cmp::Ordering::Less);
+        drop(view);
         let bulk_err = mg.open_bulk_load_db().err().unwrap().to_string();
         assert!(
             bulk_err.contains("separate wal_dir"),
