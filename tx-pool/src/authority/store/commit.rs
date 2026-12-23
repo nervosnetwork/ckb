@@ -3,14 +3,13 @@
 
 use super::{BUDGET_COOLDOWN_TTL, Store};
 use crate::authority::{
-    budget::{AccountUsage, Limits},
-    model::{Entry, Error, OutPointKey, Source, proposal_key},
+    budget::Limits,
+    model::{Entry, Error, OutPointKey, Source},
     notice::{Batch, Class, Effect, PreparedBatch},
     state::{
         AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit, RecoverySeed,
     },
 };
-use crate::util::FastHashSet;
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::core::{BlockView, TransactionView};
@@ -194,12 +193,13 @@ impl Commit<'_> {
         Ok(())
     }
 
-    /// Single authoritative edit-commit protocol shared by ordinary and
-    /// lifecycle commits:
-    /// 1. Preflight borrowed edits and wake keys (retryable `Stale`/`Full`/`Rejected`
-    ///    leaves all buffers and live state untouched).
-    /// 2. Reserve outbox notice capacity (retryable `Full` leaves all buffers and
-    ///    live state untouched).
+    /// Single authoritative edit-commit protocol shared by ordinary (`Owned`)
+    /// and lifecycle (`Borrowed`) commits:
+    /// 1. Preflight edits and wake keys without mutating live state (retryable
+    ///    `Stale`/`Full`/`Rejected` leaves `Borrowed` plan buffers intact and
+    ///    drops `Owned` local inputs on return).
+    /// 2. Reserve outbox notice capacity (retryable `Full` likewise leaves live
+    ///    state untouched and preserves `Borrowed` plan buffers + prepared notice).
     /// 3. Consume ownership and install state/queue transitions (any internal
     ///    failure after this point returns unrecoverable `Error::Fault` and
     ///    faults the generation).
@@ -323,8 +323,8 @@ impl Commit<'_> {
 
     /// Replace the generation for bounded fork recovery: preserve the committed
     /// hash cache and peer pacing, record `attached_blocks`, filter `candidates`
-    /// in place into a surviving order-preserving prefix (leaving rejected
-    /// payloads in the tail for off-lock drop), and bulk-install that prefix.
+    /// in place via [`RecoverySeed::select`] (leaving rejected payloads in the
+    /// tail for off-lock drop), and bulk-install the surviving prefix.
     pub(in crate::authority) fn replace_generation_for_recovery(
         &mut self,
         next_snapshot: Arc<Snapshot>,
@@ -334,36 +334,17 @@ impl Commit<'_> {
     ) -> Result<(), Error> {
         let next_view = self.state.next_view()?;
         self.reserve(notice)?;
-        let mut usage = AccountUsage::default();
-        let mut selected_len = 0usize;
-        if !candidates.is_empty() {
-            let mut seen_proposals = FastHashSet::default();
-            for index in 0..candidates.len() {
-                let Some(entry) = candidates.get(index) else {
-                    break;
-                };
-                let keep = !entry
-                    .preaccepted_peer()
-                    .is_some_and(|peer| self.state.is_peer_banned(peer, self.now))
-                    && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
-                    && usage.try_add_entry(entry, self.limits());
-                if keep {
-                    candidates.swap(selected_len, index);
-                    selected_len = selected_len.saturating_add(1);
-                }
-            }
-        }
-        let (selected, _) = candidates
-            .split_at_checked(selected_len)
-            .ok_or(Error::Fault("recovery prefix"))?;
+        let seed = RecoverySeed::select(
+            candidates,
+            attached_blocks,
+            self.state,
+            self.limits(),
+            self.now,
+        )?;
         self.state.replace_generation(
             next_snapshot,
             next_view,
-            Some(RecoverySeed {
-                attached_blocks,
-                entries: selected,
-                usage,
-            }),
+            Some(seed),
             &self.store.queues,
             &mut self.outcome,
         );

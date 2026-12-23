@@ -810,8 +810,19 @@ fn shared_candidate_family_matches_oracle_across_overlapping_ancestors_rbf_and_l
                         }
                         saw_ok += 1;
                     }
-                    (Err(_), Err(_)) => saw_err += 1,
-                    _ => unreachable!(),
+                    (
+                        Err(Error::Rejected(Reject::Full(a_msg))),
+                        Err(Error::Rejected(Reject::Full(b_msg))),
+                    ) => {
+                        assert_eq!(
+                            a_msg, b_msg,
+                            "{scenario} with_rbf={with_rbf} excess={excess_items}: rejection reason mismatch"
+                        );
+                        saw_err += 1;
+                    }
+                    other => panic!(
+                        "{scenario} with_rbf={with_rbf} excess={excess_items}: outcome mismatch {other:?}"
+                    ),
                 }
             }
         }
@@ -826,4 +837,59 @@ fn shared_candidate_family_matches_oracle_across_overlapping_ancestors_rbf_and_l
             );
         }
     }
+
+    // Minimal 4-node counterexample specifically catching double-counted
+    // overlapping late descendants after mid-run eviction of `x`:
+    //   a(fee=1) -> x(fee=10), a -> cand(fee=100) -> x, u(fee=45)
+    // Evicting 2 items removes `x` first; `family(a)` becomes `{a, cand}`
+    // (avg 50.5 > u=45) so `u` is evicted too (wrong double-count gives 37.0 < 45).
+    let pool = store();
+    let a = ranked_member(&pool, 11_100, 1, &[]);
+    let x = ranked_member(&pool, 11_101, 10, &[a.hash()]);
+    let u = ranked_member(&pool, 11_102, 45, &[]);
+    let raw_c = ranked_member(&store(), 11_103, 100, &[a.hash()]);
+    let mut c_acc = raw_c.accepted().unwrap().clone();
+    c_acc.parents.insert(a.hash_bytes());
+    let c = raw_c.with_phase(Phase::Accepted(c_acc));
+    assert!(c.accepted().unwrap().parents.contains(&a.hash_bytes()));
+
+    let mut actual_removed = FastHashSet::default();
+    select_victims_simple(
+        &pool,
+        &c,
+        &fast_key_set([c.hash_bytes(), a.hash_bytes()]),
+        &fast_key_set([x.hash_bytes()]),
+        &mut actual_removed,
+        items_excess(2),
+    )
+    .unwrap();
+    let got = to_byte32_set(&actual_removed);
+    assert_eq!(got, BTreeSet::from([x.hash(), u.hash()]));
+
+    let captured = pool.capture_accepted();
+    let incumbents: Members = captured
+        .owners
+        .iter()
+        .map(|owner| {
+            let h = owner.hash();
+            if h == x.hash() {
+                let mut acc = owner.accepted().unwrap().clone();
+                acc.parents.insert(c.hash_bytes());
+                (h, owner.with_phase(Phase::Accepted(acc)))
+            } else {
+                (h, Arc::clone(owner))
+            }
+        })
+        .collect();
+    let oracle = reference_trim(
+        &incumbents,
+        &captured.snapshot,
+        &c,
+        &BTreeSet::from([c.hash(), a.hash()]),
+        &BTreeSet::from([x.hash()]),
+        &BTreeSet::new(),
+        items_excess(2),
+    )
+    .unwrap();
+    assert_eq!(got, oracle);
 }

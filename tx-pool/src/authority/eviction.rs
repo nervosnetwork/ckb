@@ -136,6 +136,12 @@ struct EvictionAccounting {
     remaining_pending: usize,
     remaining_gap: usize,
     all_pending: bool,
+    candidate_bound: EvictionRank,
+    /// Cached candidate rank derived from `(candidate_bound, shared)`; updated
+    /// strictly inside `EvictionAccounting` whenever `shared` changes so
+    /// `EvictionPlanner` never manually synchronizes rank refreshes or
+    /// recomputes fee rates on the non-late common path.
+    candidate_rank: EvictionRank,
     /// Shared virtual family `C ∪ L` owned once for `C` and all protected
     /// strict ancestors.
     shared: Aggregate,
@@ -150,9 +156,14 @@ struct EvictionAccounting {
 }
 
 impl EvictionAccounting {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Private constructor wiring stack-local eviction inputs into one cohesive accounting state."
+    )]
     fn new(
         state: &AuthorityState,
         candidate_hash: [u8; 32],
+        candidate_bound: EvictionRank,
         candidate_own: Aggregate,
         ancestors: &FastHashSet<[u8; 32]>,
         remaining_pending: usize,
@@ -169,6 +180,8 @@ impl EvictionAccounting {
             remaining_pending,
             remaining_gap,
             all_pending,
+            candidate_bound,
+            candidate_rank: candidate_bound.with_descendants(candidate_own),
             shared: candidate_own,
             affected: FastHashSet::default(),
             exclusive,
@@ -185,8 +198,8 @@ impl EvictionAccounting {
         self.affected.contains(hash)
     }
 
-    fn candidate_total(&self) -> Aggregate {
-        self.shared
+    fn candidate_rank(&self) -> EvictionRank {
+        self.candidate_rank
     }
 
     fn protected_total(&self, hash: &[u8; 32]) -> Result<Option<Aggregate>, Error> {
@@ -213,7 +226,7 @@ impl EvictionAccounting {
 
     /// Record one removed accepted owner into remaining status counts,
     /// protected family totals (`shared` for late descendants, `exclusive` for
-    /// ordinary members), and non-protected `affected` invalidation.
+    /// ordinary members), candidate rank, and non-protected `affected` invalidation.
     fn record_removal(
         &mut self,
         state: &AuthorityState,
@@ -231,6 +244,7 @@ impl EvictionAccounting {
                 .shared
                 .checked_sub(own)
                 .ok_or(Error::Fault("aggregate underflow"))?;
+            self.candidate_rank = self.candidate_bound.with_descendants(self.shared);
         }
         state.strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
         for &ancestor in &self.anc_scratch {
@@ -249,7 +263,8 @@ impl EvictionAccounting {
 
     /// Fold all surviving late descendants into `shared`, removing any already
     /// counted overlap from their live protected ancestors' `exclusive` totals,
-    /// and verify every protected family's combined aggregate fits without overflow.
+    /// refresh the cached candidate rank, and verify every protected family's
+    /// combined aggregate fits without overflow.
     fn fold_late_descendants(
         &mut self,
         state: &AuthorityState,
@@ -257,6 +272,7 @@ impl EvictionAccounting {
         late_descendants: &FastHashSet<[u8; 32]>,
         removed: &FastHashSet<[u8; 32]>,
     ) -> Result<(), Error> {
+        let mut folded = false;
         for desc in late_descendants {
             if removed.contains(desc) || *desc == candidate_hash {
                 continue;
@@ -266,6 +282,7 @@ impl EvictionAccounting {
                 .shared
                 .checked_add(desc_own)
                 .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
+            folded = true;
             if !self.exclusive.is_empty() {
                 state.strict_ancestors_into(desc, &mut self.anc_scratch, &mut self.stack_scratch);
                 for &anc in &self.anc_scratch {
@@ -276,6 +293,9 @@ impl EvictionAccounting {
                     }
                 }
             }
+        }
+        if folded {
+            self.candidate_rank = self.candidate_bound.with_descendants(self.shared);
         }
         for total in self.exclusive.values() {
             total
@@ -293,8 +313,6 @@ struct EvictionPlanner<'a> {
     candidate_hash: [u8; 32],
     candidate_accepted: &'a Accepted,
     candidate_status: Status,
-    candidate_bound: EvictionRank,
-    candidate_rank: EvictionRank,
     late_entries: &'a FastHashMap<[u8; 32], OwnerEdit>,
     late_descendants: &'a FastHashSet<[u8; 32]>,
     removed: &'a mut FastHashSet<[u8; 32]>,
@@ -356,6 +374,7 @@ impl<'a> EvictionPlanner<'a> {
         let impact = EvictionAccounting::new(
             state,
             candidate_hash,
+            candidate_bound,
             candidate_own,
             candidate.ancestors,
             remaining_pending,
@@ -368,8 +387,6 @@ impl<'a> EvictionPlanner<'a> {
             candidate_hash,
             candidate_accepted,
             candidate_status,
-            candidate_bound,
-            candidate_rank: candidate_bound,
             late_entries,
             late_descendants,
             removed,
@@ -382,7 +399,6 @@ impl<'a> EvictionPlanner<'a> {
             base_touched,
         };
         planner.account_initial_removals()?;
-        planner.refresh_candidate_rank();
         Ok(planner)
     }
 
@@ -395,12 +411,6 @@ impl<'a> EvictionPlanner<'a> {
         total
             .checked_add(Aggregate::one(accepted))
             .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))
-    }
-
-    fn refresh_candidate_rank(&mut self) {
-        self.candidate_rank = self
-            .candidate_bound
-            .with_descendants(self.impact.candidate_total());
     }
 
     fn account_initial_removals(&mut self) -> Result<(), Error> {
@@ -533,7 +543,7 @@ impl<'a> EvictionPlanner<'a> {
         if self.candidate_status < min_status {
             return Err(self.reject());
         }
-        let mut winner = self.candidate_rank;
+        let mut winner = self.impact.candidate_rank();
         let mut selected: Option<SelectedVictim> = None;
         let remaining_budget = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(self.removed.len());
 
@@ -592,9 +602,9 @@ impl<'a> EvictionPlanner<'a> {
         Ok(selected)
     }
 
-    fn retire_member(&mut self, hash: [u8; 32]) -> Result<bool, Error> {
+    fn retire_member(&mut self, hash: [u8; 32]) -> Result<(), Error> {
         if !self.removed.insert(hash) {
-            return Ok(false);
+            return Ok(());
         }
         // Refund the exact projected charge that fed `excess`: a late child
         // counted its updated parent-edge charge in `evaluate_admission` and
@@ -615,15 +625,14 @@ impl<'a> EvictionPlanner<'a> {
             self.impact
                 .record_removal(self.state, &hash, entry, accepted, is_late)?;
         }
-        Ok(is_late)
+        Ok(())
     }
 
-    fn retire_family(&mut self, family: Vec<[u8; 32]>) -> Result<bool, Error> {
-        let mut changed = false;
+    fn retire_family(&mut self, family: Vec<[u8; 32]>) -> Result<(), Error> {
         for hash in family {
-            changed |= self.retire_member(hash)?;
+            self.retire_member(hash)?;
         }
-        Ok(changed)
+        Ok(())
     }
 
     fn run(mut self) -> Result<Option<EvictionKey>, Error> {
@@ -631,7 +640,7 @@ impl<'a> EvictionPlanner<'a> {
             let Some(victim) = self.find_next_victim()? else {
                 return Err(self.reject());
             };
-            let late_changed = match victim {
+            match victim {
                 SelectedVictim::Leaf(hash) => self.retire_member(hash)?,
                 SelectedVictim::UnchangedFamily(root) => {
                     let limit = MAX_POOL_MUTATION_CANDIDATES.saturating_sub(self.base_touched);
@@ -639,12 +648,9 @@ impl<'a> EvictionPlanner<'a> {
                         .state
                         .descendants_bounded(&root, self.removed, limit)?
                         .ok_or(Error::Fault("unchanged eviction family"))?;
-                    self.retire_family(family)?
+                    self.retire_family(family)?;
                 }
                 SelectedVictim::Family(family) => self.retire_family(family)?,
-            };
-            if late_changed {
-                self.refresh_candidate_rank();
             }
         }
         Ok(self.first_pending.copied())

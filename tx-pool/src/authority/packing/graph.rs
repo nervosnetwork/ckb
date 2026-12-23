@@ -24,8 +24,9 @@ impl Links {
 
     /// Build compact CSR adjacency directly in place using `offsets` as write
     /// cursors and shifting them right by one slot once filled, avoiding a
-    /// temporary `cursors` buffer and third rewind pass. When `has_second` is
-    /// true, snapshots the exact split boundary after writing `first`.
+    /// temporary `cursors` buffer and third rewind pass. Passing a non-empty
+    /// `second` edge slice automatically snapshots the exact split boundary
+    /// between primary and secondary edges in each row.
     #[expect(
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,
@@ -34,11 +35,11 @@ impl Links {
     fn build_csr(
         len: usize,
         first: impl Iterator<Item = (usize, usize)> + Clone,
-        second: impl Iterator<Item = (usize, usize)> + Clone,
-        has_second: bool,
+        second: Option<&[(usize, usize)]>,
     ) -> Result<(Self, Option<Vec<usize>>), PackingError> {
+        let second = second.filter(|edges| !edges.is_empty());
         let mut offsets = vec![0usize; len.checked_add(1).ok_or(PackingError::Arithmetic)?];
-        for (from, to) in first.clone().chain(second.clone()) {
+        for (from, to) in first.clone().chain(second.into_iter().flatten().copied()) {
             if from >= len || to >= len {
                 return Err(PackingError::Projection);
             }
@@ -56,11 +57,16 @@ impl Links {
             values[offsets[from]] = to;
             offsets[from] += 1;
         }
-        let split = has_second.then(|| offsets[..len].to_vec());
-        for (from, to) in second {
-            values[offsets[from]] = to;
-            offsets[from] += 1;
-        }
+        let split = if let Some(second_edges) = second {
+            let split = offsets[..len].to_vec();
+            for &(from, to) in second_edges {
+                values[offsets[from]] = to;
+                offsets[from] += 1;
+            }
+            Some(split)
+        } else {
+            None
+        };
         if len > 0 {
             offsets.copy_within(0..len, 1);
             offsets[0] = 0;
@@ -75,8 +81,7 @@ impl Links {
     }
 
     pub(super) fn from_edges(len: usize, edges: &[(usize, usize)]) -> Result<Self, PackingError> {
-        Self::build_csr(len, edges.iter().copied(), std::iter::empty(), false)
-            .map(|(links, _)| links)
+        Self::build_csr(len, edges.iter().copied(), None).map(|(links, _)| links)
     }
 
     /// Transpose all edges into compact adjacency. Incoming rows stay sorted
@@ -86,7 +91,7 @@ impl Links {
             .iter()
             .enumerate()
             .flat_map(|(parent, children)| children.iter().map(move |&child| (child, parent)));
-        Self::build_csr(self.len(), transposed, std::iter::empty(), false).map(|(links, _)| links)
+        Self::build_csr(self.len(), transposed, None).map(|(links, _)| links)
     }
 
     /// Transpose only edges `(u, v)` whose source `u` is listed in `nodes` and
@@ -113,7 +118,7 @@ impl Links {
                 .filter(|&child| in_subset[child])
                 .map(move |child| (child, parent))
         });
-        Self::build_csr(len, transposed, std::iter::empty(), false).map(|(links, _)| links)
+        Self::build_csr(len, transposed, None).map(|(links, _)| links)
     }
 
     /// Unprioritized Kahn traversal consuming `indegree`. Invokes `visit(node)`
@@ -172,12 +177,8 @@ impl SplitLinks {
         conditional: &[(usize, usize)],
         causal: &[(usize, usize)],
     ) -> Result<Self, PackingError> {
-        let (links, causal_starts) = Links::build_csr(
-            len,
-            conditional.iter().copied(),
-            causal.iter().copied(),
-            !causal.is_empty(),
-        )?;
+        let (links, causal_starts) =
+            Links::build_csr(len, conditional.iter().copied(), Some(causal))?;
         debug_assert!(causal_starts.as_ref().is_none_or(|starts| {
             starts.len() == len
                 && starts.iter().enumerate().all(|(node, &start)| {

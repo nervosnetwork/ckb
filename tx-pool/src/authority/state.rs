@@ -14,7 +14,7 @@ pub(super) use edits::{EditBatch, OwnerEdit};
 pub(super) use waiters::{WAKE_PAGE, WaitRow};
 
 use super::{
-    budget::AccountUsage,
+    budget::{AccountUsage, Limits},
     eviction::EvictionKey,
     model::{
         Accepted, Aggregate, Entry, Error, OutPointKey, Premises, Status, matches_weak,
@@ -175,12 +175,56 @@ pub(super) struct Retired {
     pub(super) ranks: Option<RankedPriorities>,
 }
 
-/// Bounded fork recovery payload installed into a fresh generation by
-/// [`AuthorityState::replace_generation`].
+/// Bounded fork recovery payload selected in place and installed into a fresh
+/// generation by [`AuthorityState::replace_generation`].
 pub(super) struct RecoverySeed<'a> {
     pub(super) attached_blocks: &'a [Arc<BlockView>],
     pub(super) entries: &'a [Arc<Entry>],
     pub(super) usage: AccountUsage,
+}
+
+impl<'a> RecoverySeed<'a> {
+    /// Filter `candidates` in place into an order-preserving surviving prefix
+    /// that satisfies active peer bans, proposal short-ID uniqueness, and
+    /// `limits`, accumulating the exact `AccountUsage` for that prefix.
+    ///
+    /// Unselected entries remain in the tail of `candidates` so the caller's
+    /// plan drops them strictly after `state.write()` unlocks.
+    pub(super) fn select(
+        candidates: &'a mut [Arc<Entry>],
+        attached_blocks: &'a [Arc<BlockView>],
+        state: &AuthorityState,
+        limits: &Limits,
+        now: Instant,
+    ) -> Result<Self, Error> {
+        let mut usage = AccountUsage::default();
+        let mut selected_len = 0usize;
+        if !candidates.is_empty() {
+            let mut seen_proposals = FastHashSet::default();
+            for index in 0..candidates.len() {
+                let Some(entry) = candidates.get(index) else {
+                    break;
+                };
+                let keep = !entry
+                    .preaccepted_peer()
+                    .is_some_and(|peer| state.is_peer_banned(peer, now))
+                    && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
+                    && usage.try_add_entry(entry, limits);
+                if keep {
+                    candidates.swap(selected_len, index);
+                    selected_len = selected_len.saturating_add(1);
+                }
+            }
+        }
+        let (entries, _) = candidates
+            .split_at_checked(selected_len)
+            .ok_or(Error::Fault("recovery prefix"))?;
+        Ok(Self {
+            attached_blocks,
+            entries,
+            usage,
+        })
+    }
 }
 
 /// Summary of post-lock notifications required after a committed mutation.
@@ -582,16 +626,20 @@ impl AuthorityState {
         self.view = next_view;
         self.proposed_revision = self.proposed_revision.wrapping_add(1);
         self.record_mutation(None);
+        self.record_committed_blocks(attached_blocks);
+        outcome.template_changed = true;
+        outcome.maintenance_ready = true;
+        outcome.work_ready = true;
+        Ok(())
+    }
+
+    fn record_committed_blocks(&mut self, attached_blocks: &[Arc<BlockView>]) {
         for block in attached_blocks {
             for tx_hash in block.tx_hashes().iter().skip(1) {
                 let hash: [u8; 32] = tx_hash.unpack();
                 self.committed.put(proposal_key(&hash), hash);
             }
         }
-        outcome.template_changed = true;
-        outcome.maintenance_ready = true;
-        outcome.work_ready = true;
-        Ok(())
     }
 
     /// Replace the entire generation while advancing `view`, optionally
@@ -619,12 +667,7 @@ impl AuthorityState {
                 usage,
             }) => {
                 std::mem::swap(&mut fresh.committed, &mut self.committed);
-                for block in attached_blocks {
-                    for tx_hash in block.tx_hashes().iter().skip(1) {
-                        let hash: [u8; 32] = tx_hash.unpack();
-                        fresh.committed.put(proposal_key(&hash), hash);
-                    }
-                }
+                fresh.record_committed_blocks(attached_blocks);
                 if !entries.is_empty() {
                     fresh.owners.reserve(entries.len());
                     for entry in entries {

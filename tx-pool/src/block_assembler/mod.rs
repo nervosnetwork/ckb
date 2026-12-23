@@ -109,6 +109,10 @@ impl OptionalContentBudget {
             total_size,
         })
     }
+
+    pub(crate) fn remaining_tx_bytes(self, optional: &FittedOptionalContent) -> Option<usize> {
+        self.max_block_bytes.checked_sub(optional.total_size)
+    }
 }
 
 /// Deterministic optional-content prefix compiled against one exact block-byte
@@ -140,7 +144,6 @@ struct TemplateContext<'a> {
 /// calling `finish` before fitting or fitting twice is impossible to express.
 pub(crate) struct TemplateDraft<'a> {
     context: TemplateContext<'a>,
-    maximum_bytes: usize,
     budget: OptionalContentBudget,
     prepared_uncles: Vec<UncleBlockView>,
 }
@@ -162,8 +165,8 @@ impl<'a> TemplateDraft<'a> {
             .fit_uncles(self.context.snapshot, proposals, self.prepared_uncles)
             .ok_or(BlockAssemblerError::Overflow)?;
         let tx_bytes = self
-            .maximum_bytes
-            .checked_sub(optional.total_size)
+            .budget
+            .remaining_tx_bytes(&optional)
             .ok_or(BlockAssemblerError::Overflow)?;
         let tx_cycles = self.context.snapshot.consensus().max_block_cycles();
         Ok(FittedTemplate {
@@ -365,7 +368,6 @@ impl BlockAssembler {
                 extension,
                 prune,
             },
-            maximum_bytes,
             budget,
             prepared_uncles,
         })
