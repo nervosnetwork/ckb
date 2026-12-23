@@ -429,12 +429,27 @@ C must request the exact hash from B, accept B's response, mark the hash
 known and clear the request queue entry. The fixture permits an early retry
 after A disconnects or a retry after the old deadline. The transaction is
 synthetic and the pool is closed, so the final marker only checks Relay
-bookkeeping. The two-node tests below cover pool verification. Seeds 7 and
-19 each run twice in fresh processes under `make test-dst-p2p-traces`.
-Seed 19 delays B's announcement by 100 virtual milliseconds. The randomized
-variant also varies disconnect callback order and can drop B's first
-announcement or deliver duplicates. The scripted backup sends a second
-frame whenever the generator drops the first. See the
+bookkeeping. The two-node tests below cover pool verification.
+
+The default test and `make test-dst-p2p-traces` run four fixed cases. Each
+case runs twice in fresh processes and compares the recorded events.
+
+| Seed | First disconnect callback | Delay before B's announcement | Delivery |
+| --- | --- | --- | --- |
+| 7 | Relay | 0 ms | Once |
+| 19 | Relay | 100 ms | Once |
+| 7 | Sync | 0 ms | Twice |
+| 19 | Sync | 100 ms | Drop the first announcement and deliver the second |
+
+Run the full matrix separately to cross both callback orders, both delays
+and all three delivery modes for each seed. The default seeds 7 and 19 give
+24 cases and 48 runs. Set `CKB_DST_SEEDS` to override the matrix seeds.
+
+```sh
+cargo test --locked -p ckb-sync --lib sync_relay_failover_matrix -- --ignored --nocapture
+```
+
+See the
 [trace replay commands](../../../../dst/README.md#compare-protocol-traces-across-processes)
 for reproducing and reducing a failure.
 

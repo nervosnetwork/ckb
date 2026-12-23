@@ -124,6 +124,52 @@ impl Node {
     }
 }
 
+#[test]
+fn reassigned_block_gets_a_fresh_download_timeout() {
+    use ckb_constant::sync::BLOCK_DOWNLOAD_TIMEOUT;
+
+    let timeout = Duration::from_millis(BLOCK_DOWNLOAD_TIMEOUT);
+    let consensus = fixture_consensus();
+    let mut sim = turmoil::Builder::new()
+        .rng_seed(7)
+        .epoch(std::time::UNIX_EPOCH + Duration::from_millis(REPLAY_EPOCH_MS))
+        .simulation_duration(timeout * 2)
+        .build();
+    sim.client("c", async move {
+        let mut c = Node::new(consensus, 0).await;
+        let shared = Arc::clone(c.sync.shared());
+        let state = shared.state();
+        let [a, b] = [0, 1].map(PeerIndex::from);
+        c.connect(a).await;
+        c.connect(b).await;
+
+        // Assign requests explicitly to isolate timeout accounting from peer selection.
+        let hashes = [Byte32::zero()];
+        let block: ckb_types::BlockNumberAndHash = (1, hashes[0].clone()).into();
+        assert!(state.write_inflight_blocks().insert(a, block.clone()));
+        c.check_inflight(a, &hashes, 0);
+        tokio::time::sleep(timeout / 2).await;
+        c.disconnect(a).await;
+        c.check_inflight(a, &hashes, hashes.len());
+        assert!(state.write_inflight_blocks().insert(b, block));
+        c.check_inflight(b, &hashes, 0);
+
+        // A's deadline has passed. B's request must survive through its own deadline.
+        let tick = Duration::from_millis(1);
+        for delay in [timeout / 2 + tick, timeout / 2 - tick] {
+            tokio::time::sleep(delay).await;
+            state.write_inflight_blocks().prune(0);
+            c.check_inflight(b, &hashes, 0);
+        }
+        tokio::time::sleep(tick).await;
+        state.write_inflight_blocks().prune(0);
+        c.check_inflight(b, &hashes, hashes.len());
+        c.disconnect(b).await;
+        Ok(())
+    });
+    ckb_systemtime::with_simulation_clock(simulated_unix_time, || sim.run()).unwrap();
+}
+
 enum Source {
     Primary,
     Middle,
@@ -405,6 +451,10 @@ fn run_failover(seed: u64, scenario: Scenario) -> turmoil::Result {
                 let remaining = shared.state().read_inflight_blocks().peer_inflight_count(b);
                 c.record(format!("after old reply: {remaining} outstanding on B"));
                 assert!(!shared.state().peers().state.contains_key(&a));
+                // The buffered reply is for block 2. Block 3 still belongs to B.
+                let last = (SYNC_BLOCKS, tip.hash()).into();
+                let inflight = shared.state().read_inflight_blocks();
+                assert_eq!(inflight.inflight_state_by_block(&last).unwrap().peer, b);
             }
             c.deliver(b, second).await;
             c.check_inflight(b, &hashes, 2);
@@ -445,6 +495,10 @@ fn run_failover(seed: u64, scenario: Scenario) -> turmoil::Result {
             assert_eq!(shared.active_chain().tip_header().hash(), tip.hash());
         }
         assert!(!shared.state().peers().state.contains_key(&a));
+        for peer in [b, new_a] {
+            assert!(shared.state().peers().state.contains_key(&peer));
+        }
+        assert!(c.context.take_bans().is_empty());
         assert_eq!(shared.state().peers().state.len(), 2);
         for (i, hash) in hashes.iter().enumerate() {
             assert_eq!(shared.store().get_block_hash(i as u64 + 1).unwrap(), *hash);
@@ -701,8 +755,50 @@ fn relay_request() -> packed::RelayMessage {
 
 #[test]
 fn three_node_sync_relay_failover() {
-    for case in trace_case::FAILOVER {
+    // Keep the two Relay-first baselines shared with the load test. Cover the
+    // other announcement modes with Sync first, without adding load workers.
+    let sync_first = [
+        trace_case::Case::Failover {
+            seed: 7,
+            delay_ms: 0,
+            drop_backup: false,
+            repeat_backup: true,
+            sync_first: true,
+        },
+        trace_case::Case::Failover {
+            seed: 19,
+            delay_ms: 100,
+            drop_backup: true,
+            repeat_backup: true,
+            sync_first: true,
+        },
+    ];
+    for case in trace_case::FAILOVER.into_iter().chain(sync_first) {
+        eprintln!("checking {case:?}");
         trace_case::check(case);
+    }
+}
+
+#[test]
+#[ignore = "full Sync/Relay matrix runs two isolated workers per combination"]
+fn sync_relay_failover_matrix() {
+    for seed in crate::relayer::tests::tentacle_turmoil::simulation_seeds() {
+        for sync_first in [false, true] {
+            for delay_ms in [0, 100] {
+                // Recovery requires at least one announcement from B to reach C.
+                for (drop_backup, repeat_backup) in [(false, false), (false, true), (true, true)] {
+                    let case = trace_case::Case::Failover {
+                        seed,
+                        delay_ms,
+                        drop_backup,
+                        repeat_backup,
+                        sync_first,
+                    };
+                    eprintln!("checking {case:?}");
+                    trace_case::check(case);
+                }
+            }
+        }
     }
 }
 
@@ -849,17 +945,21 @@ pub(super) fn joint_worker(
         drop(primary);
         if sync_first {
             c.disconnect(a).await;
+            c.check_inflight(a, &hashes, hashes.len());
             c.record("Sync disconnected first");
         }
         relay.disconnected(Arc::clone(&protocol), a).await;
         context.remove_peer(a);
         if !sync_first {
+            // Relay teardown alone must not discard the Sync download.
+            c.check_inflight(a, &hashes, 1);
             c.disconnect(a).await;
         }
-        assert_eq!(
-            shared.state().read_inflight_blocks().total_inflight_count(),
-            0
-        );
+        // Compare both protocol views with the shared peer table only after
+        // both disconnect callbacks have completed.
+        let remaining = [b].into_iter().collect();
+        check_session_state(&shared, &c.context, &context, &remaining, &hash).unwrap();
+        c.check_inflight(a, &hashes, hashes.len());
 
         let monitor = watch_progress(&shared, b, SYNC_BLOCKS, updates.clone());
         let download = async {
@@ -916,6 +1016,11 @@ pub(super) fn joint_worker(
                 .is_none()
         );
         assert_eq!(shared.active_chain().tip_header().hash(), tip);
+        for (height, expected) in (1..=SYNC_BLOCKS).zip(&hashes) {
+            assert_eq!(&shared.store().get_block_hash(height).unwrap(), expected);
+        }
+        c.check_inflight(b, &hashes, hashes.len());
+        check_session_state(&shared, &c.context, &context, &remaining, &hash).unwrap();
         c.record("transaction known");
         drop(backup);
         relay.disconnected(protocol, b).await;
