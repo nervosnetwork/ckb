@@ -365,6 +365,11 @@ impl Store {
         self.queues.pace_peer(peer, delay);
     }
 
+    #[cfg(test)]
+    pub(super) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
+        self.queues.take_pace_events()
+    }
+
     pub(super) fn view(&self) -> u64 {
         self.state.read().view
     }

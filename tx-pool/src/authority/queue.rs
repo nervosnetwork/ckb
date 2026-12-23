@@ -226,6 +226,8 @@ pub(super) struct Queues {
     total_len: AtomicUsize,
     verify_len: AtomicUsize,
     paced_peers: DeadlineCache<PeerIndex>,
+    #[cfg(test)]
+    pace_events: Mutex<Vec<(PeerIndex, bool)>>,
     order: VerifyOrdering,
     large_threshold: u64,
 }
@@ -238,6 +240,8 @@ impl Queues {
             total_len: AtomicUsize::new(0),
             verify_len: AtomicUsize::new(0),
             paced_peers: DeadlineCache::new(PEER_PACING_CAPACITY),
+            #[cfg(test)]
+            pace_events: Mutex::new(Vec::new()),
             order,
             large_threshold,
         }
@@ -256,7 +260,16 @@ impl Queues {
         let Some(deadline) = now.checked_add(delay) else {
             return;
         };
+        #[cfg(test)]
+        self.pace_events
+            .lock()
+            .push((peer, super::store::in_state_write_for_test()));
         self.paced_peers.record(peer, deadline);
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_pace_events(&self) -> Vec<(PeerIndex, bool)> {
+        std::mem::take(&mut *self.pace_events.lock())
     }
 
     #[cfg(test)]

@@ -4841,6 +4841,10 @@ async fn peer_pacing_linearizes_atomically_with_full_clear() {
     stale_job.mark_handled();
     drop(stale_job);
     assert!(fired.load(Ordering::SeqCst));
+    assert!(
+        store.take_pace_events().is_empty(),
+        "stale pre-clear timeout must record zero pacing writes"
+    );
 
     // Pre-clear stale timeout must NOT pace `Peer(7)`.
     let p_a = funded_tx(out(&tx(49_802).hash()), 20_000_000_000);
@@ -4866,10 +4870,15 @@ async fn peer_pacing_linearizes_atomically_with_full_clear() {
         p_a.hash(),
         "stale pre-clear timeout must never write pacing into the cleared generation"
     );
-    // Clean committed timeout MUST pace `Peer(7)` atomically.
+    // Clean committed timeout MUST pace `Peer(7)` atomically inside `state.write()`.
     pool.reject_job(&first, Reject::ExcessiveVerifyTime, &Premises::default())
         .await
         .unwrap();
+    assert_eq!(
+        store.take_pace_events(),
+        vec![(paced_peer, true)],
+        "committed timeout pacing must execute while holding state.write()"
+    );
     first.mark_handled();
     drop(first);
     let mut leftover = store
@@ -4881,6 +4890,47 @@ async fn peer_pacing_linearizes_atomically_with_full_clear() {
     assert_peer7_paced_then_clear(49_810);
 
     // --- Path 2: Heavy-CPU admission (`accept_job`) ---
+    // First prove a stale pre-clear heavy-CPU admission records zero pacing writes.
+    let stale_heavy_tx = funded_tx(out(&tx(49_819).hash()), 20_000_000_000);
+    ingress::commit_ingress(
+        &store,
+        Arc::new(stale_heavy_tx),
+        ingress::remote_source(paced_peer, 1).unwrap(),
+    )
+    .unwrap();
+    let mut stale_heavy_job = store
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .unwrap();
+    let stale_heavy_verified = verification_fixture(
+        &store,
+        &stale_heavy_job.entry,
+        10_000,
+        1_000,
+        Status::Pending,
+    )
+    .with_spent_cpu(Duration::from_secs(2));
+    let fired_accept = Arc::new(AtomicBool::new(false));
+    let fired_accept_hook = Arc::clone(&fired_accept);
+    let store_accept_hook = Arc::clone(&store);
+    *store.before_commit.lock() = Some(Arc::new(move || {
+        if !fired_accept_hook.swap(true, Ordering::SeqCst) {
+            chain::commit_clear(&store_accept_hook, ClearScope::All).unwrap();
+        }
+    }));
+    pool.accept_job(&stale_heavy_job, &stale_heavy_verified)
+        .await
+        .unwrap();
+    store.before_commit.lock().take();
+    stale_heavy_job.mark_handled();
+    drop(stale_heavy_job);
+    assert!(fired_accept.load(Ordering::SeqCst));
+    assert!(
+        store.take_pace_events().is_empty(),
+        "stale pre-clear heavy-CPU admission must record zero pacing writes"
+    );
+
+    // Next prove a clean committed heavy-CPU admission records pacing inside `state.write()`.
     let heavy_tx = funded_tx(out(&tx(49_820).hash()), 20_000_000_000);
     ingress::commit_ingress(
         &store,
@@ -4895,6 +4945,11 @@ async fn peer_pacing_linearizes_atomically_with_full_clear() {
     let verified = verification_fixture(&store, &heavy_job.entry, 10_000, 1_000, Status::Pending)
         .with_spent_cpu(Duration::from_secs(2));
     pool.accept_job(&heavy_job, &verified).await.unwrap();
+    assert_eq!(
+        store.take_pace_events(),
+        vec![(paced_peer, true)],
+        "committed heavy-CPU admission pacing must execute while holding state.write()"
+    );
     heavy_job.mark_handled();
     drop(heavy_job);
     assert!(
