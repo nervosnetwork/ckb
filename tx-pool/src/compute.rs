@@ -115,18 +115,10 @@ impl VerificationControl {
         }
     }
 
-    pub(crate) fn set_paused(
-        &self,
-        scope: PauseScope,
-        paused: bool,
-    ) -> Result<(), watch::error::SendError<ChunkCommand>> {
+    pub(crate) fn set_paused(&self, scope: PauseScope, paused: bool) -> Result<(), ComputeError> {
         let mut flags = self.0.flags.lock();
         if flags.stopped || self.0.background.is_closed() {
-            return Err(watch::error::SendError(if paused {
-                ChunkCommand::Suspend
-            } else {
-                ChunkCommand::Resume
-            }));
+            return Err(ComputeError::Closed);
         }
         match scope {
             PauseScope::External => flags.external = paused,
@@ -258,7 +250,39 @@ pub(crate) fn current_worker_pause() -> Option<Pause> {
 /// workloads while keeping idle CPU at zero and bounding spinning to one core.
 const LOCAL_IDLE_SPIN: Duration = Duration::from_micros(100);
 
-pub(crate) type ComputeTask = Box<dyn FnOnce() + Send + 'static>;
+type ComputeTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Pending synchronous work dispatched onto [`ComputePool`] for a caller that
+/// already holds a [`ComputePermit`]. Resumes worker panics on poll completion.
+pub(crate) struct PermittedTask<T> {
+    rx: tokio::sync::oneshot::Receiver<std::thread::Result<T>>,
+}
+
+#[cfg(test)]
+impl<T> PermittedTask<T> {
+    pub(crate) fn from_receiver(
+        rx: tokio::sync::oneshot::Receiver<std::thread::Result<T>>,
+    ) -> Self {
+        Self { rx }
+    }
+}
+
+impl<T> std::future::Future for PermittedTask<T> {
+    type Output = Result<T, ComputeError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.rx)
+            .poll(cx)
+            .map(|completed| match completed {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(payload)) => std::panic::resume_unwind(payload),
+                Err(_) => Err(ComputeError::Closed),
+            })
+    }
+}
 
 /// Result of one attempt to execute a queued direct local submission on a
 /// compute worker.
@@ -353,6 +377,16 @@ struct Shared {
     capacity_ready: Condvar,
 }
 
+impl Shared {
+    fn notify_capacity(&self) {
+        self.capacity_epoch.fetch_add(1, Ordering::SeqCst);
+        if self.waiting_capacity.load(Ordering::SeqCst) > 0 {
+            let _guard = self.queue.lock();
+            self.capacity_ready.notify_all();
+        }
+    }
+}
+
 /// Lock-free wake handle attached to [`ComputePermit`] and `ActivePermit` so
 /// capacity-waiting `ComputePool` workers resume immediately after capacity is
 /// released, without snowballing into async fallback tasks.
@@ -363,11 +397,7 @@ pub(crate) struct CapacitySignal {
 
 impl CapacitySignal {
     pub(crate) fn notify(&self) {
-        self.shared.capacity_epoch.fetch_add(1, Ordering::SeqCst);
-        if self.shared.waiting_capacity.load(Ordering::SeqCst) > 0 {
-            let _guard = self.shared.queue.lock();
-            self.shared.capacity_ready.notify_all();
-        }
+        self.shared.notify_capacity();
     }
 }
 
@@ -435,7 +465,7 @@ impl ComputePool {
     }
 
     pub(crate) fn notify_capacity(&self) {
-        self.signal().notify();
+        self.shared.notify_capacity();
     }
 
     fn spawn_worker_thread(
@@ -553,10 +583,7 @@ impl ComputePool {
         }
     }
 
-    pub(crate) fn push_permitted(
-        &self,
-        task: ComputeTask,
-    ) -> Result<(), (ComputeError, ComputeTask)> {
+    fn push_permitted(&self, task: ComputeTask) -> Result<(), (ComputeError, ComputeTask)> {
         self.push_task(task)
     }
 
@@ -564,12 +591,13 @@ impl ComputePool {
         self.push_task(task)
     }
 
-    /// Execute a synchronous closure on a dedicated worker for a caller that
-    /// already holds a [`ComputePermit`], propagating panics to the caller.
-    pub(crate) async fn run_permitted<T: Send + 'static>(
+    /// Enqueue a synchronous closure on a dedicated worker for a caller that
+    /// already holds a [`ComputePermit`], returning a [`PermittedTask`] handle
+    /// that can be polled alongside cancellation/timeout futures.
+    pub(crate) fn spawn_permitted<T: Send + 'static>(
         &self,
         operation: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, ComputeError> {
+    ) -> Result<PermittedTask<T>, ComputeError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task: ComputeTask = Box::new(move || {
             let _ = tx.send(std::panic::catch_unwind(AssertUnwindSafe(operation)));
@@ -578,11 +606,16 @@ impl ComputePool {
             drop(task);
             return Err(error);
         }
-        match rx.await {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(payload)) => std::panic::resume_unwind(payload),
-            Err(_) => Err(ComputeError::Closed),
-        }
+        Ok(PermittedTask { rx })
+    }
+
+    /// Execute a synchronous closure on a dedicated worker for a caller that
+    /// already holds a [`ComputePermit`], propagating panics to the caller.
+    pub(crate) async fn run_permitted<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ComputeError> {
+        self.spawn_permitted(operation)?.await
     }
 }
 

@@ -3,7 +3,7 @@
 
 use super::super::{
     jobs::Verified,
-    model::{self, Error, OutPointKey, Premises, Resolved, Status, VerifiedScripts},
+    model::{self, Error, OutPointKey, Premises, Resolved, Status},
     packing::{BlockSelection, PackingError, Selection, TemplatePackingLimits},
     store::{DependencyFacts, Store},
 };
@@ -15,7 +15,7 @@ use ckb_types::{
     packed::{Byte32, CellOutput},
     prelude::Entity,
 };
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc};
 
 #[cfg(feature = "internal")]
 use super::super::{
@@ -77,13 +77,13 @@ pub(in crate::authority) fn verified_fixture(
         #[cfg(test)]
         None,
     )?;
-    Ok(Verified {
+    Ok(Verified::from_fixture(
         resolved,
-        scripts: VerifiedScripts::Fixture(entry.cycles),
-        timestamp: entry.timestamp,
-        spent_cpu: Duration::ZERO,
-        fixture: Some((status, entry.size)),
-    })
+        entry.cycles,
+        entry.timestamp,
+        status,
+        entry.size,
+    ))
 }
 
 impl Store {

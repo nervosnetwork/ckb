@@ -64,7 +64,9 @@ const LOCAL_FAST_STALE_RETRIES: usize = 4;
 pub(crate) enum LocalFastOutcome {
     /// Finished commit/rejection and any required outbox publication.
     Done(Result<Result<(), Reject>, Error>),
-    /// Committed and activated `batch` in `Outbox`; caller awaits publication.
+    /// Committed and activated `batch` in `Outbox`; the service-owned
+    /// `wait_publish` task awaits ordered publication without holding
+    /// `ActivePermit` and delivers `result` once published.
     WaitPublish {
         result: Result<(), Reject>,
         batch: Arc<Batch>,
@@ -106,71 +108,79 @@ fn prepare_local_with(
     arrival: u64,
 ) -> Result<LocalPrepared, Error> {
     let hash = transaction.hash_ref();
-    let points = jobs::prefetch_points(transaction, store.budget.limits.per_job.edges);
-    let mut premises = Premises::default();
-    let obs = store.observe_resolution(Some(hash), &points, &mut premises)?;
-    if obs.before.as_ref().is_some_and(|e| e.accepted().is_some()) {
+    let prefetched = jobs::PrefetchedResolution::observe(store, Some(hash), transaction, None)?;
+    if prefetched.before().is_some_and(|e| e.accepted().is_some()) {
         return Err(Error::Rejected(Reject::Duplicated(hash.clone())));
     }
     let candidate = Entry::try_new(
         Arc::clone(transaction),
-        obs.before.as_ref().map_or(arrival, |entry| entry.arrival),
+        prefetched.before().map_or(arrival, |entry| entry.arrival),
         Source::Local,
         Phase::Resolve,
     )?;
-    let resolved = match non_contextual_verify(obs.snapshot.consensus(), transaction) {
-        Err(reject) => {
-            let mut reject_premises = Premises::default();
-            reject_premises.observe_owner(hash, obs.before.as_ref())?;
-            Err((reject, reject_premises))
-        }
-        Ok(()) => {
-            match jobs::resolve_prefetched(store, &candidate, config, &obs, premises, &points)? {
-                Resolution::Ready(resolved) => {
-                    resolved.premises.check_owner(hash, obs.before.as_ref())?;
-                    Ok(resolved)
-                }
-                Resolution::Waiting(keys, mut premises) => {
-                    premises.observe_owner(hash, obs.before.as_ref())?;
-                    let key = keys
-                        .into_iter()
-                        .next()
-                        .ok_or(Error::Fault("missing cell condition"))?;
-                    Err((
-                        Reject::Resolve(OutPointError::Unknown(key.to_out_point())),
-                        premises,
-                    ))
-                }
-                Resolution::Rejected(reject, mut premises) => {
-                    premises.observe_owner(hash, obs.before.as_ref())?;
-                    Err((reject, premises))
-                }
+    let (view, snapshot, before, resolved) =
+        match non_contextual_verify(prefetched.snapshot().consensus(), transaction) {
+            Err(reject) => {
+                let (view, snapshot, before) = prefetched.into_header();
+                let mut reject_premises = Premises::default();
+                reject_premises.observe_owner(hash, before.as_ref())?;
+                (view, snapshot, before, Err((reject, reject_premises)))
             }
-        }
-    };
+            Ok(()) => {
+                let observed = prefetched.resolve(store, &candidate, config)?;
+                let resolved = match observed.resolution {
+                    Resolution::Ready(resolved) => {
+                        resolved
+                            .premises
+                            .check_owner(hash, observed.before.as_ref())?;
+                        Ok(resolved)
+                    }
+                    Resolution::Waiting(keys, mut premises) => {
+                        premises.observe_owner(hash, observed.before.as_ref())?;
+                        let key = keys
+                            .into_iter()
+                            .next()
+                            .ok_or(Error::Fault("missing cell condition"))?;
+                        Err((
+                            Reject::Resolve(OutPointError::Unknown(key.to_out_point())),
+                            premises,
+                        ))
+                    }
+                    Resolution::Rejected(reject, mut premises) => {
+                        premises.observe_owner(hash, observed.before.as_ref())?;
+                        Err((reject, premises))
+                    }
+                };
+                (observed.view, observed.snapshot, observed.before, resolved)
+            }
+        };
     Ok(LocalPrepared {
         ctx: LocalCommitContext {
             candidate,
-            before: obs.before,
-            view: obs.view,
+            before,
+            view,
         },
-        snapshot: obs.snapshot,
+        snapshot,
         resolved,
     })
 }
 
 /// Normalize a script-verification outcome into an admission/rejection decision
 /// bound to the candidate's observed premises. Shared by both synchronous fast
-/// execution and asynchronous VM fallback.
+/// execution and asynchronous VM fallback, reclaiming `resolved.premises`
+/// without cloning when the rejected candidate is uniquely owned.
 fn normalize_local_verification(
     ctx: &LocalCommitContext,
-    resolved: &Resolved,
+    resolved: Arc<Resolved>,
     result: Result<Verified, Error>,
 ) -> Result<LocalDecision, Error> {
     match result {
         Ok(verified) => Ok(LocalDecision::Admit(verified)),
         Err(Error::Rejected(reject)) => {
-            let mut premises = resolved.premises.clone();
+            let mut premises = match Arc::try_unwrap(resolved) {
+                Ok(owned) => owned.premises,
+                Err(shared) => shared.premises.clone(),
+            };
             premises.observe_owner(ctx.candidate.transaction.hash_ref(), ctx.before.as_ref())?;
             Ok(LocalDecision::Reject(reject, premises))
         }
@@ -207,7 +217,7 @@ fn prepare_and_verify_local_with(
             local_commands,
         ) {
             Some(result) => {
-                LocalVerifyStage::Decided(normalize_local_verification(&ctx, &resolved, result))
+                LocalVerifyStage::Decided(normalize_local_verification(&ctx, resolved, result))
             }
             None => LocalVerifyStage::NeedsAsyncVerify { snapshot, resolved },
         },
@@ -244,24 +254,27 @@ impl Pool {
 
     fn commit_local_decision_inline(
         &self,
-        ctx: &LocalCommitContext,
-        decision: &LocalDecision,
+        ctx: LocalCommitContext,
+        decision: LocalDecision,
     ) -> Result<membership::AdmissionReceipt, Error> {
         match decision {
             LocalDecision::Admit(verified) => {
-                self.ensure_open()?;
-                membership::PreparedAdmissionInput::new(&ctx.candidate, verified, &self.config)?
-                    .commit_with_publish(&self.store, ctx.before.clone(), PublishMode::Inline)
+                membership::PreparedAdmissionInput::new(&ctx.candidate, &verified, &self.config)?
+                    .commit_with_publish(&self.store, ctx.before, PublishMode::Inline)
             }
             LocalDecision::Reject(reject, premises) => {
-                let notice = self.commit_local_rejection(
+                let notice = ingress::commit_rejection(
+                    &self.store,
                     ctx.view,
-                    ctx.candidate.transaction.hash_ref(),
-                    reject,
-                    premises,
+                    &premises,
+                    ingress::RejectTarget::Incoming {
+                        hash: ctx.candidate.transaction.hash_ref(),
+                        source: Source::Local,
+                    },
+                    reject.clone(),
                 )?;
                 Ok(membership::AdmissionReceipt {
-                    verdict: Err(reject.clone()),
+                    verdict: Err(reject),
                     notice,
                 })
             }
@@ -291,7 +304,7 @@ impl Pool {
         .await;
         drop(cpu);
         self.ensure_open()?;
-        normalize_local_verification(ctx, &resolved, verified).map_err(capacity_rejection)
+        normalize_local_verification(ctx, resolved, verified).map_err(capacity_rejection)
     }
 
     async fn settle_local_rejection<T>(
@@ -312,15 +325,6 @@ impl Pool {
             }
         }
         Err(Error::Rejected(reject))
-    }
-
-    async fn finish_receipt(
-        &self,
-        receipt: membership::AdmissionReceipt,
-        completed: EntryCompleted,
-    ) -> Result<EntryCompleted, Error> {
-        self.await_publication(receipt.notice).await?;
-        receipt.verdict.map(|()| completed).map_err(Error::Rejected)
     }
 
     async fn settle_local_decision(
@@ -374,7 +378,8 @@ impl Pool {
                         drop(prepared);
                         drop((verified, candidate, before));
                         drop(memory);
-                        self.finish_receipt(receipt, completed).await
+                        self.await_publication(receipt.notice).await?;
+                        receipt.verdict.map(|()| completed).map_err(Error::Rejected)
                     }
                 }
             }
@@ -385,14 +390,12 @@ impl Pool {
         &self,
         transaction: &Arc<TransactionView>,
         arrival: u64,
-    ) -> Option<LocalFastOutcome> {
+    ) -> Result<LocalFastOutcome, Error> {
         let (cpu, memory) = match self.try_fast_direct_capacity() {
             Ok(capacity) => capacity,
-            Err(FastCapacityError::Contended) => return Some(LocalFastOutcome::RetryCapacity),
-            Err(FastCapacityError::Suspended) => return Some(LocalFastOutcome::FallbackAsync),
-            Err(FastCapacityError::Other(error)) => {
-                return Some(LocalFastOutcome::Done(Err(error)));
-            }
+            Err(FastCapacityError::Contended) => return Ok(LocalFastOutcome::RetryCapacity),
+            Err(FastCapacityError::Suspended) => return Ok(LocalFastOutcome::FallbackAsync),
+            Err(FastCapacityError::Other(error)) => return Ok(LocalFastOutcome::Done(Err(error))),
         };
         // Propagate preparation outcomes (e.g. Duplicated or Full) before
         // re-checking `self.ensure_open()` at the verify/commit boundary.
@@ -405,40 +408,30 @@ impl Pool {
             arrival,
         );
         drop(cpu);
-        let (ctx, stage) = match prepared {
-            Ok(ready) => ready,
-            Err(Error::Stale) => return None,
-            Err(error) => return Some(fast_error(error)),
-        };
+        let (ctx, stage) = prepared?;
         if let Err(error) = self.ensure_open() {
-            return Some(LocalFastOutcome::Done(Err(error)));
+            return Ok(LocalFastOutcome::Done(Err(error)));
         }
         let decision = match stage {
             LocalVerifyStage::NeedsAsyncVerify { .. } => {
                 // Drop heavy `Resolved`/`Snapshot` and `ActivePermit` on scope
                 // exit so unbudgeted off-lock state never queues behind `direct`.
-                return Some(LocalFastOutcome::FallbackAsync);
+                return Ok(LocalFastOutcome::FallbackAsync);
             }
-            LocalVerifyStage::Decided(result) => match result {
-                Ok(decision) => decision,
-                Err(Error::Stale) => return None,
-                Err(error) => return Some(fast_error(error)),
-            },
+            LocalVerifyStage::Decided(result) => result?,
         };
-        let commit = self.commit_local_decision_inline(&ctx, &decision);
-        drop((decision, ctx));
+        let commit = self.commit_local_decision_inline(ctx, decision);
         drop(memory);
         match commit {
-            Ok(membership::AdmissionReceipt { verdict, notice }) => Some(match notice {
+            Ok(membership::AdmissionReceipt { verdict, notice }) => Ok(match notice {
                 Some(batch) if !batch.is_published() => LocalFastOutcome::WaitPublish {
                     result: verdict,
                     batch,
                 },
                 _ => LocalFastOutcome::Done(Ok(verdict)),
             }),
-            Err(Error::Full(FullReason::NoticeOutbox)) => Some(LocalFastOutcome::FallbackAsync),
-            Err(Error::Stale) => None,
-            Err(error) => Some(fast_error(error)),
+            Err(Error::Full(FullReason::NoticeOutbox)) => Ok(LocalFastOutcome::FallbackAsync),
+            Err(error) => Err(error),
         }
     }
 
@@ -468,8 +461,10 @@ impl Pool {
             },
         };
         for _ in 0..=LOCAL_FAST_STALE_RETRIES {
-            if let Some(outcome) = self.try_execute_local_fast_once(tx.as_transaction(), arrival) {
-                return outcome;
+            match self.try_execute_local_fast_once(tx.as_transaction(), arrival) {
+                Ok(outcome) => return outcome,
+                Err(Error::Stale) => continue,
+                Err(error) => return fast_error(error),
             }
         }
         LocalFastOutcome::FallbackAsync
@@ -596,38 +591,29 @@ impl Pool {
         transaction: Arc<TransactionView>,
         source: Source,
     ) -> Result<(), Error> {
-        loop {
-            self.ensure_open()?;
-            match self
-                .commit_attempt(|| {
+        let batch = match self
+            .commit_attempt(|| {
+                self.ensure_open()?;
+                ingress::commit_ingress(&self.store, Arc::clone(&transaction), source)
+            })
+            .await
+        {
+            Ok(batch) => batch,
+            Err(Error::Full(reason)) => {
+                self.commit_attempt(|| {
                     self.ensure_open()?;
-                    ingress::commit_ingress(&self.store, Arc::clone(&transaction), source)
+                    ingress::commit_capacity_refusal(
+                        &self.store,
+                        transaction.hash_ref(),
+                        source,
+                        reason,
+                    )
                 })
-                .await
-            {
-                Ok(batch) => return self.await_publication(batch).await,
-                Err(Error::Stale) => tokio::task::yield_now().await,
-                Err(Error::Full(reason)) => {
-                    match self
-                        .commit_attempt(|| {
-                            self.ensure_open()?;
-                            ingress::commit_capacity_refusal(
-                                &self.store,
-                                transaction.hash_ref(),
-                                source,
-                                reason,
-                            )
-                        })
-                        .await
-                    {
-                        Ok(batch) => return self.await_publication(batch).await,
-                        Err(Error::Stale) => continue,
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(error) => return Err(error),
+                .await?
             }
-        }
+            Err(error) => return Err(error),
+        };
+        self.await_publication(batch).await
     }
 
     pub(crate) async fn submit_remote(
@@ -767,28 +753,22 @@ impl Pool {
             .candidate
             .try_with_phase(Phase::Verify(Arc::clone(&resolved)))
             .map_err(capacity_rejection)?;
-        let batch = self
-            .commit_attempt(|| {
-                self.ensure_open()?;
-                let (_, batch) = self.store.commit_with(|tx| {
-                    tx.state()
-                        .validate_premises(resolved.view, &resolved.premises)?;
-                    if tx.state().owner(&hash).is_some() {
-                        return Err(Error::Stale);
-                    }
-                    tx.commit(
-                        super::super::state::OwnerEdit::insert(Arc::clone(&after)),
-                        Vec::new(),
-                        super::super::store::CommitNotice::None,
-                    )
-                })?;
-                Ok(batch)
-            })
-            .await
-            .map_err(capacity_rejection)?;
+        self.ensure_open()?;
+        let committed = self.store.commit_with(|tx| {
+            tx.state()
+                .validate_premises(resolved.view, &resolved.premises)?;
+            if tx.state().owner(&hash).is_some() {
+                return Err(Error::Stale);
+            }
+            tx.commit(
+                super::super::state::OwnerEdit::insert(Arc::clone(&after)),
+                Vec::new(),
+                super::super::store::CommitNotice::None,
+            )
+        });
         drop((after, resolved, ctx));
         drop(memory);
-        self.await_publication(batch).await
+        committed.map(|_| ()).map_err(capacity_rejection)
     }
 
     pub(crate) async fn remove_local(

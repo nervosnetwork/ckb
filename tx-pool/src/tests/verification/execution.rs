@@ -108,7 +108,7 @@ async fn completed_pause_wins_late_monitor_failure_while_running_monitor_failure
         .abort_handle();
         let child = VmTask {
             pause: Pause::new(),
-            handle: done_rx,
+            handle: PermittedTask::from_receiver(done_rx),
         };
         let mut desired = ChunkCommand::Resume;
         let (res, receipt) = child
@@ -141,7 +141,7 @@ async fn completed_pause_wins_late_monitor_failure_while_running_monitor_failure
         });
         let child = VmTask {
             pause: pause.clone(),
-            handle: done_rx,
+            handle: PermittedTask::from_receiver(done_rx),
         };
         let mut desired = ChunkCommand::Resume;
         let mut joined = Box::pin(child.join(&mut rx, &mut desired, async {
@@ -553,7 +553,7 @@ async fn joined_receipt_excludes_post_completion_and_runtime_queue_delays() {
     .abort_handle();
     let child = VmTask {
         pause: Pause::new(),
-        handle: done_rx,
+        handle: PermittedTask::from_receiver(done_rx),
     };
     tokio::time::timeout(TEST_TIMEOUT, async {
         while !completed.is_finished() {

@@ -21,7 +21,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::{RwLock, watch};
 
 mod resolution;
-pub(super) use resolution::{prefetch_points, resolve, resolve_prefetched};
+pub(super) use resolution::{PrefetchedResolution, resolve};
 
 pub(super) struct Job {
     pub(super) store: Arc<Store>,
@@ -74,19 +74,53 @@ pub(super) enum Resolution {
     Rejected(Reject, Premises),
 }
 
-/// Only canonical contextual/VM verification constructs a successful result.
+/// Only canonical contextual/VM verification (or internal test fixtures)
+/// constructs a successful result.
 #[derive(Clone)]
 pub(super) struct Verified {
-    pub(super) resolved: Arc<Resolved>,
-    pub(super) scripts: VerifiedScripts,
-    pub(super) timestamp: u64,
-    pub(super) spent_cpu: Duration,
+    resolved: Arc<Resolved>,
+    scripts: VerifiedScripts,
+    timestamp: u64,
+    spent_cpu: Duration,
     // Trusted internal fixtures supply optional status override and serialized
     // size before policy planning; live verification derives both from the chain.
     #[cfg(any(test, feature = "internal"))]
-    pub(super) fixture: Option<(Option<Status>, usize)>,
+    fixture: Option<(Option<Status>, usize)>,
 }
 impl Verified {
+    fn from_vm(
+        resolved: Arc<Resolved>,
+        proof: ckb_verification::cache::ScriptVerificationProof,
+        timestamp: u64,
+        spent_cpu: Duration,
+    ) -> Self {
+        Self {
+            resolved,
+            scripts: VerifiedScripts::Vm(proof),
+            timestamp,
+            spent_cpu,
+            #[cfg(any(test, feature = "internal"))]
+            fixture: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "internal"))]
+    pub(super) fn from_fixture(
+        resolved: Arc<Resolved>,
+        cycles: u64,
+        timestamp: u64,
+        forced_status: Option<Status>,
+        size: usize,
+    ) -> Self {
+        Self {
+            resolved,
+            scripts: VerifiedScripts::Fixture(cycles),
+            timestamp,
+            spent_cpu: Duration::ZERO,
+            fixture: Some((forced_status, size)),
+        }
+    }
+
     pub(super) fn resolved(&self) -> &Arc<Resolved> {
         &self.resolved
     }
@@ -165,14 +199,19 @@ pub(super) fn try_verify_local_sync(
         max_cycles,
     )?;
     Some(match result {
-        Ok((outcome, timestamp)) => Ok(Verified {
-            resolved,
-            scripts: VerifiedScripts::Vm(outcome.proof()),
-            timestamp,
-            spent_cpu: Duration::ZERO,
-            #[cfg(any(test, feature = "internal"))]
-            fixture: None,
-        }),
+        Ok((outcome, timestamp)) => {
+            if let Some(proof) = outcome.executed_proof()
+                && let Ok(guard) = cache.try_read()
+            {
+                guard.insert_concurrent(proof);
+            }
+            Ok(Verified::from_vm(
+                resolved,
+                outcome.proof(),
+                timestamp,
+                Duration::ZERO,
+            ))
+        }
         Err(reject) => Err(reject.into()),
     })
 }
@@ -238,14 +277,12 @@ pub(super) async fn verify(
             Err(_) => cache.read().await.insert_concurrent(proof),
         }
     }
-    Ok(Verified {
+    Ok(Verified::from_vm(
         resolved,
-        scripts: VerifiedScripts::Vm(outcome.proof()),
+        outcome.proof(),
         timestamp,
         spent_cpu,
-        #[cfg(any(test, feature = "internal"))]
-        fixture: None,
-    })
+    ))
 }
 
 #[cfg(test)]

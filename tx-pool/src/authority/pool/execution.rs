@@ -5,7 +5,7 @@ use super::{
         ingress,
         jobs::{self, Job, Resolution, Verified},
         membership,
-        model::{Error, FullReason, Phase, Premises, Resolved, Source},
+        model::{Error, Phase, Premises, Resolved, Source},
         queue::{WorkSelection, WorkStage},
         state::OwnerEdit,
     },
@@ -89,13 +89,6 @@ impl Pool {
         }
     }
 
-    async fn reject_capacity(&self, job: &Job, reason: FullReason) -> Result<(), Error> {
-        let _ = self
-            .reject_job(job, Reject::Full(reason.to_string()), &Premises::default())
-            .await?;
-        Ok(())
-    }
-
     /// Settle a non-rejection job error (`Stale`, stop-induced `Closed`, or
     /// `Full`) back to the queue or capacity rejection; fatal errors propagate.
     async fn settle_job_error(
@@ -111,7 +104,10 @@ impl Pool {
                 if self.store.is_stopped() {
                     self.requeue(job).await
                 } else {
-                    self.reject_capacity(job, reason).await
+                    let _ = self
+                        .reject_job(job, Reject::Full(reason.to_string()), &Premises::default())
+                        .await?;
+                    Ok(())
                 }
             }
             error => Err(error),
@@ -176,51 +172,50 @@ impl Pool {
         }
     }
 
-    /// Dispatch synchronous job work onto `ComputePool` while the worker still
-    /// owns `job` and `cpu`.
-    ///
-    /// Both ordinary resolution and fused resolve-and-verify share this path so
-    /// compute dispatch failures (such as cold-start OS thread creation
-    /// failure) settle the single job cleanly (capacity rejection or stop
-    /// requeue) and release `cpu` before returning `Ok(None)`, preventing an
-    /// unhandled `Job` drop from faulting the entire tx-pool.
-    async fn dispatch_job_compute<T: Send + 'static>(
+    /// Unified resolution entry for both queued `Resolve` workers and fused
+    /// `Resolve -> Verify -> Accept` execution. Always checks `job.view` so
+    /// stale dequeued work aborts before cell resolution or fee calculation,
+    /// releases `cpu` cleanly on failure or non-fused settlement, and hands
+    /// `cpu` straight into verification when `fuse_commands` is `Some`.
+    pub(super) async fn resolve_job(
         &self,
         job: &Job,
         cpu: ComputePermit,
-        operation: impl FnOnce() -> Result<T, Error> + Send + 'static,
-    ) -> Result<Option<(T, ComputePermit)>, Error> {
-        let outcome = self
-            .compute
-            .run_permitted(operation)
-            .await
-            .map_err(Error::from)
-            .and_then(|outcome| outcome);
-        match outcome {
-            Ok(value) => Ok(Some((value, cpu))),
-            Err(error) => {
-                drop(cpu);
-                self.settle_job_error(job, error, FullPolicy::RejectCapacity)
-                    .await?;
-                Ok(None)
-            }
-        }
-    }
-
-    pub(super) async fn resolve_job(&self, job: &Job, cpu: ComputePermit) -> Result<(), Error> {
+        fuse_commands: Option<&mut watch::Receiver<ChunkCommand>>,
+    ) -> Result<(), Error> {
         let store = Arc::clone(&self.store);
         let entry = Arc::clone(&job.entry);
         let config = Arc::clone(&self.config);
-        let Some(((_, resolution), cpu)) = self
-            .dispatch_job_compute(job, cpu, move || {
-                jobs::resolve(&store, &entry, &config, None)
-            })
-            .await?
-        else {
-            return Ok(());
+        let view = job.view;
+        let outcome = self
+            .compute
+            .run_permitted(move || jobs::resolve(&store, &entry, &config, Some(view)))
+            .await
+            .map_err(Error::from)
+            .and_then(|outcome| outcome);
+        let (snapshot, resolution) = match outcome {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                drop(cpu);
+                return self
+                    .settle_job_error(job, error, FullPolicy::RejectCapacity)
+                    .await;
+            }
         };
-        drop(cpu);
-        self.settle_resolution(job, resolution).await
+        match (resolution, fuse_commands) {
+            (Resolution::Ready(resolved), Some(commands)) => {
+                if self.store.is_stopped() {
+                    drop(cpu);
+                    return self.requeue(job).await;
+                }
+                self.verify_and_settle_job(job, resolved, Some(snapshot), cpu, commands)
+                    .await
+            }
+            (resolution, _) => {
+                drop(cpu);
+                self.settle_resolution(job, resolution).await
+            }
+        }
     }
 
     pub(super) async fn accept_job(
@@ -293,39 +288,6 @@ impl Pool {
         self.settle_verification(job, &resolved, verified).await
     }
 
-    /// Fused `Resolve -> Verify -> Accept` fast path for `Verify` workers
-    /// whenever `queues.verify` is empty, skipping the intermediate `Phase::Verify`
-    /// write lock and queue round-trip.
-    async fn resolve_and_verify_fused(
-        &self,
-        job: &Job,
-        cpu: ComputePermit,
-        commands: &mut watch::Receiver<ChunkCommand>,
-    ) -> Result<(), Error> {
-        let store = Arc::clone(&self.store);
-        let entry = Arc::clone(&job.entry);
-        let config = Arc::clone(&self.config);
-        let view = job.view;
-        let Some(((snapshot, resolution), cpu)) = self
-            .dispatch_job_compute(job, cpu, move || {
-                jobs::resolve(&store, &entry, &config, Some(view))
-            })
-            .await?
-        else {
-            return Ok(());
-        };
-        let Resolution::Ready(resolved) = resolution else {
-            drop(cpu);
-            return self.settle_resolution(job, resolution).await;
-        };
-        if self.store.is_stopped() {
-            drop(cpu);
-            return self.requeue(job).await;
-        }
-        self.verify_and_settle_job(job, resolved, Some(snapshot), cpu, commands)
-            .await
-    }
-
     fn pop_worker_job(&self, primary_stage: WorkStage, index: usize) -> Result<Option<Job>, Error> {
         let selection = if primary_stage == WorkStage::Verify
             && index == 0
@@ -389,11 +351,10 @@ impl Pool {
                 let resolved = Arc::clone(resolved);
                 self.verify_and_settle_job(&job, resolved, None, cpu, &mut commands)
                     .await?;
-            } else if primary_stage == WorkStage::Verify && !self.store.has_verify_work() {
-                self.resolve_and_verify_fused(&job, cpu, &mut commands)
-                    .await?;
             } else {
-                self.resolve_job(&job, cpu).await?;
+                let fuse = (primary_stage == WorkStage::Verify && !self.store.has_verify_work())
+                    .then_some(&mut commands);
+                self.resolve_job(&job, cpu, fuse).await?;
             }
             job.mark_handled();
         }

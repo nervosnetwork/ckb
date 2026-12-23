@@ -82,11 +82,8 @@ impl RequestPermit {
     }
 
     pub(crate) fn wait_ready_blocking(&self, handle: &Handle) -> Result<(), AnyError> {
-        if self.lane.allows_prestart() || self.gate.is_open() {
-            if self.gate.is_closed() {
-                return Err(closed_gate_error());
-            }
-            return Ok(());
+        if let Some(ready) = self.gate.poll_ready(self.lane) {
+            return ready;
         }
         crate::util::block_on_offload(handle, self.gate.wait_ready(self.lane))
     }
@@ -222,18 +219,24 @@ impl RequestGate {
         Ok(guard)
     }
 
+    fn poll_ready(&self, lane: AdmissionLane) -> Option<Result<(), AnyError>> {
+        match self.state.load(Ordering::SeqCst) {
+            STATE_OPEN => Some(Ok(())),
+            STATE_CLOSED => Some(Err(closed_gate_error())),
+            _ if lane.allows_prestart() => Some(Ok(())),
+            _ => None,
+        }
+    }
+
     /// Wait until the service has finished startup replay (or immediately
     /// proceed when `lane.allows_prestart()` holds for nested replay callbacks).
     pub(crate) async fn wait_ready(&self, lane: AdmissionLane) -> Result<(), AnyError> {
-        let allow_prestart = lane.allows_prestart();
         loop {
             let notified = self.state_changed.notified();
-            match self.state.load(Ordering::SeqCst) {
-                STATE_OPEN => return Ok(()),
-                STATE_CLOSED => return Err(closed_gate_error()),
-                _ if allow_prestart => return Ok(()),
-                _ => notified.await,
+            if let Some(ready) = self.poll_ready(lane) {
+                return ready;
             }
+            notified.await;
         }
     }
 

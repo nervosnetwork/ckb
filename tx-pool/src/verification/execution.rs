@@ -1,7 +1,7 @@
 //! Owns interruptible VM work and charges execution-thread CPU time.
 
 use super::cpu_clock::CpuTime;
-use crate::compute::{ComputePool, PermitLease};
+use crate::compute::{ComputeError, ComputePool, PermitLease, PermittedTask};
 use ckb_script::{
     ChunkCommand, RunMode, Scheduler, SchedulerRunner, VM_INTERRUPTED_MESSAGE,
     types::{DebugPrinter, Machine, TerminatedResult},
@@ -10,7 +10,7 @@ use ckb_types::core::Cycle;
 use ckb_verification::{CellDataProvider, ExtensionProvider, HeaderProvider};
 use ckb_vm::{Error, machine::Pause};
 use futures_util::FutureExt;
-use std::{future::Future, io, panic::AssertUnwindSafe, time::Duration};
+use std::{future::Future, io, time::Duration};
 use tokio::sync::{oneshot, watch};
 
 #[cfg(test)]
@@ -146,9 +146,9 @@ impl VmRunner<'_> {
         let pause = Pause::new();
         let child_pause = pause.clone();
         let (started, start) = oneshot::channel();
-        let (done_tx, done_rx) = oneshot::channel();
-        let task = Box::new(move || {
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let handle = self
+            .compute
+            .spawn_permitted(move || {
                 if child_pause.has_interrupted() {
                     return Ok((execute, Err(Error::Pause), Ok(Duration::ZERO)));
                 }
@@ -162,17 +162,9 @@ impl VmRunner<'_> {
                     let result = execute(child_pause);
                     Ok((execute, result, Ok(Duration::ZERO)))
                 }
-            }));
-            let _ = done_tx.send(outcome);
-        });
-        if let Err((_, task)) = self.compute.push_permitted(task) {
-            drop(task);
-            return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
-        }
-        let child = VmTask {
-            pause,
-            handle: done_rx,
-        };
+            })
+            .map_err(|_| Error::External(VM_INTERRUPTED_MESSAGE.into()))?;
+        let child = VmTask { pause, handle };
         // Off-CPU waiting may postpone checks, but cannot itself request Pause.
         // This future survives command changes and completes at most once.
         let monitor = async move {
@@ -221,20 +213,14 @@ async fn wait_for_cpu_budget(
     }
 }
 
-fn unwrap_slice_outcome<T>(
-    completed: Result<std::thread::Result<T>, oneshot::error::RecvError>,
-) -> Result<T, Error> {
-    match completed {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(payload)) => std::panic::resume_unwind(payload),
-        Err(_) => Err(Error::External(VM_INTERRUPTED_MESSAGE.into())),
-    }
+fn map_slice_outcome<T>(completed: Result<T, ComputeError>) -> Result<T, Error> {
+    completed.map_err(|_| Error::External(VM_INTERRUPTED_MESSAGE.into()))
 }
 
 /// Dropping the caller interrupts and cancels the slice it owns.
 struct VmTask<T> {
     pause: Pause,
-    handle: oneshot::Receiver<std::thread::Result<T>>,
+    handle: PermittedTask<T>,
 }
 
 impl<T> VmTask<T> {
@@ -251,13 +237,13 @@ impl<T> VmTask<T> {
         loop {
             tokio::select! {
                 biased;
-                completed = &mut self.handle => return unwrap_slice_outcome(completed),
+                completed = &mut self.handle => return map_slice_outcome(completed),
                 observed = &mut monitor => {
                     if let Err(error) = observed {
                         // Completion can occur after the first join poll. A
                         // failed read of the old thread must not stop a resume.
                         if let Some(completed) = (&mut self.handle).now_or_never() {
-                            return unwrap_slice_outcome(completed);
+                            return map_slice_outcome(completed);
                         }
                         ckb_logger::warn!("VM CPU monitoring failed: {error}");
                         *desired = ChunkCommand::Stop;

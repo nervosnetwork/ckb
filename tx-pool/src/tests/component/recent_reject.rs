@@ -6,7 +6,6 @@ impl RecentReject {
         block_offload(|| {
             self.db
                 .write()
-                .expect("recent-reject test lock")
                 .drop_cf(&shard)
                 .expect("drop recent-reject test shard");
         });

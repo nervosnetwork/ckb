@@ -165,13 +165,6 @@ impl<'a> RejectTarget<'a> {
         }
     }
 
-    fn hash_bytes(self) -> [u8; 32] {
-        match self {
-            Self::Incoming { hash, .. } => hash_key(hash),
-            Self::Current(owner) => owner.hash_bytes(),
-        }
-    }
-
     fn source(self) -> Source {
         match self {
             Self::Incoming { source, .. } => source,
@@ -423,13 +416,15 @@ pub(super) fn commit_rejection(
     target: RejectTarget<'_>,
     reject: Reject,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    let hash_bytes = target.hash_bytes();
-    let cooldown_witness = (matches!(reject, Reject::ExcessiveVerifyTime)
+    let cooldown = (matches!(reject, Reject::ExcessiveVerifyTime)
         && matches!(target.source(), Source::Remote { .. }))
     .then(|| {
-        target
-            .owner()
-            .map(|entry| hash_key(&entry.transaction.witness_hash()))
+        target.owner().map(|entry| {
+            (
+                entry.hash_bytes(),
+                hash_key(&entry.transaction.witness_hash()),
+            )
+        })
     })
     .flatten();
     let (_, batch) = store.commit_with(|tx| {
@@ -444,8 +439,8 @@ pub(super) fn commit_rejection(
         // validation and rejection commit all succeed in the same write lock,
         // so stale verification results from a previous view can never pollute
         // the new view's cooldown table.
-        if let Some(witness_hash) = cooldown_witness {
-            tx.record_budget_cooldown(hash_bytes, witness_hash);
+        if let Some((tx_hash, witness_hash)) = cooldown {
+            tx.record_budget_cooldown(tx_hash, witness_hash);
         }
         Ok(())
     })?;

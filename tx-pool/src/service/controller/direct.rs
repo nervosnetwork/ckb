@@ -17,7 +17,6 @@ use futures_util::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Direct execution context owned by [`super::TxPoolController`] and cloned
@@ -147,7 +146,6 @@ impl DirectContext {
 pub(super) struct TemplateRequest {
     direct: DirectContext,
     deadline: tokio::time::Instant,
-    lane: AdmissionLane,
 }
 
 impl TemplateRequest {
@@ -157,40 +155,45 @@ impl TemplateRequest {
         deadline: tokio::time::Instant,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
         let permit = direct.gate.try_admit(AdmissionLane::for_ordinary())?;
+        let lane = permit.lane();
+        if Self::expired(deadline) {
+            drop(permit);
+            return Self::timeout_outcome(direct, lane);
+        }
         let request = Self {
             direct: direct.clone(),
             deadline,
-            lane: permit.lane(),
         };
-        if request.expired() {
-            drop(permit);
-            return request.timeout_outcome();
-        }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let worker = Self {
-            direct: request.direct.clone(),
-            deadline,
-            lane: request.lane,
-        };
-        handle.spawn(async move {
-            let settled = worker.fetch(&permit).await;
-            // Release admission/drain accounting before signalling the caller
+        let task = handle.spawn(async move {
+            let settled = request.fetch(&permit).await;
+            // Release admission/drain accounting before completing the task
             // so callers observing a normal completion see `inflight` reclaimed.
             drop(permit);
-            let _ = reply_tx.send(settled);
+            settled
         });
-        block_on_offload(handle, request.await_reply(reply_rx))
+        block_on_offload(handle, Self::await_reply(direct, lane, deadline, task))
     }
 
-    fn expired(&self) -> bool {
-        tokio::time::Instant::now() >= self.deadline
+    fn expired(deadline: tokio::time::Instant) -> bool {
+        tokio::time::Instant::now() >= deadline
     }
 
-    fn timeout_outcome(&self) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
-        if !self.lane.allows_prestart() && !self.direct.gate.is_open() {
-            Err(OtherError::new("block template response unavailable: timed out".to_owned()).into())
+    fn prestart_timeout() -> AnyError {
+        OtherError::new("block template response unavailable: timed out".to_owned()).into()
+    }
+
+    fn refresh_timeout() -> Result<BlockTemplate, AnyError> {
+        Err(Error::Full("template refresh timeout".into()).into())
+    }
+
+    fn timeout_outcome(
+        direct: &DirectContext,
+        lane: AdmissionLane,
+    ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
+        if !lane.allows_prestart() && !direct.gate.is_open() {
+            Err(Self::prestart_timeout())
         } else {
-            Ok(Err(Error::Full("template refresh timeout".into()).into()))
+            Ok(Self::refresh_timeout())
         }
     }
 
@@ -201,41 +204,25 @@ impl TemplateRequest {
         match tokio::time::timeout_at(self.deadline, permit.wait_ready()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Err(OtherError::new(
-                    "block template response unavailable: timed out".to_owned(),
-                )
-                .into());
-            }
+            Err(_) => return Err(Self::prestart_timeout()),
         }
         let pool = self.direct.upgrade()?;
-        match self
+        Ok(self
             .direct
             .run_async(&pool, pool.block_template(self.deadline))
-            .await
-        {
-            Ok(_) if self.expired() => {
-                Ok(Err(Error::Full("template refresh timeout".into()).into()))
-            }
-            Ok(template) => Ok(Ok(template)),
-            Err(error) => Ok(Err(error)),
-        }
+            .await)
     }
 
     async fn await_reply(
-        &self,
-        reply_rx: oneshot::Receiver<Result<Result<BlockTemplate, AnyError>, AnyError>>,
+        direct: &DirectContext,
+        lane: AdmissionLane,
+        deadline: tokio::time::Instant,
+        task: tokio::task::JoinHandle<Result<Result<BlockTemplate, AnyError>, AnyError>>,
     ) -> Result<Result<BlockTemplate, AnyError>, AnyError> {
-        match tokio::time::timeout_at(self.deadline, reply_rx).await {
-            Ok(Ok(response)) => {
-                if response.as_ref().is_ok_and(Result::is_ok) && self.expired() {
-                    Ok(Err(Error::Full("template refresh timeout".into()).into()))
-                } else {
-                    response
-                }
-            }
-            Ok(Err(_)) => Err(recv_closed_error().into()),
-            Err(_) => self.timeout_outcome(),
+        match tokio::time::timeout_at(deadline, await_spawned(task)).await {
+            Ok(Ok(Ok(_))) if Self::expired(deadline) => Ok(Self::refresh_timeout()),
+            Ok(response) => response,
+            Err(_) => Self::timeout_outcome(direct, lane),
         }
     }
 }

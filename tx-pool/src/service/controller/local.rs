@@ -65,8 +65,8 @@ impl LocalSubmission {
                 })
                 .await;
             // Drop `Arc<Pool>` strictly before releasing `RequestPermit`
-            // inside `reply.complete` so `gate.wait_drained()` remains a
-            // strong-reference barrier past shutdown.
+            // inside `reply.complete` so the async fallback task never keeps
+            // `Pool` alive past `gate.wait_drained()`.
             drop(pool);
             reply.complete(result);
         });
@@ -165,9 +165,9 @@ pub(super) async fn submit_local_fast(
     }
     .into_fast_task();
     let pushed = pool.push_local_fast(job);
-    // Drop `Arc<Pool>` strictly before awaiting `reply_rx` so an unpolled or
-    // timed-out caller future never pins `Pool` and its `ComputePool` threads
-    // past generation shutdown.
+    // Drop the caller's transient `Arc<Pool>` immediately after enqueueing
+    // (before awaiting `reply_rx`) so unpolled or timed-out caller futures
+    // never pin `Pool` and its `ComputePool` threads past shutdown.
     drop(pool);
     match pushed {
         Ok(()) => reply_rx

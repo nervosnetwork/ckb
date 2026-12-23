@@ -408,9 +408,10 @@ impl Drop for LiveResolvedGuard {
     }
 }
 
-/// Resolution retains compact cell content, precomputed resident charge, and
-/// weak producer observations. The snapshot is held only by bounded active
-/// work, never by queued entries.
+/// Resolution retains compact cell content, weak producer observations, and a
+/// resident charge computed once in [`Resolved::try_new`] (read in O(1) via
+/// [`Resolved::charge`]). The snapshot is held only by bounded active work,
+/// never by queued entries.
 #[derive(Clone, Debug)]
 pub(super) struct Resolved {
     pub(super) transaction: Arc<ResolvedTransaction>,

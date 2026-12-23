@@ -214,7 +214,7 @@ impl Queues {
         let Some(deadline) = Instant::now().checked_add(delay) else {
             return;
         };
-        self.paced_peers.record_max(peer, deadline);
+        self.paced_peers.record(peer, deadline);
     }
 
     fn add_len(&self, stage: WorkStage, count: usize) {

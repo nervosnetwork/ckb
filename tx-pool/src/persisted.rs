@@ -4,11 +4,12 @@ use ckb_error::{AnyError, OtherError};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     bytes::Bytes,
-    core::{DepType, TransactionView},
+    core::TransactionView,
     packed::{Byte32, OutPoint, TransactionVec, TransactionVecReader},
     prelude::*,
 };
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     fs::OpenOptions,
     io::{BufWriter, Read as _, Write as _},
@@ -103,28 +104,22 @@ impl PersistenceSnapshot {
         self.recovery.retain(|tx| seen.insert(tx.hash()));
 
         if self.recovery.len() > 1 {
-            let dep_group_type = DepType::DepGroup.into();
-            let has_dep_group = self.recovery.iter().any(|tx| {
-                tx.cell_deps_iter()
-                    .any(|dep| dep.dep_type() == dep_group_type)
-            });
-            let accepted_producers: HashMap<Byte32, usize> = if has_dep_group {
-                self.accepted
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tx)| !tx.outputs().is_empty())
-                    .map(|(idx, tx)| (tx.hash(), idx))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
             let accepted = &self.accepted;
+            let accepted_producers: OnceCell<HashMap<Byte32, usize>> = OnceCell::new();
             crate::dependency_sort::sort_by_dependencies_with_cell_data(
                 &mut self.recovery,
                 |tx| tx,
                 |point| {
                     let output: u32 = point.index().unpack();
-                    accepted_producers
+                    let producers = accepted_producers.get_or_init(|| {
+                        accepted
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, tx)| !tx.outputs().is_empty())
+                            .map(|(idx, tx)| (tx.hash(), idx))
+                            .collect()
+                    });
+                    producers
                         .get(&point.tx_hash())
                         .and_then(|&idx| accepted.get(idx))
                         .and_then(|tx| tx.outputs_data().get(output as usize))

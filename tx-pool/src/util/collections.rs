@@ -281,29 +281,19 @@ impl<K: Eq + Hash> DeadlineCache<K> {
         self.max_deadline_nanos.fetch_max(encoded, Ordering::AcqRel);
     }
 
-    fn record_deadline(&self, key: K, deadline: Instant, keep_max: bool) {
+    /// Record `deadline` for `key`, monotonically keeping the later deadline if
+    /// `key` is already cached.
+    pub(crate) fn record(&self, key: K, deadline: Instant) {
         let mut entries = self.entries.lock();
         if entries.cap() == 0 {
             return;
         }
-        let next = if keep_max {
-            entries
-                .peek(&key)
-                .copied()
-                .map_or(deadline, |existing| existing.max(deadline))
-        } else {
-            deadline
-        };
+        let next = entries
+            .peek(&key)
+            .copied()
+            .map_or(deadline, |existing| existing.max(deadline));
         entries.put(key, next);
         self.raise_horizon(next);
-    }
-
-    pub(crate) fn record(&self, key: K, deadline: Instant) {
-        self.record_deadline(key, deadline, false);
-    }
-
-    pub(crate) fn record_max(&self, key: K, deadline: Instant) {
-        self.record_deadline(key, deadline, true);
     }
 
     pub(crate) fn is_active(&self, key: &K, now: Instant) -> bool {

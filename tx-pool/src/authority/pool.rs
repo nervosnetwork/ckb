@@ -269,7 +269,7 @@ impl Pool {
         self.store.is_faulted()
     }
 
-    pub(crate) fn ensure_open(&self) -> Result<(), Error> {
+    pub(super) fn ensure_open(&self) -> Result<(), Error> {
         self.store.check_open(false)
     }
 
@@ -347,13 +347,12 @@ impl Pool {
             let cpu = ComputePermit::new(cpu, self.compute.signal());
             match self.channel_ready(channel) {
                 Ok(()) => return Ok(cpu),
-                Err(Error::Full(_)) => drop(cpu),
+                Err(Error::Full(_)) => {
+                    drop(cpu);
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
-            let mut commands = channel.clone();
-            self.race_stop(commands.wait_for(|command| *command != ChunkCommand::Suspend))
-                .await?
-                .map_err(|_| Error::Closed)?;
         }
     }
 

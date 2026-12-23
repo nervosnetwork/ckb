@@ -13,11 +13,11 @@ impl ComputePool {
 }
 
 impl VerificationControl {
-    pub(crate) fn suspend(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
+    pub(crate) fn suspend(&self) -> Result<(), ComputeError> {
         self.set_paused(PauseScope::External, true)
     }
 
-    pub(crate) fn resume(&self) -> Result<(), watch::error::SendError<ChunkCommand>> {
+    pub(crate) fn resume(&self) -> Result<(), ComputeError> {
         self.set_paused(PauseScope::External, false)
     }
 }

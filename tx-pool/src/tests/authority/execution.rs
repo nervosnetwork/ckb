@@ -2453,7 +2453,7 @@ async fn missing_parent_wait_and_request_commit_together_after_notice_pressure()
         Class::Remote,
     );
     let cpu = pool.compute_background().await.unwrap();
-    let mut settle = Box::pin(pool.resolve_job(&job, cpu));
+    let mut settle = Box::pin(pool.resolve_job(&job, cpu, None));
     assert!(poll_now(&mut settle).is_pending());
     assert!(
         Arc::ptr_eq(&working, &pool.store.must_owner(&transaction.hash()))
@@ -4592,4 +4592,80 @@ fn waiting_resolution_prepared_batch_survives_outbox_backpressure_without_rebuil
         "successful commit must consume the prepared batch"
     );
     job.mark_handled();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_and_fused_resolve_abort_stale_view_before_resolution_and_requeue() {
+    use ckb_proposal_table::ProposalView;
+    use ckb_types::core::BlockBuilder;
+
+    // For both ordinary (`fuse = false`) and fused (`fuse = true`) resolution
+    // paths: pop a Resolve job at view V, advance the chain view to V + 1
+    // before resolution begins, and verify `resolve_job` short-circuits on
+    // `job.view` (never running cell/fee verification), requeues cleanly into
+    // `Phase::Resolve` without emitting rejections or notices, and leaves the
+    // pool healthy.
+    for fuse in [false, true] {
+        let cfg = config();
+        let store = Store::new(chain_snapshot(), &cfg).unwrap();
+        let (pool, _sink, drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+
+        // Use a valid-version missing-input transaction: if stale detection did
+        // NOT fire before resolution, `resolve` would transition this entry to
+        // `Phase::Waiting` instead of short-circuiting `Stale` and requeuing
+        // cleanly into `Phase::Resolve`.
+        let missing_tx = funded_tx(out(&tx(49_600 + u32::from(fuse)).hash()), 20_000_000_000);
+        let source = ingress::remote_source(42.into(), 1).unwrap();
+        ingress::commit_ingress(&store, Arc::new(missing_tx.clone()), source).unwrap();
+
+        let mut job = store
+            .pop(WorkStage::Resolve, WorkSelection::Any)
+            .unwrap()
+            .expect("resolve job must be popped");
+        let original_entry = Arc::clone(&job.entry);
+        let original_view = job.view;
+
+        // Advance the chain view between pop and `resolve_job` via an empty
+        // lifecycle commit (leaving `original_entry` still the current owner).
+        let empty_block = BlockBuilder::default().transaction(tx(49_700)).build();
+        let next = snapshot_with(
+            &store.snapshot().1,
+            empty_block.header(),
+            ProposalView::default(),
+        );
+        install_snapshot(&store, next, vec![]).unwrap();
+        assert_eq!(store.snapshot().0, original_view + 1);
+        assert!(
+            job.current(),
+            "owner must remain current across empty tip advance"
+        );
+
+        let cpu = pool.compute_background().await.unwrap();
+        let mut commands = pool.commands.clone();
+        pool.resolve_job(&job, cpu, fuse.then_some(&mut commands))
+            .await
+            .unwrap();
+        job.mark_handled();
+        drop(job);
+
+        let after = store.must_owner(&missing_tx.hash());
+        assert!(
+            matches!(after.phase, Phase::Resolve),
+            "fuse={fuse}: stale job must requeue into Phase::Resolve, not Phase::Waiting/Rejected"
+        );
+        assert!(
+            !Arc::ptr_eq(&after, &original_entry),
+            "fuse={fuse}: requeue must install a fresh Resolve owner"
+        );
+        assert!(
+            store.has_queued_work(),
+            "fuse={fuse}: requeued entry must be runnable in resolve queue"
+        );
+        assert!(
+            drain.try_recv().is_none(),
+            "fuse={fuse}: stale short-circuit must emit zero relay rejections or notices"
+        );
+        assert!(!pool.is_faulted());
+        pool.stop();
+    }
 }

@@ -14,7 +14,7 @@ pub(in crate::service) use direct::{DirectContext, reject_callback_mutation};
 use crate::authority::pool::{AcceptedTransactionsWithCycles, Error, Pool};
 use crate::block_assembler::BoundedCandidateUncle;
 use crate::compute::{PauseScope, VerificationControl};
-use crate::error::{Reject, handle_recv_error, handle_send_cmd_error};
+use crate::error::{Reject, handle_recv_error};
 use crate::service::gate::RequestPermit;
 use crate::service::message::ClearScope;
 use crate::service::{
@@ -313,10 +313,7 @@ impl TxPoolController {
 
     /// get total recent reject num
     pub fn get_total_recent_reject_num(&self) -> Result<Option<u64>, AnyError> {
-        self.run_read_sync(|pool| {
-            pool.ensure_open()?;
-            Ok::<_, Error>(pool.recent_count())
-        })
+        self.run_read_sync(Pool::recent_count)
     }
 
     // ── Mining ───────────────────────────────────────────────────────────────
@@ -357,7 +354,8 @@ impl TxPoolController {
                 Ok::<(), Error>(())
             })?;
             // Return with LIFO drop order (`pool` before `permit`) so
-            // `gate.wait_drained()` remains a strong-reference barrier.
+            // `gate.wait_drained()` observes the direct call finished after its
+            // strong `Pool` handle drops.
             return Ok(());
         }
         drop(self.spawn_admitted(permit, move |pool| async move {
@@ -576,8 +574,9 @@ impl TxPoolController {
     fn set_verification_paused(&self, scope: PauseScope, paused: bool) -> Result<(), AnyError> {
         self.verification_command
             .set_paused(scope, paused)
-            .map_err(handle_send_cmd_error)
-            .map_err(Into::into)
+            .map_err(|_| {
+                OtherError::new("send command fails: verification control closed".to_owned()).into()
+            })
     }
 }
 

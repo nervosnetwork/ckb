@@ -45,7 +45,7 @@ fn deadline_cache_zero_capacity_never_latches_non_empty() {
     let cache = DeadlineCache::new(0);
     let now = Instant::now();
     cache.record(1u64, now + Duration::from_secs(10));
-    cache.record_max(2u64, now + Duration::from_secs(10));
+    cache.record(2u64, now + Duration::from_secs(10));
     assert!(cache.active_now().is_none());
     assert!(!cache.has_active(now));
 }

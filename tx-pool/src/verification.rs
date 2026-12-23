@@ -230,11 +230,6 @@ pub(crate) fn try_verify_rtx_sync(
         Ok(None) => return None,
         Err(err) => return Some(Err(Reject::Verification(err))),
     };
-    if let Some(proof) = outcome.executed_proof()
-        && let Ok(guard) = cache.try_read()
-    {
-        guard.insert_concurrent(proof);
-    }
     Some(Ok((outcome, timestamp)))
 }
 

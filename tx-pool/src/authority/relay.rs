@@ -319,18 +319,16 @@ fn minimum_relay_mailbox_bytes(max_parents: usize) -> Result<usize, RelayMailbox
         .ok_or(RelayMailboxConfigError::ByteLimit)
 }
 
+fn parent_frontier_bytes(capacity: usize) -> Option<usize> {
+    capacity
+        .checked_mul(size_of::<Byte32>().checked_add(RELAY_PARENT_SLOT_OVERHEAD)?)?
+        .checked_add(size_of::<TxVerificationResult>())
+}
+
 fn relay_parent_frontier_bytes(max_parents: usize) -> Result<usize, RelayMailboxConfigError> {
     let capacity = crate::util::hash_set_max_capacity(max_parents)
         .ok_or(RelayMailboxConfigError::ByteLimit)?;
-    capacity
-        .checked_mul(
-            size_of::<Byte32>()
-                .checked_add(RELAY_PARENT_SLOT_OVERHEAD)
-                .ok_or(RelayMailboxConfigError::ByteLimit)?,
-        )
-        .ok_or(RelayMailboxConfigError::ByteLimit)?
-        .checked_add(size_of::<TxVerificationResult>())
-        .ok_or(RelayMailboxConfigError::ByteLimit)
+    parent_frontier_bytes(capacity).ok_or(RelayMailboxConfigError::ByteLimit)
 }
 
 impl RelaySink {
@@ -576,16 +574,14 @@ impl RelayDrain {
 }
 
 fn relay_result_bytes(result: &TxVerificationResult) -> Option<usize> {
-    let envelope = size_of::<TxVerificationResult>();
     match result {
-        TxVerificationResult::UnknownParents { parents, .. } => parents
-            .capacity()
-            .checked_mul(size_of::<Byte32>().checked_add(RELAY_PARENT_SLOT_OVERHEAD)?)?
-            .checked_add(envelope),
+        TxVerificationResult::UnknownParents { parents, .. } => {
+            parent_frontier_bytes(parents.capacity())
+        }
         TxVerificationResult::Ok { .. }
         | TxVerificationResult::Reject { .. }
         | TxVerificationResult::Withdraw { .. }
-        | TxVerificationResult::GenerationReset => Some(envelope),
+        | TxVerificationResult::GenerationReset => Some(size_of::<TxVerificationResult>()),
     }
 }
 

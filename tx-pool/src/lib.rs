@@ -44,9 +44,12 @@
 //! # Ownership & lock boundaries
 //!
 //! - **External entry** (`service`): [`TxPoolController`] holds `Weak<Pool>`
-//!   under `RequestGate` backpressure; every direct path drops `Arc<Pool>`
-//!   before releasing its `RequestPermit`, keeping `gate.wait_drained()` a
-//!   strong-reference shutdown barrier.
+//!   under `RequestGate` backpressure; `gate.wait_drained()` proves every
+//!   admitted request permit (and all service-executed request work) has
+//!   completed, worker/async tasks drop `Arc<Pool>` strictly before releasing
+//!   `RequestPermit`, and caller futures drop `Arc<Pool>` synchronously before
+//!   awaiting replies so unpolled/timed-out futures never pin `Pool` past
+//!   shutdown.
 //! - **Runtime & off-lock compute** (`authority::pool`, `compute`,
 //!   `verification`): `Pool` coordinates workers, scoped pauses, and queries;
 //!   `ComputePool` runs bounded `TxPoolCpu-*` workers; `verification` runs

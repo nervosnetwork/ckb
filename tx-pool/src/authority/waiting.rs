@@ -52,7 +52,6 @@ enum Producer {
 struct CellFacts {
     producer: Producer,
     spent: bool,
-    chain_live: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +80,6 @@ impl CellFacts {
         Self {
             producer,
             spent: state.spenders.contains_key(&key),
-            chain_live: None,
         }
     }
 
@@ -203,8 +201,11 @@ pub(super) fn commit_page(
     // 1. Capture live pool facts for every wait key in the page under one short
     //    read lock, then populate `chain_live` off-lock only on keys that
     //    `readiness` actually reaches (preserving exact short-circuiting).
-    let mut facts: FastHashMap<OutPointKey, CellFacts> = {
+    let pool_facts: FastHashMap<OutPointKey, CellFacts> = {
         let state = store.state_read();
+        if state.view != view {
+            return Err(Error::Stale);
+        }
         let mut map = FastHashMap::default();
         for entry in &entries {
             if let Some(keys) = entry.wait_keys() {
@@ -216,14 +217,14 @@ pub(super) fn commit_page(
         }
         map
     };
+    let mut chain_live = FastHashMap::default();
     for entry in &entries {
         readiness(entry, |point_key| {
-            let entry_facts = facts.get_mut(&point_key).ok_or(Error::Stale)?;
-            let pool_facts = *entry_facts;
-            pool_facts.evaluate(entry, point_key, || {
-                Ok(*entry_facts
-                    .chain_live
-                    .get_or_insert_with(|| lookup(&snapshot, &point_key.to_out_point())))
+            let facts = *pool_facts.get(&point_key).ok_or(Error::Stale)?;
+            facts.evaluate(entry, point_key, || {
+                Ok(*chain_live
+                    .entry(point_key)
+                    .or_insert_with(|| lookup(&snapshot, &point_key.to_out_point())))
             })
         })?;
     }
@@ -253,10 +254,7 @@ pub(super) fn commit_page(
                 // A concurrent change can expose a previously unvisited key.
                 // Never infer absence from a missing probe.
                 CellFacts::capture_pool(tx.state(), point_key).evaluate(original, point_key, || {
-                    facts
-                        .get(&point_key)
-                        .and_then(|cached| cached.chain_live)
-                        .ok_or(Error::Stale)
+                    chain_live.get(&point_key).copied().ok_or(Error::Stale)
                 })
             })?;
             match action {

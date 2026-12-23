@@ -44,10 +44,7 @@ const CELL_METADATA_BYTES: usize = size_of::<CellMeta>() * MATERIALIZATION_COPY_
 /// Collect the sorted, deduplicated initial outpoints to batch-observe under a
 /// single `state.read()`, including static `SYSTEM_CELL` dep-group members,
 /// bounded by `max_edges`.
-pub(in crate::authority) fn prefetch_points(
-    tx: &TransactionView,
-    max_edges: usize,
-) -> Vec<OutPointKey> {
+fn prefetch_points(tx: &TransactionView, max_edges: usize) -> Vec<OutPointKey> {
     let cap = max_edges.saturating_add(1);
     let mut points = Vec::with_capacity(
         tx.inputs()
@@ -98,6 +95,76 @@ fn cell_charge_bytes(output_size: usize, data_bytes: usize) -> Result<usize, Err
         .ok_or(Error::Full("cell byte arithmetic".into()))
 }
 
+/// Opaque single-lock resolution observation pairing its sorted `points` with
+/// the matching `ResolutionObservation` and `Premises` so callers cannot mix
+/// mismatched point slices or observations.
+pub(in crate::authority) struct PrefetchedResolution {
+    points: Vec<OutPointKey>,
+    obs: ResolutionObservation,
+    premises: Premises,
+}
+
+/// Completed resolution paired with the single-lock observation header.
+pub(in crate::authority) struct ResolvedObservation {
+    pub(in crate::authority) view: u64,
+    pub(in crate::authority) snapshot: Arc<Snapshot>,
+    pub(in crate::authority) before: Option<Arc<Entry>>,
+    pub(in crate::authority) resolution: Resolution,
+}
+
+impl PrefetchedResolution {
+    pub(in crate::authority) fn observe(
+        store: &Store,
+        own_hash: Option<&ckb_types::packed::Byte32>,
+        transaction: &TransactionView,
+        expected_view: Option<u64>,
+    ) -> Result<Self, Error> {
+        let points = prefetch_points(transaction, store.budget.limits.per_job.edges);
+        let mut premises = Premises::default();
+        let obs = store.observe_resolution(own_hash, &points, &mut premises)?;
+        if expected_view.is_some_and(|v| obs.view != v) {
+            return Err(Error::Stale);
+        }
+        Ok(Self {
+            points,
+            obs,
+            premises,
+        })
+    }
+
+    pub(in crate::authority) fn snapshot(&self) -> &Arc<Snapshot> {
+        &self.obs.snapshot
+    }
+
+    pub(in crate::authority) fn before(&self) -> Option<&Arc<Entry>> {
+        self.obs.before.as_ref()
+    }
+
+    pub(in crate::authority) fn into_header(self) -> (u64, Arc<Snapshot>, Option<Arc<Entry>>) {
+        (self.obs.view, self.obs.snapshot, self.obs.before)
+    }
+
+    pub(in crate::authority) fn resolve(
+        self,
+        store: &Store,
+        entry: &Entry,
+        config: &TxPoolConfig,
+    ) -> Result<ResolvedObservation, Error> {
+        let Self {
+            points,
+            obs,
+            premises,
+        } = self;
+        let resolution = resolve_prefetched(store, entry, config, &obs, premises, &points)?;
+        Ok(ResolvedObservation {
+            view: obs.view,
+            snapshot: obs.snapshot,
+            before: obs.before,
+            resolution,
+        })
+    }
+}
+
 /// Resolve an entry off-lock, optionally asserting that its chain view still
 /// matches `expected_view`, returning the observed `Snapshot` and `Resolution`.
 pub(in crate::authority) fn resolve(
@@ -106,14 +173,9 @@ pub(in crate::authority) fn resolve(
     config: &TxPoolConfig,
     expected_view: Option<u64>,
 ) -> Result<(Arc<Snapshot>, Resolution), Error> {
-    let points = prefetch_points(&entry.transaction, store.budget.limits.per_job.edges);
-    let mut premises = Premises::default();
-    let obs = store.observe_resolution(None, &points, &mut premises)?;
-    if expected_view.is_some_and(|v| obs.view != v) {
-        return Err(Error::Stale);
-    }
-    let resolution = resolve_prefetched(store, entry, config, &obs, premises, &points)?;
-    Ok((obs.snapshot, resolution))
+    let prefetched = PrefetchedResolution::observe(store, None, &entry.transaction, expected_view)?;
+    let observed = prefetched.resolve(store, entry, config)?;
+    Ok((observed.snapshot, observed.resolution))
 }
 
 fn handle_missing_cells(
@@ -147,7 +209,7 @@ fn handle_missing_cells(
     }
 }
 
-pub(in crate::authority) fn resolve_prefetched(
+fn resolve_prefetched(
     store: &Store,
     entry: &Entry,
     config: &TxPoolConfig,

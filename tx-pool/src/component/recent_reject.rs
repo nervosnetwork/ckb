@@ -4,11 +4,11 @@ use ckb_db::DBWithTTL;
 use ckb_error::{AnyError, OtherError};
 use ckb_logger::error;
 use ckb_types::{packed::Byte32, prelude::*};
+use ckb_util::parking_lot::RwLock;
 use rand::distributions::Uniform;
 use rand::{Rng, thread_rng};
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const DEFAULT_SHARDS: u32 = 5;
@@ -131,7 +131,7 @@ impl RecentReject {
         // eviction; cold shard recreation and `shrink()` still offload via
         // `block_offload`.
         let written = {
-            let db = self.db.read().map_err(|e| OtherError::new(e.to_string()))?;
+            let db = self.db.read();
             if db.has_cf(&shard) {
                 let existed = db.get_pinned(&shard, hash_slice)?.is_some();
                 db.put(&shard, hash_slice, json_bytes)?;
@@ -151,10 +151,7 @@ impl RecentReject {
             block_offload(|| -> Result<(), AnyError> {
                 // Slow path: recreate a missing shard under the write lock,
                 // after releasing the fast path's read guard.
-                let mut db = self
-                    .db
-                    .write()
-                    .map_err(|e| OtherError::new(e.to_string()))?;
+                let mut db = self.db.write();
                 // Another writer may have recreated the shard while this call
                 // released its read guard and waited for the write guard.
                 if !db.has_cf(&shard) {
@@ -172,9 +169,39 @@ impl RecentReject {
         Ok(())
     }
 
+    fn write_prepared_batch(
+        &self,
+        db: &DBWithTTL,
+        prepared: &[(std::borrow::Cow<'static, str>, &[u8], &[u8])],
+    ) -> Result<(), AnyError> {
+        let mut new_keys = 0u64;
+        let mut seen: Option<FastHashSet<&[u8]>> =
+            (prepared.len() > BATCH_HASH_DEDUP_THRESHOLD).then(|| fast_hash_set(prepared.len()));
+        for (index, (shard, key, _)) in prepared.iter().enumerate() {
+            let duplicate_in_batch = match &mut seen {
+                Some(set) => !set.insert(*key),
+                None => prepared.get(..index).is_some_and(|prefix| {
+                    prefix.iter().any(|(_, earlier_key, _)| earlier_key == key)
+                }),
+            };
+            if !duplicate_in_batch && db.get_pinned(shard, key)?.is_none() {
+                new_keys = new_keys.saturating_add(1);
+            }
+        }
+        db.put_batch(
+            prepared
+                .iter()
+                .map(|(shard, key, val)| (shard.as_ref(), *key, *val)),
+        )?;
+        if new_keys > 0 {
+            self.increment_approximate_count(new_keys);
+        }
+        Ok(())
+    }
+
     /// Store multiple already serialized rejection payloads in one RocksDB
-    /// `WriteBatch` when all target shards are present, falling back per entry
-    /// if a missing shard needs write-lock recreation.
+    /// `WriteBatch`, recreating any missing shards under the write lock before
+    /// writing the same single batch.
     pub(crate) fn put_serialized_batch(&self, entries: &[(&Byte32, &str)]) -> Result<(), AnyError> {
         match entries {
             [] => return Ok(()),
@@ -192,41 +219,24 @@ impl RecentReject {
             })
             .collect();
         let written = {
-            let db = self.db.read().map_err(|e| OtherError::new(e.to_string()))?;
+            let db = self.db.read();
             if prepared.iter().all(|(shard, _, _)| db.has_cf(shard)) {
-                let mut new_keys = 0u64;
-                let mut seen: Option<FastHashSet<&[u8]>> = (prepared.len()
-                    > BATCH_HASH_DEDUP_THRESHOLD)
-                    .then(|| fast_hash_set(prepared.len()));
-                for (index, (shard, key, _)) in prepared.iter().enumerate() {
-                    let duplicate_in_batch = match &mut seen {
-                        Some(set) => !set.insert(*key),
-                        None => prepared.get(..index).is_some_and(|prefix| {
-                            prefix.iter().any(|(_, earlier_key, _)| earlier_key == key)
-                        }),
-                    };
-                    if !duplicate_in_batch && db.get_pinned(shard, key)?.is_none() {
-                        new_keys = new_keys.saturating_add(1);
-                    }
-                }
-                db.put_batch(
-                    prepared
-                        .iter()
-                        .map(|(shard, key, val)| (shard.as_ref(), *key, *val)),
-                )?;
-                if new_keys > 0 {
-                    self.increment_approximate_count(new_keys);
-                }
+                self.write_prepared_batch(&db, &prepared)?;
                 true
             } else {
                 false
             }
         };
         if !written {
-            for (hash, json) in entries {
-                self.put_serialized(hash, json)?;
-            }
-            return Ok(());
+            block_offload(|| -> Result<(), AnyError> {
+                let mut db = self.db.write();
+                for (shard, _, _) in &prepared {
+                    if !db.has_cf(shard) {
+                        db.create_cf_with_ttl(shard, self.ttl)?;
+                    }
+                }
+                self.write_prepared_batch(&db, &prepared)
+            })?;
         }
         self.maybe_shrink();
         Ok(())
@@ -248,7 +258,7 @@ impl RecentReject {
         let slice = hash.as_slice();
         let shard = shard_name(self.get_shard(hash));
         block_offload(|| {
-            let db = self.db.read().map_err(|e| OtherError::new(e.to_string()))?;
+            let db = self.db.read();
             // A missing shard column family (e.g. dropped by `shrink` and
             // not yet recreated by the next `put`) means "no entry", not an
             // error for the caller.
@@ -309,10 +319,7 @@ impl RecentReject {
         // drop and recreate a column family.  This is a very cold path
         // (triggered only when key count exceeds `count_limit`), so brief
         // contention is acceptable.
-        let mut db = self
-            .db
-            .write()
-            .map_err(|e| OtherError::new(e.to_string()))?;
+        let mut db = self.db.write();
 
         // TTL compaction, duplicate puts or an earlier shrink can make the
         // trigger stale. Reconcile before deciding whether to discard data.

@@ -219,10 +219,12 @@ impl Pool {
         ))
     }
 
-    pub(crate) fn recent_count(&self) -> Option<u64> {
-        self.recent
+    pub(crate) fn recent_count(&self) -> Result<Option<u64>, Error> {
+        self.ensure_open()?;
+        Ok(self
+            .recent
             .as_ref()
-            .map(|recent| recent.get_estimate_total_keys_num())
+            .map(|recent| recent.get_estimate_total_keys_num()))
     }
 
     pub(crate) fn estimate_fee_blocking(
