@@ -5,8 +5,7 @@
 //! come from the commands and a fixed three-forest corpus, not commit edits.
 use super::*;
 use crate::error::Reject;
-use crate::policy::chain::ClearScope;
-use crate::service::ChainReorgArgs;
+use crate::policy::chain::{ChainReorgArgs, ClearScope};
 use crate::tests::common::commit_admission;
 use crate::{
     core::entry::Resolution,

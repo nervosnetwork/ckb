@@ -72,6 +72,10 @@ pub(crate) mod internal;
 #[path = "../../tests/authority/execution.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "../../tests/authority/concurrency.rs"]
+mod concurrency_tests;
+
 /// The requested owner existed at the public linearization point, but another
 /// committed authority transition changed its exact removal cut before commit.
 /// Callers may retry only as a new explicit operation.

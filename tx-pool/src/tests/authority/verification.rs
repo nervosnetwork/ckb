@@ -14,6 +14,10 @@ fn resolve(store: &Store, entry: &Entry, config: &TxPoolConfig) -> Result<Resolu
     super::resolve(store, entry, config, None).map(|(_, resolution)| resolution)
 }
 
+fn verification_time_limit(source: Source, config: &TxPoolConfig) -> Option<Duration> {
+    crate::runtime::verification::verification_time_limit_for_groups(source, config, || 1)
+}
+
 pub(crate) async fn verify(
     store: &Store,
     entry: &Entry,
@@ -109,25 +113,29 @@ async fn time_budget_policy_applies_only_to_network_sources_and_never_caches_ref
     let origin = RemoteOrigin { peer, deadline };
 
     // 1. Source selection rules.
-    assert_eq!(Source::Local.verification_time_limit(&cfg), None);
-    assert_eq!(Source::Recovery.verification_time_limit(&cfg), None);
+    assert_eq!(verification_time_limit(Source::Local, &cfg), None);
+    assert_eq!(verification_time_limit(Source::Recovery, &cfg), None);
     assert_eq!(
-        Source::Proposal { remote: None }.verification_time_limit(&cfg),
+        verification_time_limit(Source::Proposal { remote: None }, &cfg),
         Some(cap)
     );
     assert_eq!(
+        verification_time_limit(
+            Source::Remote {
+                origin,
+                cycles: None
+            },
+            &cfg,
+        ),
+        Some(cap)
+    );
+    let bounded = verification_time_limit(
         Source::Remote {
             origin,
-            cycles: None
-        }
-        .verification_time_limit(&cfg),
-        Some(cap)
-    );
-    let bounded = Source::Remote {
-        origin,
-        cycles: Some(1),
-    }
-    .verification_time_limit(&cfg)
+            cycles: Some(1),
+        },
+        &cfg,
+    )
     .unwrap();
     assert!(!bounded.is_zero() && bounded <= cap);
 

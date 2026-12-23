@@ -3,15 +3,6 @@ use crate::util::HashKeyBuildHasher;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
-impl Source {
-    pub(crate) fn verification_time_limit(
-        self,
-        config: &ckb_app_config::TxPoolConfig,
-    ) -> Option<Duration> {
-        crate::runtime::verification::verification_time_limit_for_groups(self, config, || 1)
-    }
-}
-
 impl Entry {
     pub(crate) fn with_phase(&self, phase: Phase) -> Arc<Self> {
         self.try_with_phase(phase)

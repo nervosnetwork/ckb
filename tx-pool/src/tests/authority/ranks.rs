@@ -1,5 +1,8 @@
 use super::*;
-use crate::tests::common::{accept, store, tx};
+use crate::tests::common::{
+    store::{insert_accepted_leaf, store},
+    txs::{config, output_tx, tx},
+};
 use ckb_types::packed::Byte32;
 
 #[test]
@@ -12,7 +15,13 @@ fn chunked_ranks_match_sorted_reference_across_splits_and_removals() {
         let fee = u64::from((i * 37) % 113);
         let mut hash = [0u8; 32];
         hash[..4].copy_from_slice(&i.to_be_bytes());
-        let id = store.accept_fee(tx(i).fake_hash(Byte32::new(hash)), fee, Status::Pending);
+        let id = insert_accepted_leaf(
+            &store,
+            tx(i).fake_hash(Byte32::new(hash)),
+            fee,
+            1,
+            Status::Pending,
+        );
         let owner = store.must_owner(&id);
         let value = owner.accepted().unwrap();
         let weight = get_transaction_weight(value.size, 1);
@@ -54,14 +63,26 @@ fn chunked_ranks_match_sorted_reference_across_splits_and_removals() {
 #[test]
 fn invalidation_retires_ranks_off_lock_and_rejects_stale_install() {
     use crate::core::entry::hash_key;
-    use crate::tests::common::{config, output_tx};
     use std::sync::Arc;
 
     let store = store();
     let limit = config().max_ancestors_count;
-    let a = accept(&store, output_tx(8_100), 1_000, 10, Status::Pending);
-    let b = accept(&store, output_tx(8_101), 2_000, 10, Status::Pending);
-    let _ = store.ranked_detail(&a, limit).unwrap();
+    let a = insert_accepted_leaf(&store, output_tx(8_100), 1_000, 10, Status::Pending);
+    let b = insert_accepted_leaf(&store, output_tx(8_101), 2_000, 10, Status::Pending);
+
+    // Populate unproposed ranks directly on Store.
+    let (v0, r0, owners0, snap0) = {
+        let state = store.state_read();
+        (
+            state.view,
+            state.accepted_revision,
+            state.collect_owners(true),
+            Arc::clone(&state.snapshot),
+        )
+    };
+    let (initial_ranks, _) =
+        RankedPriorities::rebuild(&owners0, &snap0, limit, owners0.len(), &hash_key(&a)).unwrap();
+    store.install_unproposed_ranks(v0, r0, initial_ranks);
 
     // Direct invalidation transfers the populated index into `retired` without
     // clobbering it on subsequent empty invalidations.
@@ -88,14 +109,37 @@ fn invalidation_retires_ranks_off_lock_and_rejects_stale_install() {
     let (stale_ranks, _) =
         RankedPriorities::rebuild(&owners, &snapshot, limit, owners.len(), &hash_key(&a)).unwrap();
     // Mutating the pool advances `accepted_revision`.
-    let _ = accept(&store, output_tx(8_102), 3_000, 10, Status::Pending);
+    let _ = insert_accepted_leaf(&store, output_tx(8_102), 3_000, 10, Status::Pending);
     // Installing the stale revision must drop it off-lock without reviving it.
     store.install_unproposed_ranks(view, accepted_revision, stale_ranks);
-    let state = store.state_read();
-    assert!(state.unproposed_ranks(limit).is_none());
-    drop(state);
+    assert!(store.state_read().unproposed_ranks(limit).is_none());
 
-    let fresh = store.ranked_detail(&b, limit).unwrap();
-    assert_eq!(fresh.pending_count, 3);
-    assert_eq!(fresh.rank_in_pending, 2);
+    // Rebuilding at the current revision installs cleanly and ranks all 3 pending leaves.
+    let (v1, r1, owners1, snap1) = {
+        let state = store.state_read();
+        (
+            state.view,
+            state.accepted_revision,
+            state.collect_owners(true),
+            Arc::clone(&state.snapshot),
+        )
+    };
+    let (fresh_ranks, _) =
+        RankedPriorities::rebuild(&owners1, &snap1, limit, owners1.len(), &hash_key(&b)).unwrap();
+    store.install_unproposed_ranks(v1, r1, fresh_ranks);
+    let state = store.state_read();
+    let ranks = state
+        .unproposed_ranks(limit)
+        .expect("fresh ranks installed");
+    let b_owner = state.owner(&hash_key(&b)).unwrap();
+    let b_val = b_owner.accepted().unwrap();
+    let weight = get_transaction_weight(b_val.size, b_val.scripts.cycles());
+    let score = AncestorsScoreSortKey {
+        fee: b_val.fee,
+        weight,
+        ancestors_fee: b_val.fee,
+        ancestors_weight: weight,
+    };
+    assert_eq!(ranks.by_hash.len(), 3);
+    assert_eq!(ranks.rank(hash_key(&b), b_owner.arrival, &score), 2);
 }

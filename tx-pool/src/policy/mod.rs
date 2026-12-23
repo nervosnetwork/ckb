@@ -13,3 +13,7 @@ pub(crate) mod membership;
 pub(crate) mod packing;
 pub(crate) mod query;
 pub(crate) mod waiting;
+
+#[cfg(test)]
+#[path = "../tests/authority/state_transitions.rs"]
+mod state_transition_tests;

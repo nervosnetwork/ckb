@@ -41,7 +41,10 @@ impl Queues {
 }
 use crate::{
     core::entry::{RemoteOrigin, Source},
-    tests::common::{config, entry, queued, remote, store, store_with_pipeline_limit, tx},
+    tests::common::{
+        store::{entry, queued, store, store_with_pipeline_limit},
+        txs::{config, remote, tx},
+    },
 };
 use ckb_app_config::VerifyOrdering;
 use std::{sync::Arc, time::Duration};

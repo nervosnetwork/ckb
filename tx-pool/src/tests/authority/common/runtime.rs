@@ -2,10 +2,10 @@
 //! test harnesses, deterministic async probes, and concurrency rendezvous helpers.
 
 use super::{
-    store::{CommitPause, Gate, accept_live, store_with_pipeline_limit},
+    policy::{accept_live, bounded},
+    store::{CommitPause, Gate, store_with_pipeline_limit},
     txs::{
-        bounded, chain_snapshot, chain_store, config, funded_parent, funded_test_genesis,
-        funded_tx, out,
+        chain_snapshot, chain_store, config, funded_parent, funded_test_genesis, funded_tx, out,
     },
 };
 use crate::{
@@ -33,16 +33,7 @@ use ckb_test_chain_utils::MockStore;
 use ckb_types::{core::TransactionView, packed::Byte32};
 use ckb_util::Mutex;
 use ckb_verification::cache::init_cache;
-use std::{
-    collections::HashSet,
-    future::Future,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Wake, Waker},
-    time::Duration,
-};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 use tokio::{
     sync::{RwLock, mpsc},
     task::{JoinHandle, JoinSet},
@@ -212,28 +203,6 @@ impl CommitPause {
     }
 }
 
-/// Enabled `tokio::sync::Notify` probe polled synchronously with `Waker::noop()`.
-pub(crate) struct NotifiedProbe<'a>(std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>);
-
-impl<'a> NotifiedProbe<'a> {
-    pub(crate) fn new(notify: &'a tokio::sync::Notify) -> Self {
-        let mut fut = Box::pin(notify.notified());
-        fut.as_mut().enable();
-        Self(fut)
-    }
-
-    pub(crate) fn is_ready(&mut self) -> bool {
-        self.0
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(Waker::noop()))
-            .is_ready()
-    }
-}
-
-pub(crate) fn poll_now<F: Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
-    std::pin::Pin::new(fut).poll(&mut std::task::Context::from_waker(Waker::noop()))
-}
-
 pub(crate) fn sync_pool(store: Arc<Store>) -> Arc<Pool> {
     Pool::with_store(
         config(),
@@ -343,38 +312,6 @@ impl ObserverRendezvous {
 
     pub(crate) fn release(&self) {
         self.0.release();
-    }
-}
-
-/// Reusable `Wake` counter for polling futures deterministically.
-#[derive(Default)]
-pub(crate) struct WakeCounter(AtomicUsize);
-
-impl WakeCounter {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(AtomicUsize::new(0)))
-    }
-
-    pub(crate) fn wakes(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn take(&self) -> usize {
-        self.0.swap(0, Ordering::SeqCst)
-    }
-
-    pub(crate) fn waker(self: &Arc<Self>) -> Waker {
-        Waker::from(Arc::clone(self))
-    }
-}
-
-impl Wake for WakeCounter {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 

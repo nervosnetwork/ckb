@@ -878,6 +878,10 @@ impl Entry {
     }
 }
 
+#[cfg(any(test, feature = "internal"))]
+#[path = "../../tests/authority/entry_fixture.rs"]
+pub(crate) mod fixture;
+
 #[cfg(test)]
 #[path = "../../tests/authority/model.rs"]
 mod tests;

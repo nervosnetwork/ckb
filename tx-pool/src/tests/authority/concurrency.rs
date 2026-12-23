@@ -1,97 +1,14 @@
-use super::*;
-
-impl WakePageSnapshot {
-    pub(crate) fn key(&self) -> OutPointKey {
-        self.key
-    }
-
-    pub(crate) fn pass(&self) -> u64 {
-        self.pass
-    }
-
-    pub(crate) fn hashes(&self) -> Vec<[u8; 32]> {
-        self.entries
-            .iter()
-            .map(|entry| entry.hash_bytes())
-            .collect()
-    }
-}
-
-impl Store {
-    pub(crate) fn new(snapshot: Arc<Snapshot>, config: &TxPoolConfig) -> Result<Arc<Self>, Error> {
-        Self::with_runtime_workers(snapshot, config, None)
-    }
-
-    pub(crate) fn reorg_pending(&self) -> bool {
-        self.reorg.pending.load(Ordering::SeqCst) > 0
-    }
-
-    pub(crate) fn reorg_parked(&self) -> usize {
-        self.reorg.parked.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn state_write(
-        &self,
-    ) -> ckb_util::parking_lot::RwLockWriteGuard<'_, AuthorityState> {
-        self.state.write()
-    }
-
-    pub(crate) fn record_budget_cooldown(&self, tx_hash: [u8; 32], witness_hash: [u8; 32]) {
-        if let Some(deadline) = Instant::now().checked_add(BUDGET_COOLDOWN_TTL) {
-            self.budget_cooldown
-                .record((tx_hash, witness_hash), deadline);
-        }
-    }
-
-    pub(crate) fn is_budget_cooled_down(
-        &self,
-        tx_hash: [u8; 32],
-        witness_hash: [u8; 32],
-        now: Instant,
-    ) -> bool {
-        self.budget_cooldown
-            .is_active(&(tx_hash, witness_hash), now)
-    }
-
-    pub(crate) fn point(&self, hash: &Byte32) -> (Arc<Snapshot>, Option<Arc<Entry>>) {
-        let state = self.state.read();
-        (
-            Arc::clone(&state.snapshot),
-            state.owners.get(&hash_key(hash)).cloned(),
-        )
-    }
-
-    pub(crate) fn owner_usage(&self) -> crate::core::limits::OwnerUsage {
-        self.state.read().usage.to_owner_usage()
-    }
-
-    pub(crate) fn accepted_usage(&self) -> crate::core::entry::Amount {
-        self.state.read().usage.accepted
-    }
-
-    pub(crate) fn peer_banned(&self, peer: PeerIndex) -> bool {
-        self.state.read().is_peer_banned(peer, Instant::now())
-    }
-
-    pub(crate) fn spender(
-        &self,
-        point: &OutPoint,
-        premises: &mut Premises,
-    ) -> Result<Option<Byte32>, Error> {
-        let key = OutPointKey::from_out_point(point);
-        let spender = self.state.read().spenders.get(&key).copied();
-        premises.observe_spender_key(key, spender)?;
-        Ok(spender.map(Byte32::new))
-    }
-}
-
 use crate::{
     callback::Callbacks,
     core::{
-        entry::{Phase, Premises, RemoteOrigin, Source, Status, hash_key},
+        capture::Captured,
+        entry::{
+            Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Source, Status, hash_key,
+        },
         outbox::{Class, Effect},
         ranks::RankedPriorities,
         state::OwnerEdit,
+        store::{CommitNotice, ExpiryCursors, Store},
     },
     policy::{
         chain::{self, ClearScope},
@@ -102,13 +19,16 @@ use crate::{
 };
 use ckb_async_runtime::Handle;
 use ckb_fee_estimator::FeeEstimator;
+use ckb_types::packed::Byte32;
 use ckb_types::{
     core::{TransactionBuilder, TransactionView},
     packed::{CellDep, CellOutput, ProposalShortId},
     prelude::*,
 };
+use ckb_util::Mutex;
 use ckb_verification::cache::init_cache;
 use std::{collections::BTreeSet, time::Duration};
+use std::{sync::Arc, time::Instant};
 use tokio::sync::{RwLock as AsyncRwLock, mpsc};
 
 fn start_wake(store: &Store, key: OutPointKey) {
@@ -774,7 +694,7 @@ fn remaining_counter_exhaustion_and_concurrent_arrival_preserve_invariants() {
                 tx.commit(
                     edits,
                     vec![key_op],
-                    super::CommitNotice::Effects(vec![eff], Class::Trusted),
+                    CommitNotice::Effects(vec![eff], Class::Trusted),
                 )
             })
             .map(|(_, b)| b)
@@ -793,14 +713,14 @@ fn remaining_counter_exhaustion_and_concurrent_arrival_preserve_invariants() {
     }
 
     let s = store();
-    s.arrival.store(u64::MAX - 1, Ordering::SeqCst);
+    s.set_arrival_for_test(u64::MAX - 1);
     assert_eq!(s.next_arrival().unwrap(), u64::MAX - 1);
     assert!(matches!(
         s.next_arrival(),
         Err(Error::Fault("arrival counter"))
     ));
     assert!(
-        s.arrival.load(Ordering::SeqCst) == u64::MAX
+        s.arrival_counter_for_test() == u64::MAX
             && s.is_faulted()
             && s.capture_all().owners.is_empty()
     );
@@ -866,7 +786,7 @@ fn full_query_waits_for_an_atomic_commit_and_conflicting_inputs_admit_one_winner
                 s.commit_with(|tx| {
                     entered.send(()).unwrap();
                     wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
-                    tx.commit(edits, Vec::new(), super::CommitNotice::None)
+                    tx.commit(edits, Vec::new(), CommitNotice::None)
                 })
             });
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1173,7 +1093,7 @@ fn transient_wake_views_release_payload_and_ranks_cannot_cross_clear() {
             tx.commit(
                 OwnerEdit::remove(Arc::clone(&accepted)),
                 Vec::new(),
-                super::CommitNotice::Effects(vec![Effect::reset()], Class::Trusted),
+                CommitNotice::Effects(vec![Effect::reset()], Class::Trusted),
             )
         })
         .unwrap()

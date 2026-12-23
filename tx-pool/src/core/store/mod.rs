@@ -48,12 +48,8 @@ use std::{
 use tokio::sync::Notify;
 
 #[cfg(test)]
-#[path = "../../tests/authority/concurrency.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../../tests/authority/state_transitions.rs"]
-mod transition_tests;
+#[path = "../../tests/authority/store_helpers.rs"]
+mod helpers;
 
 /// Single-lock batched read observation for transaction resolution.
 ///

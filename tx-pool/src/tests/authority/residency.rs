@@ -1,4 +1,4 @@
-use crate::{core::entry::AcceptedResolution, runtime::pool::internal::compact_fixture_resolution};
+use crate::core::entry::{AcceptedResolution, fixture::compact_fixture_resolution};
 use ckb_types::{
     bytes::Bytes,
     core::{

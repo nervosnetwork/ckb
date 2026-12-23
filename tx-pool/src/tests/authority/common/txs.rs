@@ -1,10 +1,7 @@
 //! Layer 0/1 pure transaction, config, chain-snapshot, and diagnostic fixtures
 //! with zero `Store`, `Pool`, or `Service` runtime coupling.
 
-use crate::{
-    core::entry::{OutPointKey, RemoteOrigin, Source},
-    policy::ingress::BoundedTransaction,
-};
+use crate::core::entry::{OutPointKey, RemoteOrigin, Source};
 use ckb_app_config::{BlockAssemblerConfig, TxPoolConfig};
 use ckb_chain_spec::consensus::{Consensus, ConsensusBuilder};
 use ckb_jsonrpc_types::ScriptHashType;
@@ -154,10 +151,6 @@ pub(crate) fn remote(peer: usize, cycles: u64) -> Source {
         },
         cycles: Some(cycles),
     }
-}
-
-pub(crate) fn bounded(tx: TransactionView) -> BoundedTransaction {
-    BoundedTransaction::try_new(tx).unwrap()
 }
 
 pub(crate) fn chain_snapshot() -> Arc<Snapshot> {

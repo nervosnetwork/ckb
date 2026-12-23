@@ -7,7 +7,7 @@ use crate::{
         state::{AccountUsage, OwnerEdit},
         store::Store,
     },
-    tests::common::*,
+    tests::common::{store::*, txs::*},
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_chain_spec::consensus::Consensus;
@@ -59,13 +59,10 @@ impl ActiveBudget {
 #[test]
 fn inline_account_usage_and_fault_signaling_track_exact_owner_release() {
     let store = store();
-    let candidate = entry(&store, tx(12), Source::Local);
     let mut active_changed = NotifiedProbe::new(&store.budget.active_changed);
     assert!(!active_changed.is_ready());
-    let (_, reject) =
-        commit_admission(&store, &candidate, 1, 1, Status::Pending, &config()).unwrap();
-    assert!(reject.is_none());
-    let accepted = store.must_owner(&candidate.hash());
+    let id = insert_accepted_leaf(&store, tx(12), 1, 1, Status::Pending);
+    let accepted = store.must_owner(&id);
     assert_eq!(store.accepted_usage(), accepted.charge());
     delete(&store, accepted).unwrap();
     assert_eq!(store.accepted_usage().items, 0);

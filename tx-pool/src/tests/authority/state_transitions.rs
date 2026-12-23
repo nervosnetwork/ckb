@@ -1,15 +1,15 @@
 //! Reconstruct projections from fixture facts after complete owner transitions.
 //! The matrix exercises Store directly; planner sequences exercise its producers.
-use super::*;
 use crate::{
     core::{
         entry::{
-            Accepted, AcceptedResolution, Aggregate, Amount, Phase, Premises, RecoveryTriggers,
-            RemoteOrigin, Source, Status, VerifiedScripts, hash_key,
+            Accepted, AcceptedResolution, Aggregate, Amount, Entry, Error, Phase, Premises,
+            RecoveryTriggers, RemoteOrigin, Source, Status, VerifiedScripts, hash_key,
         },
         limits::OwnerUsage,
         ranks::EvictionKey,
         state::OwnerEdit,
+        store::Store,
     },
     tests::common::{
         Admission, commit_admission, commit_pairs, commit_verified, config, delete, entry, insert,
@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use ckb_network::PeerIndex;
+use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::{
         Capacity, TransactionView,
@@ -371,7 +372,7 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         }
     }
 
-    let state = store.state.read();
+    let state = store.state_read();
     assert_eq!(state.owners.len(), owners.len(), "owner population");
     for (hash, owner) in &owners {
         assert!(Arc::ptr_eq(state.owners.get(hash).unwrap(), owner));
@@ -536,9 +537,9 @@ fn assert_state(store: &Store, expected: &[Expected], wakes: &[OutPoint]) {
         .collect();
     assert_eq!(actual_compact, proposals, "proposal lookup");
 
-    let actual_queues = store.queues.queued_owners();
+    let actual_queues = store.queues_for_test().queued_owners();
     assert_eq!(
-        store.queues.queued_len(),
+        store.queues_for_test().queued_len(),
         queued.iter().map(Vec::len).sum::<usize>(),
         "queue len"
     );
@@ -618,7 +619,7 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
                     let view = store.snapshot().0;
                     let mut premises = Premises::default();
                     store.get(&before.hash(), &mut premises).unwrap();
-                    let rev_before = store.state.read().accepted_revision;
+                    let rev_before = store.state_read().accepted_revision;
                     let after = fixture.owner(&store, &before, after_shape, after_origin, 29);
                     commit_pairs(
                         &store,
@@ -652,7 +653,7 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
                         store.check_premises(view, &premises),
                         Err(Error::Stale)
                     ));
-                    let rev_after = store.state.read().accepted_revision;
+                    let rev_after = store.state_read().accepted_revision;
                     assert_eq!(
                         rev_after > rev_before,
                         before_shape.accepted() || after_shape.accepted()
@@ -690,7 +691,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
 
     // 2. Legal parent updates adjust parents, children, O(1) charge, and detach revision.
     let (rev0, det0) = {
-        let st = store.state.read();
+        let st = store.state_read();
         (st.accepted_revision, st.accepted_detach_revision)
     };
     let added_edit = OwnerEdit::update_accepted_parents(
@@ -706,7 +707,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
         "adding one parent adds exactly one edge"
     );
     {
-        let st = store.state.read();
+        let st = store.state_read();
         assert_eq!(st.accepted_revision, rev0 + 1);
         assert_eq!(st.accepted_detach_revision, det0 + 1);
         assert!(st.children.contains_key(&hash_key(&p2)));
@@ -748,8 +749,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
         };
         let err =
             store
-                .state
-                .read()
+                .state_read()
                 .preflight_edits(&batch, &store.budget.limits, Instant::now(), &[]);
         assert!(
             matches!(err, Err(Error::Fault("multiple accepted spenders"))),
@@ -759,7 +759,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
 
     // 4. Multi-edit batch advances revisions once, and u64::MAX preflight covers UpdateAcceptedParents.
     let (rev1, det1) = {
-        let st = store.state.read();
+        let st = store.state_read();
         (st.accepted_revision, st.accepted_detach_revision)
     };
     commit_edits(
@@ -776,7 +776,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
     )
     .unwrap();
     {
-        let st = store.state.read();
+        let st = store.state_read();
         assert_eq!(st.accepted_revision, rev1 + 1);
         assert_eq!(st.accepted_detach_revision, det1 + 1);
         assert!(!st.children.contains_key(&hash_key(&p2)));

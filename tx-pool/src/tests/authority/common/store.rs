@@ -1,18 +1,19 @@
-//! Layer 1/2 `core::store::Store` and `policy` admission/commit fixtures
-//! with zero `Pool` or `Service` runtime coupling.
+//! Layer 1 pure `core::store::Store` and `core::state` fixtures
+//! with zero `policy`, `runtime`, or `service` coupling.
 
 use super::txs::{config, snapshot_with, tx};
 use crate::{
     TxEntry,
     core::{
-        entry::{Entry, Error, OutPointKey, Phase, Premises, Resolved, Source, Status, Verified},
+        entry::{
+            Accepted, AcceptedResolution, Aggregate, Entry, Error, OutPointKey, Phase, Premises,
+            Resolved, Source, Status, Verified,
+        },
         limits::Limits,
         outbox::{Batch, RelayReceiver, TxVerificationResult},
         state::{AuthorityState, LifecycleProposals, OwnerEdit},
         store::{CommitNotice, Store},
     },
-    error::Reject,
-    policy::membership,
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;
@@ -26,10 +27,12 @@ use ckb_types::{
 use ckb_util::Mutex;
 use std::{
     collections::BTreeSet,
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Wake, Waker},
     time::Duration,
 };
 
@@ -319,7 +322,7 @@ pub(crate) fn verification_fixture_spec(
         size,
         spec.timestamp,
     );
-    crate::runtime::pool::internal::verified_fixture(
+    crate::core::entry::fixture::verified_fixture(
         store.snapshot().0,
         &projection,
         Arc::clone(&candidate.transaction),
@@ -346,96 +349,9 @@ pub(crate) fn verification_fixture(
     )
 }
 
-/// Seed accepted ownership with exact target metadata in one single commit.
-pub(crate) fn accept_spec(store: &Store, transaction: TransactionView, spec: AcceptSpec) -> Byte32 {
-    let arrival = store.next_arrival().unwrap();
-    let candidate =
-        Entry::try_new(Arc::new(transaction), arrival, spec.source, Phase::Resolve).unwrap();
-    let before = store.point(&candidate.hash()).1;
-    let verified = verification_fixture_spec(store, &candidate, spec);
-    let receipt = membership::PreparedAdmissionInput::new(&candidate, &verified, &config())
-        .unwrap()
-        .commit(store, before)
-        .unwrap();
-    assert!(
-        receipt.verdict.is_ok(),
-        "fixture admission rejected: {:?}",
-        receipt.verdict.err()
-    );
-    candidate.hash()
-}
-
-/// Commit admission with synthetic verification; membership policy is production code.
-pub(crate) fn commit_admission(
-    store: &Store,
-    candidate: &Arc<Entry>,
-    fee: u64,
-    cycles: u64,
-    status: Status,
-    config: &TxPoolConfig,
-) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-    let before = store.point(&candidate.hash()).1;
-    let verified = verification_fixture(store, candidate, fee, cycles, status);
-    let receipt = membership::PreparedAdmissionInput::new(candidate, &verified, config)?
-        .commit(store, before)?;
-    Ok((receipt.notice, receipt.verdict.err()))
-}
-
-/// Test selector for [`commit_verified`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Admission {
-    Commit,
-    Preview,
-    Plug,
-}
-
-/// Commit or preview an already-verified candidate in one shot.
-pub(crate) fn commit_verified(
-    store: &Store,
-    candidate: &Arc<Entry>,
-    before: Option<Arc<Entry>>,
-    verified: &Verified,
-    config: &TxPoolConfig,
-    admission: Admission,
-) -> Result<(Option<Arc<Batch>>, Option<Reject>), Error> {
-    let mut prepared = membership::PreparedAdmissionInput::new(candidate, verified, config)?;
-    match admission {
-        Admission::Commit => {
-            let receipt = prepared.commit(store, before)?;
-            Ok((receipt.notice, receipt.verdict.err()))
-        }
-        Admission::Preview => Ok((None, prepared.preview(store, before)?.err())),
-        Admission::Plug => {
-            let receipt = prepared.plug(store, before)?;
-            Ok((receipt.notice, receipt.verdict.err()))
-        }
-    }
-}
-
-/// Preview admission without mutating live pool state or queuing effects.
-pub(crate) fn preview_admission(
-    store: &Store,
-    candidate: &Arc<Entry>,
-    fee: u64,
-    cycles: u64,
-    status: Status,
-    config: &TxPoolConfig,
-) -> Result<Option<Reject>, Error> {
-    let before = store.point(&candidate.hash()).1;
-    let verified = verification_fixture(store, candidate, fee, cycles, status);
-    let (_, reject) = commit_verified(
-        store,
-        candidate,
-        before,
-        &verified,
-        config,
-        Admission::Preview,
-    )?;
-    Ok(reject)
-}
-
-/// Seed accepted ownership through the real admission and commit paths.
-pub(crate) fn accept(
+/// Insert a parentless accepted leaf directly through `core::state::OwnerEdit::admit`
+/// without invoking `policy::membership` (for pure Layer 1 `core` tests).
+pub(crate) fn insert_accepted_leaf(
     store: &Store,
     transaction: TransactionView,
     fee: u64,
@@ -443,9 +359,23 @@ pub(crate) fn accept(
     status: Status,
 ) -> Byte32 {
     let candidate = entry(store, transaction, Source::Local);
-    let (_, reject) = commit_admission(store, &candidate, fee, cycles, status, &config()).unwrap();
-    assert!(reject.is_none(), "fixture admission rejected: {reject:?}");
-    candidate.hash()
+    let verified = verification_fixture(store, &candidate, fee, cycles, status);
+    let resolution = AcceptedResolution::from_resolved(&verified.resolved().transaction);
+    let accepted = Accepted {
+        resolution,
+        fee: verified.resolved().fee,
+        size: verified.serialized_size(),
+        scripts: verified.scripts(),
+        timestamp: verified.timestamp(),
+        parents: BTreeSet::new(),
+        forced_status: verified.forced_status(),
+        context_sensitive: false,
+    };
+    let own = Aggregate::one(&accepted);
+    let after = candidate.with_phase(Phase::Accepted(accepted));
+    let edit = OwnerEdit::admit(None, Arc::clone(&after), own, status, None).unwrap();
+    commit_edits(store, vec![edit], Vec::new()).unwrap();
+    after.hash()
 }
 
 pub(crate) fn delete(store: &Store, entry: Arc<Entry>) -> Result<Option<Arc<Batch>>, Error> {
@@ -495,22 +425,6 @@ pub(crate) fn parents_of(store: &Store, hash: &Byte32) -> BTreeSet<Byte32> {
         .collect()
 }
 
-/// Seed an accepted transaction stamped with the current wall-clock timestamp
-/// in one single commit so maintenance expiry tasks treat it as live.
-pub(crate) fn accept_live(
-    store: &Store,
-    transaction: TransactionView,
-    fee: u64,
-    cycles: u64,
-    status: Status,
-) -> Byte32 {
-    accept_spec(
-        store,
-        transaction,
-        AcceptSpec::new(fee, cycles).status(status).live(),
-    )
-}
-
 /// Install a new `ProposalView` on the current tip header.
 pub(crate) fn install_proposals(store: &Store, proposals: ckb_proposal_table::ProposalView) {
     let (_, base) = store.snapshot();
@@ -520,17 +434,6 @@ pub(crate) fn install_proposals(store: &Store, proposals: ckb_proposal_table::Pr
         Vec::new(),
     )
     .unwrap();
-}
-
-/// Accept a fixture transaction in one commit whose proposal status follows the
-/// live `ProposalView` (no forced status override).
-pub(crate) fn accept_unforced(
-    store: &Store,
-    transaction: TransactionView,
-    fee: u64,
-    cycles: u64,
-) -> Byte32 {
-    accept_spec(store, transaction, AcceptSpec::new(fee, cycles).unforced())
 }
 
 /// Reusable blocking rendezvous primitive shared by callback, commit, and
@@ -619,6 +522,60 @@ impl Drop for CommitPause {
     }
 }
 
+/// Enabled `tokio::sync::Notify` probe polled synchronously with `Waker::noop()`.
+pub(crate) struct NotifiedProbe<'a>(std::pin::Pin<Box<tokio::sync::futures::Notified<'a>>>);
+
+impl<'a> NotifiedProbe<'a> {
+    pub(crate) fn new(notify: &'a tokio::sync::Notify) -> Self {
+        let mut fut = Box::pin(notify.notified());
+        fut.as_mut().enable();
+        Self(fut)
+    }
+
+    pub(crate) fn is_ready(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+}
+
+pub(crate) fn poll_now<F: Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
+    std::pin::Pin::new(fut).poll(&mut std::task::Context::from_waker(Waker::noop()))
+}
+
+/// Reusable `Wake` counter for polling futures deterministically.
+#[derive(Default)]
+pub(crate) struct WakeCounter(AtomicUsize);
+
+impl WakeCounter {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicUsize::new(0)))
+    }
+
+    pub(crate) fn wakes(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn take(&self) -> usize {
+        self.0.swap(0, Ordering::SeqCst)
+    }
+
+    pub(crate) fn waker(self: &Arc<Self>) -> Waker {
+        Waker::from(Arc::clone(self))
+    }
+}
+
+impl Wake for WakeCounter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Drain `receiver` and assert it yields exactly `expected` rejected hashes in order.
 pub(crate) fn assert_relayed_rejects(receiver: &RelayReceiver, expected: &[Byte32]) {
     let mut actual = Vec::with_capacity(expected.len());
@@ -629,16 +586,6 @@ pub(crate) fn assert_relayed_rejects(receiver: &RelayReceiver, expected: &[Byte3
         }
     }
     assert_eq!(actual, expected);
-}
-
-pub(crate) fn commit_wake_sync(
-    store: &Store,
-    cursor: &mut Option<OutPointKey>,
-) -> Result<bool, Error> {
-    use ckb_types::core::cell::{CellProvider, CellStatus};
-    crate::policy::waiting::commit_wake(store, cursor, |snapshot, point| {
-        matches!(snapshot.cell(point, false), CellStatus::Live(_))
-    })
 }
 
 impl Store {
@@ -654,21 +601,5 @@ impl Store {
         self.point(hash)
             .1
             .is_some_and(|entry| entry.accepted().is_some())
-    }
-
-    pub(crate) fn accept_pending(&self, tx: TransactionView) -> Byte32 {
-        accept(self, tx, 1, 1, Status::Pending)
-    }
-
-    pub(crate) fn accept_proposed(&self, tx: TransactionView) -> Byte32 {
-        accept(self, tx, 1, 1, Status::Proposed)
-    }
-
-    pub(crate) fn accept_fee(&self, tx: TransactionView, fee: u64, status: Status) -> Byte32 {
-        accept(self, tx, fee, 1, status)
-    }
-
-    pub(crate) fn accept_status(&self, tx: TransactionView, status: Status) -> Byte32 {
-        accept(self, tx, 1, 1, status)
     }
 }
