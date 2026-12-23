@@ -6,7 +6,7 @@ mod graph;
 mod ordering;
 mod run;
 
-pub(super) use cache::{Cache, ValidatedDao};
+pub(super) use cache::Cache;
 pub(super) use ordering::executable;
 
 use super::model::{self, Accepted, Error, Status};
@@ -19,8 +19,7 @@ use ckb_types::{
     packed::{Byte32, ProposalShortIdReader},
 };
 use graph::{Graph, Links, SplitLinks};
-use ordering::CausalOrder;
-use run::{PackingCompleteness, PackingRun};
+use run::{PackOutcome, PackingCompleteness, PackingRun};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,10 +197,6 @@ impl<'a> Selection<'a> {
     /// Select up to `limit` Pending owners in dependency-first order, emitting
     /// each Pending prerequisite before its consumer so every prefix stays
     /// causally closed over Pending prerequisites.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "Priority and prerequisite indices belong to this captured population."
-    )]
     pub(super) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
         if limit == 0 {
             return Vec::new();
@@ -224,7 +219,7 @@ impl<'a> Selection<'a> {
             pending.sort_unstable_by(|a, b| b.cmp(a));
             return pending
                 .into_iter()
-                .map(|(_, Reverse(index))| self.candidates[index].owner)
+                .filter_map(|(_, Reverse(index))| self.candidates.get(index).map(|c| c.owner))
                 .collect();
         }
         let Some(graph) = self.dag() else {
@@ -238,25 +233,30 @@ impl<'a> Selection<'a> {
         let mut visited = vec![false; self.candidates.len()];
         let mut stack = Vec::new();
         while let Some((_, Reverse(index))) = priority.pop() {
-            if visited[index] {
+            if visited.get(index).copied().unwrap_or(true) {
                 continue;
             }
-            visited[index] = true;
+            if let Some(mark) = visited.get_mut(index) {
+                *mark = true;
+            }
             stack.push((index, graph.parents[index].iter()));
             while let Some((index, parents)) = stack.last_mut() {
                 if let Some(&parent) = parents.next() {
-                    if !visited[parent] {
-                        visited[parent] = true;
+                    if let Some(mark) = visited.get_mut(parent)
+                        && !*mark
+                    {
+                        *mark = true;
                         stack.push((parent, graph.parents[parent].iter()));
                     }
                 } else {
                     let node = *index;
-                    let candidate = &self.candidates[node];
                     stack.pop();
                     // Gap and Proposed need no slot, but their Pending
                     // prerequisites must still be visited. Marks are shared
                     // across roots; each node and edge is traversed at most once.
-                    if candidate.status == Status::Pending {
+                    if let Some(candidate) = self.candidates.get(node)
+                        && candidate.status == Status::Pending
+                    {
                         selected.push(candidate.owner);
                         if selected.len() == limit {
                             return selected;
@@ -268,17 +268,42 @@ impl<'a> Selection<'a> {
         selected
     }
 
-    /// Prepare block-packing causal order when the captured population has
-    /// pool-internal parent edges. Conditional read-before-spend edges are
-    /// derived lazily only over the final selected transactions.
-    pub(super) fn for_block(&self) -> Result<BlockSelection<'_, 'a>, PackingError> {
-        let order = match self.dag() {
-            Some(graph) if !graph.parents.is_empty() => Some(self.causal_order(graph)?),
-            _ => None,
+    /// Pack eligible `Proposed` candidates within `limits` and apply
+    /// conditional read-before-spend ordering over the selected subset.
+    pub(super) fn pack_indices(
+        &self,
+        limits: TemplatePackingLimits,
+    ) -> Result<PackOutcome, PackingError> {
+        self.pack_indices_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
+    }
+
+    pub(super) fn pack_indices_bounded(
+        &self,
+        limits: TemplatePackingLimits,
+        max_consecutive_failures: usize,
+    ) -> Result<PackOutcome, PackingError> {
+        let outcome = match self.dag() {
+            Some(graph) if !graph.parents.is_empty() => {
+                let order = self.causal_order(graph)?;
+                let Some(run) = PackingRun::new(self, &order, limits)? else {
+                    return Ok(PackOutcome {
+                        selected: Vec::new(),
+                        completeness: PackingCompleteness::from_counts(
+                            0,
+                            order.eligible.len(),
+                            0,
+                            0,
+                        ),
+                    });
+                };
+                run.pack(max_consecutive_failures)?
+            }
+            _ => run::pack_independent(self, limits, max_consecutive_failures)?,
         };
-        Ok(BlockSelection {
-            selection: self,
-            order,
+        let selected = self.order_selected(outcome.selected)?;
+        Ok(PackOutcome {
+            selected,
+            completeness: outcome.completeness,
         })
     }
 }
@@ -373,53 +398,6 @@ fn package_order_key<'a>(
         },
         Reverse(index),
     )
-}
-
-/// Ordered candidate indices paired with the packing algorithm's cross-limit
-/// validity proof.
-pub(super) struct PackedIndices {
-    pub(super) indices: Vec<usize>,
-    pub(super) completeness: PackingCompleteness,
-}
-
-/// Prepared block-packing view over an immutable [`Selection`]. Conditional
-/// read-before-spend constraints are derived and applied only after block
-/// membership is fixed.
-pub(super) struct BlockSelection<'selection, 'owner> {
-    pub(super) selection: &'selection Selection<'owner>,
-    order: Option<CausalOrder>,
-}
-
-impl BlockSelection<'_, '_> {
-    pub(super) fn pack_indices(
-        self,
-        limits: TemplatePackingLimits,
-    ) -> Result<PackedIndices, PackingError> {
-        self.pack_indices_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
-    }
-
-    fn pack_indices_bounded(
-        self,
-        limits: TemplatePackingLimits,
-        max_consecutive_failures: usize,
-    ) -> Result<PackedIndices, PackingError> {
-        let outcome = if let Some(order) = &self.order {
-            let Some(run) = PackingRun::new(self.selection, order, limits)? else {
-                return Ok(PackedIndices {
-                    indices: Vec::new(),
-                    completeness: PackingCompleteness::from_counts(0, order.eligible.len(), 0, 0),
-                });
-            };
-            run.pack(max_consecutive_failures)?
-        } else {
-            run::pack_independent(self.selection, limits, max_consecutive_failures)?
-        };
-        let indices = self.selection.order_selected(outcome.selected)?;
-        Ok(PackedIndices {
-            indices,
-            completeness: outcome.completeness,
-        })
-    }
 }
 
 #[cfg(test)]

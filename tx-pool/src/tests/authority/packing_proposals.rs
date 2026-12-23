@@ -31,11 +31,11 @@ fn proposal_priority_does_not_require_a_readers_short_id_to_spend() {
     let captured = store.capture_accepted();
     let selection = Selection::new(&captured.owners, &captured.snapshot, 4).unwrap();
     assert_eq!(
-        selection.for_block().unwrap().proposal_short_ids(1),
+        selection.proposal_short_ids(1),
         vec![spender.proposal_short_id()]
     );
     assert_eq!(
-        selection.for_block().unwrap().proposal_short_ids(2),
+        selection.proposal_short_ids(2),
         vec![spender.proposal_short_id(), reader.proposal_short_id()]
     );
 }
@@ -48,9 +48,8 @@ fn proposal_prefix_keeps_a_shared_root_ahead_of_hundreds_of_children() {
     let mut owners = fixture(&parents, |index, size| (size as u64, 1, index as u64));
     phases(&mut owners, &[Status::Pending; 301]);
     let selection = Selection::new(&owners, &snapshot, 2).unwrap();
-    let block = selection.for_block().unwrap();
     for limit in [1, 2, 10, 300, 301, u64::MAX] {
-        let proposals = block.proposal_short_ids(limit);
+        let proposals = selection.proposal_short_ids(limit);
         assert_eq!(proposals.len(), (limit as usize).min(owners.len()));
         assert_eq!(proposals[0], owners[0].proposal());
         assert_eq!(
@@ -76,8 +75,7 @@ fn proposal_prefixes_cover_pending_closures_in_every_four_node_dag_and_phase() {
             });
             phases(&mut owners, &statuses);
             let selection = Selection::new(&owners, &snapshot, 4).unwrap();
-            let block = selection.for_block().unwrap();
-            let full = block.proposal_short_ids(u64::MAX);
+            let full = selection.proposal_short_ids(u64::MAX);
             assert_eq!(
                 full.len(),
                 statuses
@@ -86,7 +84,7 @@ fn proposal_prefixes_cover_pending_closures_in_every_four_node_dag_and_phase() {
                     .count()
             );
             for limit in 0..=5 {
-                let proposals = block.proposal_short_ids(limit);
+                let proposals = selection.proposal_short_ids(limit);
                 assert_eq!(proposals, full[..(limit as usize).min(full.len())]);
                 let mut seen = BTreeSet::new();
                 for id in proposals {
@@ -116,7 +114,6 @@ fn proposal_byte_prefix_does_not_depend_on_an_uncle_that_may_be_filtered() {
     });
     phases(&mut owners, &[Status::Pending; 3]);
     let selection = Selection::new(&owners, &snapshot, 3).unwrap();
-    let block = selection.for_block().unwrap();
     let root = owners[0].proposal();
     let uncle = BlockBuilder::default()
         .number(1)
@@ -133,7 +130,8 @@ fn proposal_byte_prefix_does_not_depend_on_an_uncle_that_may_be_filtered() {
         3 * proposal_bytes + ckb_types::core::UncleBlockView::serialized_size_in_block(),
     ] {
         let budget = OptionalContentBudget::new(&snapshot, base, base + bytes).unwrap();
-        let selected = block.proposal_short_ids(u64::try_from(budget.proposal_slots()).unwrap());
+        let selected =
+            selection.proposal_short_ids(u64::try_from(budget.proposal_slots()).unwrap());
         let fitted = budget
             .fit_uncles(&snapshot, selected, vec![uncle.clone()])
             .unwrap();
@@ -146,7 +144,11 @@ fn proposal_byte_prefix_does_not_depend_on_an_uncle_that_may_be_filtered() {
         if budget.proposal_slots() < 3 {
             assert!(
                 budget
-                    .fit_uncles(&snapshot, block.proposal_short_ids(3), vec![uncle.clone()])
+                    .fit_uncles(
+                        &snapshot,
+                        selection.proposal_short_ids(3),
+                        vec![uncle.clone()]
+                    )
                     .is_none()
             );
         }
@@ -186,9 +188,8 @@ fn proposal_prefix_drains_a_chain_through_the_real_proposal_window() {
             base.cloned_consensus(),
         );
         let selection = cache.selection(&owners, &snapshot, 8).unwrap();
-        let block = selection.for_block().unwrap();
-        let proposals = block.proposal_short_ids(2);
-        let packed = block
+        let proposals = selection.proposal_short_ids(2);
+        let packed = selection
             .pack_transactions(TemplatePackingLimits::new(usize::MAX, 2))
             .unwrap();
         assert_eq!(

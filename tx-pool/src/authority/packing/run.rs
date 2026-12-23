@@ -122,8 +122,8 @@ impl PackingCompleteness {
     }
 }
 
-pub(super) struct PackOutcome {
-    pub(super) selected: Vec<usize>,
+pub(in crate::authority) struct PackOutcome {
+    pub(in crate::authority) selected: Vec<usize>,
     pub(super) completeness: PackingCompleteness,
 }
 
@@ -614,10 +614,6 @@ impl<'selection, 'owner> PackingRun<'selection, 'owner> {
 
 /// Called only when a queued candidate permanently loses its own
 /// queue use. Child uses are monotone, so every retiring edge is visited once.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "All parents and overlay indices belong to the same compiled graph."
-)]
 fn retire_candidate(
     index: usize,
     states: &[CandidatePackingState],
@@ -625,17 +621,18 @@ fn retire_candidate(
     parents: &Links,
     stack: &mut Vec<usize>,
 ) -> Result<(), PackingError> {
-    if live_children[index] != 0 {
+    if live_children.get(index).copied() != Some(0) {
         return Ok(());
     }
     stack.clear();
     stack.push(index);
     while let Some(retired) = stack.pop() {
         for &parent in &parents[retired] {
-            live_children[parent] = live_children[parent]
-                .checked_sub(1)
+            let count = live_children
+                .get_mut(parent)
                 .ok_or(PackingError::Projection)?;
-            if live_children[parent] == 0 && !states[parent].queued() {
+            *count = count.checked_sub(1).ok_or(PackingError::Projection)?;
+            if *count == 0 && !states.get(parent).is_some_and(|s| s.queued()) {
                 stack.push(parent);
             }
         }

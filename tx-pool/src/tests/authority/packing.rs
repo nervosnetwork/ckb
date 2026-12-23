@@ -16,28 +16,27 @@ use ckb_types::{
 };
 use std::{collections::BTreeSet, sync::Arc};
 
-impl super::BlockSelection<'_, '_> {
+impl Selection<'_> {
     pub(in crate::authority::packing) fn proposal_short_ids(
         &self,
         limit: u64,
     ) -> Vec<ckb_types::packed::ProposalShortId> {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        self.selection
-            .proposals(limit)
+        self.proposals(limit)
             .into_iter()
             .map(|owner| owner.transaction.proposal_short_id_reader().to_entity())
             .collect()
     }
 
     pub(in crate::authority::packing) fn pack_transactions_with_failure_bound(
-        self,
+        &self,
         limits: TemplatePackingLimits,
         max_consecutive_failures: usize,
     ) -> Result<Vec<crate::TxEntry>, super::PackingError> {
-        let candidates = self.selection.candidates();
+        let candidates = self.candidates();
         let packed = self.pack_indices_bounded(limits, max_consecutive_failures)?;
         Ok(packed
-            .indices
+            .selected
             .into_iter()
             .filter_map(|index| candidates.get(index))
             .map(|candidate| {
@@ -109,8 +108,6 @@ fn uak_template_packer_selects_an_exact_fit_cpfp_package_parent_first() {
     let receipt = selection(&owners, &snapshot);
 
     let exact = receipt
-        .for_block()
-        .unwrap()
         .pack_transactions(TemplatePackingLimits::new(package_bytes, 30))
         .expect("the exact parent-child package fits");
     let exact_hashes = packed_hashes(&exact);
@@ -129,8 +126,6 @@ fn uak_template_packer_selects_an_exact_fit_cpfp_package_parent_first() {
 
     let one_byte_limit = package_bytes - 1;
     let one_byte_short = receipt
-        .for_block()
-        .unwrap()
         .pack_transactions(TemplatePackingLimits::new(one_byte_limit, u64::MAX))
         .expect("a one-byte-short limit is an ordinary packing result");
     let one_byte_hashes = packed_hashes(&one_byte_short);
@@ -152,8 +147,6 @@ fn uak_template_packer_selects_an_exact_fit_cpfp_package_parent_first() {
     );
 
     let one_cycle_short = receipt
-        .for_block()
-        .unwrap()
         .pack_transactions(TemplatePackingLimits::new(usize::MAX, 29))
         .expect("a one-cycle-short limit is an ordinary packing result");
     let one_cycle_hashes = packed_hashes(&one_cycle_short);
@@ -195,8 +188,6 @@ fn readers_order_shared_block_without_pinning_or_consuming_spender_budget() {
         let receipt = selection(&owners, &snapshot);
         for limit in [1, 2] {
             let packed = receipt
-                .for_block()
-                .unwrap()
                 .pack_transactions(TemplatePackingLimits::new(usize::MAX, limit))
                 .unwrap();
             let expected = match (phase, limit) {
@@ -228,8 +219,6 @@ fn readers_order_shared_block_without_pinning_or_consuming_spender_budget() {
     for capacity in [1, 64, 131] {
         let hashes = packed_hashes(
             &receipt
-                .for_block()
-                .unwrap()
                 .pack_transactions(TemplatePackingLimits::new(usize::MAX, capacity))
                 .unwrap(),
         );
@@ -256,8 +245,6 @@ fn readers_order_shared_block_without_pinning_or_consuming_spender_budget() {
         TemplatePackingLimits::new(usize::MAX, 1),
     ] {
         let packed = selection(&owners, &snapshot)
-            .for_block()
-            .unwrap()
             .pack_transactions_with_failure_bound(limits, 0)
             .unwrap();
         assert_eq!(packed_hashes(&packed), vec![spender.clone()]);
@@ -300,8 +287,6 @@ fn uak_template_packer_bounds_long_conditional_scc_fallback() {
 
     let (snapshot, owners) = capture(&authority);
     let packed = selection(&owners, &snapshot)
-        .for_block()
-        .unwrap()
         .pack_transactions(TemplatePackingLimits::new(usize::MAX, u64::MAX))
         .expect("the long conditional SCC uses the bounded deterministic fallback");
     assert_eq!(packed.len(), 1);
@@ -336,7 +321,6 @@ fn pack_fresh(
     fresh
         .pack_owners(&sel, captured, max_ancestors, limits)
         .unwrap()
-        .0
 }
 
 #[test]
@@ -402,11 +386,11 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
         let small = TemplatePackingLimits::new(586_000, 3_500_000_000);
         let mut warm_cache = Cache::default();
         let sel = warm_cache.selection_captured(&captured, 1_000).unwrap();
-        let (initial, _) = warm_cache.pack_owners(&sel, &captured, 1_000, big).unwrap();
+        let initial = warm_cache.pack_owners(&sel, &captured, 1_000, big).unwrap();
         assert_eq!(initial.len(), expect_initial_len, "groups={groups} initial");
         assert_eq!(initial[0].hash(), high_hash);
 
-        let (warm, _) = warm_cache
+        let warm = warm_cache
             .pack_owners(&sel, &captured, 1_000, small)
             .unwrap();
         let cold = pack_fresh(&captured, 1_000, small);
@@ -446,7 +430,7 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
         let sel = warm_cache
             .selection_captured(&captured, max_ancestors)
             .unwrap();
-        let (initial, _) = warm_cache
+        let initial = warm_cache
             .pack_owners(&sel, &captured, max_ancestors, big)
             .unwrap();
         assert_eq!(
@@ -454,7 +438,7 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
             if medium_count > 4_000 { 1 } else { 2 },
             "medium_count={medium_count}"
         );
-        let (warm, _) = warm_cache
+        let warm = warm_cache
             .pack_owners(&sel, &captured, max_ancestors, small)
             .unwrap();
         let cold = pack_fresh(&captured, max_ancestors, small);
@@ -731,7 +715,7 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
                     "independent capture skips CachedGraph"
                 );
             }
-            let (warm, _) = cache
+            let warm = cache
                 .pack_owners(&warm_sel, &captured, max_ancestors, limits)
                 .unwrap();
             let (used_bytes, used_cycles, _) = owner_totals(&warm);
@@ -813,7 +797,8 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
 
 #[test]
 fn cached_packed_validated_dao_tracks_cellbase_and_resets_on_invalidation() {
-    use super::{Cache, ValidatedDao};
+    use super::Cache;
+    use crate::authority::model::Error;
     use crate::authority::tests::common::{config, delete, install_snapshot, store, tx};
 
     let authority = store();
@@ -826,37 +811,54 @@ fn cached_packed_validated_dao_tracks_cellbase_and_resets_on_invalidation() {
     let cb_b = [0x22; 32];
     let dao_a = Byte32::new([0xaa; 32]);
     let dao_b = Byte32::new([0xbb; 32]);
+    let dao_c = Byte32::new([0xcc; 32]);
+    let dao_d = Byte32::new([0xdd; 32]);
 
-    // Cold pack starts with no cached DAO; recording directly in the returned
-    // slot enables warm hits for the matching cellbase.
+    // Cold pack runs `calc_dao` once and caches the DAO when all owners pass;
+    // a second call with the same cellbase hits without re-invoking `calc_dao`.
     let c1 = authority.capture_accepted();
-    let sel1 = cache.selection_captured(&c1, max_ancestors).unwrap();
-    let (_, dao_slot) = cache
-        .pack_owners(&sel1, &c1, max_ancestors, limits)
-        .unwrap();
-    assert!(dao_slot.is_none());
-    *dao_slot = Some(ValidatedDao::new(cb_a, dao_a.clone()));
+    let mut calls = 0usize;
+    {
+        let mut session = cache.begin(&c1, max_ancestors).unwrap();
+        let (_, dao) = session
+            .pack_with_dao(limits, cb_a, |_| -> Result<Byte32, Error> {
+                calls += 1;
+                Ok(dao_a.clone())
+            })
+            .unwrap();
+        assert_eq!((calls, dao), (1, dao_a.clone()));
 
-    let (_, hit_a) = cache
-        .pack_owners(&sel1, &c1, max_ancestors, limits)
-        .unwrap();
-    assert_eq!(hit_a.as_ref().and_then(|d| d.dao_for(cb_a)), Some(dao_a));
+        let (_, dao) = session
+            .pack_with_dao(limits, cb_a, |_| -> Result<Byte32, Error> {
+                calls += 1;
+                Ok(Byte32::zero())
+            })
+            .unwrap();
+        assert_eq!((calls, dao), (1, dao_a));
 
-    // Different cellbase hash misses DAO while still reusing packed transactions.
-    let (_, slot_b) = cache
-        .pack_owners(&sel1, &c1, max_ancestors, limits)
-        .unwrap();
-    assert!(slot_b.as_ref().and_then(|d| d.dao_for(cb_b)).is_none());
-    *slot_b = Some(ValidatedDao::new(cb_b, dao_b.clone()));
+        // Different cellbase hash misses DAO while still reusing packed owners.
+        let (_, dao) = session
+            .pack_with_dao(limits, cb_b, |_| -> Result<Byte32, Error> {
+                calls += 1;
+                Ok(dao_b.clone())
+            })
+            .unwrap();
+        assert_eq!((calls, dao), (2, dao_b.clone()));
+    }
 
     // Pure Pending churn preserves both CachedPacked and ValidatedDao.
     let pending = accept(&authority, tx(62_002), 800, 10, Status::Pending);
     let c2 = authority.capture_accepted();
-    let sel2 = cache.selection_captured(&c2, max_ancestors).unwrap();
-    let (_, hit_b) = cache
-        .pack_owners(&sel2, &c2, max_ancestors, limits)
-        .unwrap();
-    assert_eq!(hit_b.as_ref().and_then(|d| d.dao_for(cb_b)), Some(dao_b));
+    {
+        let mut session = cache.begin(&c2, max_ancestors).unwrap();
+        let (_, dao) = session
+            .pack_with_dao(limits, cb_b, |_| -> Result<Byte32, Error> {
+                calls += 1;
+                Ok(Byte32::zero())
+            })
+            .unwrap();
+        assert_eq!((calls, dao), (2, dao_b));
+    }
     delete(&authority, authority.must_owner(&pending)).unwrap();
 
     // Removing and re-adding Proposed tx invalidates CachedPacked and clears ValidatedDao.
@@ -865,22 +867,43 @@ fn cached_packed_validated_dao_tracks_cellbase_and_resets_on_invalidation() {
     delete(&authority, old).unwrap();
     accept(&authority, body, 500, 10, Status::Proposed);
     let c3 = authority.capture_accepted();
-    let sel3 = cache.selection_captured(&c3, max_ancestors).unwrap();
-    let (_, after_readd) = cache
-        .pack_owners(&sel3, &c3, max_ancestors, limits)
-        .unwrap();
-    assert!(after_readd.is_none());
-    *after_readd = Some(ValidatedDao::new(cb_b, Byte32::new([0xcc; 32])));
+    {
+        let mut session = cache.begin(&c3, max_ancestors).unwrap();
+        let (_, dao) = session
+            .pack_with_dao(limits, cb_b, |_| -> Result<Byte32, Error> {
+                calls += 1;
+                Ok(dao_c.clone())
+            })
+            .unwrap();
+        assert_eq!((calls, dao), (3, dao_c));
+    }
 
-    // Advancing chain view invalidates ValidatedDao.
+    // Advancing chain view invalidates ValidatedDao; filtering out an owner in
+    // `calc_dao` must NOT cache the partial DAO result.
     let next_snap = authority.snapshot().1;
     install_snapshot(&authority, next_snap, Vec::new()).unwrap();
     let c4 = authority.capture_accepted();
-    let sel4 = cache.selection_captured(&c4, max_ancestors).unwrap();
-    let (_, after_view) = cache
-        .pack_owners(&sel4, &c4, max_ancestors, limits)
-        .unwrap();
-    assert!(after_view.is_none());
+    {
+        let mut session = cache.begin(&c4, max_ancestors).unwrap();
+        let (filtered_owners, dao) = session
+            .pack_with_dao(limits, cb_b, |owners| -> Result<Byte32, Error> {
+                calls += 1;
+                owners.clear();
+                Ok(dao_d.clone())
+            })
+            .unwrap();
+        assert!(filtered_owners.is_empty());
+        assert_eq!((calls, dao), (4, dao_d.clone()));
+
+        // Because the previous call filtered owners, the next call must re-run `calc_dao`.
+        let (_, dao) = session
+            .pack_with_dao(limits, cb_b, |_| -> Result<Byte32, Error> {
+                calls += 1;
+                Ok(dao_d.clone())
+            })
+            .unwrap();
+        assert_eq!((calls, dao), (5, dao_d));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

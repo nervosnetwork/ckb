@@ -177,9 +177,7 @@ fn reference_pack(
 }
 
 fn packed(sel: &Selection<'_>, limits: TemplatePackingLimits, bound: usize) -> Vec<Byte32> {
-    sel.for_block()
-        .unwrap()
-        .pack_transactions_with_failure_bound(limits, bound)
+    sel.pack_transactions_with_failure_bound(limits, bound)
         .unwrap()
         .iter()
         .map(|e| e.transaction().hash())
@@ -399,8 +397,6 @@ fn targeted_package_order_and_budget_exhaustion_edge_cases() {
         let sel = Selection::new(&order, &snap, 3).unwrap();
         for (b, c) in [(bytes, u64::MAX), (usize::MAX, 200), (bytes, 200)] {
             let p = sel
-                .for_block()
-                .unwrap()
                 .pack_transactions(TemplatePackingLimits::new(b, c))
                 .unwrap();
             assert!(
@@ -427,8 +423,7 @@ fn targeted_package_order_and_budget_exhaustion_edge_cases() {
         assert_eq!(
             Selection::new(&owners, &snap, 2)
                 .unwrap()
-                .for_block()
-                .and_then(|b| b.pack_transactions(lim)),
+                .pack_transactions(lim),
             Err(PackingError::Arithmetic)
         );
     }
@@ -838,7 +833,7 @@ fn graph_cache_lifecycle_invalidation_proposal_views_and_duplicate_inputs() {
         }
         assert!(sel.candidates.iter().all(|c| c.status == status));
         assert_eq!(
-            sel.for_block().unwrap().proposal_short_ids(2).len(),
+            sel.proposal_short_ids(2).len(),
             if status == Status::Pending { 2 } else { 0 }
         );
         assert_eq!(
@@ -880,8 +875,7 @@ fn graph_cache_lifecycle_invalidation_proposal_views_and_duplicate_inputs() {
         ));
         if status == Status::Proposed {
             assert_eq!(
-                sel.for_block()
-                    .and_then(|b| b.pack_transactions(TemplatePackingLimits::new(usize::MAX, 2))),
+                sel.pack_transactions(TemplatePackingLimits::new(usize::MAX, 2)),
                 Err(PackingError::Projection)
             );
         }

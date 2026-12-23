@@ -66,13 +66,22 @@ before contending for `state` whenever `reorg.pending > 0`, while fast point
 reads (`observe_resolution`, `read_template_at`, `capture_summary`,
 `live_cell`, `compact_lookup`, `try_detail_without_rebuild`) never block on `ReorgGate`.
 
-`chain::commit_reconcile` runs in three phases:
+`chain::commit_reorg` runs in three phases via `PreparedReorg` / `PreparedFork`
+and `Store::commit_reorg_retry`:
 
-1. Build `ChainFacts` and compact detached transactions outside the lock.
-2. Under a shared read lock, compute owner edits, wake keys and effects.
-   [Proposal callbacks](EXECUTION.md) see the graph after those edits.
-3. Under the write lock, `ReconcilePlan::validate` checks the view and
-   intervening mutations. A stale plan retries under reorg priority.
+1. Build `PreparedReorg` (validating the fork and compacting detached
+   transactions once outside the lock, shared across outbox retries and any
+   bounded recovery fallback).
+2. Under a shared read lock, `plan_reconcile` computes owner edits, wake keys,
+   proposal updates and effects ([proposal callbacks](EXECUTION.md) see the
+   graph after those edits), then packages the notice into a `PreparedBatch`
+   outside the lock.
+3. Under the write lock, `Store::commit_reorg_retry` borrows `&mut plan`,
+   validates `ReconcilePlan::validate`, and commits via
+   `Commit::commit_lifecycle` (preflighting edits and reserving the prepared
+   notice before consuming the plan). On `Stale` or capacity retry, the write
+   lock drops before the discarded plan is deallocated, and a stale plan retries
+   under reorg priority.
 
 A forward block with unchanged script rules and no preaccepted owners may
 tolerate concurrent admissions. A new leaf that wakes an existing waiter
@@ -84,13 +93,19 @@ log means a missing or incompatible change, so the writer retries. Otherwise
 it checks each new owner against the block's transactions, spends and proposal
 statuses. Even a full log can prove a plan valid if all intervening changes fit.
 
-If reconciliation runs out of capacity, `commit_recover_bounded` captures
-candidates under a read guard and acquires reorg priority only on a stale retry.
-Detached bodies supersede matching owners. The priority sort and dependency sort
-run after releasing that guard. The writer checks the view and mutation epoch
-again before allocating arrival numbers, checking expiring peer bans and
-retaining the entries that fit. A writer that had already passed the gate can
-force a fresh capture.
+If reconciliation runs out of capacity, `commit_recover_bounded_fork` reuses the
+already-built `PreparedFork`, prepares its critical `PreparedBatch` outside the
+lock, captures candidates under a read guard, and acquires reorg priority only
+on a stale retry. Detached bodies supersede matching owners. Priority sorting,
+dependency sorting and arrival-number entry construction
+(`build_recovery_entries`) all run after releasing that guard. Under the write
+lock, `Store::commit_reorg_retry` borrows `&mut plan`, checks the view and
+mutation epoch again, and executes `Commit::replace_generation_for_recovery`
+(checking expiring peer bans, proposal short-ID uniqueness and `AccountUsage`
+limits, then bulk-installing the surviving `Phase::Resolve` entries in O(K) and
+retiring the previous state/queues off-lock). On `Stale`, the discarded recovery
+plan drops outside the write lock; a writer that had already passed the gate
+can force a fresh capture.
 
 ### Example: replacing an input spender
 

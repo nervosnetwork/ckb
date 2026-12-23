@@ -301,7 +301,8 @@ async fn missing_parent_clear_and_failed_build_preserve_template_safety() {
     driver.store.accept_proposed(child.clone());
     let owner = driver.store.must_owner(&child.hash());
     let mut acc = owner.accepted().unwrap().clone();
-    acc.parents.insert(hash_key(&tx(7198).hash()));
+    acc.parents
+        .insert(crate::authority::model::hash_key(&tx(7198).hash()));
     replace(&driver.store, owner, Phase::Accepted(acc));
     let mut reader = Box::pin(driver.read(deadline()));
     assert!(futures_util::poll!(reader.as_mut()).is_pending());

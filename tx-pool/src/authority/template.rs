@@ -2,20 +2,18 @@
 //! its lifecycle, selected owners and uncle source remain current.
 
 use super::{
-    model::{Entry, Error, hash_key},
-    packing::{Cache, TemplatePackingLimits, ValidatedDao},
+    model::{Entry, Error},
+    packing::{Cache, TemplatePackingLimits},
     store::{Store, read_rwlock_until},
 };
 use crate::{
-    block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate, TemplateWork},
+    block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate},
     error::BlockAssemblerError,
     util::block_offload,
 };
 use ckb_error::{AnyError, prelude::thiserror};
 use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
-use ckb_snapshot::Snapshot;
 use ckb_systemtime::unix_time_as_millis;
-use ckb_types::{core::TransactionView, packed::Bytes as PackedBytes};
 use ckb_verification::cache::{ScriptVerificationProof, TxVerificationCache};
 use std::{
     sync::{
@@ -51,6 +49,10 @@ pub(crate) struct TemplateSource {
 }
 
 impl TemplateSource {
+    pub(crate) fn view(&self) -> u64 {
+        self.view
+    }
+
     /// Build template validity sources and script proofs directly from the
     /// disjoint proposal (`Pending`) and final selected (`Proposed`) owners.
     fn from_selected<'s>(
@@ -81,12 +83,6 @@ impl TemplateSource {
             proofs,
         )
     }
-}
-
-/// Reusable view-scoped mandatory block header/body payloads.
-struct MandatoryParts {
-    cellbase: TransactionView,
-    extension: Option<PackedBytes>,
 }
 
 /// One build and the exact sources that authorize its publication and pruning.
@@ -152,12 +148,7 @@ impl Driver {
     }
 
     pub(super) fn uncle(&self, uncle: crate::block_assembler::BoundedCandidateUncle) {
-        match self
-            .assembler
-            .candidate_uncles
-            .lock()
-            .try_insert_bounded(uncle)
-        {
+        match self.assembler.insert_uncle(uncle) {
             Ok(true) => self.requested.notify_one(),
             Ok(false) => {}
             Err(error) => ckb_logger::warn!("candidate uncle unavailable: {error:?}"),
@@ -245,123 +236,34 @@ impl Driver {
         }
     }
 
-    /// Mandatory parts depend only on this lifecycle view and immutable
-    /// assembler configuration. Clone compact payloads without retaining the
-    /// previous template's transaction, proposal, or uncle collections.
-    fn mandatory_parts(
-        &self,
-        view: u64,
-        snapshot: &Snapshot,
-    ) -> Result<MandatoryParts, BuildError> {
-        let reused = {
-            let current = self.assembler.current.read();
-            current
-                .as_ref()
-                .filter(|current| current.source.view == view)
-                .map(|current| MandatoryParts {
-                    cellbase: current.cellbase.clone(),
-                    extension: current.extension.clone(),
-                })
-        };
-        match reused {
-            Some(parts) => Ok(parts),
-            None => Ok(MandatoryParts {
-                cellbase: BlockAssembler::build_cellbase(&self.assembler.config, snapshot)?,
-                extension: BlockAssembler::build_extension(snapshot)?,
-            }),
-        }
-    }
-
     fn prepare(&self, packing: &mut Cache) -> Result<PreparedTemplate, BuildError> {
         let captured = self.store.capture_accepted();
-        let selection = packing.selection_captured(&captured, self.max_ancestors)?;
-        let snapshot = &captured.snapshot;
-        let epoch = BlockAssembler::next_epoch(snapshot)?;
-        let (prepared_uncles, prune) =
-            self.assembler
-                .prepare_uncles(snapshot, &epoch)
-                .map_err(|error| {
-                    BuildError::Assembly(
-                        ckb_error::OtherError::new(format!("uncle preparation: {error:?}")).into(),
-                    )
-                })?;
-        let mandatory = self.mandatory_parts(captured.view, snapshot)?;
-        let maximum = BlockAssembler::max_block_bytes(snapshot)?;
-        let fixed_size = BlockAssembler::basic_block_size(
-            mandatory.cellbase.data(),
-            &[],
-            std::iter::empty(),
-            mandatory.extension.as_ref(),
-        );
-        let budget =
-            crate::block_assembler::OptionalContentBudget::new(snapshot, fixed_size, maximum)
-                .ok_or(BlockAssemblerError::Overflow)?;
-        let selected_proposals = selection.proposals(budget.proposal_slots());
+        let mut session = packing.begin(&captured, self.max_ancestors)?;
+        let mut draft = self
+            .assembler
+            .begin_template(&captured.snapshot, captured.view)?;
+        let selected_proposals = session.proposals(draft.proposal_slots());
         let proposals = selected_proposals
             .iter()
             .map(|owner| {
                 ckb_types::prelude::Reader::to_entity(&owner.transaction.proposal_short_id_reader())
             })
             .collect();
-        let optional = budget
-            .fit_uncles(snapshot, proposals, prepared_uncles)
-            .ok_or(BlockAssemblerError::Overflow)?;
-        let limits = TemplatePackingLimits::new(
-            maximum
-                .checked_sub(optional.total_size)
-                .ok_or(BlockAssemblerError::Overflow)?,
-            snapshot.consensus().max_block_cycles(),
-        );
-        let (mut packed_owners, validated_dao) =
-            packing.pack_owners(&selection, &captured, self.max_ancestors, limits)?;
-        let cellbase_hash = hash_key(&mandatory.cellbase.witness_hash());
-        // Compute DAO only when not already validated for this exact
-        // `(view, proposed_revision, cellbase, selected)` cut.
-        let dao = match validated_dao
-            .as_ref()
-            .and_then(|cached| cached.dao_for(cellbase_hash))
-        {
-            Some(dao) => dao,
-            None => {
-                let original_len = packed_owners.len();
-                let dao = BlockAssembler::calc_dao(
-                    snapshot,
-                    &epoch,
-                    mandatory.cellbase.clone(),
-                    &mut packed_owners,
-                    &self.assembler.cell_liveness_memo,
-                )?;
-                if packed_owners.len() == original_len {
-                    *validated_dao = Some(ValidatedDao::new(cellbase_hash, dao.clone()));
-                }
-                dao
-            }
-        };
+        let (tx_bytes, tx_cycles) = draft.fit_proposals(proposals)?;
+        let limits = TemplatePackingLimits::new(tx_bytes, tx_cycles);
+        let (packed_owners, dao) =
+            session.pack_with_dao(limits, draft.cellbase_hash(), |owners| {
+                draft.calc_dao(owners).map_err(BuildError::Assembly)
+            })?;
         let (source, proofs) = TemplateSource::from_selected(
             captured.view,
             captured.accepted_detach_revision,
             selected_proposals.iter().copied(),
             &packed_owners,
         );
-        // Work IDs and timestamp belong to this publication attempt, not the
-        // reused mandatory parts.
-        let work_id = BlockAssembler::next_work_id(&self.assembler.work_id)?;
-        let current = CurrentTemplate::build(
-            TemplateWork {
-                snapshot,
-                epoch: &epoch,
-                cellbase: mandatory.cellbase,
-                extension: mandatory.extension,
-                work_id,
-                dao,
-                current_time: unix_time_as_millis(),
-            },
-            &packed_owners,
-            &optional,
-            source,
-        )?;
+        let (current, prune) = draft.finish(&packed_owners, dao, source)?;
         Ok(PreparedTemplate {
-            current: Arc::new(current),
+            current,
             prune,
             proofs,
         })
@@ -408,7 +310,7 @@ impl Driver {
     async fn coalesce(&self, view: u64) {
         // Disabling miner delivery must leave the background batching bound
         // intact. Explicit requests and tip changes still bypass this wait.
-        let millis = match self.assembler.config.update_interval_millis {
+        let millis = match self.assembler.update_interval_millis() {
             0 => MAX_COALESCE_INTERVAL_MILLIS,
             interval => interval.min(MAX_COALESCE_INTERVAL_MILLIS),
         };
@@ -438,13 +340,7 @@ impl Driver {
         loop {
             if coalesce {
                 let view = self.store.view();
-                let current_view = self
-                    .assembler
-                    .current
-                    .read()
-                    .as_ref()
-                    .map(|current| current.source.view);
-                if current_view == Some(view) {
+                if self.assembler.current_view() == Some(view) {
                     self.coalesce(view).await;
                 }
             }
@@ -494,7 +390,7 @@ impl Driver {
     }
 
     async fn notify(self: Arc<Self>) -> Result<(), Error> {
-        let interval = Duration::from_millis(self.assembler.config.update_interval_millis);
+        let interval = Duration::from_millis(self.assembler.update_interval_millis());
         let cooldown = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(cooldown);
         let mut cooling = false;

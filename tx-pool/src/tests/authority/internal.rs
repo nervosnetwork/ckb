@@ -4,7 +4,7 @@
 use super::super::{
     jobs::Verified,
     model::{self, Error, OutPointKey, Premises, Resolved, Status},
-    packing::{BlockSelection, PackingError, Selection, TemplatePackingLimits},
+    packing::{PackingError, Selection, TemplatePackingLimits},
     store::{DependencyFacts, Store},
 };
 use crate::{TxEntry, util::compact_packed};
@@ -119,15 +119,15 @@ impl<'a> Selection<'a> {
     }
 }
 
-impl BlockSelection<'_, '_> {
+impl Selection<'_> {
     pub(in crate::authority) fn pack_transactions(
-        self,
+        &self,
         limits: TemplatePackingLimits,
     ) -> Result<Vec<TxEntry>, PackingError> {
-        let candidates = self.selection.candidates();
+        let candidates = self.candidates();
         let packed = self.pack_indices(limits)?;
         Ok(packed
-            .indices
+            .selected
             .into_iter()
             .filter_map(|index| candidates.get(index))
             .map(|candidate| {
@@ -173,8 +173,6 @@ impl Pool {
             } = self.store.capture_accepted();
             let selection = Selection::new(&owners, &snapshot, self.config.max_ancestors_count)?;
             selection
-                .for_block()
-                .map_err(Error::from)?
                 .pack_transactions(TemplatePackingLimits::new(
                     bytes.unwrap_or_else(|| snapshot.consensus().max_block_bytes()) as usize,
                     snapshot.consensus().max_block_cycles(),

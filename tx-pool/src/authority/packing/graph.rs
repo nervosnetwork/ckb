@@ -24,8 +24,8 @@ impl Links {
 
     /// Build compact CSR adjacency directly in place using `offsets` as write
     /// cursors and shifting them right by one slot once filled, avoiding a
-    /// temporary `cursors` buffer and third rewind pass. When `second` is
-    /// non-empty, snapshots the exact split boundary after writing `first`.
+    /// temporary `cursors` buffer and third rewind pass. When `has_second` is
+    /// true, snapshots the exact split boundary after writing `first`.
     #[expect(
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,
@@ -33,11 +33,12 @@ impl Links {
     )]
     fn build_csr(
         len: usize,
-        first: &[(usize, usize)],
-        second: &[(usize, usize)],
+        first: impl Iterator<Item = (usize, usize)> + Clone,
+        second: impl Iterator<Item = (usize, usize)> + Clone,
+        has_second: bool,
     ) -> Result<(Self, Option<Vec<usize>>), PackingError> {
         let mut offsets = vec![0usize; len.checked_add(1).ok_or(PackingError::Arithmetic)?];
-        for &(from, to) in first.iter().chain(second.iter()) {
+        for (from, to) in first.clone().chain(second.clone()) {
             if from >= len || to >= len {
                 return Err(PackingError::Projection);
             }
@@ -51,12 +52,12 @@ impl Links {
                 .ok_or(PackingError::Arithmetic)?;
         }
         let mut values = vec![0usize; offsets[len]];
-        for &(from, to) in first {
+        for (from, to) in first {
             values[offsets[from]] = to;
             offsets[from] += 1;
         }
-        let split = (!second.is_empty()).then(|| offsets[..len].to_vec());
-        for &(from, to) in second {
+        let split = has_second.then(|| offsets[..len].to_vec());
+        for (from, to) in second {
             values[offsets[from]] = to;
             offsets[from] += 1;
         }
@@ -74,68 +75,24 @@ impl Links {
     }
 
     pub(super) fn from_edges(len: usize, edges: &[(usize, usize)]) -> Result<Self, PackingError> {
-        Self::build_csr(len, edges, &[]).map(|(links, _)| links)
-    }
-
-    /// Transpose row slices `(parent, children)` into compact adjacency of size
-    /// `len`, keeping targets accepted by `include`. Reuses `offsets` as write
-    /// cursors and shifts right on completion, avoiding a temporary cursor vector.
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        reason = "All row indices and targets come from validated 0..len endpoints; prefix sums match emitted edges exactly."
-    )]
-    fn transpose_rows<'a>(
-        len: usize,
-        child_counts: impl Iterator<Item = usize>,
-        rows: impl Iterator<Item = (usize, &'a [usize])>,
-        mut include: impl FnMut(usize) -> bool,
-    ) -> Self {
-        let mut offsets = vec![0usize; len + 1];
-        for child in child_counts {
-            offsets[child + 1] += 1;
-        }
-        for index in 0..len {
-            offsets[index + 1] += offsets[index];
-        }
-        let mut values = vec![0; offsets[len]];
-        for (parent, children) in rows {
-            for &child in children {
-                if include(child) {
-                    values[offsets[child]] = parent;
-                    offsets[child] += 1;
-                }
-            }
-        }
-        if len > 0 {
-            offsets.copy_within(0..len, 1);
-            offsets[0] = 0;
-        }
-        Self {
-            offsets,
-            edges: values,
-        }
+        Self::build_csr(len, edges.iter().copied(), std::iter::empty(), false)
+            .map(|(links, _)| links)
     }
 
     /// Transpose all edges into compact adjacency. Incoming rows stay sorted
     /// because source indices are visited in ascending order.
-    pub(super) fn reversed(&self) -> Self {
-        Self::transpose_rows(
-            self.len(),
-            self.edges.iter().copied(),
-            self.iter().enumerate(),
-            |_| true,
-        )
+    pub(super) fn reversed(&self) -> Result<Self, PackingError> {
+        let transposed = self
+            .iter()
+            .enumerate()
+            .flat_map(|(parent, children)| children.iter().map(move |&child| (child, parent)));
+        Self::build_csr(self.len(), transposed, std::iter::empty(), false).map(|(links, _)| links)
     }
 
     /// Transpose only edges `(u, v)` whose source `u` is listed in `nodes` and
     /// whose target `v` is active in `in_subset`. Offset tables stay `O(len)`
     /// for direct local-index addressing while edge scanning and storage scale
     /// with `|E(subset)|`.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "in_subset.len() == len and every node in nodes is validated < len before indexing."
-    )]
     pub(super) fn reversed_subset(
         &self,
         in_subset: &[bool],
@@ -145,15 +102,14 @@ impl Links {
         if in_subset.len() != len || nodes.iter().any(|&node| node >= len) {
             return Err(PackingError::Projection);
         }
-        Ok(Self::transpose_rows(
-            len,
-            nodes
+        let transposed = nodes.iter().copied().flat_map(|parent| {
+            self[parent]
                 .iter()
-                .flat_map(move |&parent| self[parent].iter().copied())
-                .filter(|&child| in_subset[child]),
-            nodes.iter().map(|&parent| (parent, &self[parent])),
-            |child| in_subset[child],
-        ))
+                .copied()
+                .filter(|&child| in_subset.get(child).copied().unwrap_or(false))
+                .map(move |child| (child, parent))
+        });
+        Self::build_csr(len, transposed, std::iter::empty(), false).map(|(links, _)| links)
     }
 
     /// Unprioritized Kahn traversal consuming `indegree`. Invokes `visit(node)`
@@ -209,7 +165,12 @@ impl SplitLinks {
         conditional: &[(usize, usize)],
         causal: &[(usize, usize)],
     ) -> Result<Self, PackingError> {
-        let (links, causal_starts) = Links::build_csr(len, conditional, causal)?;
+        let (links, causal_starts) = Links::build_csr(
+            len,
+            conditional.iter().copied(),
+            causal.iter().copied(),
+            !causal.is_empty(),
+        )?;
         debug_assert!(causal_starts.as_ref().is_none_or(|starts| {
             starts.iter().enumerate().all(|(node, &start)| {
                 links.offsets.get(node).copied().unwrap_or(0) <= start
@@ -231,29 +192,29 @@ impl SplitLinks {
         &self.links
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        reason = "node is a validated graph index; causal_starts and offsets delimit a valid suffix of links.edges."
-    )]
     pub(super) fn causal_children(&self, node: usize) -> &[usize] {
         let Some(starts) = &self.causal_starts else {
             return &[];
         };
-        &self.links.edges[starts[node]..self.links.offsets[node + 1]]
+        let (Some(&start), Some(&end)) = (
+            starts.get(node),
+            node.checked_add(1)
+                .and_then(|next| self.links.offsets.get(next)),
+        ) else {
+            return &[];
+        };
+        self.links.edges.get(start..end).unwrap_or(&[])
     }
 }
 
 impl Index<usize> for Links {
     type Output = [usize];
 
-    #[expect(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        reason = "Callers use indices from this graph. Private offsets have len + 1 elements and delimit valid edge slices."
-    )]
     fn index(&self, index: usize) -> &Self::Output {
-        &self.edges[self.offsets[index]..self.offsets[index + 1]]
+        let Some(&[start, end]) = self.offsets.get(index..).and_then(<[usize]>::first_chunk) else {
+            return &[];
+        };
+        self.edges.get(start..end).unwrap_or(&[])
     }
 }
 
@@ -312,7 +273,7 @@ impl Graph {
         // Parent rows retain accepted.parents' hash order. Transposition visits
         // children by candidate index, matching the original child row order.
         let parents = Links { offsets, edges };
-        let children = parents.reversed();
+        let children = parents.reversed()?;
         Ok((parents, children, indegree))
     }
 

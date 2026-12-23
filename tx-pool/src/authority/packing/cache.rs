@@ -5,7 +5,7 @@
 //!   `Proposed` membership changed since the last template build.
 
 use super::{
-    Candidate, Graph, PackedIndices, PackingCompleteness, Selection, SelectionGraph,
+    Candidate, Graph, PackOutcome, PackingCompleteness, Selection, SelectionGraph,
     TemplatePackingLimits,
 };
 use crate::{
@@ -93,17 +93,17 @@ impl PackedKey {
 /// Validated block DAO field paired with the exact cellbase identity it was
 /// computed against. Recorded only when `BlockAssembler::calc_dao` retains all
 /// packed transactions without filtering.
-pub(in crate::authority) struct ValidatedDao {
+struct ValidatedDao {
     cellbase_hash: [u8; 32],
     dao: Byte32,
 }
 
 impl ValidatedDao {
-    pub(in crate::authority) fn new(cellbase_hash: [u8; 32], dao: Byte32) -> Self {
+    fn new(cellbase_hash: [u8; 32], dao: Byte32) -> Self {
         Self { cellbase_hash, dao }
     }
 
-    pub(in crate::authority) fn dao_for(&self, cellbase_hash: [u8; 32]) -> Option<Byte32> {
+    fn dao_for(&self, cellbase_hash: [u8; 32]) -> Option<Byte32> {
         (self.cellbase_hash == cellbase_hash).then(|| self.dao.clone())
     }
 }
@@ -151,7 +151,115 @@ pub(in crate::authority) struct Cache {
     packed: Option<CachedPacked>,
 }
 
+/// Scoped template-packing session borrowing [`Cache`] for one [`Captured`] cut.
+///
+/// Encapsulates proposal selection, `CachedPacked` lookup/update, and
+/// `ValidatedDao` caching behind one cohesive boundary so callers never manage
+/// cache keys or DAO invalidation manually.
+pub(in crate::authority) struct PackingSession<'cache, 'captured> {
+    selection: Selection<'captured>,
+    key: PackedKey,
+    packed: &'cache mut Option<CachedPacked>,
+}
+
+impl<'captured> PackingSession<'_, 'captured> {
+    pub(in crate::authority) fn proposals(
+        &self,
+        limit: usize,
+    ) -> Vec<&'captured Arc<model::Entry>> {
+        self.selection.proposals(limit)
+    }
+
+    /// Pack eligible `Proposed` owners within `limits` and resolve their block
+    /// DAO field, reusing both cached packed owners and any validated DAO
+    /// computed for `cellbase_hash` on this `(view, proposed_revision)` cut.
+    /// Records the DAO only when `calc_dao` retains every packed owner.
+    pub(in crate::authority) fn pack_with_dao<E: From<Error>>(
+        &mut self,
+        limits: TemplatePackingLimits,
+        cellbase_hash: [u8; 32],
+        calc_dao: impl FnOnce(&mut Vec<Arc<model::Entry>>) -> Result<Byte32, E>,
+    ) -> Result<(Vec<Arc<model::Entry>>, Byte32), E> {
+        let (mut owners, validated_dao) = self.pack_owners(limits).map_err(E::from)?;
+        if let Some(dao) = validated_dao
+            .as_ref()
+            .and_then(|cached| cached.dao_for(cellbase_hash))
+        {
+            return Ok((owners, dao));
+        }
+        let original_len = owners.len();
+        let dao = calc_dao(&mut owners)?;
+        if owners.len() == original_len {
+            *validated_dao = Some(ValidatedDao::new(cellbase_hash, dao.clone()));
+        }
+        Ok((owners, dao))
+    }
+
+    fn pack_owners(
+        &mut self,
+        limits: TemplatePackingLimits,
+    ) -> Result<(Vec<Arc<model::Entry>>, &mut Option<ValidatedDao>), Error> {
+        if let Some(owners) = self
+            .packed
+            .as_ref()
+            .and_then(|cached| cached.upgrade_owners(self.key, limits))
+        {
+            let cached = self.packed.as_mut().ok_or(Error::Fault("packed cache"))?;
+            return Ok((owners, &mut cached.validated_dao));
+        }
+        let PackOutcome {
+            selected,
+            completeness,
+        } = self.selection.pack_indices(limits)?;
+        let candidates = self.selection.candidates();
+        let mut owners = Vec::with_capacity(selected.len());
+        let mut weak_owners = Vec::with_capacity(selected.len());
+        for idx in selected {
+            let owner = candidates
+                .get(idx)
+                .ok_or(Error::Fault("packed candidate index"))?
+                .owner();
+            owners.push(Arc::clone(owner));
+            weak_owners.push(Arc::downgrade(owner));
+        }
+        let cached = self.packed.insert(CachedPacked {
+            key: self.key,
+            built_limits: limits,
+            completeness,
+            owners: weak_owners,
+            validated_dao: None,
+        });
+        Ok((owners, &mut cached.validated_dao))
+    }
+}
+
 impl Cache {
+    /// Start one scoped packing session for `captured`, updating incremental
+    /// proposal statuses and invalidating stale packed/DAO entries automatically.
+    pub(in crate::authority) fn begin<'cache, 'captured>(
+        &'cache mut self,
+        captured: &'captured Captured,
+        max_ancestors: usize,
+    ) -> Result<PackingSession<'cache, 'captured>, Error> {
+        let key = PackedKey::from_captured(captured, max_ancestors);
+        if self.packed.as_ref().is_some_and(|cached| cached.key != key) {
+            self.packed = None;
+        }
+        let selection = Self::build_selection(
+            &mut self.graph,
+            &mut self.proposals,
+            &captured.owners,
+            &captured.snapshot,
+            max_ancestors,
+            captured.dependencies,
+        )?;
+        Ok(PackingSession {
+            selection,
+            key,
+            packed: &mut self.packed,
+        })
+    }
+
     #[cfg(test)]
     pub(in crate::authority) fn selection<'a>(
         &mut self,
@@ -159,7 +267,14 @@ impl Cache {
         snapshot: &Snapshot,
         max_ancestors: usize,
     ) -> Result<Selection<'a>, Error> {
-        self.selection_with(owners, snapshot, max_ancestors, DependencyFacts::default())
+        Self::build_selection(
+            &mut self.graph,
+            &mut self.proposals,
+            owners,
+            snapshot,
+            max_ancestors,
+            DependencyFacts::default(),
+        )
     }
 
     #[cfg(test)]
@@ -178,35 +293,30 @@ impl Cache {
         self.packed.as_ref()?.upgrade_owners(key, limits)
     }
 
-    /// Return ordered packed owners and a mutable slot for their validated DAO
-    /// field. Cached entries retain only `Weak<Entry>` handles so evicted
-    /// transactions and resolved-transaction projections never stay resident.
+    #[cfg(test)]
     pub(in crate::authority) fn pack_owners(
         &mut self,
         selection: &Selection<'_>,
         captured: &Captured,
         max_ancestors: usize,
         limits: TemplatePackingLimits,
-    ) -> Result<(Vec<Arc<model::Entry>>, &mut Option<ValidatedDao>), Error> {
+    ) -> Result<Vec<Arc<model::Entry>>, Error> {
         let key = PackedKey::from_captured(captured, max_ancestors);
         if let Some(owners) = self
             .packed
             .as_ref()
             .and_then(|cached| cached.upgrade_owners(key, limits))
         {
-            let cached = self.packed.as_mut().ok_or(Error::Fault("packed cache"))?;
-            return Ok((owners, &mut cached.validated_dao));
+            return Ok(owners);
         }
-        let PackedIndices {
-            indices,
+        let PackOutcome {
+            selected,
             completeness,
-        } = selection
-            .for_block()
-            .and_then(|block| block.pack_indices(limits))?;
+        } = selection.pack_indices(limits)?;
         let candidates = selection.candidates();
-        let mut owners = Vec::with_capacity(indices.len());
-        let mut weak_owners = Vec::with_capacity(indices.len());
-        for idx in indices {
+        let mut owners = Vec::with_capacity(selected.len());
+        let mut weak_owners = Vec::with_capacity(selected.len());
+        for idx in selected {
             let owner = candidates
                 .get(idx)
                 .ok_or(Error::Fault("packed candidate index"))?
@@ -214,16 +324,17 @@ impl Cache {
             owners.push(Arc::clone(owner));
             weak_owners.push(Arc::downgrade(owner));
         }
-        let cached = self.packed.insert(CachedPacked {
+        self.packed = Some(CachedPacked {
             key,
             built_limits: limits,
             completeness,
             owners: weak_owners,
             validated_dao: None,
         });
-        Ok((owners, &mut cached.validated_dao))
+        Ok(owners)
     }
 
+    #[cfg(test)]
     pub(in crate::authority) fn selection_captured<'a>(
         &mut self,
         captured: &'a Captured,
@@ -233,7 +344,9 @@ impl Cache {
         if self.packed.as_ref().is_some_and(|cached| cached.key != key) {
             self.packed = None;
         }
-        self.selection_with(
+        Self::build_selection(
+            &mut self.graph,
+            &mut self.proposals,
             &captured.owners,
             &captured.snapshot,
             max_ancestors,
@@ -241,29 +354,30 @@ impl Cache {
         )
     }
 
-    fn selection_with<'a>(
-        &mut self,
+    fn build_selection<'a>(
+        cached_graph: &mut Option<CachedGraph>,
+        proposals: &mut CachedProposals,
         owners: &'a [Arc<model::Entry>],
         snapshot: &Snapshot,
         max_ancestors: usize,
         dependencies: DependencyFacts,
     ) -> Result<Selection<'a>, Error> {
-        self.proposals.update(snapshot.proposals());
-        let candidates = Candidate::capture_with(owners, |id| self.proposals.status(id));
+        proposals.update(snapshot.proposals());
+        let candidates = Candidate::capture_with(owners, |id| proposals.status(id));
         let graph = if dependencies.no_pool_parents {
-            self.graph = None;
+            *cached_graph = None;
             Graph::check_independent(&candidates, max_ancestors)?;
             SelectionGraph::Independent
         } else {
-            let dag = match &self.graph {
+            let dag = match cached_graph {
                 Some(cached) if cached.matches(&candidates, max_ancestors) => {
                     Arc::clone(&cached.graph)
                 }
                 _ => {
                     // Release obsolete derivations before building their replacement.
-                    self.graph = None;
+                    *cached_graph = None;
                     let dag = Arc::new(Graph::new(&candidates, max_ancestors)?);
-                    self.graph = Some(CachedGraph {
+                    *cached_graph = Some(CachedGraph {
                         graph: Arc::clone(&dag),
                         sources: candidates
                             .iter()

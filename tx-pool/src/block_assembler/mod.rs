@@ -120,6 +120,93 @@ pub(crate) struct FittedOptionalContent {
     pub(crate) total_size: usize,
 }
 
+/// Staged block-template draft owned by one build pass of `authority::template::Driver`.
+///
+/// Encapsulates epoch calculation, candidate uncle preparation, view-scoped
+/// cellbase/extension reuse, optional-content byte budgeting, DAO calculation,
+/// and work-ID allocation behind four declarative steps:
+/// `begin_template -> fit_proposals -> calc_dao -> finish`.
+pub(crate) struct TemplateDraft<'a> {
+    assembler: &'a BlockAssembler,
+    snapshot: &'a Snapshot,
+    epoch: EpochExt,
+    cellbase: TransactionView,
+    extension: Option<packed::Bytes>,
+    maximum_bytes: usize,
+    budget: OptionalContentBudget,
+    prepared_uncles: Vec<UncleBlockView>,
+    prune: CandidateUnclePrune,
+    optional: Option<FittedOptionalContent>,
+}
+
+impl TemplateDraft<'_> {
+    pub(crate) fn proposal_slots(&self) -> usize {
+        self.budget.proposal_slots()
+    }
+
+    pub(crate) fn cellbase_hash(&self) -> [u8; 32] {
+        self.cellbase.witness_hash().unpack()
+    }
+
+    /// Fit `proposals` and compatible candidate uncles into this block's byte
+    /// budget, returning the remaining `(serialized_bytes, cycles)` capacity
+    /// available for packed transactions.
+    pub(crate) fn fit_proposals(
+        &mut self,
+        proposals: Vec<ProposalShortId>,
+    ) -> Result<(usize, u64), BlockAssemblerError> {
+        let uncles = std::mem::take(&mut self.prepared_uncles);
+        let optional = self
+            .budget
+            .fit_uncles(self.snapshot, proposals, uncles)
+            .ok_or(BlockAssemblerError::Overflow)?;
+        let tx_bytes = self
+            .maximum_bytes
+            .checked_sub(optional.total_size)
+            .ok_or(BlockAssemblerError::Overflow)?;
+        self.optional = Some(optional);
+        Ok((tx_bytes, self.snapshot.consensus().max_block_cycles()))
+    }
+
+    pub(crate) fn calc_dao(
+        &self,
+        owners: &mut Vec<Arc<crate::authority::Entry>>,
+    ) -> Result<packed::Byte32, AnyError> {
+        BlockAssembler::calc_dao(
+            self.snapshot,
+            &self.epoch,
+            self.cellbase.clone(),
+            owners,
+            &self.assembler.cell_liveness_memo,
+        )
+    }
+
+    pub(crate) fn finish(
+        self,
+        selected: &[Arc<crate::authority::Entry>],
+        dao: packed::Byte32,
+        source: crate::authority::TemplateSource,
+    ) -> Result<(Arc<CurrentTemplate>, CandidateUnclePrune), BlockAssemblerError> {
+        let optional = self.optional.ok_or(BlockAssemblerError::Overflow)?;
+        let work_id = BlockAssembler::next_work_id(&self.assembler.work_id)?;
+        let current = CurrentTemplate::build(
+            TemplateWork {
+                snapshot: self.snapshot,
+                epoch: &self.epoch,
+                cellbase: self.cellbase,
+                extension: self.extension,
+                work_id,
+                dao,
+                current_time: unix_time_as_millis(),
+            },
+            selected,
+            &optional,
+            source,
+        )?;
+        Ok((Arc::new(current), self.prune))
+    }
+}
+
 /// Block generator
 #[derive(Clone)]
 pub struct BlockAssembler {
@@ -210,6 +297,69 @@ impl BlockAssembler {
         let _ = Self::next_work_id(work_id)?;
         let _ = CurrentTemplate::header_bounds(&snapshot, unix_time_as_millis())?;
         Ok(())
+    }
+
+    /// Begin staging one template build for `(snapshot, view)`, reusing
+    /// view-scoped cellbase and extension payloads when `self.current` matches
+    /// `view`.
+    pub(crate) fn begin_template<'a>(
+        &'a self,
+        snapshot: &'a Snapshot,
+        view: u64,
+    ) -> Result<TemplateDraft<'a>, AnyError> {
+        let epoch = Self::next_epoch(snapshot)?;
+        let (prepared_uncles, prune) = self
+            .prepare_uncles(snapshot, &epoch)
+            .map_err(|error| ckb_error::OtherError::new(format!("uncle preparation: {error:?}")))?;
+        let reused = {
+            let current = self.current.read();
+            current
+                .as_ref()
+                .filter(|current| current.source.view() == view)
+                .map(|current| (current.cellbase.clone(), current.extension.clone()))
+        };
+        let (cellbase, extension) = match reused {
+            Some(parts) => parts,
+            None => (
+                Self::build_cellbase(&self.config, snapshot)?,
+                Self::build_extension(snapshot)?,
+            ),
+        };
+        let maximum_bytes = Self::max_block_bytes(snapshot)?;
+        let fixed_size =
+            Self::basic_block_size(cellbase.data(), &[], iter::empty(), extension.as_ref());
+        let budget = OptionalContentBudget::new(snapshot, fixed_size, maximum_bytes)
+            .ok_or(BlockAssemblerError::Overflow)?;
+        Ok(TemplateDraft {
+            assembler: self,
+            snapshot,
+            epoch,
+            cellbase,
+            extension,
+            maximum_bytes,
+            budget,
+            prepared_uncles,
+            prune,
+            optional: None,
+        })
+    }
+
+    pub(crate) fn insert_uncle(
+        &self,
+        uncle: BoundedCandidateUncle,
+    ) -> Result<bool, CandidateUncleMutationError> {
+        self.candidate_uncles.lock().try_insert_bounded(uncle)
+    }
+
+    pub(crate) fn current_view(&self) -> Option<u64> {
+        self.current
+            .read()
+            .as_ref()
+            .map(|current| current.source.view())
+    }
+
+    pub(crate) fn update_interval_millis(&self) -> u64 {
+        self.config.update_interval_millis
     }
 
     pub(crate) fn publish_template(

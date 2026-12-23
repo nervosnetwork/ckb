@@ -181,9 +181,7 @@ fn oracle_sccs(active: &[bool], graph: &Links) -> Vec<Vec<usize>> {
 }
 
 fn pack_hashes(sel: &Selection<'_>, limits: super::super::TemplatePackingLimits) -> Vec<Byte32> {
-    sel.for_block()
-        .unwrap()
-        .pack_transactions(limits)
+    sel.pack_transactions(limits)
         .unwrap()
         .into_iter()
         .map(|e| e.transaction().hash())
@@ -246,20 +244,19 @@ fn precedence_subsets_sccs_proposals_and_replay_preserve_graph_contracts() {
     // 3. Proposal IDs do not commit to same-block execution order.
     let (p_owners, p_snap, p_hashes) = mixed_owners(Status::Pending);
     let p_sel = Selection::new(&p_owners, &p_snap, common::config().max_ancestors_count).unwrap();
-    let block = p_sel.for_block().unwrap();
     let expected: BTreeSet<_> = p_hashes
         .iter()
         .map(ckb_types::packed::ProposalShortId::from_tx_hash)
         .collect();
     assert_eq!(
-        block
+        p_sel
             .proposal_short_ids(u64::MAX)
             .into_iter()
             .collect::<BTreeSet<_>>(),
         expected
     );
     assert!(
-        block
+        p_sel
             .pack_transactions(super::super::TemplatePackingLimits::new(
                 usize::MAX,
                 u64::MAX
@@ -291,7 +288,7 @@ fn precedence_subsets_sccs_proposals_and_replay_preserve_graph_contracts() {
 fn cycle_round_boundary_and_unproposed_prerequisites_and_outside_cycles() {
     // 1. Round boundary drops last selected per SCC up to MAX, then keeps only first.
     let graph = Links::from_edges(6, &[(1, 3), (3, 1), (0, 2), (2, 4), (4, 0)]).unwrap();
-    let parents = graph.reversed();
+    let parents = graph.reversed().unwrap();
     let active = [true; 6];
     for round in [1, MAX_CONDITIONAL_CYCLE_ROUNDS] {
         let mut d = strongly_connected_drop_roots(&active, &graph, &parents, round).unwrap();
@@ -397,20 +394,20 @@ fn active_graph_and_links_construction_validate_endpoints_masks_and_edges() {
     let active = [true, false, true];
     let prio = |i| Reverse([1, 2, 0][i]);
     let children = Links::from_lists([vec![1, 2], vec![2], Vec::new()]).unwrap();
-    let parents = children.reversed();
+    let parents = children.reversed().unwrap();
     assert_eq!(
         parents.iter().collect::<Vec<_>>(),
         vec![&[][..], &[0][..], &[0, 1][..]]
     );
     assert_eq!(
-        TopologicalOrder::from_active(&active, &children, prio)
+        TopologicalOrder::from_active(active.len(), |i| active[i], &children, prio)
             .unwrap()
             .ordered,
         vec![0, 2]
     );
     let cyc = Links::from_lists([vec![1, 2], vec![2], vec![0]]).unwrap();
     assert_eq!(
-        strongly_connected_drop_roots(&active, &cyc, &cyc.reversed(), 1).unwrap(),
+        strongly_connected_drop_roots(&active, &cyc, &cyc.reversed().unwrap(), 1).unwrap(),
         vec![2]
     );
     let mut rem = active;
@@ -424,15 +421,22 @@ fn active_graph_and_links_construction_validate_endpoints_masks_and_edges() {
 
     let short = Links::from_edges(2, &[]).unwrap();
     assert!(matches!(
-        TopologicalOrder::from_active(&active[..2], &children, prio),
+        TopologicalOrder::from_active(2, |i| active[i], &children, prio),
         Err(PackingError::Projection)
     ));
     assert!(matches!(
-        TopologicalOrder::from_indegree(&active, &children, None, vec![0; 2], 2, prio),
+        TopologicalOrder::from_indegree(|i| active[i], &children, None, vec![0; 2], 2, prio),
         Err(PackingError::Projection)
     ));
     assert!(matches!(
-        TopologicalOrder::from_indegree(&active, &children, Some(&short), vec![0; 3], 2, prio),
+        TopologicalOrder::from_indegree(
+            |i| active[i],
+            &children,
+            Some(&short),
+            vec![0; 3],
+            2,
+            prio
+        ),
         Err(PackingError::Projection)
     ));
     assert_eq!(
@@ -476,14 +480,14 @@ fn active_graph_and_links_construction_validate_endpoints_masks_and_edges() {
         Err(PackingError::Projection)
     ));
     let empty = Links::from_edges(0, &[]).unwrap();
-    assert!(empty.is_empty() && empty.iter().count() == 0 && empty.reversed().is_empty());
+    assert!(empty.is_empty() && empty.iter().count() == 0 && empty.reversed().unwrap().is_empty());
     let links = Links::from_edges(3, &[(2, 1), (0, 0), (2, 1), (0, 2)]).unwrap();
     assert_eq!(
         links.iter().collect::<Vec<_>>(),
         vec![&[0, 2][..], &[][..], &[1, 1][..]]
     );
     assert_eq!(
-        links.reversed().iter().collect::<Vec<_>>(),
+        links.reversed().unwrap().iter().collect::<Vec<_>>(),
         vec![&[0][..], &[2, 2][..], &[0][..]]
     );
 }
@@ -497,7 +501,7 @@ fn small_graphs_match_reachability_and_ready_node_oracles() {
             .filter(|&(f, t)| edge_bits & (1 << (f * N + t)) != 0)
             .collect();
         let graph = Links::from_edges(N, &edges).unwrap();
-        let parents = graph.reversed();
+        let parents = graph.reversed().unwrap();
         for to in 0..N {
             assert_eq!(
                 parents[to],
@@ -530,7 +534,7 @@ fn small_graphs_match_reachability_and_ready_node_oracles() {
                 rem[next] = false;
                 exp_ord.push(next);
             }
-            let ord = TopologicalOrder::from_active(&active, &graph, Reverse).unwrap();
+            let ord = TopologicalOrder::from_active(N, |i| active[i], &graph, Reverse).unwrap();
             assert_eq!(
                 (ord.complete, ord.ordered),
                 (
@@ -1022,7 +1026,9 @@ fn split_links_and_residual_cycle_breaker_match_independent_oracle() {
     ) -> (Vec<Vec<usize>>, Vec<usize>) {
         let graph = SplitLinks::from_parts(count, conditional, causal).unwrap();
         let mut active = vec![true; count];
-        let ord = TopologicalOrder::from_active(&active, graph.links(), Reverse).unwrap();
+        let ord =
+            TopologicalOrder::from_active(active.len(), |i| active[i], graph.links(), Reverse)
+                .unwrap();
         let mut rounds = Vec::new();
         let order = if ord.complete {
             ord.ordered

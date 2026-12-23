@@ -21,7 +21,7 @@ stateDiagram-v2
 The diagram shows queued progress; rejection, clear and chain changes can retire
 owners across phases. Every owner-state arrow commits atomically through
 the store's writer lock. Queue selection and computation add no owner phase. When a `Verify` worker pops a `Resolve`
-job while `queues.verify` is empty, `resolve_and_verify_fused` executes
+job while `queues.verify` is empty, `resolve_job` fuses
 `Resolve -> Verify -> Accept` directly without an intermediate `Phase::Verify`
 write lock or queue round-trip (valid under both `fee_rate` and `arrival_time`
 ordering). A Replaced owner is optional recovery history, not accepted
@@ -576,7 +576,7 @@ and bound diagnostics before commit, separating request rejections
 relayer drops pending broadcasts for the removed transaction and its accepted
 descendants without fabricating a rejection record, callback, or peer penalty,
 while preserving recent-known history). Inside `Store::commit_with`,
-`Commit::commit_batch` validates `preflight_edits` first, reserves the complete
+`Commit::commit` validates `preflight_edits` first, reserves the complete
 `Outbox` batch second, and mutates live state third. A refused commit keeps no
 speculative obligations.
 
@@ -880,15 +880,16 @@ The sole template loop caches three independent layers in
     by entry filtering, remaining capacity, or failure/tail bounds, so reuse is
     permitted only when `limits == built_limits` exactly (guaranteeing
     `CacheHit(state, limits) == FreshPacking(state, limits)`).
-  Packing produces only ordered candidate positions (`PackedIndices`), so no
-  `TxEntry` or `ResolvedTransaction` is allocated during selection. When
-  in-place `BlockAssembler::calc_dao` retains all packed transactions,
-  `CachedPacked` also records `ValidatedDao { cellbase_hash, dao }` so
-  subsequent `Pending`-only refreshes or unchanged cellbase rebuilds skip
-  redundant `TransactionsChecker` and `DaoCalculator` work without retaining
-  retired transactions. `TemplateSource::from_selected` records selected owners
-  and script proofs directly from the final `&[Arc<Entry>]` slice without
-  cloning the full accepted pool or hash-scanning owners.
+  Packing produces only ordered candidate positions (`PackOutcome`), so no
+  `TxEntry` or `ResolvedTransaction` is allocated during selection. Inside
+  `PackingSession::pack_with_dao`, when in-place `BlockAssembler::calc_dao`
+  retains all packed transactions, `CachedPacked` also records private
+  `ValidatedDao { cellbase_hash, dao }` so subsequent `Pending`-only refreshes
+  or unchanged cellbase rebuilds skip redundant `TransactionsChecker` and
+  `DaoCalculator` work without retaining retired transactions.
+  `TemplateSource::from_selected` records selected owners and script proofs
+  directly from the final `&[Arc<Entry>]` slice without cloning the full
+  accepted pool or hash-scanning owners.
 
 Proposal phases come from the new snapshot on every call, and publication still
 validates original selected owners, lifecycle (`accepted_detach_revision` O(1)
