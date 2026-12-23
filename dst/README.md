@@ -748,7 +748,11 @@ session at height 13 or 16 based on the same seed. The old session must
 release its Sync state and downloads. The follower follows the primary to
 16, switches to the backup at 17, returns
 to the primary at 18, then follows the backup at 19. The test holds the
-backup link during the middle switch. Each miner submits a transaction
+backup link during the middle switch. After release, the follower has 30
+virtual seconds to adopt the backup tip. The primary can only learn this
+branch through the follower. The next check allows 35 virtual seconds
+for all three tips to match and all downloads to clear, including the
+28-second header polling delay after reaching a tip. Each miner submits a transaction
 spending a different common reward between switches. Before final relay,
 both transactions must reach the follower pool. The observer requires an
 announcement followed by a payload on the same session for each hash.
@@ -923,10 +927,11 @@ from the three-node workload.
 
 #### Investigating high RSS on macOS
 
-Compare the default run with `MallocLargeCache=0 make test-dst-p2p-fanout-soak`.
-Keep the seeds, test binary and host fixed. Use this setting only for the
-diagnostic run. It changes allocator behavior and is not part of the replay
-or the CI pass criteria.
+On macOS, the teardown test runs in a child process with `MallocLargeCache=0`
+when the variable is unset. This keeps unused large allocations from dominating
+RSS without changing the allocator for other tests. To compare with caching
+enabled, run `MallocLargeCache=1 make test-dst-p2p-fanout-soak` on the same
+host with the same seeds and test binary.
 
 For a breakdown, pause the test after collecting each sample and before the
 next seed starts. Run `vmmap -summary PID` on the test process during the

@@ -20,6 +20,21 @@ pub(super) fn watch(shared: &Arc<crate::SyncShared>) {
 #[test]
 #[ignore = "repeat ten-node workloads in a dedicated process"]
 fn ten_node_teardown() {
+    // macOS can keep hundreds of MiB of unused large allocations resident.
+    // Configure malloc at process startup for this test only.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("MallocLargeCache").is_none() {
+        let thread = std::thread::current();
+        let test = thread.name().expect("libtest test name");
+        assert!(test.ends_with("::ten_node_teardown"));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("MallocLargeCache", "0")
+            .args(["--ignored", "--exact", test, "--nocapture"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "ten-node teardown failed: {status}");
+        return;
+    }
     let mut baseline = None;
     let mut samples = Vec::new();
     let mut rss_samples = [0; 10];

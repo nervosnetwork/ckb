@@ -54,7 +54,7 @@ test-dst-p2p-trace-soak: ## Explore seeded failover and delayed Relay callbacks 
 	cargo test --locked -p ckb-sync --lib -- --exact $(DST_SYNC)trace_case::seeded_protocol_soak --ignored --nocapture
 
 .PHONY: test-dst-p2p-fanout-soak
-test-dst-p2p-fanout-soak: ## Check ten-node teardown across eight seeds in one process
+test-dst-p2p-fanout-soak: ## Check ten-node teardown across ten seeds in one process
 	cargo test --locked -p ckb-sync --lib -- --exact $(DST_SYNC)failover::continuous::soak::ten_node_teardown --ignored --nocapture
 
 .PHONY: test-dst-p2p-soak

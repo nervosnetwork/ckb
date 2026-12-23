@@ -225,8 +225,9 @@ impl Miners {
             ("follower", follower),
             ("backup", backup.as_ref()),
         ];
-        // A tip change can precede the final download bookkeeping.
-        tokio::time::timeout(Duration::from_secs(30), async {
+        // Budget 30s for header discovery (28s in TipSynced plus polling),
+        // then allow 5s for delivery, verification and download cleanup.
+        tokio::time::timeout(Duration::from_secs(35), async {
             while !nodes.iter().all(|(_, node)| {
                 node.active_chain().tip_header().hash() == *target
                     && node.state().read_inflight_blocks().total_inflight_count() == 0
@@ -235,6 +236,20 @@ impl Miners {
             }
         })
         .await
+        .inspect_err(|_| {
+            // Keep variable node state out of the replay failure signature.
+            for (name, node) in nodes {
+                let tip = node.active_chain().tip_header();
+                let best = node.state().shared_best_header();
+                let inflight = node.state().read_inflight_blocks().total_inflight_count();
+                eprintln!(
+                    "{name} tip={}:{:#x} best={} inflight={inflight}",
+                    tip.number(),
+                    tip.hash(),
+                    best.number()
+                );
+            }
+        })
         .context("nodes did not converge and clear outstanding downloads after reconnect")?;
         for (name, node) in nodes {
             let chain = node.active_chain();
@@ -438,6 +453,15 @@ impl Mixed {
         ensure!(final_tip == *target, "backup left reference history");
         turmoil::release("backup", "follower");
         checkpoint("backup-released", format_args!("tip={target:#x}"));
+        // Only the follower can reach the backup. Each hop may wait for
+        // its own TipSynced interval before requesting headers again.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while follower.active_chain().tip_header().hash() != *target {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("follower did not switch back to backup")?;
         Ok(())
     }
 
