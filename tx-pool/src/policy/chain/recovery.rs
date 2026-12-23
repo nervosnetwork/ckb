@@ -169,7 +169,7 @@ fn build_recovery_entries(
 }
 
 /// Bounded fallback when detailed reconciliation exceeds pipeline or notice limits.
-pub(super) fn commit_recover_bounded_fork(
+pub(crate) fn commit_recover_bounded_fork(
     store: &Store,
     fork: &PreparedFork<'_>,
 ) -> Result<Option<Arc<Batch>>, Error> {

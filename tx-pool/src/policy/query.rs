@@ -319,7 +319,7 @@ pub(crate) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
 }
 
 #[cfg(test)]
-pub(in crate::policy) fn detail(
+pub(crate) fn detail(
     store: &Store,
     hash: &Byte32,
     config: &TxPoolConfig,

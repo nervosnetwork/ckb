@@ -9,6 +9,8 @@ mod recovery;
 pub(crate) use recovery::commit_clear;
 #[cfg(test)]
 pub(in crate::policy) use recovery::commit_recover_bounded;
+#[cfg(test)]
+pub(crate) use recovery::commit_recover_bounded_fork;
 
 use crate::{
     constants::{MAX_POOL_MUTATION_CANDIDATES, ResidencyLimits},
@@ -40,7 +42,7 @@ use std::{
 };
 
 #[cfg(test)]
-#[path = "../../tests/service/support.rs"]
+#[path = "../../tests/authority/chain_support.rs"]
 mod test_support;
 
 #[cfg(test)]
@@ -907,7 +909,7 @@ pub(crate) fn commit_reconcile(
 }
 
 #[cfg(test)]
-pub(in crate::policy) fn commit_reconcile_with(
+pub(crate) fn commit_reconcile_with(
     store: &Store,
     command: &ChainReorgArgs,
     config: &TxPoolConfig,

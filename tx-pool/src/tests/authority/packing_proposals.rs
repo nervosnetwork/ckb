@@ -3,12 +3,11 @@
 use super::graph_tests::{change, closure, dag, fixture};
 use super::*;
 use crate::core::entry::Phase;
-use crate::runtime::block_assembler::OptionalContentBudget;
-use crate::tests::common;
+use crate::tests::common::{policy as common_policy, store as common_store, txs as common_txs};
 use ckb_chain_spec::consensus::ProposalWindow;
 use ckb_proposal_table::{ProposalTable, ProposalView};
 use ckb_test_chain_utils::MockStore;
-use ckb_types::{core::BlockBuilder, packed::OutPoint};
+use ckb_types::packed::OutPoint;
 use std::collections::BTreeSet;
 
 fn phases(owners: &mut [Arc<model::Entry>], statuses: &[Status]) {
@@ -22,12 +21,12 @@ fn phases(owners: &mut [Arc<model::Entry>], statuses: &[Status]) {
 
 #[test]
 fn proposal_priority_does_not_require_a_readers_short_id_to_spend() {
-    let store = common::store();
+    let store = common_store::store();
     let point = OutPoint::new(Byte32::new([0xfe; 32]), 0);
-    let reader = common::spend(8_000, &[], std::slice::from_ref(&point));
-    let spender = common::spend(8_001, &[point], &[]);
-    common::accept(&store, reader.clone(), 1, 1, Status::Pending);
-    common::accept(&store, spender.clone(), 1_000_000, 1, Status::Pending);
+    let reader = common_txs::spend(8_000, &[], std::slice::from_ref(&point));
+    let spender = common_txs::spend(8_001, &[point], &[]);
+    common_policy::accept(&store, reader.clone(), 1, 1, Status::Pending);
+    common_policy::accept(&store, spender.clone(), 1_000_000, 1, Status::Pending);
     let captured = store.capture_accepted();
     let selection = Selection::new(&captured.owners, &captured.snapshot, 4).unwrap();
     assert_eq!(
@@ -102,55 +101,6 @@ fn proposal_prefixes_cover_pending_closures_in_every_four_node_dag_and_phase() {
                     }
                 }
             }
-        }
-    }
-}
-
-#[test]
-fn proposal_byte_prefix_does_not_depend_on_an_uncle_that_may_be_filtered() {
-    let snapshot = crate::test_support::genesis_snapshot();
-    let mut owners = fixture(&[vec![], vec![0], vec![1]], |index, size| {
-        (size as u64, 1, index as u64)
-    });
-    phases(&mut owners, &[Status::Pending; 3]);
-    let selection = Selection::new(&owners, &snapshot, 3).unwrap();
-    let root = owners[0].proposal();
-    let uncle = BlockBuilder::default()
-        .number(1)
-        .epoch(snapshot.epoch_ext().number_with_fraction(1))
-        .parent_hash(snapshot.tip_header().hash())
-        .proposals(vec![root.clone()])
-        .build()
-        .as_uncle();
-    let base = 1_000;
-    let proposal_bytes = ckb_types::packed::ProposalShortId::serialized_size();
-    for bytes in [
-        proposal_bytes,
-        2 * proposal_bytes - 1,
-        3 * proposal_bytes + ckb_types::core::UncleBlockView::serialized_size_in_block(),
-    ] {
-        let budget = OptionalContentBudget::new(&snapshot, base, base + bytes).unwrap();
-        let selected =
-            selection.proposal_short_ids(u64::try_from(budget.proposal_slots()).unwrap());
-        let fitted = budget
-            .fit_uncles(&snapshot, selected, vec![uncle.clone()])
-            .unwrap();
-        assert_eq!(fitted.proposals[0], root);
-        assert!(
-            fitted.uncles.is_empty(),
-            "a main proposal conflict removes the tentative uncle"
-        );
-        assert_eq!(fitted.proposals.len(), (bytes / proposal_bytes).min(3));
-        if budget.proposal_slots() < 3 {
-            assert!(
-                budget
-                    .fit_uncles(
-                        &snapshot,
-                        selection.proposal_short_ids(3),
-                        vec![uncle.clone()]
-                    )
-                    .is_none()
-            );
         }
     }
 }

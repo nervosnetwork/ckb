@@ -369,11 +369,11 @@ fn package_order_key<'a>(
 
 #[cfg(test)]
 #[path = "../../tests/authority/packing.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/authority/packing_graph.rs"]
-mod graph_tests;
+pub(crate) mod graph_tests;
 
 #[cfg(test)]
 #[path = "../../tests/authority/packing_proposals.rs"]

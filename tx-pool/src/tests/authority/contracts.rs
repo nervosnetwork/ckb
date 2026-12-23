@@ -1,4 +1,4 @@
-use super::common::*;
+use super::common::{store::*, txs::*};
 use crate::{
     core::{
         entry::{
@@ -151,7 +151,7 @@ fn owner_and_spender_premises_enforce_exact_observations_and_staleness() {
     ));
 
     // 2. Owner premise observation matrix, immutability, non-mutating check_owner, and retired identity.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let old = entry(&store, tx(7823), Source::Local);
     let successor = entry(&store, tx(7823), Source::Recovery);
     let hash = old.hash();
@@ -223,7 +223,7 @@ fn owner_and_spender_premises_enforce_exact_observations_and_staleness() {
     }
 
     // 3. Absence is a current fact; missing-spender premises stay consistent across spend/delete.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let absent = entry(&store, tx(3), Source::Local);
     let mut absent_p = Premises::default();
     assert!(store.get(&absent.hash(), &mut absent_p).unwrap().is_none());
@@ -397,7 +397,7 @@ fn job_selection_identity_promotion_and_drop_fault_contracts() {
     assert!(store.is_faulted());
 
     // 2. Promoted owner invalidates prior job and exposes successor once.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let owner = entry(&store, tx(15), remote(1, 1));
     insert(&store, Arc::clone(&owner));
     let selected = store
@@ -556,7 +556,7 @@ fn worker_and_maintenance_notification_contracts() {
         Store::fault,
     ];
     for change in changes {
-        let store = super::common::store();
+        let store = super::common::store::store();
         let mut work = std::pin::pin!(store.work.notified());
         change(&store);
         assert!(

@@ -2,14 +2,16 @@ use super::*;
 use crate::{
     core::{
         capture::Captured,
-        entry::{Phase, RecoveryTriggers, Resolution, Source, hash_key},
+        entry::{Phase, RecoveryTriggers, Source, hash_key},
         queue::{WorkSelection, WorkStage},
         ranks,
         state::OwnerEdit,
     },
     policy::{chain::ClearScope, ingress},
-    runtime::jobs,
-    tests::{common::*, oracle},
+    tests::{
+        common::{policy::*, store::*, txs::*},
+        oracle,
+    },
 };
 use ckb_proposal_table::ProposalView;
 use ckb_types::{
@@ -638,7 +640,8 @@ fn visibility_proposals_live_cells_compact_lookup_and_orphans_preserve_phase_bou
 
     // 4. Waiting dependencies remain RPC orphans across all proposal windows.
     let (_, base) = chain_store(Arc::new(ckb_test_chain_utils::always_success_consensus()));
-    let t = funded_tx(out(&tx(6012).hash()), 19_999_999_000);
+    let missing_point = out(&tx(6012).hash());
+    let t = funded_tx(missing_point.clone(), 19_999_999_000);
     let prop = t.proposal_short_id();
     for props in [
         ProposalView::default(),
@@ -651,13 +654,10 @@ fn visibility_proposals_live_cells_compact_lookup_and_orphans_preserve_phase_bou
         )
         .unwrap();
         let cand = entry(&s, t.clone(), ingress::remote_source(5.into(), 42).unwrap());
-        let (_, Resolution::Waiting(keys, premises)) =
-            jobs::resolve(&s, &cand, &config(), None).unwrap()
-        else {
-            panic!()
-        };
-        s.check_premises(s.snapshot().0, &premises).unwrap();
-        insert(&s, cand.with_phase(Phase::Waiting(keys)));
+        insert(
+            &s,
+            cand.with_phase(Phase::Waiting(op_keys([missing_point.clone()]))),
+        );
         let info = summary(&s, &config()).unwrap();
         assert_eq!(
             (info.pending_size, info.proposed_size, info.orphan_size),

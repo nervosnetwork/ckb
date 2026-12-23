@@ -1,4 +1,4 @@
-use super::common::*;
+use super::common::{policy::*, store::*, txs::*};
 use crate::{
     core::{
         entry::{Error, FullReason, Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
@@ -103,7 +103,7 @@ fn refusal_and_preview_rejection_preserve_incumbents_and_outbox_bounds() {
     assert!(store.outbox.pending_reject(&victim).is_none() && store.snapshot().0 == view);
 
     // 3. Rejected preview ignores outbox saturation, keeps owner, and still rejects stale premises.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let shared = OutPoint::new(tx(91_003).hash(), 0);
     accept(
         &store,
@@ -199,7 +199,7 @@ fn malformed_peer_ban_revokes_atomically_respects_promotion_and_survives_clears(
     assert!(accepted_remote.accepted().is_some() && accepted_remote.source == source);
 
     // 2. Old worker cannot ban a peer after its culprit has been promoted.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let source = ingress::remote_source(83.into(), 1).unwrap();
     let culprit = entry(&store, tx(8104), source);
     insert(&store, Arc::clone(&culprit));
@@ -226,7 +226,7 @@ fn malformed_peer_ban_revokes_atomically_respects_promotion_and_survives_clears(
 
     // 3. Active peer ban survives both full and pipeline clear.
     for scope in [ClearScope::All, ClearScope::Unaccepted] {
-        let store = super::common::store();
+        let store = super::common::store::store();
         ban_peer(&store, 92);
         chain::commit_clear(&store, scope).unwrap();
         assert!(store.peer_banned(92.into()));
@@ -294,7 +294,7 @@ fn ingress_duplicates_and_pre_retention_gates_preserve_ownership_and_peer_acks()
 
     // 2. Repeated proposal/recovery witness variants keep owner; accepted remote duplicate acks peer.
     for src in [Source::Recovery, Source::Proposal { remote: None }] {
-        let store = super::common::store();
+        let store = super::common::store::store();
         let t = funded_tx(OutPoint::new(tx(8194).hash(), 0), 20_000_000_000);
         ingress::commit_ingress(&store, Arc::new(t.clone()), src).unwrap();
         let before = store.must_owner(&t.hash());
@@ -313,7 +313,7 @@ fn ingress_duplicates_and_pre_retention_gates_preserve_ownership_and_peer_acks()
         assert!(Arc::ptr_eq(&store.must_owner(&before.hash()), &before));
     }
 
-    let store = super::common::store();
+    let store = super::common::store::store();
     let t = funded_tx(OutPoint::new(tx(8193).hash(), 0), 20_000_000_000);
     let hash = accept(&store, t.clone(), 1000, 17, Status::Pending);
     let before = store.must_owner(&hash);

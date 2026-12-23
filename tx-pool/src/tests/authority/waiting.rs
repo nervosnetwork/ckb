@@ -1,4 +1,4 @@
-use super::common::*;
+use super::common::{policy::*, store::*, txs::*};
 use crate::{
     core::{
         entry::{
@@ -92,7 +92,7 @@ fn availability_commits_wake_only_matching_waiters() {
     ));
 
     // 2. One availability commit schedules every runnable output waiter.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let multi = TransactionBuilder::default()
         .version(30_510_u32)
         .outputs((0..4).map(|_| CellOutput::default()))
@@ -517,7 +517,7 @@ fn wake_probes_decisive_keys_skips_reregistered_owners_and_bounds_page_edges() {
     assert!(store.wake_page(&mut None).is_none());
 
     // 2. Wake page bounds total edges even with few owners.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let parent = output_tx(7850);
     let trigger = out(&parent.hash());
     let count = store.budget.limits.per_job.edges / 2 + 1;
@@ -566,7 +566,7 @@ fn waiter_wake_handles_competing_pool_spenders_for_cell_deps_and_recovery() {
     assert!(!store.is_faulted());
 
     // 2. Recovery child wakes to Resolve (for RBF/Dead) rather than dropping as false Unknown.
-    let store = super::common::store();
+    let store = super::common::store::store();
     let parent = output_tx(7870);
     let point = out(&parent.hash());
     let recovery_child = entry(

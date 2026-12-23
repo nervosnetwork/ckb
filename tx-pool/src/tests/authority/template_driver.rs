@@ -3,7 +3,7 @@ use crate::{
     core::entry::{Entry, FullReason, Phase, Resolution, Resolved, Source, Status},
     policy::{chain, chain::ClearScope, membership},
     runtime::{compute::ComputePermit, jobs},
-    tests::common::*,
+    tests::common::{policy::*, runtime::*, store::*, txs::*},
 };
 use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_types::packed::Byte32;
@@ -962,4 +962,283 @@ async fn notify_task_reports_fault_even_when_stopped() {
     driver.store.stop();
     let err = Arc::clone(&driver).notify().await.unwrap_err();
     assert!(matches!(err, Error::Fault("miner notification generation")));
+}
+
+#[test]
+fn proposal_byte_prefix_does_not_depend_on_an_uncle_that_may_be_filtered() {
+    use crate::policy::packing::{
+        Selection,
+        graph_tests::{change, fixture},
+    };
+    use crate::runtime::block_assembler::OptionalContentBudget;
+    use ckb_types::core::BlockBuilder;
+
+    let snapshot = crate::test_support::genesis_snapshot();
+    let mut owners = fixture(&[vec![], vec![0], vec![1]], |index, size| {
+        (size as u64, 1, index as u64)
+    });
+    for index in 0..owners.len() {
+        change(&mut owners, index, |accepted| {
+            accepted.forced_status = Some(Status::Pending);
+        });
+    }
+    let selection = Selection::new(&owners, &snapshot, 3).unwrap();
+    let root = owners[0].proposal();
+    let uncle = BlockBuilder::default()
+        .number(1)
+        .epoch(snapshot.epoch_ext().number_with_fraction(1))
+        .parent_hash(snapshot.tip_header().hash())
+        .proposals(vec![root.clone()])
+        .build()
+        .as_uncle();
+    let base = 1_000;
+    let proposal_bytes = ckb_types::packed::ProposalShortId::serialized_size();
+    for bytes in [
+        proposal_bytes,
+        2 * proposal_bytes - 1,
+        3 * proposal_bytes + ckb_types::core::UncleBlockView::serialized_size_in_block(),
+    ] {
+        let budget = OptionalContentBudget::new(&snapshot, base, base + bytes).unwrap();
+        let selected =
+            selection.proposal_short_ids(u64::try_from(budget.proposal_slots()).unwrap());
+        let fitted = budget
+            .fit_uncles(&snapshot, selected, vec![uncle.clone()])
+            .unwrap();
+        assert_eq!(fitted.proposals[0], root);
+        assert!(
+            fitted.uncles.is_empty(),
+            "a main proposal conflict removes the tentative uncle"
+        );
+        assert_eq!(fitted.proposals.len(), (bytes / proposal_bytes).min(3));
+        if budget.proposal_slots() < 3 {
+            assert!(
+                budget
+                    .fit_uncles(
+                        &snapshot,
+                        selection.proposal_short_ids(3),
+                        vec![uncle.clone()]
+                    )
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reachable_mixed_scc_cycle_breaks_and_cascades_causal_descendants() {
+    use crate::callback::Callbacks;
+    use crate::policy::packing::tests::{assert_valid_packed_order, pack_fresh};
+    use ckb_proposal_table::ProposalView;
+    use ckb_types::{
+        packed::{CellDep, OutPoint},
+        prelude::*,
+    };
+
+    let build_tx = |input: OutPoint, dep: Option<OutPoint>, capacity: u64| {
+        let base = funded_tx(input, capacity);
+        match dep {
+            Some(dep) => base
+                .as_advanced_builder()
+                .cell_dep(CellDep::new_builder().out_point(dep).build())
+                .build(),
+            None => base,
+        }
+    };
+
+    for drop_b_and_cascade_d in [true, false] {
+        let (consensus, funding_hash) = funded_test_genesis(2, 20_000_000_000);
+        let (_chain, snapshot) = chain_store(consensus);
+        let cfg = config();
+        let store = Store::new(snapshot, &cfg).unwrap();
+        let (pool, sink, _drain, handle) = pool_with_store(cfg.clone(), Arc::clone(&store));
+        let (tasks, publisher) = start_bg(&pool, &handle, sink, Callbacks::new());
+
+        let cell_x = OutPoint::new(funding_hash.clone(), 0);
+        let cell_y = OutPoint::new(funding_hash, 1);
+        let (a_out, b_out, c_out, d_out) = if drop_b_and_cascade_d {
+            (
+                19_999_920_000,
+                19_999_919_000,
+                19_999_900_000,
+                19_999_918_000,
+            )
+        } else {
+            (
+                19_999_910_000,
+                19_999_830_000,
+                19_999_999_000,
+                19_999_760_000,
+            )
+        };
+        let tx_a = build_tx(cell_x.clone(), None, a_out);
+        let tx_b = build_tx(OutPoint::new(tx_a.hash(), 0), Some(cell_y.clone()), b_out);
+        let tx_c = build_tx(cell_y, Some(cell_x), c_out);
+        let tx_d = build_tx(OutPoint::new(tx_b.hash(), 0), None, d_out);
+
+        for tx in [&tx_a, &tx_b, &tx_c, &tx_d] {
+            pool.local_ok(tx.clone()).await;
+        }
+        assert_eq!(store.capture_accepted().owners.len(), 4);
+
+        let proposed = [
+            tx_a.proposal_short_id(),
+            tx_b.proposal_short_id(),
+            tx_c.proposal_short_id(),
+            tx_d.proposal_short_id(),
+        ];
+        install_proposals(&store, ProposalView::new(std::iter::empty(), proposed));
+
+        let captured = store.capture_accepted();
+        let limits = TemplatePackingLimits::new(usize::MAX, u64::MAX);
+        let packed = pack_fresh(&captured, cfg.max_ancestors_count, limits);
+        assert_valid_packed_order(
+            &captured.owners,
+            &packed,
+            &std::collections::BTreeMap::new(),
+            "reachable_mixed_scc",
+        );
+
+        let packed_hashes: Vec<Byte32> = packed.iter().map(|e| e.hash()).collect();
+        if drop_b_and_cascade_d {
+            assert_eq!(
+                packed_hashes,
+                vec![tx_c.hash(), tx_a.hash()],
+                "dropping B from SCC A->B->C->A must cascade-drop causal child D and order C before A"
+            );
+        } else {
+            assert_eq!(
+                packed_hashes,
+                vec![tx_a.hash(), tx_b.hash(), tx_d.hash()],
+                "dropping C from SCC A->B->C->A must keep A->B->D in causal order"
+            );
+        }
+        shutdown_pool(&pool, tasks, publisher).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_dep_group_packing_orders_producers_and_expanded_member_readers_before_spenders() {
+    use crate::callback::Callbacks;
+    use crate::policy::packing::tests::{assert_valid_packed_order, pack_fresh};
+    use ckb_proposal_table::ProposalView;
+    use ckb_types::{
+        core::DepType,
+        packed::{CellDep, OutPoint, OutPointVec},
+        prelude::*,
+    };
+    use std::collections::BTreeMap;
+
+    let (consensus, funding_hash) = funded_test_genesis(3, 20_000_000_000);
+    let (_chain, snapshot) = chain_store(consensus);
+    let cfg = config();
+    let store = Store::new(snapshot, &cfg).unwrap();
+    let (pool, sink, _drain, handle) = pool_with_store(cfg.clone(), Arc::clone(&store));
+    let (tasks, publisher) = start_bg(&pool, &handle, sink, Callbacks::new());
+
+    let tx_p = funded_tx(OutPoint::new(funding_hash.clone(), 0), 19_999_990_000);
+    let cell_x = OutPoint::new(tx_p.hash(), 0);
+
+    let group_data = OutPointVec::new_builder().push(cell_x.clone()).build();
+    let tx_g = funded_tx(OutPoint::new(funding_hash.clone(), 1), 19_999_990_000)
+        .as_advanced_builder()
+        .set_outputs_data(vec![group_data.as_bytes().pack()])
+        .build();
+    let cell_g = OutPoint::new(tx_g.hash(), 0);
+
+    let tx_r = funded_tx(OutPoint::new(funding_hash, 2), 19_999_990_000)
+        .as_advanced_builder()
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(cell_g.clone())
+                .dep_type(DepType::DepGroup)
+                .build(),
+        )
+        .build();
+    let tx_sx = funded_tx(cell_x.clone(), 19_999_800_000);
+    let tx_sg = funded_tx(cell_g.clone(), 19_999_800_000);
+
+    for tx in [&tx_p, &tx_g, &tx_r, &tx_sx, &tx_sg] {
+        pool.local_ok(tx.clone()).await;
+    }
+    let proposed = [
+        tx_p.proposal_short_id(),
+        tx_g.proposal_short_id(),
+        tx_r.proposal_short_id(),
+        tx_sx.proposal_short_id(),
+        tx_sg.proposal_short_id(),
+    ];
+    install_proposals(&store, ProposalView::new(std::iter::empty(), proposed));
+
+    let captured = store.capture_accepted();
+    let dep_group_members = BTreeMap::from([(cell_g, vec![cell_x])]);
+    let packed = pack_fresh(
+        &captured,
+        cfg.max_ancestors_count,
+        TemplatePackingLimits::new(usize::MAX, u64::MAX),
+    );
+    assert_valid_packed_order(
+        &captured.owners,
+        &packed,
+        &dep_group_members,
+        "real_dep_group_packing",
+    );
+    let pos: BTreeMap<Byte32, usize> = packed
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.hash(), i))
+        .collect();
+    assert_eq!(pos.len(), 5, "all five transactions must pack");
+    assert!(pos[&tx_p.hash()] < pos[&tx_r.hash()]);
+    assert!(pos[&tx_g.hash()] < pos[&tx_r.hash()]);
+    assert!(pos[&tx_p.hash()] < pos[&tx_sx.hash()]);
+    assert!(pos[&tx_g.hash()] < pos[&tx_sg.hash()]);
+    assert!(
+        pos[&tx_r.hash()] < pos[&tx_sx.hash()],
+        "DepGroup reader R must precede expanded-member spender S_x"
+    );
+    assert!(
+        pos[&tx_r.hash()] < pos[&tx_sg.hash()],
+        "DepGroup reader R must precede container spender S_g"
+    );
+
+    let owner_by_hash = |hash: &Byte32| {
+        Arc::clone(
+            captured
+                .owners
+                .iter()
+                .find(|e| e.hash() == *hash)
+                .expect("captured owner"),
+        )
+    };
+    let missing_parent = vec![owner_by_hash(&tx_g.hash()), owner_by_hash(&tx_r.hash())];
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_valid_packed_order(
+                &captured.owners,
+                &missing_parent,
+                &dep_group_members,
+                "missing_dep_group_member_parent",
+            );
+        }))
+        .is_err()
+    );
+    let spend_before_read = vec![
+        owner_by_hash(&tx_p.hash()),
+        owner_by_hash(&tx_g.hash()),
+        owner_by_hash(&tx_sx.hash()),
+        owner_by_hash(&tx_r.hash()),
+    ];
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_valid_packed_order(
+                &captured.owners,
+                &spend_before_read,
+                &dep_group_members,
+                "spend_before_dep_group_read",
+            );
+        }))
+        .is_err()
+    );
+
+    shutdown_pool(&pool, tasks, publisher).await;
 }

@@ -9,8 +9,13 @@ use crate::{
     test_support::DummyTxPoolNetwork,
     test_support::genesis_snapshot,
     tests::common::{
-        CommitPause, ServiceHarness, blocking, chain_store, funded_parent, funded_test_genesis,
-        funded_tx, snapshot_with, template_config, wait_until, within,
+        runtime::{blocking, wait_until, within},
+        service::ServiceHarness,
+        store::CommitPause,
+        txs::{
+            chain_store, funded_parent, funded_test_genesis, funded_tx, snapshot_with,
+            template_config,
+        },
     },
 };
 use ckb_app_config::TxPoolConfig;

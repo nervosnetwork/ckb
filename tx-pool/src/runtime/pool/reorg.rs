@@ -124,7 +124,13 @@ impl Drop for ParallelPanicGuard {
 }
 
 #[cfg(test)]
-pub(crate) fn inject_parallel_reorg_worker_panic_for_test(chunk: usize) -> ParallelPanicGuard {
+pub(in crate::runtime) fn inject_parallel_reorg_worker_panic_for_test(
+    chunk: usize,
+) -> ParallelPanicGuard {
     let previous = INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(|slot| slot.replace(Some(chunk)));
     ParallelPanicGuard(previous)
 }
+
+#[cfg(test)]
+#[path = "../../tests/authority/reorg_executor.rs"]
+mod tests;

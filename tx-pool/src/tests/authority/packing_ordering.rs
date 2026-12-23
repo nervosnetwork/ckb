@@ -73,20 +73,20 @@ fn mixed_owners(
     Arc<Snapshot>,
     Vec<Byte32>,
 ) {
-    let store = common::store();
+    let store = common::store::store();
     let pts: Vec<_> = (31..35)
         .map(|s| OutPoint::new(Byte32::new([s; 32]), 0))
         .collect();
-    let a = common::accept(
+    let a = common::policy::accept(
         &store,
-        common::spend(6700, &pts[..1], &pts[1..2]),
+        common::txs::spend(6700, &pts[..1], &pts[1..2]),
         1,
         1,
         status,
     );
-    let b = common::accept(
+    let b = common::policy::accept(
         &store,
-        common::spend(
+        common::txs::spend(
             6701,
             &pts[1..2],
             &[pts[0].clone(), OutPoint::new(a.clone(), 0)],
@@ -95,28 +95,28 @@ fn mixed_owners(
         1,
         status,
     );
-    let c = common::accept(
+    let c = common::policy::accept(
         &store,
-        common::spend(6702, &pts[2..3], &pts[3..4]),
+        common::txs::spend(6702, &pts[2..3], &pts[3..4]),
         3,
         1,
         status,
     );
-    let d = common::accept(
+    let d = common::policy::accept(
         &store,
-        common::spend(6703, &pts[3..4], &pts[2..3]),
+        common::txs::spend(6703, &pts[3..4], &pts[2..3]),
         4,
         1,
         status,
     );
-    let e = common::accept(
+    let e = common::policy::accept(
         &store,
-        common::spend(6704, &[], &[OutPoint::new(b.clone(), 0)]),
+        common::txs::spend(6704, &[], &[OutPoint::new(b.clone(), 0)]),
         5,
         1,
         status,
     );
-    let f = common::accept(&store, common::output_tx(6705), 6, 1, status);
+    let f = common::policy::accept(&store, common::txs::output_tx(6705), 6, 1, status);
     let Captured {
         snapshot, owners, ..
     } = store.capture_accepted();
@@ -197,7 +197,12 @@ fn pack_hashes(sel: &Selection<'_>, limits: super::super::TemplatePackingLimits)
 fn precedence_subsets_sccs_proposals_and_replay_preserve_graph_contracts() {
     // 1. Every subset mask matches transaction input/dep relationships.
     let (owners, snapshot, hashes) = mixed_owners(Status::Proposed);
-    let sel = Selection::new(&owners, &snapshot, common::config().max_ancestors_count).unwrap();
+    let sel = Selection::new(
+        &owners,
+        &snapshot,
+        common::txs::config().max_ancestors_count,
+    )
+    .unwrap();
     let n = sel.candidates.len();
     let orig = test_execution_graph(&sel);
     for mask in 0..(1usize << n) {
@@ -248,7 +253,12 @@ fn precedence_subsets_sccs_proposals_and_replay_preserve_graph_contracts() {
 
     // 3. Proposal IDs do not commit to same-block execution order.
     let (p_owners, p_snap, p_hashes) = mixed_owners(Status::Pending);
-    let p_sel = Selection::new(&p_owners, &p_snap, common::config().max_ancestors_count).unwrap();
+    let p_sel = Selection::new(
+        &p_owners,
+        &p_snap,
+        common::txs::config().max_ancestors_count,
+    )
+    .unwrap();
     let expected: BTreeSet<_> = p_hashes
         .iter()
         .map(ckb_types::packed::ProposalShortId::from_tx_hash)
@@ -304,26 +314,38 @@ fn cycle_round_boundary_and_unproposed_prerequisites_and_outside_cycles() {
     assert_eq!(d, vec![2, 3, 4]);
 
     // 2. Unproposed prerequisites block descendants in causal_order.
-    let store = common::store();
-    let t0 = common::accept(&store, common::output_tx(6750), 800, 10, Status::Proposed);
-    let t1 = common::accept(&store, common::output_tx(6751), 700, 10, Status::Pending);
-    let t2 = common::accept(
+    let store = common::store::store();
+    let t0 = common::policy::accept(
         &store,
-        common::spend(6752, &[OutPoint::new(t0.clone(), 0)], &[]),
+        common::txs::output_tx(6750),
+        800,
+        10,
+        Status::Proposed,
+    );
+    let t1 = common::policy::accept(
+        &store,
+        common::txs::output_tx(6751),
+        700,
+        10,
+        Status::Pending,
+    );
+    let t2 = common::policy::accept(
+        &store,
+        common::txs::spend(6752, &[OutPoint::new(t0.clone(), 0)], &[]),
         600,
         10,
         Status::Proposed,
     );
-    let t3 = common::accept(
+    let t3 = common::policy::accept(
         &store,
-        common::spend(6753, &[OutPoint::new(t1, 0)], &[]),
+        common::txs::spend(6753, &[OutPoint::new(t1, 0)], &[]),
         500,
         10,
         Status::Proposed,
     );
-    let t4 = common::accept(
+    let t4 = common::policy::accept(
         &store,
-        common::spend(
+        common::txs::spend(
             6754,
             &[OutPoint::new(t2.clone(), 0), OutPoint::new(t3, 0)],
             &[],
@@ -332,17 +354,23 @@ fn cycle_round_boundary_and_unproposed_prerequisites_and_outside_cycles() {
         10,
         Status::Proposed,
     );
-    common::accept(
+    common::policy::accept(
         &store,
-        common::spend(6755, &[OutPoint::new(t4, 0)], &[]),
+        common::txs::spend(6755, &[OutPoint::new(t4, 0)], &[]),
         300,
         10,
         Status::Proposed,
     );
-    let t6 = common::accept(&store, common::output_tx(6756), 200, 10, Status::Proposed);
-    let t7 = common::accept(
+    let t6 = common::policy::accept(
         &store,
-        common::spend(6757, &[OutPoint::new(t6.clone(), 0)], &[]),
+        common::txs::output_tx(6756),
+        200,
+        10,
+        Status::Proposed,
+    );
+    let t7 = common::policy::accept(
+        &store,
+        common::txs::spend(6757, &[OutPoint::new(t6.clone(), 0)], &[]),
         100,
         10,
         Status::Proposed,
@@ -359,21 +387,21 @@ fn cycle_round_boundary_and_unproposed_prerequisites_and_outside_cycles() {
     assert_eq!(eligible, BTreeSet::from([t0, t2, t6, t7]));
 
     // 3. Cycle outside selection cannot remove a fitting member.
-    let store = common::store();
+    let store = common::store::store();
     let (x, y) = (
         OutPoint::new(Byte32::new([101; 32]), 0),
         OutPoint::new(Byte32::new([102; 32]), 0),
     );
-    let first = common::accept(
+    let first = common::policy::accept(
         &store,
-        common::spend(6790, std::slice::from_ref(&x), std::slice::from_ref(&y)),
+        common::txs::spend(6790, std::slice::from_ref(&x), std::slice::from_ref(&y)),
         100_000,
         2,
         Status::Proposed,
     );
-    let second = common::accept(
+    let second = common::policy::accept(
         &store,
-        common::spend(6791, &[y], &[x]),
+        common::txs::spend(6791, &[y], &[x]),
         10,
         1,
         Status::Proposed,
@@ -610,16 +638,16 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     use super::super::{Cache, TemplatePackingLimits};
 
     // 1. Independent leaves fast path matches general selection across all limits.
-    let store = common::store();
+    let store = common::store::store();
     let shared_dep = OutPoint::new(Byte32::new([0xAA; 32]), 0);
     for i in 0..24u8 {
-        let tx = common::spend(
+        let tx = common::txs::spend(
             8100 + u32::from(i),
             &[OutPoint::new(Byte32::new([i + 1; 32]), 0)],
             std::slice::from_ref(&shared_dep),
         );
         let status = [Status::Proposed, Status::Gap, Status::Pending][(i % 3) as usize];
-        common::accept(
+        common::policy::accept(
             &store,
             tx,
             100 + u64::from(i) * 37,
@@ -631,13 +659,13 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     assert!(cap.dependencies.no_pool_parents && cap.dependencies.no_spent_deps);
     let mut cache = Cache::default();
     let fast_session = cache
-        .begin(&cap, common::config().max_ancestors_count)
+        .begin(&cap, common::txs::config().max_ancestors_count)
         .unwrap();
     let fast = fast_session.selection();
     let general = Selection::new(
         &cap.owners,
         &cap.snapshot,
-        common::config().max_ancestors_count,
+        common::txs::config().max_ancestors_count,
     )
     .unwrap();
     assert_eq!(
@@ -663,9 +691,9 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
             assert_eq!(pack_hashes(fast, limits), pack_hashes(&general, limits));
         }
     }
-    common::accept(
+    common::policy::accept(
         &store,
-        common::spend(8200, &[shared_dep], &[]),
+        common::txs::spend(8200, &[shared_dep], &[]),
         500,
         1_000,
         Status::Proposed,
@@ -674,7 +702,7 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     assert!(cap.dependencies.no_pool_parents && !cap.dependencies.no_spent_deps);
     assert_eq!(
         cache
-            .begin(&cap, common::config().max_ancestors_count)
+            .begin(&cap, common::txs::config().max_ancestors_count)
             .unwrap()
             .selection()
             .read_before_spend()
@@ -684,12 +712,18 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     );
 
     // 2. Shared deps with causal children need no extra order until spender arrives.
-    let store = common::store();
+    let store = common::store::store();
     let dep = OutPoint::new(Byte32::new([0xbb; 32]), 0);
-    let root = common::accept(&store, common::output_tx(8240), 100, 1, Status::Proposed);
-    let child = common::accept(
+    let root = common::policy::accept(
         &store,
-        common::spend(
+        common::txs::output_tx(8240),
+        100,
+        1,
+        Status::Proposed,
+    );
+    let child = common::policy::accept(
+        &store,
+        common::txs::spend(
             8241,
             &[OutPoint::new(root.clone(), 0)],
             std::slice::from_ref(&dep),
@@ -716,9 +750,9 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
             .collect::<Vec<_>>()
     };
     assert_eq!(order(&mut cache, true), vec![root.clone(), child.clone()]);
-    let spender = common::accept(
+    let spender = common::policy::accept(
         &store,
-        common::spend(8242, &[dep], &[]),
+        common::txs::spend(8242, &[dep], &[]),
         5_000,
         1,
         Status::Proposed,
@@ -728,59 +762,59 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
 
 #[test]
 fn lazy_selected_conditional_ordering_matches_full_pool_oracle_across_limits() {
-    let store = common::store();
+    let store = common::store::store();
     let (sa, sb, sc) = (
         OutPoint::new(Byte32::new([0xc1; 32]), 0),
         OutPoint::new(Byte32::new([0xc2; 32]), 0),
         OutPoint::new(Byte32::new([0xc3; 32]), 0),
     );
-    let spender_a = common::accept(
+    let spender_a = common::policy::accept(
         &store,
-        common::spend(8300, std::slice::from_ref(&sa), &[]),
+        common::txs::spend(8300, std::slice::from_ref(&sa), &[]),
         20_000,
         10,
         Status::Proposed,
     );
-    let reader_a = common::accept(
+    let reader_a = common::policy::accept(
         &store,
-        common::spend(8301, &[], std::slice::from_ref(&sa)),
+        common::txs::spend(8301, &[], std::slice::from_ref(&sa)),
         15_000,
         10,
         Status::Proposed,
     );
-    let cyc_1 = common::accept(
+    let cyc_1 = common::policy::accept(
         &store,
-        common::spend(8302, std::slice::from_ref(&sb), std::slice::from_ref(&sc)),
+        common::txs::spend(8302, std::slice::from_ref(&sb), std::slice::from_ref(&sc)),
         12_000,
         10,
         Status::Proposed,
     );
-    let cyc_2 = common::accept(
+    let cyc_2 = common::policy::accept(
         &store,
-        common::spend(8303, &[sc], &[sb]),
+        common::txs::spend(8303, &[sc], &[sb]),
         11_000,
         10,
         Status::Proposed,
     );
-    let cyc_2_child = common::accept(
+    let cyc_2_child = common::policy::accept(
         &store,
-        common::spend(8304, &[OutPoint::new(cyc_2.clone(), 0)], &[]),
+        common::txs::spend(8304, &[OutPoint::new(cyc_2.clone(), 0)], &[]),
         10_500,
         10,
         Status::Proposed,
     );
     for i in 0..32u32 {
         let cell = OutPoint::new(Byte32::new([0xd0 + i as u8; 32]), 0);
-        common::accept(
+        common::policy::accept(
             &store,
-            common::spend(8400 + i * 2, std::slice::from_ref(&cell), &[]),
+            common::txs::spend(8400 + i * 2, std::slice::from_ref(&cell), &[]),
             2_000 + u64::from(i),
             10,
             Status::Proposed,
         );
-        common::accept(
+        common::policy::accept(
             &store,
-            common::spend(8401 + i * 2, &[], &[cell]),
+            common::txs::spend(8401 + i * 2, &[], &[cell]),
             1_000 + u64::from(i),
             10,
             Status::Proposed,
@@ -873,36 +907,37 @@ fn lazy_selected_conditional_ordering_matches_full_pool_oracle_across_limits() {
 fn mixed_replay_preserves_conditional_priority_and_rejects_causal_cycles() {
     use crate::core::capture::DependencyFacts;
 
-    let store = common::store();
+    let store = common::store::store();
     let (shared_dep, overlap_dep) = (
         OutPoint::new(Byte32::new([0xf1; 32]), 0),
         OutPoint::new(Byte32::new([0xf2; 32]), 0),
     );
-    let earlier = common::accept(&store, common::output_tx(8289), 50, 1, Status::Pending);
-    let spender = common::accept(
+    let earlier =
+        common::policy::accept(&store, common::txs::output_tx(8289), 50, 1, Status::Pending);
+    let spender = common::policy::accept(
         &store,
-        common::spend(8293, std::slice::from_ref(&shared_dep), &[]),
+        common::txs::spend(8293, std::slice::from_ref(&shared_dep), &[]),
         300,
         1,
         Status::Pending,
     );
-    let reader = common::accept(
+    let reader = common::policy::accept(
         &store,
-        common::spend(8292, &[], &[shared_dep]),
+        common::txs::spend(8292, &[], &[shared_dep]),
         150,
         1,
         Status::Pending,
     );
-    let a = common::accept(
+    let a = common::policy::accept(
         &store,
-        common::spend(8290, &[], std::slice::from_ref(&overlap_dep)),
+        common::txs::spend(8290, &[], std::slice::from_ref(&overlap_dep)),
         100,
         1,
         Status::Pending,
     );
-    let b = common::accept(
+    let b = common::policy::accept(
         &store,
-        common::spend(8291, &[OutPoint::new(a.clone(), 0), overlap_dep], &[]),
+        common::txs::spend(8291, &[OutPoint::new(a.clone(), 0), overlap_dep], &[]),
         200,
         1,
         Status::Pending,

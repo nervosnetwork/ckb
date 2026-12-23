@@ -7,7 +7,7 @@ use crate::{
         compute::ComputePermit,
         verification::tests::{test_compute_pool, verify_rtx},
     },
-    tests::common::*,
+    tests::common::{policy::*, store::*, txs::*},
 };
 
 fn resolve(store: &Store, entry: &Entry, config: &TxPoolConfig) -> Result<Resolution, Error> {

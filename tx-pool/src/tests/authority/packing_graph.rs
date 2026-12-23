@@ -2,7 +2,7 @@
 use super::*;
 use crate::core::entry::{Entry, Phase, Source, VerifiedScripts};
 use crate::error::Reject;
-use crate::tests::{common::snapshot_with, oracle};
+use crate::tests::{common::txs::snapshot_with, oracle};
 use ckb_proposal_table::ProposalView;
 use ckb_types::{
     bytes::Bytes,
@@ -33,14 +33,14 @@ impl Links {
     }
 }
 
-pub(super) fn fixture(
+pub(crate) fn fixture(
     parents: &[Vec<usize>],
     metrics: impl Fn(usize, usize) -> (u64, u64, u64),
 ) -> Vec<Arc<Entry>> {
     oracle::dag_entries(parents, true, metrics)
 }
 
-pub(super) fn change(owners: &mut [Arc<Entry>], index: usize, update: impl FnOnce(&mut Accepted)) {
+pub(crate) fn change(owners: &mut [Arc<Entry>], index: usize, update: impl FnOnce(&mut Accepted)) {
     let mut v = owners[index].accepted().unwrap().clone();
     update(&mut v);
     owners[index] = owners[index].with_phase(crate::core::entry::Phase::Accepted(v));
@@ -513,7 +513,7 @@ fn live_eviction_ranks(
         .iter()
         .map(|o| OwnerEdit::insert(Arc::clone(o)))
         .collect();
-    let cfg = crate::tests::common::config();
+    let cfg = crate::tests::common::txs::config();
     let limits = crate::core::limits::Limits::new(&cfg, snap.consensus())?;
     let usage = state.usage.plan_edits(&edits, &limits)?;
     state.apply_edits(

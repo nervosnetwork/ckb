@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
-    core::entry::{FullReason, Status},
-    tests::common::*,
+    core::entry::{FullReason, Phase, Resolution, Status},
+    policy::{ingress, query},
+    tests::common::{policy::*, store::*, txs::*},
 };
 
 impl<'a> Provider<'a> {
@@ -96,7 +97,7 @@ fn pool_cell_materialization_detaches_backing_reuses_cache_and_tracks_spender() 
     }
 
     // 2. Repeated materialization shares one precharged detached cell without extra charge.
-    let store = crate::tests::common::store();
+    let store = crate::tests::common::store::store();
     let parent = ckb_types::core::TransactionBuilder::default()
         .version(1002u32)
         .output(CellOutput::default())
@@ -133,7 +134,7 @@ fn pool_cell_materialization_detaches_backing_reuses_cache_and_tracks_spender() 
     );
 
     // 3. Materialization records the current pool spender in premises so deletion invalidates it.
-    let store = crate::tests::common::store();
+    let store = crate::tests::common::store::store();
     let parent = output_tx(1010);
     let point = out(&parent.hash());
     store.accept_pending(parent);
@@ -512,4 +513,45 @@ fn observe_resolution_dedupes_pool_owners_and_skips_system_cell_meta_clone() {
             .is_some_and(|(cell, bytes)| cell.is_none() && *bytes > 0)
     );
     assert!(observed.premises.observed_spender(&key).is_some());
+}
+
+#[test]
+fn waiting_resolution_remains_rpc_orphan_across_all_proposal_windows() {
+    use ckb_proposal_table::ProposalView;
+
+    let (_, base) = chain_store(Arc::new(ckb_test_chain_utils::always_success_consensus()));
+    let t = funded_tx(out(&tx(6012).hash()), 19_999_999_000);
+    let prop = t.proposal_short_id();
+    for props in [
+        ProposalView::default(),
+        ProposalView::new([prop.clone()], []),
+        ProposalView::new([], [prop]),
+    ] {
+        let s = Store::new(
+            snapshot_with(&base, base.tip_header().clone(), props),
+            &config(),
+        )
+        .unwrap();
+        let cand = entry(&s, t.clone(), ingress::remote_source(5.into(), 42).unwrap());
+        let (_, Resolution::Waiting(keys, premises)) = resolve(&s, &cand, &config(), None).unwrap()
+        else {
+            panic!()
+        };
+        s.check_premises(s.snapshot().0, &premises).unwrap();
+        insert(&s, cand.with_phase(Phase::Waiting(keys)));
+        let info = query::summary(&s, &config()).unwrap();
+        assert_eq!(
+            (info.pending_size, info.proposed_size, info.orphan_size),
+            (0, 0, 1)
+        );
+        assert!(
+            query::detail(&s, &cand.hash(), &config())
+                .unwrap()
+                .entry_status
+                == "unknown"
+                && query::transaction_status(&s, &cand.hash()).is_none()
+                && query::ids(&s).pending.is_empty()
+                && query::ids(&s).proposed.is_empty()
+        );
+    }
 }

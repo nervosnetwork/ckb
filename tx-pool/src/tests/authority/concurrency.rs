@@ -15,7 +15,7 @@ use crate::{
         ingress,
     },
     runtime::pool::Pool,
-    tests::common::*,
+    tests::common::{policy::*, runtime::*, store::*, txs::*},
 };
 use ckb_async_runtime::Handle;
 use ckb_fee_estimator::FeeEstimator;
@@ -478,7 +478,7 @@ async fn concurrent_remote_pipeline(shared_code: bool) {
             pub_tx.send(e.transaction.hash()).unwrap();
         }
     }));
-    let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, callbacks);
+    let (tasks, publisher) = start_bg(&pool, &handle, sink, callbacks);
     for (i, t) in pair.into_iter().enumerate() {
         pool.submit_remote(bounded(t), cycles[i], (i + 70).into())
             .await
@@ -528,7 +528,7 @@ async fn local_submissions_sharing_read_only_cell_dep_verify_concurrently() {
     );
     let hashes = [a.hash(), b.hash()];
     let rendezvous = ObserverRendezvous::install(&store.verify_observer, hashes.clone());
-    let (tasks, publisher, _chain) = start_bg(&pool, &handle, sink, Callbacks::new());
+    let (tasks, publisher) = start_bg(&pool, &handle, sink, Callbacks::new());
     let ta = tokio::spawn({
         let p = Arc::clone(&pool);
         async move { p.submit_local(bounded(a)).await }

@@ -340,7 +340,7 @@ static USE_NETWORK_CAP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// Lifecycle tests use a fixed, bounded CPU budget instead of a hardware timing
 /// assertion. Nextest isolates this choice from calibration and budget tests.
 #[cfg(test)]
-pub(in crate::runtime) fn use_network_cap_for_test() {
+pub(crate) fn use_network_cap_for_test() {
     USE_NETWORK_CAP
         .set(())
         .expect("configure once before service startup");

@@ -1,18 +1,16 @@
-//! Layer 3/4 async `runtime::pool::Pool` and `service::TxPoolServiceBuilder`
-//! test harnesses, deterministic async probes, and concurrency rendezvous helpers.
+//! Layer 3 async `runtime::pool::Pool` test harnesses, deterministic async
+//! probes, and concurrency rendezvous helpers (zero `service::` dependency).
 
 use super::{
     policy::{accept_live, bounded},
-    store::{CommitPause, Gate, store_with_pipeline_limit},
-    txs::{
-        chain_snapshot, chain_store, config, funded_parent, funded_test_genesis, funded_tx, out,
-    },
+    store::{CommitPause, Gate, store, store_with_pipeline_limit},
+    txs::{chain_snapshot, config, funded_parent, funded_tx, out},
 };
 use crate::{
     callback::Callbacks,
     core::{
         entry::{Entry, Error, Status},
-        outbox::RelaySink,
+        outbox::{RelaySink, TxVerificationResult},
         store::{Store, VerifyObserverHook},
     },
     error::Reject,
@@ -21,21 +19,26 @@ use crate::{
         publisher::Endpoints,
         relay::RelayDrain,
     },
-    service::{ChainControl, TxVerificationResult},
     test_support::DummyTxPoolNetwork,
 };
-use ckb_app_config::{BlockAssemblerConfig, TxPoolConfig};
+use ckb_app_config::TxPoolConfig;
 use ckb_async_runtime::Handle;
 use ckb_fee_estimator::FeeEstimator;
 use ckb_network::PeerIndex;
-use ckb_snapshot::Snapshot;
-use ckb_test_chain_utils::MockStore;
 use ckb_types::{core::TransactionView, packed::Byte32};
 use ckb_util::Mutex;
 use ckb_verification::cache::init_cache;
-use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
-    sync::{RwLock, mpsc},
+    sync::RwLock,
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -105,6 +108,18 @@ pub(crate) fn pool_with_pipeline(
     pool_with_store(configuration, store)
 }
 
+pub(crate) fn sync_pool_parts() -> (Arc<Pool>, RelaySink, RelayDrain) {
+    Pool::with_store(
+        config(),
+        store(),
+        Arc::new(RwLock::new(init_cache())),
+        None,
+        None,
+        FeeEstimator::new_dummy(),
+    )
+    .unwrap()
+}
+
 pub(crate) fn spawn_publisher(
     pool: &Pool,
     sink: RelaySink,
@@ -115,11 +130,7 @@ pub(crate) fn spawn_publisher(
     )
 }
 
-pub(crate) type BgHandles = (
-    JoinSet<Result<(), Error>>,
-    JoinHandle<Result<(), Error>>,
-    mpsc::Sender<ChainControl>,
-);
+pub(crate) type BgHandles = (JoinSet<Result<(), Error>>, JoinHandle<Result<(), Error>>);
 
 pub(crate) fn start_bg(
     pool: &Arc<Pool>,
@@ -127,21 +138,14 @@ pub(crate) fn start_bg(
     sink: RelaySink,
     callbacks: Callbacks,
 ) -> BgHandles {
-    let (chain_tx, chain_rx) = mpsc::channel(2);
     let BackgroundHandles {
-        mut workers,
-        publisher,
-        ..
+        workers, publisher, ..
     } = pool.start_background(
         handle,
         endpoints(sink, callbacks),
         &CancellationToken::new(),
     );
-    workers.spawn(crate::service::builder::chain_loop(
-        Arc::clone(pool),
-        chain_rx,
-    ));
-    (workers, publisher, chain_tx)
+    (workers, publisher)
 }
 
 pub(crate) async fn shutdown_pool(
@@ -159,6 +163,40 @@ pub(crate) async fn shutdown_pool(
     pool.close_outbox();
     within(publisher).await.unwrap().unwrap();
     assert!(pool.persistence_eligible());
+}
+
+pub(crate) async fn wait_active_settled(pool: &Pool, removed: Option<&Byte32>) {
+    within(async {
+        loop {
+            let changed = pool.store.budget.active_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if removed.is_none_or(|h| pool.store.owner_of(h).is_none())
+                && pool.store.budget.active_is_empty_for_test()
+            {
+                break;
+            }
+            assert!(!pool.is_faulted());
+            changed.await;
+        }
+    })
+    .await;
+}
+
+pub(crate) fn install_fail_first_spawn(pool: &Pool) -> std::sync::mpsc::Receiver<()> {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    pool.set_compute_spawn_hook(Some(Arc::new(move |_| {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = tx.send(());
+            Some(Err(std::io::Error::other(
+                "injected first compute thread failure",
+            )))
+        } else {
+            None
+        }
+    })));
+    rx
 }
 
 /// Deterministic blocking callback gate: signals once entered and blocks until `release()`.
@@ -214,76 +252,6 @@ pub(crate) fn sync_pool(store: Arc<Store>) -> Arc<Pool> {
     )
     .unwrap()
     .0
-}
-
-/// Started `TxPoolServiceBuilder` fixture owning its temp dir, controller, pool,
-/// relay receiver, and generation task.
-pub(crate) struct ServiceHarness {
-    pub(crate) _dir: tempfile::TempDir,
-    pub(crate) controller: crate::service::TxPoolController,
-    pub(crate) pool: Arc<Pool>,
-    pub(crate) _relay: crate::service::TxVerificationResultReceiver,
-    pub(crate) generation: JoinHandle<()>,
-}
-
-impl ServiceHarness {
-    pub(crate) async fn start(
-        configuration: TxPoolConfig,
-        snapshot: Arc<Snapshot>,
-        block_assembler: Option<BlockAssemblerConfig>,
-    ) -> Self {
-        Self::start_with(configuration, snapshot, block_assembler, |_| {}).await
-    }
-
-    pub(crate) async fn start_with(
-        mut configuration: TxPoolConfig,
-        snapshot: Arc<Snapshot>,
-        block_assembler: Option<BlockAssemblerConfig>,
-        configure: impl FnOnce(&mut crate::service::TxPoolServiceBuilder),
-    ) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        if configuration.persisted_data.as_os_str().is_empty() {
-            configuration.persisted_data = dir.path().join("pool");
-        }
-        let handle = Handle::new(tokio::runtime::Handle::current(), None);
-        let (mut builder, controller, relay) = crate::service::TxPoolServiceBuilder::new(
-            configuration,
-            snapshot,
-            block_assembler,
-            Arc::new(RwLock::new(init_cache())),
-            &handle,
-            FeeEstimator::new_dummy(),
-        )
-        .unwrap();
-        configure(&mut builder);
-        let pool = builder.pool_for_test();
-        let generation = builder.start_with_handle(DummyTxPoolNetwork);
-        wait_until(|| controller.service_started()).await;
-        Self {
-            _dir: dir,
-            controller,
-            pool,
-            _relay: relay,
-            generation,
-        }
-    }
-
-    pub(crate) async fn funded(
-        output_count: usize,
-        output_capacity: u64,
-        configuration: TxPoolConfig,
-        block_assembler: Option<BlockAssemblerConfig>,
-    ) -> (Self, MockStore, Arc<Snapshot>, Byte32) {
-        let (consensus, funding_hash) = funded_test_genesis(output_count, output_capacity);
-        let (chain, snapshot) = chain_store(consensus);
-        let harness = Self::start(configuration, Arc::clone(&snapshot), block_assembler).await;
-        (harness, chain, snapshot, funding_hash)
-    }
-
-    pub(crate) async fn stop(self) {
-        self.controller.stop();
-        within(self.generation).await.unwrap();
-    }
 }
 
 /// Blocking rendezvous installed on a `verify_observer` / `preview_observer` hook.

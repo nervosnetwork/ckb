@@ -12,8 +12,12 @@ use crate::{
         store::Store,
     },
     tests::common::{
-        Admission, commit_admission, commit_pairs, commit_verified, config, delete, entry, insert,
-        op_keys, output_tx, spend, store, store_with_pipeline_limit, verification_fixture,
+        policy::{Admission, commit_admission, commit_verified},
+        store::{
+            commit_pairs, delete, entry, insert, store, store_with_pipeline_limit,
+            verification_fixture,
+        },
+        txs::{config, op_keys, output_tx, spend},
     },
 };
 use ckb_network::PeerIndex;
@@ -671,7 +675,7 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
 
 #[test]
 fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
-    use crate::tests::common::commit_edits;
+    use crate::tests::common::store::commit_edits;
 
     let store = store();
     let p1 = store.accept_fee(output_tx(30_100), 10, Status::Pending);
@@ -864,7 +868,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
         ],
         std::slice::from_ref(&parent_out),
     );
-    assert!(crate::tests::common::commit_wake_sync(&store, &mut None).unwrap());
+    assert!(crate::tests::common::policy::commit_wake_sync(&store, &mut None).unwrap());
 
     // 2. Stale `commit_admission` against a superseded owner rejects without mutating state.
     let stale_child = current(&child);
@@ -934,7 +938,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
         ],
         std::slice::from_ref(&child_out),
     );
-    assert!(crate::tests::common::commit_wake_sync(&store, &mut None).unwrap());
+    assert!(crate::tests::common::policy::commit_wake_sync(&store, &mut None).unwrap());
     membership::commit_removal(&store, &current(&replacement), &cfg, None).unwrap();
     assert_state(
         &store,

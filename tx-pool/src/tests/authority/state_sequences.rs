@@ -6,11 +6,11 @@
 use super::*;
 use crate::error::Reject;
 use crate::policy::chain::{ChainReorgArgs, ClearScope};
-use crate::tests::common::commit_admission;
+use crate::tests::common::policy::commit_admission;
 use crate::{
     core::entry::Resolution,
     policy::{chain, ingress, membership},
-    tests::common::commit_wake_sync,
+    tests::common::policy::commit_wake_sync,
 };
 use ckb_types::{
     bytes::Bytes,
@@ -401,7 +401,7 @@ impl<'a> Sequence<'a> {
             Command::Attach => {
                 let ids: Vec<_> = (0..TRANSACTIONS).filter(|id| self.accepted(*id)).collect();
                 let block = BlockBuilder::default()
-                    .transaction(crate::tests::common::tx(0))
+                    .transaction(crate::tests::common::txs::tx(0))
                     .transactions(ids.iter().map(|id| self.corpus.transactions[*id].clone()))
                     .build();
                 let snapshot = Arc::new(Snapshot::new(

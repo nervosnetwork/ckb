@@ -1,10 +1,7 @@
-use crate::{
-    core::outbox::{
-        RelayMailboxConfigError, RelayMailboxDisposition, RelayReceiver, RelaySink,
-        authority_relay_mailbox_with_minimum, minimum_relay_mailbox_bytes,
-        production_authority_relay_mailbox,
-    },
-    service::TxVerificationResult,
+use crate::core::outbox::{
+    RelayMailboxConfigError, RelayMailboxDisposition, RelayReceiver, RelaySink,
+    TxVerificationResult, authority_relay_mailbox_with_minimum, minimum_relay_mailbox_bytes,
+    production_authority_relay_mailbox,
 };
 use ckb_network::PeerIndex;
 use ckb_types::packed::Byte32;

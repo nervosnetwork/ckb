@@ -9,6 +9,14 @@ pub(in crate::service) mod message;
 #[path = "tests/service/internal.rs"]
 mod internal;
 
+#[cfg(test)]
+#[path = "tests/service/execution.rs"]
+mod execution_tests;
+
+#[cfg(test)]
+#[path = "tests/authority/stability.rs"]
+mod stability;
+
 pub use crate::core::outbox::TxVerificationResult;
 pub use crate::policy::query::TxPoolInputSnapshot;
 pub use crate::runtime::pool::LocalRemovalCompetingProgress;

@@ -3,23 +3,35 @@
 //! Short runs protect ordering and cleanup in the normal suite. The explicit
 //! extended run observes the same workload over many rounds; RSS and latency
 //! are diagnostics, not a replacement for uninstrumented benchmark comparisons.
-use super::*;
 use crate::{
-    core::limits::OwnerUsage,
+    callback::Callbacks,
+    core::{
+        entry::{Entry, Phase},
+        limits::OwnerUsage,
+    },
+    error::Reject,
     network::TxPoolNetwork,
+    runtime::pool::Pool,
     service::{
         TxPoolController, TxPoolServiceBuilder, TxVerificationResult, TxVerificationResultReceiver,
     },
+    tests::common::{policy::*, runtime::*, service::*, txs::*},
 };
+use ckb_app_config::TxPoolConfig;
+use ckb_async_runtime::Handle;
+use ckb_fee_estimator::FeeEstimator;
+use ckb_network::PeerIndex;
+use ckb_snapshot::Snapshot;
 use ckb_store::{attach_block_cell, detach_block_cell};
 use ckb_test_chain_utils::MockStore;
 use ckb_types::{
     bytes::Bytes,
-    core::{BlockBuilder, BlockView, FeeRate, TransactionBuilder},
-    packed::CellInput,
+    core::{BlockBuilder, BlockView, FeeRate, TransactionBuilder, TransactionView},
+    packed::{Byte32, CellInput, OutPoint},
     prelude::*,
     utilities::merkle_mountain_range::ChainRootMMR,
 };
+use ckb_verification::cache::init_cache;
 use futures_util::FutureExt;
 use std::{
     collections::BTreeMap,
@@ -27,10 +39,16 @@ use std::{
     io::Write,
     panic::{AssertUnwindSafe, resume_unwind},
     sync::{
-        Mutex as StdMutex, Weak,
+        Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
+use tokio::{
+    sync::RwLock,
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
 
 #[path = "memory.rs"]
 mod memory;

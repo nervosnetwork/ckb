@@ -21,7 +21,7 @@ pub(super) fn genesis_snapshot() -> Arc<Snapshot> {
 }
 
 pub(super) fn snapshot_with_consensus(consensus: Arc<Consensus>) -> Arc<Snapshot> {
-    crate::tests::common::chain_store(consensus).1
+    crate::tests::common::txs::chain_store(consensus).1
 }
 
 #[test]

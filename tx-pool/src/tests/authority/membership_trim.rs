@@ -9,7 +9,11 @@ use crate::{
         ranks::{EvictionKey, EvictionRank},
     },
     policy::eviction,
-    tests::common::{self, delete, replace, spend, store},
+    tests::common::{
+        self,
+        store::{delete, replace, store},
+        txs::spend,
+    },
 };
 use ckb_snapshot::Snapshot;
 use ckb_types::{
@@ -63,10 +67,10 @@ fn ranked_member(store: &Store, nonce: u32, fee: u64, parents: &[Byte32]) -> Arc
         .iter()
         .map(|h| OutPoint::new(h.clone(), 0))
         .collect();
-    let hash = common::accept_spec(
+    let hash = common::policy::accept_spec(
         store,
         spend(nonce, &[], &deps),
-        common::AcceptSpec::new(fee, 1)
+        common::store::AcceptSpec::new(fee, 1)
             .status(Status::Pending)
             .size(100),
     );
@@ -254,7 +258,7 @@ fn candidate_ancestors_in(store: &Store, candidate: &Entry) -> BTreeSet<Byte32> 
 #[test]
 fn select_victims_evicts_shared_family_skips_proposed_root_and_tracks_bounds() {
     let pool = store();
-    let root = common::accept_unforced(&pool, common::output_tx(10630), 0, 1);
+    let root = common::policy::accept_unforced(&pool, common::txs::output_tx(10630), 0, 1);
     let point = OutPoint::new(root.clone(), 0);
     let left = pool.accept_fee(
         spend(10631, &[], std::slice::from_ref(&point)),
@@ -274,7 +278,7 @@ fn select_victims_evicts_shared_family_skips_proposed_root_and_tracks_bounds() {
         100,
         Status::Pending,
     );
-    let _indep = pool.accept_fee(common::tx(10634), 10_000, Status::Pending);
+    let _indep = pool.accept_fee(common::txs::tx(10634), 10_000, Status::Pending);
     let candidate = ranked_member(&store(), 10635, 100_000, &[]);
 
     assert_eq!(
@@ -284,7 +288,7 @@ fn select_victims_evicts_shared_family_skips_proposed_root_and_tracks_bounds() {
 
     // Promoting root via live proposals skips it and matches the brute-force oracle.
     let root_proposal = pool.must_owner(&root).proposal();
-    common::install_proposals(
+    common::store::install_proposals(
         &pool,
         ckb_proposal_table::ProposalView::new([], [root_proposal]),
     );
@@ -329,13 +333,13 @@ fn eviction_accounts_for_replacements_statuses_and_mutation_limits() {
     use Status::{Gap, Pending, Proposed};
 
     let pool = store();
-    let proposed = pool.accept_status(common::output_tx(10650), Proposed);
-    let gap = pool.accept_fee(common::output_tx(10651), 10, Gap);
-    let pending = pool.accept_fee(common::output_tx(10652), 100, Pending);
-    let later = pool.accept_fee(common::output_tx(10653), 200, Pending);
+    let proposed = pool.accept_status(common::txs::output_tx(10650), Proposed);
+    let gap = pool.accept_fee(common::txs::output_tx(10651), 10, Gap);
+    let pending = pool.accept_fee(common::txs::output_tx(10652), 100, Pending);
+    let later = pool.accept_fee(common::txs::output_tx(10653), 200, Pending);
     let select = |status, count, replaced: &[&Byte32]| {
         let scratch = store();
-        let hash = scratch.accept_fee(common::output_tx(10654), 1000, status);
+        let hash = scratch.accept_fee(common::txs::output_tx(10654), 1000, status);
         let cand = scratch.must_owner(&hash);
         let mut removed = replaced.iter().map(|h| hash_key(h)).collect();
         let start = select_victims_simple(
@@ -378,10 +382,10 @@ fn eviction_accounts_for_replacements_statuses_and_mutation_limits() {
     // Replacement victims share MAX_POOL_MUTATION_CANDIDATES with capacity victims.
     let pool = store();
     let mut removed: FastHashSet<[u8; 32]> = (0..MAX_POOL_MUTATION_CANDIDATES - 1)
-        .map(|n| hash_key(&pool.accept_fee(common::tx(11_000 + n as u32), 10_000, Pending)))
+        .map(|n| hash_key(&pool.accept_fee(common::txs::tx(11_000 + n as u32), 10_000, Pending)))
         .collect();
     for (n, f) in [(11_200, 1), (11_201, 2)] {
-        pool.accept_fee(common::tx(n), f, Pending);
+        pool.accept_fee(common::txs::tx(n), f, Pending);
     }
     let cand = ranked_member(&store(), 11_202, 100_000, &[]);
     assert!(matches!(
@@ -429,7 +433,7 @@ fn eviction_accounts_for_replacements_statuses_and_mutation_limits() {
 fn select_victims_matches_reference_oracle_for_shared_ancestors_diamonds_and_fanout() {
     // 1. Leaf with shared-ancestor diamond across fee/replacement/count sweep.
     let pool = store();
-    let root = pool.accept_fee(common::output_tx(10640), 0, Status::Pending);
+    let root = pool.accept_fee(common::txs::output_tx(10640), 0, Status::Pending);
     let ro = OutPoint::new(root.clone(), 0);
     let parents: Vec<_> = [10641, 10642]
         .into_iter()
@@ -444,15 +448,15 @@ fn select_victims_matches_reference_oracle_for_shared_ancestors_diamonds_and_fan
             )
         })
         .collect();
-    let first = pool.accept_fee(common::tx(10643), 1000, Status::Pending);
-    pool.accept_fee(common::tx(10644), 2000, Status::Pending);
+    let first = pool.accept_fee(common::txs::tx(10643), 1000, Status::Pending);
+    pool.accept_fee(common::txs::tx(10644), 2000, Status::Pending);
     let sibling = pool.accept_fee(spend(10646, &[], &parents), 100_000, Status::Pending);
-    let raw = common::entry(&pool, spend(10645, &[], &parents), Source::Local);
+    let raw = common::store::entry(&pool, spend(10645, &[], &parents), Source::Local);
     let incumbents = members_of(&pool);
     let snapshot = pool.snapshot().1;
     let mut decisions = (0, 0);
     for fee in (0..=100_000).step_by(2500) {
-        let verified = common::verification_fixture(&pool, &raw, fee, 1, Status::Pending);
+        let verified = common::store::verification_fixture(&pool, &raw, fee, 1, Status::Pending);
         let candidate = raw.with_phase(Phase::Accepted(Accepted {
             resolution: crate::core::entry::AcceptedResolution::from_resolved(
                 &verified.resolved().transaction,
@@ -641,14 +645,14 @@ fn late_parent_eviction_lifts_candidate_rank_and_refunds_projected_child_charge(
     assert_eq!(to_byte32_set(&removed), BTreeSet::from([low.hash()]));
 
     // 2. Evicting a late child refunds its projected +160B parent-edge charge without over-evicting unrelated tx.
-    let cfg = common::config();
-    let snapshot = common::chain_snapshot();
-    let late_parent_tx = common::output_tx(10900)
+    let cfg = common::txs::config();
+    let snapshot = common::txs::chain_snapshot();
+    let late_parent_tx = common::txs::output_tx(10900)
         .as_advanced_builder()
         .set_outputs_data(vec![ckb_types::bytes::Bytes::from(vec![0u8; 2048]).pack()])
         .build();
     let late_child_tx = spend(10901, &[], &[OutPoint::new(late_parent_tx.hash(), 0)]);
-    let unrelated_tx = common::tx(10902);
+    let unrelated_tx = common::txs::tx(10902);
 
     let scratch = store();
     let p_ch = scratch
@@ -673,16 +677,16 @@ fn late_parent_eviction_lifts_candidate_rank_and_refunds_projected_child_charge(
     let pool = Store::with_limits(snapshot, &cfg, limits).unwrap();
     let child_hash = pool.accept_fee(late_child_tx, 10, Status::Pending);
     let unrelated_hash = pool.accept_fee(unrelated_tx, 500, Status::Pending);
-    let parent_cand = common::entry(&pool, late_parent_tx, Source::Local);
+    let parent_cand = common::store::entry(&pool, late_parent_tx, Source::Local);
     let parent_hash = parent_cand.hash();
     assert!(
-        common::commit_admission(&pool, &parent_cand, 10_000, 1, Status::Pending, &cfg)
+        common::policy::commit_admission(&pool, &parent_cand, 10_000, 1, Status::Pending, &cfg)
             .unwrap()
             .1
             .is_none()
     );
     assert_eq!(
-        common::accepted_hashes(&pool),
+        common::store::accepted_hashes(&pool),
         BTreeSet::from([parent_hash, unrelated_hash])
     );
     assert!(

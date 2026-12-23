@@ -1,7 +1,8 @@
 //! Full-graph totals agree with independent per-owner closure calculations.
 use super::common::{
-    accept, commit_admission, commit_edits, config, entry, output_tx, preview_admission, spend,
-    store, store_with_config,
+    policy::{accept, commit_admission, preview_admission},
+    store::{commit_edits, entry, store, store_with_config},
+    txs::{config, output_tx, spend},
 };
 use super::oracle::{self, assert_descendants_oracle};
 use crate::{

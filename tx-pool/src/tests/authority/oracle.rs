@@ -1,6 +1,6 @@
 //! Shared pure-math DAG generators, closure helpers, and invariant oracles used
 //! across authority graph, aggregate, eviction, ranking, and packing tests.
-use super::common::spend;
+use super::common::txs::spend;
 use crate::{
     core::{
         entry::{
