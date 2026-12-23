@@ -129,6 +129,46 @@ fn get_block_number_returns_only_main_chain_blocks() {
 }
 
 #[test]
+fn get_ancestor_follows_the_stored_branch_across_cache_and_deletion() {
+    use ckb_types::core::{BlockBuilder, EpochNumberWithFraction};
+
+    let dir = TempDir::new().unwrap();
+    let store = ChainDB::new(RocksDB::open_in(&dir, Schema::V1), Default::default());
+    let consensus = ConsensusBuilder::default().build();
+    store.init(&consensus).unwrap();
+    let genesis = consensus.genesis_block();
+    let child = |parent_hash, number, nonce: u128| {
+        BlockBuilder::default()
+            .parent_hash(parent_hash)
+            .number(number)
+            .epoch(EpochNumberWithFraction::new(0, number, 10))
+            .nonce(nonce)
+            .build()
+    };
+    let main = child(genesis.hash(), 1, 0);
+    let fork = child(genesis.hash(), 1, 1);
+    let tip = child(fork.hash(), 2, 0);
+    let txn = store.begin_transaction();
+    for block in [&main, &fork, &tip] {
+        txn.insert_block(block).unwrap();
+    }
+    txn.attach_block(&main).unwrap();
+    txn.commit().unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(store.get_ancestor(&main.hash(), 0), Some(genesis.header()));
+        assert_eq!(store.get_ancestor(&tip.hash(), 1), Some(fork.header()));
+    }
+    let snapshot = store.get_snapshot();
+    let txn = store.begin_transaction();
+    txn.delete_block(&fork).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(snapshot.get_ancestor(&tip.hash(), 1), Some(fork.header()));
+    assert_eq!(store.get_ancestor(&tip.hash(), 1), None);
+    assert_eq!(store.get_ancestor(&main.hash(), 0), Some(genesis.header()));
+}
+
+#[test]
 fn stored_block_number_preserves_snapshot_and_rollback_isolation() {
     let tmp_dir = TempDir::new().unwrap();
     let db = RocksDB::open_in(&tmp_dir, Schema::V1);
@@ -257,14 +297,28 @@ fn delete_block_prevents_surviving_snapshot_from_repopulating_live_cache() {
     assert!(!pre_insert_snapshot.block_exists(&block_hash));
     assert_eq!(pre_insert_snapshot.get_block_header(&block_hash), None);
 
-    // Take a snapshot while the block is live, then delete the block and commit.
+    // A dropped delete is visible only within its own transaction.
     let surviving_snapshot = store.get_snapshot();
+    let rolled_back = store.begin_transaction();
+    rolled_back.delete_block(&block).unwrap();
+    assert!(rolled_back.get_packed_block(&block_hash).is_none());
+    drop(rolled_back);
+    assert_eq!(store.get_packed_block(&block_hash), Some(block.data()));
+    assert_eq!(
+        surviving_snapshot.get_packed_block(&block_hash),
+        Some(block.data())
+    );
+
     let delete_txn = store.begin_transaction();
     delete_txn.delete_block(&block).unwrap();
     delete_txn.commit().unwrap();
 
     // The surviving snapshot legitimately reads the deleted block and repopulates the shared cache.
     assert!(surviving_snapshot.block_exists(&block_hash));
+    assert_eq!(
+        surviving_snapshot.get_packed_block(&block_hash),
+        Some(block.data())
+    );
     assert_eq!(
         surviving_snapshot.get_block_header(&block_hash),
         Some(block.header())
@@ -300,6 +354,7 @@ fn delete_block_prevents_surviving_snapshot_from_repopulating_live_cache() {
     assert!(store.get_block_extension(&block_hash).is_none());
     assert!(store.get_block_txs_hashes(&block_hash).is_empty());
     assert_eq!(store.get_block(&block_hash), None);
+    assert!(store.get_packed_block(&block_hash).is_none());
 }
 
 #[test]

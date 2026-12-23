@@ -129,3 +129,61 @@ impl ChainStore for SecondaryDB {
         self.iter(col, mode).expect("db operation should be ok")
     }
 }
+
+#[test]
+fn secondary_reads_flushed_transactions_by_block_prefix() {
+    use ckb_db::{RocksDB, Schema};
+    use ckb_db_schema::{COLUMN_HASH_INDEX, block_key};
+    use ckb_store::ChainDB;
+    use ckb_types::{
+        core::{BlockBuilder, TransactionBuilder},
+        packed::Byte32,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("primary");
+    let primary = ChainDB::new(RocksDB::open_in(&path, Schema::V1), Default::default());
+    // Only byte 40 distinguishes the two prefixes.
+    let blocks = [0u8, 2].map(|i| {
+        let mut hash = [0; 32];
+        hash[31] = i;
+        let txs = [i, i + 1].map(|v| TransactionBuilder::default().version(u32::from(v)).build());
+        BlockBuilder::default()
+            .transactions(txs)
+            .build()
+            .fake_hash(Byte32::new(hash))
+    });
+    let txn = primary.begin_transaction();
+    for block in &blocks {
+        txn.insert_block(block).unwrap();
+    }
+    txn.commit().unwrap();
+    drop(txn);
+    primary
+        .compact_range(COLUMN_BLOCK_BODY, None, None)
+        .unwrap();
+    let db = primary.db().inner();
+    let body = db.cf_handle(COLUMN_BLOCK_BODY).unwrap();
+    let bytes = db
+        .property_int_value_cf(body, "rocksdb.total-sst-files-size")
+        .unwrap();
+    assert!(bytes.is_some_and(|n| n > 0));
+
+    let secondary = SecondaryDB::open_cf(
+        &crate::indexer_secondary_options(),
+        &path,
+        [COLUMN_HASH_INDEX, COLUMN_BLOCK_BODY],
+        dir.path().join("secondary").to_string_lossy().into_owned(),
+    );
+    let cf = secondary.inner.cf_handle(COLUMN_BLOCK_BODY).unwrap();
+    for block in blocks {
+        // ChainStore also bounds its scan in Rust. Verify RocksDB's own prefix boundary.
+        let prefix = block_key(block.number(), &block.hash());
+        let rows = secondary.inner.prefix_iterator_cf(cf, &prefix).unwrap();
+        assert_eq!(rows.count(), 2);
+        assert_eq!(
+            secondary.get_block_body(&block.hash()),
+            block.transactions()
+        );
+    }
+}

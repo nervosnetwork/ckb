@@ -26,3 +26,7 @@ rhai = { workspace = true, features = ["no_function", "no_float", "no_module", "
 rocksdb = { workspace = true, features = ["snappy"], default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+ckb-db.workspace = true
+tempfile.workspace = true
