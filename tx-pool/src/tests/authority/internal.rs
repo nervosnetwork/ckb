@@ -1,7 +1,6 @@
 //! Cross-crate `feature = "internal"` and test-only authority fixtures isolated
 //! outside production source files.
 
-use super::super::packing::{Selection, TemplatePackingLimits};
 use crate::{
     TxEntry,
     core::{
@@ -10,6 +9,7 @@ use crate::{
         graph::GraphError as PackingError,
         store::Store,
     },
+    policy::packing::{Selection, TemplatePackingLimits},
     util::compact_packed,
 };
 use ckb_snapshot::Snapshot;
@@ -22,8 +22,6 @@ use ckb_types::{
 use std::{collections::BTreeSet, sync::Arc};
 
 #[cfg(feature = "internal")]
-use super::super::membership;
-#[cfg(feature = "internal")]
 use super::Pool;
 #[cfg(feature = "internal")]
 use crate::core::{
@@ -31,7 +29,9 @@ use crate::core::{
     entry::{Entry, Phase, Source},
 };
 #[cfg(feature = "internal")]
-use crate::{service::BoundedTransaction, util::block_offload};
+use crate::policy::{ingress::BoundedTransaction, membership};
+#[cfg(feature = "internal")]
+use crate::util::block_offload;
 
 /// Detach cell views supplied by the test/internal verified-entry fixture.
 ///
@@ -153,10 +153,7 @@ impl Selection<'_> {
 
 #[cfg(feature = "internal")]
 impl Pool {
-    pub(crate) fn set_verify_observer(
-        &self,
-        hook: Option<super::super::store::VerifyObserverHook>,
-    ) {
+    pub(crate) fn set_verify_observer(&self, hook: Option<crate::core::store::VerifyObserverHook>) {
         *self.store.verify_observer.lock() = hook;
     }
 
@@ -284,7 +281,7 @@ impl super::Pool {
     pub(crate) fn exhaust_trusted_outbox_for_test(&self) -> impl Drop + use<> {
         self.store
             .outbox
-            .exhaust_quota_for_test(super::super::notice::Class::Trusted)
+            .exhaust_quota_for_test(crate::core::outbox::Class::Trusted)
     }
 
     pub(crate) fn accepted_arrival_for_test(&self, hash: &Byte32) -> Option<u64> {

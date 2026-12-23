@@ -1,14 +1,18 @@
-use super::super::{
-    chain::{self, ClearScope},
-    ingress,
-    model::{
-        Accepted, Error, FullReason, Phase, Premises, RecoveryTriggers, Resolved, Source, Status,
-        VerifiedScripts, hash_key,
-    },
-    queue::{WorkSelection, WorkStage},
-    store::Store,
-};
 use super::common::*;
+use crate::{
+    core::{
+        entry::{
+            Accepted, Error, FullReason, Phase, Premises, RecoveryTriggers, Resolved, Source,
+            Status, VerifiedScripts, hash_key,
+        },
+        queue::{WorkSelection, WorkStage},
+        store::Store,
+    },
+    policy::{
+        chain::{self, ClearScope},
+        ingress,
+    },
+};
 use ckb_types::{
     bytes::Bytes,
     core::{
@@ -349,9 +353,7 @@ fn phase_edge_charges_match_owner_dependencies() {
         ),
         (
             Phase::Accepted(Accepted {
-                resolution: crate::authority::residency::AcceptedResolution::from_resolved(
-                    &resolved,
-                ),
+                resolution: crate::core::entry::AcceptedResolution::from_resolved(&resolved),
                 scripts: VerifiedScripts::Fixture(1),
                 fee: Capacity::shannons(1),
                 size: owner.transaction.data().serialized_size_in_block(),
@@ -567,7 +569,7 @@ fn worker_and_maintenance_notification_contracts() {
 
 #[test]
 fn preflight_edits_faults_on_before_mismatch_and_duplicate_hash() {
-    use super::super::{state::OwnerEdit, store::CommitNotice};
+    use crate::core::{state::OwnerEdit, store::CommitNotice};
 
     let s = store();
     let existing = entry(&s, tx(9101), Source::Local);
@@ -606,7 +608,7 @@ fn preflight_edits_faults_on_before_mismatch_and_duplicate_hash() {
 
 #[test]
 fn store_fault_priority_and_commit_fault_under_lock() {
-    use super::super::notice::{Class, Effect};
+    use crate::core::outbox::{Class, Effect};
     use std::task::{Context, Waker};
 
     // 1. Fault always takes precedence over stop across both check_open_with

@@ -1,11 +1,13 @@
 use super::*;
 use crate::{
-    authority::tests::common::*,
-    compute::ComputePermit,
     core::entry::{
         OutPointKey, Phase, RemoteOrigin, Resolution, Source, Status, verify_env as environment,
     },
-    verification::tests::{test_compute_pool, verify_rtx},
+    runtime::{
+        compute::ComputePermit,
+        verification::tests::{test_compute_pool, verify_rtx},
+    },
+    tests::common::*,
 };
 
 fn resolve(store: &Store, entry: &Entry, config: &TxPoolConfig) -> Result<Resolution, Error> {
@@ -489,7 +491,7 @@ fn missing_frontiers_cover_dep_groups_trusted_bounds_network_sources_and_envelop
         let cand = entry(
             &store,
             tx,
-            super::super::ingress::remote_source(91.into(), 1).unwrap(),
+            crate::policy::ingress::remote_source(91.into(), 1).unwrap(),
         );
         let Resolution::Waiting(keys, premises) = resolve(&store, &cand, &config()).unwrap() else {
             panic!("missing expanded member must wait");
@@ -533,7 +535,7 @@ fn missing_frontiers_cover_dep_groups_trusted_bounds_network_sources_and_envelop
     // 3. Network sources wait regardless of proposal/cycles on both input and cell_dep.
     {
         let store = Store::new(chain_snapshot(), &config()).unwrap();
-        let remote = super::super::ingress::remote_source(98.into(), 1).unwrap();
+        let remote = crate::policy::ingress::remote_source(98.into(), 1).unwrap();
         let Source::Remote { origin, .. } = remote else {
             unreachable!()
         };
@@ -598,7 +600,7 @@ fn missing_frontiers_cover_dep_groups_trusted_bounds_network_sources_and_envelop
         let cand = entry(
             &store,
             tx,
-            super::super::ingress::remote_source(96.into(), 1).unwrap(),
+            crate::policy::ingress::remote_source(96.into(), 1).unwrap(),
         );
         let before = store.accepted_usage();
         let res = resolve(&store, &cand, &cfg);
@@ -725,7 +727,7 @@ async fn canonical_conflicting_input_obeys_replacement_policy_and_preserves_reso
         let cand = entry(
             &store,
             spend(1801, &inputs, &[]),
-            super::super::ingress::remote_source(97.into(), 1).unwrap(),
+            crate::policy::ingress::remote_source(97.into(), 1).unwrap(),
         );
         let Resolution::Waiting(keys, premises) = resolve(&store, &cand, &config()).unwrap() else {
             panic!("missing input must remain wakeable");

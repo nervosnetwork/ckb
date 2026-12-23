@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
-    authority::tests::common,
     core::{
         capture::{Captured, DependencyFacts},
         entry::{OutPointKey, Status},
     },
+    tests::common,
 };
 use ckb_snapshot::Snapshot;
 use ckb_types::packed::{Byte32, OutPoint};
@@ -69,7 +69,7 @@ fn drop_package_descendants(
 fn mixed_owners(
     status: Status,
 ) -> (
-    Vec<Arc<crate::authority::model::Entry>>,
+    Vec<Arc<crate::core::entry::Entry>>,
     Arc<Snapshot>,
     Vec<Byte32>,
 ) {
@@ -921,8 +921,8 @@ fn mixed_replay_preserves_conditional_priority_and_rejects_causal_cycles() {
     let mut owners = acyclic.owners;
     let a_pos = owners.iter().position(|e| e.hash() == a).unwrap();
     let mut a_acc = owners[a_pos].accepted().unwrap().clone();
-    a_acc.parents.insert(crate::authority::model::hash_key(&b));
-    owners[a_pos] = owners[a_pos].with_phase(crate::authority::model::Phase::Accepted(a_acc));
+    a_acc.parents.insert(crate::core::entry::hash_key(&b));
+    owners[a_pos] = owners[a_pos].with_phase(crate::core::entry::Phase::Accepted(a_acc));
     let cands = super::super::Candidate::capture_with(&owners, |_| Status::Pending);
     assert!(
         !conditional_edges(cands.iter().enumerate().map(|(i, c)| Ok((i, c.accepted))))
@@ -948,7 +948,7 @@ fn mixed_replay_preserves_conditional_priority_and_rejects_causal_cycles() {
                     no_spent_deps
                 }
             ),
-            Err(crate::authority::model::Error::Fault("template graph"))
+            Err(crate::core::entry::Error::Fault("template graph"))
         ));
     }
 }

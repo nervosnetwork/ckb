@@ -1,5 +1,5 @@
 use super::*;
-use crate::authority::tests::common::{accept, store, tx};
+use crate::tests::common::{accept, store, tx};
 use ckb_types::packed::Byte32;
 
 #[test]
@@ -53,8 +53,8 @@ fn chunked_ranks_match_sorted_reference_across_splits_and_removals() {
 
 #[test]
 fn invalidation_retires_ranks_off_lock_and_rejects_stale_install() {
-    use crate::authority::model::hash_key;
-    use crate::authority::tests::common::{config, output_tx};
+    use crate::core::entry::hash_key;
+    use crate::tests::common::{config, output_tx};
     use std::sync::Arc;
 
     let store = store();

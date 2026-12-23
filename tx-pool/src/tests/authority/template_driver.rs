@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    authority::{chain, chain::ClearScope, jobs, membership, tests::common::*},
-    compute::ComputePermit,
     core::entry::{Entry, FullReason, Phase, Resolution, Resolved, Source, Status},
+    policy::{chain, chain::ClearScope, membership},
+    runtime::{compute::ComputePermit, jobs},
+    tests::common::*,
 };
 use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_types::packed::Byte32;
@@ -10,14 +11,11 @@ use ckb_verification::cache::init_cache;
 use std::{sync::Arc, task::Poll, time::Duration};
 
 impl Driver {
-    pub(in crate::authority) fn set_build_response_hook(
-        &self,
-        hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) {
+    pub(crate) fn set_build_response_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.build_response_hook.lock() = hook;
     }
 
-    pub(in crate::authority) fn current(
+    pub(crate) fn current(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Option<JsonBlockTemplate>, Error> {
@@ -300,7 +298,7 @@ async fn missing_parent_clear_and_failed_build_preserve_template_safety() {
     let owner = driver.store.must_owner(&child.hash());
     let mut acc = owner.accepted().unwrap().clone();
     acc.parents
-        .insert(crate::authority::model::hash_key(&tx(7198).hash()));
+        .insert(crate::core::entry::hash_key(&tx(7198).hash()));
     replace(&driver.store, owner, Phase::Accepted(acc));
     let mut reader = Box::pin(driver.read(deadline()));
     assert!(futures_util::poll!(reader.as_mut()).is_pending());
@@ -379,8 +377,9 @@ fn uncle_retry_mandatory_limits_gap_reproposal_and_view_payload_reuse() {
         .epoch(EpochNumberWithFraction::new(0, 1, 10))
         .build()
         .as_uncle();
-    driver
-        .uncle(crate::block_assembler::BoundedCandidateUncle::try_new(uncle, usize::MAX).unwrap());
+    driver.uncle(
+        crate::runtime::block_assembler::BoundedCandidateUncle::try_new(uncle, usize::MAX).unwrap(),
+    );
     driver
         .store
         .read_template_at(&prepared.current.source, || ())
@@ -828,7 +827,7 @@ async fn changes_during_publication_batching_timeouts_and_delivery_intervals() {
 
 #[tokio::test]
 async fn template_source_from_selected_subsequence_merge_and_boundaries() {
-    use crate::authority::model::{Phase, Source};
+    use crate::core::entry::{Phase, Source};
 
     let driver = canonical_fixture();
     let prop_hash = accept(&driver.store, output_tx(7_500), 1_000, 10, Status::Pending);

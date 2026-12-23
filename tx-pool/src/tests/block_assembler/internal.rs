@@ -1,7 +1,9 @@
 //! Cross-crate `feature = "internal"` and test-only candidate-uncle fixtures
 //! isolated outside production source files.
 
-use crate::block_assembler::{CandidateUncleMutationError, CandidateUnclePrune, CandidateUncles};
+use crate::runtime::block_assembler::{
+    CandidateUncleMutationError, CandidateUnclePrune, CandidateUncles,
+};
 use ckb_snapshot::Snapshot;
 use ckb_types::core::{EpochExt, UncleBlockView};
 

@@ -2,9 +2,9 @@
 //!
 //! `Pool` assembles the authoritative [`Store`], off-lock verification cache,
 //! [`ComputePool`], [`VerificationControl`], optional template [`Driver`], and
-//! background worker tasks (`Resolve`, `Verify`, `maintain`, `chain_loop`,
-//! dedicated `Outbox` publisher). Request admission, worker execution, read
-//! queries, and persistence are implemented in sibling submodules.
+//! background worker tasks (`Resolve`, `Verify`, `maintain`, dedicated `Outbox`
+//! publisher). Request admission, worker execution, read queries, persistence,
+//! and scoped parallel reorg execution are implemented in sibling submodules.
 
 pub(crate) use super::relay::RelayDrain;
 use super::template::Driver;
@@ -17,10 +17,8 @@ pub(crate) use crate::core::{
 pub(crate) use crate::policy::query::AcceptedTransactionsWithCycles;
 pub(crate) use crate::runtime::publisher::Endpoints;
 use crate::{
-    block_assembler::{BlockAssembler, BoundedCandidateUncle},
     callback::Callbacks,
     component::recent_reject::RecentReject,
-    compute::{ComputeError, ComputePermit, ComputePool, LocalTask, VerificationControl},
     core::{
         entry::{FullReason, Source},
         outbox::{Class, Effect, production_authority_relay_mailbox},
@@ -30,9 +28,15 @@ use crate::{
     },
     error::Reject,
     network::TxPoolNetworkHandle,
-    policy::{chain, membership, query, waiting},
-    runtime::{ScopedReorgExecutor, publisher::Publisher},
-    service::{ChainControl, ChainReorgArgs},
+    policy::{
+        chain::{self, ChainReorgArgs},
+        membership, query, waiting,
+    },
+    runtime::{
+        block_assembler::{BlockAssembler, BoundedCandidateUncle},
+        compute::{ComputeError, ComputePermit, ComputePool, LocalTask, VerificationControl},
+        publisher::Publisher,
+    },
     util::block_offload,
 };
 use ckb_app_config::TxPoolConfig;
@@ -41,13 +45,15 @@ use ckb_fee_estimator::FeeEstimator;
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
 use ckb_verification::cache::TxVerificationCache;
+use reorg::ScopedReorgExecutor;
 use std::{
+    fmt,
     sync::Arc,
     time::{Duration, Instant},
 };
 pub(crate) use submission::LocalFastOutcome;
 use tokio::{
-    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore, watch},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -55,18 +61,33 @@ use tokio_util::sync::CancellationToken;
 mod execution;
 mod persistence;
 mod reads;
+pub(crate) mod reorg;
 mod submission;
 
 #[cfg(any(test, feature = "internal"))]
-#[path = "../tests/authority/internal.rs"]
-pub(in crate::authority) mod internal;
+#[path = "../../tests/authority/internal.rs"]
+pub(crate) mod internal;
 
 #[cfg(test)]
-#[path = "../tests/authority/execution.rs"]
+#[path = "../../tests/authority/execution.rs"]
 mod tests;
 
+/// The requested owner existed at the public linearization point, but another
+/// committed authority transition changed its exact removal cut before commit.
+/// Callers may retry only as a new explicit operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalRemovalCompetingProgress;
+
+impl fmt::Display for LocalRemovalCompetingProgress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("tx-pool local removal lost to competing progress")
+    }
+}
+
+impl std::error::Error for LocalRemovalCompetingProgress {}
+
 /// Bounded relay notification mailbox capacity between the publisher and relayer.
-pub(in crate::authority) const RELAY_MAILBOX_MAX_ITEMS: usize = 512;
+pub(crate) const RELAY_MAILBOX_MAX_ITEMS: usize = 512;
 /// Maximum concurrent heavy pool-scan reads (all-IDs, entry-info,
 /// input-snapshot, fee estimation, and cold detail ranking rebuilds).
 const MAX_CONCURRENT_HEAVY_READS: usize = 2;
@@ -94,7 +115,7 @@ pub(crate) struct BackgroundHandles {
 pub(crate) struct Pool {
     pub(crate) config: Arc<TxPoolConfig>,
     pub(crate) store: Arc<Store>,
-    pub(super) publisher: Arc<Publisher>,
+    pub(crate) publisher: Arc<Publisher>,
     cache: Arc<RwLock<TxVerificationCache>>,
     pub(crate) verification: VerificationControl,
     commands: watch::Receiver<ChunkCommand>,
@@ -136,7 +157,7 @@ impl Pool {
         Self::with_store(config, store, cache, assembler, recent, estimator)
     }
 
-    pub(in crate::authority) fn with_store(
+    pub(crate) fn with_store(
         config: TxPoolConfig,
         store: Arc<Store>,
         cache: Arc<RwLock<TxVerificationCache>>,
@@ -224,7 +245,6 @@ impl Pool {
         self: &Arc<Self>,
         handle: &Handle,
         endpoints: Endpoints,
-        chain: mpsc::Receiver<ChainControl>,
         signal: &CancellationToken,
     ) -> BackgroundHandles {
         let (publisher, publisher_exit) =
@@ -245,7 +265,6 @@ impl Pool {
             }
         }
         workers.spawn(Arc::clone(self).maintain());
-        workers.spawn(Arc::clone(self).chain_loop(chain));
         if let Some(driver) = &self.template {
             driver.start(&mut workers);
         }
@@ -254,6 +273,10 @@ impl Pool {
             publisher,
             publisher_exit,
         }
+    }
+
+    pub(crate) async fn wait_stopped(&self) {
+        self.stopped.cancelled().await;
     }
 
     pub(crate) fn stop(&self) {
@@ -487,7 +510,7 @@ impl Pool {
 
     // ── Ordered Chain Control & Maintenance Loops ────────────────────────────
 
-    async fn reconcile(&self, command: &ChainReorgArgs) -> Result<(), Error> {
+    pub(crate) async fn reconcile(&self, command: &ChainReorgArgs) -> Result<(), Error> {
         let mut prepared = block_offload(|| {
             chain::PreparedReorg::prepare(&self.store, command, &ScopedReorgExecutor)
         })?;
@@ -516,60 +539,15 @@ impl Pool {
         self.await_publication(batch).await
     }
 
-    async fn clear(&self, scope: chain::ClearScope) -> Result<(), Error> {
+    pub(crate) fn update_ibd_state(&self, in_ibd: bool) {
+        block_offload(|| self.estimator.update_ibd_state(in_ibd));
+    }
+
+    pub(crate) async fn clear(&self, scope: chain::ClearScope) -> Result<(), Error> {
         let batch = self
             .commit_attempt(|| chain::commit_clear(&self.store, scope.clone()))
             .await?;
         self.await_publication(batch).await
-    }
-
-    async fn chain_loop(
-        self: Arc<Self>,
-        mut receiver: mpsc::Receiver<ChainControl>,
-    ) -> Result<(), Error> {
-        loop {
-            let command = tokio::select! {
-                command = receiver.recv() => command,
-                _ = self.stopped.cancelled() => None
-            };
-            let Some(command) = command else {
-                self.stop();
-                receiver.close();
-                while receiver.try_recv().is_ok() {}
-                return Ok(());
-            };
-            let (result, reply) = match command {
-                ChainControl::Reconcile { args, reply } => (self.reconcile(&args).await, reply),
-                ChainControl::UpdateIBDState { in_ibd, reply } => {
-                    block_offload(|| self.estimator.update_ibd_state(in_ibd));
-                    (Ok(()), reply)
-                }
-                ChainControl::Clear {
-                    admission,
-                    scope,
-                    reply,
-                } => {
-                    let result = self.clear(scope).await;
-                    // Release the exclusive administration slot before completing
-                    // or dropping `reply` so any sequential caller woken by
-                    // this response always observes the gate already free.
-                    drop(admission);
-                    (result, reply)
-                }
-            };
-            match result {
-                Ok(()) => {
-                    if let Err(error) = reply.send(()) {
-                        ckb_logger::error!("Responder sending chain_control failed {error:?}");
-                    }
-                }
-                Err(Error::Closed) => drop(reply),
-                Err(error) => {
-                    drop(reply);
-                    return Err(error);
-                }
-            }
-        }
     }
 
     fn expire_and_publish_metrics(&self, expiry_cursors: &mut ExpiryCursors) -> Result<(), Error> {

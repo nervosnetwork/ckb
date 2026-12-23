@@ -1,10 +1,5 @@
 use super::*;
 use crate::{
-    authority::{
-        chain::ClearScope,
-        ingress, jobs,
-        tests::{common::*, oracle},
-    },
     core::{
         capture::Captured,
         entry::{Phase, RecoveryTriggers, Resolution, Source, hash_key},
@@ -12,6 +7,9 @@ use crate::{
         ranks,
         state::OwnerEdit,
     },
+    policy::{chain::ClearScope, ingress},
+    runtime::jobs,
+    tests::{common::*, oracle},
 };
 use ckb_proposal_table::ProposalView;
 use ckb_types::{
@@ -104,7 +102,7 @@ fn input_snapshot_tracks_membership_and_chain_changes_without_retaining_owners()
             && after_tip.inputs == after.inputs
     );
 
-    super::super::chain::commit_clear(&s, ClearScope::All).unwrap();
+    crate::policy::chain::commit_clear(&s, ClearScope::All).unwrap();
     assert!(cache.capture(&s).unwrap().inputs.is_empty());
 }
 
@@ -821,7 +819,7 @@ fn summary_and_entry_info_track_phase_snapshot_and_dag_aggregates() {
         (0, 1, 0, 1, a.accepted().unwrap().size, 7, 77)
     );
     assert!(matches!(delete(&s, b), Err(Error::Stale)));
-    super::super::chain::commit_clear(&s, ClearScope::All).unwrap();
+    crate::policy::chain::commit_clear(&s, ClearScope::All).unwrap();
     let info = summary(&s, &config()).unwrap();
     assert_eq!(
         (

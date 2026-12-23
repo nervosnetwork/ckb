@@ -1,5 +1,5 @@
 use super::*;
-use crate::authority::tests::common::*;
+use crate::tests::common::*;
 use ckb_types::{
     bytes::Bytes,
     core::{Capacity, TransactionBuilder},
@@ -137,7 +137,7 @@ fn budget_cooldown_sheds_remote_replay_only_and_clears_on_reorg() {
 #[test]
 fn malformed_peer_ban_with_over_100_preaccepted_members_resets_without_faulting() {
     use crate::{
-        authority::notice::Effect, constants::MAX_POOL_MUTATION_CANDIDATES,
+        constants::MAX_POOL_MUTATION_CANDIDATES, core::outbox::Effect,
         service::TxVerificationResult,
     };
 

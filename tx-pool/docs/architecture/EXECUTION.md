@@ -49,17 +49,17 @@ continue asynchronously. Completed verification releases it on the worker.
 Both paths use `normalize_local_verification` to bind a rejection to the
 original owner before choosing a preview or a commit.
 
-[Pool::try_execute_local_fast](../../src/authority/pool/submission.rs)
+[Pool::try_execute_local_fast](../../src/runtime/pool/submission.rs)
 attempts immediate synchronous preparation, proof verification and non-blocking
 inline publication without queuing; when contended or forced onto async VM
 execution, it releases all heavy payloads and active memory before handing the
 lightweight `(transaction, arrival)` identity to
-[Pool::submit_local_with_arrival](../../src/authority/pool/submission.rs) so
+[Pool::submit_local_with_arrival](../../src/runtime/pool/submission.rs) so
 no unbudgeted payload crosses the async boundary and the request preserves its
 original arrival order across retries and fallback. `preview` uses non-waiting
-`try_direct_capacity`. [PreparedAdmissionInput](../../src/authority/membership.rs)
+`try_direct_capacity`. [PreparedAdmissionInput](../../src/policy/membership/mod.rs)
 exposes explicit verbs (`preview`, `commit`, `commit_with_publish`, and internal
-`plug`), while [PublishMode](../../src/authority/store/commit.rs) governs
+`plug`), while [PublishMode](../../src/core/store/commit.rs) governs
 post-lock publication (`Standard` vs `Inline`). `preview` runs preflight under a
 read guard; `commit_with_publish(..., PublishMode::Inline)` settles non-blocking
 batches inline after unlock and returns an `AdmissionReceipt`; internal `plug`
@@ -90,7 +90,7 @@ A suspended direct retry releases its active memory before waiting for CPU.
 | Accepted | Sealed script proof and current fee, retained input cells, compact dependency identities and direct producer ancestry |
 | Replaced | Optional transaction body with `BlockedDependencies` (all) or `RetryInputs` (any) |
 
-[Queue](../../src/authority/queue.rs) selection transfers an immutable owner and
+[Queue](../../src/core/queue/mod.rs) selection transfers an immutable owner and
 its non-Clone `ActivePermit` together to one non-Clone Job. It does not add a Working phase. A fixed
 worker retains its completed result while awaiting settlement, so no Ready owner
 or completed-result exchange is needed. A successor owner invalidates old jobs.
@@ -119,14 +119,14 @@ chooses small work only or both buckets in their normal order. With multiple
 verification workers, the first is small-only, including its fallback to Resolve;
 dedicated Resolve workers can select either size.
 
-[Pool](../../src/authority/pool.rs) admits resolution, direct input checks and
+[Pool](../../src/runtime/pool/mod.rs) admits resolution, direct input checks and
 VM execution through shared compute permits and a bounded dedicated OS worker
-pool ([`ComputePool`](../../src/compute.rs), `TxPoolCpu-1..N`).
+pool ([`ComputePool`](../../src/runtime/compute.rs), `TxPoolCpu-1..N`).
 It checks the current pause after acquiring a permit, before selecting a queued
 job or reserving active memory. A suspended waiter returns the permit and waits
 for the control signal; dry-run declines without waiting. Memory budgets and
 compute permits share one concurrency derivation
-([`ConcurrencyPlan`](../../src/authority/budget.rs)): for `N` runtime workers
+([`ConcurrencyPlan`](../../src/core/limits.rs)): for `N` runtime workers
 and `W` verification workers, shared/background work uses at most
 `bg = max(1, min(W+1, N))` compute permits, while trusted local RPC may use
 `local_headroom = if W == 0 { 0 } else { N.saturating_sub(bg + 3).min(2) }`
@@ -159,7 +159,7 @@ with zero periodic polling sleep. For local fast-path admissions whose leading F
 non-blocking in-memory updates (relay handoff and callbacks registered via
 `register_nonblocking_callbacks`, when no active `FeeEstimator` write lock is
 required),
-[`Batch::activate_nonblocking`](../../src/authority/notice.rs) flat-combines and
+[`Batch::activate_nonblocking`](../../src/core/outbox/mod.rs) flat-combines and
 drains the ready non-blocking prefix inline (up to 32 batches per round, at most
 2 rounds) under the same exclusive publisher lease using a `SeqCst` Dekker
 `publisher_contended` handshake, waking `TxPoolPublisher` only when a blocking
@@ -236,7 +236,7 @@ running to five million cycles. Every `(kernel, ScriptVersion)` pair runs three
 samples using the calling thread's CPU clock; the median suppresses isolated
 measurement noise and the slowest per-cycle rate and slowest loading time set
 the active timing. Loading uses fixed metadata, without ELF parsing or provider
-I/O. The [budget adapter](../../src/verification/calibration.rs) keeps a
+I/O. The [budget adapter](../../src/runtime/verification/calibration.rs) keeps a
 conservative 16× safety margin, lazily counts distinct non-TypeID script groups
 only when a declared network cycle budget needs the per-group startup allowance,
 and floors small
@@ -287,7 +287,7 @@ transaction is waiting for proposal or block space. Internal fixtures carry only
 synthetic cycles and cannot publish a canonical proof. Recovery verifies again;
 neither persistence nor a declared cycle count can reconstruct this authority.
 
-The [pool executor](../../src/verification/execution.rs) shares one remaining
+The [pool executor](../../src/runtime/verification/execution.rs) shares one remaining
 CPU budget across ordinary VM groups and resumptions, dispatching production VM
 slices onto `ComputePool` (`TxPoolCpu-*`) under `permitted` priority to avoid
 `tokio::spawn` / `block_in_place` thread churn. Each slice returns its scheduler
@@ -300,7 +300,7 @@ transactions cannot hide behind `ExcessiveVerifyTime` to evade rejection or
 peer banning; budget exhaustion still prevents over-budget successful slices
 from entering the pool or relaying.
 
-The private [CPU clock](../../src/verification/cpu_clock.rs) separates two roles.
+The private [CPU clock](../../src/runtime/verification/cpu_clock.rs) separates two roles.
 The synchronous execution owns a precise timestamp that cannot move to another
 thread. A transferable monitor observes the target thread's CPU progress and
 requests a cooperative interrupt when it observes exhaustion. Remote reads
@@ -330,14 +330,14 @@ policy.
 
 ## Settlement and failure
 
-The [worker](../../src/authority/pool/execution.rs) owns its Job through
+The [worker](../../src/runtime/pool/execution.rs) owns its Job through
 settlement. Acceptance, rejection and requeue borrow the Job without acknowledging
 it; only the worker calls `Job::mark_handled()` after successful settlement, including
 its orderly-stop path. The active reservation is released only when the Job drops,
 after its computation results. Owner residency and effect-batch capacity
 have separate lifetimes and are not released by that marker.
 
-[Ingress](../../src/authority/ingress.rs) (`ResolutionChange`) prepares the exhaustive resolution
+[Ingress](../../src/policy/ingress.rs) (`ResolutionChange`) prepares the exhaustive resolution
 result once off-lock before `commit_attempt` (reusing `Resolved::charge()` computed by `Resolved::try_new` in O(1), and pre-building any waiting notice inside `PreparedBatch` so retries under `NoticeOutbox` backpressure neither rebuild nor destroy effects inside `state.write()`), then commits against the single `Job` context (`is_owner` + `validate_premises`): `Verify` installs Verify;
 `Wait` installs its keys and reserves the prepared parent request only after quota succeeds; `Reject` commits the rejection. Fresh P2P and
 proposal batches also use `commit_ingress_chunk` to commit conflict-free,
@@ -372,15 +372,15 @@ the first transition made by `Store::fault()`, not every cause of a closed pool.
 
 [ResidencyLimits](../../src/constants.rs) derives byte ceilings from serialized
 capacity, shared by admission, reorg payload and persistence-read bounds.
-[Limits](../../src/authority/budget.rs) divides those ceilings into envelopes once;
-[residency](../../src/authority/residency.rs) defines retained charges.
+[Limits](../../src/core/limits.rs) divides those ceilings into envelopes once;
+[residency](../../src/core/entry/resolution.rs) defines retained charges.
 [Maintenance](../MAINTENANCE.md#configuration-and-capacity) owns defaults and tuning.
 
 | Population | Ownership and bound |
 |---|---|
 | Accepted | Separate serialized bytes, conservative retained bytes and item count |
 | Pipeline | Raw, resolved, waiting and recovery owners; charged bytes, items and edges |
-| Active jobs | Derived with compute permits via [`ConcurrencyPlan`](../../src/authority/budget.rs) for `W = max_tx_verify_workers` (including zero) and `N` runtime workers: `W+2` baseline global slots, expanding to `W+3` only when `W > 0` and `N` grants the second trusted local compute permit (`local_headroom == 2`, keeping at least `3` runtime cores reserved for control/RPC I/O, chain/template/publisher and OS/network headroom); `W+1` remote, `ceil((W+1)/4)` per peer; envelopes reserved from pipeline capacity without shrinking per-job caps |
+| Active jobs | Derived with compute permits via [`ConcurrencyPlan`](../../src/core/limits.rs) for `W = max_tx_verify_workers` (including zero) and `N` runtime workers: `W+2` baseline global slots, expanding to `W+3` only when `W > 0` and `N` grants the second trusted local compute permit (`local_headroom == 2`, keeping at least `3` runtime cores reserved for control/RPC I/O, chain/template/publisher and OS/network headroom); `W+1` remote, `ceil((W+1)/4)` per peer; envelopes reserved from pipeline capacity without shrinking per-job caps |
 | Remote/per-peer retention | Subquotas preserve trusted room under remote pressure |
 | Replacement history | Charged to pipeline and smaller optional-history quotas |
 | Effects | Complete batches reserved before commit, with remote limits and trusted/critical headroom |
@@ -432,10 +432,10 @@ publication finishes. Background jobs likewise release their worker and active
 permit after commit because `Outbox` owns the remaining obligations.
 Reconciliation and publication do not acquire compute slots.
 
-Accepted owners store compact [`AcceptedResolution`](../../src/authority/residency.rs):
+Accepted owners store compact [`AcceptedResolution`](../../src/core/entry/resolution.rs):
 resolved input cells (retaining cell outputs/metadata needed for child resolution
 and block assembly) and an inline script proof, while `cell_dep` and `dep_group`
-targets compact to [`CompactDep`](../../src/authority/residency.rs) identity/provenance
+targets compact to [`CompactDep`](../../src/core/entry/resolution.rs) identity/provenance
 records (dropping cell data and full outputs once verification finishes).
 Retained-byte charges include the compact representation and proof. A selected
 Verify job keeps its full resolved owner charge until replacement. Detached cell
@@ -566,14 +566,14 @@ against accepted membership, outside the announcement lock. Only stale hashes
 leave the cache. Survivors keep their original peer and broadcast order.
 After the mailbox drains, `RelayDrain` rebuilds current waiting-parent
 requests in bounded pages. Accepted results are not replayed.
-The [relay module](../../src/authority/relay.rs) owns both the mailbox and this
+The [relay module](../../src/runtime/relay.rs) owns both the mailbox and this
 reconstruction cursor. It holds Store weakly; the public receiver cannot prolong
 the service generation. Batched drains reserve a bounded prefix before removal
 and preserve reset order and ownership on allocation refusal.
 
 ## Ordered publication and projections
 
-[Effect constructors](../../src/authority/notice/effect.rs) select the required endpoints
+[Effect constructors](../../src/core/outbox/effect.rs) select the required endpoints
 and bound diagnostics before commit, separating request rejections
 (`TxVerificationResult::Reject`) from accepted-member announcement withdrawals
 (`TxVerificationResult::Withdraw`, emitted on explicit `remove_local_tx` so the
@@ -584,7 +584,7 @@ while preserving recent-known history). Inside `Store::commit_with`,
 `Outbox` batch second, and mutates live state third. A refused commit keeps no
 speculative obligations.
 
-[Outbox](../../src/authority/notice.rs) appends that batch with its owner commit and
+[Outbox](../../src/core/outbox/mod.rs) appends that batch with its owner commit and
 activates it after guards open. A later ready batch cannot overtake an earlier
 unready one. Each batch settles, returns capacity and releases publisher/FIFO
 references before the next. Callback-owned clones have their own lifetimes.
@@ -595,7 +595,7 @@ The dedicated `TxPoolPublisher` OS thread owns the endpoints for the generation
 For non-blocking in-memory local fast-path batches (relay handoff and
 non-blocking notification callbacks when no active `FeeEstimator` write lock is
 required),
-[`Batch::activate_nonblocking`](../../src/authority/notice.rs) flat-combines and
+[`Batch::activate_nonblocking`](../../src/core/outbox/mod.rs) flat-combines and
 drains up to 32 ready non-blocking batches per round (at most 2 rounds) inline
 under the same exclusive publisher lease without waking `TxPoolPublisher`.
 A submission, removal, reconciliation or clear waits on its own batch. The
@@ -658,7 +658,7 @@ equal-height reorgs can recover without waiting for another block.
 
 ## Queries and templates
 
-[Queries](../../src/authority/query.rs) expose transaction status only for accepted
+[Queries](../../src/policy/query.rs) expose transaction status only for accepted
 owners and adapt missing-dependency Waiting to the RPC orphan count. Proposal-window
 Gap and retained history stay separate from Waiting.
 Every query snapshot is captured under one `AuthorityState` read lock
@@ -710,7 +710,7 @@ cancellation or shutdown while waiting on `Pool::rank_rebuild` or `Pool::reads`
 wakes cleanly and retains neither a permit nor captured owners.
 Optional fee overflow leaves transaction status visible.
 
-The sole [template driver](../../src/authority/template.rs)
+The sole [template driver](../../src/runtime/template.rs)
 captures accepted owners, builds outside Store guards, pre-converts the
 `JsonBlockTemplate` once on publication, and validates selected-owner,
 lifecycle (`accepted_detach_revision` O(1) fast-path when no accepted owner
@@ -773,8 +773,8 @@ still derives and checks the full semantic key; a miss or a changed origin/rule
 executes canonical verification. An unpublished stale template can leave valid
 proofs in this bounded cache, just as an admission attempt can.
 
-[Packing](../../src/authority/packing.rs) borrows the immutable accepted owners
-from that capture. One [compiled causal graph](../../src/authority/packing/graph.rs)
+[Packing](../../src/policy/packing/mod.rs) borrows the immutable accepted owners
+from that capture. One [compiled causal graph](../../src/policy/packing/graph.rs)
 supplies numeric parents, children, a topological order and exact ancestor totals.
 Construction validates endpoints, cycles, ancestor limits and arithmetic for all
 captured entries, including Gap and Pending. Merged ancestors are deduplicated
@@ -821,7 +821,7 @@ queued transaction's own size stop selection; using own size keeps residual
 children eligible. Near integer limits this shortcut is disabled to preserve overflow
 checks. The consecutive-failure bound applies from the first attempt.
 
-[Packing precedence](../../src/authority/packing/ordering.rs) separates conflict
+[Packing precedence](../../src/policy/packing/ordering.rs) separates conflict
 checking and conditional reader-before-spender ordering by caller responsibility:
 - **Admission:** `AuthorityState::preflight_owner_conflicts` rejects any input
   conflict before a transaction can enter the accepted population, and
@@ -858,7 +858,7 @@ template. On confirmation of a spend, reconciliation removes remaining readers
 and their descendants. Persistence orders all accepted bodies separately.
 
 The sole template loop caches three independent layers in
-[packing/cache.rs](../../src/authority/packing/cache.rs):
+[packing/cache.rs](../../src/policy/packing/cache.rs):
 
 - `CachedProposals`: maintains a hash-indexed projection of `ProposalView`
   across same-tip captures and updates incrementally via

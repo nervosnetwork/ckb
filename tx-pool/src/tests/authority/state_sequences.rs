@@ -4,13 +4,14 @@
 //! publication belong to the service tests. Expected phases and populations
 //! come from the commands and a fixed three-forest corpus, not commit edits.
 use super::*;
-use crate::authority::chain::ClearScope;
-use crate::authority::tests::common::commit_admission;
 use crate::error::Reject;
+use crate::policy::chain::ClearScope;
 use crate::service::ChainReorgArgs;
+use crate::tests::common::commit_admission;
 use crate::{
-    authority::{chain, ingress, membership, tests::common::commit_wake_sync},
     core::entry::Resolution,
+    policy::{chain, ingress, membership},
+    tests::common::commit_wake_sync,
 };
 use ckb_types::{
     bytes::Bytes,
@@ -34,7 +35,7 @@ fn expected_requires_known_producer(source: Source) -> bool {
 
 #[test]
 fn source_known_producer_contract_matches_independent_table() {
-    let origin = crate::authority::model::RemoteOrigin {
+    let origin = crate::core::entry::RemoteOrigin {
         peer: PeerIndex::from(1),
         deadline: std::time::Instant::now(),
     };
@@ -401,7 +402,7 @@ impl<'a> Sequence<'a> {
             Command::Attach => {
                 let ids: Vec<_> = (0..TRANSACTIONS).filter(|id| self.accepted(*id)).collect();
                 let block = BlockBuilder::default()
-                    .transaction(crate::authority::tests::common::tx(0))
+                    .transaction(crate::tests::common::tx(0))
                     .transactions(ids.iter().map(|id| self.corpus.transactions[*id].clone()))
                     .build();
                 let snapshot = Arc::new(Snapshot::new(

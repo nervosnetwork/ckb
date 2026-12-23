@@ -88,5 +88,5 @@ impl CellChecker for MemoizedChecker<'_, '_> {
 }
 
 #[cfg(test)]
-#[path = "../tests/block_assembler/cell_liveness.rs"]
+#[path = "../../tests/block_assembler/cell_liveness.rs"]
 mod tests;

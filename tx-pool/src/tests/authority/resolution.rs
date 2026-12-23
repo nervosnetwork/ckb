@@ -1,6 +1,6 @@
 use super::*;
-use crate::authority::{
-    model::{FullReason, Status},
+use crate::{
+    core::entry::{FullReason, Status},
     tests::common::*,
 };
 
@@ -96,7 +96,7 @@ fn pool_cell_materialization_detaches_backing_reuses_cache_and_tracks_spender() 
     }
 
     // 2. Repeated materialization shares one precharged detached cell without extra charge.
-    let store = crate::authority::tests::common::store();
+    let store = crate::tests::common::store();
     let parent = ckb_types::core::TransactionBuilder::default()
         .version(1002u32)
         .output(CellOutput::default())
@@ -133,7 +133,7 @@ fn pool_cell_materialization_detaches_backing_reuses_cache_and_tracks_spender() 
     );
 
     // 3. Materialization records the current pool spender in premises so deletion invalidates it.
-    let store = crate::authority::tests::common::store();
+    let store = crate::tests::common::store();
     let parent = output_tx(1010);
     let point = out(&parent.hash());
     store.accept_pending(parent);
@@ -492,7 +492,7 @@ fn observe_resolution_dedupes_pool_owners_and_skips_system_cell_meta_clone() {
     assert_eq!(obs.pool_owners.len(), 1);
     assert!(
         obs.pool_owners
-            .contains_key(&crate::authority::model::hash_key(&parent_hash))
+            .contains_key(&crate::core::entry::hash_key(&parent_hash))
     );
 
     let (_, snapshot) = store.snapshot();

@@ -1,10 +1,13 @@
-use super::super::{
-    membership,
-    model::{Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
-    store::Store,
-};
 use super::common::*;
-use crate::{callback::CallbackEvent, error::Reject};
+use crate::{
+    callback::CallbackEvent,
+    core::{
+        entry::{Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
+        store::Store,
+    },
+    error::Reject,
+    policy::membership,
+};
 use ckb_app_config::TxPoolConfig;
 use ckb_types::{
     core::{Capacity, FeeRate, error::OutPointError, tx_pool::get_transaction_weight},
@@ -971,7 +974,7 @@ fn replacement_history_rotates_and_capacity_churn_cannot_displace_recovery() {
     // 1. History rotates under item limit = 1 without removing live owners or admitting partial groups.
     let cfg = rbf();
     let snap = crate::test_support::genesis_snapshot();
-    let mut limits = super::super::budget::Limits::new(&cfg, snap.consensus()).unwrap();
+    let mut limits = crate::core::limits::Limits::new(&cfg, snap.consensus()).unwrap();
     limits.history.items = 1;
     let s = Store::with_limits(snap, &cfg, limits).unwrap();
     let (mut retained, mut live) = (None, BTreeSet::new());
@@ -1024,7 +1027,7 @@ fn replacement_history_rotates_and_capacity_churn_cannot_displace_recovery() {
     let mut cfg = rbf();
     cfg.max_tx_pool_size = low.data().serialized_size_in_block();
     let snap = crate::test_support::genesis_snapshot();
-    let mut limits = super::super::budget::Limits::new(&cfg, snap.consensus()).unwrap();
+    let mut limits = crate::core::limits::Limits::new(&cfg, snap.consensus()).unwrap();
     limits.history.items = 1;
     let s = Store::with_limits(snap, &cfg, limits).unwrap();
     let submit = |n, inp, fee| {
@@ -1063,7 +1066,7 @@ fn replacement_history_rotates_and_capacity_churn_cannot_displace_recovery() {
 
 #[test]
 fn cycle_aware_pricing_governs_min_fee_rate_rbf_increment_and_replace_quote() {
-    use crate::authority::query;
+    use crate::policy::query;
 
     let cfg = TxPoolConfig {
         min_fee_rate: FeeRate::from_u64(1_000),

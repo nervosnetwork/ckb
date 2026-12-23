@@ -5,12 +5,12 @@ mod cpu_clock;
 mod execution;
 
 #[cfg(test)]
-#[path = "tests/verification/mod.rs"]
+#[path = "../../tests/verification/mod.rs"]
 pub(crate) mod tests;
 
 use crate::{
-    compute::{ComputeError, ComputePool, PermitLease, current_worker_pause},
     error::Reject,
+    runtime::compute::{ComputeError, ComputePool, PermitLease, current_worker_pause},
 };
 use ckb_chain_spec::consensus::{Consensus, TYPE_ID_CODE_HASH};
 use ckb_dao::DaoCalculator;

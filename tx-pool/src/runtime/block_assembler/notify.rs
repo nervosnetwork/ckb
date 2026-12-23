@@ -1,6 +1,6 @@
 //! Block template HTTP/script notification.
 
-use crate::block_assembler::BlockAssembler;
+use super::BlockAssembler;
 use ckb_types::bytes::Bytes;
 use futures_util::{
     StreamExt,

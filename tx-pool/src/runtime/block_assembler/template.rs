@@ -1,7 +1,7 @@
 //! Published block template state and direct JSON-RPC assembly.
 
+use super::FittedOptionalContent;
 use crate::{
-    block_assembler::FittedOptionalContent,
     core::{capture::TemplateSource, entry::Entry},
     error::BlockAssemblerError,
 };

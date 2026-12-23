@@ -11,10 +11,10 @@ mod local;
 
 pub(in crate::service) use direct::{DirectContext, reject_callback_mutation};
 
-use crate::authority::pool::{AcceptedTransactionsWithCycles, Error, Pool};
-use crate::block_assembler::BoundedCandidateUncle;
-use crate::compute::{PauseScope, VerificationControl};
 use crate::error::{Reject, handle_recv_error};
+use crate::runtime::block_assembler::BoundedCandidateUncle;
+use crate::runtime::compute::{PauseScope, VerificationControl};
+use crate::runtime::pool::{AcceptedTransactionsWithCycles, Error, Pool};
 use crate::service::gate::RequestPermit;
 use crate::service::message::ClearScope;
 use crate::service::{

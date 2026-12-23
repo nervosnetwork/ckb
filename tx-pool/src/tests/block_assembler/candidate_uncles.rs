@@ -6,7 +6,7 @@ use ckb_types::prelude::Entity;
 
 impl CandidateUncles {
     /// Remove every candidate in the test-sized container.
-    pub(in crate::block_assembler) fn clear(&mut self) {
+    pub(in crate::runtime::block_assembler) fn clear(&mut self) {
         self.map.clear();
     }
 }

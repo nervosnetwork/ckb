@@ -39,19 +39,19 @@ impl Queues {
         })
     }
 }
-use crate::authority::{
-    model::{RemoteOrigin, Source},
+use crate::{
+    core::entry::{RemoteOrigin, Source},
     tests::common::{config, entry, queued, remote, store, store_with_pipeline_limit, tx},
 };
 use ckb_app_config::VerifyOrdering;
 use std::{sync::Arc, time::Duration};
 
 fn stage_entry(
-    store: &crate::authority::store::Store,
+    store: &crate::core::store::Store,
     nonce: u32,
     source: Source,
     stage: WorkStage,
-) -> Arc<crate::authority::model::Entry> {
+) -> Arc<crate::core::entry::Entry> {
     if stage == WorkStage::Verify {
         queued(store, nonce, source, 1)
     } else {
@@ -315,7 +315,7 @@ fn queue_count_follows_exact_replacement_removal_and_stale_collection() {
 
 #[tokio::test]
 async fn global_active_refusal_preserves_both_queues_and_observes_an_early_release() {
-    use crate::authority::model::{Error, FullReason};
+    use crate::core::entry::{Error, FullReason};
     for order in [VerifyOrdering::ArrivalTime, VerifyOrdering::FeeRate] {
         let store = store();
         let queues = Queues::new(order, 100);

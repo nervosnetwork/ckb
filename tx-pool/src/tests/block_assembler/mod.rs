@@ -1,5 +1,5 @@
 use super::{BlockAssembler, CurrentTemplate};
-use crate::block_assembler::candidate_uncles::CandidateUncles;
+use crate::runtime::block_assembler::candidate_uncles::CandidateUncles;
 use ckb_chain_spec::consensus::{Consensus, ConsensusBuilder};
 use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
 use ckb_snapshot::Snapshot;
@@ -21,7 +21,7 @@ pub(super) fn genesis_snapshot() -> Arc<Snapshot> {
 }
 
 pub(super) fn snapshot_with_consensus(consensus: Arc<Consensus>) -> Arc<Snapshot> {
-    crate::authority::tests::common::chain_store(consensus).1
+    crate::tests::common::chain_store(consensus).1
 }
 
 #[test]

@@ -1,18 +1,20 @@
 use super::*;
-use crate::authority::{
-    chain::ClearScope,
-    ingress, jobs,
-    model::{Entry, Phase, Premises, Resolution, Status, hash_key},
-    notice::Class,
-    queue::WorkSelection,
-    state::OwnerEdit,
-    tests::common::*,
-};
-use crate::compute::PauseScope;
 use crate::persisted::PersistenceSnapshot;
 use crate::service::{TxPoolController, TxPoolServiceBuilder, TxVerificationResult};
 use crate::{
     callback::Callbacks, policy::ingress::non_contextual_verify, test_support::DummyTxPoolNetwork,
+};
+use crate::{
+    core::{
+        entry::{Entry, Phase, Premises, Resolution, Status, hash_key},
+        outbox::Class,
+        queue::WorkSelection,
+        state::OwnerEdit,
+    },
+    policy::{chain::ClearScope, ingress},
+    runtime::{compute::PauseScope, jobs},
+    service::ChainControl,
+    tests::common::*,
 };
 use ckb_network::PeerIndex;
 use ckb_types::{
@@ -25,13 +27,14 @@ use futures_util::FutureExt;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use tokio::sync::mpsc;
 
 impl Pool {
     pub(crate) fn set_before_commit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.store.before_commit.lock() = hook;
     }
 
-    pub(crate) fn set_compute_spawn_hook(&self, hook: Option<crate::compute::SpawnHook>) {
+    pub(crate) fn set_compute_spawn_hook(&self, hook: Option<crate::runtime::compute::SpawnHook>) {
         self.compute.set_spawn_hook(hook);
     }
 
@@ -82,7 +85,7 @@ impl Pool {
     }
 
     pub(crate) fn assert_state_invariants_for_test(&self) {
-        super::super::tests::oracle::assert_store_invariants(
+        crate::tests::oracle::assert_store_invariants(
             &self.store,
             self.config.max_ancestors_count,
             "pool invariants",
@@ -191,7 +194,7 @@ fn paused_maintenance_runtimes() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn maintenance_exports_accepted_statuses_and_observes_clear() {
-    use crate::authority::tests::entry_metrics::exported_entries;
+    use crate::tests::entry_metrics::exported_entries;
 
     async fn wait_entries(expected: [i64; 3]) {
         within(async {
@@ -1864,7 +1867,7 @@ async fn one_worker_sync_compute_hands_off_for_query_and_stop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 18)]
 async fn local_headroom_compute_uses_existing_active_slot_and_preserves_background_cap() {
-    use super::super::budget::ConcurrencyPlan;
+    use crate::core::limits::ConcurrencyPlan;
 
     for (w, rt, bg, hr, active) in [
         (13, 19, 14, 2, 16),
@@ -2007,7 +2010,7 @@ async fn zero_worker_low_concurrency_preserves_proposal_queue_capacity_under_64k
     );
     assert!(default_pool.local_headroom_cpu.is_none());
 
-    let limits = super::super::budget::Limits::with_residency_for_runtime(
+    let limits = crate::core::limits::Limits::with_residency_for_runtime(
         &cfg,
         snap.consensus(),
         crate::constants::ResidencyLimits {
@@ -2547,7 +2550,7 @@ async fn terminal_limit_diagnostics_do_not_wait_for_capacity_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_replacement_history_and_chain_spent_filtering_replay_cleanly() {
-    use crate::authority::model::RecoveryTriggers;
+    use crate::core::entry::RecoveryTriggers;
     use ckb_store::ChainStore;
     use ckb_test_chain_utils::{always_success_consensus, create_always_success_out_point};
     use ckb_types::{core::DepType, packed::CellDep, prelude::*};
@@ -2886,9 +2889,13 @@ async fn optional_history_pressure_preserves_local_and_owned_job_admission() {
         if !stop {
             assert!(pool.store.is_accepted(&cand.hash()));
             assert!(pool.store.owner_of(&incumbent).is_none());
-            assert!(!pool.store.state_read().waiters.contains_key(
-                &crate::authority::model::OutPointKey::from_out_point(&input)
-            ));
+            assert!(
+                !pool
+                    .store
+                    .state_read()
+                    .waiters
+                    .contains_key(&crate::core::entry::OutPointKey::from_out_point(&input))
+            );
         }
         assert!(!pool.is_faulted());
         shutdown_pool(&pool, JoinSet::new(), publisher).await;
@@ -3870,12 +3877,12 @@ async fn sync_local_vm_interrupts_on_block_scripts_pause() {
     let compute = ComputePool::new(2);
     let (verification, _bg_rx, local_rx) =
         VerificationControl::channel(ChunkCommand::Resume, compute.worker_pauses());
-    let snap = crate::verification::tests::snapshot(Arc::new(
+    let snap = crate::runtime::verification::tests::snapshot(Arc::new(
         ConsensusBuilder::default()
             .hardfork_switch(HardForks::new_dev())
             .build(),
     ));
-    let rtx = crate::verification::tests::program_transaction(
+    let rtx = crate::runtime::verification::tests::program_transaction(
         ScriptVersion::V2,
         &[include_bytes!("../../../../script/testdata/infinite_loop")],
     );
@@ -3888,7 +3895,7 @@ async fn sync_local_vm_interrupts_on_block_scripts_pause() {
         compute
             .run_permitted(move || {
                 let _ = entered_tx.send(());
-                crate::verification::try_verify_rtx_sync(
+                crate::runtime::verification::try_verify_rtx_sync(
                     &snap,
                     &rtx,
                     env,
@@ -3934,7 +3941,7 @@ async fn local_submission_preserves_prepare_error_priority_across_shutdown() {
             },
             chain_snapshot(),
         );
-        let mut limits = super::super::budget::Limits::new(&cfg, snap.consensus()).unwrap();
+        let mut limits = crate::core::limits::Limits::new(&cfg, snap.consensus()).unwrap();
         limits.per_job.edges = 2;
         let (pool, _, _, _) =
             pool_with_store(cfg.clone(), Store::with_limits(snap, &cfg, limits).unwrap());
@@ -4134,15 +4141,15 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     // Saturate ONLY `Class::Remote`, keeping `Class::Trusted` headroom open.
     let remote_full = store
         .outbox
-        .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+        .exhaust_quota_for_test(crate::core::outbox::Class::Remote);
 
     // Seed an already-expired remote preaccepted entry so `expire_and_publish_metrics`
     // hits `NoticeOutbox` saturation on `Class::Remote`.
     let expired_remote = Entry::try_new(
         Arc::new(output_tx(9_101)),
         1,
-        crate::authority::model::Source::Remote {
-            origin: crate::authority::model::RemoteOrigin {
+        crate::core::entry::Source::Remote {
+            origin: crate::core::entry::RemoteOrigin {
                 peer: 1.into(),
                 deadline: Instant::now()
                     .checked_sub(Duration::from_secs(1))
@@ -4163,13 +4170,8 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     let waiter = Entry::try_new(
         Arc::new(waiter_tx),
         2,
-        crate::authority::model::Source::Local,
-        Phase::Waiting(
-            [crate::authority::model::OutPointKey::from_out_point(
-                &parent_out,
-            )]
-            .into(),
-        ),
+        crate::core::entry::Source::Local,
+        Phase::Waiting([crate::core::entry::OutPointKey::from_out_point(&parent_out)].into()),
     )
     .unwrap();
     insert(&store, waiter);
@@ -4177,7 +4179,7 @@ async fn saturated_remote_outbox_does_not_starve_trusted_wake_or_stall_shutdown(
     let maintain = tokio::spawn(Arc::clone(&pool).maintain());
     // Directly exercise the synchronous expiry pass under Remote saturation;
     // it must return immediately without blocking on Remote outbox room.
-    let mut expiry_cursors = crate::authority::store::ExpiryCursors::default();
+    let mut expiry_cursors = crate::core::store::ExpiryCursors::default();
     pool.expire_and_publish_metrics(&mut expiry_cursors)
         .unwrap();
 
@@ -4204,8 +4206,8 @@ fn make_expired_remote(nonce: u32, arrival: u64, deadline: Instant) -> (Byte32, 
     let entry = Entry::try_new(
         Arc::new(tx),
         arrival,
-        crate::authority::model::Source::Remote {
-            origin: crate::authority::model::RemoteOrigin {
+        crate::core::entry::Source::Remote {
+            origin: crate::core::entry::RemoteOrigin {
                 peer: 1.into(),
                 deadline,
             },
@@ -4219,7 +4221,7 @@ fn make_expired_remote(nonce: u32, arrival: u64, deadline: Instant) -> (Byte32, 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expiry_cursors_fixed_backlog_and_single_index_borrowing() {
-    use crate::authority::store::ExpiryCursors;
+    use crate::core::store::ExpiryCursors;
 
     let expired_at = Instant::now()
         .checked_sub(Duration::from_secs(10))
@@ -4231,7 +4233,7 @@ async fn expiry_cursors_fixed_backlog_and_single_index_borrowing() {
         let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
         let remote_full = store
             .outbox
-            .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+            .exhaust_quota_for_test(crate::core::outbox::Class::Remote);
 
         let mut remote_hashes = Vec::with_capacity(blocked_remote);
         for i in 0..blocked_remote {
@@ -4285,7 +4287,7 @@ async fn expiry_cursors_fixed_backlog_and_single_index_borrowing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expiry_cursors_continuous_remote_arrival_never_starves_accepted() {
-    use crate::authority::store::ExpiryCursors;
+    use crate::core::store::ExpiryCursors;
 
     let expired_at = Instant::now()
         .checked_sub(Duration::from_secs(10))
@@ -4322,7 +4324,7 @@ async fn expiry_cursors_continuous_remote_arrival_never_starves_accepted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expiry_cursors_intra_index_rotation_reaches_third_page() {
-    use crate::authority::store::ExpiryCursors;
+    use crate::core::store::ExpiryCursors;
 
     // Place the target Proposal strictly AFTER all 64 blocked Remote entries in
     // `state.deadlines` (`remote_deadline < proposal_deadline <= now`) so it is
@@ -4339,7 +4341,7 @@ async fn expiry_cursors_intra_index_rotation_reaches_third_page() {
     let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
     let remote_full = store
         .outbox
-        .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+        .exhaust_quota_for_test(crate::core::outbox::Class::Remote);
 
     for i in 0..64u32 {
         let (_, remote) = make_expired_remote(20_000 + i, u64::from(i + 1), remote_deadline);
@@ -4350,8 +4352,8 @@ async fn expiry_cursors_intra_index_rotation_reaches_third_page() {
     let proposal_entry = Entry::try_new(
         Arc::new(proposal_tx),
         100,
-        crate::authority::model::Source::Proposal {
-            remote: Some(crate::authority::model::RemoteOrigin {
+        crate::core::entry::Source::Proposal {
+            remote: Some(crate::core::entry::RemoteOrigin {
                 peer: 1.into(),
                 deadline: proposal_deadline,
             }),
@@ -4379,7 +4381,7 @@ async fn expiry_cursors_intra_index_rotation_reaches_third_page() {
 
 #[test]
 fn expiry_cursors_reverse_borrowing_wrap_around_and_deleted_cursor_target() {
-    use crate::authority::store::ExpiryCursors;
+    use crate::core::store::ExpiryCursors;
     use std::collections::{BTreeSet, HashSet};
 
     // Independent closed-form mathematical oracle: with budget M and A/D
@@ -4447,7 +4449,7 @@ fn expiry_cursors_reverse_borrowing_wrap_around_and_deleted_cursor_target() {
         let ref_d = BTreeSet::new();
         for i in 0..count {
             let hash = store.accept_pending(output_tx(30_000 + u32::try_from(i).unwrap()));
-            ref_a.insert((0u64, crate::authority::model::hash_key(&hash)));
+            ref_a.insert((0u64, crate::core::entry::hash_key(&hash)));
         }
         let mut cursors = ExpiryCursors::default();
         let mut cur_a = None;
@@ -4476,12 +4478,12 @@ fn expiry_cursors_reverse_borrowing_wrap_around_and_deleted_cursor_target() {
     let mut accepted_hashes = Vec::new();
     for i in 0..40u32 {
         let hash = store.accept_pending(output_tx(31_000 + i));
-        ref_a.insert((0u64, crate::authority::model::hash_key(&hash)));
+        ref_a.insert((0u64, crate::core::entry::hash_key(&hash)));
         accepted_hashes.push(hash);
     }
     for i in 0..4u32 {
         let (hash, remote) = make_expired_remote(32_000 + i, u64::from(i + 1), now);
-        ref_d.insert((now, crate::authority::model::hash_key(&hash)));
+        ref_d.insert((now, crate::core::entry::hash_key(&hash)));
         insert(&store, remote);
     }
 
@@ -4561,7 +4563,7 @@ fn waiting_resolution_prepared_batch_survives_outbox_backpressure_without_rebuil
     // (zero rebuild and zero under-lock drop).
     let remote_full = store
         .outbox
-        .exhaust_quota_for_test(crate::authority::notice::Class::Remote);
+        .exhaust_quota_for_test(crate::core::outbox::Class::Remote);
     for attempt in 0..3 {
         match change.commit(&job) {
             Err(Error::Full(FullReason::NoticeOutbox)) => {}

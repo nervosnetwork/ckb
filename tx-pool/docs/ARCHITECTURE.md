@@ -62,7 +62,7 @@ view supplies chain context and invalidation. Public pending/gap/proposed positi
 is a projection against that view, distinct from the owner's admission phase.
 Gap is the proposal-to-commit delay of the two-phase protocol. Missing dependencies
 never assign Gap: Waiting owners count as orphans and have no accepted pool status.
-[Entry and Source](../src/authority/model.rs) define these facts.
+[Entry and Source](../src/core/entry/mod.rs) define these facts.
 
 Policy modules (`ingress`, `membership`, `chain`, `waiting`) make atomic
 decisions under the store's writer lock. `AuthorityState::apply_edits` updates
@@ -82,15 +82,15 @@ Consensus and VM truth remain in the canonical verification crates.
 | Change or review target | Entry point |
 |---|---|
 | Direct request controller, execution context, local request ownership, admission gate and chain-control boundary | [controller](../src/service/controller.rs), [direct context](../src/service/controller/direct.rs), [local submission](../src/service/controller/local.rs), [gate](../src/service/gate.rs), [message](../src/service/message.rs) |
-| Dedicated compute worker pool, compute permits and scoped pause control | [compute](../src/compute.rs) |
-| Generation coordinator, background workers, submission, reads and persistence | [Pool](../src/authority/pool.rs), [execution](../src/authority/pool/execution.rs), [submission](../src/authority/pool/submission.rs), [reads](../src/authority/pool/reads.rs), [persistence](../src/authority/pool/persistence.rs) |
-| Policy decisions | [ingress](../src/authority/ingress.rs), [membership](../src/authority/membership.rs), [graph aggregates](../src/authority/membership/graph.rs), [admission validation](../src/authority/membership/validation.rs), [eviction](../src/authority/eviction.rs), [chain](../src/authority/chain.rs), [chain recovery](../src/authority/chain/recovery.rs), [chain proposals](../src/authority/chain/proposals.rs) |
-| Single-writer state, edits, descendants, waiters, commit boundary and budgets | [state](../src/authority/state.rs), [edits](../src/authority/state/edits.rs), [descendants](../src/authority/state/descendants.rs), [waiters](../src/authority/state/waiters.rs), [Store](../src/authority/store.rs), [commit](../src/authority/store/commit.rs), [ranks](../src/authority/ranks.rs), [budget](../src/authority/budget.rs), [charges](../src/authority/budget/charges.rs), [usage](../src/authority/budget/usage.rs), [active budget](../src/authority/budget/active.rs), [collections](../src/util/collections.rs) |
+| Dedicated compute worker pool, compute permits and scoped pause control | [compute](../src/runtime/compute.rs) |
+| Generation coordinator, background workers, submission, reads and persistence | [Pool](../src/runtime/pool/mod.rs), [execution](../src/runtime/pool/execution.rs), [submission](../src/runtime/pool/submission.rs), [reads](../src/runtime/pool/reads.rs), [persistence](../src/runtime/pool/persistence.rs) |
+| Policy decisions | [ingress](../src/policy/ingress.rs), [membership](../src/policy/membership/mod.rs), [graph aggregates](../src/policy/membership/graph.rs), [admission validation](../src/policy/membership/validation.rs), [eviction](../src/policy/eviction.rs), [chain](../src/policy/chain/mod.rs), [chain recovery](../src/policy/chain/recovery.rs), [chain proposals](../src/policy/chain/proposals.rs) |
+| Single-writer state, edits, descendants, waiters, commit boundary and budgets | [state](../src/core/state/mod.rs), [edits](../src/core/state/edits.rs), [descendants](../src/core/state/descendants.rs), [waiters](../src/core/state/waiters.rs), [Store](../src/core/store/mod.rs), [commit](../src/core/store/commit.rs), [ranks](../src/core/ranks.rs), [budget](../src/core/limits.rs), [charges](../src/core/entry/charge.rs), [usage](../src/core/state/accounting.rs), [active budget](../src/core/queue/active.rs), [collections](../src/util/collections.rs) |
 | Low-cardinality operational metrics | [metrics](../src/metrics.rs), [workspace metrics](../../util/metrics/src/lib.rs) |
-| Retained representation and runnable work | [model](../src/authority/model.rs), [residency](../src/authority/residency.rs), [queues](../src/authority/queue.rs), [waiting](../src/authority/waiting.rs) |
-| Resolution, canonical checks and sharded proof cache | [jobs](../src/authority/jobs.rs), [bounded resolution provider](../src/authority/jobs/resolution.rs), [verification](../src/verification.rs), [cache](../../verification/src/cache.rs) |
-| Committed effects, endpoints and relay reconstruction | [notice](../src/authority/notice.rs), [effects](../src/authority/notice/effect.rs), [endpoints](../src/authority/notice/endpoints.rs), [relay](../src/authority/relay.rs) |
-| Queries and mining output | [query](../src/authority/query.rs), [template](../src/authority/template.rs), [packing](../src/authority/packing.rs), [packing cache](../src/authority/packing/cache.rs), [compiled causal graph](../src/authority/packing/graph.rs), [packing run](../src/authority/packing/run.rs), [conditional ordering](../src/authority/packing/ordering.rs), [block assembler](../src/block_assembler/mod.rs) |
+| Retained representation and runnable work | [model](../src/core/entry/mod.rs), [residency](../src/core/entry/resolution.rs), [queues](../src/core/queue/mod.rs), [waiting](../src/policy/waiting.rs) |
+| Resolution, canonical checks and sharded proof cache | [jobs](../src/runtime/jobs/mod.rs), [bounded resolution provider](../src/runtime/jobs/resolution.rs), [verification](../src/runtime/verification/mod.rs), [cache](../../verification/src/cache.rs) |
+| Committed effects, endpoints and relay reconstruction | [notice](../src/core/outbox/mod.rs), [effects](../src/core/outbox/effect.rs), [endpoints](../src/runtime/publisher/endpoints.rs), [relay](../src/runtime/relay.rs) |
+| Queries and mining output | [query](../src/policy/query.rs), [template](../src/runtime/template.rs), [packing](../src/policy/packing/mod.rs), [packing cache](../src/policy/packing/cache.rs), [compiled causal graph](../src/policy/packing/graph.rs), [packing run](../src/policy/packing/run.rs), [conditional ordering](../src/policy/packing/ordering.rs), [block assembler](../src/runtime/block_assembler/mod.rs) |
 | Startup, shutdown and disk format | [builder](../src/service/builder.rs), [persistence](../src/persisted.rs) |
 
 ## Read the details

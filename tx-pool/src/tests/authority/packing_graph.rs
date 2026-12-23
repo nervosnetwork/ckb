@@ -1,8 +1,8 @@
 //! Independent graph, greedy-policy and lifetime checks for compiled packing.
 use super::*;
-use crate::authority::model::{Entry, Phase, Source, VerifiedScripts};
-use crate::authority::tests::{common::snapshot_with, oracle};
+use crate::core::entry::{Entry, Phase, Source, VerifiedScripts};
 use crate::error::Reject;
+use crate::tests::{common::snapshot_with, oracle};
 use ckb_proposal_table::ProposalView;
 use ckb_types::{
     bytes::Bytes,
@@ -43,7 +43,7 @@ pub(super) fn fixture(
 pub(super) fn change(owners: &mut [Arc<Entry>], index: usize, update: impl FnOnce(&mut Accepted)) {
     let mut v = owners[index].accepted().unwrap().clone();
     update(&mut v);
-    owners[index] = owners[index].with_phase(crate::authority::model::Phase::Accepted(v));
+    owners[index] = owners[index].with_phase(crate::core::entry::Phase::Accepted(v));
 }
 
 fn semantic_parents(owners: &[Arc<Entry>]) -> Vec<Vec<usize>> {
@@ -368,7 +368,7 @@ fn targeted_package_order_and_budget_exhaustion_edge_cases() {
         assert_eq!(t.hash(), o.hash());
         let mut v = o.accepted().unwrap().clone();
         v.size = t.data().serialized_size_in_block();
-        v.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
+        v.resolution = crate::core::entry::AcceptedResolution::from_resolved(
             &ResolvedTransaction::dummy_resolve(t.as_ref().clone()),
         );
         owners[idx] = Entry::try_new(t, o.arrival, o.source, Phase::Accepted(v)).unwrap();
@@ -450,7 +450,7 @@ fn overlapping_ancestor_closures_preserve_the_thousand_entry_boundary() {
         }
         let t = Arc::new(t.build());
         let acc = Accepted {
-            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
+            resolution: crate::core::entry::AcceptedResolution::from_resolved(
                 &ResolvedTransaction::dummy_resolve(t.as_ref().clone()),
             ),
             scripts: VerifiedScripts::Fixture(i as u64 + 1),
@@ -513,8 +513,8 @@ fn live_eviction_ranks(
         .iter()
         .map(|o| OwnerEdit::insert(Arc::clone(o)))
         .collect();
-    let cfg = crate::authority::tests::common::config();
-    let limits = crate::authority::budget::Limits::new(&cfg, snap.consensus())?;
+    let cfg = crate::tests::common::config();
+    let limits = crate::core::limits::Limits::new(&cfg, snap.consensus())?;
     let usage = state.usage.plan_edits(&edits, &limits)?;
     state.apply_edits(
         EditBatch::many(edits),
@@ -629,7 +629,7 @@ fn live_eviction_ranks_match_independent_descendant_sets_and_clamp_overflow() {
             });
         }
         Selection::new(&owners, &snap, 3).unwrap();
-        use crate::authority::model::Aggregate;
+        use crate::core::entry::Aggregate;
         assert!(
             owners
                 .iter()
@@ -856,7 +856,7 @@ fn graph_cache_lifecycle_invalidation_proposal_views_and_duplicate_inputs() {
         );
         let mut v = o.accepted().unwrap().clone();
         v.size = t.data().serialized_size_in_block();
-        v.resolution = crate::authority::residency::AcceptedResolution::from_resolved(
+        v.resolution = crate::core::entry::AcceptedResolution::from_resolved(
             &ResolvedTransaction::dummy_resolve(t.as_ref().clone()),
         );
         *o = Entry::try_new(t, o.arrival, o.source, Phase::Accepted(v)).unwrap();

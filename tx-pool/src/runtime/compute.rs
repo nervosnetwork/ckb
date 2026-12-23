@@ -1,8 +1,7 @@
 //! Dedicated bounded OS compute workers, compute permits, and scoped VM
-//! verification pause control shared by `service`, `authority`, and
-//! `verification`.
+//! verification pause control shared by `runtime` and `service`.
 //!
-//! This module has zero upward dependencies into `authority` or `service`.
+//! This module has zero upward dependencies into `pool` or `service`.
 
 use crate::util::OnDrop;
 use ckb_script::ChunkCommand;
@@ -742,5 +741,5 @@ fn worker_loop(shared: Arc<Shared>, pause: Pause) {
 }
 
 #[cfg(test)]
-#[path = "tests/authority/compute.rs"]
+#[path = "../tests/authority/compute.rs"]
 mod tests;

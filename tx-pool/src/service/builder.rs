@@ -5,13 +5,15 @@
 //! the request gate, and both normal shutdown and cancellation cleanup.
 
 use crate::{
-    authority::pool::{BackgroundHandles, Error, Pool, RelaySink},
-    block_assembler::{BlockAssembler, BoundedCandidateUncle},
     callback::{Callbacks, PendingCallback, ProposedCallback, RejectCallback},
     component::recent_reject::RecentReject,
     constants::{PIPELINE_SHUTDOWN_TIMEOUT_SECONDS, SECONDS_PER_DAY},
     network::{TxPoolNetwork, TxPoolNetworkHandle},
     persisted::PreparedReplay,
+    runtime::{
+        block_assembler::{BlockAssembler, BoundedCandidateUncle},
+        pool::{BackgroundHandles, Error, Pool, RelaySink},
+    },
     service::{
         AdministrationGate, CHAIN_CONTROL_CHANNEL_SIZE, ChainControl, ChainReorgPayloadLimit,
         ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY, RequestGate, TxPoolController,
@@ -184,7 +186,7 @@ impl TxPoolServiceBuilder {
         self,
         network: N,
     ) -> tokio::task::JoinHandle<()> {
-        crate::verification::calibration::initialize();
+        crate::runtime::verification::calibration::initialize();
         let handle = self.handle.clone();
         let network: TxPoolNetworkHandle = Arc::new(network);
         handle.spawn(self.run(network))
@@ -274,10 +276,11 @@ impl RunningGeneration {
         } = builder;
         let endpoints = pool.build_endpoints(network, relay, Arc::new(callbacks));
         let BackgroundHandles {
-            workers: background,
+            workers: mut background,
             publisher,
             publisher_exit,
-        } = pool.start_background(&handle, endpoints, chain_receiver, &signal);
+        } = pool.start_background(&handle, endpoints, &signal);
+        background.spawn(chain_loop(Arc::clone(&pool), chain_receiver));
         Self {
             pool,
             gate,
@@ -419,6 +422,57 @@ impl Drop for RunningGeneration {
             // Give the runtime the final wait after closing request intake.
             let pending = PublisherExit(Some(exit));
             drop(self.handle.spawn(pending.wait()));
+        }
+    }
+}
+
+/// Ordered chain and administration command dispatcher owned by the service
+/// generation, forwarding each command into `runtime::pool`.
+pub(crate) async fn chain_loop(
+    pool: Arc<Pool>,
+    mut receiver: mpsc::Receiver<ChainControl>,
+) -> Result<(), Error> {
+    loop {
+        let command = tokio::select! {
+            command = receiver.recv() => command,
+            _ = pool.wait_stopped() => None
+        };
+        let Some(command) = command else {
+            pool.stop();
+            receiver.close();
+            while receiver.try_recv().is_ok() {}
+            return Ok(());
+        };
+        let (result, reply) = match command {
+            ChainControl::Reconcile { args, reply } => (pool.reconcile(&args).await, reply),
+            ChainControl::UpdateIBDState { in_ibd, reply } => {
+                pool.update_ibd_state(in_ibd);
+                (Ok(()), reply)
+            }
+            ChainControl::Clear {
+                admission,
+                scope,
+                reply,
+            } => {
+                let result = pool.clear(scope).await;
+                // Release the exclusive administration slot before completing
+                // or dropping `reply` so any sequential caller woken by
+                // this response always observes the gate already free.
+                drop(admission);
+                (result, reply)
+            }
+        };
+        match result {
+            Ok(()) => {
+                if let Err(error) = reply.send(()) {
+                    error!("Responder sending chain_control failed {error:?}");
+                }
+            }
+            Err(Error::Closed) => drop(reply),
+            Err(error) => {
+                drop(reply);
+                return Err(error);
+            }
         }
     }
 }

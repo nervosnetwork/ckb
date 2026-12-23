@@ -1,8 +1,8 @@
 # Commit and concurrency
 
 [Architecture overview](../ARCHITECTURE.md) introduces the core. This page explains
-how [Store::commit_with](../../src/authority/store.rs) and
-[AuthorityState](../../src/authority/state.rs) validate off-lock premises,
+how [Store::commit_with](../../src/core/store/mod.rs) and
+[AuthorityState](../../src/core/state/mod.rs) validate off-lock premises,
 preflight invariants and commit coupled mutations atomically under a strict
 acyclic lock hierarchy. [Execution](EXECUTION.md) owns the surrounding job and
 effect lifetimes.
@@ -22,7 +22,7 @@ victim closures, and reconciles late-producer relationships; ordinary leaf
 admissions complete in microseconds on warm single-entry paths, whereas large
 batch evictions or fork reconciliations scale with the affected subgraph.
 During off-lock resolution,
-[Premises](../../src/authority/model.rs) records the exact facts that authorized
+[Premises](../../src/core/entry/mod.rs) records the exact facts that authorized
 that work:
 
 | Observation | Why it is needed |
@@ -193,17 +193,17 @@ keyed by proposal short ID.
 
 ## Dependency, replacement and eviction decisions
 
-[Jobs](../../src/authority/jobs.rs) resolve against the chain snapshot and accepted
+[Jobs](../../src/runtime/jobs/mod.rs) resolve against the chain snapshot and accepted
 overlay while recording producer/spender premises. A pool spend does not make
-chain backing dead; [membership](../../src/authority/membership.rs) and
-[admission validation](../../src/authority/membership/validation.rs) decide RBF
+chain backing dead; [membership](../../src/policy/membership/mod.rs) and
+[admission validation](../../src/policy/membership/validation.rs) decide RBF
 and graph feasibility.
 Admission requires every resolved cell that was observed spent as an input
 during resolution to have its spender retired by this replacement, and every
 pool-backed cell to retain a live producer after replacement. Non-ancestor
 `cell_dep` readers may coexist symmetrically with a spender in the accepted pool
 regardless of arrival order: a reader may arrive either before or after a
-spender of the same live cell, and [packing](../../src/authority/packing.rs)
+spender of the same live cell, and [packing](../../src/policy/packing/mod.rs)
 orders a reader before the spender whenever both enter a block. A reader does
 not contribute to the spender's ancestor score or proposal requirements.
 Confirmation of the spend invalidates remaining readers and their descendants.
@@ -227,7 +227,7 @@ evicting incumbents.
 
 ### Unified capacity eviction
 
-[Eviction](../../src/authority/eviction.rs) maintains one global ascending
+[Eviction](../../src/policy/eviction.rs) maintains one global ascending
 `BTreeSet<EvictionKey>` index (`AuthorityState::eviction_bounds`). A key
 stores only the owner's fee rate, arrival and hash. At a fixed status and
 descendant count, this is exactly the order of the corresponding ranks.
@@ -256,7 +256,7 @@ family can change rank when it loses a shared descendant.
 
 ### Chunked unproposed priority ranks
 
-[RankedPriorities](../../src/authority/ranks.rs) (`AuthorityState::unproposed_ranks`)
+[RankedPriorities](../../src/core/ranks.rs) (`AuthorityState::unproposed_ranks`)
 orders pending and gap transactions by `AncestorRank` (ancestor fee rate and
 weight derived from `Aggregate`, with a direct `AncestorRank::from_leaf`
 shortcut for parentless leaves), then earlier arrival and smaller hash. Sorted

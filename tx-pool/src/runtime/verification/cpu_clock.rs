@@ -261,5 +261,5 @@ mod platform {
 }
 
 #[cfg(test)]
-#[path = "../tests/verification/cpu_clock.rs"]
+#[path = "../../tests/verification/cpu_clock.rs"]
 mod tests;

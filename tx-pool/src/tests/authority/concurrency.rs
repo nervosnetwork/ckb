@@ -86,17 +86,19 @@ impl Store {
 }
 
 use crate::{
-    authority::{
-        chain::{self, ClearScope},
-        ingress,
-        model::{Phase, Premises, RemoteOrigin, Source, Status, hash_key},
-        notice::{Class, Effect},
-        pool::Pool,
+    callback::Callbacks,
+    core::{
+        entry::{Phase, Premises, RemoteOrigin, Source, Status, hash_key},
+        outbox::{Class, Effect},
         ranks::RankedPriorities,
         state::OwnerEdit,
-        tests::common::*,
     },
-    callback::Callbacks,
+    policy::{
+        chain::{self, ClearScope},
+        ingress,
+    },
+    runtime::pool::Pool,
+    tests::common::*,
 };
 use ckb_async_runtime::Handle;
 use ckb_fee_estimator::FeeEstimator;
@@ -837,7 +839,7 @@ fn full_query_waits_for_an_atomic_commit_and_conflicting_inputs_admit_one_winner
     }
     let readers: [ReadUsage; 3] = [
         |s| {
-            let sm = crate::authority::query::summary(s, &config()).unwrap();
+            let sm = crate::policy::query::summary(s, &config()).unwrap();
             (sm.pending_size, sm.total_tx_size, sm.total_tx_cycles)
         },
         |s| captured_usage(s.capture_accepted()),

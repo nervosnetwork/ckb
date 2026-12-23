@@ -1,5 +1,5 @@
 use super::{CellLivenessMemo, MemoizedChecker};
-use crate::block_assembler::tests::{genesis_snapshot, snapshot_with_consensus};
+use crate::runtime::block_assembler::tests::{genesis_snapshot, snapshot_with_consensus};
 use crate::util::OutPointKey;
 use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_snapshot::Snapshot;

@@ -1,11 +1,14 @@
-use super::super::{
-    ingress,
-    model::{Error, OutPointKey, Phase, Premises, RecoveryTriggers, Source, Status},
-    store::Store,
-    waiting,
-};
 use super::common::*;
-use crate::core::entry::Resolution;
+use crate::{
+    core::{
+        entry::{
+            Entry, Error, OutPointKey, Phase, Premises, RecoveryTriggers, Resolution, Source,
+            Status,
+        },
+        store::Store,
+    },
+    policy::{ingress, waiting},
+};
 use ckb_types::packed::OutPoint;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -25,12 +28,7 @@ fn sorted_parents(a: u32, b: u32) -> [(OutPoint, ckb_types::core::TransactionVie
     parents
 }
 
-fn insert_waiter(
-    store: &Store,
-    nonce: u32,
-    source: Source,
-    phase: Phase,
-) -> Arc<super::super::model::Entry> {
+fn insert_waiter(store: &Store, nonce: u32, source: Source, phase: Phase) -> Arc<Entry> {
     let owner = entry(store, tx(nonce), source).with_phase(phase);
     insert(store, Arc::clone(&owner));
     owner

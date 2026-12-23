@@ -23,45 +23,55 @@
 //! `service::builder`):
 //!
 //! 1. **Local RPC submission** — [`TxPoolController::submit_local_tx_async`] ->
-//!    `service::controller::local` (`LocalSubmission`) -> `authority::pool`
-//!    (`try_execute_local_fast` / `submit_local`) -> `Store` -> `Outbox`.
+//!    `service::controller::local` (`LocalSubmission`) -> `runtime::pool`
+//!    (`try_execute_local_fast` / `submit_local`) -> `core::store` -> `core::outbox`.
 //!    Completes once verification, atomic admission/rejection, and ordered
 //!    publication finish; dropping the caller future abandons only the reply.
 //! 2. **Remote P2P ingress** — [`TxPoolController::submit_remote_txs`] ->
-//!    `DirectContext::submit_remote_batch` -> `authority::pool` -> `ingress` /
-//!    `jobs`. Completes its caller future with the processed ingress prefix;
+//!    `DirectContext::submit_remote_batch` -> `runtime::pool` -> `policy::ingress` /
+//!    `runtime::jobs`. Completes its caller future with the processed ingress prefix;
 //!    asynchronous verification and final relay outcomes publish via
 //!    [`service::TxVerificationResultReceiver`].
 //! 3. **Chain reconciliation** — [`TxPoolController::update_tx_pool_for_reorg`]
-//!    -> capacity-1 `ChainControl` lane -> `authority::pool` (`reconcile`) ->
-//!    `chain` (`ReorgGate`-prioritized `Store` commit) -> `Outbox`. Completes
-//!    when state updates and ordered notifications finish.
+//!    -> capacity-1 `ChainControl` lane in `service::builder` -> `runtime::pool`
+//!    (`reconcile`) -> `policy::chain` (`ReorgGate`-prioritized `core::store`
+//!    commit) -> `core::outbox`. Completes when state updates and ordered
+//!    notifications finish.
 //! 4. **Mining templates** — [`TxPoolController::get_block_template`] ->
-//!    `TemplateRequest` -> `authority::template::Driver` (`packing` + DAO
+//!    `TemplateRequest` -> `runtime::template::Driver` (`policy::packing` + DAO
 //!    cache). Returns a valid template or explicit deadline timeout while
 //!    retaining its `RequestPermit` until background refresh exits.
 //!
 //! # Ownership & lock boundaries
 //!
-//! - **External entry** (`service`): [`TxPoolController`] holds `Weak<Pool>`
-//!   under `RequestGate` backpressure; `gate.wait_drained()` proves every
+//! The crate is organized as a strict 4-layer downward DAG
+//! (`service -> runtime -> policy -> core`) with zero module dependency cycles:
+//!
+//! - **Layer 4 — External entry** (`service`): [`TxPoolController`] holds
+//!   `Weak<Pool>` under `RequestGate` backpressure and `service::builder` owns
+//!   the generation's `ChainControl` loop; `gate.wait_drained()` proves every
 //!   admitted request permit (and all service-executed request work) has
 //!   completed, worker/async tasks drop `Arc<Pool>` strictly before releasing
 //!   `RequestPermit`, and caller futures drop `Arc<Pool>` synchronously before
 //!   awaiting replies so unpolled/timed-out futures never pin `Pool` past
 //!   shutdown.
-//! - **Runtime & off-lock compute** (`authority::pool`, `compute`,
-//!   `verification`): `Pool` coordinates workers, scoped pauses, and queries;
-//!   `ComputePool` runs bounded `TxPoolCpu-*` workers; `verification` runs
-//!   canonical VM checks against the 64-shard `TxVerificationCache`.
-//! - **Domain policy & single-writer state** (`authority::{ingress, membership,
-//!   eviction, waiting, chain, packing}`, `store`, `state`): live rules commit
-//!   atomically under `Store`'s single-writer `RwLock<AuthorityState>`
-//!   (preemptible by `ReorgGate`).
-//! - **Ordered publication** (`authority::notice`): `Outbox` and
-//!   `TxPoolPublisher` deliver callbacks, relay updates, `RecentReject`, and
-//!   fee-estimator effects strictly after unlock (cooperatively draining pure
-//!   non-blocking prefixes inline on local fast-path admissions).
+//! - **Layer 3 — Bounded runtime & off-lock compute** (`runtime::{pool,
+//!   compute, verification, jobs, template, block_assembler, relay, publisher}`):
+//!   `Pool` coordinates workers, scoped pauses, and queries; `ComputePool` runs
+//!   bounded `TxPoolCpu-*` workers; `verification` runs canonical VM checks
+//!   against the 64-shard `TxVerificationCache`; `Publisher` delivers callbacks,
+//!   relay updates, `RecentReject`, and fee-estimator effects strictly after
+//!   unlock (cooperatively draining pure non-blocking prefixes inline on local
+//!   fast-path admissions).
+//! - **Layer 2 — Pure synchronous domain policy** (`policy::{ingress,
+//!   membership, eviction, waiting, chain, packing, query}`): live admission,
+//!   RBF, eviction, reconciliation, packing, and read rules without async
+//!   runtime offloading or background thread ownership.
+//! - **Layer 1 — Single-writer authority kernel** (`core::{entry, limits,
+//!   capture, graph, ranks, queue, outbox, state, store}`): immutable owner
+//!   facts, transaction graph algorithms, priority queues, FIFO `Outbox` state
+//!   machine, and `Store`'s single-writer `RwLock<AuthorityState>` (preemptible
+//!   by `ReorgGate`).
 //!
 //! Concurrency gates (`Pool::rank_rebuild`, `Pool::reads`) stay strictly outside
 //! `Store.state`, `Store.state` stays above leaf bookkeeping mutexes (`queues`
@@ -80,21 +90,15 @@ mod network;
 pub mod service;
 
 // Layered internal architecture (core -> policy -> runtime -> service)
-mod authority;
 mod core;
 mod policy;
 mod runtime;
 
-// Shared compute workers, verification adapters, mining, and persistence
-pub mod block_assembler;
-mod compute;
-mod persisted;
-mod verification;
-
-// Shared data components, bounds, and low-level utilities
+// Persistence and shared data components, bounds, and low-level utilities
 mod component;
 pub(crate) mod constants;
 mod dependency_sort;
+mod persisted;
 mod util;
 
 #[cfg(feature = "internal")]
@@ -105,10 +109,15 @@ pub mod internal_test_support;
 #[path = "tests/support.rs"]
 pub(crate) mod test_support;
 
+#[cfg(test)]
+#[path = "tests/authority/mod.rs"]
+pub(crate) mod tests;
+
 pub use ckb_jsonrpc_types::BlockTemplate;
 pub use component::entry::{TxEntry, TxEntrySnapshot};
 pub use component::recent_reject::RecentReject;
 pub use network::TxPoolNetwork;
+pub use runtime::block_assembler;
 pub use service::{
     LocalRemovalCompetingProgress, RemoteTxBatchOutcome, TxPoolController, TxPoolInputSnapshot,
     TxPoolServiceBuilder,

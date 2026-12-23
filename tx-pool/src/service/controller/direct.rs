@@ -1,8 +1,8 @@
 //! Direct request execution context, fault/unwind escalation, and template
 //! deadline coordination shared across [`super::TxPoolController`] operations.
 
-use crate::authority::pool::{Error, Pool};
 use crate::error::recv_closed_error;
+use crate::runtime::pool::{Error, Pool};
 use crate::service::gate::RequestPermit;
 use crate::service::{
     AdmissionLane, BoundedTransaction, BoundedTransactionError, RemoteTxBatchOutcome, RequestGate,

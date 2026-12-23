@@ -1,17 +1,19 @@
-use super::{
-    super::{
-        chain::{self, ClearScope},
-        ingress, jobs, membership,
-        model::{Error, FullReason, Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
-        notice::{Class, Effect},
+use super::common::*;
+use crate::{
+    core::{
+        entry::{Error, FullReason, Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
+        outbox::{Class, Effect},
         queue::{WorkSelection, WorkStage},
         store::Store,
     },
-    common::*,
+    error::Reject,
+    policy::{
+        chain::{self, ClearScope},
+        ingress, membership,
+    },
+    runtime::{compute::ComputePermit, jobs},
+    service::TxVerificationResult,
 };
-use crate::compute::ComputePermit;
-use crate::error::Reject;
-use crate::service::TxVerificationResult;
 use ckb_types::{packed::OutPoint, prelude::*};
 use std::sync::Arc;
 

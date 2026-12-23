@@ -1,10 +1,15 @@
 use super::*;
-use crate::authority::{
-    ingress,
-    model::{Premises, RecoveryTriggers, Resolved, Status},
+use crate::{
+    callback::CallbackEvent,
+    core::entry::{Premises, RecoveryTriggers, Resolved, Status},
+    policy::ingress,
+    runtime::pool::reorg::{
+        ParallelPanicGuard, ScopedReorgExecutor, inject_parallel_reorg_worker_panic_for_test,
+        parallel_filter_map_with_workers,
+    },
+    service::TxVerificationResult,
     tests::common::*,
 };
-use crate::{callback::CallbackEvent, service::TxVerificationResult};
 use ckb_proposal_table::ProposalView;
 use ckb_test_chain_utils::MockStore;
 use ckb_types::{
@@ -19,11 +24,6 @@ use ckb_types::{
 use std::{
     collections::{HashSet, VecDeque},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-
-use crate::runtime::{
-    ParallelPanicGuard, ScopedReorgExecutor, inject_parallel_reorg_worker_panic_for_test,
-    parallel_filter_map_with_workers,
 };
 
 fn inject_parallel_worker_panic(chunk: usize) -> ParallelPanicGuard {
@@ -129,7 +129,7 @@ fn clear_pipeline_replacement_history_and_tip_mismatch_contracts() {
             std::time::Instant::now(),
             u64::MAX,
             32,
-            &mut crate::authority::store::ExpiryCursors::default(),
+            &mut crate::core::store::ExpiryCursors::default(),
         );
         assert!(
             expired.iter().any(|e| e.hash() == parent)
@@ -140,7 +140,7 @@ fn clear_pipeline_replacement_history_and_tip_mismatch_contracts() {
 
         if wake_before_clear {
             let cur = s.must_owner(&repl.hash());
-            crate::authority::membership::commit_removal(&s, &cur, &cfg, None).unwrap();
+            crate::policy::membership::commit_removal(&s, &cur, &cfg, None).unwrap();
             assert!(commit_wake_sync(&s, &mut None).unwrap());
             let rec = s.must_owner(&old_h);
             assert!(
@@ -224,7 +224,7 @@ fn committed_lookup_handles_parent_commit_colliding_ids_prefix_check_and_clear()
         &s,
         &ChainReorgArgs::for_test(VecDeque::new(), [attached].into(), next),
     );
-    assert!(crate::authority::query::compact_transactions(&s, &[id]).is_empty());
+    assert!(crate::policy::query::compact_transactions(&s, &[id]).is_empty());
 
     // 4. Bounded recovery committed lookup survives Unaccepted clear only, cleared by All.
     let s = store();
@@ -951,7 +951,7 @@ fn recovery_plans_preserve_bounds_proposal_windows_ordering_and_stale_retries() 
 
 #[test]
 fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
-    use crate::{authority::eviction, core::entry::Amount};
+    use crate::{core::entry::Amount, policy::eviction};
 
     // 1. Consecutive evictions reconsider earlier insertions & demoted owners.
     for incremental in [true, false] {
@@ -965,7 +965,7 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
             HashSet::new(),
             HashSet::from([id.clone()]),
         );
-        let mut limits = crate::authority::budget::Limits::new(&cfg, initial.consensus()).unwrap();
+        let mut limits = crate::core::limits::Limits::new(&cfg, initial.consensus()).unwrap();
         limits.accepted.items = 3;
         let pool = Store::with_limits(initial, &cfg, limits).unwrap();
         let low = accept_unforced(&pool, low_tx, 100, 1);
@@ -1084,7 +1084,7 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
                 eviction::EvictionCandidate {
                     entry: &cand,
                     status: ca.status(&cand.transaction, &st.snapshot),
-                    own: crate::authority::model::Aggregate::one(ca),
+                    own: crate::core::entry::Aggregate::one(ca),
                     ancestors: &ancestors,
                 },
                 &crate::util::FastHashMap::default(),
@@ -1649,7 +1649,7 @@ fn chain_wakes_cover_owner_removals_and_canonical_only_transactions() {
 
 #[test]
 fn reorg_priority_gate_escalation_and_recent_leaf_plan_reuse() {
-    use crate::authority::state::MAX_RECENT_LEAF_INSERTS;
+    use crate::core::state::MAX_RECENT_LEAF_INSERTS;
     use std::sync::Barrier;
 
     // 1. ReorgGate parks ordinary writers and full-pool captures while allowing point reads and reorg commits.
@@ -1966,7 +1966,7 @@ fn ancestor_closed_parent_confirmation_and_large_proposal_jump_emit_exact_callba
         (s.capture_summary().proposed, s.capture_summary().gap),
         (2, 0)
     );
-    crate::authority::tests::oracle::assert_store_invariants(
+    crate::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "ancestor-closed parent confirmation",
@@ -2013,7 +2013,7 @@ fn ancestor_closed_parent_confirmation_and_large_proposal_jump_emit_exact_callba
         (1, 1)
     );
     assert!(s.owner_of(&a).is_some() && s.owner_of(&b).is_some());
-    crate::authority::tests::oracle::assert_store_invariants(
+    crate::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "large proposal jump Owners delta",
@@ -2051,16 +2051,12 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
         },
         |_tx, _plan| match attempts.fetch_add(1, Ordering::SeqCst) {
             0 => Err(Error::Stale),
-            _ => Err(Error::Full(
-                crate::authority::model::FullReason::NoticeOutbox,
-            )),
+            _ => Err(Error::Full(crate::core::entry::FullReason::NoticeOutbox)),
         },
     );
     assert!(matches!(
         res,
-        Err(Error::Full(
-            crate::authority::model::FullReason::NoticeOutbox
-        ))
+        Err(Error::Full(crate::core::entry::FullReason::NoticeOutbox))
     ));
     assert_eq!(drops.load(Ordering::SeqCst), 2);
     assert!(
@@ -2097,7 +2093,7 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
     commit_reconcile(&s, &cmd, &cfg).unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(s.owner_of(&a).is_none() && s.owner_of(&b).is_none() && !s.reorg_pending());
-    crate::authority::tests::oracle::assert_store_invariants(
+    crate::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "stale reconcile off-lock drop",
@@ -2137,12 +2133,10 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
     assert_eq!(
         s.state_read()
             .committed
-            .peek(&crate::authority::model::proposal_key(&hash_key(
-                &att_tx.hash()
-            ))),
+            .peek(&crate::core::entry::proposal_key(&hash_key(&att_tx.hash()))),
         Some(&hash_key(&att_tx.hash()))
     );
-    crate::authority::tests::oracle::assert_store_invariants(
+    crate::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "stale bounded recovery off-lock drop",
@@ -2151,8 +2145,8 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
 
 #[test]
 fn bounded_recovery_preserves_peer_pacing_while_full_clear_resets_it() {
-    use crate::authority::ingress;
-    use crate::authority::queue::{WorkSelection, WorkStage};
+    use crate::core::queue::{WorkSelection, WorkStage};
+    use crate::policy::ingress;
     use ckb_network::PeerIndex;
     use std::time::Duration;
 

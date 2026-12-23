@@ -327,5 +327,5 @@ impl Default for CandidateUncles {
 }
 
 #[cfg(test)]
-#[path = "../tests/block_assembler/candidate_uncles.rs"]
+#[path = "../../tests/block_assembler/candidate_uncles.rs"]
 mod tests;

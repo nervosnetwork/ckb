@@ -1,6 +1,5 @@
 use super::{Account, Limits};
 use crate::{
-    authority::tests::common::*,
     constants::ResidencyLimits,
     core::{
         entry::{Amount, Error, FullReason, Phase, Source, Status},
@@ -8,6 +7,7 @@ use crate::{
         state::{AccountUsage, OwnerEdit},
         store::Store,
     },
+    tests::common::*,
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_chain_spec::consensus::Consensus;

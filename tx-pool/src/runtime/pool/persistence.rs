@@ -8,7 +8,7 @@ use crate::{
         graph::replay_transactions,
     },
     persisted::{PersistenceSnapshot, PreparedReplay, write_snapshot},
-    service::BoundedTransaction,
+    policy::ingress::BoundedTransaction,
     util::block_offload,
 };
 use ckb_error::AnyError;

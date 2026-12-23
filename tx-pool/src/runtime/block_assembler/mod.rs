@@ -7,11 +7,11 @@ mod notify;
 mod template;
 
 #[cfg(any(test, feature = "internal"))]
-#[path = "../tests/block_assembler/internal.rs"]
+#[path = "../../tests/block_assembler/internal.rs"]
 mod internal;
 
 #[cfg(test)]
-#[path = "../tests/block_assembler/mod.rs"]
+#[path = "../../tests/block_assembler/mod.rs"]
 mod tests;
 
 use crate::error::BlockAssemblerError;

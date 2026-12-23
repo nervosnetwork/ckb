@@ -2,9 +2,9 @@
 
 use super::graph_tests::{change, closure, dag, fixture};
 use super::*;
-use crate::authority::model::Phase;
-use crate::authority::tests::common;
-use crate::block_assembler::OptionalContentBudget;
+use crate::core::entry::Phase;
+use crate::runtime::block_assembler::OptionalContentBudget;
+use crate::tests::common;
 use ckb_chain_spec::consensus::ProposalWindow;
 use ckb_proposal_table::{ProposalTable, ProposalView};
 use ckb_test_chain_utils::MockStore;

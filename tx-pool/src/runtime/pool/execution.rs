@@ -2,7 +2,6 @@
 
 use super::{super::jobs, Pool};
 use crate::{
-    compute::{ComputePermit, PermitLease},
     core::{
         entry::{Error, Phase, Premises, Resolution, Resolved, Verified},
         queue::{WorkSelection, WorkStage},
@@ -11,7 +10,10 @@ use crate::{
     },
     error::Reject,
     policy::{ingress, membership},
-    verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL},
+    runtime::{
+        compute::{ComputePermit, PermitLease},
+        verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL},
+    },
 };
 use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
@@ -205,7 +207,7 @@ impl Pool {
     }
 
     async fn maybe_refresh_calibration(&self, min_age: Duration) {
-        if let Some(guard) = crate::verification::calibration::try_begin_refresh(min_age) {
+        if let Some(guard) = crate::runtime::verification::calibration::try_begin_refresh(min_age) {
             let _ = self.compute.run_permitted(move || guard.run()).await;
         }
     }
@@ -224,8 +226,9 @@ impl Pool {
         let mut cpu = Some(cpu);
         self.maybe_refresh_calibration(PROACTIVE_REFRESH_INTERVAL)
             .await;
-        let runtime = crate::verification::VerifyRuntime::new(&self.cache, commands, &self.compute)
-            .with_permit(PermitLease::new(&mut cpu, &self.cpu, self.compute.signal()));
+        let runtime =
+            crate::runtime::verification::VerifyRuntime::new(&self.cache, commands, &self.compute)
+                .with_permit(PermitLease::new(&mut cpu, &self.cpu, self.compute.signal()));
         let verified = jobs::verify(
             &self.store,
             snapshot,

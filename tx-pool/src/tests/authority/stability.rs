@@ -5,7 +5,7 @@
 //! are diagnostics, not a replacement for uninstrumented benchmark comparisons.
 use super::*;
 use crate::{
-    authority::budget::OwnerUsage,
+    core::limits::OwnerUsage,
     network::TxPoolNetwork,
     service::{
         TxPoolController, TxPoolServiceBuilder, TxVerificationResult, TxVerificationResultReceiver,
@@ -345,7 +345,7 @@ impl TxPoolNetwork for NoBans {
 struct Retired {
     owners: Vec<Weak<Entry>>,
     transactions: Vec<Weak<TransactionView>>,
-    accepted_resolutions: Vec<Weak<crate::authority::residency::AcceptedResolution>>,
+    accepted_resolutions: Vec<Weak<crate::core::entry::AcceptedResolution>>,
     verify_resolutions: Vec<Weak<ckb_types::core::cell::ResolvedTransaction>>,
 }
 
@@ -746,7 +746,7 @@ async fn mixed_load(rounds: usize, observe_memory: bool) {
     // This workload asserts acceptance, lifecycle ordering and release, not VM
     // calibration under concurrent CI load. Keep the real verifier and CPU cap;
     // calibration holdouts and deterministic exhaustion tests cover that policy.
-    crate::verification::calibration::use_network_cap_for_test();
+    crate::runtime::verification::calibration::use_network_cap_for_test();
     let rejections = capture_rejections();
     // An explicit, new-only trace permits inspecting a long captured Nextest run.
     // Opening it before startup cannot strand service tasks on an invalid path.

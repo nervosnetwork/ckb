@@ -404,5 +404,5 @@ impl VmTiming {
 }
 
 #[cfg(test)]
-#[path = "../tests/verification/calibration.rs"]
+#[path = "../../tests/verification/calibration.rs"]
 mod tests;

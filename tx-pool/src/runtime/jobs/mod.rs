@@ -7,7 +7,7 @@ use crate::{
         store::Store,
     },
     error::Reject,
-    verification::{
+    runtime::verification::{
         VerifyRuntime, script_group_count, try_verify_rtx_sync, verification_time_limit_for_groups,
         verify_rtx_with_compute,
     },
@@ -124,5 +124,5 @@ pub(super) async fn verify(
 }
 
 #[cfg(test)]
-#[path = "../tests/authority/verification.rs"]
-pub(super) mod tests;
+#[path = "../../tests/authority/verification.rs"]
+pub(crate) mod tests;

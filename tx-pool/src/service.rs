@@ -11,6 +11,7 @@ mod internal;
 
 pub use crate::core::outbox::TxVerificationResult;
 pub use crate::policy::query::TxPoolInputSnapshot;
+pub use crate::runtime::pool::LocalRemovalCompetingProgress;
 pub use builder::TxPoolServiceBuilder;
 pub use controller::TxPoolController;
 pub(crate) use gate::{AdmissionLane, RequestGate};
@@ -21,21 +22,6 @@ pub(crate) use message::{
 };
 
 use ckb_types::packed::Byte32;
-use std::fmt;
-
-/// The requested owner existed at the public linearization point, but another
-/// committed authority transition changed its exact removal cut before commit.
-/// Callers may retry only as a new explicit operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalRemovalCompetingProgress;
-
-impl fmt::Display for LocalRemovalCompetingProgress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("tx-pool local removal lost to competing progress")
-    }
-}
-
-impl std::error::Error for LocalRemovalCompetingProgress {}
 
 /// Bounded controller admission capacity for ordinary operations. Backpressure
 /// begins here before entering `Pool`.
@@ -50,10 +36,10 @@ pub(crate) const READ_REQUEST_CAPACITY: usize = 16;
 pub(crate) const CHAIN_CONTROL_CHANNEL_SIZE: usize = 1;
 
 /// Sole nonblocking receiver for the bounded committed relay projection.
-pub struct TxVerificationResultReceiver(crate::authority::pool::RelayDrain);
+pub struct TxVerificationResultReceiver(crate::runtime::relay::RelayDrain);
 
 impl TxVerificationResultReceiver {
-    pub(crate) fn from_authority(receiver: crate::authority::pool::RelayDrain) -> Self {
+    pub(crate) fn from_authority(receiver: crate::runtime::relay::RelayDrain) -> Self {
         Self(receiver)
     }
 

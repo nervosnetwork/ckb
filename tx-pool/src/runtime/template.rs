@@ -2,7 +2,6 @@
 //! its lifecycle, selected owners and uncle source remain current.
 
 use crate::{
-    block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate},
     core::{
         capture::TemplateSource,
         entry::Error,
@@ -10,6 +9,7 @@ use crate::{
     },
     error::BlockAssemblerError,
     policy::packing::{Cache, TemplatePackingLimits},
+    runtime::block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate},
     util::block_offload,
 };
 use ckb_error::{AnyError, prelude::thiserror};
@@ -117,7 +117,7 @@ impl Driver {
         }
     }
 
-    pub(super) fn uncle(&self, uncle: crate::block_assembler::BoundedCandidateUncle) {
+    pub(super) fn uncle(&self, uncle: crate::runtime::block_assembler::BoundedCandidateUncle) {
         match self.assembler.insert_uncle(uncle) {
             Ok(true) => self.requested.notify_one(),
             Ok(false) => {}

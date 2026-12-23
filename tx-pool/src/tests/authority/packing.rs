@@ -1,12 +1,14 @@
 //! Package selection: fees, dependency ordering and block limits.
 use super::TemplatePackingLimits;
-use crate::authority::{
-    model::{Entry, Status},
-    packing::Selection,
-    store::Store,
+use crate::{
+    core::{
+        capture::Captured,
+        entry::{Entry, Status},
+        store::Store,
+    },
+    policy::packing::Selection,
     tests::common::{self, accept},
 };
-use crate::core::capture::Captured;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     bytes::Bytes,
@@ -323,7 +325,7 @@ fn pack_via_production_session(
         .pack_with_dao(
             limits,
             [0u8; 32],
-            |_| -> Result<Byte32, crate::authority::model::Error> {
+            |_| -> Result<Byte32, crate::core::entry::Error> {
                 dao_calls += 1;
                 Ok(Byte32::zero())
             },
@@ -351,7 +353,7 @@ fn pack_fresh(
 #[test]
 fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control() {
     use super::Cache;
-    use crate::authority::tests::common::{commit_admission, config, entry, store_with_config};
+    use crate::tests::common::{commit_admission, config, entry, store_with_config};
 
     let large_cfg = ckb_app_config::TxPoolConfig {
         max_tx_pool_size: 180_000_000,
@@ -360,7 +362,7 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
     };
     let accept_large =
         |store: &Store, tx: ckb_types::core::TransactionView, fee: u64, cycles: u64| {
-            let cand = entry(store, tx, crate::authority::model::Source::Local);
+            let cand = entry(store, tx, crate::core::entry::Source::Local);
             let (_, reject) =
                 commit_admission(store, &cand, fee, cycles, Status::Proposed, &large_cfg).unwrap();
             assert!(reject.is_none(), "large fixture rejected: {reject:?}");
@@ -489,8 +491,8 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
 /// and appears strictly earlier) and read-before-spend order (every selected
 /// reader of a direct or expanded `DepGroup` target precedes a selected spender).
 fn assert_valid_packed_order(
-    captured_owners: &[Arc<crate::authority::model::Entry>],
-    selected: &[Arc<crate::authority::model::Entry>],
+    captured_owners: &[Arc<crate::core::entry::Entry>],
+    selected: &[Arc<crate::core::entry::Entry>],
     dep_group_members: &std::collections::BTreeMap<OutPoint, Vec<OutPoint>>,
     label: &str,
 ) {
@@ -561,7 +563,7 @@ fn assert_valid_packed_order(
 #[test]
 fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_sequences() {
     use super::Cache;
-    use crate::authority::tests::common::{config, delete, store};
+    use crate::tests::common::{config, delete, store};
 
     let mut seed = 0x517c_c1b7_2722_0a95u64;
     let mut next_u64 = || -> u64 {
@@ -840,8 +842,8 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
 #[test]
 fn cached_packed_validated_dao_tracks_cellbase_and_resets_on_invalidation() {
     use super::Cache;
-    use crate::authority::model::Error;
-    use crate::authority::tests::common::{config, delete, install_snapshot, store, tx};
+    use crate::core::entry::Error;
+    use crate::tests::common::{config, delete, install_snapshot, store, tx};
 
     let authority = store();
     let max_ancestors = config().max_ancestors_count;
@@ -950,14 +952,14 @@ fn cached_packed_validated_dao_tracks_cellbase_and_resets_on_invalidation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reachable_mixed_scc_cycle_breaks_and_cascades_causal_descendants() {
-    use crate::authority::{
-        store::Store,
+    use crate::callback::Callbacks;
+    use crate::{
+        core::store::Store,
         tests::common::{
             chain_store, config, funded_test_genesis, funded_tx, install_proposals,
             pool_with_store, shutdown_pool, start_bg,
         },
     };
-    use crate::callback::Callbacks;
     use ckb_proposal_table::ProposalView;
 
     // Real on-chain cells X and Y feed four transactions admitted through the
@@ -1059,14 +1061,14 @@ async fn reachable_mixed_scc_cycle_breaks_and_cascades_causal_descendants() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_dep_group_packing_orders_producers_and_expanded_member_readers_before_spenders() {
-    use crate::authority::{
-        store::Store,
+    use crate::callback::Callbacks;
+    use crate::{
+        core::store::Store,
         tests::common::{
             chain_store, config, funded_test_genesis, funded_tx, install_proposals,
             pool_with_store, shutdown_pool, start_bg,
         },
     };
-    use crate::callback::Callbacks;
     use ckb_proposal_table::ProposalView;
     use ckb_types::{core::DepType, packed::OutPointVec};
     use std::collections::BTreeMap;

@@ -2,8 +2,8 @@
 
 use super::{Error, Pool};
 use crate::{
-    block_assembler::BoundedCandidateUncle,
     policy::query::{self, DetailLookup},
+    runtime::block_assembler::BoundedCandidateUncle,
     util::{block_offload, block_on_offload},
 };
 use ckb_async_runtime::Handle;

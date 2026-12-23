@@ -1,9 +1,9 @@
 //! Whole-request ownership and reply handoff for fast-path local submissions.
 
 use super::direct::DirectContext;
-use crate::authority::pool::{Batch, LocalFastOutcome, Pool};
-use crate::compute::{ComputeError, LocalStep, LocalTask};
 use crate::error::{Reject, recv_closed_error};
+use crate::runtime::compute::{ComputeError, LocalStep, LocalTask};
+use crate::runtime::pool::{Batch, LocalFastOutcome, Pool};
 use crate::service::BoundedTransaction;
 use crate::service::gate::RequestPermit;
 use ckb_async_runtime::Handle;

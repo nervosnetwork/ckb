@@ -1,6 +1,6 @@
 use super::*;
-use crate::compute::{ComputePermit, PermitLease};
-use crate::verification::tests::test_compute_pool;
+use crate::runtime::compute::{ComputePermit, PermitLease};
+use crate::runtime::verification::tests::test_compute_pool;
 use ckb_snapshot::Snapshot;
 use ckb_store::data_loader_wrapper::DataLoaderWrapper;
 use futures_util::poll;

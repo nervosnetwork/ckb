@@ -1,7 +1,7 @@
 //! Owns interruptible VM work and charges execution-thread CPU time.
 
 use super::cpu_clock::CpuTime;
-use crate::compute::{ComputeError, ComputePool, PermitLease, PermittedTask};
+use crate::runtime::compute::{ComputeError, ComputePool, PermitLease, PermittedTask};
 use ckb_script::{
     ChunkCommand, RunMode, Scheduler, SchedulerRunner, VM_INTERRUPTED_MESSAGE,
     types::{DebugPrinter, Machine, TerminatedResult},
@@ -14,7 +14,7 @@ use std::{future::Future, io, time::Duration};
 use tokio::sync::{oneshot, watch};
 
 #[cfg(test)]
-#[path = "../tests/verification/execution.rs"]
+#[path = "../../tests/verification/execution.rs"]
 mod tests;
 
 pub(super) struct VmRunner<'a> {

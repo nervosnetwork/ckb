@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     RecentReject,
-    authority::tests::common::*,
     callback::{CallbackEvent, Callbacks},
     constants::MAX_TX_POOL_REJECT_DESCRIPTION_BYTES,
     core::{
@@ -14,6 +13,7 @@ use crate::{
     },
     error::Reject,
     test_support::DummyTxPoolNetwork,
+    tests::common::*,
 };
 use ckb_fee_estimator::FeeEstimator;
 use ckb_jsonrpc_types::PoolTransactionReject;
@@ -701,7 +701,7 @@ async fn rbf_candidate_diagnostic_preserves_victim_callback_and_both_recent_outc
             Effect::candidate_rejected(
                 &candidate,
                 reason.clone(),
-                crate::authority::ingress::remote_source(17.into(), 1).unwrap(),
+                crate::policy::ingress::remote_source(17.into(), 1).unwrap(),
                 None,
                 || {
                     s.state_read()
@@ -741,7 +741,7 @@ async fn rbf_candidate_diagnostic_preserves_victim_callback_and_both_recent_outc
 async fn transient_rejection_diagnostics_require_commit_and_activation() {
     let records = capture_rejections();
     let s = store();
-    let source = crate::authority::ingress::remote_source(17.into(), 1).unwrap();
+    let source = crate::policy::ingress::remote_source(17.into(), 1).unwrap();
     let hash = tx(803).hash();
     let refusal = || {
         Effect::capacity_refused(

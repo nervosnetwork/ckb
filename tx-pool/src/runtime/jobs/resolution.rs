@@ -11,8 +11,8 @@ use crate::{
         store::{ResolutionObservation, Store},
     },
     error::Reject,
+    runtime::verification::check_tx_fee_with_min_fee_rate,
     util::{FastHashMap, compact_packed},
-    verification::check_tx_fee_with_min_fee_rate,
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_snapshot::Snapshot;

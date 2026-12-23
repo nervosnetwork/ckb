@@ -3,11 +3,6 @@
 //! `insert` commits that owner, and `accept` seeds membership using synthetic
 //! verification data. Canonical validity needs separate checks with real chain
 //! cells and the production verifier.
-use super::super::{
-    membership,
-    pool::{BackgroundHandles, Pool},
-    relay::RelayDrain,
-};
 use crate::{
     TxEntry,
     callback::Callbacks,
@@ -16,12 +11,18 @@ use crate::{
             Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status,
             Verified,
         },
+        limits::Limits,
         outbox::{Batch, RelayReceiver, RelaySink},
-        state::OwnerEdit,
-        store::{Store, VerifyObserverHook},
+        state::{AuthorityState, LifecycleProposals, OwnerEdit},
+        store::{CommitNotice, Store, VerifyObserverHook},
     },
     error::Reject,
-    runtime::publisher::Endpoints,
+    policy::membership,
+    runtime::{
+        pool::{BackgroundHandles, Pool},
+        publisher::Endpoints,
+        relay::RelayDrain,
+    },
     service::{BoundedTransaction, ChainControl, TxVerificationResult},
     test_support::DummyTxPoolNetwork,
 };
@@ -140,7 +141,7 @@ pub(crate) fn store_with_pipeline_limit(
     let runtime_workers = tokio::runtime::Handle::try_current()
         .ok()
         .map(|runtime| runtime.metrics().num_workers());
-    let limits = super::super::budget::Limits::with_residency_for_runtime(
+    let limits = Limits::with_residency_for_runtime(
         config,
         snapshot.consensus(),
         crate::constants::ResidencyLimits {
@@ -246,7 +247,7 @@ pub(crate) fn commit_edits(
             .iter()
             .map(OutPointKey::from_out_point)
             .collect();
-        tx.commit(edits, wake_keys, super::super::store::CommitNotice::None)
+        tx.commit(edits, wake_keys, CommitNotice::None)
     })?;
     Ok(batch)
 }
@@ -285,7 +286,7 @@ pub(crate) fn commit_pairs(
                 return Err(Error::Stale);
             }
         }
-        tx.commit(edits, Vec::new(), super::super::store::CommitNotice::None)
+        tx.commit(edits, Vec::new(), CommitNotice::None)
     })?;
     Ok(batch)
 }
@@ -321,15 +322,15 @@ pub(crate) fn replace(store: &Store, before: Arc<Entry>, phase: Phase) -> Arc<En
 }
 
 pub(crate) fn lifecycle_proposals_for_state(
-    state: &crate::authority::state::AuthorityState,
+    state: &AuthorityState,
     next: &Snapshot,
-) -> super::super::state::LifecycleProposals {
+) -> LifecycleProposals {
     if let Some(iter) = state
         .snapshot
         .proposals()
         .status_changes_raw(next.proposals(), state.usage.accepted.items)
     {
-        return super::super::state::LifecycleProposals::Raw(iter.collect());
+        return LifecycleProposals::Raw(iter.collect());
     }
     let owner_changes = state
         .owners
@@ -341,7 +342,7 @@ pub(crate) fn lifecycle_proposals_for_state(
             (before != after).then_some((hash, before, after))
         })
         .collect();
-    super::super::state::LifecycleProposals::Owners(owner_changes)
+    LifecycleProposals::Owners(owner_changes)
 }
 
 pub(crate) fn install_snapshot(
@@ -354,7 +355,7 @@ pub(crate) fn install_snapshot(
         tx.commit_lifecycle(
             &mut Vec::new(),
             &mut Vec::new(),
-            super::super::store::CommitNotice::None,
+            CommitNotice::None,
             next,
             &proposals,
             &attached_blocks,
@@ -467,7 +468,7 @@ pub(crate) fn verification_fixture_spec(
         size,
         spec.timestamp,
     );
-    super::super::pool::internal::verified_fixture(
+    crate::runtime::pool::internal::verified_fixture(
         store.snapshot().0,
         &projection,
         Arc::clone(&candidate.transaction),
@@ -943,13 +944,18 @@ pub(crate) fn start_bg(
 ) -> BgHandles {
     let (chain_tx, chain_rx) = mpsc::channel(2);
     let BackgroundHandles {
-        workers, publisher, ..
+        mut workers,
+        publisher,
+        ..
     } = pool.start_background(
         handle,
         endpoints(sink, callbacks),
-        chain_rx,
         &CancellationToken::new(),
     );
+    workers.spawn(crate::service::builder::chain_loop(
+        Arc::clone(pool),
+        chain_rx,
+    ));
     (workers, publisher, chain_tx)
 }
 

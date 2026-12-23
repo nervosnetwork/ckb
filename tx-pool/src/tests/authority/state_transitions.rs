@@ -2,10 +2,6 @@
 //! The matrix exercises Store directly; planner sequences exercise its producers.
 use super::*;
 use crate::{
-    authority::tests::common::{
-        Admission, commit_admission, commit_pairs, commit_verified, config, delete, entry, insert,
-        op_keys, output_tx, spend, store, store_with_pipeline_limit, verification_fixture,
-    },
     core::{
         entry::{
             Accepted, AcceptedResolution, Aggregate, Amount, Phase, Premises, RecoveryTriggers,
@@ -14,6 +10,10 @@ use crate::{
         limits::OwnerUsage,
         ranks::EvictionKey,
         state::OwnerEdit,
+    },
+    tests::common::{
+        Admission, commit_admission, commit_pairs, commit_verified, config, delete, entry, insert,
+        op_keys, output_tx, spend, store, store_with_pipeline_limit, verification_fixture,
     },
 };
 use ckb_network::PeerIndex;
@@ -34,7 +34,7 @@ use std::{
 #[path = "state_sequences.rs"]
 mod sequences;
 
-impl crate::authority::state::ReaderSet {
+impl crate::core::state::ReaderSet {
     fn is_empty(&self) -> bool {
         match self {
             Self::One(_) => false,
@@ -45,7 +45,7 @@ impl crate::authority::state::ReaderSet {
 
 #[test]
 fn invalid_entry_metric_sample_preserves_the_previous_export_and_service_liveness() {
-    use crate::authority::tests::entry_metrics::exported_entries;
+    use crate::tests::entry_metrics::exported_entries;
 
     ckb_metrics::METRICS_SERVICE_ENABLED.set(true).unwrap();
     let s = store();
@@ -670,7 +670,7 @@ fn every_phase_and_source_pair_preserves_projections_and_rejects_stale_replay() 
 
 #[test]
 fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
-    use crate::authority::tests::common::commit_edits;
+    use crate::tests::common::commit_edits;
 
     let store = store();
     let p1 = store.accept_fee(output_tx(30_100), 10, Status::Pending);
@@ -797,8 +797,8 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
 #[test]
 fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_population() {
     use crate::{
-        authority::{ingress, membership},
         core::entry::Resolution,
+        policy::{ingress, membership},
     };
     use ckb_types::core::FeeRate;
 
@@ -864,7 +864,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
         ],
         std::slice::from_ref(&parent_out),
     );
-    assert!(crate::authority::tests::common::commit_wake_sync(&store, &mut None).unwrap());
+    assert!(crate::tests::common::commit_wake_sync(&store, &mut None).unwrap());
 
     // 2. Stale `commit_admission` against a superseded owner rejects without mutating state.
     let stale_child = current(&child);
@@ -934,7 +934,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
         ],
         std::slice::from_ref(&child_out),
     );
-    assert!(crate::authority::tests::common::commit_wake_sync(&store, &mut None).unwrap());
+    assert!(crate::tests::common::commit_wake_sync(&store, &mut None).unwrap());
     membership::commit_removal(&store, &current(&replacement), &cfg, None).unwrap();
     assert_state(
         &store,
@@ -959,7 +959,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
 
 #[test]
 fn accepted_readers_deduplicates_spender_and_multiple_cell_dep_readers() {
-    use crate::authority::model::OutPointKey;
+    use crate::core::entry::OutPointKey;
 
     let s = store();
     let shared_parent = s.accept_fee(output_tx(50_100), 10, Status::Pending);

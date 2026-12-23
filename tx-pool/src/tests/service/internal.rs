@@ -49,7 +49,7 @@ impl TxPoolController {
     /// Install or clear a verification observer hook for cross-crate ordering tests.
     pub fn set_verify_observer(
         &self,
-        hook: Option<crate::authority::pool::VerifyObserverHook>,
+        hook: Option<crate::runtime::pool::VerifyObserverHook>,
     ) -> Result<(), AnyError> {
         let pool = self.direct.upgrade()?;
         pool.set_verify_observer(hook);

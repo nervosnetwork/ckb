@@ -1,12 +1,16 @@
 //! Exported accepted-status gauges follow committed owners and their paired view.
 use super::common::*;
-use crate::authority::{
-    chain::{self, ClearScope},
-    membership,
-    model::{Error, Phase, RecoveryTriggers, Source, Status},
-    store::Store,
+use crate::{
+    core::{
+        entry::{Error, Phase, RecoveryTriggers, Source, Status},
+        store::Store,
+    },
+    policy::{
+        chain::{self, ClearScope},
+        membership,
+    },
+    service::ChainReorgArgs,
 };
-use crate::service::ChainReorgArgs;
 use ckb_metrics::Encoder;
 use ckb_proposal_table::ProposalView;
 use ckb_snapshot::Snapshot;

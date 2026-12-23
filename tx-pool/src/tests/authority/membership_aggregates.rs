@@ -1,19 +1,22 @@
 //! Full-graph totals agree with independent per-owner closure calculations.
-use super::super::{
-    membership,
-    model::{
-        Accepted, Entry, Error, NeighborhoodTotals, Phase, Source, Status, VerifiedScripts,
-        hash_key,
-    },
-    state::OwnerEdit,
-    store::Store,
-};
 use super::common::{
     accept, commit_admission, commit_edits, config, entry, output_tx, preview_admission, spend,
     store, store_with_config,
 };
 use super::oracle::{self, assert_descendants_oracle};
-use crate::{error::Reject, util::FastHashMap};
+use crate::{
+    core::{
+        entry::{
+            Accepted, Entry, Error, NeighborhoodTotals, Phase, Source, Status, VerifiedScripts,
+            hash_key,
+        },
+        state::{AuthorityState, OwnerEdit},
+        store::Store,
+    },
+    error::Reject,
+    policy::membership,
+    util::FastHashMap,
+};
 use ckb_types::{
     bytes::Bytes,
     core::{Capacity, TransactionBuilder},
@@ -27,8 +30,8 @@ use std::{
 
 type Members = BTreeMap<Byte32, Arc<Entry>>;
 
-impl crate::authority::state::AuthorityState {
-    pub(in crate::authority) fn live_totals(
+impl AuthorityState {
+    pub(crate) fn live_totals(
         &self,
         hashes: &[[u8; 32]],
         max_ancestors: usize,

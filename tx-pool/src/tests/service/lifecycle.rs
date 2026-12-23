@@ -1,10 +1,6 @@
 //! Lifecycle, pre-start ownership, hot-template, soak, and upgrade-replay tests.
 
 use crate::{
-    authority::tests::common::{
-        CommitPause, ServiceHarness, blocking, chain_store, funded_parent, funded_test_genesis,
-        funded_tx, snapshot_with, template_config, wait_until, within,
-    },
     persisted::{PersistenceSnapshot, write_snapshot},
     service::{
         BoundedTransaction, ORDINARY_REQUEST_CAPACITY, READ_REQUEST_CAPACITY, TxPoolController,
@@ -12,6 +8,10 @@ use crate::{
     },
     test_support::DummyTxPoolNetwork,
     test_support::genesis_snapshot,
+    tests::common::{
+        CommitPause, ServiceHarness, blocking, chain_store, funded_parent, funded_test_genesis,
+        funded_tx, snapshot_with, template_config, wait_until, within,
+    },
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_async_runtime::Handle;
@@ -341,8 +341,8 @@ async fn remote_batch_admitted_work_runs_when_response_unpolled_dropped_or_stopp
         assert!(matches!(
             error
                 .as_ref()
-                .and_then(|err| err.downcast_ref::<crate::authority::pool::Error>()),
-            Some(crate::authority::pool::Error::Closed)
+                .and_then(|err| err.downcast_ref::<crate::runtime::pool::Error>()),
+            Some(crate::runtime::pool::Error::Closed)
         ));
         let stored = pool.owner_hashes();
         assert_eq!(stored, first_chunk);
@@ -542,7 +542,7 @@ async fn hot_block_template_respects_capacity_deadline_response_pause_and_callba
 
     assert!(matches!(
         h.pool.current_block_template(tokio::time::Instant::now()),
-        Err(crate::authority::pool::Error::Full(_))
+        Err(crate::runtime::pool::Error::Full(_))
     ));
     let write_lock = h.pool.lock_state_write_for_test();
     let timed_client = h.controller.clone();

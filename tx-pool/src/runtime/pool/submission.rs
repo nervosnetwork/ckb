@@ -1,8 +1,7 @@
 //! Direct and queued submission, removal and internal fixture admission.
 
-use super::{super::jobs, FastCapacityError, Pool};
+use super::{super::jobs, FastCapacityError, LocalRemovalCompetingProgress, Pool};
 use crate::{
-    compute::ComputePermit,
     core::{
         entry::{
             Entry, Error, FullReason, Phase, Premises, Resolution, Resolved, Source, Verified,
@@ -15,10 +14,10 @@ use crate::{
     },
     error::Reject,
     policy::{
-        ingress::{self, non_contextual_verify},
+        ingress::{self, BoundedTransaction, non_contextual_verify},
         membership,
     },
-    service::{BoundedTransaction, LocalRemovalCompetingProgress},
+    runtime::compute::ComputePermit,
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_network::PeerIndex;
@@ -308,7 +307,7 @@ impl Pool {
             &ctx.candidate,
             Arc::clone(&resolved),
             &self.config,
-            crate::verification::VerifyRuntime::new(
+            crate::runtime::verification::VerifyRuntime::new(
                 &self.cache,
                 &mut local_commands,
                 &self.compute,

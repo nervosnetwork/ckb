@@ -8,7 +8,7 @@ impl Source {
         self,
         config: &ckb_app_config::TxPoolConfig,
     ) -> Option<Duration> {
-        crate::verification::verification_time_limit_for_groups(self, config, || 1)
+        crate::runtime::verification::verification_time_limit_for_groups(self, config, || 1)
     }
 }
 

@@ -202,7 +202,7 @@ fn interleaved_rejections_overflow_order_and_explicit_reset() {
 
     let peer = Some(PeerIndex::from(7));
     // 1. Only acceptance at the very end of the production queue survives rejection overflow.
-    let slots = crate::authority::pool::RELAY_MAILBOX_MAX_ITEMS;
+    let slots = crate::runtime::pool::RELAY_MAILBOX_MAX_ITEMS;
     let (sink, receiver) = production_authority_relay_mailbox(slots, slots).unwrap();
     for index in 1..slots {
         let mut h = [0u8; 32];

@@ -1,9 +1,9 @@
 use super::*;
-use crate::authority::pool::{Error, Pool};
-use crate::authority::tests::common::wait_until;
-use crate::compute::VerificationControl;
+use crate::runtime::compute::VerificationControl;
+use crate::runtime::pool::{Error, Pool};
 use crate::service::{ChainControl, ORDINARY_REQUEST_CAPACITY, RemoteTxBatchOutcome, RequestGate};
 use crate::test_support::genesis_snapshot;
+use crate::tests::common::wait_until;
 use ckb_app_config::TxPoolConfig;
 use ckb_async_runtime::new_background_runtime;
 use ckb_error::AnyError;
@@ -62,8 +62,8 @@ fn test_controller(
     TxPoolController,
     Arc<Pool>,
     mpsc::Receiver<ChainControl>,
-    crate::authority::pool::RelaySink,
-    crate::authority::pool::RelayDrain,
+    crate::runtime::pool::RelaySink,
+    crate::runtime::pool::RelayDrain,
 ) {
     let handle = new_background_runtime();
     let (pool, sink, drain) = Pool::new(
@@ -622,7 +622,7 @@ async fn cold_start_worker_spawn_failure_returns_reject_full_on_fast_path() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
-    use crate::authority::tests::common::{
+    use crate::tests::common::{
         ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
     };
     use ckb_types::core::FeeRate;
@@ -772,7 +772,7 @@ async fn local_fast_path_fallback_bounds_active_budget_and_releases_permits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_fast_path_preserves_original_arrival_across_fallback_and_tiebreak() {
-    use crate::authority::tests::common::{
+    use crate::tests::common::{
         ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
     };
     use ckb_types::core::FeeRate;
@@ -875,7 +875,7 @@ async fn local_fast_path_preserves_original_arrival_across_fallback_and_tiebreak
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_commit_drops_displaced_verify_before_owner_prior_to_publication_wait() {
-    use crate::authority::tests::common::{
+    use crate::tests::common::{
         ServiceHarness, chain_store, funded_test_genesis, funded_tx, within,
     };
     use ckb_types::core::FeeRate;
@@ -939,7 +939,7 @@ async fn local_commit_drops_displaced_verify_before_owner_prior_to_publication_w
 }
 
 struct BlockedPublication {
-    harness: crate::authority::tests::common::ServiceHarness,
+    harness: crate::tests::common::ServiceHarness,
     notified: Arc<std::sync::atomic::AtomicUsize>,
     entered: Option<tokio::sync::oneshot::Receiver<()>>,
     release: Option<std::sync::mpsc::Sender<()>>,
@@ -948,9 +948,7 @@ struct BlockedPublication {
 
 impl BlockedPublication {
     async fn start() -> Self {
-        use crate::authority::tests::common::{
-            ServiceHarness, chain_store, funded_test_genesis, funded_tx,
-        };
+        use crate::tests::common::{ServiceHarness, chain_store, funded_test_genesis, funded_tx};
         use ckb_types::core::FeeRate;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -993,7 +991,7 @@ impl BlockedPublication {
     /// `wait_publish` task has taken ownership of `LocalReply` after releasing
     /// `ActivePermit` and `Resolved`.
     async fn wait_service_owns_reply(&mut self) {
-        use crate::authority::tests::common::within;
+        use crate::tests::common::within;
         if let Some(entered) = self.entered.take() {
             within(entered)
                 .await
@@ -1014,7 +1012,7 @@ impl BlockedPublication {
     }
 
     async fn finish_graceful_shutdown(self, expected_notifications: usize) {
-        use crate::authority::tests::common::within;
+        use crate::tests::common::within;
         let notified = Arc::clone(&self.notified);
         let pool = Arc::clone(&self.harness.pool);
         within(self.harness.generation).await.unwrap();

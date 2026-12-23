@@ -2,13 +2,15 @@
 //! and `AuthorityState::eviction_bounds`.
 
 use super::*;
-use crate::authority::{
-    eviction,
-    model::{Phase, Status, hash_key},
-    ranks::{EvictionKey, EvictionRank},
+use crate::util::{FastHashMap, FastHashSet};
+use crate::{
+    core::{
+        entry::{Phase, Status, hash_key},
+        ranks::{EvictionKey, EvictionRank},
+    },
+    policy::eviction,
     tests::common::{self, delete, replace, spend, store},
 };
-use crate::util::{FastHashMap, FastHashSet};
 use ckb_snapshot::Snapshot;
 use ckb_types::{
     core::Capacity,
@@ -452,7 +454,7 @@ fn select_victims_matches_reference_oracle_for_shared_ancestors_diamonds_and_fan
     for fee in (0..=100_000).step_by(2500) {
         let verified = common::verification_fixture(&pool, &raw, fee, 1, Status::Pending);
         let candidate = raw.with_phase(Phase::Accepted(Accepted {
-            resolution: crate::authority::residency::AcceptedResolution::from_resolved(
+            resolution: crate::core::entry::AcceptedResolution::from_resolved(
                 &verified.resolved().transaction,
             ),
             scripts: verified.scripts(),
@@ -666,7 +668,7 @@ fn late_parent_eviction_lifts_candidate_rank_and_refunds_projected_child_charge(
 
     let exact_budget = p_ch.bytes + u_ch.bytes;
     assert!(c_solo.bytes + u_ch.bytes <= exact_budget);
-    let mut limits = crate::authority::budget::Limits::new(&cfg, snapshot.consensus()).unwrap();
+    let mut limits = crate::core::limits::Limits::new(&cfg, snapshot.consensus()).unwrap();
     limits.accepted.bytes = exact_budget;
     let pool = Store::with_limits(snapshot, &cfg, limits).unwrap();
     let child_hash = pool.accept_fee(late_child_tx, 10, Status::Pending);
