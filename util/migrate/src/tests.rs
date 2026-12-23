@@ -577,6 +577,74 @@ fn prepare_interrupted_cutover(db_path: &std::path::Path) -> std::path::PathBuf 
 }
 
 #[test]
+fn test_sst_rebuild_rechecks_nested_ancient_before_moving_the_db() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("data");
+    let ancient = db.join("ancient");
+    drop(create_minimal_legacy_db(&db));
+    let migrate = Migrate::new(&db, HardForks::new_dev());
+    let rebuild = || {
+        migrate
+            .sst_rebuild_plan()
+            .unwrap()
+            .with_ancient(ancient.clone())
+    };
+
+    rebuild().preflight().unwrap();
+    assert!(!ancient.exists());
+    fs::create_dir(&ancient).unwrap();
+    let plan = rebuild();
+    plan.preflight().unwrap();
+
+    // The archive can become non-empty while the confirmation prompt is open.
+    let block = ancient.join("blk000000");
+    fs::write(&block, b"frozen block").unwrap();
+    for err in [rebuild().preflight().unwrap_err(), plan.run().unwrap_err()] {
+        assert!(err.to_string().contains("outside db.path"), "{err}");
+    }
+    assert_eq!(fs::read(&block).unwrap(), b"frozen block");
+    assert_eq!(RocksDB::detect_schema(&db).unwrap(), Some(Schema::Legacy));
+    assert!(!Migrate::has_pending_sst_rebuild(&db));
+    assert!(!dir.path().join("data.migrating").exists());
+
+    fs::rename(block, dir.path().join("saved-block")).unwrap();
+    rebuild().run().unwrap();
+    assert_eq!(RocksDB::detect_schema(&db).unwrap(), Some(Schema::V1));
+}
+
+#[test]
+fn test_sst_rebuild_resumes_cutover_after_moving_ancient_outside_db() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let backup = prepare_interrupted_cutover(&db);
+    fs::rename(&db, dir.path().join("db.migrating")).unwrap();
+    fs::rename(&backup, &db).unwrap();
+
+    let ancient = db.join("ancient");
+    fs::create_dir(&ancient).unwrap();
+    fs::write(ancient.join("blk000000"), b"frozen block").unwrap();
+    let rebuild = |path| SstRebuild::new(db.clone()).unwrap().with_ancient(path);
+    let err = rebuild(ancient.clone()).run().unwrap_err();
+    assert!(err.to_string().contains("outside db.path"), "{err}");
+    assert!(Migrate::has_pending_sst_rebuild(&db));
+    assert!(!backup.exists());
+
+    let external = dir.path().join("db-ancient");
+    fs::rename(ancient, &external).unwrap();
+    rebuild(external.clone()).run().unwrap();
+    assert_eq!(
+        fs::read(external.join("blk000000")).unwrap(),
+        b"frozen block"
+    );
+    assert_eq!(RocksDB::detect_schema(&db).unwrap(), Some(Schema::V1));
+    assert!(!Migrate::has_pending_sst_rebuild(&db));
+}
+
+#[test]
 fn test_sst_rebuild_preflight_rejects_regular_file_and_old_version() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
@@ -744,9 +812,14 @@ fn test_sst_rebuild_recovers_interrupted_cutover_states() {
         let migrating_path = tmp_dir.as_ref().join("db.migrating");
         std::fs::rename(&backup_path, &migrating_path).unwrap();
 
+        // Recovery no longer moves the active DB, so its archive is safe.
+        let ancient = db_path.join("ancient");
+        std::fs::create_dir(&ancient).unwrap();
+        std::fs::write(ancient.join("block"), b"frozen").unwrap();
         let mut post_swap_called = false;
         SstRebuild::new(db_path.clone())
             .unwrap()
+            .with_ancient(ancient)
             .run_with_post_swap(|| {
                 post_swap_called = true;
                 Ok(())

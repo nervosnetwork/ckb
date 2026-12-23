@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
-use super::{internal_error, io_err, open_old_db, validate_tip};
+use super::{SstRebuild, internal_error, io_err, open_old_db, validate_tip};
 
 pub(super) fn clean_db_path(path: &Path) -> PathBuf {
     let mut cleaned = PathBuf::new();
@@ -266,14 +266,14 @@ fn open_verified_v1(path: &Path, target_options_file: Option<&Path>) -> Result<R
 }
 
 pub(super) fn recover_interrupted_promotion<F>(
-    old_path: &Path,
-    source_options_file: Option<&Path>,
-    target_options_file: Option<&Path>,
+    rebuild: &SstRebuild,
     post_swap: F,
 ) -> Result<(), Error>
 where
     F: FnOnce() -> Result<(), Error>,
 {
+    let old_path = &rebuild.old_path;
+    let target_options_file = rebuild.target_options_file();
     let marker_path = promoting_marker_path(old_path);
     let parent = parent_dir(old_path);
     let marker = PromotingMarker::read(&marker_path)?;
@@ -319,10 +319,11 @@ where
             sync_dir(parent)?;
         }
         (Some(Schema::Legacy), Some(Schema::V1), None) => {
+            rebuild.check_ancient()?;
             // A legacy node may have advanced the active DB since the marker was written.
             {
                 let target = open_verified_v1(&migrating_path, target_options_file)?;
-                let source = open_old_db(old_path, source_options_file)?;
+                let source = open_old_db(old_path, rebuild.options_file.as_deref())?;
                 validate_tip(&source.get_snapshot(), &target)?;
             }
             info!("SST rebuild recovery: completing interrupted cutover");

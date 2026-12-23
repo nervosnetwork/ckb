@@ -429,6 +429,7 @@ pub struct SstRebuild {
     backup_path: PathBuf,
     sst_path: PathBuf,
     options_file: Option<PathBuf>,
+    ancient: Option<PathBuf>,
     jobs: usize,
     allow_insufficient_space: bool,
 }
@@ -456,6 +457,7 @@ impl SstRebuild {
             sst_path: parent.join(format!("{db_name}.sst-rebuild-{timestamp}")),
             old_path,
             options_file: None,
+            ancient: None,
             jobs: num_cpus::get().max(1),
             allow_insufficient_space: false,
         })
@@ -465,6 +467,12 @@ impl SstRebuild {
     /// and target validation enforce WAL and column-family compatibility before cutover.
     pub fn with_options_file(mut self, options_file: PathBuf) -> Self {
         self.options_file = Some(options_file);
+        self
+    }
+
+    /// Protect the configured freezer directory from being moved with the old DB.
+    pub fn with_ancient(mut self, path: PathBuf) -> Self {
+        self.ancient = Some(path);
         self
     }
 
@@ -481,6 +489,20 @@ impl SstRebuild {
     fn check_options_file(&self) -> Result<(), Error> {
         if let Some(ref file) = self.options_file {
             RocksDB::check_options_file_for_sst_rebuild(&self.old_path, file)?;
+        }
+        Ok(())
+    }
+
+    fn check_ancient(&self) -> Result<(), Error> {
+        if let Some(ancient) = self.ancient.as_deref()
+            && would_orphan_archive(&self.old_path, ancient)
+                .map_err(|err| io_err("inspect ancient directory", ancient, err))?
+        {
+            return Err(internal_error(format!(
+                "SST rebuild would make the non-empty ancient directory {} unreachable. \
+                 Set ancient in ckb.toml to a path outside db.path, moving the archive there if needed",
+                ancient.display()
+            )));
         }
         Ok(())
     }
@@ -513,13 +535,7 @@ impl SstRebuild {
         let marker_path = promoting_marker_path(&self.old_path);
         if marker_path.exists() {
             self.check_options_file()?;
-            recover_interrupted_promotion(
-                &self.old_path,
-                self.options_file.as_deref(),
-                self.target_options_file(),
-                post_swap,
-            )?;
-            return Ok(());
+            return recover_interrupted_promotion(&self, post_swap);
         }
 
         self.prepare_paths()?;
@@ -657,6 +673,7 @@ impl SstRebuild {
                 self.old_path.display()
             )));
         }
+        self.check_ancient()?;
 
         let parent = parent_dir(&self.old_path);
         #[cfg(unix)]
@@ -703,6 +720,24 @@ impl SstRebuild {
         }
         Ok(())
     }
+}
+
+fn would_orphan_archive(db: &Path, ancient: &Path) -> io::Result<bool> {
+    if !ancient.try_exists()? {
+        return Ok(false);
+    }
+    let db = db.canonicalize()?;
+    // The swap also removes any link inside the DB that leads to an external archive.
+    let link_parents = ancient
+        .ancestors()
+        .filter(|p| p.is_symlink())
+        .map(parent_dir);
+    for path in std::iter::once(ancient).chain(link_parents) {
+        if path.canonicalize()?.starts_with(&db) {
+            return Ok(ancient.read_dir()?.next().transpose()?.is_some());
+        }
+    }
+    Ok(false)
 }
 
 fn inspect_legacy_db_ready(path: &Path) -> Result<(), Error> {
@@ -1547,6 +1582,28 @@ fn block_number_from_index_key(key: &[u8]) -> Result<BlockNumber, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_path_checks_both_symlinks_and_their_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let external = dir.path().join("db-ancient");
+        let nested = db.join("ancient");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(nested.join("block"), b"frozen").unwrap();
+        fs::write(external.join("block"), b"frozen").unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&nested, &alias).unwrap();
+        symlink(&external, db.join("link")).unwrap();
+
+        assert!(would_orphan_archive(&db, &alias).unwrap());
+        assert!(would_orphan_archive(&db, &db.join("link")).unwrap());
+        assert!(!would_orphan_archive(&db, &db.join("../db-ancient")).unwrap());
+    }
 
     #[test]
     fn clean_db_path_normalizes_trailing_dot_and_rejects_non_normal_leaf() {

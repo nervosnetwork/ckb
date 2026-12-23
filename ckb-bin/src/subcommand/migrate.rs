@@ -21,8 +21,15 @@ pub fn migrate(args: MigrateArgs) -> Result<(), ExitCode> {
         .with_options_file(effective_options_file);
 
     if args.sst_rebuild {
+        let run_error = |err: Error| {
+            eprintln!("Run error: {err:?}");
+            ExitCode::Failure
+        };
+        let mut rebuild = migrate
+            .sst_rebuild_plan()
+            .map_err(run_error)?
+            .with_ancient(args.config.ancient);
         let recovering = Migrate::has_pending_sst_rebuild(&args.config.db.path);
-        let mut allow_insufficient_space = false;
 
         if !args.force {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
@@ -40,10 +47,7 @@ pub fn migrate(args: MigrateArgs) -> Result<(), ExitCode> {
                         return Err(ExitCode::Failure);
                     }
                 } else {
-                    migrate.preflight_sst_rebuild().map_err(|err| {
-                        eprintln!("Run error: {err:?}");
-                        ExitCode::Failure
-                    })?;
+                    rebuild.preflight().map_err(run_error)?;
 
                     let input = prompt(
                         "\
@@ -63,10 +67,7 @@ pub fn migrate(args: MigrateArgs) -> Result<(), ExitCode> {
                         return Err(ExitCode::Failure);
                     }
 
-                    let report = migrate.sst_rebuild_disk_space().map_err(|err| {
-                        eprintln!("Run error: {err:?}");
-                        ExitCode::Failure
-                    })?;
+                    let report = migrate.sst_rebuild_disk_space().map_err(run_error)?;
                     let available = report
                         .available
                         .map(format_bytes)
@@ -96,7 +97,9 @@ pub fn migrate(args: MigrateArgs) -> Result<(), ExitCode> {
                         eprintln!("Migration was declined since the user didn't confirm.");
                         return Err(ExitCode::Failure);
                     }
-                    allow_insufficient_space = !default_yes;
+                    if !default_yes {
+                        rebuild = rebuild.allow_insufficient_space();
+                    }
                 }
             } else {
                 eprintln!("Run error: use --force with --sst-rebuild without interactive prompt");
@@ -111,14 +114,9 @@ pub fn migrate(args: MigrateArgs) -> Result<(), ExitCode> {
 
         let root_dir = &args.config.root_dir;
         let options_file = args.config.db.options_file.as_deref();
-        migrate
-            .sst_rebuild_with_post_swap(allow_insufficient_space, || {
-                refresh_default_db_options_if_needed(root_dir, options_file)
-            })
-            .map_err(|err| {
-                eprintln!("Run error: {err:?}");
-                ExitCode::Failure
-            })?;
+        rebuild
+            .run_with_post_swap(|| refresh_default_db_options_if_needed(root_dir, options_file))
+            .map_err(run_error)?;
         return Ok(());
     }
 

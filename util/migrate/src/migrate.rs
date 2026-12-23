@@ -153,14 +153,18 @@ impl Migrate {
         disk_space_report(&self.path)
     }
 
-    /// Perform fast read-only preflight checks (paths, options, schema, legacy version) before
-    /// interactive prompts or measuring database size.
-    pub fn preflight_sst_rebuild(&self) -> Result<(), Error> {
+    /// Build one plan for both interactive preflight and the locked rebuild.
+    pub fn sst_rebuild_plan(&self) -> Result<SstRebuild, Error> {
         let mut rebuild = SstRebuild::new(self.path.clone())?;
         if let Some(ref options_file) = self.options_file {
             rebuild = rebuild.with_options_file(options_file.clone());
         }
-        rebuild.preflight()
+        Ok(rebuild)
+    }
+
+    /// Perform fast read-only preflight checks before interactive prompts.
+    pub fn preflight_sst_rebuild(&self) -> Result<(), Error> {
+        self.sst_rebuild_plan()?.preflight()
     }
 
     /// Rebuild the database into the new RocksDB key schema using external SST ingestion.
@@ -178,10 +182,7 @@ impl Migrate {
     where
         F: FnOnce() -> Result<(), Error>,
     {
-        let mut rebuild = SstRebuild::new(self.path)?;
-        if let Some(options_file) = self.options_file {
-            rebuild = rebuild.with_options_file(options_file);
-        }
+        let mut rebuild = self.sst_rebuild_plan()?;
         if allow_insufficient_space {
             rebuild = rebuild.allow_insufficient_space();
         }
