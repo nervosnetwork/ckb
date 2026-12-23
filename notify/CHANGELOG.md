@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Drop transaction notifications immediately when a bounded service or subscriber
+  channel is full instead of retaining a send task up to `notify_tx_timeout`,
+  and export omitted handoffs via `ckb_notify_transaction_dropped`.
+
 ## [1.1.2](https://github.com/nervosnetwork/ckb/compare/ckb-notify-v1.1.1...ckb-notify-v1.1.2) - 2026-09-28
 
 ### Removed

@@ -65,11 +65,23 @@ fn json_bytes(hex: &str) -> ckb_jsonrpc_types::JsonBytes {
 
 // Setup the running environment
 pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) -> RpcTestSuite {
+    setup_rpc_test_suite_with_tx_pool_config(height, consensus, None)
+}
+
+pub(crate) fn setup_rpc_test_suite_with_tx_pool_config(
+    height: u64,
+    consensus: Option<Consensus>,
+    tx_pool_config: Option<ckb_app_config::TxPoolConfig>,
+) -> RpcTestSuite {
     let consensus = consensus.unwrap_or_else(always_success_consensus);
     let (async_handle, runtime_stop_rx, runtime) = new_global_runtime(None);
-    let (shared, mut pack) = SharedBuilder::with_temp_db()
+    let mut shared_builder = SharedBuilder::with_temp_db()
         .async_handle(async_handle)
-        .consensus(consensus)
+        .consensus(consensus);
+    if let Some(config) = tx_pool_config {
+        shared_builder = shared_builder.tx_pool_config(config);
+    }
+    let (shared, mut pack) = shared_builder
         .block_assembler_config(Some(BlockAssemblerConfig {
             code_hash: h256!("0x1892ea40d82b53c678ff88312450bbb17e164d7a3e0a90941aa58839f56f8df2"),
             hash_type: ckb_jsonrpc_types::ScriptHashType::Type,
@@ -118,8 +130,14 @@ pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) ->
         .expect("Start network service failed")
     };
 
-    pack.take_tx_pool_builder()
-        .start(network_controller.clone());
+    let mut tx_pool_scope = ckb_tx_pool::internal_test_support::start_blocking_test_service(
+        pack.take_tx_pool_builder(),
+        network_controller.clone(),
+        pack.take_relay_tx_receiver(),
+    );
+    let relay_results = tx_pool_scope
+        .take_relay_results()
+        .expect("fresh blocking tx-pool scope owns the relay receiver");
 
     let tx_pool = shared.tx_pool_controller();
     while !tx_pool.service_started() {
@@ -140,7 +158,7 @@ pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) ->
     let sync_shared = Arc::new(SyncShared::new(
         shared.clone(),
         Default::default(),
-        pack.take_relay_tx_receiver(),
+        relay_results,
     ));
 
     let _notify_controller =
@@ -184,7 +202,7 @@ pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) ->
         )
         .enable_net(
             network_controller.clone(),
-            sync_shared,
+            Arc::clone(&sync_shared),
             Arc::new(chain_controller.clone()),
         )
         .enable_stats(shared.clone())
@@ -203,7 +221,10 @@ pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) ->
     let handler = shared_clone.async_handle().clone();
     let rpc_server = RpcServer::new(rpc_config, io_handler, handler);
 
-    let rpc_client = reqwest::blocking::Client::new();
+    let rpc_client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build loopback-only RPC test client");
     let rpc_uri = format!(
         "http://{}:{}/",
         rpc_server.http_address.ip(),
@@ -216,6 +237,8 @@ pub(crate) fn setup_rpc_test_suite(height: u64, consensus: Option<Consensus>) ->
 
     let suite = RpcTestSuite {
         chain_controller: chain_controller.clone(),
+        _tx_pool_scope: tx_pool_scope,
+        _sync_shared: sync_shared,
         _chain_scope: chain_scope,
         shared,
         rpc_uri,

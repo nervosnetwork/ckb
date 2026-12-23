@@ -495,7 +495,7 @@ fn test_package_txs_with_deps2() {
 }
 
 #[test]
-fn test_package_txs_with_deps_priority() {
+fn test_package_dep_reader_with_spent_dependency() {
     let (_, _, always_success_script) = always_success_cell();
     let always_success_tx = create_always_success_tx();
     let issue_tx = TransactionBuilder::default()
@@ -548,11 +548,15 @@ fn test_package_txs_with_deps_priority() {
         Capacity::shannons(10000),
     );
 
+    // Symmetric Relation-3 admission: `tx1` reads `issue_tx:1` as `cell_dep` while
+    // `tx2` spends `issue_tx:1` as an input. Neither is a causal ancestor of the other,
+    // so submitting spender `tx2` before reader `tx1` is admitted symmetrically and
+    // template packing places `[tx1, tx2]` in valid read-before-spend order.
     let ret = tx_pool.submit_local_tx(tx2.clone()).unwrap();
     assert!(ret.is_ok(), "submit {} {:?}", tx2.proposal_short_id(), ret);
 
     let ret = tx_pool.submit_local_tx(tx1.clone()).unwrap();
-    assert!(ret.is_err(), "submit {} {:?}", tx1.proposal_short_id(), ret);
+    assert!(ret.is_ok(), "submit {} {:?}", tx1.proposal_short_id(), ret);
 
     let mut block_template = shared
         .get_block_template(None, None, None)
@@ -562,7 +566,7 @@ fn test_package_txs_with_deps_priority() {
     // proposal txs
     {
         while !(Into::<u64>::into(block_template.number) == 1
-            && block_template.proposals.len() == 1)
+            && block_template.proposals.len() == 2)
         {
             block_template = shared
                 .get_block_template(None, None, None)
@@ -599,7 +603,7 @@ fn test_package_txs_with_deps_priority() {
     }
 
     // get block template with txs
-    while !(Into::<u64>::into(block_template.number) == 3 && block_template.transactions.len() == 1)
+    while !(Into::<u64>::into(block_template.number) == 3 && block_template.transactions.len() == 2)
     {
         block_template = shared
             .get_block_template(None, None, None)
@@ -609,6 +613,8 @@ fn test_package_txs_with_deps_priority() {
 
     let block: Block = block_template.into();
     let block = block.as_advanced_builder().build();
-    // tx1 will be discard
-    assert_eq!(block.transactions()[1], tx2);
+    // Both transactions can coexist when the dependency reader arrives first.
+    // Packing must preserve that order despite the spender's higher fee.
+    assert_eq!(block.transactions()[1], tx1);
+    assert_eq!(block.transactions()[2], tx2);
 }

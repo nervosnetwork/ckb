@@ -1,175 +1,150 @@
-use crate::error::Reject;
-use crate::pool::TxPool;
-use ckb_chain_spec::consensus::Consensus;
-use ckb_dao::DaoCalculator;
-use ckb_script::ChunkCommand;
-use ckb_snapshot::Snapshot;
-use ckb_store::ChainStore;
-use ckb_store::data_loader_wrapper::AsDataLoader;
-use ckb_types::core::{
-    Capacity, Cycle, TransactionView, cell::ResolvedTransaction, tx_pool::TRANSACTION_SIZE_LIMIT,
+//! Shared packed-value residency, fast digest collections, fee arithmetic and blocking-runtime adapters.
+
+mod collections;
+
+pub(crate) use collections::{
+    DeadlineCache, FastHashMap, FastHashSet, HashKeyBuildHasher, OutPointKey, fast_hash_map,
+    fast_hash_set, hash_set_max_capacity,
 };
-use ckb_verification::{
-    ContextualTransactionVerifier, DaoScriptSizeVerifier, NonContextualTransactionVerifier,
-    TimeRelativeTransactionVerifier, TxVerifyEnv,
-    cache::{CachedScriptCycles, Completed},
+
+use ckb_types::{
+    packed::{Byte32, OutPoint, ProposalShortId},
+    prelude::Entity,
 };
-use std::sync::Arc;
-use tokio::{sync::watch, task::block_in_place};
+use tokio::{runtime::Handle, task::block_in_place};
 
-pub(crate) fn check_duplicate_proposal_id(
-    tx_pool: &TxPool,
-    tx: &TransactionView,
-) -> Result<(), Reject> {
-    let short_id = tx.proposal_short_id();
-    if tx_pool.contains_proposal_id(&short_id) {
-        return Err(Reject::Duplicated(tx.hash()));
+/// Closed compile-time set of Molecule entities whose encoded length is
+/// independent of hostile input.
+pub(crate) trait FixedSizePackedEntity: Entity {
+    const TOTAL_SIZE: usize;
+}
+
+impl FixedSizePackedEntity for Byte32 {
+    const TOTAL_SIZE: usize = Self::TOTAL_SIZE;
+}
+impl FixedSizePackedEntity for OutPoint {
+    const TOTAL_SIZE: usize = Self::TOTAL_SIZE;
+}
+impl FixedSizePackedEntity for ProposalShortId {
+    const TOTAL_SIZE: usize = Self::TOTAL_SIZE;
+}
+
+/// Copy a packed entity into an allocation that contains only that entity.
+///
+/// Generated molecule accessors are cheap views into their parent's `Bytes`.
+/// Storing such a view as a long-lived hash-map key can therefore retain an
+/// entire transaction or block after the authority that paid for the parent
+/// payload has gone away. Persistent indexes must compact packed keys at
+/// their ownership boundary so their resident charge matches what they keep.
+pub(crate) fn compact_packed<T: FixedSizePackedEntity>(value: &T) -> T {
+    // `value` is already a verified `T`, and copying its complete byte slice
+    // preserves that representation exactly. Molecule's constructor is named
+    // `new_unchecked` because it also accepts arbitrary bytes; this wrapper's
+    // typed input makes arbitrary bytes unrepresentable at every call site.
+    T::new_unchecked(ckb_types::bytes::Bytes::copy_from_slice(value.as_slice()))
+}
+
+/// Exact cross-product term for comparing two `u64` fee/weight ratios.
+#[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "the product of two u64 values is representable in u128"
+)]
+pub(crate) fn fee_rate_cross_product(fee: u64, weight: u64) -> u128 {
+    u128::from(fee) * u128::from(weight)
+}
+
+/// Run a blocking operation off the async executor when running on a
+/// multi-threaded tokio runtime (all production paths), or inline otherwise
+/// (e.g. current-thread test runtimes, dedicated OS worker threads, plain sync
+/// tests, or nested calls already inside `block_offload`).
+///
+/// Used for operations that can hit disk, such as RocksDB access or the
+/// snapshot data loader, which must not run directly on the async executor.
+pub(crate) fn block_offload<T>(f: impl FnOnce() -> T) -> T {
+    use std::cell::Cell;
+    thread_local! {
+        static IN_OFFLOAD: Cell<bool> = const { Cell::new(false) };
     }
-    Ok(())
-}
-
-pub(crate) fn check_tx_fee(
-    tx_pool: &TxPool,
-    snapshot: &Snapshot,
-    rtx: &ResolvedTransaction,
-    tx_size: usize,
-) -> Result<Capacity, Reject> {
-    let fee = DaoCalculator::new(snapshot.consensus(), &snapshot.borrow_as_data_loader())
-        .transaction_fee(rtx)
-        .map_err(|err| {
-            Reject::Malformed(
-                format!("{err}"),
-                "expect (outputs capacity) <= (inputs capacity)".to_owned(),
-            )
-        })?;
-    // Theoretically we cannot use size as weight directly to calculate fee_rate,
-    // here min fee rate is used as a cheap check,
-    // so we will use size to calculate fee_rate directly
-    let min_fee = tx_pool.config.min_fee_rate.fee(tx_size as u64);
-    // reject txs which fee lower than min fee rate
-    if fee < min_fee {
-        let reject =
-            Reject::LowFeeRate(tx_pool.config.min_fee_rate, min_fee.as_u64(), fee.as_u64());
-        ckb_logger::debug!("Reject tx {}", reject);
-        return Err(reject);
+    if IN_OFFLOAD.with(Cell::get) {
+        return f();
     }
-    Ok(fee)
-}
-
-pub(crate) fn non_contextual_verify(
-    consensus: &Consensus,
-    tx: &TransactionView,
-) -> Result<(), Reject> {
-    NonContextualTransactionVerifier::new(tx, consensus)
-        .verify()
-        .map_err(Reject::Verification)?;
-
-    // The ckb consensus does not limit the size of a single transaction,
-    // but if the size of the transaction is close to the limit of the block,
-    // it may cause the transaction to fail to be packed
-    let tx_size = tx.data().serialized_size_in_block() as u64;
-    if tx_size > TRANSACTION_SIZE_LIMIT {
-        return Err(Reject::ExceededTransactionSizeLimit(
-            tx_size,
-            TRANSACTION_SIZE_LIMIT,
-        ));
-    }
-    // cellbase is only valid in a block, not as a loose transaction
-    if tx.is_cellbase() {
-        return Err(Reject::Malformed(
-            "cellbase like".to_owned(),
-            Default::default(),
-        ));
-    }
-
-    Ok(())
-}
-
-fn verify_dao_script_size(
-    snapshot: &Snapshot,
-    rtx: Arc<ResolvedTransaction>,
-) -> Result<(), ckb_error::Error> {
-    DaoScriptSizeVerifier::new(
-        Arc::clone(&rtx),
-        snapshot.cloned_consensus(),
-        snapshot.borrow_as_data_loader(),
-    )
-    .verify()
-}
-
-pub(crate) async fn verify_rtx(
-    snapshot: Arc<Snapshot>,
-    rtx: Arc<ResolvedTransaction>,
-    tx_env: Arc<TxVerifyEnv>,
-    cache_entry: &Option<CachedScriptCycles>,
-    max_tx_verify_cycles: Cycle,
-    command_rx: Option<&mut watch::Receiver<ChunkCommand>>,
-) -> Result<Completed, Reject> {
-    let consensus = snapshot.cloned_consensus();
-    let data_loader = snapshot.as_data_loader();
-
-    let cached_script_cycles = cache_entry.map(|entry| entry.cycles);
-
-    if let Some(command_rx) = command_rx {
-        verify_dao_script_size(&snapshot, Arc::clone(&rtx)).map_err(Reject::Verification)?;
-        ContextualTransactionVerifier::new_with_cached_script_cycles(
-            Arc::clone(&rtx),
-            consensus,
-            data_loader,
-            Arc::clone(&tx_env),
-            cached_script_cycles,
-        )
-        .verify_with_pause(max_tx_verify_cycles, command_rx)
-        .await
-        .map_err(Reject::Verification)
-    } else {
-        block_in_place(|| {
-            verify_dao_script_size(&snapshot, Arc::clone(&rtx)).map_err(Reject::Verification)?;
-            ContextualTransactionVerifier::new_with_cached_script_cycles(
-                Arc::clone(&rtx),
-                consensus,
-                data_loader,
-                tx_env,
-                cached_script_cycles,
-            )
-            .verify(max_tx_verify_cycles, false)
-            .map_err(Reject::Verification)
-        })
-    }
-}
-
-pub(crate) fn time_relative_verify(
-    snapshot: Arc<Snapshot>,
-    rtx: Arc<ResolvedTransaction>,
-    tx_env: TxVerifyEnv,
-) -> Result<(), Reject> {
-    let consensus = snapshot.cloned_consensus();
-    TimeRelativeTransactionVerifier::new(
-        rtx,
-        consensus,
-        snapshot.as_data_loader(),
-        Arc::new(tx_env),
-    )
-    .verify()
-    .map_err(Reject::Verification)
-}
-
-pub(crate) fn is_missing_input(reject: &Reject) -> bool {
-    matches!(reject, Reject::Resolve(out_point_err) if out_point_err.is_unknown())
-}
-
-/// Unwraps a result or propagates its error with snapshot.
-#[macro_export]
-macro_rules! try_or_return_with_snapshot {
-    ($expr:expr, $snapshot:expr) => {
-        match $expr {
-            core::result::Result::Ok(val) => val,
-            core::result::Result::Err(err) => {
-                return Some((
-                    core::result::Result::Err(core::convert::From::from(err)),
-                    $snapshot,
-                ));
-            }
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            block_in_place(|| {
+                IN_OFFLOAD.with(|flag| flag.set(true));
+                let _guard = OnDrop::new(|| IN_OFFLOAD.with(|flag| flag.set(false)));
+                f()
+            })
         }
-    };
+        _ => f(),
+    }
 }
+
+/// Run an async future to completion on `handle` from a synchronous caller,
+/// offloading off Tokio's multi-threaded async worker pool when needed.
+pub(crate) fn block_on_offload<F: std::future::Future>(
+    handle: &ckb_async_runtime::Handle,
+    future: F,
+) -> F::Output {
+    block_offload(|| handle.block_on(future))
+}
+
+/// Lightweight RAII drop guard that runs a cleanup closure unless disarmed.
+pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnDrop<F> {
+    pub(crate) fn new(cleanup: F) -> Self {
+        Self(Some(cleanup))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Lock-free wake hook attached by runtime compute pools to active-job budgets
+/// so capacity release resumes waiting workers without coupling `core` to
+/// `runtime::compute`.
+pub(crate) type CapacityWake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+mod test_lock_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static IN_STATE_WRITE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) struct StateWriteTestGuard;
+
+    impl Drop for StateWriteTestGuard {
+        fn drop(&mut self) {
+            IN_STATE_WRITE.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    pub(crate) fn enter_state_write_for_test() -> StateWriteTestGuard {
+        IN_STATE_WRITE.with(|depth| depth.set(depth.get().saturating_add(1)));
+        StateWriteTestGuard
+    }
+
+    pub(crate) fn in_state_write_for_test() -> bool {
+        IN_STATE_WRITE.with(|depth| depth.get() > 0)
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_lock_probe::{enter_state_write_for_test, in_state_write_for_test};
+
+#[cfg(test)]
+#[path = "tests/util.rs"]
+mod util_tests;

@@ -1,0 +1,398 @@
+//! One template driver builds outside Store guards and publishes only while
+//! its lifecycle, selected owners and uncle source remain current.
+
+use crate::{
+    core::{
+        capture::TemplateSource,
+        entry::Error,
+        store::{Store, read_rwlock_until_sync},
+    },
+    error::BlockAssemblerError,
+    policy::packing::{Cache, TemplatePackingLimits},
+    runtime::block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate},
+    util::block_offload,
+};
+use ckb_error::{AnyError, prelude::thiserror};
+use ckb_jsonrpc_types::BlockTemplate as JsonBlockTemplate;
+use ckb_systemtime::unix_time_as_millis;
+use ckb_util::parking_lot::{RwLock as ParkingRwLock, RwLockReadGuard};
+use ckb_verification::cache::{ScriptVerificationProof, TxVerificationCache};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, RwLock},
+    task::JoinSet,
+};
+
+/// Acquire a `parking_lot::RwLock` read guard bounded by `deadline`,
+/// offloading only when contended.
+fn read_rwlock_until<'a, T>(
+    lock: &'a ParkingRwLock<T>,
+    deadline: tokio::time::Instant,
+    timeout_reason: &'static str,
+    check_open: impl Fn() -> Result<(), Error>,
+) -> Result<RwLockReadGuard<'a, T>, Error> {
+    if let Some(guard) = lock.try_read() {
+        check_open()?;
+        return Ok(guard);
+    }
+    block_offload(|| read_rwlock_until_sync(lock, deadline, timeout_reason, check_open))
+}
+
+/// Cap same-tip background template coalescing at 100 ms even when miner
+/// delivery notifications are disabled (`update_interval_millis == 0`).
+const MAX_COALESCE_INTERVAL_MILLIS: u64 = 100;
+
+fn check_deadline(deadline: tokio::time::Instant) -> Result<(), Error> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Error::Full("template refresh timeout".into()));
+    }
+    Ok(())
+}
+
+/// One build and the exact sources that authorize its publication and pruning.
+struct PreparedTemplate {
+    current: Arc<CurrentTemplate>,
+    prune: CandidateUnclePrune,
+    proofs: Vec<ScriptVerificationProof>,
+}
+
+/// Pool(Stale) yields and retries; Pool(Fault) faults the generation. Other
+/// errors mark this build failed for readers waiting on a refresh.
+/// Assembly errors retain their original diagnostic without controlling the pool.
+#[derive(Debug, thiserror::Error)]
+enum BuildError {
+    #[error(transparent)]
+    Pool(#[from] Error),
+    #[error(transparent)]
+    Assembly(#[from] AnyError),
+}
+
+impl From<BlockAssemblerError> for BuildError {
+    fn from(error: BlockAssemblerError) -> Self {
+        Self::Assembly(error.into())
+    }
+}
+
+pub(super) struct Driver {
+    store: Arc<Store>,
+    assembler: BlockAssembler,
+    cache: Arc<RwLock<TxVerificationCache>>,
+    max_ancestors: usize,
+    pub(super) requested: Notify,
+    notification: Notify,
+    failed: AtomicBool,
+    #[cfg(test)]
+    build_response_hook: ckb_util::parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+impl Driver {
+    pub(super) fn new(
+        store: Arc<Store>,
+        assembler: BlockAssembler,
+        cache: Arc<RwLock<TxVerificationCache>>,
+        max_ancestors: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            assembler,
+            cache,
+            max_ancestors,
+            requested: Notify::new(),
+            notification: Notify::new(),
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            build_response_hook: ckb_util::parking_lot::Mutex::new(None),
+        })
+    }
+
+    pub(super) fn start(self: &Arc<Self>, tasks: &mut JoinSet<Result<(), Error>>) {
+        tasks.spawn(Arc::clone(self).run());
+        if self.assembler.notifications_enabled() {
+            tasks.spawn(Arc::clone(self).notify());
+        }
+    }
+
+    pub(super) fn uncle(&self, uncle: crate::runtime::block_assembler::BoundedCandidateUncle) {
+        match self.assembler.insert_uncle(uncle) {
+            Ok(true) => self.requested.notify_one(),
+            Ok(false) => {}
+            Err(error) => ckb_logger::warn!("candidate uncle unavailable: {error:?}"),
+        }
+    }
+
+    fn check_store_live(&self, context: &'static str) -> Result<(), Error> {
+        self.store.check_open_with(false, context)
+    }
+
+    /// Validate only the currently published template handle against the store,
+    /// without cloning its JSON payload yet.
+    fn current_validated(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Arc<CurrentTemplate>>, Error> {
+        self.check_store_live("template generation")?;
+        // Queueing and previous stale attempts already used this request's
+        // time. An expired reader cannot start another refresh wait.
+        check_deadline(deadline)?;
+        let current = read_rwlock_until(
+            &self.assembler.current,
+            deadline,
+            "template refresh timeout",
+            || self.check_store_live("template generation"),
+        )?
+        .clone();
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let valid = match self.store.try_read_template_at(&current.source, || ()) {
+            Some(Ok(())) => true,
+            Some(Err(Error::Stale)) => false,
+            Some(Err(error)) => return Err(error),
+            None => match block_offload(|| {
+                self.store
+                    .read_template_at_until(&current.source, deadline, || ())
+            }) {
+                Ok(()) => true,
+                Err(Error::Stale) => false,
+                Err(error) => return Err(error),
+            },
+        };
+        check_deadline(deadline)?;
+        Ok(valid.then_some(current))
+    }
+
+    /// Deep-clone a validated template into an RPC response, enforcing the
+    /// same absolute `deadline` both before and immediately after construction.
+    fn materialize_response(
+        &self,
+        current: &CurrentTemplate,
+        deadline: tokio::time::Instant,
+    ) -> Result<JsonBlockTemplate, Error> {
+        check_deadline(deadline)?;
+        #[cfg(test)]
+        {
+            let hook = self.build_response_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            check_deadline(deadline)?;
+        }
+        let mut output = current.json.clone();
+        output.current_time = unix_time_as_millis()
+            .max(u64::from(current.json.current_time))
+            .into();
+        check_deadline(deadline)?;
+        Ok(output)
+    }
+
+    pub(super) async fn read(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<JsonBlockTemplate, Error> {
+        let mut attempted = false;
+        loop {
+            let updated = self.store.template_updated.notified();
+            if let Some(current) = self.current_validated(deadline)? {
+                return block_offload(|| self.materialize_response(&current, deadline));
+            }
+            if attempted && self.failed.load(Ordering::SeqCst) {
+                return Err(Error::Full("template build".into()));
+            }
+            self.requested.notify_one();
+            attempted = true;
+            tokio::time::timeout_at(deadline, updated)
+                .await
+                .map_err(|_| Error::Full("template refresh timeout".into()))?;
+        }
+    }
+
+    fn prepare(&self, packing: &mut Cache) -> Result<PreparedTemplate, BuildError> {
+        let captured = self.store.capture_accepted();
+        let mut session = packing.begin(&captured, self.max_ancestors)?;
+        let draft = self
+            .assembler
+            .begin_template(&captured.snapshot, captured.view)?;
+        let selected_proposals = session.proposals(draft.proposal_slots());
+        let proposals = selected_proposals
+            .iter()
+            .map(|owner| {
+                ckb_types::prelude::Reader::to_entity(&owner.transaction.proposal_short_id_reader())
+            })
+            .collect();
+        let fitted = draft.fit_proposals(proposals)?;
+        let (tx_bytes, tx_cycles) = fitted.tx_limits();
+        let limits = TemplatePackingLimits::new(tx_bytes, tx_cycles);
+        let (packed_owners, dao) =
+            session.pack_with_dao(limits, fitted.cellbase_hash(), |owners| {
+                fitted.calc_dao(owners).map_err(BuildError::Assembly)
+            })?;
+        let (source, proofs) = TemplateSource::from_selected(
+            captured.view,
+            captured.accepted_detach_revision,
+            selected_proposals.iter().copied(),
+            &packed_owners,
+        );
+        let (current, prune) = fitted.finish(&packed_owners, dao, source)?;
+        Ok(PreparedTemplate {
+            current,
+            prune,
+            proofs,
+        })
+    }
+
+    fn rebuild(&self, packing: &mut Cache) -> Result<(), BuildError> {
+        block_offload(|| {
+            self.publish(self.prepare(packing)?)?;
+            Ok(())
+        })
+    }
+
+    fn publish(&self, prepared: PreparedTemplate) -> Result<(), Error> {
+        let PreparedTemplate {
+            current,
+            prune,
+            proofs,
+        } = prepared;
+        // An accepted owner keeps its sealed proof even after shared-cache
+        // eviction. Refresh only the final selected transactions before miners
+        // can submit this template. Cache contention must not delay publication;
+        // a miss still takes the canonical VM path. No Store guard is held here.
+        if !proofs.is_empty()
+            && let Ok(cache) = self.cache.try_read()
+        {
+            for proof in proofs {
+                cache.insert_concurrent(proof);
+            }
+        }
+        let retired: Result<_, CandidateUnclePrune> =
+            self.store.read_template_at(&current.source, || {
+                self.assembler.publish_template(prune, &current)
+            })?;
+        // A stale plan also owns uncle payloads; discard it only after the
+        // selected-source guards have opened.
+        let retired = retired.map_err(|_stale| Error::Stale)?;
+        drop(retired);
+        if self.assembler.notifications_enabled() {
+            self.notification.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn coalesce(&self, view: u64) {
+        // Disabling miner delivery must leave the background batching bound
+        // intact. Explicit requests and tip changes still bypass this wait.
+        let millis = match self.assembler.update_interval_millis() {
+            0 => MAX_COALESCE_INTERVAL_MILLIS,
+            interval => interval.min(MAX_COALESCE_INTERVAL_MILLIS),
+        };
+        let delay = tokio::time::sleep(Duration::from_millis(millis));
+        let requested = self.requested.notified();
+        tokio::pin!(delay, requested);
+        requested.as_mut().enable();
+        loop {
+            // Lifecycle and terminal changes share this state wake with
+            // maintenance. Recheck after subscribing; an unrelated state wake
+            // must neither end the wait nor renew its deadline.
+            let changed = self.store.changed.notified();
+            if self.store.is_faulted() || self.store.is_stopped() || self.store.view() != view {
+                return;
+            }
+            tokio::select! {
+                _ = &mut requested => return,
+                _ = &mut delay => return,
+                _ = changed => {},
+            }
+        }
+    }
+
+    pub(super) async fn run(self: Arc<Self>) -> Result<(), Error> {
+        let mut coalesce = false;
+        let mut packing = Cache::default();
+        loop {
+            if coalesce {
+                let view = self.store.view();
+                if self.assembler.current_view() == Some(view) {
+                    self.coalesce(view).await;
+                }
+            }
+            // The wait's subscriptions have been dropped. Subscribe again
+            // before capture so changes during construction remain observable.
+            let changed = self.store.template_changed.notified();
+            let requested = self.requested.notified();
+            tokio::pin!(changed, requested);
+            if requested.as_mut().enable() {
+                // This pending request is covered by the imminent capture.
+                // Rearm once; later requests must not postpone that capture.
+                requested.set(self.requested.notified());
+                requested.as_mut().enable();
+            }
+            if !self.store.should_continue("template generation")? {
+                return Ok(());
+            }
+            let outcome = self.rebuild(&mut packing);
+            let stale = matches!(outcome, Err(BuildError::Pool(Error::Stale)));
+            self.failed
+                .store(outcome.is_err() && !stale, Ordering::SeqCst);
+            match outcome {
+                Ok(()) => {}
+                Err(BuildError::Pool(Error::Stale)) => {
+                    self.store.template_updated.notify_waiters();
+                    // Only publication can become stale after a coherent capture.
+                    // Let concurrent commits finish before recapturing, retaining
+                    // the same-view coalescing policy for stale attempts.
+                    coalesce = true;
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Err(error) => {
+                    if matches!(error, BuildError::Pool(Error::Fault(_))) {
+                        self.store.fault();
+                    }
+                    ckb_logger::error!("template build failed: {error}");
+                }
+            }
+            self.store.template_updated.notify_waiters();
+            coalesce = tokio::select! {
+                biased;
+                _ = &mut requested => false,
+                _ = &mut changed => true,
+            };
+        }
+    }
+
+    async fn notify(self: Arc<Self>) -> Result<(), Error> {
+        let interval = Duration::from_millis(self.assembler.update_interval_millis());
+        let cooldown = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(cooldown);
+        let mut cooling = false;
+        loop {
+            let changed = self.store.changed.notified();
+            if !self
+                .store
+                .should_continue("miner notification generation")?
+            {
+                return Ok(());
+            }
+            // Leave the publication permit pending until the next delivery
+            // slot. Notify coalesces intermediate templates into the latest.
+            tokio::select! {
+                _ = changed => {},
+                _ = &mut cooldown, if cooling => cooling = false,
+                _ = self.notification.notified(), if !cooling => {
+                    cooldown.set(tokio::time::sleep(interval));
+                    cooling = true;
+                    self.assembler.notify().await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/authority/template_driver.rs"]
+pub(super) mod tests;

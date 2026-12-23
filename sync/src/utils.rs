@@ -238,17 +238,10 @@ pub(crate) async fn send_block_proposals(
     nc: &Arc<dyn CKBProtocolContext + Sync>,
     peer_index: PeerIndex,
     txs: Vec<packed::Transaction>,
-) {
+) -> Status {
     let content = packed::BlockProposal::new_builder()
         .transactions(txs)
         .build();
     let message = packed::RelayMessage::new_builder().set(content).build();
-    let status = async_send_message_to(nc, peer_index, &message).await;
-    if !status.is_ok() {
-        ckb_logger::error!(
-            "send RelayBlockProposal to {}, status: {:?}",
-            peer_index,
-            status
-        );
-    }
+    async_send_message_to(nc, peer_index, &message).await
 }

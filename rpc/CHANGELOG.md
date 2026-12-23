@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (SemVer-major):** Change `PoolRpc::send_transaction` from sync `fn`
+  to `async fn` so local admission waits asynchronously without blocking the
+  Tokio runtime, and return dedicated per-indexer `PoolService` views for
+  `IndexerService` and `RichIndexerService`.
+- Update RPC documentation for cycle-aware `min_fee_rate`, `max_ancestors_count`
+  versus the 100-tx per-transition causal family limit, and `min_replace_fee`.
+
 ## [1.3.1](https://github.com/nervosnetwork/ckb/compare/ckb-rpc-v1.3.0...ckb-rpc-v1.3.1) - 2026-09-28
 
 ### Fixed

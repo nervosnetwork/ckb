@@ -23,12 +23,12 @@ use self::transactions_process::TransactionsProcess;
 use crate::types::{ActiveChain, SyncShared, post_sync_process};
 use crate::utils::{
     MetricDirection, async_quick_send_message_to, async_send_message_to, metric_ckb_message_bytes,
-    send_block_proposals,
 };
 use crate::{Status, StatusCode};
 use ckb_chain::VerifyResult;
 use ckb_chain::{ChainController, RemoteBlock};
 use ckb_constant::sync::BAD_MESSAGE_BAN_TIME;
+pub use ckb_constant::sync::{MAX_RELAY_TXS_BYTES_PER_BATCH, MAX_RELAY_TXS_NUM_PER_BATCH};
 use ckb_error::is_internal_db_error;
 use ckb_logger::{
     debug, debug_target, error, error_target, info_target, trace_target, warn_target,
@@ -51,16 +51,13 @@ use itertools::Itertools;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 pub const TX_PROPOSAL_TOKEN: u64 = 0;
 pub const ASK_FOR_TXS_TOKEN: u64 = 1;
 pub const TX_HASHES_TOKEN: u64 = 2;
 
 pub const MAX_RELAY_PEERS: usize = 128;
-pub const MAX_RELAY_TXS_NUM_PER_BATCH: usize = 32767;
-pub const MAX_RELAY_TXS_BYTES_PER_BATCH: usize = 1024 * 1024;
-const MAX_PENDING_RELAY_TX_VERIFY_RESULTS: usize = MAX_RELAY_TXS_NUM_PER_BATCH * 2;
-
 type RateLimiter<T> = governor::RateLimiter<
     T,
     governor::state::keyed::HashMapStateStore<T>,
@@ -80,6 +77,10 @@ pub struct Relayer {
     chain: ChainController,
     pub(crate) shared: Arc<SyncShared>,
     rate_limiter: RateLimiter<(PeerIndex, u32)>,
+    // Each permit is moved into exactly one spawned remote-batch settlement
+    // task. Exhaustion fails before spawn, so task and known-hash residency are
+    // bounded independently of arrival rate and authority response time.
+    remote_batch_admission: Arc<Semaphore>,
 }
 
 impl Relayer {
@@ -96,6 +97,7 @@ impl Relayer {
             chain,
             shared,
             rate_limiter,
+            remote_batch_admission: Arc::new(Semaphore::new(MAX_RELAY_PEERS)),
         }
     }
 
@@ -170,7 +172,9 @@ impl Relayer {
                     .await
             }
             packed::RelayMessageUnionReader::BlockProposal(reader) => {
-                BlockProposalProcess::new(reader, self).execute().await
+                BlockProposalProcess::new(reader, self, peer)
+                    .execute()
+                    .await
             }
         }
     }
@@ -249,7 +253,11 @@ impl Relayer {
 
             let to_ask_proposals: Vec<ProposalShortId> = shared
                 .state()
-                .insert_inflight_proposals(fresh_proposals.clone(), block_hash_and_number.number)
+                .request_proposals(
+                    fresh_proposals.clone(),
+                    block_hash_and_number.number,
+                    Some(peer),
+                )
                 .into_iter()
                 .zip(fresh_proposals)
                 .filter_map(|(firstly_in, id)| if firstly_in { Some(id) } else { None })
@@ -264,7 +272,11 @@ impl Relayer {
                     .await
                     .is_ok()
                 {
-                    shared.state().remove_inflight_proposals(&to_ask_proposals);
+                    shared.state().cancel_proposal_request(
+                        &to_ask_proposals,
+                        block_hash_and_number.number,
+                        peer,
+                    );
                 }
             }
         });
@@ -558,59 +570,96 @@ impl Relayer {
         }
     }
 
+    // Requests and replies share the consensus limit for uncle proposals.
+    fn proposal_limit(&self) -> Result<u64, Status> {
+        let consensus = self.shared().consensus();
+        consensus
+            .max_block_proposals_limit()
+            .checked_mul(consensus.max_uncles_num() as u64)
+            .ok_or_else(|| {
+                StatusCode::ProtocolMessageIsMalformed
+                    .with_context("consensus proposal count limit overflows")
+            })
+    }
+
     async fn prune_tx_proposal_request(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        let get_block_proposals = self.shared().state().drain_get_block_proposals();
+        let pending = self.shared().state().drain_get_block_proposals();
         let tx_pool = self.shared.shared().tx_pool_controller();
-
-        let fetch_txs = tx_pool
-            .fetch_txs(
-                get_block_proposals
-                    .iter()
-                    .map(|kv_pair| kv_pair.key().clone())
-                    .collect(),
-            )
-            .await;
-        if let Err(err) = fetch_txs {
-            debug_target!(
-                crate::LOG_TARGET_RELAY,
-                "relayer prune_tx_proposal_request internal error: {:?}",
-                err,
-            );
+        let Ok(limit) = self.proposal_limit() else {
             return;
-        }
-
-        let txs = fetch_txs.unwrap();
-
-        let mut peer_txs = HashMap::new();
-        for (id, peer_indices) in get_block_proposals.into_iter() {
-            if let Some(tx) = txs.get(&id) {
-                for peer_index in peer_indices {
-                    let tx_set = peer_txs.entry(peer_index).or_insert_with(Vec::new);
-                    tx_set.push(tx.clone());
+        };
+        let mut requests = pending.into_iter();
+        loop {
+            let batch: HashMap<_, _> = requests
+                .by_ref()
+                .take(MAX_RELAY_TXS_NUM_PER_BATCH)
+                .collect();
+            if batch.is_empty() {
+                return;
+            }
+            let txs = match tx_pool.fetch_txs(batch.keys().cloned().collect()).await {
+                Ok(txs) => txs,
+                Err(err) => {
+                    debug_target!(
+                        crate::LOG_TARGET_RELAY,
+                        "delayed proposal lookup failed: {:?}",
+                        err
+                    );
+                    continue;
+                }
+            };
+            let mut by_peer = HashMap::new();
+            for (id, peers) in batch {
+                if let Some(tx) = txs.get(&id) {
+                    for peer in peers {
+                        by_peer
+                            .entry(peer)
+                            .or_insert_with(Vec::new)
+                            .push(tx.clone());
+                    }
+                }
+            }
+            for (peer, txs) in by_peer {
+                let status = Self::send_proposals(nc, peer, txs, limit).await;
+                if !status.is_ok() {
+                    error!("send delayed proposals to {peer}: {status:?}");
                 }
             }
         }
+    }
 
-        let mut relay_bytes = 0;
-        let mut relay_proposals = Vec::new();
-        for (peer_index, txs) in peer_txs {
-            for tx in txs {
-                let data = tx.data();
-                let tx_size = data.total_size();
-                if relay_bytes + tx_size > MAX_RELAY_TXS_BYTES_PER_BATCH {
-                    send_block_proposals(nc, peer_index, std::mem::take(&mut relay_proposals))
-                        .await;
-                    relay_bytes = tx_size;
-                } else {
-                    relay_bytes += tx_size;
-                }
-                relay_proposals.push(data);
-            }
-            if !relay_proposals.is_empty() {
-                send_block_proposals(nc, peer_index, std::mem::take(&mut relay_proposals)).await;
-                relay_bytes = 0;
-            }
+    /// Both immediate and deferred replies must fit the receiver's count
+    /// and byte limits. A transaction cannot be split across messages.
+    async fn send_proposals(
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        txs: impl IntoIterator<Item = core::TransactionView>,
+        limit: u64,
+    ) -> Status {
+        if limit == 0 {
+            return Status::ok();
         }
+        let mut bytes = 0;
+        let mut batch = Vec::new();
+        for tx in txs {
+            let data = tx.data();
+            let size = data.total_size();
+            if size > MAX_RELAY_TXS_BYTES_PER_BATCH {
+                continue;
+            }
+            if batch.len() as u64 == limit || bytes + size > MAX_RELAY_TXS_BYTES_PER_BATCH {
+                crate::attempt!(
+                    crate::utils::send_block_proposals(nc, peer, std::mem::take(&mut batch)).await
+                );
+                bytes = 0;
+            }
+            bytes += size;
+            batch.push(data);
+        }
+        if batch.is_empty() {
+            return Status::ok();
+        }
+        crate::utils::send_block_proposals(nc, peer, batch).await
     }
 
     /// Ask for relay transaction by hash from all peers
@@ -639,75 +688,93 @@ impl Relayer {
         }
     }
 
-    /// Send bulk of tx hashes to selected peers
-    pub async fn send_bulk_of_tx_hashes(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        const BUFFER_SIZE: usize = 42;
-
-        self.trim_relay_tx_verify_results();
-        let connected_peers = nc.full_relay_connected_peers();
-        if connected_peers.is_empty() {
-            return;
-        }
-
+    /// Consume committed tx-pool effects into the relayer projections.
+    ///
+    /// This prefix is deliberately synchronous. `CKBProtocolHandler::poll`
+    /// is driven as a cancelable `select!` arm, so it must not remove pending
+    /// announcements and then suspend in an async network send.
+    fn drain_tx_verification_results(&self) {
         let tx_verify_results = self
             .shared
             .state()
             .take_relay_tx_verify_results(MAX_RELAY_TXS_NUM_PER_BATCH);
-        let mut selected: HashMap<PeerIndex, Vec<Byte32>> = HashMap::default();
-        {
-            for tx_verify_result in tx_verify_results {
-                match tx_verify_result {
-                    TxVerificationResult::Ok {
-                        original_peer,
-                        tx_hash,
-                    } => {
-                        for target in &connected_peers {
-                            match original_peer {
-                                Some(peer) => {
-                                    // broadcast tx hash to all connected peers except original peer
-                                    if peer != *target {
-                                        let hashes = selected
-                                            .entry(*target)
-                                            .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
-                                        hashes.push(tx_hash.clone());
-                                    }
-                                }
-                                None => {
-                                    // since this tx is submitted through local rpc, it is assumed to be a new tx for all connected peers
-                                    let hashes = selected
-                                        .entry(*target)
-                                        .or_insert_with(|| Vec::with_capacity(BUFFER_SIZE));
-                                    hashes.push(tx_hash.clone());
-                                    self.shared.state().mark_as_known_tx(tx_hash.clone());
-                                }
-                            }
-                        }
-                    }
-                    TxVerificationResult::Reject { tx_hash } => {
-                        self.shared.state().remove_from_known_txs(&tx_hash);
-                    }
-                    TxVerificationResult::UnknownParents { peer, parents } => {
-                        let tx_hashes: Vec<_> = {
-                            let mut tx_filter = self.shared.state().tx_filter();
-                            tx_filter.remove_expired();
-                            parents
-                                .into_iter()
-                                .filter(|tx_hash| !tx_filter.contains(tx_hash))
-                                .collect()
-                        };
-                        self.shared.state().add_ask_for_txs(peer, tx_hashes);
-                    }
+        for tx_verify_result in tx_verify_results {
+            match tx_verify_result {
+                TxVerificationResult::Ok {
+                    original_peer,
+                    tx_hash,
+                } => {
+                    self.shared
+                        .state()
+                        .record_accepted_tx(tx_hash, original_peer);
+                }
+                TxVerificationResult::Reject { tx_hash } => {
+                    self.shared.state().reject_pending_relay_tx(&tx_hash);
+                }
+                TxVerificationResult::Withdraw { tx_hash } => {
+                    self.shared.state().withdraw_pending_relay_tx(&tx_hash);
+                }
+                TxVerificationResult::GenerationReset => {
+                    self.shared.state().reset_tx_pool_relay_projection();
+                }
+                TxVerificationResult::UnknownParents { peer, parents } => {
+                    let tx_hashes: Vec<_> = {
+                        let mut tx_filter = self.shared.state().tx_filter();
+                        tx_filter.remove_expired();
+                        parents
+                            .into_iter()
+                            .filter(|tx_hash| !tx_filter.contains(tx_hash))
+                            .collect()
+                    };
+                    self.shared.state().add_ask_for_txs(peer, tx_hashes);
                 }
             }
         }
-        for (peer, hashes) in selected {
+    }
+
+    /// Send bulk of tx hashes to selected peers.
+    pub async fn send_bulk_of_tx_hashes(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
+        // Verification results are committed tx-pool effects, not merely a
+        // network-broadcast queue. Their Reject/GenerationReset/parent-wait
+        // projections must be consumed even while IBD or with no relay peer;
+        // only the optional hash broadcast is gated by network readiness.
+        let connected_peers = if self.shared.active_chain().is_initial_block_download() {
+            Vec::new()
+        } else {
+            nc.full_relay_connected_peers()
+        };
+
+        self.drain_tx_verification_results();
+        if connected_peers.is_empty() {
+            return;
+        }
+        let pending = self
+            .shared
+            .state()
+            .take_pending_relay_txs(MAX_RELAY_TXS_NUM_PER_BATCH);
+        if pending.is_empty() {
+            return;
+        }
+        let origins: HashSet<PeerIndex> = pending
+            .iter()
+            .filter_map(|(_, original_peer)| *original_peer)
+            .collect();
+        let (excluded_peers, full_peers): (Vec<PeerIndex>, Vec<PeerIndex>) = connected_peers
+            .into_iter()
+            .partition(|peer| origins.contains(peer));
+
+        let encode_hashes = |hashes: Vec<Byte32>| {
             let content = packed::RelayTransactionHashes::new_builder()
                 .tx_hashes(hashes)
                 .build();
-            let message = packed::RelayMessage::new_builder().set(content).build();
-
+            packed::RelayMessage::new_builder()
+                .set(content)
+                .build()
+                .as_bytes()
+        };
+        let send_to = |peer: PeerIndex, data| async move {
             if let Err(err) = nc
-                .async_filter_broadcast(TargetSession::Single(peer), message.as_bytes())
+                .async_filter_broadcast(TargetSession::Single(peer), data)
                 .await
             {
                 debug_target!(
@@ -716,20 +783,33 @@ impl Relayer {
                     err,
                 );
             }
-        }
-    }
+        };
 
-    fn trim_relay_tx_verify_results(&self) {
-        let dropped = self
-            .shared
-            .state()
-            .trim_relay_tx_verify_results(MAX_PENDING_RELAY_TX_VERIFY_RESULTS);
-        if dropped > 0 {
-            warn_target!(
-                crate::LOG_TARGET_RELAY,
-                "Dropped {} oldest transaction verification results from the relay queue",
-                dropped
-            );
+        // Serialize the full batch once and share its immutable `Bytes` across
+        // all non-origin peers, keeping per-peer `TargetSession::Single` delivery
+        // and failure semantics intact; serialize filtered lists only for origin peers.
+        if excluded_peers.is_empty() {
+            let data = encode_hashes(pending.into_iter().map(|(h, _)| h).collect());
+            for peer in full_peers {
+                send_to(peer, data.clone()).await;
+            }
+            return;
+        }
+        if !full_peers.is_empty() {
+            let data = encode_hashes(pending.iter().map(|(h, _)| h.clone()).collect());
+            for peer in full_peers {
+                send_to(peer, data.clone()).await;
+            }
+        }
+        for peer in excluded_peers {
+            let hashes: Vec<Byte32> = pending
+                .iter()
+                .filter(|(_, original_peer)| *original_peer != Some(peer))
+                .map(|(tx_hash, _)| tx_hash.clone())
+                .collect();
+            if !hashes.is_empty() {
+                send_to(peer, encode_hashes(hashes)).await;
+            }
         }
     }
 }
@@ -959,14 +1039,14 @@ impl CKBProtocolHandler for Relayer {
         );
         // Retains all keys in the rate limiter that were used recently enough.
         self.rate_limiter.retain_recent();
+        self.shared.state().remove_peer_tx_requests(peer_index);
     }
 
     async fn notify(&mut self, nc: Arc<dyn CKBProtocolContext + Sync>, token: u64) {
-        // If self is in the IBD state, don't trigger any relayer notify.
-        if self.shared.active_chain().is_initial_block_download() {
-            if token == TX_HASHES_TOKEN {
-                self.trim_relay_tx_verify_results();
-            }
+        // During IBD network relay stays disabled, but the committed tx-pool
+        // result stream must still update its local projections and drain its
+        // bounded sink.
+        if self.shared.active_chain().is_initial_block_download() && token != TX_HASHES_TOKEN {
             return;
         }
 
@@ -988,5 +1068,11 @@ impl CKBProtocolHandler for Relayer {
             token,
             Instant::now().saturating_duration_since(start_time)
         );
+    }
+
+    async fn poll(&mut self, _nc: Arc<dyn CKBProtocolContext + Sync>) -> Option<()> {
+        self.shared.state().wait_relay_tx_verify_results().await;
+        self.drain_tx_verification_results();
+        Some(())
     }
 }

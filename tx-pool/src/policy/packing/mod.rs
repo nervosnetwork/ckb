@@ -1,0 +1,384 @@
+//! Causal parents determine proposal and package membership. Only the
+//! selected transactions constrain one another's execution order.
+
+mod cache;
+mod graph;
+mod ordering;
+mod run;
+
+#[cfg(test)]
+pub(in crate::policy) use crate::core::graph::replay_transactions;
+pub(crate) use cache::Cache;
+
+use crate::{
+    component::sort_key::{AncestorRank, TransactionPriority},
+    core::{
+        capture::DependencyFacts,
+        entry::{self as model, Accepted, Error, Status},
+        graph::{GraphError as PackingError, Links, SplitLinks},
+        ranks,
+    },
+};
+use ckb_snapshot::Snapshot;
+use ckb_types::{
+    core::{Capacity, Cycle},
+    packed::{Byte32, ProposalShortIdReader},
+};
+use graph::Graph;
+use run::{PackOutcome, PackingCompleteness, PackingRun};
+use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
+
+pub(crate) struct Candidate<'a> {
+    hash: &'a Byte32,
+    status: Status,
+    arrival: u64,
+    owner: &'a Arc<model::Entry>,
+    pub(crate) accepted: &'a Accepted,
+}
+impl<'a> Candidate<'a> {
+    fn capture(owners: &'a [Arc<model::Entry>], snapshot: &Snapshot) -> Vec<Self> {
+        let status = snapshot.proposals().status_lookup(owners.len());
+        Self::capture_with(owners, status)
+    }
+
+    fn capture_with(
+        owners: &'a [Arc<model::Entry>],
+        status: impl Fn(ProposalShortIdReader<'_>) -> Status,
+    ) -> Vec<Self> {
+        owners
+            .iter()
+            .filter_map(|owner| {
+                owner.accepted().map(|accepted| {
+                    let phase = accepted
+                        .status_with(|| status(owner.transaction.proposal_short_id_reader()));
+                    Candidate {
+                        hash: owner.transaction.hash_ref(),
+                        status: phase,
+                        arrival: owner.arrival,
+                        owner,
+                        accepted,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    pub(in crate::policy) fn hash(&self) -> &Byte32 {
+        self.hash
+    }
+
+    pub(crate) fn owner(&self) -> &Arc<model::Entry> {
+        self.owner
+    }
+}
+
+enum SelectionGraph {
+    /// Certified parent-free population (`state.children.is_empty()`): zero CSR
+    /// edge/topological/ancestor arrays allocated.
+    Independent,
+    Dag(Arc<Graph>),
+}
+
+/// Candidate order is the graph's node order. Construction either compiles that
+/// exact population or reuses a cache whose source identities match in order.
+pub(crate) struct Selection<'a> {
+    candidates: Vec<Candidate<'a>>,
+    graph: SelectionGraph,
+    no_spent_deps: bool,
+}
+impl<'a> Selection<'a> {
+    pub(crate) fn new_with_facts(
+        owners: &'a [Arc<model::Entry>],
+        snapshot: Option<&Snapshot>,
+        max_ancestors: usize,
+        dependencies: DependencyFacts,
+    ) -> Result<Self, Error> {
+        let candidates = match snapshot {
+            Some(snapshot) => Candidate::capture(owners, snapshot),
+            None => Candidate::capture_with(owners, |_| Status::Pending),
+        };
+        let graph = if dependencies.no_pool_parents {
+            Graph::check_independent(&candidates, max_ancestors)?;
+            SelectionGraph::Independent
+        } else {
+            SelectionGraph::Dag(Arc::new(Graph::new(&candidates, max_ancestors)?))
+        };
+        Ok(Self {
+            candidates,
+            graph,
+            no_spent_deps: dependencies.no_spent_deps,
+        })
+    }
+
+    pub(crate) fn candidates(&self) -> &[Candidate<'a>] {
+        &self.candidates
+    }
+
+    pub(in crate::policy) fn is_independent(&self) -> bool {
+        match &self.graph {
+            SelectionGraph::Independent => true,
+            SelectionGraph::Dag(graph) => graph.parents.is_empty(),
+        }
+    }
+
+    fn dag(&self) -> Option<&Graph> {
+        match &self.graph {
+            SelectionGraph::Independent => None,
+            SelectionGraph::Dag(graph) => Some(graph),
+        }
+    }
+
+    fn priority(&self, status: Option<Status>) -> BinaryHeap<PackageOrderKey<'_>> {
+        match &self.graph {
+            SelectionGraph::Independent => BinaryHeap::from(
+                self.candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| status.is_none_or(|status| candidate.status == status))
+                    .map(|(index, candidate)| leaf_order_key(index, candidate))
+                    .collect::<Vec<_>>(),
+            ),
+            SelectionGraph::Dag(graph) => BinaryHeap::from(
+                self.candidates
+                    .iter()
+                    .zip(&graph.ancestors)
+                    .enumerate()
+                    .filter(|(_, (candidate, _))| {
+                        status.is_none_or(|status| candidate.status == status)
+                    })
+                    .map(|(index, (candidate, &ancestors))| {
+                        package_order_key(index, candidate, ancestors)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+
+    pub(in crate::policy) fn candidates_by_score(&self) -> impl Iterator<Item = &Candidate<'a>> {
+        let mut priority = self.priority(None);
+        std::iter::from_fn(move || {
+            priority
+                .pop()
+                .and_then(|(_, Reverse(index))| self.candidates.get(index))
+        })
+    }
+
+    /// Select up to `limit` Pending owners in dependency-first order, emitting
+    /// each Pending prerequisite before its consumer so every prefix stays
+    /// causally closed over Pending prerequisites.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Selection construction guarantees graph.parents.len() == candidates.len() and all priority/parent indices lie in 0..candidates.len()."
+    )]
+    pub(in crate::policy) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if self.is_independent() {
+            let mut pending: Vec<_> = self
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| candidate.status == Status::Pending)
+                .map(|(index, candidate)| leaf_order_key(index, candidate))
+                .collect();
+            if pending.is_empty() {
+                return Vec::new();
+            }
+            if pending.len() > limit {
+                pending.select_nth_unstable_by(limit, |a, b| b.cmp(a));
+                pending.truncate(limit);
+            }
+            pending.sort_unstable_by(|a, b| b.cmp(a));
+            return pending
+                .into_iter()
+                .map(|(_, Reverse(index))| self.candidates[index].owner)
+                .collect();
+        }
+        let Some(graph) = self.dag() else {
+            return Vec::new();
+        };
+        let mut priority = self.priority(Some(Status::Pending));
+        let mut selected = Vec::with_capacity(limit.min(priority.len()));
+        if priority.is_empty() {
+            return selected;
+        }
+        let mut visited = vec![false; self.candidates.len()];
+        let mut stack = Vec::new();
+        while let Some((_, Reverse(index))) = priority.pop() {
+            if visited[index] {
+                continue;
+            }
+            visited[index] = true;
+            stack.push((index, graph.parents[index].iter()));
+            while let Some((index, parents)) = stack.last_mut() {
+                if let Some(&parent) = parents.next() {
+                    if !visited[parent] {
+                        visited[parent] = true;
+                        stack.push((parent, graph.parents[parent].iter()));
+                    }
+                } else {
+                    let node = *index;
+                    stack.pop();
+                    // Gap and Proposed need no slot, but their Pending
+                    // prerequisites must still be visited. Marks are shared
+                    // across roots; each node and edge is traversed at most once.
+                    if self.candidates[node].status == Status::Pending {
+                        selected.push(self.candidates[node].owner);
+                        if selected.len() == limit {
+                            return selected;
+                        }
+                    }
+                }
+            }
+        }
+        selected
+    }
+
+    /// Pack eligible `Proposed` candidates within `limits` and apply
+    /// conditional read-before-spend ordering over the selected subset.
+    pub(crate) fn pack_indices(
+        &self,
+        limits: TemplatePackingLimits,
+    ) -> Result<PackOutcome, PackingError> {
+        self.pack_indices_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
+    }
+
+    pub(in crate::policy) fn pack_indices_bounded(
+        &self,
+        limits: TemplatePackingLimits,
+        max_consecutive_failures: usize,
+    ) -> Result<PackOutcome, PackingError> {
+        let outcome = match self.dag() {
+            Some(graph) if !graph.parents.is_empty() => {
+                let order = self.causal_order(graph)?;
+                let Some(run) = PackingRun::new(self, &order, limits)? else {
+                    return Ok(PackOutcome {
+                        selected: Vec::new(),
+                        completeness: PackingCompleteness::from_counts(
+                            0,
+                            order.eligible.len(),
+                            0,
+                            0,
+                        ),
+                    });
+                };
+                run.pack(max_consecutive_failures)?
+            }
+            _ => run::pack_independent(self, limits, max_consecutive_failures)?,
+        };
+        let selected = self.order_selected(outcome.selected)?;
+        Ok(PackOutcome {
+            selected,
+            completeness: outcome.completeness,
+        })
+    }
+}
+
+/// Upper bound on consecutive oversized package attempts before ending greedy
+/// block packing so adversarial large-tx tails cannot stall template refreshes.
+const MAX_CONSECUTIVE_PACKING_FAILURES: usize = 4_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TemplatePackingLimits {
+    serialized_bytes: usize,
+    cycles: Cycle,
+}
+impl TemplatePackingLimits {
+    pub(crate) const fn new(serialized_bytes: usize, cycles: Cycle) -> Self {
+        Self {
+            serialized_bytes,
+            cycles,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PackageAggregate {
+    entries: usize,
+    serialized_bytes: usize,
+    cycles: Cycle,
+    fee: Capacity,
+}
+impl PackageAggregate {
+    fn one(candidate: &Candidate<'_>) -> Self {
+        Self {
+            entries: 1,
+            serialized_bytes: candidate.accepted.size,
+            cycles: candidate.accepted.scripts.cycles(),
+            fee: candidate.accepted.fee,
+        }
+    }
+
+    fn checked_add(self, incoming: Self) -> Option<Self> {
+        Some(Self {
+            entries: self.entries.checked_add(incoming.entries)?,
+            serialized_bytes: self
+                .serialized_bytes
+                .checked_add(incoming.serialized_bytes)?,
+            cycles: self.cycles.checked_add(incoming.cycles)?,
+            fee: self.fee.safe_add(incoming.fee).ok()?,
+        })
+    }
+
+    fn checked_sub(self, removed: Self) -> Option<Self> {
+        Some(Self {
+            entries: self.entries.checked_sub(removed.entries)?,
+            serialized_bytes: self
+                .serialized_bytes
+                .checked_sub(removed.serialized_bytes)?,
+            cycles: self.cycles.checked_sub(removed.cycles)?,
+            fee: self.fee.safe_sub(removed.fee).ok()?,
+        })
+    }
+
+    fn fits(self, limits: TemplatePackingLimits) -> bool {
+        self.serialized_bytes <= limits.serialized_bytes && self.cycles <= limits.cycles
+    }
+}
+
+type PackageOrderKey<'a> = (
+    TransactionPriority<&'a Byte32, AncestorRank>,
+    Reverse<usize>,
+);
+
+fn leaf_order_key<'a>(index: usize, candidate: &'a Candidate<'_>) -> PackageOrderKey<'a> {
+    package_order_key(index, candidate, PackageAggregate::one(candidate))
+}
+
+fn package_order_key<'a>(
+    index: usize,
+    candidate: &'a Candidate<'_>,
+    aggregate: PackageAggregate,
+) -> PackageOrderKey<'a> {
+    (
+        TransactionPriority {
+            score: ranks::ancestor_rank(
+                candidate.accepted,
+                aggregate.entries,
+                aggregate.fee,
+                aggregate.serialized_bytes,
+                aggregate.cycles,
+            ),
+            arrival: candidate.arrival,
+            hash: candidate.hash(),
+        },
+        Reverse(index),
+    )
+}
+
+#[cfg(any(test, feature = "internal"))]
+#[path = "../../tests/authority/packing_internal.rs"]
+mod internal;
+
+#[cfg(test)]
+#[path = "../../tests/authority/packing.rs"]
+pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/authority/packing_graph.rs"]
+pub(crate) mod graph_tests;
+
+#[cfg(test)]
+#[path = "../../tests/authority/packing_proposals.rs"]
+mod proposal_tests;

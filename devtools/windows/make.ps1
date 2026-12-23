@@ -96,14 +96,14 @@ function run-setup-ckb-test {
 
 function run-integration-release {
   run-submodule-init
-  run-prod
+  cargo build --locked --bin ckb --release --features "test,deadlock_detection"
   run-setup-ckb-test
   run-integration-directly
 }
 
 function run-integration {
   run-submodule-init
-  cargo build --locked --features deadlock_detection
+  cargo build --locked --features "test,deadlock_detection"
   run-setup-ckb-test
   run-integration-directly
 }

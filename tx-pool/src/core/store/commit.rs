@@ -1,0 +1,562 @@
+//! Single-writer commit boundary, `ReorgGate` priority preemption, and
+//! post-lock effect activation for [`Store`].
+
+use super::{BUDGET_COOLDOWN_TTL, Store};
+use crate::core::{
+    entry::{Entry, Error, OutPointKey, Source},
+    limits::Limits,
+    outbox::{Batch, Class, Effect, PreparedBatch},
+    state::{
+        AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit, RecoverySeed,
+    },
+};
+use ckb_network::PeerIndex;
+use ckb_snapshot::Snapshot;
+use ckb_types::core::{BlockView, TransactionView};
+use ckb_util::parking_lot::{Condvar, Mutex};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// Priority preemption barrier ensuring authoritative chain transitions never
+/// starve behind ordinary transaction floods or heavy full-pool scans.
+#[derive(Default)]
+pub(super) struct ReorgGate {
+    pub(super) pending: AtomicUsize,
+    #[cfg(test)]
+    pub(super) parked: AtomicUsize,
+    wait: Mutex<()>,
+    clear: Condvar,
+}
+
+impl ReorgGate {
+    pub(super) fn wait_if_pending(&self) {
+        if self.pending.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        crate::metrics::record_reorg_gate_wait();
+        let mut guard = self.wait.lock();
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            #[cfg(test)]
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            self.clear.wait(&mut guard);
+            #[cfg(test)]
+            self.parked.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn enter(&self) -> ReorgPriorityGuard<'_> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        ReorgPriorityGuard { gate: self }
+    }
+}
+
+pub(crate) struct ReorgPriorityGuard<'a> {
+    gate: &'a ReorgGate,
+}
+
+impl Drop for ReorgPriorityGuard<'_> {
+    fn drop(&mut self) {
+        if self.gate.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            // Take the gate mutex before notifying so a waiter between checking
+            // `pending > 0` and entering `clear.wait` cannot miss the wake.
+            let _guard = self.gate.wait.lock();
+            self.gate.clear.notify_all();
+        }
+    }
+}
+
+/// Notice payload attached to a single-writer commit.
+///
+/// Pre-built [`PreparedBatch`]es stay owned by the caller across `Error::Full`
+/// and `Error::Stale` retries so heavy effect payloads are neither rebuilt nor
+/// dropped while holding `AuthorityState`'s write lock.
+pub(crate) enum CommitNotice<'a> {
+    None,
+    Effects(Vec<Effect>, Class),
+    Prepared(&'a mut Option<PreparedBatch>),
+}
+
+/// Test-only drop probe asserting that heavy prepared plans are never dropped
+/// while the calling thread still holds `AuthorityState`'s write lock.
+#[cfg(test)]
+pub(crate) struct OffLockDropGuard;
+
+#[cfg(test)]
+impl OffLockDropGuard {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for OffLockDropGuard {
+    fn drop(&mut self) {
+        assert!(
+            !crate::util::in_state_write_for_test(),
+            "reorg plan must drop strictly after releasing state.write()"
+        );
+    }
+}
+
+/// Exclusive single-writer transaction context inside [`Store::commit_with`].
+///
+/// `state` stays private so every mutation passes through a verified capability
+/// method (`preflight -> reserve -> apply`), making bypassed preflight or
+/// unlogged index writes unrepresentable outside this module.
+pub(crate) struct Commit<'a> {
+    store: &'a Store,
+    state: &'a mut AuthorityState,
+    now: Instant,
+    batch: Option<Arc<Batch>>,
+    outcome: CommitOutcome,
+}
+
+enum PendingEdits<'a> {
+    Owned(EditBatch, Vec<OutPointKey>),
+    Borrowed(&'a mut Vec<OwnerEdit>, &'a mut Vec<OutPointKey>),
+}
+
+impl PendingEdits<'_> {
+    fn as_slices(&self) -> (&[OwnerEdit], &[OutPointKey]) {
+        match self {
+            Self::Owned(edits, wake_keys) => (edits.as_slice(), wake_keys.as_slice()),
+            Self::Borrowed(edits, wake_keys) => (edits.as_slice(), wake_keys.as_slice()),
+        }
+    }
+
+    fn take(self) -> (EditBatch, Vec<OutPointKey>) {
+        match self {
+            Self::Owned(edits, wake_keys) => (edits, wake_keys),
+            Self::Borrowed(edits, wake_keys) => (
+                EditBatch::many(std::mem::take(edits)),
+                std::mem::take(wake_keys),
+            ),
+        }
+    }
+}
+
+impl Commit<'_> {
+    pub(crate) fn state(&self) -> &AuthorityState {
+        self.state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_mut(&mut self) -> &mut AuthorityState {
+        self.state
+    }
+
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.store.budget.limits
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        self.now
+    }
+
+    fn reserve(&mut self, notice: CommitNotice<'_>) -> Result<(), Error> {
+        let mut transient;
+        let prepared = match notice {
+            CommitNotice::None => return Ok(()),
+            CommitNotice::Prepared(prepared) => {
+                if prepared.is_none() {
+                    return Ok(());
+                }
+                prepared
+            }
+            CommitNotice::Effects(effects, class) => {
+                transient = PreparedBatch::new(effects, class)?;
+                if transient.is_none() {
+                    return Ok(());
+                }
+                &mut transient
+            }
+        };
+        if self.batch.is_some() {
+            return Err(Error::Fault("duplicate commit notice batch"));
+        }
+        self.batch = self.store.outbox.commit_prepared(prepared)?;
+        Ok(())
+    }
+
+    /// Single authoritative edit-commit protocol shared by ordinary (`Owned`)
+    /// and lifecycle (`Borrowed`) commits:
+    /// 1. Preflight edits and wake keys without mutating live state (retryable
+    ///    `Stale`/`Full`/`Rejected` leaves `Borrowed` plan buffers intact and
+    ///    drops `Owned` local inputs on return).
+    /// 2. Reserve outbox notice capacity (retryable `Full` likewise leaves live
+    ///    state untouched and preserves `Borrowed` plan buffers + prepared notice).
+    /// 3. Consume ownership and install state/queue transitions (any internal
+    ///    failure after this point returns unrecoverable `Error::Fault` and
+    ///    faults the generation).
+    fn commit_edits_inner(
+        &mut self,
+        pending: PendingEdits<'_>,
+        notice: CommitNotice<'_>,
+    ) -> Result<(), Error> {
+        let (edits, wake_keys) = pending.as_slices();
+        let usage = if !edits.is_empty() || !wake_keys.is_empty() {
+            Some(
+                self.state
+                    .preflight_edits(edits, self.limits(), self.now, wake_keys)?,
+            )
+        } else {
+            None
+        };
+        self.reserve(notice)?;
+        if let Some(usage) = usage {
+            let (edits, wake_keys) = pending.take();
+            self.state.apply_edits(
+                edits,
+                wake_keys,
+                usage,
+                &self.store.queues,
+                &mut self.outcome,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Preflight owner edits, reserve outbox notice capacity, and apply all
+    /// state and queue transitions under this single-writer lock.
+    ///
+    /// Pre-commit errors (`Stale`, `Full`, `Rejected`) return before mutating
+    /// live state; internal errors during state installation return
+    /// unrecoverable `Error::Fault`.
+    pub(crate) fn commit(
+        &mut self,
+        edits: impl Into<EditBatch>,
+        wake_keys: Vec<OutPointKey>,
+        notice: CommitNotice<'_>,
+    ) -> Result<(), Error> {
+        self.commit_edits_inner(PendingEdits::Owned(edits.into(), wake_keys), notice)
+    }
+
+    /// Install the longest contiguous fresh, unbanned, within-budget
+    /// `Phase::Resolve` prefix directly under this write lock and one
+    /// resolve-lane mutex, leaving uncommitted tail entries for off-lock drop.
+    pub(crate) fn commit_fresh_resolve_prefix(&mut self, prepared: &[Arc<Entry>]) -> usize {
+        let store = self.store;
+        let now = self.now;
+        self.state.install_fresh_resolve_prefix(
+            prepared,
+            &store.budget.limits,
+            now,
+            |entry| {
+                !(matches!(entry.source, Source::Remote { .. })
+                    && store.is_tx_budget_cooled_down(&entry.transaction, now))
+            },
+            &store.queues,
+            &mut self.outcome,
+        )
+    }
+
+    pub(crate) fn commit_effects(
+        &mut self,
+        effects: Vec<Effect>,
+        class: Class,
+    ) -> Result<(), Error> {
+        self.reserve(CommitNotice::Effects(effects, class))
+    }
+
+    /// Validate `next_view`, run the shared preflight/reserve/apply commit
+    /// protocol on borrowed plan buffers, and install the new lifecycle
+    /// snapshot.
+    ///
+    /// Any pre-commit failure (`Stale`, `Full`, `Rejected`) leaves `edits`,
+    /// `wake_keys`, and `notice` intact for off-lock drop or retry; internal
+    /// errors once state installation begins return unrecoverable `Error::Fault`.
+    pub(crate) fn commit_lifecycle(
+        &mut self,
+        edits: &mut Vec<OwnerEdit>,
+        wake_keys: &mut Vec<OutPointKey>,
+        notice: CommitNotice<'_>,
+        next_snapshot: Arc<Snapshot>,
+        proposals: &LifecycleProposals,
+        attached_blocks: &[Arc<BlockView>],
+    ) -> Result<(), Error> {
+        let next_view = self.state.next_view()?;
+        self.commit_edits_inner(PendingEdits::Borrowed(edits, wake_keys), notice)?;
+        self.state.apply_lifecycle(
+            next_snapshot,
+            next_view,
+            proposals,
+            attached_blocks,
+            &mut self.outcome,
+        )
+    }
+
+    /// Replace the entire generation with an empty state while advancing `view`.
+    pub(crate) fn replace_generation(
+        &mut self,
+        next_snapshot: Arc<Snapshot>,
+        notice: CommitNotice<'_>,
+    ) -> Result<(), Error> {
+        let next_view = self.state.next_view()?;
+        self.reserve(notice)?;
+        self.state.replace_generation(
+            next_snapshot,
+            next_view,
+            None,
+            &self.store.queues,
+            &mut self.outcome,
+        );
+        Ok(())
+    }
+
+    /// Replace the generation for bounded fork recovery: preserve the committed
+    /// hash cache and peer pacing, record `attached_blocks`, filter `candidates`
+    /// in place via [`RecoverySeed::select`] (leaving rejected payloads in the
+    /// tail for off-lock drop), and bulk-install the surviving prefix.
+    pub(crate) fn replace_generation_for_recovery(
+        &mut self,
+        next_snapshot: Arc<Snapshot>,
+        attached_blocks: &[Arc<BlockView>],
+        candidates: &mut [Arc<Entry>],
+        notice: CommitNotice<'_>,
+    ) -> Result<(), Error> {
+        let next_view = self.state.next_view()?;
+        self.reserve(notice)?;
+        let seed = RecoverySeed::select(
+            candidates,
+            attached_blocks,
+            self.state,
+            self.limits(),
+            self.now,
+        )?;
+        self.state.replace_generation(
+            next_snapshot,
+            next_view,
+            Some(seed),
+            &self.store.queues,
+            &mut self.outcome,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn advance_wake(&mut self, key: &OutPointKey, pass: u64, after: Option<[u8; 32]>) {
+        self.state.advance_wake(key, pass, after);
+    }
+
+    pub(crate) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant) {
+        self.state.apply_ban(peer, deadline, self.now);
+    }
+
+    /// Record work-conserving soft pacing for `peer` atomically under this
+    /// commit's write lock so full generation resets linearize cleanly with
+    /// pacing updates.
+    pub(crate) fn pace_peer(&mut self, peer: PeerIndex, delay: Duration) {
+        self.store.queues.pace_peer_at(peer, delay, self.now);
+    }
+
+    pub(crate) fn record_budget_cooldown(&mut self, tx_hash: [u8; 32], witness_hash: [u8; 32]) {
+        if let Some(deadline) = self.now.checked_add(BUDGET_COOLDOWN_TTL) {
+            self.store
+                .budget_cooldown
+                .record((tx_hash, witness_hash), deadline);
+        }
+    }
+
+    pub(crate) fn is_tx_budget_cooled_down(&self, tx: &TransactionView) -> bool {
+        self.store.is_tx_budget_cooled_down(tx, self.now)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitMode {
+    Standard,
+    Reorg,
+}
+
+impl Store {
+    pub(crate) fn enter_reorg_priority(&self) -> ReorgPriorityGuard<'_> {
+        self.reorg.enter()
+    }
+
+    pub(crate) fn commit_with<T>(
+        &self,
+        operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
+    ) -> Result<(T, Option<Arc<Batch>>), Error> {
+        self.commit_with_publish(operation, || self.outbox.notify_publisher())
+    }
+
+    /// Commit an ordinary mutation and invoke `on_activate` strictly after
+    /// releasing `state.write()` and marking any reserved batch ready, while
+    /// preserving the single post-lock completion sequence (publish -> wake
+    /// waiters -> drop retired payloads -> propagate any publication fault).
+    pub(crate) fn commit_with_publish<T>(
+        &self,
+        operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
+        on_activate: impl FnOnce(),
+    ) -> Result<(T, Option<Arc<Batch>>), Error> {
+        self.reorg.wait_if_pending();
+        self.commit_inner(operation, None, CommitMode::Standard, on_activate)
+    }
+
+    /// Execute a read-only admission preview under `state.read()`, never
+    /// taking `state.write()`. Preserves reorg priority and fault propagation.
+    pub(crate) fn preview_with<T>(
+        &self,
+        operation: impl FnOnce(&AuthorityState, &Limits, Instant) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.is_faulted() {
+            return Err(Error::Fault("closed generation"));
+        }
+        self.reorg.wait_if_pending();
+        #[cfg(test)]
+        self.run_before_commit();
+        let result = {
+            let state = self.open_state_read()?;
+            operation(&state, &self.budget.limits, Instant::now())
+        };
+        if matches!(result, Err(Error::Fault(_))) {
+            self.fault();
+        }
+        result
+    }
+
+    pub(crate) fn commit_reorg<T>(
+        &self,
+        operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
+    ) -> Result<(T, Option<Arc<Batch>>), Error> {
+        self.commit_inner(operation, None, CommitMode::Reorg, || {
+            self.outbox.notify_publisher();
+        })
+    }
+
+    pub(crate) fn commit_reorg_retry<P, T>(
+        &self,
+        mut plan: impl FnMut() -> Result<P, Error>,
+        mut apply: impl FnMut(&mut Commit<'_>, &mut P) -> Result<T, Error>,
+    ) -> Result<(T, Option<Arc<Batch>>), Error> {
+        let mut priority_guard = None;
+        loop {
+            let mut planned = match plan() {
+                Ok(planned) => planned,
+                Err(error) => {
+                    if matches!(error, Error::Fault(_)) {
+                        self.fault();
+                    }
+                    return Err(error);
+                }
+            };
+            let result = self.commit_inner(
+                |tx| apply(tx, &mut planned),
+                Some(&mut priority_guard),
+                CommitMode::Reorg,
+                || self.outbox.notify_publisher(),
+            );
+            // Release any unconsumed or leftover plan payloads strictly after
+            // `state.write()` has unlocked.
+            drop(planned);
+            match result {
+                Err(Error::Stale) => {
+                    if priority_guard.is_none() {
+                        priority_guard = Some(self.enter_reorg_priority());
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn commit_inner<T>(
+        &self,
+        operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
+        priority_guard: Option<&mut Option<ReorgPriorityGuard<'_>>>,
+        mode: CommitMode,
+        on_activate: impl FnOnce(),
+    ) -> Result<(T, Option<Arc<Batch>>), Error> {
+        if self.is_faulted() {
+            return Err(Error::Fault("closed generation"));
+        }
+        #[cfg(test)]
+        self.run_before_commit();
+        let write_wait_start = ckb_metrics::handle().is_some().then(Instant::now);
+        let mut write_hold_start = None;
+        let mut descendants_len = 0usize;
+        let result = {
+            let mut state = self.state.write();
+            #[cfg(test)]
+            let _write_flag = crate::util::enter_state_write_for_test();
+            let now = Instant::now();
+            if write_wait_start.is_some() {
+                write_hold_start = Some(now);
+            }
+            if self.is_faulted() {
+                return Err(Error::Fault("closed generation"));
+            }
+            let mut tx = Commit {
+                store: self,
+                state: &mut state,
+                now,
+                batch: None,
+                outcome: CommitOutcome::default(),
+            };
+            let committed = operation(&mut tx).map(|value| (value, tx.batch, tx.outcome));
+            if matches!(committed, Err(Error::Fault(_))) {
+                // Publish `faulted` before releasing `state.write()` so no
+                // concurrent reader or writer can observe partially mutated state.
+                self.mark_faulted();
+            }
+            if mode == CommitMode::Reorg && committed.is_ok() {
+                // Clear cooldown inside `state.write()` so view transitions and
+                // same-view cooldown writes serialize atomically.
+                self.budget_cooldown.clear();
+            }
+            if write_wait_start.is_some() {
+                descendants_len = state.descendants.len();
+            }
+            committed
+        };
+        if result.is_ok()
+            && let Some(guard) = priority_guard
+        {
+            // Release ReorgGate immediately after unlocking `state.write()` so
+            // writers resume before post-lock outbox activation and retired
+            // payload deallocation.
+            drop(guard.take());
+        }
+        if let (Some(wait_start), Some(hold_start)) = (write_wait_start, write_hold_start) {
+            let hold_end = Instant::now();
+            crate::metrics::record_authority_write(
+                hold_start.saturating_duration_since(wait_start),
+                hold_end.saturating_duration_since(hold_start),
+                descendants_len,
+            );
+        }
+        let (value, batch, outcome) = match result {
+            Ok(committed) => committed,
+            Err(error) => {
+                if matches!(error, Error::Fault(_)) {
+                    self.fault();
+                }
+                return Err(error);
+            }
+        };
+        if let Some(batch) = &batch {
+            batch.mark_ready();
+            let mut wake_guard = crate::util::OnDrop::new(|| self.outbox.notify_publisher());
+            on_activate();
+            wake_guard.disarm();
+        }
+        if outcome.template_changed {
+            self.template_changed.notify_waiters();
+        }
+        if outcome.maintenance_ready {
+            self.changed.notify_waiters();
+        }
+        if outcome.work_ready {
+            self.work.notify_waiters();
+        }
+        drop(outcome.retired);
+        if self.is_faulted() {
+            return Err(Error::Fault("committed projection"));
+        }
+        Ok((value, batch))
+    }
+}

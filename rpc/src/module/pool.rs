@@ -12,18 +12,19 @@ use ckb_types::{H256, core, packed, prelude::*};
 use ckb_verification::{Since, SinceMetric};
 use jsonrpc_core::Result;
 use jsonrpc_utils::rpc;
-use std::sync::Arc;
 
 /// RPC Module Pool for transaction memory pool.
 #[rpc(openrpc)]
 #[async_trait]
 pub trait PoolRpc {
-    /// Submits a new transaction into the transaction pool. If the transaction is already in the
-    /// pool, rebroadcast it to peers.
+    /// Verifies a transaction and submits it to the transaction pool.
     ///
-    /// Please note that `send_transaction` is an asynchronous process.
-    /// The return of `send_transaction` does NOT indicate that the transaction have been fully verified.
-    /// If you want to track the status of the transaction, please use the `get_transaction`rpc.
+    /// Success means verification and pool admission have completed. An already accepted
+    /// transaction is rejected as a duplicate. Use `get_transaction` to track its status
+    /// after submission; admission does not guarantee inclusion in a block.
+    /// An HTTP timeout (408 after 30 seconds) or a disconnected caller does not
+    /// cancel a transaction already queued for processing. Query its hash to learn
+    /// the outcome before submitting it again.
     ///
     /// ## Params
     ///
@@ -33,10 +34,11 @@ pub trait PoolRpc {
     /// ## Errors
     ///
     /// * [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - The transaction is rejected by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
-    /// * [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`.
-    /// * [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The ancestors count must be greater than or equal to the config option `tx_pool.max_ancestors_count`.
-    /// * [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool is full.
+    /// * [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to `tx_pool.min_fee_rate` (pre-verification checks serialized size; post-verification admission checks cycle-aware `get_transaction_weight`).
+    /// * [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The in-pool causal ancestors count (inclusive of self) must not exceed `tx_pool.max_ancestors_count`.
+    /// * [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool capacity or a single-transition mutation limit (including the 100-transaction surviving causal family cap per ancestor root) was exceeded.
     /// * [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - The transaction is already in the pool.
+    /// * [`PoolRejectedRBF (-1111)`](../enum.RPCError.html#variant.PoolRejectedRBF) - The transaction conflicts with existing pool transactions and does not satisfy the cycle-aware RBF fee requirement (`tx_pool.min_rbf_rate`).
     /// * [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Failed to resolve the referenced cells and headers used in the transaction, as inputs or dependencies.
     /// * [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Failed to verify the transaction.
     ///
@@ -104,7 +106,7 @@ pub trait PoolRpc {
     /// }
     /// ```
     #[rpc(name = "send_transaction")]
-    fn send_transaction(
+    async fn send_transaction(
         &self,
         tx: Transaction,
         outputs_validator: Option<OutputsValidator>,
@@ -121,10 +123,11 @@ pub trait PoolRpc {
     /// ## Errors
     ///
     /// * [`PoolRejectedTransactionByOutputsValidator (-1102)`](../enum.RPCError.html#variant.PoolRejectedTransactionByOutputsValidator) - The transaction is rejected by the validator specified by `outputs_validator`. If you really want to send transactions with advanced scripts, please set `outputs_validator` to "passthrough".
-    /// * [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to the config option `tx_pool.min_fee_rate`.
-    /// * [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The ancestors count must be greater than or equal to the config option `tx_pool.max_ancestors_count`.
-    /// * [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool is full.
+    /// * [`PoolRejectedTransactionByMinFeeRate (-1104)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMinFeeRate) - The transaction fee rate must be greater than or equal to `tx_pool.min_fee_rate` (pre-verification checks serialized size; post-verification admission checks cycle-aware `get_transaction_weight`).
+    /// * [`PoolRejectedTransactionByMaxAncestorsCountLimit (-1105)`](../enum.RPCError.html#variant.PoolRejectedTransactionByMaxAncestorsCountLimit) - The in-pool causal ancestors count (inclusive of self) must not exceed `tx_pool.max_ancestors_count`.
+    /// * [`PoolIsFull (-1106)`](../enum.RPCError.html#variant.PoolIsFull) - Pool capacity or a single-transition mutation limit (including the 100-transaction surviving causal family cap per ancestor root) was exceeded.
     /// * [`PoolRejectedDuplicatedTransaction (-1107)`](../enum.RPCError.html#variant.PoolRejectedDuplicatedTransaction) - The transaction is already in the pool.
+    /// * [`PoolRejectedRBF (-1111)`](../enum.RPCError.html#variant.PoolRejectedRBF) - The transaction conflicts with existing pool transactions and does not satisfy the cycle-aware RBF fee requirement (`tx_pool.min_rbf_rate`).
     /// * [`TransactionFailedToResolve (-301)`](../enum.RPCError.html#variant.TransactionFailedToResolve) - Failed to resolve the referenced cells and headers used in the transaction, as inputs or dependencies.
     /// * [`TransactionFailedToVerify (-302)`](../enum.RPCError.html#variant.TransactionFailedToVerify) - Failed to verify the transaction.
     ///
@@ -609,7 +612,7 @@ impl PoolRpc for PoolRpcImpl {
         Ok(tx_pool.service_started())
     }
 
-    fn send_transaction(
+    async fn send_transaction(
         &self,
         tx: Transaction,
         outputs_validator: Option<OutputsValidator>,
@@ -619,19 +622,16 @@ impl PoolRpc for PoolRpcImpl {
 
         self.check_output_validator(outputs_validator, &tx)?;
 
-        let tx_pool = self.shared.tx_pool_controller();
-        let submit_tx = tx_pool.submit_local_tx(tx.clone());
-
-        if let Err(e) = submit_tx {
-            error!("Send submit_tx request error {}", e);
-            return Err(RPCError::ckb_internal_error(e));
-        }
-
         let tx_hash = tx.hash();
-        match submit_tx.unwrap() {
-            Ok(_) => Ok(tx_hash.into()),
-            Err(reject) => Err(RPCError::from_submit_transaction_reject(&reject)),
-        }
+        let tx_pool = self.shared.tx_pool_controller();
+        let submitted = tx_pool.submit_local_tx_async(tx).await.map_err(|e| {
+            error!("Send submit_tx request error {}", e);
+            RPCError::ckb_internal_error(e)
+        })?;
+
+        submitted
+            .map(|()| tx_hash.into())
+            .map_err(|reject| RPCError::from_submit_transaction_reject(&reject))
     }
 
     fn test_tx_pool_accept(
@@ -646,17 +646,15 @@ impl PoolRpc for PoolRpcImpl {
 
         let tx_pool = self.shared.tx_pool_controller();
 
-        let test_accept_tx_reslt = tx_pool.test_accept_tx(tx).map_err(|e| {
+        let accepted = tx_pool.test_accept_tx(tx).map_err(|e| {
             error!("Send test_tx_pool_accept_tx request error {}", e);
             RPCError::ckb_internal_error(e)
         })?;
 
-        test_accept_tx_reslt
-            .map(|test_accept_result| test_accept_result.into())
-            .map_err(|reject| {
-                error!("Send test_tx_pool_accept_tx request error {}", reject);
-                RPCError::from_submit_transaction_reject(&reject)
-            })
+        accepted.map(Into::into).map_err(|reject| {
+            error!("Send test_tx_pool_accept_tx request error {}", reject);
+            RPCError::from_submit_transaction_reject(&reject)
+        })
     }
 
     fn remove_transaction(&self, tx_hash: H256) -> Result<bool> {
@@ -670,22 +668,16 @@ impl PoolRpc for PoolRpcImpl {
 
     fn tx_pool_info(&self) -> Result<TxPoolInfo> {
         let tx_pool = self.shared.tx_pool_controller();
-        let get_tx_pool_info = tx_pool.get_tx_pool_info();
-        if let Err(e) = get_tx_pool_info {
+        tx_pool.get_tx_pool_info().map(Into::into).map_err(|e| {
             error!("Send get_tx_pool_info request error {}", e);
-            return Err(RPCError::ckb_internal_error(e));
-        };
-
-        let tx_pool_info = get_tx_pool_info.unwrap();
-
-        Ok(tx_pool_info.into())
+            RPCError::ckb_internal_error(e)
+        })
     }
 
     fn clear_tx_pool(&self) -> Result<()> {
-        let snapshot = Arc::clone(&self.shared.snapshot());
         let tx_pool = self.shared.tx_pool_controller();
         tx_pool
-            .clear_pool(snapshot)
+            .clear_current_pool()
             .map_err(|err| RPCError::custom(RPCError::Invalid, err.to_string()))?;
 
         Ok(())

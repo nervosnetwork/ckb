@@ -1,0 +1,135 @@
+//! On-disk pool snapshot capture, persistence write serialization, and startup replay.
+
+use super::{Error, Pool};
+use crate::{
+    core::{
+        capture::Captured,
+        entry::{Entry, Phase, Source},
+        graph::replay_transactions,
+    },
+    persisted::{PersistenceSnapshot, PreparedReplay, write_snapshot},
+    policy::ingress::BoundedTransaction,
+    util::block_offload,
+};
+use ckb_error::AnyError;
+use ckb_snapshot::Snapshot;
+use ckb_store::ChainStore;
+use ckb_types::core::TransactionView;
+use std::{collections::HashMap, sync::Arc};
+
+impl Pool {
+    pub(crate) fn current_snapshot(&self) -> Arc<Snapshot> {
+        self.store.snapshot().1
+    }
+
+    pub(crate) async fn save(&self) -> Result<(), AnyError> {
+        let save_guard = Arc::clone(&self.save_gate).lock_owned().await;
+        if self.store.is_faulted() {
+            return Err(Error::Fault("persistence generation").into());
+        }
+        let captured = block_offload(|| self.store.capture_all());
+        if self.store.is_faulted() {
+            return Err(Error::Fault("persistence generation").into());
+        }
+        let base = self.config.persisted_data.clone();
+        tokio::task::spawn_blocking(move || {
+            let _save_guard = save_guard;
+            let saved = persistence_snapshot(captured)?;
+            write_snapshot(&base, saved)
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub(crate) async fn replay(
+        &self,
+        transactions: PreparedReplay,
+    ) -> Result<(usize, usize), AnyError> {
+        let mut loaded = 0usize;
+        let mut rejected = 0usize;
+        for transaction in transactions {
+            if self.is_stopped() {
+                break;
+            }
+            let transaction = match BoundedTransaction::try_new(transaction) {
+                Ok(transaction) => transaction,
+                Err(_) => {
+                    rejected = rejected.saturating_add(1);
+                    continue;
+                }
+            };
+            match self.submit_local(transaction).await? {
+                Ok(_) => loaded = loaded.saturating_add(1),
+                Err(_) => rejected = rejected.saturating_add(1),
+            }
+        }
+        Ok((loaded, rejected))
+    }
+}
+
+/// Both partitions come from one cut. Drop the owners and chain snapshot
+/// before writing the file. The live pool keeps its history across reorgs.
+pub(super) fn persistence_snapshot(captured: Captured) -> Result<PersistenceSnapshot, Error> {
+    let Captured {
+        owners,
+        snapshot,
+        dependencies,
+        ..
+    } = captured;
+    let accepted = replay_transactions(&owners, dependencies)?;
+    let recovery = recovery_transactions(owners, &snapshot);
+    Ok(PersistenceSnapshot::new(accepted, recovery))
+}
+
+/// A confirmed spend invalidates optional history and anything that needs
+/// its unavailable outputs. Active recovery is always replayed.
+fn recovery_transactions(mut owners: Vec<Arc<Entry>>, snapshot: &Snapshot) -> Vec<TransactionView> {
+    owners.retain(|entry| entry.source == Source::Recovery && entry.accepted().is_none());
+
+    // Raw transaction order cannot express expanded dep-group members.
+    // Index their consumers alongside direct inputs and dependencies.
+    let history = owners.iter().filter_map(|entry| match &entry.phase {
+        Phase::Replaced(triggers) => Some((entry.transaction.as_ref(), triggers.keys())),
+        _ => None,
+    });
+    let mut dependents: HashMap<_, Vec<_>> = history
+        .clone()
+        .map(|(tx, _)| (tx.hash_ref(), Vec::new()))
+        .collect();
+    let mut lost = Vec::new();
+    for (tx, keys) in history {
+        let declared = tx
+            .input_pts_iter()
+            .chain(tx.cell_deps_iter().map(|dep| dep.out_point()))
+            .map(|point| crate::util::OutPointKey::from_out_point(&point))
+            .filter(|key| !keys.contains(key));
+        for key in keys.iter().copied().chain(declared) {
+            if snapshot.have_cell(&key.to_out_point()) {
+                continue;
+            }
+            let producer = ckb_types::packed::Byte32::new(*key.tx_hash());
+            if snapshot.transaction_exists(&producer) {
+                lost.push(tx.hash_ref());
+                break;
+            }
+            // An unknown producer may still arrive after restart.
+            if let Some(children) = dependents.get_mut(&producer) {
+                children.push(tx.hash_ref());
+            }
+        }
+    }
+
+    // Removing each producer once also bounds propagation through shared descendants.
+    while let Some(hash) = lost.pop() {
+        if let Some(children) = dependents.remove(hash) {
+            lost.extend(children);
+        }
+    }
+    owners
+        .iter()
+        .filter(|entry| {
+            entry.preaccepted() || dependents.contains_key(entry.transaction.hash_ref())
+        })
+        .map(|entry| entry.transaction.as_ref().clone())
+        .collect()
+}

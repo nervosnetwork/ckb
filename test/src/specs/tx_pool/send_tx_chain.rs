@@ -12,17 +12,16 @@ use ckb_types::{
 
 pub struct SendTxChain;
 
-const MAX_ANCESTORS_COUNT: usize = 1000;
-const PROPOSAL_LIMIT: usize = 1500;
+const MAX_CHAIN_COUNT: usize = 100;
 
 impl Spec for SendTxChain {
     fn run(&self, nodes: &mut Vec<Node>) {
         let node0 = &nodes[0];
 
         node0.mine_until_out_bootstrap_period();
-        // build txs chain
+        // Build a linear chain exceeding the 100-tx single-mutation removable-family budget.
         let mut txs = vec![node0.new_transaction_spend_tip_cellbase()];
-        while txs.len() < MAX_ANCESTORS_COUNT + 1 {
+        while txs.len() < MAX_CHAIN_COUNT + 1 {
             let parent = txs.last().unwrap();
             let child = parent
                 .as_advanced_builder()
@@ -35,30 +34,60 @@ impl Spec for SendTxChain {
                 .build();
             txs.push(child);
         }
-        assert_eq!(txs.len(), MAX_ANCESTORS_COUNT + 1);
+        assert_eq!(txs.len(), MAX_CHAIN_COUNT + 1);
         // send tx chain
         info!("submit fresh txs chain to node0");
-        for tx in txs[..=MAX_ANCESTORS_COUNT - 1].iter() {
+        for tx in txs[..MAX_CHAIN_COUNT].iter() {
             let ret = node0.rpc_client().send_transaction_result(tx.data().into());
             assert!(ret.is_ok());
         }
-        // The last one will be rejected
+        // The 101st transaction in the chain exceeds the removable-family budget (100).
         let ret = node0
             .rpc_client()
-            .send_transaction_result(txs[MAX_ANCESTORS_COUNT].data().into());
+            .send_transaction_result(txs[MAX_CHAIN_COUNT].data().into());
         assert!(ret.is_err());
+        let err = ret.err().unwrap().to_string();
         assert!(
-            ret.err()
-                .unwrap()
-                .to_string()
-                .contains("Transaction exceeded maximum ancestors count limit")
+            err.contains("PoolIsFull") && err.contains("per-transition limit of 100"),
+            "unexpected rejection: {err}"
+        );
+        assert_eq!(
+            node0.get_tip_tx_pool_info().pending.value(),
+            MAX_CHAIN_COUNT as u64
+        );
+
+        // Once the root confirms on-chain, the surviving unconfirmed chain
+        // shrinks to 99 and resubmitting the 101st transaction succeeds.
+        let template = node0.new_block(None, None, None);
+        let root_proposal = template
+            .as_advanced_builder()
+            .set_proposals(vec![txs[0].proposal_short_id()])
+            .set_transactions(vec![template.transaction(0).unwrap()])
+            .build();
+        node0.submit_block(&root_proposal);
+        for _ in 1..node0.consensus().tx_proposal_window().closest() {
+            node0.submit_block(&blank(node0));
+        }
+        let template = node0.new_block(None, None, None);
+        let commit_root = template
+            .as_advanced_builder()
+            .set_proposals(vec![])
+            .set_transactions(vec![template.transaction(0).unwrap(), txs[0].clone()])
+            .build();
+        node0.submit_block(&commit_root);
+        let ret = node0
+            .rpc_client()
+            .send_transaction_result(txs[MAX_CHAIN_COUNT].data().into());
+        assert!(
+            ret.is_ok(),
+            "resubmitting tail after root confirmation should succeed: {ret:?}"
         );
 
         node0.mine(3);
 
         // build txs chain
         let mut txs = vec![node0.new_transaction_spend_tip_cellbase()];
-        while txs.len() < MAX_ANCESTORS_COUNT + 1 {
+        while txs.len() < MAX_CHAIN_COUNT + 1 {
             let parent = txs.last().unwrap();
             let child = parent
                 .as_advanced_builder()
@@ -71,22 +100,20 @@ impl Spec for SendTxChain {
                 .build();
             txs.push(child);
         }
-        assert_eq!(txs.len(), MAX_ANCESTORS_COUNT + 1);
+        assert_eq!(txs.len(), MAX_CHAIN_COUNT + 1);
 
-        for chunk in txs.chunks(PROPOSAL_LIMIT) {
-            let template = node0.new_block(None, None, None);
-            let block_with_proposals = template
-                .as_advanced_builder()
-                .set_proposals(chunk.iter().map(|tx| tx.proposal_short_id()).collect())
-                .set_transactions(vec![template.transaction(0).unwrap()])
-                .build();
-            node0.submit_block(&block_with_proposals);
-        }
+        let template = node0.new_block(None, None, None);
+        let block_with_proposals = template
+            .as_advanced_builder()
+            .set_proposals(txs.iter().map(|tx| tx.proposal_short_id()).collect())
+            .set_transactions(vec![template.transaction(0).unwrap()])
+            .build();
+        node0.submit_block(&block_with_proposals);
         node0.mine(node0.consensus().tx_proposal_window().closest());
 
         info!("submit proposed txs chain to node0");
         // send tx chain
-        for tx in txs[..MAX_ANCESTORS_COUNT].iter() {
+        for tx in txs[..MAX_CHAIN_COUNT].iter() {
             let ret = node0.rpc_client().send_transaction_result(tx.data().into());
             assert!(ret.is_ok());
         }
@@ -94,17 +121,15 @@ impl Spec for SendTxChain {
             .rpc_client()
             .send_transaction_result(txs.last().unwrap().data().into());
         assert!(ret.is_err());
+        let err = ret.err().unwrap().to_string();
         assert!(
-            ret.err()
-                .unwrap()
-                .to_string()
-                .contains("Transaction exceeded maximum ancestors count limit")
+            err.contains("PoolIsFull") && err.contains("per-transition limit of 100"),
+            "unexpected rejection: {err}"
         );
     }
 
     fn modify_app_config(&self, config: &mut ckb_app_config::CKBAppConfig) {
         config.tx_pool.min_fee_rate = FeeRate::from_u64(0);
-        config.tx_pool.max_ancestors_count = MAX_ANCESTORS_COUNT;
     }
 }
 
@@ -113,8 +138,7 @@ pub struct SendTxChainRevOrder;
 impl Spec for SendTxChainRevOrder {
     crate::setup!(num_nodes: 1);
 
-    // Case: Check txpool will evict tx when tx check failed during block_assembler
-    //       avoid to stay for a long time in the pool
+    // A proposed child stays in the pool while its parent still needs a proposal.
     fn run(&self, nodes: &mut Vec<Node>) {
         let node_a = &nodes[0];
         let window = node_a.consensus().tx_proposal_window();
@@ -138,10 +162,13 @@ impl Spec for SendTxChainRevOrder {
         });
 
         assert!(node_a.get_transaction(family.a().hash()) == TxStatus::pending());
-        // tx_b was proposed without its parent tx_a, so it moves to proposed and remains in tx-pool.
-        assert!(node_a.get_transaction(family.b().hash()) == TxStatus::proposed());
+        assert_eq!(
+            node_a.get_transaction(family.b().hash()),
+            TxStatus::proposed()
+        );
         let tx_pool_info = node_a.rpc_client().tx_pool_info();
         assert_eq!(tx_pool_info.pending.value(), 1);
         assert_eq!(tx_pool_info.proposed.value(), 1);
+        assert_eq!(node_a.new_block(None, None, None).transactions().len(), 1);
     }
 }

@@ -1,0 +1,268 @@
+//! Owns interruptible VM work and charges execution-thread CPU time.
+
+use super::cpu_clock::CpuTime;
+use crate::runtime::compute::{ComputeError, ComputePool, PermitLease, PermittedTask};
+use ckb_script::{
+    ChunkCommand, RunMode, Scheduler, SchedulerRunner, VM_INTERRUPTED_MESSAGE,
+    types::{DebugPrinter, Machine, TerminatedResult},
+};
+use ckb_types::core::Cycle;
+use ckb_verification::{CellDataProvider, ExtensionProvider, HeaderProvider};
+use ckb_vm::{Error, machine::Pause};
+use futures_util::FutureExt;
+use std::{future::Future, io, time::Duration};
+use tokio::sync::{oneshot, watch};
+
+#[cfg(test)]
+#[path = "../../tests/verification/execution.rs"]
+mod tests;
+
+pub(super) struct VmRunner<'a> {
+    pub command: &'a mut watch::Receiver<ChunkCommand>,
+    pub remaining: Option<Duration>,
+    pub compute: &'a ComputePool,
+    pub permit: Option<PermitLease<'a>>,
+}
+
+impl<DL> SchedulerRunner<Scheduler<DL, DebugPrinter, Machine>> for VmRunner<'_>
+where
+    DL: CellDataProvider + HeaderProvider + ExtensionProvider + Send + Sync + Clone + 'static,
+{
+    async fn run(
+        &mut self,
+        mut scheduler: Scheduler<DL, DebugPrinter, Machine>,
+        max_cycles: Cycle,
+    ) -> Result<Option<TerminatedResult>, Error> {
+        self.run_vm(move |pause| {
+            let remaining = max_cycles
+                .checked_sub(scheduler.consumed_cycles())
+                .ok_or(Error::CyclesExceeded)?;
+            scheduler.run(RunMode::Pause(pause, remaining))
+        })
+        .await
+    }
+}
+
+fn read_changed_command(
+    command: &mut watch::Receiver<ChunkCommand>,
+    changed: Result<(), watch::error::RecvError>,
+) -> ChunkCommand {
+    changed.map_or(ChunkCommand::Stop, |_| command.borrow_and_update().clone())
+}
+
+fn is_consensus_failure(result: &Result<TerminatedResult, Error>) -> bool {
+    matches!(result, Ok(res) if res.exit_code != 0)
+        || matches!(result, Err(err) if *err != Error::Pause)
+}
+
+impl VmRunner<'_> {
+    /// A slice returns the scheduler only after it stops. Joining it both
+    /// acknowledges suspension and accounts for its CPU time, before any resume.
+    async fn run_vm(
+        &mut self,
+        mut execute: impl FnMut(Pause) -> Result<TerminatedResult, Error> + Send + 'static,
+    ) -> Result<Option<TerminatedResult>, Error> {
+        let mut desired = self.command.borrow_and_update().clone();
+        loop {
+            if self.remaining == Some(Duration::ZERO) {
+                return Ok(None);
+            }
+            if desired != ChunkCommand::Resume {
+                // Release held CPU capacity while parked in Suspend so local
+                // RPCs never starve behind paused background workers.
+                if let Some(lease) = &mut self.permit {
+                    lease.release();
+                }
+                while desired != ChunkCommand::Resume {
+                    if desired == ChunkCommand::Stop {
+                        return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
+                    }
+                    let changed = self.command.changed().await;
+                    desired = read_changed_command(self.command, changed);
+                }
+            }
+            if let Some(lease) = &mut self.permit
+                && !lease.is_held()
+            {
+                tokio::select! {
+                    biased;
+                    changed = self.command.changed() => {
+                        desired = read_changed_command(self.command, changed);
+                        continue;
+                    }
+                    acquired = lease.acquire() => {
+                        if acquired.is_err() {
+                            return Err(Error::External(VM_INTERRUPTED_MESSAGE.into()));
+                        }
+                        if *self.command.borrow() != ChunkCommand::Resume {
+                            desired = self.command.borrow_and_update().clone();
+                            continue;
+                        }
+                    }
+                }
+            }
+            debug_assert!(self.permit.as_ref().is_none_or(PermitLease::is_held));
+
+            let (returned, result, elapsed) = self.run_slice(execute, &mut desired).await?;
+            execute = returned;
+            if let Some(remaining) = &mut self.remaining {
+                let elapsed = match elapsed {
+                    Ok(elapsed) => elapsed,
+                    Err(error) => {
+                        // This runner cannot safely grant another group or resume
+                        // after losing its CPU receipt, even if failure is final.
+                        *remaining = Duration::ZERO;
+                        return unmeasured_result(result, error).map(Some);
+                    }
+                };
+                *remaining = remaining.saturating_sub(elapsed);
+            }
+            let exhausted = self.remaining == Some(Duration::ZERO);
+            // Determined consensus failures must always reach canonical
+            // attribution (and rejection/peer-ban handling), even when
+            // the slice simultaneously exhausted its CPU-time budget.
+            if is_consensus_failure(&result) {
+                return result.map(Some);
+            }
+            match result {
+                Ok(result) => return Ok((!exhausted).then_some(result)),
+                Err(_) if exhausted => return Ok(None),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Own one execution slice through interruption and join. Its returned time
+    /// comes from the child thread, and its monitor cannot affect a resume.
+    async fn run_slice<F>(
+        &mut self,
+        mut execute: F,
+        desired: &mut ChunkCommand,
+    ) -> Result<(F, Result<TerminatedResult, Error>, io::Result<Duration>), Error>
+    where
+        F: FnMut(Pause) -> Result<TerminatedResult, Error> + Send + 'static,
+    {
+        let limit = self.remaining;
+        let pause = Pause::new();
+        let child_pause = pause.clone();
+        let (started, start) = oneshot::channel();
+        let handle = self
+            .compute
+            .spawn_permitted(move || {
+                if child_pause.has_interrupted() {
+                    return Ok((execute, Err(Error::Pause), Ok(Duration::ZERO)));
+                }
+                if limit.is_some() {
+                    let (clock, monitor) = CpuTime::start_monitored().map_err(clock_failure)?;
+                    let _ = started.send(monitor);
+                    let result = execute(child_pause);
+                    let elapsed = clock.elapsed();
+                    Ok((execute, result, elapsed))
+                } else {
+                    let result = execute(child_pause);
+                    Ok((execute, result, Ok(Duration::ZERO)))
+                }
+            })
+            .map_err(|_| Error::External(VM_INTERRUPTED_MESSAGE.into()))?;
+        let child = VmTask { pause, handle };
+        // Off-CPU waiting may postpone checks, but cannot itself request Pause.
+        // This future survives command changes and completes at most once.
+        let monitor = async move {
+            match (limit, start.await) {
+                (Some(limit), Ok(monitor)) => {
+                    wait_for_cpu_budget(limit, || monitor.observed()).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
+        child.join(self.command, desired, monitor).await?
+    }
+}
+
+/// Keep determined failures available for canonical attribution. An unmeasured
+/// success or Pause is a local interruption, never a new script error.
+fn unmeasured_result(
+    result: Result<TerminatedResult, Error>,
+    error: io::Error,
+) -> Result<TerminatedResult, Error> {
+    if is_consensus_failure(&result) {
+        result
+    } else {
+        Err(clock_failure(error))
+    }
+}
+
+fn clock_failure(error: io::Error) -> Error {
+    ckb_logger::warn!("VM CPU measurement failed: {error}");
+    Error::External(VM_INTERRUPTED_MESSAGE.into())
+}
+
+/// Wait for observed CPU exhaustion, without repeatedly pausing off-CPU work.
+/// The 1 ms floor follows Tokio's timer granularity and bounds polling when a
+/// thread stops making progress just short of its limit.
+async fn wait_for_cpu_budget(
+    limit: Duration,
+    mut elapsed: impl FnMut() -> std::io::Result<Duration>,
+) -> std::io::Result<()> {
+    loop {
+        let remaining = limit.saturating_sub(elapsed()?);
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(remaining.max(Duration::from_millis(1))).await;
+    }
+}
+
+fn map_slice_outcome<T>(completed: Result<T, ComputeError>) -> Result<T, Error> {
+    completed.map_err(|_| Error::External(VM_INTERRUPTED_MESSAGE.into()))
+}
+
+/// Dropping the caller interrupts and cancels the slice it owns.
+struct VmTask<T> {
+    pause: Pause,
+    handle: PermittedTask<T>,
+}
+
+impl<T> VmTask<T> {
+    /// Observe controls and the CPU monitor until this owned task has joined.
+    /// Desired commands survive the slice; late clock observations do not.
+    async fn join(
+        mut self,
+        command: &mut watch::Receiver<ChunkCommand>,
+        desired: &mut ChunkCommand,
+        monitor: impl Future<Output = io::Result<()>>,
+    ) -> Result<T, Error> {
+        let monitor = monitor.fuse();
+        tokio::pin!(monitor);
+        loop {
+            tokio::select! {
+                biased;
+                completed = &mut self.handle => return map_slice_outcome(completed),
+                observed = &mut monitor => {
+                    if let Err(error) = observed {
+                        // Completion can occur after the first join poll. A
+                        // failed read of the old thread must not stop a resume.
+                        if let Some(completed) = (&mut self.handle).now_or_never() {
+                            return map_slice_outcome(completed);
+                        }
+                        ckb_logger::warn!("VM CPU monitoring failed: {error}");
+                        *desired = ChunkCommand::Stop;
+                    }
+                    self.pause.interrupt();
+                }
+                changed = command.changed(), if *desired != ChunkCommand::Stop => {
+                    *desired = read_changed_command(command, changed);
+                    if *desired != ChunkCommand::Resume {
+                        self.pause.interrupt();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<T> Drop for VmTask<T> {
+    fn drop(&mut self) {
+        self.pause.interrupt();
+    }
+}

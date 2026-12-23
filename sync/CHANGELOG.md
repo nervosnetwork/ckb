@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Handle `TxVerificationResult::Withdraw` to revoke pending relay
+  announcements for manually removed accepted owners without recording false
+  rejections or peer penalties, while preserving valid announcements across
+  `GenerationReset`.
+- Match `BlockProposal` responses to the requesting peer's pending claim once
+  and bound deferred relay batches.
+
+### Fixed
+
+- Enforce per-transaction `TRANSACTION_SIZE_LIMIT` isolation in
+  `BlockProposalProcess` and `TransactionsProcess` so one oversized transaction
+  never poisons valid sibling transactions or re-request loops.
+
 ## [1.3.3](https://github.com/nervosnetwork/ckb/compare/ckb-sync-v1.3.2...ckb-sync-v1.3.3) - 2026-09-28
 
 ### Changed

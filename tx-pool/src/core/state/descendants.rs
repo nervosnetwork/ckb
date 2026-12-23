@@ -1,0 +1,660 @@
+//! Accepted transaction graph traversal and O(1)-read descendant
+//! closure aggregate maintenance for [`AuthorityState`].
+
+use super::{AuthorityState, ReaderSet, change::OwnerEdit};
+use crate::core::entry::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals};
+use crate::util::{FastHashSet, fast_hash_set};
+use std::collections::hash_map::Entry as MapEntry;
+
+pub(super) enum DescendantsUpdate {
+    /// Simple single-owner acceptance reusing the strict live ancestors
+    /// already discovered during admission evaluation.
+    PrecomputedAdd {
+        own: Aggregate,
+        ancestors: FastHashSet<[u8; 32]>,
+    },
+    Recompute {
+        added: Vec<[u8; 32]>,
+        recompute: FastHashSet<[u8; 32]>,
+    },
+}
+
+/// Unified pre-commit graph impact returned by [`AuthorityState::prepare_descendants_update`]:
+/// carries both the post-edit descendant update and whether surviving members'
+/// ancestor scores in `unproposed_ranks` are invalidated by the batch.
+pub(super) struct PreparedGraphUpdate {
+    pub(super) descendants: Option<DescendantsUpdate>,
+    pub(super) invalidates_ranks: bool,
+}
+
+/// Single authoritative inclusive ancestor-closure sum over any accepted graph
+/// view, reusing caller-owned traversal scratch buffers.
+pub(crate) fn sum_ancestors_with_scratch<'a>(
+    hash: &[u8; 32],
+    own: &'a Accepted,
+    limit: usize,
+    lookup: impl Fn(&[u8; 32]) -> Option<&'a Accepted>,
+    on_cycle: impl FnOnce() -> Error,
+    on_overflow: impl FnOnce() -> Error,
+    (seen, stack): (&mut FastHashSet<[u8; 32]>, &mut Vec<[u8; 32]>),
+) -> Result<Aggregate, Error> {
+    if limit == 0 {
+        return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+    }
+    if own.parents.is_empty() {
+        return Ok(Aggregate::one(own));
+    }
+    seen.clear();
+    stack.clear();
+    seen.insert(*hash);
+    let mut sum = Aggregate::one(own);
+    stack.extend(own.parents.iter().copied());
+    while let Some(parent) = stack.pop() {
+        if parent == *hash {
+            return Err(on_cycle());
+        }
+        if !seen.insert(parent) {
+            continue;
+        }
+        if seen.len() > limit {
+            return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+        }
+        let value = lookup(&parent).ok_or(Error::Stale)?;
+        let Some(next) = sum.checked_add(Aggregate::one(value)) else {
+            return Err(on_overflow());
+        };
+        sum = next;
+        stack.extend(value.parents.iter().copied());
+    }
+    Ok(sum)
+}
+
+impl AuthorityState {
+    fn accepted_children(&self, hash: &[u8; 32]) -> Result<Option<&ReaderSet>, Error> {
+        if self.accepted_owner(hash).is_none() {
+            return Err(Error::Fault("accepted descendant projection"));
+        }
+        Ok(self.children.get(hash))
+    }
+
+    /// Core DFS over accepted descendants of `roots` (excluding `excluded`) up
+    /// to `limit` nodes. Returns `Ok(None)` if the closure exceeds `limit`, or
+    /// `Ok(Some(visited))` owning the deduplicated closure set directly.
+    fn collect_descendants(
+        &self,
+        roots: impl IntoIterator<Item = [u8; 32]>,
+        excluded: Option<&FastHashSet<[u8; 32]>>,
+        limit: usize,
+        mut on_visit: impl FnMut([u8; 32]),
+    ) -> Result<Option<FastHashSet<[u8; 32]>>, Error> {
+        let mut seen = FastHashSet::default();
+        let mut stack = Vec::new();
+        for root in roots {
+            if !excluded.is_some_and(|ex| ex.contains(&root)) && seen.insert(root) {
+                if seen.len() > limit {
+                    return Ok(None);
+                }
+                stack.push(root);
+            }
+        }
+        while let Some(hash) = stack.pop() {
+            let children = self.accepted_children(&hash)?;
+            on_visit(hash);
+            if let Some(children) = children {
+                for &child in children.iter() {
+                    if !excluded.is_some_and(|ex| ex.contains(&child)) && seen.insert(child) {
+                        if seen.len() > limit {
+                            return Ok(None);
+                        }
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        Ok(Some(seen))
+    }
+
+    /// Bounded descendant closure of `root`, excluding `excluded`, in DFS visit order.
+    pub(crate) fn descendants_bounded(
+        &self,
+        root: &[u8; 32],
+        excluded: &FastHashSet<[u8; 32]>,
+        limit: usize,
+    ) -> Result<Option<Vec<[u8; 32]>>, Error> {
+        let mut order = Vec::new();
+        Ok(self
+            .collect_descendants([*root], Some(excluded), limit, |h| order.push(h))?
+            .map(|_| order))
+    }
+
+    /// Unbounded descendant closure of `root`, excluding `excluded`.
+    pub(crate) fn descendants_unbounded(
+        &self,
+        root: &[u8; 32],
+        excluded: Option<&FastHashSet<[u8; 32]>>,
+    ) -> Result<FastHashSet<[u8; 32]>, Error> {
+        self.descendants_of_roots([*root], excluded, usize::MAX)?
+            .ok_or(Error::Fault("unbounded descendants"))
+    }
+
+    /// Return the exact live descendant closure aggregate (including `hash`
+    /// itself) for a validated accepted owner in O(1), without re-probing `owners`.
+    pub(crate) fn descendant_aggregate_for(&self, hash: &[u8; 32], value: &Accepted) -> Aggregate {
+        self.descendants
+            .get(hash)
+            .copied()
+            .unwrap_or_else(|| Aggregate::one(value))
+    }
+
+    /// Return the exact live descendant closure aggregate (including `hash`
+    /// itself) for an accepted owner in O(1).
+    pub(crate) fn descendant_aggregate(&self, hash: &[u8; 32]) -> Result<Aggregate, Error> {
+        if let Some(&aggregate) = self.descendants.get(hash) {
+            return Ok(aggregate);
+        }
+        let entry = self.owners.get(hash).ok_or(Error::Stale)?;
+        Ok(Aggregate::one(entry.accepted().ok_or(Error::Stale)?))
+    }
+
+    /// Collect all strict live ancestors of an accepted owner (`|anc| <= max_ancestors_count`)
+    /// into caller-owned scratch buffers to avoid per-node heap allocations.
+    pub(crate) fn strict_ancestors_into(
+        &self,
+        hash: &[u8; 32],
+        ancestors: &mut FastHashSet<[u8; 32]>,
+        stack: &mut Vec<[u8; 32]>,
+    ) {
+        #[cfg(test)]
+        self.strict_ancestor_walks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ancestors.clear();
+        stack.clear();
+        let Some(accepted) = self.accepted_owner(hash) else {
+            return;
+        };
+        if accepted.parents.is_empty() {
+            return;
+        }
+        stack.extend(accepted.parents.iter().copied());
+        while let Some(parent) = stack.pop() {
+            if parent == *hash {
+                continue;
+            }
+            if let Some(parent_accepted) = self.accepted_owner(&parent)
+                && ancestors.insert(parent)
+            {
+                stack.extend(parent_accepted.parents.iter().copied());
+            }
+        }
+    }
+
+    /// Collect all strict live ancestors of an accepted owner (`|anc| <= max_ancestors_count`).
+    pub(in crate::core) fn strict_ancestors(&self, hash: &[u8; 32]) -> FastHashSet<[u8; 32]> {
+        let mut ancestors = FastHashSet::default();
+        let mut stack = Vec::new();
+        self.strict_ancestors_into(hash, &mut ancestors, &mut stack);
+        ancestors
+    }
+
+    /// Count strict accepted descendants of a validated accepted owner in O(1).
+    pub(crate) fn descendant_count_for(&self, root: &[u8; 32]) -> usize {
+        self.descendants
+            .get(root)
+            .map_or(0, |aggregate| aggregate.count.saturating_sub(1))
+    }
+
+    /// Bounded descendant closure of multiple `roots`, excluding `excluded`.
+    pub(crate) fn descendants_of_roots(
+        &self,
+        roots: impl IntoIterator<Item = [u8; 32]>,
+        excluded: Option<&FastHashSet<[u8; 32]>>,
+        limit: usize,
+    ) -> Result<Option<FastHashSet<[u8; 32]>>, Error> {
+        self.collect_descendants(roots, excluded, limit, |_| {})
+    }
+
+    /// Every strict ancestor is a key in `descendants`. A current rank
+    /// index also bounds ancestry for all accepted owners, including Proposed.
+    /// If neither proves the limit, the caller must check the affected graph.
+    pub(crate) fn certifies_ancestor_limit(&self, limit: usize) -> bool {
+        self.descendants.len() < limit || self.unproposed_ranks(limit).is_some()
+    }
+
+    fn ancestor_sum_with_scratch(
+        &self,
+        hash: &[u8; 32],
+        entry: &Entry,
+        limit: usize,
+        seen: &mut FastHashSet<[u8; 32]>,
+        stack: &mut Vec<[u8; 32]>,
+    ) -> Result<Aggregate, Error> {
+        #[cfg(test)]
+        self.ancestor_sum_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let own = entry.accepted().ok_or(Error::Stale)?;
+        if own.parents.is_empty() {
+            if limit == 0 {
+                return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+            }
+            return Ok(Aggregate::one(own));
+        }
+        if let Some(sum) = self
+            .unproposed_ranks(limit)
+            .and_then(|ranks| ranks.ancestors(limit, hash))
+        {
+            return Ok(sum);
+        }
+        sum_ancestors_with_scratch(
+            hash,
+            own,
+            limit,
+            |parent| self.accepted_owner(parent),
+            || {
+                crate::error::Reject::Invalidated(format!(
+                    "accepted causal cycle through {:?}",
+                    entry.transaction.hash_ref()
+                ))
+                .into()
+            },
+            || Error::Full("membership aggregate arithmetic".into()),
+            (seen, stack),
+        )
+    }
+
+    /// Inclusive ancestor aggregate for one accepted owner, reusing the warm
+    /// pending-rank index when current and within `limit`.
+    pub(crate) fn ancestor_sum(&self, owner: &Entry, limit: usize) -> Result<Aggregate, Error> {
+        let hash = owner.hash_bytes();
+        let mut seen = FastHashSet::default();
+        let mut stack = Vec::new();
+        self.ancestor_sum_with_scratch(&hash, owner, limit, &mut seen, &mut stack)
+    }
+
+    /// Neighborhood totals for one already-resolved accepted owner, reusing
+    /// caller-owned ancestor traversal buffers with zero map lookups.
+    pub(crate) fn live_total_with_scratch(
+        &self,
+        hash: &[u8; 32],
+        entry: &Entry,
+        max_ancestors: usize,
+        seen: &mut FastHashSet<[u8; 32]>,
+        stack: &mut Vec<[u8; 32]>,
+    ) -> Result<NeighborhoodTotals, Error> {
+        let value = entry.accepted().ok_or(Error::Stale)?;
+        let ancestors = self.ancestor_sum_with_scratch(hash, entry, max_ancestors, seen, stack)?;
+        let descendants = self.descendant_aggregate_for(hash, value);
+        Ok(NeighborhoodTotals {
+            ancestors,
+            descendants,
+        })
+    }
+
+    fn subtract_descendant(&mut self, ancestor: &[u8; 32], own: Aggregate) -> Result<(), Error> {
+        let MapEntry::Occupied(mut slot) = self.descendants.entry(*ancestor) else {
+            return Err(Error::Fault("missing descendant aggregate"));
+        };
+        let next = slot
+            .get()
+            .checked_sub(own)
+            .ok_or(Error::Fault("aggregate underflow"))?;
+        if next.count <= 1 {
+            slot.remove();
+        } else {
+            *slot.get_mut() = next;
+        }
+        Ok(())
+    }
+
+    fn add_descendant(&mut self, ancestor: [u8; 32], own: Aggregate) -> Result<(), Error> {
+        match self.descendants.entry(ancestor) {
+            MapEntry::Occupied(mut slot) => {
+                *slot.get_mut() = slot
+                    .get()
+                    .checked_add(own)
+                    .ok_or(Error::Fault("descendant aggregate overflow"))?;
+            }
+            MapEntry::Vacant(slot) => {
+                let base = Aggregate::one(
+                    self.owners
+                        .get(&ancestor)
+                        .and_then(|e| e.accepted())
+                        .ok_or(Error::Fault("descendant ancestor owner"))?,
+                );
+                slot.insert(
+                    base.checked_add(own)
+                        .ok_or(Error::Fault("descendant aggregate overflow"))?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_descendants_update(
+        &mut self,
+        edit_slice: &mut [OwnerEdit],
+    ) -> Result<PreparedGraphUpdate, Error> {
+        if let [edit] = edit_slice
+            && let Some(plan) = self.prepare_single_descendants_update(edit)?
+        {
+            return Ok(plan);
+        }
+        self.prepare_batch_descendants_update(edit_slice)
+    }
+
+    fn prepare_single_descendants_update(
+        &mut self,
+        edit: &mut OwnerEdit,
+    ) -> Result<Option<PreparedGraphUpdate>, Error> {
+        match (edit.before_accepted(), edit.after_accepted()) {
+            (None, None) => Ok(Some(PreparedGraphUpdate {
+                descendants: None,
+                invalidates_ranks: false,
+            })),
+            (None, Some(after)) => {
+                let has_child = !self.children.is_empty() && self.children.contains_key(&edit.hash);
+                if after.parents.is_empty() {
+                    return Ok(Some(PreparedGraphUpdate {
+                        descendants: None,
+                        invalidates_ranks: has_child,
+                    }));
+                }
+                let own = Aggregate::one(after);
+                let invalidates_ranks = edit.ancestors().is_none() || has_child;
+                if let Some(ancestors) = edit.take_strict_ancestors() {
+                    debug_assert!(
+                        !ancestors.is_empty() && !ancestors.contains(&edit.hash),
+                        "precomputed admission ancestors must be non-empty strict ancestors"
+                    );
+                    return Ok(Some(PreparedGraphUpdate {
+                        descendants: Some(DescendantsUpdate::PrecomputedAdd { own, ancestors }),
+                        invalidates_ranks,
+                    }));
+                }
+                Ok(Some(PreparedGraphUpdate {
+                    descendants: Some(DescendantsUpdate::Recompute {
+                        added: vec![edit.hash],
+                        recompute: FastHashSet::default(),
+                    }),
+                    invalidates_ranks,
+                }))
+            }
+            (Some(before), None) if !self.children.contains_key(&edit.hash) => {
+                if !before.parents.is_empty() {
+                    let own = Aggregate::one(before);
+                    for anc in self.strict_ancestors(&edit.hash) {
+                        self.subtract_descendant(&anc, own)?;
+                    }
+                }
+                Ok(Some(PreparedGraphUpdate {
+                    descendants: None,
+                    invalidates_ranks: false,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Verify every owner in `removed` is currently accepted and report whether
+    /// `removed` is ancestor-closed (no removed owner has a parent outside
+    /// `removed`). By DAG induction, an ancestor-closed removal has no
+    /// surviving ancestors, so its descendant index entries can be dropped
+    /// directly without ancestor walks.
+    fn removed_is_ancestor_closed(&self, removed: &FastHashSet<[u8; 32]>) -> Result<bool, Error> {
+        let mut closed = true;
+        for hash in removed {
+            let old_acc = self
+                .accepted_owner(hash)
+                .ok_or(Error::Fault("descendant old owner"))?;
+            if closed
+                && !old_acc.parents.is_empty()
+                && old_acc.parents.iter().any(|p| !removed.contains(p))
+            {
+                closed = false;
+            }
+        }
+        Ok(closed)
+    }
+
+    fn collect_parent_recompute_roots(
+        &self,
+        parent_updates: &[([u8; 32], &Accepted, &Accepted)],
+        removed_accepted: &FastHashSet<[u8; 32]>,
+        removed_ancestor_closed: bool,
+    ) -> Result<FastHashSet<[u8; 32]>, Error> {
+        let mut dirty_parent_roots = Vec::new();
+        let mut anc_scratch = FastHashSet::default();
+        let mut stack_scratch = Vec::new();
+        for &(hash, old, new) in parent_updates {
+            if old.parents != new.parents {
+                let added_parent = new.parents.iter().any(|p| !old.parents.contains(p));
+                let removed_live_ancestor = old.parents.iter().any(|p| {
+                    if new.parents.contains(p) {
+                        return false;
+                    }
+                    if !removed_accepted.contains(p) {
+                        return true;
+                    }
+                    if removed_ancestor_closed {
+                        return false;
+                    }
+                    self.strict_ancestors_into(p, &mut anc_scratch, &mut stack_scratch);
+                    anc_scratch
+                        .iter()
+                        .any(|anc| !removed_accepted.contains(anc))
+                });
+                if added_parent || removed_live_ancestor {
+                    dirty_parent_roots.push(hash);
+                }
+            }
+        }
+        if dirty_parent_roots.is_empty() {
+            Ok(FastHashSet::default())
+        } else {
+            self.descendants_of_roots(dirty_parent_roots, Some(removed_accepted), usize::MAX)?
+                .ok_or(Error::Fault("unbounded descendants"))
+        }
+    }
+
+    /// Decide whether this batch can leave any surviving member's ancestor score
+    /// out of sync with per-edit `RankedPriorities::update`. Short-circuits on
+    /// every disqualifying condition before allocating any coverage set.
+    fn batch_invalidates_ranks(
+        &self,
+        removed_accepted: &FastHashSet<[u8; 32]>,
+        added: &[[u8; 32]],
+        parent_updates: &[([u8; 32], &Accepted, &Accepted)],
+        missing_ancestors: bool,
+        added_with_child: bool,
+    ) -> bool {
+        if self.unproposed_ranks.is_none() {
+            return false;
+        }
+        if missing_ancestors || added_with_child {
+            return true;
+        }
+        if !parent_updates.is_empty() && !added.is_empty() {
+            return true;
+        }
+        let has_surviving_child = |hash: &[u8; 32]| {
+            !self.children.is_empty()
+                && self
+                    .children
+                    .get(hash)
+                    .is_some_and(|cs| cs.iter().any(|c| !removed_accepted.contains(c)))
+        };
+        if parent_updates
+            .iter()
+            .any(|&(hash, _, new)| !new.parents.is_empty() || has_surviving_child(&hash))
+        {
+            return true;
+        }
+        if removed_accepted.is_empty() || self.children.is_empty() {
+            return false;
+        }
+        // Every parent update is now proven isolated (no remaining parents or
+        // surviving children). Only allocate a lookup set when a removed owner
+        // actually leaves a surviving child and the batch has enough isolated
+        // edits to benefit from hashing.
+        let mut isolated_surviving: Option<FastHashSet<[u8; 32]>> = None;
+        removed_accepted.iter().any(|hash| {
+            self.children.get(hash).is_some_and(|cs| {
+                cs.iter().any(|c| {
+                    if removed_accepted.contains(c) {
+                        return false;
+                    }
+                    if parent_updates.len() <= 4 {
+                        !parent_updates.iter().any(|(h, _, _)| h == c)
+                    } else {
+                        let set = isolated_surviving.get_or_insert_with(|| {
+                            let mut set = fast_hash_set(parent_updates.len());
+                            for &(h, _, _) in parent_updates {
+                                set.insert(h);
+                            }
+                            set
+                        });
+                        !set.contains(c)
+                    }
+                })
+            })
+        })
+    }
+
+    fn prepare_batch_descendants_update(
+        &mut self,
+        edit_slice: &mut [OwnerEdit],
+    ) -> Result<PreparedGraphUpdate, Error> {
+        let mut removed_accepted = FastHashSet::default();
+        let mut added = Vec::new();
+        let mut single_added_idx = None;
+        let mut parent_updates = Vec::new();
+        let mut missing_ancestors = false;
+        let mut added_with_child = false;
+        for (idx, edit) in edit_slice.iter().enumerate() {
+            match (edit.before_accepted(), edit.after_accepted()) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    removed_accepted.insert(edit.hash);
+                }
+                (None, Some(after)) => {
+                    if !after.parents.is_empty() {
+                        if added.is_empty() {
+                            single_added_idx = Some(idx);
+                        }
+                        added.push(edit.hash);
+                        missing_ancestors |= edit.ancestors().is_none();
+                    }
+                    added_with_child |=
+                        !self.children.is_empty() && self.children.contains_key(&edit.hash);
+                }
+                (Some(old), Some(new)) => {
+                    parent_updates.push((edit.hash, old, new));
+                }
+            }
+        }
+        let invalidates_ranks = self.batch_invalidates_ranks(
+            &removed_accepted,
+            &added,
+            &parent_updates,
+            missing_ancestors,
+            added_with_child,
+        );
+        if removed_accepted.is_empty() && added.is_empty() && parent_updates.is_empty() {
+            return Ok(PreparedGraphUpdate {
+                descendants: None,
+                invalidates_ranks,
+            });
+        }
+
+        let removed_ancestor_closed = self.removed_is_ancestor_closed(&removed_accepted)?;
+        let recompute = self.collect_parent_recompute_roots(
+            &parent_updates,
+            &removed_accepted,
+            removed_ancestor_closed,
+        )?;
+
+        let mut anc_scratch = FastHashSet::default();
+        let mut stack_scratch = Vec::new();
+        let removed_to_walk = (!removed_ancestor_closed)
+            .then_some(removed_accepted.iter())
+            .into_iter()
+            .flatten();
+        for hash in removed_to_walk.chain(recompute.iter()) {
+            let old_acc = self
+                .accepted_owner(hash)
+                .ok_or(Error::Fault("descendant old owner"))?;
+            if !old_acc.parents.is_empty() {
+                let own = Aggregate::one(old_acc);
+                self.strict_ancestors_into(hash, &mut anc_scratch, &mut stack_scratch);
+                for &anc in &anc_scratch {
+                    if !removed_accepted.contains(&anc) {
+                        self.subtract_descendant(&anc, own)?;
+                    }
+                }
+            }
+        }
+        if !self.descendants.is_empty() {
+            for hash in &removed_accepted {
+                self.descendants.remove(hash);
+            }
+        }
+
+        if added.is_empty() && recompute.is_empty() {
+            return Ok(PreparedGraphUpdate {
+                descendants: None,
+                invalidates_ranks,
+            });
+        }
+        if recompute.is_empty()
+            && added.len() == 1
+            && let Some(idx) = single_added_idx
+            && let Some(edit) = edit_slice.get_mut(idx)
+            && let Some(own) = edit.after_accepted().map(Aggregate::one)
+            && let Some(ancestors) = edit.take_strict_ancestors()
+        {
+            debug_assert!(
+                !ancestors.is_empty()
+                    && !ancestors.contains(&edit.hash)
+                    && ancestors.iter().all(|a| !removed_accepted.contains(a)),
+                "precomputed batch admission ancestors must be live strict ancestors"
+            );
+            return Ok(PreparedGraphUpdate {
+                descendants: Some(DescendantsUpdate::PrecomputedAdd { own, ancestors }),
+                invalidates_ranks,
+            });
+        }
+        Ok(PreparedGraphUpdate {
+            descendants: Some(DescendantsUpdate::Recompute { added, recompute }),
+            invalidates_ranks,
+        })
+    }
+
+    pub(super) fn finish_descendants_update(
+        &mut self,
+        update: DescendantsUpdate,
+    ) -> Result<(), Error> {
+        match update {
+            DescendantsUpdate::PrecomputedAdd { own, ancestors } => {
+                for anc in ancestors {
+                    self.add_descendant(anc, own)?;
+                }
+            }
+            DescendantsUpdate::Recompute { added, recompute } => {
+                let mut anc_scratch = FastHashSet::default();
+                let mut stack_scratch = Vec::new();
+                for hash in added.into_iter().chain(recompute) {
+                    let new_acc = self
+                        .accepted_owner(&hash)
+                        .ok_or(Error::Fault("descendant new owner"))?;
+                    if !new_acc.parents.is_empty() {
+                        let own = Aggregate::one(new_acc);
+                        self.strict_ancestors_into(&hash, &mut anc_scratch, &mut stack_scratch);
+                        for &anc in &anc_scratch {
+                            self.add_descendant(anc, own)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
