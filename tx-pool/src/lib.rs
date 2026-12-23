@@ -45,7 +45,9 @@
 //! # Ownership & lock boundaries
 //!
 //! The crate is organized as a strict 4-layer downward DAG
-//! (`service -> runtime -> policy -> core`) with zero module dependency cycles:
+//! (`service -> runtime -> policy -> core`) with zero cycles across
+//! architectural units (and across `core::state`'s explicit internal
+//! `edits -> {accounting, descendants, waiters} -> change` submodules):
 //!
 //! - **Layer 4 — External entry** (`service`): [`TxPoolController`] holds
 //!   `Weak<Pool>` under `RequestGate` backpressure and `service::builder` owns

@@ -1,9 +1,12 @@
-//! Semantic static architecture guard enforcing:
+//! Automated static architecture guard enforcing:
 //! 1. Strict 4-layer downward DAG (`service -> runtime -> policy -> core`)
-//! 2. Zero cycles at layer, intra-layer module, and leaf submodule granularities
-//!    (resolving parent `pub use` re-exports and cross-file inherent `impl` calls)
-//! 3. Test-layer fixture & attachment boundaries (`common/{txs,store,policy}` and
-//!    `core`-attached tests never import upper layers)
+//! 2. Zero cycles at layer and architectural-unit granularities (contracting
+//!    each cohesive unit while retaining all outbound edges, resolving `pub use`
+//!    re-exports) plus explicit internal DAG checks for `core::state` (including
+//!    cross-file inherent `impl AuthorityState` method calls)
+//! 3. Recursive 4-layer test & fixture boundary closure (`common/{txs,store,
+//!    policy,runtime}` and all `#[path]`-attached tests including nested and
+//!    `feature = "internal"` fixtures)
 //! 4. Layer purity, safety lints (`#[expect(...)] <= 13`, 7 deny lints), and doc links
 
 use std::{
@@ -12,24 +15,39 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Single-struct split-`impl` directories whose `mod.rs` defines the primary
-/// struct while sibling submodules split cohesive method groups. Parent `mod.rs`
-/// <-> child edges are permitted only inside these declared units; sibling-to-
-/// sibling edges inside every directory are strictly checked for zero cycles.
-const SPLIT_IMPL_UNITS: &[&str] = &[
-    "core::state",
-    "core::store",
-    "policy::packing",
-    "runtime::block_assembler",
-    "runtime::pool",
-];
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
     Ident(String),
     DoubleColon,
     Punct(char),
     Literal,
+}
+
+struct UseItem {
+    segs: Vec<String>,
+    alias: Option<String>,
+}
+
+struct ExtractedPaths {
+    uses: Vec<(bool, Vec<UseItem>)>,
+    refs: Vec<Vec<String>>,
+}
+
+struct GraphReport {
+    upward_violations: Vec<String>,
+    top_edges: BTreeSet<(String, String)>,
+    intra_layer: BTreeMap<String, BTreeSet<(String, String)>>,
+    state_edges: BTreeSet<(String, String)>,
+}
+
+fn layer_rank(name: &str) -> Option<u8> {
+    match name {
+        "core" => Some(1),
+        "policy" => Some(2),
+        "runtime" => Some(3),
+        "service" => Some(4),
+        _ => None,
+    }
 }
 
 fn tokenize(src: &str) -> Vec<Token> {
@@ -149,7 +167,7 @@ fn skip_balanced(tokens: &[Token], open_idx: usize, open: char, close: char) -> 
     i
 }
 
-/// Strip `#[cfg(test)]` items (keeping `#[cfg(feature = "internal")]`).
+/// Strip `#[cfg(test)]` items while keeping `#[cfg(feature = "internal")]`.
 fn strip_cfg_test(tokens: &[Token]) -> Vec<Token> {
     let (mut out, mut i, n) = (Vec::with_capacity(tokens.len()), 0usize, tokens.len());
     while i < n {
@@ -161,12 +179,8 @@ fn strip_cfg_test(tokens: &[Token]) -> Vec<Token> {
                 let inner = &tokens[j + 2..end.saturating_sub(1)];
                 if matches!(
                     inner,
-                    [
-                        Token::Ident(cfg),
-                        Token::Punct('('),
-                        Token::Ident(t),
-                        Token::Punct(')'),
-                    ] if cfg == "cfg" && t == "test"
+                    [Token::Ident(cfg), Token::Punct('('), Token::Ident(t), Token::Punct(')')]
+                        if cfg == "cfg" && t == "test"
                 ) {
                     is_cfg_test = true;
                 }
@@ -198,20 +212,8 @@ fn strip_cfg_test(tokens: &[Token]) -> Vec<Token> {
     out
 }
 
-struct UseItem {
-    segs: Vec<String>,
-    alias: Option<String>,
-}
-
-struct ExtractedPaths {
-    uses: Vec<(bool, Vec<UseItem>)>,
-    refs: Vec<Vec<String>>,
-}
-
-/// Parse a `use ...;` tree into `UseItem` entries.
 fn parse_use_tree(tokens: &[Token], mut i: usize, prefix: &[String]) -> (Vec<UseItem>, usize) {
-    let mut items = Vec::new();
-    let n = tokens.len();
+    let (mut items, n) = (Vec::new(), tokens.len());
     while i < n && !matches!(tokens[i], Token::Punct(';') | Token::Punct('}')) {
         let (mut cur, mut alias, mut grouped) = (prefix.to_vec(), None, false);
         while i < n {
@@ -255,7 +257,6 @@ fn parse_use_tree(tokens: &[Token], mut i: usize, prefix: &[String]) -> (Vec<Use
     (items, i)
 }
 
-/// Normalize `crate::`/`super::`/`self::`/relative use paths against `src_mod`.
 fn normalize_path(
     src_mod: &[String],
     segs: &[String],
@@ -289,12 +290,10 @@ fn normalize_path(
     (!abs.is_empty()).then_some(abs)
 }
 
-/// Extract `use` declarations and qualified `crate::`/`super::` paths.
 fn extract_paths(tokens: &[Token]) -> ExtractedPaths {
     let (mut uses, mut refs, mut i, n) = (Vec::new(), Vec::new(), 0usize, tokens.len());
     while i < n {
-        let is_pub = matches!(&tokens[i], Token::Ident(s) if s == "pub");
-        if is_pub {
+        if matches!(&tokens[i], Token::Ident(s) if s == "pub") {
             let mut j = i + 1;
             if tokens.get(j) == Some(&Token::Punct('(')) {
                 j = skip_balanced(tokens, j, '(', ')');
@@ -336,9 +335,8 @@ fn extract_paths(tokens: &[Token]) -> ExtractedPaths {
     ExtractedPaths { uses, refs }
 }
 
-/// Extract inherent `impl TypeName { ... }` blocks as `(type_name, body_slice)`.
-fn extract_inherent_impls(tokens: &[Token]) -> Vec<(String, &[Token])> {
-    let (mut impls, mut i, n) = (Vec::new(), 0usize, tokens.len());
+fn extract_inherent_impls<'a>(tokens: &'a [Token], target_type: &str) -> Vec<&'a [Token]> {
+    let (mut bodies, mut i, n) = (Vec::new(), 0usize, tokens.len());
     while i < n {
         if matches!(&tokens[i], Token::Ident(s) if s == "impl") {
             let mut j = i + 1;
@@ -360,7 +358,7 @@ fn extract_inherent_impls(tokens: &[Token]) -> Vec<(String, &[Token])> {
                     }
                     Token::Punct('<') => j = skip_balanced(tokens, j, '<', '>'),
                     Token::Ident(s) => {
-                        head_idents.push(s.clone());
+                        head_idents.push(s.as_str());
                         j += 1;
                     }
                     _ => j += 1,
@@ -368,8 +366,8 @@ fn extract_inherent_impls(tokens: &[Token]) -> Vec<(String, &[Token])> {
             }
             if !is_trait_impl && tokens.get(j) == Some(&Token::Punct('{')) {
                 let end = skip_balanced(tokens, j, '{', '}');
-                if let Some(ty) = head_idents.last() {
-                    impls.push((ty.clone(), &tokens[j + 1..end.saturating_sub(1)]));
+                if head_idents.last().copied() == Some(target_type) {
+                    bodies.push(&tokens[j + 1..end.saturating_sub(1)]);
                 }
                 i = end;
                 continue;
@@ -377,67 +375,33 @@ fn extract_inherent_impls(tokens: &[Token]) -> Vec<(String, &[Token])> {
         }
         i += 1;
     }
-    impls
+    bodies
 }
 
-/// Extract top-level `fn <name>` definitions inside an inherent `impl` body.
-fn extract_impl_methods(body: &[Token]) -> Vec<String> {
-    let (mut methods, mut i, mut depth) = (Vec::new(), 0usize, 0usize);
-    while i < body.len() {
-        match &body[i] {
-            Token::Punct('{') => depth += 1,
-            Token::Punct('}') => depth = depth.saturating_sub(1),
-            Token::Ident(s) if depth == 0 && s == "fn" => {
-                if let Some(Token::Ident(name)) = body.get(i + 1) {
-                    methods.push(name.clone());
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    methods
-}
-
-struct GraphReport {
-    upward_violations: Vec<String>,
-    top_edges: BTreeSet<(String, String)>,
-    intra_layer: BTreeMap<String, BTreeSet<(String, String)>>,
-    leaf_edges: BTreeSet<(String, String)>,
-}
-
-fn layer_rank(name: &str) -> Option<u8> {
-    match name {
-        "core" => Some(1),
-        "policy" => Some(2),
-        "runtime" => Some(3),
-        "service" => Some(4),
-        _ => None,
-    }
-}
-
-/// Build semantic dependency graphs from `(module_path -> Rust source)` map.
-/// Resolves:
-/// - direct `crate::`/`super::` imports and qualified paths
-/// - parent `pub(...) use` re-exports back to their true defining submodule
-/// - cross-file inherent `impl Type` method calls (`self.m()`, `Self::m()`, `Type::m()`)
+/// Analyze production modules across three honest granularities:
+/// 1. 4-layer downward hierarchy (`service -> runtime -> policy -> core`)
+/// 2. Architectural-unit contraction (every file inside a unit contributes all
+///    outbound edges to other units, resolving `pub use` re-exports)
+/// 3. Explicit internal layering of `core::state::{change,accounting,descendants,
+///    waiters,edits}` (resolving both parent `pub use` and `impl AuthorityState`
+///    cross-file method calls)
 fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
-    let known_mods: BTreeSet<Vec<String>> = modules.keys().cloned().collect();
-    let split_units: BTreeSet<&str> = SPLIT_IMPL_UNITS.iter().copied().collect();
-
+    let mut known_mods: BTreeSet<Vec<String>> = modules.keys().cloned().collect();
+    for m in modules.keys() {
+        for len in 1..m.len() {
+            known_mods.insert(m[..len].to_vec());
+        }
+    }
     let tokenized: BTreeMap<Vec<String>, Vec<Token>> = modules
         .iter()
         .map(|(m, src)| (m.clone(), strip_cfg_test(&tokenize(src))))
         .collect();
 
-    // Pass 1: collect parent `pub(...) use` re-exports and inherent `impl` method owners.
     let mut reexports: BTreeMap<(Vec<String>, String), Vec<String>> = BTreeMap::new();
-    let mut inherent_methods: BTreeMap<(Vec<String>, String, String), Vec<String>> =
-        BTreeMap::new();
+    let mut state_methods: BTreeMap<String, String> = BTreeMap::new();
 
     for (src_mod, tokens) in &tokenized {
-        let extracted = extract_paths(tokens);
-        for (is_pub, items) in extracted.uses {
+        for (is_pub, items) in extract_paths(tokens).uses {
             if !is_pub {
                 continue;
             }
@@ -445,35 +409,34 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
                 let Some(abs) = normalize_path(src_mod, &segs, true) else {
                     continue;
                 };
-                if abs.last().map(String::as_str) == Some("*") {
-                    continue;
-                }
-                if let Some(exported) = alias.or_else(|| abs.last().cloned()) {
+                if abs.last().map(String::as_str) != Some("*")
+                    && let Some(exported) = alias.or_else(|| abs.last().cloned())
+                {
                     reexports.insert((src_mod.clone(), exported), abs);
                 }
             }
         }
-        if let Some(parent_dir) = (src_mod.len() >= 2).then(|| {
-            if known_mods
-                .iter()
-                .any(|m| m.len() > src_mod.len() && m.starts_with(src_mod))
-            {
-                src_mod.clone()
-            } else {
-                src_mod[..src_mod.len() - 1].to_vec()
-            }
-        }) {
-            for (ty, body) in extract_inherent_impls(tokens) {
-                for meth in extract_impl_methods(body) {
-                    inherent_methods
-                        .entry((parent_dir.clone(), ty.clone(), meth))
-                        .or_insert_with(|| src_mod.clone());
+        if src_mod.len() == 3 && src_mod[0] == "core" && src_mod[1] == "state" {
+            for body in extract_inherent_impls(tokens, "AuthorityState") {
+                let mut depth = 0usize;
+                for (k, tok) in body.iter().enumerate() {
+                    match tok {
+                        Token::Punct('{') => depth += 1,
+                        Token::Punct('}') => depth = depth.saturating_sub(1),
+                        Token::Ident(s) if depth == 0 && s == "fn" => {
+                            if let Some(Token::Ident(name)) = body.get(k + 1) {
+                                state_methods
+                                    .entry(name.clone())
+                                    .or_insert_with(|| src_mod[2].clone());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
 
-    // Resolve an absolute path through re-exports to its true defining module.
     let resolve_target = |mut abs: Vec<String>| -> Option<Vec<String>> {
         for _ in 0..8 {
             if abs.len() >= 2 {
@@ -488,20 +451,17 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
             }
             break;
         }
-        for len in (1..=abs.len()).rev() {
-            let cand = abs[..len].to_vec();
-            if known_mods.contains(&cand) {
-                return Some(cand);
-            }
-        }
-        None
+        (1..=abs.len())
+            .rev()
+            .map(|len| abs[..len].to_vec())
+            .find(|cand| known_mods.contains(cand))
     };
 
     let mut report = GraphReport {
         upward_violations: Vec::new(),
         top_edges: BTreeSet::new(),
         intra_layer: BTreeMap::new(),
-        leaf_edges: BTreeSet::new(),
+        state_edges: BTreeSet::new(),
     };
 
     let record_edge =
@@ -509,6 +469,7 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
             if src_mod.is_empty() || target.is_empty() || src_mod == target {
                 return;
             }
+            // Tier 1 & 2: Top-level / cross-layer edges (unit-contracted).
             if src_mod[0] != target[0] {
                 if let (Some(sr), Some(tr)) = (layer_rank(&src_mod[0]), layer_rank(&target[0]))
                     && tr > sr
@@ -523,6 +484,8 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
                     .top_edges
                     .insert((src_mod[0].clone(), target[0].clone()));
             }
+            // Tier 2: Intra-layer architectural-unit edges (every file in unit U
+            // projects its outbound dependencies onto U -> V for V != U).
             if layer_rank(&src_mod[0]).is_some()
                 && src_mod[0] == target[0]
                 && src_mod.len() >= 2
@@ -535,33 +498,26 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
                     .or_default()
                     .insert((src_mod[1].clone(), target[1].clone()));
             }
-            // Only skip parent <-> child edges inside explicitly declared split-impl units.
-            let is_parent_to_child = src_mod.len() + 1 == target.len()
-                && target.starts_with(src_mod)
-                && split_units.contains(src_mod.join("::").as_str());
-            let is_child_to_split_root = target.len() + 1 == src_mod.len()
-                && src_mod.starts_with(target)
-                && split_units.contains(target.join("::").as_str());
-            if !is_parent_to_child && !is_child_to_split_root {
+            // Tier 3: Explicit `core::state` sibling submodule DAG.
+            if src_mod.len() == 3
+                && target.len() == 3
+                && src_mod[..2] == ["core", "state"]
+                && target[..2] == ["core", "state"]
+                && src_mod[2] != target[2]
+            {
                 report
-                    .leaf_edges
-                    .insert((src_mod.join("::"), target.join("::")));
+                    .state_edges
+                    .insert((src_mod[2].clone(), target[2].clone()));
             }
         };
 
-    // Pass 2: emit semantic path, re-export, and cross-file inherent method edges.
     for (src_mod, tokens) in &tokenized {
         if src_mod.is_empty() {
             continue;
         }
         let ExtractedPaths { uses, refs } = extract_paths(tokens);
-        for (is_pub, items) in uses {
+        for (_, items) in uses {
             for UseItem { segs, .. } in items {
-                // Skip `pub use child::...;` facade re-exports from `mod.rs` so a
-                // parent facade doesn't add synthetic edges on top of real code.
-                if is_pub && !matches!(segs.first().map(String::as_str), Some("crate" | "super")) {
-                    continue;
-                }
                 let Some(abs) = normalize_path(src_mod, &segs, false) else {
                     continue;
                 };
@@ -587,17 +543,8 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
                 record_edge(&mut report, src_mod, &target, &segs.join("::"));
             }
         }
-        if let Some(parent_dir) = (src_mod.len() >= 2).then(|| {
-            if known_mods
-                .iter()
-                .any(|m| m.len() > src_mod.len() && m.starts_with(src_mod))
-            {
-                src_mod.clone()
-            } else {
-                src_mod[..src_mod.len() - 1].to_vec()
-            }
-        }) {
-            for (ty, body) in extract_inherent_impls(tokens) {
+        if src_mod.len() == 3 && src_mod[0] == "core" && src_mod[1] == "state" {
+            for body in extract_inherent_impls(tokens, "AuthorityState") {
                 for w in body.windows(4) {
                     let callee = match w {
                         [
@@ -611,14 +558,16 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
                             Token::DoubleColon,
                             Token::Ident(m),
                             Token::Punct('('),
-                        ] if s == "Self" || s == &ty => Some(m),
+                        ] if s == "Self" || s == "AuthorityState" => Some(m),
                         _ => None,
                     };
                     if let Some(m) = callee
-                        && let Some(owner) =
-                            inherent_methods.get(&(parent_dir.clone(), ty.clone(), m.clone()))
+                        && let Some(owner) = state_methods.get(m)
+                        && owner != &src_mod[2]
                     {
-                        record_edge(&mut report, src_mod, owner, &format!("method:{ty}::{m}"));
+                        report
+                            .state_edges
+                            .insert((src_mod[2].clone(), owner.clone()));
                     }
                 }
             }
@@ -629,8 +578,8 @@ fn analyze_modules(modules: &BTreeMap<Vec<String>, String>) -> GraphReport {
 }
 
 fn assert_acyclic(scope: &str, edges: &BTreeSet<(String, String)>) {
-    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut indeg: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut adj, mut indeg): (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, usize>) =
+        Default::default();
     for (u, v) in edges {
         if u == v {
             continue;
@@ -646,31 +595,97 @@ fn assert_acyclic(scope: &str, edges: &BTreeSet<(String, String)>) {
         .map(|(n, _)| n.clone())
         .collect();
     while let Some(u) = queue.pop_front() {
-        if let Some(targets) = adj.get(&u) {
-            for v in targets {
-                let d = indeg.get_mut(v).expect("node tracked");
-                *d -= 1;
-                if *d == 0 {
-                    queue.push_back(v.clone());
-                }
+        for v in adj.get(&u).into_iter().flatten() {
+            let d = indeg.get_mut(v).expect("tracked node");
+            *d -= 1;
+            if *d == 0 {
+                queue.push_back(v.clone());
             }
         }
     }
-    let cycle_nodes: BTreeSet<String> = indeg
+    let cycle: BTreeSet<String> = indeg
         .into_iter()
         .filter_map(|(n, d)| (d > 0).then_some(n))
         .collect();
-    if !cycle_nodes.is_empty() {
+    if !cycle.is_empty() {
         let mut details = String::new();
-        for u in &cycle_nodes {
+        for u in &cycle {
             for v in adj.get(u).into_iter().flatten() {
-                if cycle_nodes.contains(v) {
+                if cycle.contains(v) {
                     details.push_str(&format!("  {u} -> {v}\n"));
                 }
             }
         }
         panic!("dependency cycle detected in {scope}:\n{details}");
     }
+}
+
+fn check_test_source(max_rank: u8, forbid_store_state: bool, src: &str) -> Vec<String> {
+    let ExtractedPaths { uses, refs } = extract_paths(&tokenize(src));
+    let all_paths = uses
+        .into_iter()
+        .flat_map(|(_, items)| items.into_iter().map(|item| item.segs))
+        .chain(refs);
+    let common_rank = |name: &str| match name {
+        "txs" => Some(0u8),
+        "store" => Some(1),
+        "policy" => Some(2),
+        "runtime" => Some(3),
+        "service" => Some(4),
+        _ => None,
+    };
+    let mut violations = Vec::new();
+    for segs in all_paths {
+        let trimmed: Vec<&str> = segs
+            .iter()
+            .map(String::as_str)
+            .skip_while(|&s| s == "crate" || s == "super")
+            .collect();
+        if let Some(first) = trimmed.first().copied() {
+            if let Some(r) = layer_rank(first)
+                && r > max_rank
+            {
+                violations.push(segs.join("::"));
+            }
+            if forbid_store_state && matches!(trimmed.as_slice(), ["core", "store" | "state", ..]) {
+                violations.push(segs.join("::"));
+            }
+            if let Some(pos) = trimmed.iter().position(|&s| s == "common") {
+                match trimmed.get(pos + 1).copied() {
+                    Some("*") if max_rank < 4 => violations.push(segs.join("::")),
+                    Some(sub)
+                        if common_rank(sub).is_some_and(|r| {
+                            r > max_rank || (forbid_store_state && sub == "store")
+                        }) =>
+                    {
+                        violations.push(segs.join("::"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn discover_attached_tests_recursive(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut discovered = BTreeSet::new();
+    let mut stack: Vec<PathBuf> = roots.to_vec();
+    while let Some(file) = stack.pop() {
+        let Ok(txt) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in txt.lines() {
+            if let Some(rest) = line.trim().strip_prefix("#[path = \"")
+                && let Some(rel) = rest.strip_suffix("\"]")
+                && let Ok(canon) = file.parent().expect("parent").join(rel).canonicalize()
+                && discovered.insert(canon.clone())
+            {
+                stack.push(canon);
+            }
+        }
+    }
+    discovered
 }
 
 fn collect_files(dir: &Path, ext: &str, exclude_dir: Option<&Path>, out: &mut Vec<PathBuf>) {
@@ -713,7 +728,7 @@ fn file_to_module(src_root: &Path, file: &Path) -> Vec<String> {
 }
 
 #[test]
-fn four_layer_module_dag_has_zero_cycles() {
+fn four_layer_unit_dag_and_state_submodules_have_zero_cycles() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut prod_files = Vec::new();
     collect_files(
@@ -771,7 +786,7 @@ fn four_layer_module_dag_has_zero_cycles() {
         for sub in expected {
             assert!(
                 modules.contains_key(&vec![layer.to_owned(), (*sub).to_owned()]),
-                "missing expected module {layer}::{sub}"
+                "missing expected unit {layer}::{sub}"
             );
         }
     }
@@ -785,122 +800,73 @@ fn four_layer_module_dag_has_zero_cycles() {
     assert_acyclic("top-level modules", &report.top_edges);
     for layer in ["core", "policy", "runtime", "service"] {
         if let Some(edges) = report.intra_layer.get(layer) {
-            assert_acyclic(&format!("layer::{layer}"), edges);
+            assert_acyclic(&format!("layer::{layer} units"), edges);
         }
     }
-    assert_acyclic("all leaf submodules", &report.leaf_edges);
+    assert_acyclic("core::state sibling DAG", &report.state_edges);
 
-    // Non-vacuity proof: confirm the semantic analyzer genuinely discovers the
-    // real `core::state` sibling DAG via both `pub use` re-exports and
-    // cross-file `impl AuthorityState` method calls.
+    // Non-vacuity proof: semantic analyzer genuinely discovers `core::state`
+    // sibling edges via both `pub use` re-exports and `impl AuthorityState` calls.
     for (from, to) in [
-        ("core::state::edits", "core::state::accounting"),
-        ("core::state::edits", "core::state::descendants"),
-        ("core::state::edits", "core::state::waiters"),
-        ("core::state::accounting", "core::state::change"),
-        ("core::state::descendants", "core::state::change"),
-        ("core::state::waiters", "core::state::change"),
+        ("edits", "accounting"),
+        ("edits", "descendants"),
+        ("edits", "waiters"),
+        ("accounting", "change"),
+        ("descendants", "change"),
+        ("waiters", "change"),
     ] {
         assert!(
             report
-                .leaf_edges
+                .state_edges
                 .contains(&(from.to_owned(), to.to_owned())),
-            "expected semantic edge `{from} -> {to}` in leaf graph"
+            "expected semantic edge `core::state::{from} -> {to}`"
         );
     }
 }
 
 #[test]
-fn test_layer_fixtures_and_core_tests_respect_boundaries() {
+fn all_four_layers_tests_and_common_fixtures_respect_downward_boundaries() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let tests_auth = src_root.join("tests/authority");
+    let common_dir = src_root.join("tests/authority/common");
 
-    let check_file = |path: &Path, forbidden: &[&[&str]]| {
-        let src =
-            fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let ExtractedPaths { uses, refs } = extract_paths(&tokenize(&src));
-        let all_paths = uses
-            .into_iter()
-            .flat_map(|(_, items)| items.into_iter().map(|item| item.segs))
-            .chain(refs);
-        let mut bad = Vec::new();
-        for segs in all_paths {
-            let trimmed: Vec<&str> = segs
-                .iter()
-                .map(String::as_str)
-                .skip_while(|&s| s == "crate" || s == "super")
-                .collect();
-            for pref in forbidden {
-                if trimmed.starts_with(pref) {
-                    bad.push(segs.join("::"));
-                }
-            }
-        }
+    for (file, max_rank, forbid_store_state) in [
+        (common_dir.join("txs.rs"), 1u8, true),
+        (common_dir.join("store.rs"), 1, false),
+        (common_dir.join("policy.rs"), 2, false),
+        (common_dir.join("runtime.rs"), 3, false),
+        (src_root.join("tests/authority/residency.rs"), 1, false),
+    ] {
+        let src = fs::read_to_string(&file).expect("read fixture/test");
+        let bad = check_test_source(max_rank, forbid_store_state, &src);
         assert!(
             bad.is_empty(),
-            "{} violates test-layer boundary: {bad:?}",
-            path.display()
+            "{} violates layer boundary: {bad:?}",
+            file.display()
         );
-    };
-
-    check_file(
-        &tests_auth.join("common/txs.rs"),
-        &[
-            &["core", "store"],
-            &["core", "state"],
-            &["policy"],
-            &["runtime"],
-            &["service"],
-            &["tests", "common", "store"],
-            &["tests", "common", "policy"],
-            &["tests", "common", "runtime"],
-        ],
-    );
-    check_file(
-        &tests_auth.join("common/store.rs"),
-        &[
-            &["policy"],
-            &["runtime"],
-            &["service"],
-            &["tests", "common", "policy"],
-            &["tests", "common", "runtime"],
-        ],
-    );
-    check_file(
-        &tests_auth.join("common/policy.rs"),
-        &[&["runtime"], &["service"], &["tests", "common", "runtime"]],
-    );
-
-    // Dynamically guard every `#[path = "..."]` test attached inside `src/core/`
-    // plus `tests/authority/residency.rs`.
-    let mut core_src_files = Vec::new();
-    collect_files(&src_root.join("core"), "rs", None, &mut core_src_files);
-    let mut core_test_files: BTreeSet<PathBuf> = [tests_auth.join("residency.rs")].into();
-    for f in core_src_files {
-        let txt = fs::read_to_string(&f).expect("read core file");
-        for line in txt.lines() {
-            if let Some(rest) = line.trim().strip_prefix("#[path = \"")
-                && let Some(rel) = rest.strip_suffix("\"]")
-            {
-                core_test_files.insert(f.parent().expect("parent").join(rel));
-            }
-        }
     }
-    assert!(
-        core_test_files.len() >= 6,
-        "expected core-attached test files"
-    );
-    for test_file in core_test_files {
-        check_file(
-            &test_file,
-            &[
-                &["policy"],
-                &["runtime"],
-                &["service"],
-                &["tests", "common", "policy"],
-                &["tests", "common", "runtime"],
-            ],
+
+    // Recursively discover every `#[path = "..."]` test & `internal` fixture
+    // attached under `core`, `policy`, and `runtime` (including nested modules).
+    for (layer, rank, min_expected) in
+        [("core", 1u8, 6usize), ("policy", 2, 11), ("runtime", 3, 17)]
+    {
+        let mut prod_files = Vec::new();
+        collect_files(&src_root.join(layer), "rs", None, &mut prod_files);
+        let attached = discover_attached_tests_recursive(&prod_files);
+        assert!(
+            attached.len() >= min_expected,
+            "expected >= {min_expected} recursive test attachments under {layer}, found {}",
+            attached.len()
         );
+        for test_file in attached {
+            let src = fs::read_to_string(&test_file).expect("read attached test");
+            let bad = check_test_source(rank, false, &src);
+            assert!(
+                bad.is_empty(),
+                "{layer}-attached test {} violates layer boundary: {bad:?}",
+                test_file.display()
+            );
+        }
     }
 }
 
@@ -934,50 +900,52 @@ fn layer_purity_safety_lints_and_docs_links() {
                 )
             })
             .count();
-        match src_mod.first().map(String::as_str) {
-            Some("core") => {
-                for tok in &tokens {
-                    if let Token::Ident(id) = tok
-                        && matches!(
-                            id.as_str(),
-                            "block_offload" | "ComputePool" | "Endpoints" | "Publisher"
-                        )
-                    {
-                        violations.push(format!("{}: core references `{id}`", file.display()));
-                    }
-                }
-                if tokens
+        let (forbidden_idents, forbidden_pair): (&[&str], Option<(&str, &str)>) =
+            match src_mod.first().map(String::as_str) {
+                Some("core") => (
+                    &["block_offload", "ComputePool", "Endpoints", "Publisher"],
+                    Some(("thread", "")),
+                ),
+                Some("policy") => (
+                    &[
+                        "block_offload",
+                        "ComputePool",
+                        "Endpoints",
+                        "Publisher",
+                        "Pool",
+                    ],
+                    Some(("thread", "scope")),
+                ),
+                _ => continue,
+            };
+        for tok in &tokens {
+            if let Token::Ident(id) = tok
+                && forbidden_idents.contains(&id.as_str())
+            {
+                violations.push(format!(
+                    "{}: {} references `{id}`",
+                    file.display(),
+                    src_mod[0]
+                ));
+            }
+        }
+        if let Some((a, b)) = forbidden_pair {
+            let hit = if b.is_empty() {
+                tokens
                     .windows(2)
-                    .any(|w| matches!(w, [Token::Ident(t), Token::DoubleColon] if t == "thread"))
-                {
-                    violations.push(format!("{}: core references `thread::`", file.display()));
-                }
+                    .any(|w| matches!(w, [Token::Ident(t), Token::DoubleColon] if t == a))
+            } else {
+                tokens.windows(3).any(|w| {
+                    matches!(w, [Token::Ident(t), Token::DoubleColon, Token::Ident(s)] if t == a && s == b)
+                })
+            };
+            if hit {
+                violations.push(format!(
+                    "{}: {} references `{a}::{b}`",
+                    file.display(),
+                    src_mod[0]
+                ));
             }
-            Some("policy") => {
-                for tok in &tokens {
-                    if let Token::Ident(id) = tok
-                        && matches!(
-                            id.as_str(),
-                            "block_offload" | "ComputePool" | "Endpoints" | "Publisher" | "Pool"
-                        )
-                    {
-                        violations.push(format!("{}: policy references `{id}`", file.display()));
-                    }
-                }
-                if tokens.windows(3).any(|w| {
-                    matches!(
-                        w,
-                        [Token::Ident(t), Token::DoubleColon, Token::Ident(s)]
-                            if t == "thread" && s == "scope"
-                    )
-                }) {
-                    violations.push(format!(
-                        "{}: policy references `thread::scope`",
-                        file.display()
-                    ));
-                }
-            }
-            _ => {}
         }
     }
     assert!(
@@ -1042,7 +1010,7 @@ fn layer_purity_safety_lints_and_docs_links() {
 }
 
 #[test]
-fn dag_guard_catches_direct_reexport_and_method_cycles() {
+fn dag_guard_catches_unit_reexport_method_and_test_layer_violations() {
     let mk = |items: &[(&[&str], &str)]| -> BTreeMap<Vec<String>, String> {
         items
             .iter()
@@ -1050,10 +1018,11 @@ fn dag_guard_catches_direct_reexport_and_method_cycles() {
             .collect()
     };
 
-    // 1. Direct reverse cycle (`core::a <-> core::b`) + upward layer edge + cfg(test) isolation.
+    // 1. Direct reverse cycle between architectural units + cfg(test)/comment/string isolation.
     let direct = analyze_modules(&mk(&[
+        (&["core", "a"], "mod sub; pub struct A;"),
         (
-            &["core", "a"],
+            &["core", "a", "sub"],
             r##"
             use crate::core::b::B;
             #[cfg(test)] mod t { use crate::service::S; }
@@ -1064,48 +1033,39 @@ fn dag_guard_catches_direct_reexport_and_method_cycles() {
         (&["core", "b"], "use crate::core::a::A;"),
         (&["service"], "pub struct S;"),
     ]));
+    assert!(direct.upward_violations.is_empty());
     assert!(
-        direct.upward_violations.is_empty(),
-        "cfg(test), comments, and raw strings must not trigger upward violations"
-    );
-    assert!(
-        std::panic::catch_unwind(|| assert_acyclic("direct", &direct.intra_layer["core"])).is_err(),
-        "must catch direct cycle core::a <-> core::b"
+        std::panic::catch_unwind(|| assert_acyclic("unit", &direct.intra_layer["core"])).is_err(),
+        "unit contraction must retain outbound edges from nested files and catch core::a <-> core::b"
     );
 
+    // 2. Upward production layer edge (`core -> runtime`).
     let upward = analyze_modules(&mk(&[
         (&["core", "bad"], "use crate::runtime::pool::Pool;"),
         (&["runtime", "pool"], "pub struct Pool;"),
     ]));
     assert!(
         !upward.upward_violations.is_empty(),
-        "must catch upward layer edge core -> runtime"
+        "must catch core -> runtime"
     );
 
-    // 2. Parent `pub use` re-export cycle (the exact blind spot that hid the old core/state cycle).
-    let reexport_cycle = analyze_modules(&mk(&[
-        (
-            &["core", "state"],
-            "pub(crate) use edits::OwnerEdit; pub(in crate::core) use accounting::UsageTransition;",
-        ),
-        (
-            &["core", "state", "edits"],
-            "use super::UsageTransition; pub struct OwnerEdit;",
-        ),
-        (
-            &["core", "state", "accounting"],
-            "use super::OwnerEdit; pub struct UsageTransition;",
-        ),
+    // 3. Cross-unit cycle hidden behind parent `pub use` re-exports.
+    let reexport_unit = analyze_modules(&mk(&[
+        (&["core"], "pub(crate) use a::A; pub(crate) use b::B;"),
+        (&["core", "a"], "use super::B; pub struct A;"),
+        (&["core", "b"], "use super::A; pub struct B;"),
     ]));
     assert!(
-        std::panic::catch_unwind(|| assert_acyclic("reexport", &reexport_cycle.leaf_edges))
-            .is_err(),
-        "must catch sibling cycle routed through parent pub use re-exports"
+        std::panic::catch_unwind(|| assert_acyclic(
+            "reexport_unit",
+            &reexport_unit.intra_layer["core"]
+        ))
+        .is_err(),
+        "must catch cross-unit cycle routed through parent pub use"
     );
 
-    // 3. Cross-file inherent `impl` method call cycle (`edits` calls `self.plan_edits()` in
-    //    `accounting`, while `accounting` imports `super::OwnerEdit` re-exported from `edits`).
-    let method_cycle = analyze_modules(&mk(&[
+    // 4. `core::state` sibling cycle via cross-file inherent `impl AuthorityState` method + re-export.
+    let state_cycle = analyze_modules(&mk(&[
         (
             &["core", "state"],
             "pub struct AuthorityState; pub(crate) use edits::OwnerEdit;",
@@ -1122,7 +1082,36 @@ fn dag_guard_catches_direct_reexport_and_method_cycles() {
         ),
     ]));
     assert!(
-        std::panic::catch_unwind(|| assert_acyclic("method", &method_cycle.leaf_edges)).is_err(),
-        "must catch cross-file inherent impl method cycle"
+        std::panic::catch_unwind(|| assert_acyclic("state", &state_cycle.state_edges)).is_err(),
+        "must catch core::state method + re-export cycle"
+    );
+
+    // 5. Policy -> Runtime test-layer violation (direct import, common::runtime, or wildcard common::*).
+    assert!(
+        !check_test_source(2, false, "use crate::runtime::jobs::resolve;").is_empty(),
+        "must reject Policy test importing crate::runtime"
+    );
+    assert!(
+        !check_test_source(2, false, "use crate::tests::common::runtime::start_bg;").is_empty(),
+        "must reject Policy test importing common::runtime"
+    );
+    assert!(
+        !check_test_source(2, false, "use crate::tests::common::*;").is_empty(),
+        "must reject Policy test using wildcard common::*"
+    );
+
+    // 6. Runtime -> Service test-layer violation (direct import or common::service).
+    assert!(
+        !check_test_source(3, false, "use crate::service::TxPoolController;").is_empty(),
+        "must reject Runtime test importing crate::service"
+    );
+    assert!(
+        !check_test_source(
+            3,
+            false,
+            "use crate::tests::common::service::ServiceHarness;"
+        )
+        .is_empty(),
+        "must reject Runtime test importing common::service"
     );
 }

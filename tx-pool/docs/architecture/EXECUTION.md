@@ -59,11 +59,15 @@ no unbudgeted payload crosses the async boundary and the request preserves its
 original arrival order across retries and fallback. `preview` uses non-waiting
 `try_direct_capacity`. [PreparedAdmissionInput](../../src/policy/membership/mod.rs)
 exposes explicit verbs (`preview`, `commit`, `commit_with_publish`, and internal
-`plug`), while [PublishMode](../../src/core/store/commit.rs) governs
-post-lock publication (`Standard` vs `Inline`). `preview` runs preflight under a
-read guard; `commit_with_publish(..., PublishMode::Inline)` settles non-blocking
-batches inline after unlock and returns an `AdmissionReceipt`; internal `plug`
-inserts without displacement, history or publication.
+`plug`), while [Store::commit_with_publish](../../src/core/store/commit.rs) owns
+the single post-lock completion sequence (mark batch ready, invoke the caller's
+publication strategy, wake waiters, drop retired payloads, propagate faults).
+`preview` runs preflight under a read guard; `commit` delegates to
+`commit_with_publish` with background publisher wakeup; local fast-path
+admissions pass
+[`Publisher::drain_nonblocking_or_defer`](../../src/runtime/publisher/mod.rs) to
+settle non-blocking batches inline after unlock and return an `AdmissionReceipt`;
+internal `plug` inserts without displacement, history or publication.
 
 Local preparation retains its initial own-hash identity directly and checks it
 against successful resolution before verification. This check adds no premise to
@@ -91,10 +95,11 @@ A suspended direct retry releases its active memory before waiting for CPU.
 | Replaced | Optional transaction body with `BlockedDependencies` (all) or `RetryInputs` (any) |
 
 [Queue](../../src/core/queue/mod.rs) selection transfers an immutable owner and
-its non-Clone `ActivePermit` together to one non-Clone Job. It does not add a Working phase. A fixed
+its non-Clone `ActivePermit` together to one non-Clone
+[`WorkClaim`](../../src/core/store/claim.rs). It does not add a Working phase. A fixed
 worker retains its completed result while awaiting settlement, so no Ready owner
-or completed-result exchange is needed. A successor owner invalidates old jobs.
-Unexpected drop of a current Job faults the generation; orderly cancellation
+or completed-result exchange is needed. A successor owner invalidates old claims.
+Unexpected drop of a current `WorkClaim` faults the generation; orderly cancellation
 settles/requeues it or observes a successor.
 `Store::is_current` is only an instantaneous owner-identity check. It creates no
 observation and cannot substitute for a prepared decision's commit validation.
@@ -159,7 +164,8 @@ with zero periodic polling sleep. For local fast-path admissions whose leading F
 non-blocking in-memory updates (relay handoff and callbacks registered via
 `register_nonblocking_callbacks`, when no active `FeeEstimator` write lock is
 required),
-[`Batch::activate_nonblocking`](../../src/core/outbox/mod.rs) flat-combines and
+[`Publisher::drain_nonblocking_or_defer`](../../src/runtime/publisher/mod.rs)
+(invoked inside `Store::commit_inner`'s post-lock completion boundary) flat-combines and
 drains the ready non-blocking prefix inline (up to 32 batches per round, at most
 2 rounds) under the same exclusive publisher lease using a `SeqCst` Dekker
 `publisher_contended` handshake, waking `TxPoolPublisher` only when a blocking
@@ -330,15 +336,16 @@ policy.
 
 ## Settlement and failure
 
-The [worker](../../src/runtime/pool/execution.rs) owns its Job through
-settlement. Acceptance, rejection and requeue borrow the Job without acknowledging
-it; only the worker calls `Job::mark_handled()` after successful settlement, including
-its orderly-stop path. The active reservation is released only when the Job drops,
-after its computation results. Owner residency and effect-batch capacity
+The [worker](../../src/runtime/pool/execution.rs) owns its
+[`WorkClaim`](../../src/core/store/claim.rs) through settlement. Acceptance,
+rejection and requeue borrow the claim without acknowledging it; only the worker
+calls `WorkClaim::mark_handled()` after successful settlement, including its
+orderly-stop path. The active reservation is released only when the `WorkClaim`
+drops, after its computation results. Owner residency and effect-batch capacity
 have separate lifetimes and are not released by that marker.
 
 [Ingress](../../src/policy/ingress.rs) (`ResolutionChange`) prepares the exhaustive resolution
-result once off-lock before `commit_attempt` (reusing `Resolved::charge()` computed by `Resolved::try_new` in O(1), and pre-building any waiting notice inside `PreparedBatch` so retries under `NoticeOutbox` backpressure neither rebuild nor destroy effects inside `state.write()`), then commits against the single `Job` context (`is_owner` + `validate_premises`): `Verify` installs Verify;
+result once off-lock before `commit_attempt` (reusing `Resolved::charge()` computed by `Resolved::try_new` in O(1), and pre-building any waiting notice inside `PreparedBatch` so retries under `NoticeOutbox` backpressure neither rebuild nor destroy effects inside `state.write()`), then commits against the single `WorkClaim` context (`is_owner` + `validate_premises`): `Verify` installs Verify;
 `Wait` installs its keys and reserves the prepared parent request only after quota succeeds; `Reject` commits the rejection. Fresh P2P and
 proposal batches also use `commit_ingress_chunk` to commit conflict-free,
 within-budget prefixes of up to 32 transactions under a single write lock while
@@ -595,7 +602,8 @@ The dedicated `TxPoolPublisher` OS thread owns the endpoints for the generation
 For non-blocking in-memory local fast-path batches (relay handoff and
 non-blocking notification callbacks when no active `FeeEstimator` write lock is
 required),
-[`Batch::activate_nonblocking`](../../src/core/outbox/mod.rs) flat-combines and
+[`Publisher::drain_nonblocking_or_defer`](../../src/runtime/publisher/mod.rs)
+(invoked inside `Store::commit_inner`'s post-lock completion boundary) flat-combines and
 drains up to 32 ready non-blocking batches per round (at most 2 rounds) inline
 under the same exclusive publisher lease without waking `TxPoolPublisher`.
 A submission, removal, reconciliation or clear waits on its own batch. The
