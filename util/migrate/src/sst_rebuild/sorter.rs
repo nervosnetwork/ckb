@@ -928,7 +928,85 @@ mod tests {
     }
 
     #[test]
+    fn block_body_spills_reject_damaged_frames_and_duplicates_across_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let target =
+            RocksDB::create_for_bulk_load_open(dir.path().join("target"), Schema::V1).unwrap();
+        let ingestor = SstIngestor::new(&target);
+        let options = SstWriterOptions::load();
+        let key = block_key_bytes(0, &[1; BLOCK_HASH_SIZE]);
+        let mut body = PendingBlockBody::new();
+        body.reset([1; BLOCK_HASH_SIZE], Some(0));
+        body.push_tx(0, b"tx").unwrap();
+        let batch = body.encode_batch().unwrap();
+
+        // Flush every push to its own Snappy frame.
+        let spill = |name: &str, shard_mem_bytes| {
+            let limits = ShardSortLimits {
+                shard_mem_bytes,
+                ..ShardSortLimits::for_column(BODY_RANGE_BLOCKS, 1, 1)
+            };
+            let mut sorter =
+                ShardSorter::new(&pool, &dir.path().join(name), COLUMN_BLOCK_BODY, limits);
+            sorter.push(0, key, batch.clone()).unwrap();
+            sorter
+        };
+        let reject = |sorter: ShardSorter<'_>, reason: &str| {
+            let err = sorter
+                .finish_with_emitter(dir.path(), &ingestor, &options, make_block_body_emitter)
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(ingestor.entries(), 0);
+        };
+        // A one-byte budget forces the duplicate keys into different sorted runs.
+        let mut duplicate = spill("duplicate", 1);
+        duplicate.push(0, key, batch.clone()).unwrap();
+        reject(
+            duplicate,
+            "block body spill records are not strictly increasing",
+        );
+
+        // Exercise both the in-memory reader and the external merge path.
+        let corrupt = spill("corrupt", SHARD_MEM_SORT_BYTES);
+        let truncated = spill("truncated", 1);
+        let path = &corrupt.part_files[&0].0;
+        let mut frame = fs::read(path).unwrap();
+        let last = frame.len() - 1;
+        fs::write(&truncated.part_files[&0].0, &frame[..last]).unwrap();
+        frame[last] ^= 1;
+        fs::write(path, frame).unwrap();
+        reject(corrupt, "read partition file");
+        reject(truncated, "read partition file");
+    }
+
+    #[test]
+    fn block_body_emitter_checks_both_shard_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = SstWriterOptions::load();
+        let mut writer =
+            SplitSstWriter::new(&options, COLUMN_BLOCK_BODY, dir.path(), "body").unwrap();
+        let mut emit = make_block_body_emitter(5, 10);
+        for number in [4, 10] {
+            let key = block_key_bytes(number, &[1; BLOCK_HASH_SIZE]);
+            let err = emit(&mut writer, key, &[]).unwrap_err();
+            assert!(
+                err.to_string().contains("outside shard range 5..10"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn block_body_batch_rejects_malformed_values() {
+        let mut empty = PendingBlockBody::new();
+        empty.reset([0; BLOCK_HASH_SIZE], Some(0));
+        let err = empty.encode_batch().unwrap_err();
+        assert!(err.to_string().contains("no transactions"), "{err}");
+
         assert!(
             expand_test_batch(&[])
                 .unwrap_err()
@@ -1017,6 +1095,16 @@ mod tests {
             disk_sort_concurrency: 2,
         };
         let mut sorter = ShardSorter::new(&pool, dir.path(), COLUMN_BLOCK_BODY, limits);
+
+        let mut orphan = PendingBlockBody::new();
+        orphan.reset([0; BLOCK_HASH_SIZE], None);
+        orphan.push_tx(0, b"x").unwrap();
+        orphan.push_tx(1, b"y").unwrap();
+        let (mut migrated, mut skipped) = (0, 0);
+        orphan
+            .flush_into(&mut sorter, &mut migrated, &mut skipped)
+            .unwrap();
+        assert_eq!((migrated, skipped), (0, 2));
 
         push_block(&mut sorter, 0, 0x02, &[(0, b"a0"), (1, b"a1")]);
         sorter.flush_to_partitions().unwrap();

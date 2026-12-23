@@ -335,6 +335,31 @@ fn test_migrate_config_does_not_create_db_path_eagerly() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_symlinked_parent_does_not_recreate_missing_db_during_cutover() {
+    let dir = mkdir();
+    let real = dir.path().join("real");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let template = Resource::bundled_ckb_config().get().unwrap();
+    let mut config: toml::Value = toml::from_slice(&template).unwrap();
+    config["db"] = toml::from_str("path = 'alias/data'").unwrap();
+    config["data_dir"] = "real/data".into();
+    config["logger"]["log_to_file"] = true.into();
+    std::fs::write(dir.path().join("ckb.toml"), config.to_string()).unwrap();
+
+    let config = AppConfig::load_for_subcommand(dir.path(), "migrate")
+        .unwrap()
+        .into_ckb()
+        .unwrap();
+    assert_eq!(config.db.path, alias.join("data"));
+    assert!(!real.join("data").exists());
+    assert!(!config.logger.log_to_file);
+}
+
 #[test]
 fn test_config_defers_tmp_dir_and_ancient_under_db_path() {
     let dir = mkdir();

@@ -135,6 +135,72 @@ fn detect_schema_and_exclusive_migration_open() {
 }
 
 #[test]
+fn detect_schema_rejects_mixed_and_unknown_column_families() {
+    use ckb_db_schema::{COLUMN_META, legacy};
+    use rocksdb::{DB, Options, ops::OpenCF};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+    for (columns, reason) in [
+        (
+            vec![legacy::COLUMN_META, COLUMN_META],
+            "mixes legacy and V1",
+        ),
+        (vec!["unknown"], "unrecognized column families"),
+    ] {
+        let path = dir.path().join(columns[0]);
+        drop(DB::open_cf(&opts, &path, columns).unwrap());
+        let err = RocksDB::detect_schema(&path).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[test]
+fn detect_schema_reports_corrupt_manifest_and_current() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(RocksDB::open_in(dir.path(), Schema::V1));
+    let current = dir.path().join("CURRENT");
+    let manifest = dir
+        .path()
+        .join(std::fs::read_to_string(&current).unwrap().trim_end());
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    bytes[0] ^= 1; // Break the first record's checksum.
+    for (file, damaged) in [(manifest, bytes.as_slice()), (current, b"truncated")] {
+        let original = std::fs::read(&file).unwrap();
+        std::fs::write(&file, damaged).unwrap();
+        let err = RocksDB::detect_schema(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("DB corrupted"), "{err}");
+        std::fs::write(&file, original).unwrap();
+    }
+}
+
+#[test]
+fn rebuild_options_follow_rocksdb_escaping_and_legacy_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(r"db\part#1");
+    let file = dir.path().join("default.db-options");
+    let escaped = path
+        .to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('#', "\\#");
+    let options = format!(
+        "[DBOptions]\nwal_dir = {escaped} # local\n[CFOptions \"default\"]\nnum_levels = 4 # too few for L6\n"
+    );
+    std::fs::write(&file, &options).unwrap();
+    RocksDB::check_options_file_wal_dir(&path, &file).unwrap();
+    let err = RocksDB::check_options_file_for_sst_rebuild(&path, &file).unwrap_err();
+    assert!(err.to_string().contains("num_levels=4"), "{err}");
+
+    // Legacy numeric CF options are replaced before opening the V1 target.
+    std::fs::write(&file, format!("{options}[CFOptions \"1\"]\nnum_levels=4\n")).unwrap();
+    RocksDB::validate_options_file(&file, Schema::Legacy).unwrap();
+    RocksDB::check_options_file_for_sst_rebuild(&path, &file).unwrap();
+}
+
+#[test]
 fn bulk_load_open_supports_l6_sst_files() {
     use rocksdb::ops::{GetColumnFamilys, GetPropertyCF};
 

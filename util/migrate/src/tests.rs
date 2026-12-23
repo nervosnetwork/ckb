@@ -11,7 +11,7 @@ use ckb_db_schema::{
 use ckb_systemtime::unix_time_as_millis;
 use ckb_types::{
     core::{
-        BlockBuilder, BlockExt, Capacity, EpochNumberWithFraction, HeaderBuilder,
+        BlockBuilder, BlockExt, BlockView, Capacity, EpochNumberWithFraction, HeaderBuilder,
         TransactionBuilder, capacity_bytes, hardfork::HardForks,
     },
     packed::{self, Bytes},
@@ -473,39 +473,84 @@ fn test_sst_rebuild_rejects_concurrent_lock() {
 }
 
 #[test]
-fn test_sst_rebuild_rejects_tip_mismatch_and_cleans_staging() {
-    let tmp_dir = tempfile::Builder::new()
-        .prefix("test_sst_rebuild_rejects_tip_mismatch")
-        .tempdir()
-        .unwrap();
-    let db_path = tmp_dir.as_ref().join("db");
-    let db = create_minimal_legacy_db(&db_path);
+fn test_sst_rebuild_rejects_inconsistent_canonical_index_and_cleans_staging() {
+    let chain = legacy_chain();
+    for (height, value, reason) in [
+        (1u64, None, "first missing height 1"),
+        (1, Some([9; 32]), "missing canonical header at height 1"),
+        (2, Some([9; 32]), "does not match META_TIP_HEADER_KEY"),
+        (3, Some([9; 32]), "height 3 greater than tip 2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        {
+            let db = write_legacy_chain(&path, &chain);
+            let txn = db.transaction();
+            let key = height.to_le_bytes();
+            match value {
+                Some(hash) => txn.put(legacy::COLUMN_INDEX, &key, &hash),
+                None => txn.delete(legacy::COLUMN_INDEX, &key),
+            }
+            .unwrap();
+            txn.commit().unwrap();
+        }
 
-    // Corrupt COLUMN_INDEX at height 0 so it disagrees with META_TIP_HEADER_KEY.
-    let txn = db.transaction();
-    let zero_key: packed::Uint64 = 0u64.into();
-    let wrong_hash = packed::Byte32::new([9u8; 32]);
-    txn.put(
-        legacy::COLUMN_INDEX,
-        zero_key.as_slice(),
-        wrong_hash.as_slice(),
-    )
-    .unwrap();
-    txn.commit().unwrap();
-    drop(txn);
-    drop(db);
+        let err = SstRebuild::new(path.clone()).unwrap().run().unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(!dir.path().join("db.migrating").exists());
+        assert!(!Migrate::has_pending_sst_rebuild(&path));
+        assert_eq!(RocksDB::detect_schema(&path).unwrap(), Some(Schema::Legacy));
+    }
+}
 
-    let err = SstRebuild::new(db_path.clone()).unwrap().run().unwrap_err();
+#[test]
+fn test_sst_rebuild_preserves_frozen_headers_and_forks_above_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let chain = legacy_chain();
+    let [_, frozen, tip] = &chain;
+    let fork = child_block(tip);
+    {
+        let db = write_legacy_chain(&path, &chain);
+        let txn = db.transaction();
+        // Freezing removes the body but leaves the canonical header and index.
+        let key = packed::TransactionKey::new_builder()
+            .block_hash(frozen.hash())
+            .index(0u32)
+            .build();
+        txn.delete(legacy::COLUMN_BLOCK_BODY, key.as_slice())
+            .unwrap();
+        insert_old_layout_block(&txn, &fork);
+        txn.commit().unwrap();
+    }
+
+    SstRebuild::new(path.clone()).unwrap().run().unwrap();
+    let db = RocksDB::open_existing_for_validation(&path, Schema::V1).unwrap();
     assert!(
-        err.to_string()
-            .contains("does not match META_TIP_HEADER_KEY"),
-        "{err}"
+        db.get_pinned(COLUMN_BLOCK_HEADER, &block_key(1, &frozen.hash()))
+            .unwrap()
+            .is_some()
     );
-    assert!(!tmp_dir.as_ref().join("db.migrating").exists());
-    assert!(!Migrate::has_pending_sst_rebuild(&db_path));
+    assert!(
+        db.get_pinned(COLUMN_BLOCK_BODY, &block_body_key(1, &frozen.hash(), 0))
+            .unwrap()
+            .is_none()
+    );
+    let index = db
+        .get_pinned(COLUMN_HASH_INDEX, fork.hash().as_slice())
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        RocksDB::detect_schema(&db_path).unwrap(),
-        Some(Schema::Legacy)
+        BlockHashIndexValue::decode(&index),
+        Some(BlockHashIndexValue {
+            number: 3,
+            flag: BlockIndexFlag::Fork
+        })
+    );
+    assert!(
+        db.get_pinned(COLUMN_INDEX, &block_number_key(3))
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -529,6 +574,90 @@ fn prepare_interrupted_cutover(db_path: &std::path::Path) -> std::path::PathBuf 
     let (staging, backup) = marker.trim_end().split_once('\n').unwrap();
     assert_eq!(staging, "db.migrating");
     db_path.with_file_name(backup)
+}
+
+#[test]
+fn test_sst_rebuild_preflight_rejects_regular_file_and_old_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"not a database").unwrap();
+    let err = SstRebuild::new(path).unwrap().preflight().unwrap_err();
+    assert!(err.to_string().contains("not a directory"), "{err}");
+
+    let path = dir.path().join("db");
+    create_minimal_legacy_db(&path)
+        .put_default(MIGRATION_VERSION_KEY, b"20231031000000")
+        .unwrap();
+    let err = SstRebuild::new(path).unwrap().preflight().unwrap_err();
+    assert!(
+        err.to_string().contains("older than 20231101000000"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_sst_rebuild_rejects_invalid_cutover_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let marker = crate::sst_rebuild::promoting_marker_path(&path);
+    for (contents, field) in [
+        ("../escape\nbackup\n", "migrating"),
+        ("db.migrating\nsub/dir\n", "backup"),
+        ("db.migrating\n", "backup"),
+    ] {
+        std::fs::write(&marker, contents).unwrap();
+        let err = SstRebuild::new(path.clone()).unwrap().run().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("missing a valid {field}")),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), contents);
+    }
+}
+
+#[test]
+fn test_sst_rebuild_recovery_keeps_both_databases_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let migrating = dir.path().join("db.migrating");
+    let backup = dir.path().join("backup");
+    let marker = crate::sst_rebuild::promoting_marker_path(&path);
+    let contents = "db.migrating\nbackup\n";
+    std::fs::write(&marker, contents).unwrap();
+    drop(create_minimal_legacy_db(&backup));
+    drop(RocksDB::open_in(&migrating, Schema::V1));
+
+    let reject = |reason: &str| {
+        let err = SstRebuild::new(path.clone())
+            .unwrap()
+            .run_with_post_swap(|| panic!("recovery must stop before cutover"))
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(
+            RocksDB::detect_schema(&migrating).unwrap(),
+            Some(Schema::V1)
+        );
+        assert_eq!(
+            RocksDB::detect_schema(&backup).unwrap(),
+            Some(Schema::Legacy)
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), contents);
+    };
+    reject("does not have expected migration version");
+    assert!(!path.exists());
+
+    RocksDB::open_in(&migrating, Schema::V1)
+        .put_default(
+            MIGRATION_VERSION_KEY,
+            crate::migrations::SST_REBUILD_VERSION,
+        )
+        .unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let file = path.join("keep");
+    std::fs::write(&file, b"preserve").unwrap();
+    reject("replace empty dir during recovery");
+    assert_eq!(std::fs::read(&file).unwrap(), b"preserve");
 }
 
 #[test]
@@ -1365,7 +1494,6 @@ fn create_minimal_legacy_db(db_path: &std::path::Path) -> RocksDB {
 }
 
 fn legacy_db_with_genesis_nonce(db_path: &std::path::Path, nonce: u128) -> RocksDB {
-    let db = RocksDB::open_in(db_path, Schema::Legacy);
     let genesis = BlockBuilder::default()
         .nonce(nonce)
         .transaction(
@@ -1374,19 +1502,44 @@ fn legacy_db_with_genesis_nonce(db_path: &std::path::Path, nonce: u128) -> Rocks
                 .build(),
         )
         .build_unchecked();
+    write_legacy_chain(db_path, &[genesis])
+}
+
+fn child_block(parent: &BlockView) -> BlockView {
+    let number = parent.number() + 1;
+    BlockBuilder::default()
+        .parent_hash(parent.hash())
+        .number(number)
+        .epoch(EpochNumberWithFraction::new(0, number, 10))
+        .transaction(TransactionBuilder::default().build())
+        .build()
+}
+
+fn legacy_chain() -> [BlockView; 3] {
+    let genesis = BlockBuilder::default()
+        .transaction(TransactionBuilder::default().build())
+        .build();
+    let middle = child_block(&genesis);
+    let tip = child_block(&middle);
+    [genesis, middle, tip]
+}
+
+fn write_legacy_chain(db_path: &std::path::Path, blocks: &[BlockView]) -> RocksDB {
+    let db = RocksDB::open_in(db_path, Schema::Legacy);
     let txn = db.transaction();
-    insert_old_layout_block(&txn, &genesis);
-    let zero_key: packed::Uint64 = 0u64.into();
-    txn.put(
-        legacy::COLUMN_INDEX,
-        zero_key.as_slice(),
-        genesis.hash().as_slice(),
-    )
-    .unwrap();
+    for block in blocks {
+        insert_old_layout_block(&txn, block);
+        txn.put(
+            legacy::COLUMN_INDEX,
+            &block.number().to_le_bytes(),
+            block.hash().as_slice(),
+        )
+        .unwrap();
+    }
     txn.put(
         legacy::COLUMN_META,
         META_TIP_HEADER_KEY,
-        genesis.hash().as_slice(),
+        blocks.last().unwrap().hash().as_slice(),
     )
     .unwrap();
     txn.commit().unwrap();
@@ -1396,10 +1549,7 @@ fn legacy_db_with_genesis_nonce(db_path: &std::path::Path, nonce: u128) -> Rocks
     db
 }
 
-fn insert_old_layout_block(
-    db_txn: &ckb_db::RocksDBTransaction,
-    block: &ckb_types::core::BlockView,
-) {
+fn insert_old_layout_block(db_txn: &ckb_db::RocksDBTransaction, block: &BlockView) {
     let hash = block.hash();
     let header: packed::HeaderView = block.header().into();
     let uncles: packed::UncleBlockVecView = block.uncles().into();
