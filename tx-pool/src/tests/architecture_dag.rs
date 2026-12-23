@@ -834,7 +834,6 @@ fn all_four_layers_tests_and_common_fixtures_respect_downward_boundaries() {
         (common_dir.join("store.rs"), 1, false),
         (common_dir.join("policy.rs"), 2, false),
         (common_dir.join("runtime.rs"), 3, false),
-        (src_root.join("tests/authority/residency.rs"), 1, false),
     ] {
         let src = fs::read_to_string(&file).expect("read fixture/test");
         let bad = check_test_source(max_rank, forbid_store_state, &src);
@@ -844,6 +843,50 @@ fn all_four_layers_tests_and_common_fixtures_respect_downward_boundaries() {
             file.display()
         );
     }
+
+    // Check every plain `mod <name>;` registered in `tests/authority/mod.rs` so
+    // non-`#[path]` test modules can never slip past layer boundary checks.
+    let mod_rs = fs::read_to_string(src_root.join("tests/authority/mod.rs"))
+        .expect("read tests/authority/mod.rs");
+    let plain_mod_ranks: BTreeMap<&str, u8> = BTreeMap::from([
+        ("oracle", 1),
+        ("residency", 1),
+        ("contracts", 2),
+        ("entry_metrics", 2),
+        ("membership", 2),
+        ("membership_aggregates", 2),
+        ("waiting", 2),
+        ("ingress_contracts", 3),
+    ]);
+    let mut seen_plain_mods = BTreeSet::new();
+    for line in mod_rs.lines() {
+        let trimmed = line.trim();
+        let mod_name = trimmed
+            .strip_prefix("pub(crate) mod ")
+            .or_else(|| trimmed.strip_prefix("mod "))
+            .and_then(|rest| rest.strip_suffix(';'));
+        let Some(name) = mod_name else { continue };
+        if matches!(name, "architecture_dag" | "common") {
+            continue;
+        }
+        let rank = *plain_mod_ranks.get(name).unwrap_or_else(|| {
+            panic!("unclassified plain mod `{name}` in tests/authority/mod.rs; assign its max layer rank")
+        });
+        seen_plain_mods.insert(name);
+        let file = src_root.join(format!("tests/authority/{name}.rs"));
+        let src = fs::read_to_string(&file).expect("read plain mod test");
+        let bad = check_test_source(rank, false, &src);
+        assert!(
+            bad.is_empty(),
+            "plain-mod test {} (rank {rank}) violates layer boundary: {bad:?}",
+            file.display()
+        );
+    }
+    assert_eq!(
+        seen_plain_mods.len(),
+        plain_mod_ranks.len(),
+        "plain_mod_ranks out of sync with tests/authority/mod.rs"
+    );
 
     // Recursively discover every `#[path = "..."]` test & `internal` fixture
     // attached under `core`, `policy`, and `runtime` (including nested modules).
@@ -1113,5 +1156,15 @@ fn dag_guard_catches_unit_reexport_method_and_test_layer_violations() {
         )
         .is_empty(),
         "must reject Runtime test importing common::service"
+    );
+
+    // 7. Plain-mod regression counterexamples (entry_metrics rank 2, ingress_contracts rank 3).
+    assert!(
+        !check_test_source(2, false, "use crate::service::ChainReorgArgs;").is_empty(),
+        "must reject entry_metrics (rank 2) importing crate::service::ChainReorgArgs"
+    );
+    assert!(
+        !check_test_source(3, false, "use crate::service::TxVerificationResult;").is_empty(),
+        "must reject ingress_contracts (rank 3) importing crate::service::TxVerificationResult"
     );
 }

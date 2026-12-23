@@ -206,3 +206,25 @@ fn plan_edits_and_apply_transition_handles_local_single_peer_multi_peer_and_unde
     );
     assert!(matches!(underflow, Err(Error::Fault("quota counter"))));
 }
+
+#[test]
+fn store_constructors_propagate_invalid_config_errors() {
+    let snapshot = crate::test_support::genesis_snapshot();
+    for cfg in [
+        ckb_app_config::TxPoolConfig {
+            max_tx_verify_time_ms: 0,
+            ..config()
+        },
+        ckb_app_config::TxPoolConfig {
+            max_ancestors_count: 0,
+            ..config()
+        },
+        ckb_app_config::TxPoolConfig {
+            max_tx_pool_size: usize::MAX,
+            ..config()
+        },
+    ] {
+        assert!(Store::new(Arc::clone(&snapshot), &cfg).is_err());
+        assert!(Store::with_runtime_workers(Arc::clone(&snapshot), &cfg, Some(4)).is_err());
+    }
+}
