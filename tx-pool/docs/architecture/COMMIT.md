@@ -102,10 +102,14 @@ dependency sorting and arrival-number entry construction
 lock, `Store::commit_reorg_retry` borrows `&mut plan`, checks the view and
 mutation epoch again, and executes `Commit::replace_generation_for_recovery`
 (checking expiring peer bans, proposal short-ID uniqueness and `AccountUsage`
-limits, then bulk-installing the surviving `Phase::Resolve` entries in O(K) and
-retiring the previous state/queues off-lock). On `Stale`, the discarded recovery
-plan drops outside the write lock; a writer that had already passed the gate
-can force a fresh capture.
+limits in a single in-place order-preserving pass over `plan.entries`,
+bulk-installing the surviving `Phase::Resolve` prefix while preserving active
+per-peer pacing via `Queues::take_lanes()`, and retiring previous state, queues,
+and unselected tail payloads off-lock). Full generation resets
+(`ClearScope::All` / `ClearScope::ResetTo` / `PreparedReorg::Reset`) instead
+call `Queues::take()` to clear peer pacing as well. On `Stale`, the discarded
+recovery plan drops outside the write lock; a writer that had already passed the
+gate can force a fresh capture.
 
 ### Example: replacing an input spender
 
@@ -133,6 +137,7 @@ independently of the writer.
 ```mermaid
 flowchart LR
     S["Store.state"] --> Q["Queue lanes (resolve -> verify)"]
+    S --> P["Paced peers (DeadlineCache)"]
     S --> O["Outbox.state"]
     S --> C["Budget cooldown (DeadlineCache)"]
     S --> U["BlockAssembler.candidate_uncles"] --> T["BlockAssembler.current"]

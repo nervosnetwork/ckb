@@ -266,7 +266,11 @@ changed witnesses are never blocked. `Queues` additionally uses a bounded
 peer exhausts a budget or burns
 at least 1 second of VM CPU on a transaction: honest peers and trusted work run
 ahead of the paced peer while contention exists, yet the paced peer is still
-served immediately whenever no unpaced work is runnable.
+served immediately whenever no unpaced work is runnable. Pacing deadlines are
+recorded atomically inside the committing write lock (`Commit::pace_peer`),
+survive bounded fork recovery (`Queues::take_lanes()`), and reset explicitly on
+full generation clears/resets (`Queues::take()`) so stale pre-reset jobs can
+never pollute the next generation.
 
 Shared script proofs bind witness content, VM rules and resolved input/cell-dep
 origins observable through header dependencies. Confirmation and reorg can change

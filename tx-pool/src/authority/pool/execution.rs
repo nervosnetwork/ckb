@@ -5,7 +5,7 @@ use super::{
         ingress,
         jobs::{self, Job, Resolution, Verified},
         membership,
-        model::{Error, Phase, Premises, Resolved, Source},
+        model::{Error, Phase, Premises, Resolved},
         queue::{WorkSelection, WorkStage},
         state::OwnerEdit,
     },
@@ -20,21 +20,6 @@ use ckb_script::ChunkCommand;
 use ckb_snapshot::Snapshot;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
-
-/// Remote transactions burning at least this much VM CPU trigger work-conserving
-/// soft pacing on their originating peer so honest peers are never starved.
-const PEER_PACING_CPU_THRESHOLD: Duration = Duration::from_secs(1);
-const PEER_PACING_MIN_DELAY: Duration = Duration::from_millis(200);
-const PEER_PACING_MAX_DELAY: Duration = Duration::from_secs(2);
-
-/// Outcome of attempting to commit a worker job's verification or rejection.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum JobSettlement {
-    /// The authority commit succeeded (either accepting or rejecting the job).
-    Committed,
-    /// The job became stale, superseded, or fell back to error settlement/requeue.
-    Deferred,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FullPolicy {
@@ -67,7 +52,7 @@ impl Pool {
         job: &Job,
         reject: Reject,
         premises: &Premises,
-    ) -> Result<JobSettlement, Error> {
+    ) -> Result<(), Error> {
         let result = self
             .commit_attempt(|| {
                 ingress::commit_rejection(
@@ -80,11 +65,8 @@ impl Pool {
             })
             .await;
         match result {
-            Ok(_) => Ok(JobSettlement::Committed),
-            Err(Error::Stale) => {
-                self.requeue(job).await?;
-                Ok(JobSettlement::Deferred)
-            }
+            Ok(_) => Ok(()),
+            Err(Error::Stale) => self.requeue(job).await,
             Err(error) => Err(error),
         }
     }
@@ -104,10 +86,8 @@ impl Pool {
                 if self.store.is_stopped() {
                     self.requeue(job).await
                 } else {
-                    let _ = self
-                        .reject_job(job, Reject::Full(reason.to_string()), &Premises::default())
-                        .await?;
-                    Ok(())
+                    self.reject_job(job, Reject::Full(reason.to_string()), &Premises::default())
+                        .await
                 }
             }
             error => Err(error),
@@ -140,31 +120,8 @@ impl Pool {
             return self.requeue(job).await;
         }
         match verified {
-            Ok(verified) => {
-                let spent = verified.spent_cpu();
-                if self.accept_job(job, &verified).await? == JobSettlement::Committed
-                    && spent >= PEER_PACING_CPU_THRESHOLD
-                    && let Source::Remote { origin, .. } = job.entry.source
-                {
-                    let delay = spent
-                        .checked_div(2)
-                        .unwrap_or(PEER_PACING_MAX_DELAY)
-                        .clamp(PEER_PACING_MIN_DELAY, PEER_PACING_MAX_DELAY);
-                    self.store.pace_peer(origin.peer, delay);
-                }
-                Ok(())
-            }
-            Err(Error::Rejected(reject)) => {
-                let is_budget_timeout = matches!(reject, Reject::ExcessiveVerifyTime);
-                if self.reject_job(job, reject, &resolved.premises).await?
-                    == JobSettlement::Committed
-                    && is_budget_timeout
-                    && let Source::Remote { origin, .. } = job.entry.source
-                {
-                    self.store.pace_peer(origin.peer, PEER_PACING_MAX_DELAY);
-                }
-                Ok(())
-            }
+            Ok(verified) => self.accept_job(job, &verified).await,
+            Err(Error::Rejected(reject)) => self.reject_job(job, reject, &resolved.premises).await,
             Err(error) => {
                 self.settle_job_error(job, error, FullPolicy::RejectCapacity)
                     .await
@@ -218,13 +175,9 @@ impl Pool {
         }
     }
 
-    pub(super) async fn accept_job(
-        &self,
-        job: &Job,
-        verified: &Verified,
-    ) -> Result<JobSettlement, Error> {
+    pub(super) async fn accept_job(&self, job: &Job, verified: &Verified) -> Result<(), Error> {
         if !job.current() {
-            return Ok(JobSettlement::Deferred);
+            return Ok(());
         }
         let result =
             match membership::PreparedAdmissionInput::new(&job.entry, verified, &self.config) {
@@ -238,11 +191,10 @@ impl Pool {
                 Err(error) => Err(error),
             };
         match result {
-            Ok(_receipt) => Ok(JobSettlement::Committed),
+            Ok(_receipt) => Ok(()),
             Err(error) => {
                 self.settle_job_error(job, error, FullPolicy::RejectCapacity)
-                    .await?;
-                Ok(JobSettlement::Deferred)
+                    .await
             }
         }
     }

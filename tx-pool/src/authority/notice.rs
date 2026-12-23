@@ -421,11 +421,8 @@ impl Outbox {
         }
         let mut state = self.state.lock();
         state.reserve_quota(ready.batch.charge, ready.batch.class)?;
-        let ready = prepared
-            .take()
-            .ok_or(Error::Fault("prepared notice batch"))?;
         state.append_batch(&ready.batch);
-        Ok(Some(ready.batch))
+        Ok(prepared.take().map(|ready| ready.batch))
     }
 
     #[cfg(test)]

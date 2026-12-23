@@ -4668,8 +4668,8 @@ async fn ordinary_and_fused_resolve_abort_stale_view_before_resolution_and_reque
             "fuse={fuse}: requeued entry must be runnable in resolve queue"
         );
         assert!(
-            drain.try_recv().is_none(),
-            "fuse={fuse}: stale short-circuit must emit zero relay rejections or notices"
+            drain.try_recv().is_none() && store.outbox.idle_for_test(),
+            "fuse={fuse}: stale short-circuit must enqueue zero outbox notices or relay rejections"
         );
 
         // Positive control: the freshly requeued job at the current view MUST
@@ -4693,4 +4693,215 @@ async fn ordinary_and_fused_resolve_abort_stale_view_before_resolution_and_reque
         assert!(!pool.is_faulted());
         pool.stop();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_pacing_linearizes_atomically_with_full_clear() {
+    use ckb_network::PeerIndex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    // Exercise both atomic remote pacing paths:
+    // 1. Timeout rejection (`Reject::ExcessiveVerifyTime` via `reject_job`)
+    // 2. Heavy-CPU admission (`spent_cpu >= 1s` via `accept_job`)
+    // For each path:
+    // - Interleaving `ClearScope::All` right before `state.write()` makes the
+    //   old job `Stale` and leaves the fresh generation unpaced.
+    // - A committed timeout/heavy-CPU job atomically paces `Peer(7)`, proven by
+    //   advancing `lane.cursor` to `Peer(8)` and verifying the next wrap skips
+    //   `Peer(7)` in favor of `Peer(8)`'s second tx (cannot pass via round-robin).
+    // - Once only `Peer(7)` remains, work-conserving scheduling serves it immediately.
+    // - A subsequent `ClearScope::All` clears pacing so `Peer(7)` beats `Peer(8)` again.
+    let cfg = config();
+    let store = Store::new(chain_snapshot(), &cfg).unwrap();
+    let (pool, _sink, _drain, _handle) = pool_with_store(cfg, Arc::clone(&store));
+
+    let paced_peer = PeerIndex::new(7);
+    let normal_peer = PeerIndex::new(8);
+
+    // Helper: assert `Peer(7)` IS currently paced by popping two `Peer(8)` txs
+    // consecutively (first advances cursor to Peer(8); second wraps to Peer(7)
+    // and must skip it), then verify work-conserving fallback pops `Peer(7)`.
+    let assert_peer7_paced_then_clear = |nonce_base: u32| {
+        let p_tx = funded_tx(out(&tx(nonce_base).hash()), 20_000_000_000);
+        let n_tx1 = funded_tx(out(&tx(nonce_base + 1).hash()), 20_000_000_000);
+        let n_tx2 = funded_tx(out(&tx(nonce_base + 2).hash()), 20_000_000_000);
+        ingress::commit_ingress(
+            &store,
+            Arc::new(p_tx.clone()),
+            ingress::remote_source(paced_peer, 1).unwrap(),
+        )
+        .unwrap();
+        ingress::commit_ingress(
+            &store,
+            Arc::new(n_tx1.clone()),
+            ingress::remote_source(normal_peer, 1).unwrap(),
+        )
+        .unwrap();
+        ingress::commit_ingress(
+            &store,
+            Arc::new(n_tx2.clone()),
+            ingress::remote_source(normal_peer, 1).unwrap(),
+        )
+        .unwrap();
+
+        let mut pop1 = store
+            .pop(WorkStage::Resolve, WorkSelection::Any)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pop1.entry.transaction.hash(),
+            n_tx1.hash(),
+            "pop #1 must prefer normal_peer over paced_peer"
+        );
+        pop1.mark_handled();
+        drop(pop1);
+
+        // Cursor is now at `Peer(8)`, so round-robin visits `Peer(7)` first;
+        // returning `n_tx2` proves `paced_peers` genuinely skipped `Peer(7)`.
+        let mut pop2 = store
+            .pop(WorkStage::Resolve, WorkSelection::Any)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pop2.entry.transaction.hash(),
+            n_tx2.hash(),
+            "pop #2 wraps past cursor=Peer(8) to Peer(7) and must skip paced Peer(7)"
+        );
+        pop2.mark_handled();
+        drop(pop2);
+
+        // Work-conserving: once only `Peer(7)` remains, it runs immediately.
+        let mut pop3 = store
+            .pop(WorkStage::Resolve, WorkSelection::Any)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pop3.entry.transaction.hash(), p_tx.hash());
+        pop3.mark_handled();
+        drop(pop3);
+
+        // Full generation clear wipes pacing so `Peer(7)` resumes beating `Peer(8)`.
+        chain::commit_clear(&store, ClearScope::All).unwrap();
+        let p_post = funded_tx(out(&tx(nonce_base + 3).hash()), 20_000_000_000);
+        let n_post = funded_tx(out(&tx(nonce_base + 4).hash()), 20_000_000_000);
+        ingress::commit_ingress(
+            &store,
+            Arc::new(p_post.clone()),
+            ingress::remote_source(paced_peer, 1).unwrap(),
+        )
+        .unwrap();
+        ingress::commit_ingress(
+            &store,
+            Arc::new(n_post),
+            ingress::remote_source(normal_peer, 1).unwrap(),
+        )
+        .unwrap();
+        let mut post = store
+            .pop(WorkStage::Resolve, WorkSelection::Any)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            post.entry.transaction.hash(),
+            p_post.hash(),
+            "ClearScope::All must wipe peer pacing"
+        );
+        post.mark_handled();
+        drop(post);
+        chain::commit_clear(&store, ClearScope::All).unwrap();
+    };
+
+    // --- Path 1: Timeout rejection (`reject_job`) ---
+    let slow_tx = funded_tx(out(&tx(49_801).hash()), 20_000_000_000);
+    ingress::commit_ingress(
+        &store,
+        Arc::new(slow_tx),
+        ingress::remote_source(paced_peer, 1).unwrap(),
+    )
+    .unwrap();
+    let mut stale_job = store
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .unwrap();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = Arc::clone(&fired);
+    let store_hook = Arc::clone(&store);
+    *store.before_commit.lock() = Some(Arc::new(move || {
+        if !fired_hook.swap(true, Ordering::SeqCst) {
+            chain::commit_clear(&store_hook, ClearScope::All).unwrap();
+        }
+    }));
+    pool.reject_job(
+        &stale_job,
+        Reject::ExcessiveVerifyTime,
+        &Premises::default(),
+    )
+    .await
+    .unwrap();
+    store.before_commit.lock().take();
+    stale_job.mark_handled();
+    drop(stale_job);
+    assert!(fired.load(Ordering::SeqCst));
+
+    // Pre-clear stale timeout must NOT pace `Peer(7)`.
+    let p_a = funded_tx(out(&tx(49_802).hash()), 20_000_000_000);
+    let n_a = funded_tx(out(&tx(49_803).hash()), 20_000_000_000);
+    ingress::commit_ingress(
+        &store,
+        Arc::new(p_a.clone()),
+        ingress::remote_source(paced_peer, 1).unwrap(),
+    )
+    .unwrap();
+    ingress::commit_ingress(
+        &store,
+        Arc::new(n_a),
+        ingress::remote_source(normal_peer, 1).unwrap(),
+    )
+    .unwrap();
+    let mut first = store
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first.entry.transaction.hash(),
+        p_a.hash(),
+        "stale pre-clear timeout must never write pacing into the cleared generation"
+    );
+    // Clean committed timeout MUST pace `Peer(7)` atomically.
+    pool.reject_job(&first, Reject::ExcessiveVerifyTime, &Premises::default())
+        .await
+        .unwrap();
+    first.mark_handled();
+    drop(first);
+    let mut leftover = store
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .unwrap();
+    leftover.mark_handled();
+    drop(leftover);
+    assert_peer7_paced_then_clear(49_810);
+
+    // --- Path 2: Heavy-CPU admission (`accept_job`) ---
+    let heavy_tx = funded_tx(out(&tx(49_820).hash()), 20_000_000_000);
+    ingress::commit_ingress(
+        &store,
+        Arc::new(heavy_tx.clone()),
+        ingress::remote_source(paced_peer, 1).unwrap(),
+    )
+    .unwrap();
+    let mut heavy_job = store
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .unwrap();
+    let verified = verification_fixture(&store, &heavy_job.entry, 10_000, 1_000, Status::Pending)
+        .with_spent_cpu(Duration::from_secs(2));
+    pool.accept_job(&heavy_job, &verified).await.unwrap();
+    heavy_job.mark_handled();
+    drop(heavy_job);
+    assert!(
+        store.must_owner(&heavy_tx.hash()).accepted().is_some(),
+        "heavy-CPU remote tx must commit as Accepted"
+    );
+    assert_peer7_paced_then_clear(49_830);
+
+    pool.stop();
 }

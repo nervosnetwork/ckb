@@ -427,6 +427,9 @@ pub(super) fn commit_rejection(
         })
     })
     .flatten();
+    let pacing = matches!(target, RejectTarget::Current(_))
+        .then(|| super::queue::peer_pacing_for_timeout(target.source(), &reject))
+        .flatten();
     let (_, batch) = store.commit_with(|tx| {
         tx.state().validate_premises(view, premises)?;
         if let RejectTarget::Current(expected) = target
@@ -435,12 +438,15 @@ pub(super) fn commit_rejection(
             return Err(Error::Stale);
         }
         commit_rejection_locked(tx, target, reject)?;
-        // Record remote CPU-budget cooldown only after view/premises/owner
-        // validation and rejection commit all succeed in the same write lock,
-        // so stale verification results from a previous view can never pollute
-        // the new view's cooldown table.
+        // Record remote CPU-budget cooldown and soft peer pacing only after
+        // view/premises/owner validation and rejection commit all succeed in
+        // the same write lock, so stale verification results or full
+        // generation resets can never race or pollute the next generation.
         if let Some((tx_hash, witness_hash)) = cooldown {
             tx.record_budget_cooldown(tx_hash, witness_hash);
+        }
+        if let Some((peer, delay)) = pacing {
+            tx.pace_peer(peer, delay);
         }
         Ok(())
     })?;

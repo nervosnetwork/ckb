@@ -119,18 +119,32 @@ pub(super) struct EvictionCandidate<'a> {
 ///
 /// Stored as a separate field from `EvictionPlanner::removed` so initial RBF
 /// removals and subsequent capacity-evicted members share one authoritative
-/// implementation of proposal-count, ancestor-invalidation, and protected-total
-/// bookkeeping with zero set clones.
+/// implementation with zero set clones.
+///
+/// Every protected strict ancestor `A` of the admission candidate `C` shares
+/// `C` and all surviving late descendants `L`. Decomposing each protected
+/// family into two disjoint sets:
+///
+///   shared       = C ∪ L
+///   exclusive(A) = original_surviving(A) − L
+///   family(A)    = exclusive(A) ∪ shared
+///
+/// lets a late-descendant removal update `C` and every protected ancestor in
+/// one O(1) subtraction from `shared`, eliminating per-ancestor resync loops
+/// and candidate-rank rescans while keeping the common `L = ∅` path zero-alloc.
 struct EvictionAccounting {
     remaining_pending: usize,
     remaining_gap: usize,
     all_pending: bool,
+    /// Shared virtual family `C ∪ L` owned once for `C` and all protected
+    /// strict ancestors.
+    shared: Aggregate,
     /// Strict ancestors of any removed owner whose cached descendant aggregate
     /// must be recomputed from surviving members.
     affected: FastHashSet<[u8; 32]>,
-    /// Exact virtual descendant aggregates for every protected ancestor; lookup
-    /// per candidate is O(1) while retirement updates walk strict ancestors.
-    protected_totals: FastHashMap<[u8; 32], Aggregate>,
+    /// Disjoint exclusive aggregate `original_surviving(A) − L` for each
+    /// protected strict ancestor `A`; full virtual total is `exclusive[A] + shared`.
+    exclusive: FastHashMap<[u8; 32], Aggregate>,
     anc_scratch: FastHashSet<[u8; 32]>,
     stack_scratch: Vec<[u8; 32]>,
 }
@@ -145,22 +159,19 @@ impl EvictionAccounting {
         remaining_gap: usize,
         all_pending: bool,
     ) -> Result<Self, Error> {
-        let mut protected_totals = fast_hash_map(ancestors.len());
+        let mut exclusive = fast_hash_map(ancestors.len());
         for &anc in ancestors {
             if anc != candidate_hash {
-                let total = state
-                    .descendant_aggregate(&anc)?
-                    .checked_add(candidate_own)
-                    .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
-                protected_totals.insert(anc, total);
+                exclusive.insert(anc, state.descendant_aggregate(&anc)?);
             }
         }
         Ok(Self {
             remaining_pending,
             remaining_gap,
             all_pending,
+            shared: candidate_own,
             affected: FastHashSet::default(),
-            protected_totals,
+            exclusive,
             anc_scratch: FastHashSet::default(),
             stack_scratch: Vec::new(),
         })
@@ -174,8 +185,18 @@ impl EvictionAccounting {
         self.affected.contains(hash)
     }
 
-    fn protected_total(&self, hash: &[u8; 32]) -> Option<Aggregate> {
-        self.protected_totals.get(hash).copied()
+    fn candidate_total(&self) -> Aggregate {
+        self.shared
+    }
+
+    fn protected_total(&self, hash: &[u8; 32]) -> Result<Option<Aggregate>, Error> {
+        let Some(&exclusive) = self.exclusive.get(hash) else {
+            return Ok(None);
+        };
+        exclusive
+            .checked_add(self.shared)
+            .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))
+            .map(Some)
     }
 
     fn decrement_status(&mut self, status: Status) -> Result<(), Error> {
@@ -191,7 +212,8 @@ impl EvictionAccounting {
     }
 
     /// Record one removed accepted owner into remaining status counts,
-    /// protected ancestor totals, and affected-ancestor invalidation.
+    /// protected family totals (`shared` for late descendants, `exclusive` for
+    /// ordinary members), and non-protected `affected` invalidation.
     fn record_removal(
         &mut self,
         state: &AuthorityState,
@@ -204,18 +226,15 @@ impl EvictionAccounting {
             self.decrement_status(accepted.status(&entry.transaction, state.snapshot.as_ref()))?;
         }
         let own = Aggregate::one(accepted);
-        // A late descendant belongs to every protected family, including
-        // ancestors it did not have in the live graph.
         if is_late {
-            for total in self.protected_totals.values_mut() {
-                *total = total
-                    .checked_sub(own)
-                    .ok_or(Error::Fault("aggregate underflow"))?;
-            }
+            self.shared = self
+                .shared
+                .checked_sub(own)
+                .ok_or(Error::Fault("aggregate underflow"))?;
         }
         state.strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
         for &ancestor in &self.anc_scratch {
-            if let Some(total) = self.protected_totals.get_mut(&ancestor) {
+            if let Some(total) = self.exclusive.get_mut(&ancestor) {
                 if !is_late {
                     *total = total
                         .checked_sub(own)
@@ -228,31 +247,40 @@ impl EvictionAccounting {
         Ok(())
     }
 
-    /// Include surviving late descendants in every protected ancestor family
-    /// that did not already reach them in the live graph.
-    fn account_late_descendants(
+    /// Fold all surviving late descendants into `shared`, removing any already
+    /// counted overlap from their live protected ancestors' `exclusive` totals,
+    /// and verify every protected family's combined aggregate fits without overflow.
+    fn fold_late_descendants(
         &mut self,
         state: &AuthorityState,
         candidate_hash: [u8; 32],
         late_descendants: &FastHashSet<[u8; 32]>,
         removed: &FastHashSet<[u8; 32]>,
     ) -> Result<(), Error> {
-        if self.protected_totals.is_empty() {
-            return Ok(());
-        }
         for desc in late_descendants {
             if removed.contains(desc) || *desc == candidate_hash {
                 continue;
             }
             let desc_own = Aggregate::one(state.accepted_owner(desc).ok_or(Error::Stale)?);
-            state.strict_ancestors_into(desc, &mut self.anc_scratch, &mut self.stack_scratch);
-            for (&anc, total) in &mut self.protected_totals {
-                if anc != *desc && !self.anc_scratch.contains(&anc) {
-                    *total = total
-                        .checked_add(desc_own)
-                        .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
+            self.shared = self
+                .shared
+                .checked_add(desc_own)
+                .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
+            if !self.exclusive.is_empty() {
+                state.strict_ancestors_into(desc, &mut self.anc_scratch, &mut self.stack_scratch);
+                for &anc in &self.anc_scratch {
+                    if let Some(total) = self.exclusive.get_mut(&anc) {
+                        *total = total
+                            .checked_sub(desc_own)
+                            .ok_or(Error::Fault("aggregate underflow"))?;
+                    }
                 }
             }
+        }
+        for total in self.exclusive.values() {
+            total
+                .checked_add(self.shared)
+                .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
         }
         Ok(())
     }
@@ -266,7 +294,6 @@ struct EvictionPlanner<'a> {
     candidate_accepted: &'a Accepted,
     candidate_status: Status,
     candidate_bound: EvictionRank,
-    candidate_own: Aggregate,
     candidate_rank: EvictionRank,
     late_entries: &'a FastHashMap<[u8; 32], OwnerEdit>,
     late_descendants: &'a FastHashSet<[u8; 32]>,
@@ -342,7 +369,6 @@ impl<'a> EvictionPlanner<'a> {
             candidate_accepted,
             candidate_status,
             candidate_bound,
-            candidate_own,
             candidate_rank: candidate_bound,
             late_entries,
             late_descendants,
@@ -355,8 +381,8 @@ impl<'a> EvictionPlanner<'a> {
             impact,
             base_touched,
         };
-        planner.candidate_rank = planner.compute_candidate_rank()?;
         planner.account_initial_removals()?;
+        planner.refresh_candidate_rank();
         Ok(planner)
     }
 
@@ -371,13 +397,10 @@ impl<'a> EvictionPlanner<'a> {
             .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))
     }
 
-    fn compute_candidate_rank(&self) -> Result<EvictionRank, Error> {
-        let total = self
-            .late_descendants
-            .iter()
-            .filter(|hash| !self.removed.contains(*hash))
-            .try_fold(self.candidate_own, |sum, hash| self.add_owner(sum, hash))?;
-        Ok(self.candidate_bound.with_descendants(total))
+    fn refresh_candidate_rank(&mut self) {
+        self.candidate_rank = self
+            .candidate_bound
+            .with_descendants(self.impact.candidate_total());
     }
 
     fn account_initial_removals(&mut self) -> Result<(), Error> {
@@ -386,7 +409,7 @@ impl<'a> EvictionPlanner<'a> {
             "eviction candidate cannot already be accepted"
         );
         // RBF victims are absent from both the proposal counts and the
-        // protected ancestors' virtual families. Field-split borrowing lets
+        // protected ancestors' exclusive families. Field-split borrowing lets
         // `self.impact` update while iterating `self.removed` with zero clones.
         for hash in self.removed.iter() {
             let Some(entry) = self.state.owner(hash) else {
@@ -398,7 +421,7 @@ impl<'a> EvictionPlanner<'a> {
             self.impact
                 .record_removal(self.state, hash, entry, old, false)?;
         }
-        self.impact.account_late_descendants(
+        self.impact.fold_late_descendants(
             self.state,
             self.candidate_hash,
             self.late_descendants,
@@ -544,7 +567,7 @@ impl<'a> EvictionPlanner<'a> {
             if bound >= winner {
                 continue;
             }
-            if let Some(total) = self.impact.protected_total(&bound.hash) {
+            if let Some(total) = self.impact.protected_total(&bound.hash)? {
                 let rank = bound.with_descendants(total);
                 if rank < winner {
                     winner = rank;
@@ -621,7 +644,7 @@ impl<'a> EvictionPlanner<'a> {
                 SelectedVictim::Family(family) => self.retire_family(family)?,
             };
             if late_changed {
-                self.candidate_rank = self.compute_candidate_rank()?;
+                self.refresh_candidate_rank();
             }
         }
         Ok(self.first_pending.copied())

@@ -24,6 +24,7 @@ use super::{
 };
 use crate::util::{DeadlineCache, FastHashMap};
 use ckb_app_config::TxPoolConfig;
+#[cfg(test)]
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::{
@@ -359,6 +360,7 @@ impl Store {
             )
     }
 
+    #[cfg(test)]
     pub(super) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
         self.queues.pace_peer(peer, delay);
     }

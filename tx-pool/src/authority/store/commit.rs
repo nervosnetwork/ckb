@@ -20,7 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Priority preemption barrier ensuring authoritative chain transitions never
@@ -322,40 +322,47 @@ impl Commit<'_> {
     }
 
     /// Replace the generation for bounded fork recovery: preserve the committed
-    /// hash cache, record `attached_blocks`, and install a bounded prefix of
-    /// pre-built `Phase::Resolve` recovery entries in one O(K) pass.
+    /// hash cache and peer pacing, record `attached_blocks`, filter `candidates`
+    /// in place into a surviving order-preserving prefix (leaving rejected
+    /// payloads in the tail for off-lock drop), and bulk-install that prefix.
     pub(in crate::authority) fn replace_generation_for_recovery(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         attached_blocks: &[Arc<BlockView>],
-        candidates: &[Arc<Entry>],
+        candidates: &mut [Arc<Entry>],
         notice: CommitNotice<'_>,
     ) -> Result<(), Error> {
         let next_view = self.state.next_view()?;
         self.reserve(notice)?;
         let mut usage = AccountUsage::default();
-        let mut selected = Vec::with_capacity(candidates.len());
+        let mut selected_len = 0usize;
         if !candidates.is_empty() {
             let mut seen_proposals = FastHashSet::default();
-            for entry in candidates {
-                if entry
+            for index in 0..candidates.len() {
+                let Some(entry) = candidates.get(index) else {
+                    break;
+                };
+                let keep = !entry
                     .preaccepted_peer()
                     .is_some_and(|peer| self.state.is_peer_banned(peer, self.now))
-                    || !seen_proposals.insert(proposal_key(&entry.hash_bytes()))
-                    || !usage.try_add_entry(entry, self.limits())
-                {
-                    continue;
+                    && seen_proposals.insert(proposal_key(&entry.hash_bytes()))
+                    && usage.try_add_entry(entry, self.limits());
+                if keep {
+                    candidates.swap(selected_len, index);
+                    selected_len = selected_len.saturating_add(1);
                 }
-                selected.push(Arc::clone(entry));
             }
         }
+        let (selected, _) = candidates
+            .split_at_checked(selected_len)
+            .ok_or(Error::Fault("recovery prefix"))?;
         self.state.replace_generation(
             next_snapshot,
             next_view,
             Some(RecoverySeed {
                 attached_blocks,
                 entries: selected,
-                usage: &mut usage,
+                usage,
             }),
             &self.store.queues,
             &mut self.outcome,
@@ -374,6 +381,13 @@ impl Commit<'_> {
 
     pub(in crate::authority) fn apply_ban(&mut self, peer: PeerIndex, deadline: Instant) {
         self.state.apply_ban(peer, deadline, self.now);
+    }
+
+    /// Record work-conserving soft pacing for `peer` atomically under this
+    /// commit's write lock so full generation resets linearize cleanly with
+    /// pacing updates.
+    pub(in crate::authority) fn pace_peer(&mut self, peer: PeerIndex, delay: Duration) {
+        self.store.queues.pace_peer_at(peer, delay, self.now);
     }
 
     pub(in crate::authority) fn record_budget_cooldown(

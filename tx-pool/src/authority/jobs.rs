@@ -121,6 +121,12 @@ impl Verified {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_spent_cpu(mut self, spent_cpu: Duration) -> Self {
+        self.spent_cpu = spent_cpu;
+        self
+    }
+
     pub(super) fn resolved(&self) -> &Arc<Resolved> {
         &self.resolved
     }

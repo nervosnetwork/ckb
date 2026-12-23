@@ -1,9 +1,9 @@
 //! Two factual queues with separate locks. Pop releases its lane before acquiring owner guards.
 use super::{
     budget::{ActiveBudget, ActivePermit},
-    model::{Entry, Error, FullReason, Phase},
+    model::{Entry, Error, FullReason, Phase, Source},
 };
-use crate::util::DeadlineCache;
+use crate::{error::Reject, util::DeadlineCache};
 use ckb_app_config::VerifyOrdering;
 use ckb_network::PeerIndex;
 use ckb_util::parking_lot::Mutex;
@@ -19,6 +19,45 @@ use std::{
 };
 
 const PEER_PACING_CAPACITY: usize = 256;
+/// Remote transactions burning at least this much VM CPU trigger work-conserving
+/// soft pacing on their originating peer so honest peers are never starved.
+const PEER_PACING_CPU_THRESHOLD: Duration = Duration::from_secs(1);
+const PEER_PACING_MIN_DELAY: Duration = Duration::from_millis(200);
+const PEER_PACING_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// Compute the work-conserving soft pacing penalty for a completed remote
+/// transaction verification that consumed heavy VM CPU.
+pub(super) fn peer_pacing_for_cpu(
+    source: Source,
+    spent: Duration,
+) -> Option<(PeerIndex, Duration)> {
+    if spent < PEER_PACING_CPU_THRESHOLD {
+        return None;
+    }
+    let Source::Remote { origin, .. } = source else {
+        return None;
+    };
+    let delay = spent
+        .checked_div(2)
+        .unwrap_or(PEER_PACING_MAX_DELAY)
+        .clamp(PEER_PACING_MIN_DELAY, PEER_PACING_MAX_DELAY);
+    Some((origin.peer, delay))
+}
+
+/// Compute the work-conserving soft pacing penalty for a remote transaction
+/// that exhausted the per-transaction VM CPU time budget.
+pub(super) fn peer_pacing_for_timeout(
+    source: Source,
+    reject: &Reject,
+) -> Option<(PeerIndex, Duration)> {
+    if !matches!(reject, Reject::ExcessiveVerifyTime) {
+        return None;
+    }
+    let Source::Remote { origin, .. } = source else {
+        return None;
+    };
+    Some((origin.peer, PEER_PACING_MAX_DELAY))
+}
 
 /// The queue projection of a runnable owner phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,17 +243,25 @@ impl Queues {
         }
     }
 
-    /// Softly deprioritize a remote peer for `delay` after heavy or over-budget
-    /// VM CPU consumption. Scheduling remains strictly work-conserving: if only
-    /// paced peers have runnable work, they are still served immediately.
-    pub(super) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
+    /// Softly deprioritize a remote peer for `delay` from `now` after heavy or
+    /// over-budget VM CPU consumption. Scheduling remains strictly
+    /// work-conserving: if only paced peers have runnable work, they are still
+    /// served immediately. Production callers invoke this strictly under
+    /// `Store`'s commit write lock (`Commit::pace_peer`) so full generation
+    /// resets linearize cleanly with pacing updates.
+    pub(super) fn pace_peer_at(&self, peer: PeerIndex, delay: Duration, now: Instant) {
         if delay.is_zero() {
             return;
         }
-        let Some(deadline) = Instant::now().checked_add(delay) else {
+        let Some(deadline) = now.checked_add(delay) else {
             return;
         };
         self.paced_peers.record(peer, deadline);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pace_peer(&self, peer: PeerIndex, delay: Duration) {
+        self.pace_peer_at(peer, delay, Instant::now());
     }
 
     fn add_len(&self, stage: WorkStage, count: usize) {

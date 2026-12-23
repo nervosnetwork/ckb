@@ -689,3 +689,141 @@ fn late_parent_eviction_lifts_candidate_rank_and_refunds_projected_child_charge(
     assert_eq!(pool.accepted_usage().bytes, exact_budget);
     assert!(!pool.is_faulted());
 }
+
+#[test]
+fn shared_candidate_family_matches_oracle_across_overlapping_ancestors_rbf_and_late_evictions() {
+    // Two discriminating scenarios verifying `family(A) = exclusive(A) + shared`
+    // against the independent full-graph `reference_trim` oracle:
+    //
+    // Scenario 1 (high-fee `overlap_late` + low-fee protected ancestors `a`/`b`):
+    //   With `rbf_under_a` removed initially, `shared = {cand(100), overlap_late(170), pure_late(90)}`
+    //   has rate 120.0 while `exclusive(a) = {a(10), other_under_a(10)}` has rate 10.0.
+    //   True `family(a)` rate = 380/5 = 76.0 (strictly between `u_mid_a(65)` and
+    //   `u_mid_b(85)`), whereas omitting `+ shared` yields 10.0 (< 65) and
+    //   double-counting `overlap_late` yields 91.7 (> 85). Once `other_under_a`
+    //   and `other_under_b` are evicted, `family(a)` climbs to 370/4 = 92.5 (> 85, < 120).
+    //
+    // Scenario 2 (low-fee `overlap_late(5)` evicted mid-run):
+    //   Evicting `overlap_late` subtracts from `shared` in O(1), lifting both
+    //   `cand` and protected ancestors `a`/`b` across competing `u_mid` txs.
+    for (scenario, overlap_fee, pure_fee, mid_a_fee, mid_b_fee) in [
+        (
+            "high_overlap_discriminates_shared_and_dedup",
+            170,
+            90,
+            65,
+            85,
+        ),
+        ("low_overlap_evicted_mid_run_updates_shared", 5, 110, 45, 70),
+    ] {
+        let pool = store();
+        let a = ranked_member(&pool, 11_000, 10, &[]);
+        let b = ranked_member(&pool, 11_001, 10, &[]);
+        let overlap_late = ranked_member(&pool, 11_002, overlap_fee, &[a.hash()]);
+        let pure_late = ranked_member(&pool, 11_003, pure_fee, &[]);
+        let rbf_under_a = ranked_member(&pool, 11_004, 20, &[a.hash()]);
+        let _other_under_a = ranked_member(&pool, 11_005, 10, &[a.hash()]);
+        let _other_under_b = ranked_member(&pool, 11_006, 10, &[b.hash()]);
+        let _u_low = ranked_member(&pool, 11_007, 4, &[]);
+        let _u_mid_a = ranked_member(&pool, 11_008, mid_a_fee, &[]);
+        let _u_mid_b = ranked_member(&pool, 11_009, mid_b_fee, &[]);
+        let _u_high = ranked_member(&pool, 11_010, 120, &[]);
+
+        // Patch `a` and `b` directly into `cand.accepted().parents` so
+        // `reference_trim` sees the exact connected ancestor graph `{a, b} -> cand -> L`.
+        let raw_cand = ranked_member(&store(), 11_011, 100, &[a.hash(), b.hash()]);
+        let mut cand_acc = raw_cand.accepted().unwrap().clone();
+        cand_acc.parents.insert(a.hash_bytes());
+        cand_acc.parents.insert(b.hash_bytes());
+        let cand = raw_cand.with_phase(Phase::Accepted(cand_acc));
+        assert!(cand.accepted().unwrap().parents.contains(&a.hash_bytes()));
+        assert!(cand.accepted().unwrap().parents.contains(&b.hash_bytes()));
+
+        let protected = fast_key_set([cand.hash_bytes(), a.hash_bytes(), b.hash_bytes()]);
+        let late = fast_key_set([
+            overlap_late.hash_bytes(),
+            pure_late.hash_bytes(),
+            rbf_under_a.hash_bytes(),
+        ]);
+        let protected_b32 = BTreeSet::from([cand.hash(), a.hash(), b.hash()]);
+        let late_b32 = BTreeSet::from([overlap_late.hash(), pure_late.hash(), rbf_under_a.hash()]);
+
+        let captured = pool.capture_accepted();
+        let incumbents: Members = captured
+            .owners
+            .iter()
+            .map(|owner| {
+                let hash = owner.hash();
+                if late_b32.contains(&hash) {
+                    let mut acc = owner.accepted().unwrap().clone();
+                    acc.parents.insert(cand.hash_bytes());
+                    (hash, owner.with_phase(Phase::Accepted(acc)))
+                } else {
+                    (hash, Arc::clone(owner))
+                }
+            })
+            .collect();
+        let snapshot = Arc::clone(&captured.snapshot);
+
+        let mut saw_ok = 0usize;
+        let mut saw_err = 0usize;
+        let mut saw_overlap_evicted = false;
+        for with_rbf in [false, true] {
+            for excess_items in 1..=9usize {
+                let mut actual_removed = FastHashSet::default();
+                let mut oracle_removed = BTreeSet::new();
+                if with_rbf {
+                    actual_removed.insert(rbf_under_a.hash_bytes());
+                    oracle_removed.insert(rbf_under_a.hash());
+                }
+                let actual = select_victims_simple(
+                    &pool,
+                    &cand,
+                    &protected,
+                    &late,
+                    &mut actual_removed,
+                    items_excess(excess_items),
+                )
+                .map(|_| to_byte32_set(&actual_removed));
+                let expected = reference_trim(
+                    &incumbents,
+                    &snapshot,
+                    &cand,
+                    &protected_b32,
+                    &late_b32,
+                    &oracle_removed,
+                    items_excess(excess_items),
+                );
+                assert_eq!(
+                    actual.is_ok(),
+                    expected.is_ok(),
+                    "{scenario} with_rbf={with_rbf} excess={excess_items}: ok/err mismatch"
+                );
+                match (actual, expected) {
+                    (Ok(got), Ok(want)) => {
+                        assert_eq!(
+                            got, want,
+                            "{scenario} with_rbf={with_rbf} excess={excess_items}: victim set mismatch"
+                        );
+                        if got.contains(&overlap_late.hash()) {
+                            saw_overlap_evicted = true;
+                        }
+                        saw_ok += 1;
+                    }
+                    (Err(_), Err(_)) => saw_err += 1,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        assert!(
+            saw_ok > 0 && saw_err > 0,
+            "{scenario}: sweep must hit both acceptance and rejection boundaries"
+        );
+        if overlap_fee == 5 {
+            assert!(
+                saw_overlap_evicted,
+                "{scenario}: must exercise mid-run eviction of overlapping late descendant"
+            );
+        }
+    }
+}

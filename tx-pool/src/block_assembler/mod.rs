@@ -120,6 +120,17 @@ pub(crate) struct FittedOptionalContent {
     pub(crate) total_size: usize,
 }
 
+/// Shared immutable facts across both stages of one template build pass
+/// (`TemplateDraft` -> `FittedTemplate`).
+struct TemplateContext<'a> {
+    assembler: &'a BlockAssembler,
+    snapshot: &'a Snapshot,
+    epoch: EpochExt,
+    cellbase: TransactionView,
+    extension: Option<packed::Bytes>,
+    prune: CandidateUnclePrune,
+}
+
 /// Initial block-template draft owned by one build pass of
 /// `authority::template::Driver`.
 ///
@@ -128,15 +139,10 @@ pub(crate) struct FittedOptionalContent {
 /// (`begin_template -> fit_proposals -> calc_dao -> finish`) in types so
 /// calling `finish` before fitting or fitting twice is impossible to express.
 pub(crate) struct TemplateDraft<'a> {
-    assembler: &'a BlockAssembler,
-    snapshot: &'a Snapshot,
-    epoch: EpochExt,
-    cellbase: TransactionView,
-    extension: Option<packed::Bytes>,
+    context: TemplateContext<'a>,
     maximum_bytes: usize,
     budget: OptionalContentBudget,
     prepared_uncles: Vec<UncleBlockView>,
-    prune: CandidateUnclePrune,
 }
 
 impl<'a> TemplateDraft<'a> {
@@ -153,22 +159,18 @@ impl<'a> TemplateDraft<'a> {
     ) -> Result<FittedTemplate<'a>, BlockAssemblerError> {
         let optional = self
             .budget
-            .fit_uncles(self.snapshot, proposals, self.prepared_uncles)
+            .fit_uncles(self.context.snapshot, proposals, self.prepared_uncles)
             .ok_or(BlockAssemblerError::Overflow)?;
         let tx_bytes = self
             .maximum_bytes
             .checked_sub(optional.total_size)
             .ok_or(BlockAssemblerError::Overflow)?;
+        let tx_cycles = self.context.snapshot.consensus().max_block_cycles();
         Ok(FittedTemplate {
-            assembler: self.assembler,
-            snapshot: self.snapshot,
-            epoch: self.epoch,
-            cellbase: self.cellbase,
-            extension: self.extension,
-            prune: self.prune,
+            context: self.context,
             optional,
             tx_bytes,
-            tx_cycles: self.snapshot.consensus().max_block_cycles(),
+            tx_cycles,
         })
     }
 }
@@ -177,12 +179,7 @@ impl<'a> TemplateDraft<'a> {
 /// block byte budget, exposing remaining transaction limits, DAO validation,
 /// and finalization.
 pub(crate) struct FittedTemplate<'a> {
-    assembler: &'a BlockAssembler,
-    snapshot: &'a Snapshot,
-    epoch: EpochExt,
-    cellbase: TransactionView,
-    extension: Option<packed::Bytes>,
-    prune: CandidateUnclePrune,
+    context: TemplateContext<'a>,
     optional: FittedOptionalContent,
     tx_bytes: usize,
     tx_cycles: u64,
@@ -195,7 +192,7 @@ impl FittedTemplate<'_> {
     }
 
     pub(crate) fn cellbase_hash(&self) -> [u8; 32] {
-        self.cellbase.witness_hash().unpack()
+        self.context.cellbase.witness_hash().unpack()
     }
 
     pub(crate) fn calc_dao(
@@ -203,11 +200,11 @@ impl FittedTemplate<'_> {
         owners: &mut Vec<Arc<crate::authority::Entry>>,
     ) -> Result<packed::Byte32, AnyError> {
         BlockAssembler::calc_dao(
-            self.snapshot,
-            &self.epoch,
-            self.cellbase.clone(),
+            self.context.snapshot,
+            &self.context.epoch,
+            self.context.cellbase.clone(),
             owners,
-            &self.assembler.cell_liveness_memo,
+            &self.context.assembler.cell_liveness_memo,
         )
     }
 
@@ -217,13 +214,13 @@ impl FittedTemplate<'_> {
         dao: packed::Byte32,
         source: crate::authority::TemplateSource,
     ) -> Result<(Arc<CurrentTemplate>, CandidateUnclePrune), BlockAssemblerError> {
-        let work_id = BlockAssembler::next_work_id(&self.assembler.work_id)?;
+        let work_id = BlockAssembler::next_work_id(&self.context.assembler.work_id)?;
         let current = CurrentTemplate::build(
             TemplateWork {
-                snapshot: self.snapshot,
-                epoch: &self.epoch,
-                cellbase: self.cellbase,
-                extension: self.extension,
+                snapshot: self.context.snapshot,
+                epoch: &self.context.epoch,
+                cellbase: self.context.cellbase,
+                extension: self.context.extension,
                 work_id,
                 dao,
                 current_time: unix_time_as_millis(),
@@ -232,7 +229,7 @@ impl FittedTemplate<'_> {
             &self.optional,
             source,
         )?;
-        Ok((Arc::new(current), self.prune))
+        Ok((Arc::new(current), self.context.prune))
     }
 }
 
@@ -360,15 +357,17 @@ impl BlockAssembler {
         let budget = OptionalContentBudget::new(snapshot, fixed_size, maximum_bytes)
             .ok_or(BlockAssemblerError::Overflow)?;
         Ok(TemplateDraft {
-            assembler: self,
-            snapshot,
-            epoch,
-            cellbase,
-            extension,
+            context: TemplateContext {
+                assembler: self,
+                snapshot,
+                epoch,
+                cellbase,
+                extension,
+                prune,
+            },
             maximum_bytes,
             budget,
             prepared_uncles,
-            prune,
         })
     }
 

@@ -219,7 +219,7 @@ pub(super) fn commit_recover_bounded_fork(
             tx.replace_generation_for_recovery(
                 Arc::clone(fork.snapshot),
                 &fork.attached_views,
-                &plan.entries,
+                &mut plan.entries,
                 CommitNotice::Prepared(&mut notice),
             )
         },

@@ -254,12 +254,24 @@ impl AdmissionFacts<'_> {
         admission: Admission<'_>,
         publish: PublishMode,
     ) -> Result<AdmissionReceipt, Error> {
+        let pacing = admission
+            .is_submission()
+            .then(|| {
+                super::queue::peer_pacing_for_cpu(self.candidate.source, self.verified.spent_cpu())
+            })
+            .flatten();
         let (verdict, notice) = store.commit_with_publish(publish, |tx| {
             let retire = before
                 .as_ref()
                 .filter(|entry| Arc::ptr_eq(entry, self.candidate))
                 .cloned();
-            match plan_admission_transition(tx.state(), tx.limits(), before, self, admission)? {
+            let outcome = match plan_admission_transition(
+                tx.state(),
+                tx.limits(),
+                before,
+                self,
+                admission,
+            )? {
                 PlannedAdmission::Rejected(reject) => {
                     if admission.is_submission() {
                         let target = match &retire {
@@ -271,7 +283,7 @@ impl AdmissionFacts<'_> {
                         };
                         ingress::commit_rejection_locked(tx, target, reject.clone())?;
                     }
-                    Ok(Err(reject))
+                    Err(reject)
                 }
                 PlannedAdmission::Accepted(edits, effects) => {
                     tx.commit(
@@ -279,9 +291,13 @@ impl AdmissionFacts<'_> {
                         Vec::new(),
                         CommitNotice::Effects(effects, self.candidate.source.notice_class()),
                     )?;
-                    Ok(Ok(()))
+                    Ok(())
                 }
+            };
+            if let Some((peer, delay)) = pacing {
+                tx.pace_peer(peer, delay);
             }
+            Ok(outcome)
         })?;
         Ok(AdmissionReceipt { verdict, notice })
     }

@@ -179,8 +179,8 @@ pub(super) struct Retired {
 /// [`AuthorityState::replace_generation`].
 pub(super) struct RecoverySeed<'a> {
     pub(super) attached_blocks: &'a [Arc<BlockView>],
-    pub(super) entries: Vec<Arc<Entry>>,
-    pub(super) usage: &'a mut AccountUsage,
+    pub(super) entries: &'a [Arc<Entry>],
+    pub(super) usage: AccountUsage,
 }
 
 /// Summary of post-lock notifications required after a committed mutation.
@@ -611,8 +611,8 @@ impl AuthorityState {
         fresh.proposed_revision = self.proposed_revision.wrapping_add(1);
         fresh.bans = std::mem::take(&mut self.bans);
         let preserve_pacing = recovery.is_some();
-        let resolve_entries = match recovery {
-            None => Vec::new(),
+        let resolve_entries: &[Arc<Entry>] = match recovery {
+            None => &[],
             Some(RecoverySeed {
                 attached_blocks,
                 entries,
@@ -627,12 +627,12 @@ impl AuthorityState {
                 }
                 if !entries.is_empty() {
                     fresh.owners.reserve(entries.len());
-                    for entry in &entries {
+                    for entry in entries {
                         let hash = entry.hash_bytes();
                         fresh.sync_owner_common_indexes(hash, None, Some(entry));
                         fresh.owners.insert(hash, Arc::clone(entry));
                     }
-                    fresh.usage = std::mem::take(usage);
+                    fresh.usage = usage;
                 }
                 entries
             }
@@ -644,7 +644,7 @@ impl AuthorityState {
             queues.take()
         });
         if !resolve_entries.is_empty() {
-            queues.insert_resolve_batch(&resolve_entries);
+            queues.insert_resolve_batch(resolve_entries);
         }
         outcome.template_changed = true;
         outcome.maintenance_ready = true;

@@ -108,17 +108,22 @@ impl CausalOrder {
 /// Persist every accepted body in dependency order, regardless of proposal
 /// phase. All owners participate here, including readers outside the current
 /// block. Raw cell deps cannot reconstruct expanded group members.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "Boundary check verifies dag.children.len() == dag.indegree.len() == candidates.len() and Links invariants bound every index to 0..len."
+)]
 pub(super) fn replay_order(
     candidates: &[super::Candidate<'_>],
     dag: Option<(&Links, Vec<usize>)>,
     no_spent_deps: bool,
 ) -> Result<Vec<TransactionView>, PackingError> {
     let len = candidates.len();
-    let arrival_of = |index: usize| {
-        candidates
-            .get(index)
-            .map_or(u64::MAX, |candidate| candidate.arrival)
-    };
+    if let Some((children, indegree)) = &dag
+        && (children.len() != len || indegree.len() != len)
+    {
+        return Err(PackingError::Projection);
+    }
+    let arrival_of = |index: usize| candidates[index].arrival;
     let collect_txs = |indices: Vec<usize>| -> Result<Vec<TransactionView>, PackingError> {
         indices
             .into_iter()
@@ -230,9 +235,14 @@ impl Selection<'_> {
     /// `Proposed`. Because `graph` is an acyclic causal DAG, non-`Proposed`
     /// parents never enter `ready` and keep every descendant's indegree
     /// positive.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Boundary check verifies graph.{parents,children,ancestors}.len() == candidates.len() and Links invariants bound every index to 0..len."
+    )]
     pub(super) fn causal_order(&self, graph: &Graph) -> Result<CausalOrder, PackingError> {
         let len = self.candidates.len();
-        if graph.parents.len() != len || graph.ancestors.len() != len {
+        if graph.parents.len() != len || graph.children.len() != len || graph.ancestors.len() != len
+        {
             return Err(PackingError::Projection);
         }
         let indegree: Vec<usize> = graph.parents.iter().map(<[usize]>::len).collect();
@@ -242,22 +252,12 @@ impl Selection<'_> {
             .filter(|candidate| candidate.status == Status::Proposed)
             .count();
         let eligible = TopologicalOrder::from_indegree(
-            |index| {
-                self.candidates
-                    .get(index)
-                    .is_some_and(|candidate| candidate.status == Status::Proposed)
-            },
+            |index| self.candidates[index].status == Status::Proposed,
             &graph.children,
             None,
             indegree,
             proposed_count,
-            |index| {
-                let candidate = self.candidates.get(index);
-                let ancestors = graph.ancestors.get(index).copied();
-                candidate
-                    .zip(ancestors)
-                    .map(|(candidate, ancestors)| package_order_key(index, candidate, ancestors).0)
-            },
+            |index| package_order_key(index, &self.candidates[index], graph.ancestors[index]).0,
         )?
         .ordered;
         let mut positions = vec![0; len];
