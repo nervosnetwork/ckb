@@ -907,15 +907,17 @@ The Linux CI step has a 20-minute timeout. Each round prints `threads` and
 `revision.txt` from the `p2p-dst-*` artifact (retained for 14 days).
 
 Run `make test-dst-p2p-fanout-soak` in a dedicated process on Linux or
-macOS for a ten-node check. Seeds 7 through 14 each run two four-round
+macOS for a ten-node check. Seeds 7 through 16 each run two four-round
 stages with the follower database reopened between stages. After each seed,
 all 20 SyncShared weak probes must observe release within five seconds.
 After another 200 ms the open descriptor count may exceed the first sample
 by at most two. No database LOCK file may remain open. Linux uses procfs
-and macOS uses ps and lsof. Starting at sample six, compare three-sample
-medians against the first three samples. An increase above two threads
-fails immediately. RSS must exceed the baseline by more than 64 MiB in
-all three trailing windows to fail. This tolerates short allocator spikes
+and macOS uses ps and lsof. Starting at sample six, compare the latest
+three-sample thread median against the first three samples. An increase
+above two threads fails immediately. For RSS, allow two allocator warm-up
+rounds and use the median of samples 3–5 as the baseline. All three rolling
+medians over samples 6–10 must exceed that baseline by more than 64 MiB
+to fail. This tolerates short allocator spikes
 and can miss smaller leaks. Scheduled Linux CI runs this check separately
 from the three-node workload.
 

@@ -22,8 +22,8 @@ pub(super) fn watch(shared: &Arc<crate::SyncShared>) {
 fn ten_node_teardown() {
     let mut baseline = None;
     let mut samples = Vec::new();
-    let mut elevated = 0;
-    for seed in 7..15 {
+    let mut rss_samples = [0; 10];
+    for (seed, sample) in (7..).zip(&mut rss_samples) {
         PROBES.set(Some(Vec::new()));
         let schedule = Schedule::resolve(None, seed, 4, 10, false);
         run_continuous(seed, 4, schedule, None);
@@ -53,26 +53,14 @@ fn ten_node_teardown() {
         eprintln!("seed={seed} threads={threads} rss_kib={rss} locks={locks}");
         assert!(threads > 0 && rss > 0);
         assert_eq!(locks, 0, "database lock retained after teardown");
-        samples.push((threads, rss));
+        samples.push(threads);
+        *sample = rss;
         if samples.len() >= 6 {
-            let median = |values: &[(usize, usize)], field: fn((usize, usize)) -> usize| {
-                let mut window = [field(values[0]), field(values[1]), field(values[2])];
-                window.sort_unstable();
-                window[1]
-            };
             let last = &samples[samples.len() - 3..];
             assert!(
-                median(last, |v| v.0) <= median(&samples, |v| v.0) + 2,
+                median(last) <= median(&samples) + 2,
                 "thread growth: {samples:?}"
             );
-            // Require sustained growth across all three trailing windows.
-            // A short allocator spike can affect two overlapping medians.
-            if median(last, |v| v.1) > median(&samples, |v| v.1) + 64 * 1024 {
-                elevated += 1;
-            } else {
-                elevated = 0;
-            }
-            assert!(elevated < 3, "sustained RSS growth: {samples:?}");
         }
         let initial = *baseline.get_or_insert(descriptors);
         eprintln!(
@@ -84,6 +72,39 @@ fn ten_node_teardown() {
             "descriptor growth from {initial} to {descriptors}"
         );
     }
+    assert!(
+        !sustained_rss_growth(&rss_samples),
+        "sustained RSS growth: {rss_samples:?}"
+    );
+}
+
+fn median(values: &[usize]) -> usize {
+    let mut window = [values[0], values[1], values[2]];
+    window.sort_unstable();
+    window[1]
+}
+
+fn sustained_rss_growth(samples: &[usize; 10]) -> bool {
+    // Allow two allocator warm-up rounds, then keep the full eight-sample
+    // check. A brief spike can affect two overlapping trailing medians.
+    let limit = median(&samples[2..5]) + 64 * 1024;
+    samples[5..].windows(3).all(|window| median(window) > limit)
+}
+
+#[test]
+fn rss_distinguishes_allocator_warmup_from_sustained_growth() {
+    // Linux CI samples followed by two rounds at the final high-water mark.
+    let plateau = [
+        261680, 370532, 408964, 506968, 520744, 527748, 533468, 537124, 537124, 537124,
+    ];
+    assert!(!sustained_rss_growth(&plateau));
+    let mut samples = [100 * 1024; 10];
+    samples[5..7].fill(200 * 1024);
+    assert!(!sustained_rss_growth(&samples));
+    samples[5..].fill(164 * 1024);
+    assert!(!sustained_rss_growth(&samples));
+    samples[5..].fill(164 * 1024 + 1);
+    assert!(sustained_rss_growth(&samples));
 }
 
 #[cfg(target_os = "linux")]

@@ -17,6 +17,47 @@ struct Node {
     chain: ChainServiceScope,
 }
 
+// Chain workers run on OS threads. Wait in wall time without advancing the
+// simulated clock or preventing the host from servicing notifications.
+async fn wait_for_chain_worker(stage: &'static str, ready: impl Fn() -> bool + Send + 'static) {
+    if ready() {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        while !ready() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for {stage}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        now,
+        tokio::time::Instant::now(),
+        "clock advanced during {stage}"
+    );
+}
+
+#[test]
+fn chain_worker_wait_keeps_the_host_running_at_the_same_tick() {
+    let mut sim = turmoil::Builder::new().rng_seed(7).build();
+    sim.client("peer", async {
+        let ready = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&ready);
+        tokio::spawn(async move { signal.store(true, Ordering::Release) });
+        let start = tokio::time::Instant::now();
+        wait_for_chain_worker("test worker", move || ready.load(Ordering::Acquire)).await;
+        assert_eq!(tokio::time::Instant::now(), start);
+        Ok(())
+    });
+    sim.run().unwrap();
+}
+
 impl Node {
     async fn new(consensus: Consensus, height: u64) -> Self {
         let handle = ckb_async_runtime::Handle::new(tokio::runtime::Handle::current(), None);
@@ -35,6 +76,12 @@ impl Node {
     }
 
     async fn start(shared: Arc<crate::SyncShared>, chain: ChainServiceScope) -> Self {
+        // Sync skips fetch notifications while the startup scan is running.
+        let controller = chain.chain_controller().clone();
+        wait_for_chain_worker("startup scan", move || {
+            !controller.is_verifying_unverified_blocks_on_startup()
+        })
+        .await;
         shared.use_simulation_clock(1_000);
         let mut sync = Synchronizer::new(chain.chain_controller().clone(), shared);
         sync.inline_blocking_for_simulation();
@@ -106,6 +153,19 @@ impl Node {
     }
 
     async fn request(&mut self, peer: PeerIndex, socket: &mut TcpStream, token: u64) {
+        if token == NOT_IBD_BLOCK_FETCH_TOKEN {
+            // The verifier publishes the tip before clearing its transient
+            // status and header. A fetch in between can request the tip again.
+            let shared = Arc::clone(self.sync.shared());
+            let tip = shared.active_chain().tip_header().hash();
+            wait_for_chain_worker("verified tip cleanup", move || {
+                shared
+                    .shared()
+                    .get_block_status(&tip)
+                    .contains(ckb_shared::block_status::BlockStatus::BLOCK_VALID)
+            })
+            .await;
+        }
         self.record(format!("notify {token}"));
         self.sync
             .notify(Arc::clone(&self.context) as _, token)
