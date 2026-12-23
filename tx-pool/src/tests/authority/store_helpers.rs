@@ -63,7 +63,7 @@ impl Store {
         )
     }
 
-    pub(crate) fn owner_usage(&self) -> crate::core::limits::OwnerUsage {
+    pub(crate) fn owner_usage(&self) -> super::OwnerUsage {
         self.state.read().usage.to_owner_usage()
     }
 

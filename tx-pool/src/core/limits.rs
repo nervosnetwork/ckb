@@ -278,5 +278,3 @@ impl Limits {
 #[cfg(test)]
 #[path = "../tests/authority/budget.rs"]
 pub(in crate::core) mod tests;
-#[cfg(test)]
-pub(crate) use tests::OwnerUsage;

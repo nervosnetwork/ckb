@@ -153,7 +153,7 @@ disabling spinning under multi-worker concurrency or idle periods. Cold-start
 creation of the first OS worker commits atomically with accepting its caller's
 task, so a thread-creation failure only returns that caller's task and never
 strands acknowledged work. CPU capacity is always released before settlement,
-while the separate active-memory permit remains with its Job or direct request.
+while the separate active-memory permit remains with its [`WorkClaim`](../../src/core/store/claim.rs) or direct request.
 The sole effect publisher runs on a dedicated `TxPoolPublisher` OS thread
 (isolating external callbacks, `RecentReject` RocksDB writes, peer bans and
 block updates completely from `ComputePool` workers, falling back to Tokio's
@@ -207,7 +207,7 @@ driver. None consumes an ordinary transaction handler: those handlers may all be
 waiting for the block consumer to resume verification. An IBD update completes
 after earlier chain publication and before its caller releases the pause.
 
-Pausing changes execution permission without retiring a transaction or its Job.
+Pausing changes execution permission without retiring a transaction or its [`WorkClaim`](../../src/core/store/claim.rs).
 A running background VM cooperatively suspends with its scheduler state, consumed
 cycles and memory reservation retained while releasing its held compute permit
 (`PermitLease`) back to `Pool::cpu` so local RPC work never starves behind

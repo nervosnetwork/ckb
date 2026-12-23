@@ -1,9 +1,15 @@
-use super::*;
-use crate::tests::common::{
-    store::{insert_accepted_leaf, store},
-    txs::{config, output_tx, tx},
+use crate::{
+    component::sort_key::{AncestorsScoreSortKey, TransactionPriority},
+    core::{entry::Status, ranks::RankedPriorities},
+    tests::common::{
+        store::{insert_accepted_leaf, store},
+        txs::{config, output_tx, tx},
+    },
 };
-use ckb_types::packed::Byte32;
+use ckb_types::{
+    core::{Capacity, tx_pool::get_transaction_weight},
+    packed::Byte32,
+};
 
 #[test]
 fn chunked_ranks_match_sorted_reference_across_splits_and_removals() {
@@ -140,6 +146,6 @@ fn invalidation_retires_ranks_off_lock_and_rejects_stale_install() {
         ancestors_fee: b_val.fee,
         ancestors_weight: weight,
     };
-    assert_eq!(ranks.by_hash.len(), 3);
+    assert_eq!(ranks.tracked_len_for_test(), 3);
     assert_eq!(ranks.rank(hash_key(&b), b_owner.arrival, &score), 2);
 }

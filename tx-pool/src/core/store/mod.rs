@@ -47,9 +47,23 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[cfg(any(test, feature = "internal"))]
+#[path = "../../tests/authority/store_internal.rs"]
+mod internal;
+
 #[cfg(test)]
 #[path = "../../tests/authority/store_helpers.rs"]
 mod helpers;
+
+#[cfg(test)]
+#[path = "../../tests/authority/store_budget.rs"]
+mod store_budget;
+#[cfg(test)]
+pub(crate) use store_budget::OwnerUsage;
+
+#[cfg(test)]
+#[path = "../../tests/authority/ranks.rs"]
+mod rank_tests;
 
 /// Single-lock batched read observation for transaction resolution.
 ///

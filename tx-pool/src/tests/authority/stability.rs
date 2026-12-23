@@ -7,7 +7,7 @@ use crate::{
     callback::Callbacks,
     core::{
         entry::{Entry, Phase},
-        limits::OwnerUsage,
+        store::OwnerUsage,
     },
     error::Reject,
     network::TxPoolNetwork,

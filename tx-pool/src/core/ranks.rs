@@ -335,8 +335,9 @@ impl RankedPriorities {
             target_ancestors,
         ))
     }
-}
 
-#[cfg(test)]
-#[path = "../tests/authority/ranks.rs"]
-mod tests;
+    #[cfg(test)]
+    pub(in crate::core) fn tracked_len_for_test(&self) -> usize {
+        self.by_hash.len()
+    }
+}

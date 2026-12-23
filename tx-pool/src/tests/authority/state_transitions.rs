@@ -6,10 +6,9 @@ use crate::{
             Accepted, AcceptedResolution, Aggregate, Amount, Entry, Error, Phase, Premises,
             RecoveryTriggers, RemoteOrigin, Source, Status, VerifiedScripts, hash_key,
         },
-        limits::OwnerUsage,
         ranks::EvictionKey,
         state::OwnerEdit,
-        store::Store,
+        store::{OwnerUsage, Store},
     },
     tests::common::{
         policy::{Admission, commit_admission, commit_verified},

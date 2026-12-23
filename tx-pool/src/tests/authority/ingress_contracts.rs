@@ -2,7 +2,7 @@ use super::common::{policy::*, store::*, txs::*};
 use crate::{
     core::{
         entry::{Error, FullReason, Phase, Premises, RecoveryTriggers, Source, Status, hash_key},
-        outbox::{Class, Effect},
+        outbox::{Class, Effect, TxVerificationResult},
         queue::{WorkSelection, WorkStage},
         store::Store,
     },
@@ -12,7 +12,6 @@ use crate::{
         ingress, membership,
     },
     runtime::{compute::ComputePermit, jobs},
-    service::TxVerificationResult,
 };
 use ckb_types::{packed::OutPoint, prelude::*};
 use std::sync::Arc;

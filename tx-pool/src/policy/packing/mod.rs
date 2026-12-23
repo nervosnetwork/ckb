@@ -367,6 +367,10 @@ fn package_order_key<'a>(
     )
 }
 
+#[cfg(any(test, feature = "internal"))]
+#[path = "../../tests/authority/packing_internal.rs"]
+mod internal;
+
 #[cfg(test)]
 #[path = "../../tests/authority/packing.rs"]
 pub(crate) mod tests;

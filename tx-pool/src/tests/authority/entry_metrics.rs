@@ -6,10 +6,9 @@ use crate::{
         store::Store,
     },
     policy::{
-        chain::{self, ClearScope},
+        chain::{self, ChainReorgArgs, ClearScope},
         membership,
     },
-    service::ChainReorgArgs,
 };
 use ckb_metrics::Encoder;
 use ckb_proposal_table::ProposalView;

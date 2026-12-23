@@ -1,93 +1,32 @@
-//! Cross-crate `feature = "internal"` and test-only authority fixtures isolated
+//! Cross-crate `feature = "internal"` and test `Pool` fixtures isolated
 //! outside production source files.
-
-use crate::{
-    TxEntry,
-    core::{
-        capture::DependencyFacts,
-        entry::{self as model, Error},
-        graph::GraphError as PackingError,
-        store::Store,
-    },
-    policy::packing::{Selection, TemplatePackingLimits},
-};
-use ckb_snapshot::Snapshot;
-use ckb_types::packed::Byte32;
-use std::sync::Arc;
 
 #[cfg(feature = "internal")]
 use super::Pool;
 #[cfg(feature = "internal")]
+use crate::TxEntry;
+#[cfg(test)]
+use crate::core::entry as model;
+#[cfg(feature = "internal")]
 use crate::core::{
     capture::Captured,
-    entry::{Entry, OutPointKey, Phase, Premises, Source, Status, fixture::verified_fixture},
+    entry::{
+        Entry, Error, OutPointKey, Phase, Premises, Source, Status, fixture::verified_fixture,
+    },
 };
 #[cfg(feature = "internal")]
-use crate::policy::{ingress::BoundedTransaction, membership};
+use crate::policy::{
+    ingress::BoundedTransaction,
+    membership,
+    packing::{Selection, TemplatePackingLimits},
+};
 #[cfg(feature = "internal")]
 use crate::util::block_offload;
+#[cfg(test)]
+use ckb_types::packed::Byte32;
 #[cfg(feature = "internal")]
 use std::collections::BTreeSet;
-
-impl Store {
-    pub(crate) fn verify_observer_task(&self, hash: &Byte32) -> Option<Box<dyn FnOnce() + Send>> {
-        let hook = self.verify_observer.lock().clone()?;
-        let hash = hash.clone();
-        Some(Box::new(move || hook(&hash)))
-    }
-
-    pub(crate) fn run_verify_observer(&self, hash: &Byte32) {
-        let hook = self.verify_observer.lock().clone();
-        if let Some(hook) = hook {
-            hook(hash);
-        }
-    }
-}
-
-impl<'a> Selection<'a> {
-    pub(crate) fn new(
-        owners: &'a [Arc<model::Entry>],
-        snapshot: &Snapshot,
-        max_ancestors: usize,
-    ) -> Result<Self, Error> {
-        Self::new_with_facts(
-            owners,
-            Some(snapshot),
-            max_ancestors,
-            DependencyFacts::default(),
-        )
-    }
-}
-
-impl Selection<'_> {
-    pub(crate) fn pack_transactions(
-        &self,
-        limits: TemplatePackingLimits,
-    ) -> Result<Vec<TxEntry>, PackingError> {
-        let candidates = self.candidates();
-        let packed = self.pack_indices(limits)?;
-        Ok(packed
-            .selected
-            .into_iter()
-            .filter_map(|index| candidates.get(index))
-            .map(|candidate| {
-                let owner = candidate.owner();
-                let accepted = candidate.accepted;
-                TxEntry::new_with_timestamp(
-                    Arc::new(
-                        accepted
-                            .resolution
-                            .to_resolved_transaction(&owner.transaction),
-                    ),
-                    accepted.scripts.cycles(),
-                    accepted.fee,
-                    accepted.size,
-                    accepted.timestamp,
-                )
-            })
-            .collect())
-    }
-}
+use std::sync::Arc;
 
 #[cfg(feature = "internal")]
 impl Pool {
