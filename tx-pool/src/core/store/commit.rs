@@ -5,7 +5,7 @@ use super::{BUDGET_COOLDOWN_TTL, Store};
 use crate::core::{
     entry::{Entry, Error, OutPointKey, Source},
     limits::Limits,
-    outbox::{ActivatedBatch, Batch, Class, Effect, PreparedBatch},
+    outbox::{Batch, Class, Effect, PreparedBatch},
     state::{
         AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit, RecoverySeed,
     },
@@ -369,7 +369,6 @@ impl Commit<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitMode {
     Standard,
-    DeferredWake,
     Reorg,
 }
 
@@ -382,22 +381,20 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.reorg.wait_if_pending();
-        self.commit_inner(operation, None, CommitMode::Standard)
+        self.commit_with_publish(operation, |_| self.outbox.notify_publisher())
     }
 
-    /// Commit an ordinary mutation and mark any outbox batch ready while
-    /// returning an RAII [`ActivatedBatch`] so `runtime::publisher::Publisher`
-    /// may attempt cooperative inline non-blocking publication before waking
-    /// the background publisher thread.
-    pub(crate) fn commit_deferred<T>(
+    /// Commit an ordinary mutation and invoke `on_activate` strictly after
+    /// releasing `state.write()` and marking any reserved batch ready, while
+    /// preserving the single post-lock completion sequence (publish -> wake
+    /// waiters -> drop retired payloads -> propagate any publication fault).
+    pub(crate) fn commit_with_publish<T>(
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
-    ) -> Result<(T, Option<ActivatedBatch>), Error> {
+        on_activate: impl FnOnce(&Arc<Batch>),
+    ) -> Result<(T, Option<Arc<Batch>>), Error> {
         self.reorg.wait_if_pending();
-        let (value, batch) = self.commit_inner(operation, None, CommitMode::DeferredWake)?;
-        let activated = batch.map(|batch| ActivatedBatch::new(batch, Arc::clone(&self.outbox)));
-        Ok((value, activated))
+        self.commit_inner(operation, None, CommitMode::Standard, on_activate)
     }
 
     /// Execute a read-only admission preview under `state.read()`, never
@@ -426,7 +423,9 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
-        self.commit_inner(operation, None, CommitMode::Reorg)
+        self.commit_inner(operation, None, CommitMode::Reorg, |_| {
+            self.outbox.notify_publisher();
+        })
     }
 
     pub(crate) fn commit_reorg_retry<P, T>(
@@ -449,6 +448,7 @@ impl Store {
                 |tx| apply(tx, &mut planned),
                 Some(&mut priority_guard),
                 CommitMode::Reorg,
+                |_| self.outbox.notify_publisher(),
             );
             // Release any unconsumed or leftover plan payloads strictly after
             // `state.write()` has unlocked.
@@ -469,6 +469,7 @@ impl Store {
         operation: impl FnOnce(&mut Commit<'_>) -> Result<T, Error>,
         priority_guard: Option<&mut Option<ReorgPriorityGuard<'_>>>,
         mode: CommitMode,
+        on_activate: impl FnOnce(&Arc<Batch>),
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
         if self.is_faulted() {
             return Err(Error::Fault("closed generation"));
@@ -537,10 +538,11 @@ impl Store {
                 return Err(error);
             }
         };
-        if let Some(batch) = &batch
-            && mode != CommitMode::DeferredWake
-        {
-            batch.activate(&self.outbox);
+        if let Some(batch) = &batch {
+            batch.mark_ready();
+            let mut wake_guard = crate::util::OnDrop::new(|| self.outbox.notify_publisher());
+            on_activate(batch);
+            wake_guard.disarm();
         }
         if outcome.template_changed {
             self.template_changed.notify_waiters();

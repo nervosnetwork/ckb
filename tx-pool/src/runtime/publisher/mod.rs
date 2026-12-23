@@ -15,7 +15,7 @@ use endpoints::RecentWrites;
 use crate::{
     core::{
         entry::Error,
-        outbox::{ActivatedBatch, Batch, Effect, Outbox, OutboxHead},
+        outbox::{Batch, Effect, Outbox, OutboxHead},
     },
     util::{OnDrop, block_offload},
 };
@@ -207,13 +207,7 @@ impl Publisher {
     /// Borrow the exclusive publisher without blocking and drain a leading
     /// ready non-blocking FIFO prefix, flat-combining contended callers onto
     /// the active holder without waking `TxPoolPublisher` unless needed.
-    pub(crate) fn publish_nonblocking_or_defer(&self, activated: ActivatedBatch) -> Arc<Batch> {
-        let batch = activated.into_disarmed_batch();
-        self.drain_nonblocking_or_defer();
-        batch
-    }
-
-    fn drain_nonblocking_or_defer(&self) {
+    pub(crate) fn drain_nonblocking_or_defer(&self) {
         for attempt in 0..2 {
             let Some(mut publisher) = self.try_lock_endpoints(attempt == 0) else {
                 if attempt > 0 {

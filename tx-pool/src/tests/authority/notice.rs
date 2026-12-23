@@ -30,10 +30,12 @@ impl Publisher {
     }
 
     fn activate_nonblocking(&self, batch: &Arc<Batch>) {
-        self.publish_nonblocking_or_defer(ActivatedBatch::new(
-            Arc::clone(batch),
-            Arc::clone(&self.outbox),
-        ));
+        batch.mark_ready();
+        self.drain_nonblocking_or_defer();
+    }
+
+    pub(crate) fn install_endpoints_for_test(&self, endpoints: Endpoints) {
+        *self.endpoints.lock() = Some(endpoints);
     }
 
     pub(crate) async fn run(

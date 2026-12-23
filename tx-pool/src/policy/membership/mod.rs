@@ -23,7 +23,7 @@ use crate::{
         },
         graph::{accepted, causal_cycle, overflow, walk_ancestor_keys},
         limits::Limits,
-        outbox::{ActivatedBatch, Batch, Class, Effect},
+        outbox::{Batch, Class, Effect},
         queue::peer_pacing_for_cpu,
         ranks::{EvictionKey, capacity_rejection},
         state::{AuthorityState, EditBatch, OwnerEdit},
@@ -138,9 +138,9 @@ impl<'a> Admission<'a> {
 
 /// Committed membership decision paired with any reserved post-lock notice batch.
 #[must_use]
-pub(crate) struct AdmissionReceipt<B = Arc<Batch>> {
+pub(crate) struct AdmissionReceipt {
     pub(crate) verdict: Result<(), Reject>,
-    pub(crate) notice: Option<B>,
+    pub(crate) notice: Option<Arc<Batch>>,
 }
 
 struct AdmissionFacts<'a> {
@@ -222,22 +222,26 @@ impl<'a> PreparedAdmissionInput<'a> {
             .compact_hash
             .get_or_insert_with(|| compact_packed(self.facts.candidate.transaction.hash_ref()));
         self.facts
-            .commit_standard(store, before, Admission::Commit { relay_hash })
+            .commit_with_publish(store, before, Admission::Commit { relay_hash }, |_| {
+                store.outbox.notify_publisher()
+            })
     }
 
-    /// Commit this prepared candidate and return an RAII [`ActivatedBatch`]
-    /// so `runtime::publisher::Publisher` may attempt inline non-blocking
-    /// publication before waking the background publisher.
-    pub(crate) fn commit_deferred(
+    /// Commit this prepared candidate with a caller-supplied post-lock
+    /// activation action (e.g., cooperative inline non-blocking publication),
+    /// executed inside `Store::commit_inner`'s unified completion boundary so
+    /// publication faults propagate to the initiating caller.
+    pub(crate) fn commit_with_publish(
         &mut self,
         store: &Store,
         before: Option<Arc<Entry>>,
-    ) -> Result<AdmissionReceipt<ActivatedBatch>, Error> {
+        on_activate: impl FnOnce(&Arc<Batch>),
+    ) -> Result<AdmissionReceipt, Error> {
         let relay_hash = self
             .compact_hash
             .get_or_insert_with(|| compact_packed(self.facts.candidate.transaction.hash_ref()));
         self.facts
-            .commit_deferred(store, before, Admission::Commit { relay_hash })
+            .commit_with_publish(store, before, Admission::Commit { relay_hash }, on_activate)
     }
 
     /// Seed an internal fixture without displacing existing owners or emitting effects.
@@ -247,7 +251,10 @@ impl<'a> PreparedAdmissionInput<'a> {
         store: &Store,
         before: Option<Arc<Entry>>,
     ) -> Result<AdmissionReceipt, Error> {
-        self.facts.commit_standard(store, before, Admission::Plug)
+        self.facts
+            .commit_with_publish(store, before, Admission::Plug, |_| {
+                store.outbox.notify_publisher();
+            })
     }
 }
 
@@ -303,27 +310,18 @@ impl AdmissionFacts<'_> {
             .flatten()
     }
 
-    fn commit_standard(
+    fn commit_with_publish(
         &self,
         store: &Store,
         before: Option<Arc<Entry>>,
         admission: Admission<'_>,
+        on_activate: impl FnOnce(&Arc<Batch>),
     ) -> Result<AdmissionReceipt, Error> {
         let pacing = self.pacing(admission);
-        let (verdict, notice) =
-            store.commit_with(|tx| self.execute_commit(tx, before, admission, pacing))?;
-        Ok(AdmissionReceipt { verdict, notice })
-    }
-
-    fn commit_deferred(
-        &self,
-        store: &Store,
-        before: Option<Arc<Entry>>,
-        admission: Admission<'_>,
-    ) -> Result<AdmissionReceipt<ActivatedBatch>, Error> {
-        let pacing = self.pacing(admission);
-        let (verdict, notice) =
-            store.commit_deferred(|tx| self.execute_commit(tx, before, admission, pacing))?;
+        let (verdict, notice) = store.commit_with_publish(
+            |tx| self.execute_commit(tx, before, admission, pacing),
+            on_activate,
+        )?;
         Ok(AdmissionReceipt { verdict, notice })
     }
 }

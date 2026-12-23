@@ -260,19 +260,10 @@ impl Pool {
     ) -> Result<membership::AdmissionReceipt, Error> {
         match decision {
             LocalDecision::Admit(verified) => {
-                let receipt = membership::PreparedAdmissionInput::new(
-                    &ctx.candidate,
-                    &verified,
-                    &self.config,
-                )?
-                .commit_deferred(&self.store, ctx.before)?;
-                let notice = receipt
-                    .notice
-                    .map(|activated| self.publisher.publish_nonblocking_or_defer(activated));
-                Ok(membership::AdmissionReceipt {
-                    verdict: receipt.verdict,
-                    notice,
-                })
+                membership::PreparedAdmissionInput::new(&ctx.candidate, &verified, &self.config)?
+                    .commit_with_publish(&self.store, ctx.before, |_| {
+                        self.publisher.drain_nonblocking_or_defer();
+                    })
             }
             LocalDecision::Reject(reject, premises) => {
                 let notice = ingress::commit_rejection(

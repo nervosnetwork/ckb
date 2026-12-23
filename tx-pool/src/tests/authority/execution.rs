@@ -4967,3 +4967,89 @@ async fn peer_pacing_linearizes_atomically_with_full_clear() {
 
     pool.stop();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_fast_inline_publish_propagates_quota_release_fault() {
+    let (pool, sink, drain, _handle) = pool_fixture();
+    let outbox = Arc::clone(&pool.store.outbox);
+    let fault_target: Arc<ckb_util::Mutex<Option<Byte32>>> = Arc::new(ckb_util::Mutex::new(None));
+    let observed_hashes: Arc<ckb_util::Mutex<Vec<Byte32>>> =
+        Arc::new(ckb_util::Mutex::new(Vec::new()));
+
+    let outbox_cb = Arc::clone(&outbox);
+    let target_cb = Arc::clone(&fault_target);
+    let hashes_cb = Arc::clone(&observed_hashes);
+    let mut callbacks = Callbacks::new();
+    callbacks.register_nonblocking(
+        Some(Box::new(move |entry| {
+            assert!(
+                !crate::util::in_state_write_for_test(),
+                "inline publication callback must execute strictly after state.write() unlocks"
+            );
+            let hash = entry.transaction().hash();
+            hashes_cb.lock().push(hash.clone());
+            if target_cb.lock().as_ref() == Some(&hash) {
+                outbox_cb.state_lock_for_test().budget.total.used.items = 0;
+            }
+        })),
+        None,
+        None,
+    );
+    // Install endpoints directly without spawning the background thread so
+    // `try_execute_local_fast` deterministically performs inline publication.
+    pool.publisher
+        .install_endpoints_for_test(endpoints(sink, callbacks));
+
+    // 1. Healthy inline fast-path commit flat-combines the parent and child
+    // batches in exact FIFO order without waking a background publisher.
+    let tx_ok = fund(&pool, 49_901);
+    let tx_ok_hash = tx_ok.hash();
+    let mut arrival_ok = None;
+    match pool.try_execute_local_fast(&bounded(tx_ok), &mut arrival_ok) {
+        LocalFastOutcome::Done(Ok(Ok(()))) => {}
+        other => panic!(
+            "expected healthy inline fast commit to finish Done(Ok(Ok(()))), got {}",
+            match other {
+                LocalFastOutcome::Done(res) => format!("Done({res:?})"),
+                LocalFastOutcome::WaitPublish { .. } => "WaitPublish".to_owned(),
+                LocalFastOutcome::RetryCapacity => "RetryCapacity".to_owned(),
+                LocalFastOutcome::FallbackAsync => "FallbackAsync".to_owned(),
+            }
+        ),
+    }
+    assert_eq!(observed_hashes.lock().len(), 2);
+    assert_eq!(observed_hashes.lock().last(), Some(&tx_ok_hash));
+    assert!(outbox.idle_for_test());
+    assert!(!pool.is_faulted());
+    let relayed = drain_relay(&drain);
+    assert!(
+        relayed.iter().any(|item| matches!(
+            item,
+            crate::service::TxVerificationResult::Ok { tx_hash, .. } if *tx_hash == tx_ok_hash
+        )),
+        "inline publication must emit relay acceptance"
+    );
+
+    // 2. Quota-release fault during inline publication of `tx_fault` must
+    // propagate Error::Fault to the initiating local RPC instead of returning
+    // Done(Ok(Ok(()))).
+    let tx_fault = fund(&pool, 49_902);
+    let tx_fault_hash = tx_fault.hash();
+    *fault_target.lock() = Some(tx_fault_hash.clone());
+    let mut arrival_fault = None;
+    match pool.try_execute_local_fast(&bounded(tx_fault), &mut arrival_fault) {
+        LocalFastOutcome::Done(Err(Error::Fault("committed projection"))) => {}
+        other => panic!(
+            "expected inline quota-release fault to propagate Error::Fault(\"committed projection\"), got {}",
+            match other {
+                LocalFastOutcome::Done(res) => format!("Done({res:?})"),
+                LocalFastOutcome::WaitPublish { .. } => "WaitPublish".to_owned(),
+                LocalFastOutcome::RetryCapacity => "RetryCapacity".to_owned(),
+                LocalFastOutcome::FallbackAsync => "FallbackAsync".to_owned(),
+            }
+        ),
+    }
+    assert_eq!(observed_hashes.lock().last(), Some(&tx_fault_hash));
+    assert!(pool.is_faulted());
+    assert!(outbox.is_faulted());
+}

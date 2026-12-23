@@ -156,13 +156,14 @@ impl Batch {
     }
 
     /// Mark this appended FIFO batch eligible for publication without yet
-    /// waking `TxPoolPublisher` (used by `ActivatedBatch` and `activate`).
+    /// waking `TxPoolPublisher` (used by `Store::commit_inner` and `activate`).
     pub(crate) fn mark_ready(&self) {
         self.ready.store(true, Ordering::SeqCst);
     }
 
     /// Open publication only after `Store::commit` has released its commit guards.
     /// An appended batch keeps its FIFO position while waiting for activation.
+    #[cfg(test)]
     pub(crate) fn activate(&self, outbox: &Outbox) {
         self.mark_ready();
         outbox.notify_publisher();
@@ -190,45 +191,6 @@ impl Batch {
                 _ = failed => {},
             }
         }
-    }
-}
-
-struct WakeOnDrop(Option<Arc<Outbox>>);
-
-impl Drop for WakeOnDrop {
-    fn drop(&mut self) {
-        if let Some(outbox) = self.0.take() {
-            outbox.notify_publisher();
-        }
-    }
-}
-
-/// RAII handle for a ready FIFO batch whose publisher wake has been deferred
-/// for cooperative inline non-blocking publication by `runtime::publisher::Publisher`.
-///
-/// Dropping `ActivatedBatch` without calling `Publisher::publish_nonblocking_or_defer`
-/// automatically wakes `TxPoolPublisher`, making forgotten activations unrepresentable.
-pub(crate) struct ActivatedBatch {
-    batch: Arc<Batch>,
-    wake: WakeOnDrop,
-}
-
-impl ActivatedBatch {
-    pub(crate) fn new(batch: Arc<Batch>, outbox: Arc<Outbox>) -> Self {
-        batch.mark_ready();
-        Self {
-            batch,
-            wake: WakeOnDrop(Some(outbox)),
-        }
-    }
-
-    /// Disarm the fallback wake guard and return the activated batch so
-    /// `runtime::publisher::Publisher` can attempt inline non-blocking drain
-    /// (which wakes the background publisher whenever needed).
-    pub(crate) fn into_disarmed_batch(self) -> Arc<Batch> {
-        let Self { batch, mut wake } = self;
-        wake.0 = None;
-        batch
     }
 }
 
