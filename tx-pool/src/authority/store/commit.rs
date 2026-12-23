@@ -3,11 +3,14 @@
 
 use super::{BUDGET_COOLDOWN_TTL, Store};
 use crate::authority::{
-    budget::Limits,
-    model::{Entry, Error, OutPointKey, Source},
+    budget::{AccountUsage, Limits},
+    model::{Entry, Error, OutPointKey, Source, proposal_key},
     notice::{Batch, Class, Effect, PreparedBatch},
-    state::{AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit},
+    state::{
+        AuthorityState, CommitOutcome, EditBatch, LifecycleProposals, OwnerEdit, RecoverySeed,
+    },
 };
+use crate::util::FastHashSet;
 use ckb_network::PeerIndex;
 use ckb_snapshot::Snapshot;
 use ckb_types::core::{BlockView, TransactionView};
@@ -68,11 +71,54 @@ impl Drop for ReorgPriorityGuard<'_> {
     }
 }
 
+/// Notice payload attached to a single-writer commit.
+///
+/// Pre-built [`PreparedBatch`]es stay owned by the caller across `Error::Full`
+/// and `Error::Stale` retries so heavy effect payloads are neither rebuilt nor
+/// dropped while holding `AuthorityState`'s write lock.
+pub(in crate::authority) enum CommitNotice<'a> {
+    None,
+    Effects(Vec<Effect>, Class),
+    Prepared(&'a mut Option<PreparedBatch>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static IN_STATE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only drop probe asserting that heavy prepared plans are never dropped
+/// while the calling thread still holds `AuthorityState`'s write lock.
+#[cfg(test)]
+pub(in crate::authority) struct OffLockDropGuard;
+
+#[cfg(test)]
+impl OffLockDropGuard {
+    pub(in crate::authority) fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for OffLockDropGuard {
+    fn drop(&mut self) {
+        assert!(
+            !IN_STATE_WRITE.with(std::cell::Cell::get),
+            "reorg plan must drop strictly after releasing state.write()"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(in crate::authority) fn in_state_write_for_test() -> bool {
+    IN_STATE_WRITE.with(std::cell::Cell::get)
+}
+
 /// Exclusive single-writer transaction context inside [`Store::commit_with`].
 ///
 /// `state` stays private so every mutation passes through a verified capability
-/// method (`preflight_edits -> outbox.commit -> apply_edits`), making bypassed
-/// preflight or unlogged index writes unrepresentable outside this module.
+/// method (`preflight -> reserve -> apply`), making bypassed preflight or
+/// unlogged index writes unrepresentable outside this module.
 pub(in crate::authority) struct Commit<'a> {
     store: &'a Store,
     state: &'a mut AuthorityState,
@@ -99,10 +145,24 @@ impl Commit<'_> {
         self.now
     }
 
-    fn reserve_prepared(&mut self, prepared: &mut Option<PreparedBatch>) -> Result<(), Error> {
-        if prepared.is_none() {
-            return Ok(());
-        }
+    fn reserve(&mut self, notice: CommitNotice<'_>) -> Result<(), Error> {
+        let mut transient;
+        let prepared = match notice {
+            CommitNotice::None => return Ok(()),
+            CommitNotice::Prepared(prepared) => {
+                if prepared.is_none() {
+                    return Ok(());
+                }
+                prepared
+            }
+            CommitNotice::Effects(effects, class) => {
+                transient = PreparedBatch::new(effects, class)?;
+                if transient.is_none() {
+                    return Ok(());
+                }
+                &mut transient
+            }
+        };
         if self.batch.is_some() {
             return Err(Error::Fault("duplicate commit notice batch"));
         }
@@ -110,17 +170,15 @@ impl Commit<'_> {
         Ok(())
     }
 
-    fn reserve_effects(&mut self, effects: Vec<Effect>, class: Class) -> Result<(), Error> {
-        let mut prepared = PreparedBatch::new(effects, class)?;
-        self.reserve_prepared(&mut prepared)
-    }
-
-    fn commit_batch_with_notice(
+    /// Atomically preflight owner edits, reserve outbox notice capacity, and
+    /// apply all state and queue transitions under this single-writer lock.
+    pub(in crate::authority) fn commit(
         &mut self,
-        edits: EditBatch,
+        edits: impl Into<EditBatch>,
         wake_keys: Vec<OutPointKey>,
-        reserve: impl FnOnce(&mut Self) -> Result<(), Error>,
+        notice: CommitNotice<'_>,
     ) -> Result<(), Error> {
+        let edits = edits.into();
         let usage = if !edits.is_empty() || !wake_keys.is_empty() {
             Some(self.state.preflight_edits(
                 edits.as_slice(),
@@ -131,7 +189,7 @@ impl Commit<'_> {
         } else {
             None
         };
-        reserve(self)?;
+        self.reserve(notice)?;
         if let Some(usage) = usage {
             self.state.apply_edits(
                 edits,
@@ -142,36 +200,6 @@ impl Commit<'_> {
             )?;
         }
         Ok(())
-    }
-
-    pub(in crate::authority) fn commit_batch(
-        &mut self,
-        edits: EditBatch,
-        wake_keys: Vec<OutPointKey>,
-        effects: Vec<Effect>,
-        class: Class,
-    ) -> Result<(), Error> {
-        self.commit_batch_with_notice(edits, wake_keys, |tx| tx.reserve_effects(effects, class))
-    }
-
-    pub(in crate::authority) fn commit_single_prepared(
-        &mut self,
-        edit: OwnerEdit,
-        notice: &mut Option<PreparedBatch>,
-    ) -> Result<(), Error> {
-        self.commit_batch_with_notice(EditBatch::one(edit), Vec::new(), |tx| {
-            tx.reserve_prepared(notice)
-        })
-    }
-
-    pub(in crate::authority) fn commit_edits(
-        &mut self,
-        edits: Vec<OwnerEdit>,
-        wake_keys: Vec<OutPointKey>,
-        effects: Vec<Effect>,
-        class: Class,
-    ) -> Result<(), Error> {
-        self.commit_batch(EditBatch::many(edits), wake_keys, effects, class)
     }
 
     /// Install the longest contiguous fresh, unbanned, within-budget
@@ -196,42 +224,113 @@ impl Commit<'_> {
         )
     }
 
-    pub(in crate::authority) fn commit_single(
-        &mut self,
-        edit: OwnerEdit,
-        effects: Vec<Effect>,
-        class: Class,
-    ) -> Result<(), Error> {
-        self.commit_batch(EditBatch::one(edit), Vec::new(), effects, class)
-    }
-
     pub(in crate::authority) fn commit_effects(
         &mut self,
         effects: Vec<Effect>,
         class: Class,
     ) -> Result<(), Error> {
-        self.reserve_effects(effects, class)
+        self.reserve(CommitNotice::Effects(effects, class))
     }
 
-    pub(in crate::authority) fn apply_lifecycle(
+    /// Atomically validate `next_view`, preflight borrowed edits, reserve
+    /// outbox notice capacity, and only then consume the planned buffers and
+    /// install the new lifecycle snapshot. Any failure leaves `edits`,
+    /// `wake_keys`, and `notice` intact for off-lock drop or retry.
+    pub(in crate::authority) fn commit_lifecycle(
         &mut self,
+        edits: &mut Vec<OwnerEdit>,
+        wake_keys: &mut Vec<OutPointKey>,
+        notice: CommitNotice<'_>,
         next_snapshot: Arc<Snapshot>,
         proposals: &LifecycleProposals,
         attached_blocks: &[Arc<BlockView>],
     ) -> Result<(), Error> {
-        self.state
-            .apply_lifecycle(next_snapshot, proposals, attached_blocks, &mut self.outcome)
+        let next_view = self.state.next_view()?;
+        let usage = if !edits.is_empty() || !wake_keys.is_empty() {
+            Some(self.state.preflight_edits(
+                edits.as_slice(),
+                self.limits(),
+                self.now,
+                wake_keys.as_slice(),
+            )?)
+        } else {
+            None
+        };
+        self.reserve(notice)?;
+        if let Some(usage) = usage {
+            let taken_edits = std::mem::take(edits);
+            let taken_wakes = std::mem::take(wake_keys);
+            self.state.apply_edits(
+                EditBatch::many(taken_edits),
+                taken_wakes,
+                usage,
+                &self.store.queues,
+                &mut self.outcome,
+            )?;
+        }
+        self.state.apply_lifecycle(
+            next_snapshot,
+            next_view,
+            proposals,
+            attached_blocks,
+            &mut self.outcome,
+        )
     }
 
+    /// Replace the entire generation with an empty state while advancing `view`.
     pub(in crate::authority) fn replace_generation(
         &mut self,
         next_snapshot: Arc<Snapshot>,
+        notice: CommitNotice<'_>,
     ) -> Result<(), Error> {
         let next_view = self.state.next_view()?;
-        self.reserve_effects(vec![Effect::reset()], Class::Critical)?;
+        self.reserve(notice)?;
         self.state.replace_generation(
             next_snapshot,
             next_view,
+            None,
+            &self.store.queues,
+            &mut self.outcome,
+        );
+        Ok(())
+    }
+
+    /// Replace the generation for bounded fork recovery: preserve the committed
+    /// hash cache, record `attached_blocks`, and install a bounded prefix of
+    /// pre-built `Phase::Resolve` recovery entries in one O(K) pass.
+    pub(in crate::authority) fn replace_generation_for_recovery(
+        &mut self,
+        next_snapshot: Arc<Snapshot>,
+        attached_blocks: &[Arc<BlockView>],
+        candidates: &[Arc<Entry>],
+        notice: CommitNotice<'_>,
+    ) -> Result<(), Error> {
+        let next_view = self.state.next_view()?;
+        self.reserve(notice)?;
+        let mut usage = AccountUsage::default();
+        let mut selected = Vec::with_capacity(candidates.len());
+        if !candidates.is_empty() {
+            let mut seen_proposals = FastHashSet::default();
+            for entry in candidates {
+                if entry
+                    .preaccepted_peer()
+                    .is_some_and(|peer| self.state.is_peer_banned(peer, self.now))
+                    || !seen_proposals.insert(proposal_key(&entry.hash_bytes()))
+                    || !usage.try_add_entry(entry, self.limits())
+                {
+                    continue;
+                }
+                selected.push(Arc::clone(entry));
+            }
+        }
+        self.state.replace_generation(
+            next_snapshot,
+            next_view,
+            Some(RecoverySeed {
+                attached_blocks,
+                entries: selected,
+                usage: &mut usage,
+            }),
             &self.store.queues,
             &mut self.outcome,
         );
@@ -339,11 +438,11 @@ impl Store {
     pub(in crate::authority) fn commit_reorg_retry<P, T>(
         &self,
         mut plan: impl FnMut() -> Result<P, Error>,
-        mut apply: impl FnMut(&mut Commit<'_>, P) -> Result<T, Error>,
+        mut apply: impl FnMut(&mut Commit<'_>, &mut P) -> Result<T, Error>,
     ) -> Result<(T, Option<Arc<Batch>>), Error> {
         let mut priority_guard = None;
         loop {
-            let planned = match plan() {
+            let mut planned = match plan() {
                 Ok(planned) => planned,
                 Err(error) => {
                     if matches!(error, Error::Fault(_)) {
@@ -352,11 +451,15 @@ impl Store {
                     return Err(error);
                 }
             };
-            match self.commit_inner(
-                |tx| apply(tx, planned),
+            let result = self.commit_inner(
+                |tx| apply(tx, &mut planned),
                 Some(&mut priority_guard),
                 CommitMode::Reorg,
-            ) {
+            );
+            // Release any unconsumed or leftover plan payloads strictly after
+            // `state.write()` has unlocked.
+            drop(planned);
+            match result {
                 Err(Error::Stale) => {
                     if priority_guard.is_none() {
                         priority_guard = Some(self.enter_reorg_priority());
@@ -383,6 +486,11 @@ impl Store {
         let mut descendants_len = 0usize;
         let result = {
             let mut state = self.state.write();
+            #[cfg(test)]
+            let _write_flag = {
+                IN_STATE_WRITE.with(|flag| flag.set(true));
+                crate::util::OnDrop::new(|| IN_STATE_WRITE.with(|flag| flag.set(false)))
+            };
             let now = Instant::now();
             if write_wait_start.is_some() {
                 write_hold_start = Some(now);

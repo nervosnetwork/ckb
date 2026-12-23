@@ -27,6 +27,48 @@ pub(super) struct PreparedGraphUpdate {
     pub(super) invalidates_ranks: bool,
 }
 
+/// Single authoritative inclusive ancestor-closure sum over any accepted graph
+/// view, reusing caller-owned traversal scratch buffers.
+pub(in crate::authority) fn sum_ancestors_with_scratch<'a>(
+    hash: &[u8; 32],
+    own: &'a Accepted,
+    limit: usize,
+    lookup: impl Fn(&[u8; 32]) -> Option<&'a Accepted>,
+    on_cycle: impl FnOnce() -> Error,
+    on_overflow: impl FnOnce() -> Error,
+    (seen, stack): (&mut FastHashSet<[u8; 32]>, &mut Vec<[u8; 32]>),
+) -> Result<Aggregate, Error> {
+    if limit == 0 {
+        return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+    }
+    if own.parents.is_empty() {
+        return Ok(Aggregate::one(own));
+    }
+    seen.clear();
+    stack.clear();
+    seen.insert(*hash);
+    let mut sum = Aggregate::one(own);
+    stack.extend(own.parents.iter().copied());
+    while let Some(parent) = stack.pop() {
+        if parent == *hash {
+            return Err(on_cycle());
+        }
+        if !seen.insert(parent) {
+            continue;
+        }
+        if seen.len() > limit {
+            return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
+        }
+        let value = lookup(&parent).ok_or(Error::Stale)?;
+        let Some(next) = sum.checked_add(Aggregate::one(value)) else {
+            return Err(on_overflow());
+        };
+        sum = next;
+        stack.extend(value.parents.iter().copied());
+    }
+    Ok(sum)
+}
+
 impl AuthorityState {
     fn accepted_children(&self, hash: &[u8; 32]) -> Result<Option<&ReaderSet>, Error> {
         if self.accepted_owner(hash).is_none() {
@@ -209,35 +251,21 @@ impl AuthorityState {
         {
             return Ok(sum);
         }
-        if limit == 0 {
-            return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
-        }
-        seen.clear();
-        stack.clear();
-        seen.insert(*hash);
-        let mut sum = Aggregate::one(own);
-        stack.extend(own.parents.iter().copied());
-        while let Some(parent) = stack.pop() {
-            if parent == *hash {
-                return Err(crate::error::Reject::Invalidated(format!(
+        sum_ancestors_with_scratch(
+            hash,
+            own,
+            limit,
+            |parent| self.accepted_owner(parent),
+            || {
+                crate::error::Reject::Invalidated(format!(
                     "accepted causal cycle through {:?}",
                     entry.transaction.hash_ref()
                 ))
-                .into());
-            }
-            if !seen.insert(parent) {
-                continue;
-            }
-            if seen.len() > limit {
-                return Err(crate::error::Reject::ExceededMaximumAncestorsCount.into());
-            }
-            let value = self.accepted_owner(&parent).ok_or(Error::Stale)?;
-            sum = sum
-                .checked_add(Aggregate::one(value))
-                .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
-            stack.extend(value.parents.iter().copied());
-        }
-        Ok(sum)
+                .into()
+            },
+            || Error::Full("membership aggregate arithmetic".into()),
+            (seen, stack),
+        )
     }
 
     /// Inclusive ancestor aggregate for one accepted owner, reusing the warm

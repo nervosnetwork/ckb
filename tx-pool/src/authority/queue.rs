@@ -382,15 +382,16 @@ impl Queues {
                     .flatten();
                 let insert_placement = self.placement(new);
                 let mut lane = self.lane(stage).lock();
-                if let Some(placement) = remove_placement
-                    && lane.remove(&placement, old)
-                {
-                    self.decrement_len(stage);
-                }
-                if let Some(placement) = insert_placement
-                    && lane.insert(&placement, new)
-                {
-                    self.increment_len(stage);
+                let removed = remove_placement
+                    .as_ref()
+                    .is_some_and(|placement| lane.remove(placement, old));
+                let inserted = insert_placement
+                    .as_ref()
+                    .is_some_and(|placement| lane.insert(placement, new));
+                match (removed, inserted) {
+                    (true, false) => self.decrement_len(stage),
+                    (false, true) => self.increment_len(stage),
+                    _ => {}
                 }
                 true
             }
@@ -416,7 +417,7 @@ impl Queues {
         selection: WorkSelection,
         budget: &Arc<ActiveBudget>,
     ) -> Result<Option<(Arc<Entry>, ActivePermit)>, Error> {
-        if stage == WorkStage::Verify && !self.has_verify_work() {
+        if !self.stage_non_empty(stage) {
             return Ok(None);
         }
         let mut lane = self.lane(stage).lock();

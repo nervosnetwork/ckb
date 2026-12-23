@@ -4377,9 +4377,12 @@ fn expiry_cursors_reverse_borrowing_wrap_around_and_deleted_cursor_target() {
     use crate::authority::store::ExpiryCursors;
     use std::collections::{BTreeSet, HashSet};
 
-    // Independent cyclic sorted-set reference oracle verifying zero duplicates,
-    // exact budget adherence, reverse borrowing, wrap-around, and deleted-cursor
-    // continuity.
+    // Independent closed-form mathematical oracle: with budget M and A/D
+    // expired candidates, the exact quotas are:
+    //   accepted_target = M - min(D, floor(M / 2))
+    //   deadline_target = M - min(A, ceil(M / 2))
+    // and each cursor resets iff available candidates fall strictly short of
+    // its target quota (an exact-budget fill preserves the last key).
     fn ref_step(
         accepted: &BTreeSet<(u64, [u8; 32])>,
         deadlines: &BTreeSet<(Instant, [u8; 32])>,
@@ -4389,62 +4392,43 @@ fn expiry_cursors_reverse_borrowing_wrap_around_and_deleted_cursor_target() {
         cur_a: &mut Option<(u64, [u8; 32])>,
         cur_d: &mut Option<(Instant, [u8; 32])>,
     ) -> Vec<[u8; 32]> {
-        fn cyclic<T: Copy + Ord>(
+        fn rotated_expired<T: Copy + Ord>(
             set: &BTreeSet<(T, [u8; 32])>,
             cur: Option<(T, [u8; 32])>,
             pred: impl Fn(T) -> bool,
         ) -> Vec<(T, [u8; 32])> {
-            let mut out = Vec::new();
-            match cur {
-                None => out.extend(set.iter().copied().take_while(|&(t, _)| pred(t))),
-                Some(k) => {
-                    out.extend(
-                        set.range((std::ops::Bound::Excluded(k), std::ops::Bound::Unbounded))
-                            .copied()
-                            .take_while(|&(t, _)| pred(t)),
-                    );
-                    out.extend(
-                        set.range((std::ops::Bound::Unbounded, std::ops::Bound::Included(k)))
-                            .copied()
-                            .take_while(|&(t, _)| pred(t)),
-                    );
-                }
-            }
+            let expired: Vec<_> = set.iter().copied().filter(|&(t, _)| pred(t)).collect();
+            let Some(k) = cur else {
+                return expired;
+            };
+            let split = expired.partition_point(|&entry| entry <= k);
+            let mut out = Vec::with_capacity(expired.len());
+            out.extend_from_slice(&expired[split..]);
+            out.extend_from_slice(&expired[..split]);
             out
         }
-        let a_list = cyclic(accepted, *cur_a, |t| t < accepted_before);
-        let d_list = cyclic(deadlines, *cur_d, |t| t <= now);
-        let mut a_idx = 0usize;
-        let mut d_idx = 0usize;
-        let mut res = Vec::new();
-        let take_a1 = a_list.len().min(max.div_ceil(2));
-        for &(_, h) in &a_list[..take_a1] {
-            res.push(h);
-        }
-        a_idx += take_a1;
-        let a_exhausted_1 = a_idx == a_list.len() && res.len() < max.div_ceil(2);
-        let take_d = d_list.len().min(max - res.len());
-        for &(_, h) in &d_list[..take_d] {
-            res.push(h);
-        }
-        d_idx += take_d;
-        let d_exhausted = d_idx == d_list.len() && res.len() < max;
-        let rem = max - res.len();
-        let take_a2 = (a_list.len() - a_idx).min(rem);
-        for &(_, h) in &a_list[a_idx..a_idx + take_a2] {
-            res.push(h);
-        }
-        a_idx += take_a2;
-        let a_exhausted_2 = rem > 0 && a_idx == a_list.len() && res.len() < max;
-        if a_exhausted_1 || a_exhausted_2 {
+        let a_list = rotated_expired(accepted, *cur_a, |t| t < accepted_before);
+        let d_list = rotated_expired(deadlines, *cur_d, |t| t <= now);
+        let accepted_target = max.saturating_sub(d_list.len().min(max / 2));
+        let deadline_target = max.saturating_sub(a_list.len().min(max.div_ceil(2)));
+        let a_take = a_list.len().min(accepted_target);
+        let d_take = d_list.len().min(deadline_target);
+        let a_first = a_take.min(max.div_ceil(2));
+
+        let mut res = Vec::with_capacity(a_take + d_take);
+        res.extend(a_list[..a_first].iter().map(|&(_, h)| h));
+        res.extend(d_list[..d_take].iter().map(|&(_, h)| h));
+        res.extend(a_list[a_first..a_take].iter().map(|&(_, h)| h));
+
+        if a_list.len() < accepted_target {
             *cur_a = None;
-        } else if a_idx > 0 {
-            *cur_a = Some(a_list[a_idx - 1]);
+        } else if a_take > 0 {
+            *cur_a = Some(a_list[a_take - 1]);
         }
-        if d_exhausted {
+        if d_list.len() < deadline_target {
             *cur_d = None;
-        } else if d_idx > 0 {
-            *cur_d = Some(d_list[d_idx - 1]);
+        } else if d_take > 0 {
+            *cur_d = Some(d_list[d_take - 1]);
         }
         res
     }
@@ -4563,8 +4547,8 @@ fn waiting_resolution_prepared_batch_survives_outbox_backpressure_without_rebuil
         Resolution::Waiting(op_keys(missing), Premises::default()),
     )
     .unwrap();
-    let prepared_ptr = change
-        .waiting_notice_ptr()
+    let prepared_weak = change
+        .waiting_notice_weak()
         .expect("remote waiting resolution must prebuild its notice batch off-lock");
 
     // Exhaust `Class::Remote` outbox quota and attempt commit 3 consecutive
@@ -4579,9 +4563,15 @@ fn waiting_resolution_prepared_batch_survives_outbox_backpressure_without_rebuil
             Ok(_) => panic!("attempt {attempt} unexpectedly succeeded under saturated outbox"),
             Err(err) => panic!("attempt {attempt} must fail with NoticeOutbox full, got {err:?}"),
         }
-        assert_eq!(
-            change.waiting_notice_ptr(),
-            Some(prepared_ptr),
+        let current = change
+            .waiting_notice_weak()
+            .and_then(|weak| weak.upgrade())
+            .expect("prepared batch must stay alive across outbox backpressure");
+        let original = prepared_weak
+            .upgrade()
+            .expect("original prepared batch must never drop or rebuild on backpressure");
+        assert!(
+            Arc::ptr_eq(&current, &original),
             "attempt {attempt} must retain the exact prebuilt batch without rebuilding or dropping"
         );
     }
@@ -4593,9 +4583,12 @@ fn waiting_resolution_prepared_batch_survives_outbox_backpressure_without_rebuil
         .commit(&job)
         .unwrap()
         .expect("waiting resolution must emit its prepared notice batch");
-    assert_eq!(Arc::as_ptr(&committed), prepared_ptr);
+    let original = prepared_weak
+        .upgrade()
+        .expect("committed batch must remain alive in outbox");
+    assert!(Arc::ptr_eq(&committed, &original));
     assert!(
-        change.waiting_notice_ptr().is_none(),
+        change.waiting_notice_weak().is_none(),
         "successful commit must consume the prepared batch"
     );
     job.mark_handled();

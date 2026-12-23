@@ -6,7 +6,6 @@ use super::{
         jobs::{self, Job, Resolution, Verified},
         membership,
         model::{Error, FullReason, Phase, Premises, Resolved, Source},
-        notice::Class,
         queue::{WorkSelection, WorkStage},
         state::OwnerEdit,
     },
@@ -52,7 +51,7 @@ impl Pool {
                     return Err(Error::Stale);
                 }
                 let edit = OwnerEdit::replace(Arc::clone(&job.entry), Arc::clone(&after))?;
-                tx.commit_single(edit, Vec::new(), Class::Trusted)
+                tx.commit(edit, Vec::new(), super::super::store::CommitNotice::None)
             });
             match result {
                 Ok(_) => return Ok(()),

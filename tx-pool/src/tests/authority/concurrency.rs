@@ -777,7 +777,11 @@ fn remaining_counter_exhaustion_and_concurrent_arrival_preserve_invariants() {
                     &owner.with_phase(Phase::Resolve),
                     crate::error::Reject::Malformed("counter fixture".into(), String::new()),
                 )?;
-                tx.commit_edits(edits, vec![key_op], vec![eff], Class::Trusted)
+                tx.commit(
+                    edits,
+                    vec![key_op],
+                    super::CommitNotice::Effects(vec![eff], Class::Trusted),
+                )
             })
             .map(|(_, b)| b)
         };
@@ -868,7 +872,7 @@ fn full_query_waits_for_an_atomic_commit_and_conflicting_inputs_admit_one_winner
                 s.commit_with(|tx| {
                     entered.send(()).unwrap();
                     wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
-                    tx.commit_edits(edits, Vec::new(), Vec::new(), Class::Trusted)
+                    tx.commit(edits, Vec::new(), super::CommitNotice::None)
                 })
             });
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1172,10 +1176,10 @@ fn transient_wake_views_release_payload_and_ranks_cannot_cross_clear() {
     let accepted = s.must_owner(&hash);
     let batch = s
         .commit_with(|tx| {
-            tx.commit_single(
+            tx.commit(
                 OwnerEdit::remove(Arc::clone(&accepted)),
-                vec![Effect::reset()],
-                Class::Trusted,
+                Vec::new(),
+                super::CommitNotice::Effects(vec![Effect::reset()], Class::Trusted),
             )
         })
         .unwrap()

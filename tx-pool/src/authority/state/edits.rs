@@ -84,6 +84,7 @@ impl OwnerEdit {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::authority) fn from_pair(
         before: Option<Arc<Entry>>,
         after: Option<Arc<Entry>>,
@@ -213,11 +214,19 @@ pub(in crate::authority) enum EditBatch {
     },
 }
 
-impl EditBatch {
-    pub(in crate::authority) fn one(edit: OwnerEdit) -> Self {
+impl From<OwnerEdit> for EditBatch {
+    fn from(edit: OwnerEdit) -> Self {
         Self::One(edit)
     }
+}
 
+impl From<Vec<OwnerEdit>> for EditBatch {
+    fn from(edits: Vec<OwnerEdit>) -> Self {
+        Self::many(edits)
+    }
+}
+
+impl EditBatch {
     pub(in crate::authority) fn many(edits: Vec<OwnerEdit>) -> Self {
         Self::many_with_first_pending(edits, None)
     }

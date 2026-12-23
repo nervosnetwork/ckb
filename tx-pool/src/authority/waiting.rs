@@ -8,7 +8,7 @@ use super::{
     model::{Entry, Error, OutPointKey, Phase, Source},
     notice::{Batch, Class, Effect},
     state::{AuthorityState, OwnerEdit},
-    store::{Store, WakePageSnapshot},
+    store::{CommitNotice, Store, WakePageSnapshot},
 };
 use crate::{error::Reject, util::FastHashMap};
 use ckb_snapshot::Snapshot;
@@ -280,7 +280,11 @@ pub(super) fn commit_page(
             }
         }
 
-        tx.commit_edits(edits, Vec::new(), effects, Class::Trusted)?;
+        tx.commit(
+            edits,
+            Vec::new(),
+            CommitNotice::Effects(effects, Class::Trusted),
+        )?;
         tx.advance_wake(&key, pass, after);
         Ok(())
     })?;

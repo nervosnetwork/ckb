@@ -479,9 +479,7 @@ fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
         }
         let cmd = command(&s, vec![spend(5026, &spent, &[])]);
         let fork = cmd.fork().unwrap();
-        let facts =
-            ChainFacts::from_blocks(&fork.detached_blocks, &fork.attached_blocks, cmd.snapshot())
-                .unwrap();
+        let facts = PreparedFork::prepare(&s, fork, cmd.snapshot()).unwrap();
         for (o, exp) in owners.iter().zip(expected) {
             let det = if o.preaccepted() {
                 o.first_spent(&facts.spent)
@@ -932,11 +930,10 @@ fn recovery_plans_preserve_bounds_proposal_windows_ordering_and_stale_retries() 
             assert!(!writer.reorg_pending());
             writer
                 .commit_reorg(|tx| {
-                    tx.commit_edits(
+                    tx.commit(
                         vec![OwnerEdit::remove(Arc::clone(&removed))],
                         vec![],
-                        vec![],
-                        Class::Critical,
+                        super::super::store::CommitNotice::None,
                     )
                 })
                 .unwrap();
@@ -1011,8 +1008,17 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
                 Status::Pending,
             )])
         };
-        pool.commit_reorg(|tx| tx.apply_lifecycle(after, &changes, &[]))
-            .unwrap();
+        pool.commit_reorg(|tx| {
+            tx.commit_lifecycle(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                super::super::store::CommitNotice::None,
+                after,
+                &changes,
+                &[],
+            )
+        })
+        .unwrap();
         assert_eq!(start(), None);
         let fresh = pool.accept_fee(output_tx(5127), 120, Status::Pending);
         assert_eq!(start(), Some(hash_key(&low)));
@@ -1053,8 +1059,17 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
         } else {
             super::super::state::LifecycleProposals::Owners(vec![(hash_key(&hash), before, after)])
         };
-        s.commit_reorg(|tx| tx.apply_lifecycle(next, &changes, &[]))
-            .unwrap();
+        s.commit_reorg(|tx| {
+            tx.commit_lifecycle(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                super::super::store::CommitNotice::None,
+                next,
+                &changes,
+                &[],
+            )
+        })
+        .unwrap();
         let order = match after {
             Status::Pending => [&hash, &pending, &gap],
             Status::Gap => [&pending, &hash, &gap],
@@ -1518,25 +1533,33 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                     band(after, Status::Proposed),
                 );
                 s.commit_with(|tx| {
-                    let prev_snapshot = Arc::clone(&tx.state().snapshot);
-                    tx.commit_edits(
-                        vec![
-                            OwnerEdit::remove(Arc::clone(&old)),
-                            OwnerEdit::insert(Arc::clone(&new)),
-                        ],
-                        Vec::new(),
-                        Vec::new(),
-                        Class::Trusted,
-                    )?;
-                    let changes = if let Some(iter) = prev_snapshot
+                    let changes = if let Some(iter) = tx
+                        .state()
+                        .snapshot
                         .proposals()
                         .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
                     {
                         super::super::state::LifecycleProposals::Raw(iter.collect())
                     } else {
-                        lifecycle_proposals_for_state(tx.state(), &next)
+                        let owner_changes = accepted_after
+                            .then_some((hash_key(&new.hash()), before, after))
+                            .filter(|(_, b, a)| b != a)
+                            .into_iter()
+                            .collect();
+                        super::super::state::LifecycleProposals::Owners(owner_changes)
                     };
-                    tx.apply_lifecycle(Arc::clone(&next), &changes, &[])
+                    let mut edits = vec![
+                        OwnerEdit::remove(Arc::clone(&old)),
+                        OwnerEdit::insert(Arc::clone(&new)),
+                    ];
+                    tx.commit_lifecycle(
+                        &mut edits,
+                        &mut Vec::new(),
+                        super::super::store::CommitNotice::None,
+                        Arc::clone(&next),
+                        &changes,
+                        &[],
+                    )
                 })
                 .unwrap();
                 assert!(
@@ -1991,5 +2014,134 @@ fn ancestor_closed_parent_confirmation_and_large_proposal_jump_emit_exact_callba
         &s,
         cfg.max_ancestors_count,
         "large proposal jump Owners delta",
+    );
+}
+
+#[test]
+fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct PlanDropProbe {
+        dropped_under_write: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for PlanDropProbe {
+        fn drop(&mut self) {
+            if super::super::store::in_state_write_for_test() {
+                self.dropped_under_write.store(true, Ordering::SeqCst);
+            }
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // 1. Direct `commit_reorg_retry` proof across Stale -> retry -> Full and Stale -> Ok.
+    let s = store();
+    let dropped_under_write = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let attempts = AtomicUsize::new(0);
+    let res: Result<((), _), Error> = s.commit_reorg_retry(
+        || {
+            Ok(PlanDropProbe {
+                dropped_under_write: Arc::clone(&dropped_under_write),
+                drops: Arc::clone(&drops),
+            })
+        },
+        |_tx, _plan| match attempts.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(Error::Stale),
+            _ => Err(Error::Full(
+                crate::authority::model::FullReason::NoticeOutbox,
+            )),
+        },
+    );
+    assert!(matches!(
+        res,
+        Err(Error::Full(
+            crate::authority::model::FullReason::NoticeOutbox
+        ))
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    assert!(
+        !dropped_under_write.load(Ordering::SeqCst),
+        "stale and failed reorg plans must drop strictly after releasing state.write()"
+    );
+
+    // 2. Real `commit_reconcile` forced `Stale` via `before_commit` drops its
+    //    `ReconcilePlan` (guarded by `OffLockDropGuard`) strictly outside `state.write()`.
+    let cfg = config();
+    let s = store();
+    let a = s.accept_pending(output_tx(52_001));
+    let b = s.accept_pending(output_tx(52_002));
+    let cmd = command(&s, vec![s.must_owner(&a).transaction.as_ref().clone()]);
+    let racer = Arc::clone(&s);
+    let removed = s.must_owner(&b);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_obs = Arc::clone(&hits);
+    *s.before_commit.lock() = Some(Arc::new(move || {
+        if hits_obs.fetch_add(1, Ordering::SeqCst) == 0 {
+            racer
+                .commit_reorg(|tx| {
+                    tx.commit(
+                        OwnerEdit::remove(Arc::clone(&removed)),
+                        Vec::new(),
+                        super::super::store::CommitNotice::None,
+                    )
+                })
+                .unwrap();
+        } else {
+            racer.before_commit.lock().take();
+        }
+    }));
+    commit_reconcile(&s, &cmd, &cfg).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(s.owner_of(&a).is_none() && s.owner_of(&b).is_none() && !s.reorg_pending());
+    super::super::tests::oracle::assert_store_invariants(
+        &s,
+        cfg.max_ancestors_count,
+        "stale reconcile off-lock drop",
+    );
+
+    // 3. Real `commit_recover_bounded` forced `Stale` via `before_commit` drops
+    //    its `RecoveryPlan` (guarded by `OffLockDropGuard`) strictly outside
+    //    `state.write()` and preserves committed hashes in O(K) `replace_generation`.
+    let s = store();
+    let keep = s.accept_pending(output_tx(52_010));
+    let drop_mid = s.accept_pending(output_tx(52_011));
+    let att_tx = output_tx(52_012);
+    let cmd = command(&s, vec![att_tx.clone()]);
+    let racer = Arc::clone(&s);
+    let removed = s.must_owner(&drop_mid);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_obs = Arc::clone(&hits);
+    *s.before_commit.lock() = Some(Arc::new(move || {
+        if hits_obs.fetch_add(1, Ordering::SeqCst) == 0 {
+            racer
+                .commit_reorg(|tx| {
+                    tx.commit(
+                        OwnerEdit::remove(Arc::clone(&removed)),
+                        Vec::new(),
+                        super::super::store::CommitNotice::None,
+                    )
+                })
+                .unwrap();
+        } else {
+            racer.before_commit.lock().take();
+        }
+    }));
+    commit_recover_bounded(&s, &cmd).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(s.owner_of(&drop_mid).is_none());
+    assert!(matches!(s.must_owner(&keep).phase, Phase::Resolve));
+    assert_eq!(
+        s.state_read()
+            .committed
+            .peek(&crate::authority::model::proposal_key(&hash_key(
+                &att_tx.hash()
+            ))),
+        Some(&hash_key(&att_tx.hash()))
+    );
+    super::super::tests::oracle::assert_store_invariants(
+        &s,
+        cfg.max_ancestors_count,
+        "stale bounded recovery off-lock drop",
     );
 }

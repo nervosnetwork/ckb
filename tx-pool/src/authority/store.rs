@@ -8,7 +8,9 @@
 mod commit;
 
 pub(super) use super::residency::materialize_pool_cell;
-pub(super) use commit::{Commit, PublishMode};
+pub(super) use commit::{Commit, CommitNotice, PublishMode};
+#[cfg(test)]
+pub(super) use commit::{OffLockDropGuard, in_state_write_for_test};
 
 use super::{
     budget::{ActiveBudget, Limits},
@@ -33,7 +35,7 @@ use ckb_util::parking_lot::Mutex;
 use ckb_util::parking_lot::{RwLock, RwLockReadGuard};
 use commit::ReorgGate;
 use std::{
-    collections::{BTreeSet, btree_set},
+    collections::BTreeSet,
     ops::Bound::{Excluded, Included, Unbounded},
     sync::{
         Arc,
@@ -108,95 +110,48 @@ pub(super) struct ExpiryCursors {
 }
 
 /// Single-pass cyclic iterator over expired keys in one ordered `BTreeSet`
-/// index, starting strictly after the previous cursor and wrapping at most once
-/// to `..=cursor` so every expired entry is visited at most once per tick.
-struct CyclicExpiredIter<'a, T: Copy + Ord, F> {
-    first: btree_set::Range<'a, (T, [u8; 32])>,
-    wrap: Option<btree_set::Range<'a, (T, [u8; 32])>>,
-    is_expired: F,
+/// index, starting strictly after `cursor` and wrapping at most once to
+/// `..=cursor` so every expired entry is visited at most once per tick.
+fn cyclic_expired<'a, T: Copy + Ord>(
+    index: &'a BTreeSet<(T, [u8; 32])>,
+    cursor: Option<(T, [u8; 32])>,
+    is_expired: impl Fn(T) -> bool + Copy + 'a,
+) -> impl Iterator<Item = (T, [u8; 32])> + 'a {
+    let (tail, wrap) = match cursor {
+        Some(key) => (
+            index.range((Excluded(key), Unbounded)),
+            Some(index.range((Unbounded, Included(key)))),
+        ),
+        None => (index.range(..), None),
+    };
+    tail.copied()
+        .take_while(move |&(at, _)| is_expired(at))
+        .chain(
+            wrap.into_iter()
+                .flatten()
+                .copied()
+                .take_while(move |&(at, _)| is_expired(at)),
+        )
 }
 
-impl<T: Copy + Ord, F: Fn(T) -> bool> Iterator for CyclicExpiredIter<'_, T, F> {
-    type Item = (T, [u8; 32]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(&key @ (at, _)) = self.first.next()
-            && (self.is_expired)(at)
-        {
-            return Some(key);
-        }
-        // Once the tail either ends or hits the first non-expired key, wrap at
-        // most once to `..=cursor`.
-        if let Some(wrap) = self.wrap.take() {
-            self.first = wrap;
-            if let Some(&key @ (at, _)) = self.first.next()
-                && (self.is_expired)(at)
-            {
-                return Some(key);
-            }
-        }
-        None
-    }
-}
-
-/// Resumable per-index scan holding one cyclic iterator and updating its
-/// persistent cursor on [`Self::finish`] (resetting to `None` only once the
-/// iterator proves every currently expired entry was visited).
-struct ExpiryScan<'a, T: Copy + Ord, F> {
-    cursor: &'a mut Option<(T, [u8; 32])>,
-    iter: CyclicExpiredIter<'a, T, F>,
-    last: Option<(T, [u8; 32])>,
-    exhausted: bool,
-}
-
-impl<'a, T: Copy + Ord, F: Fn(T) -> bool> ExpiryScan<'a, T, F> {
-    fn new(
-        index: &'a BTreeSet<(T, [u8; 32])>,
-        cursor: &'a mut Option<(T, [u8; 32])>,
-        is_expired: F,
-    ) -> Self {
-        let (first, wrap) = match *cursor {
-            Some(key) => (
-                index.range((Excluded(key), Unbounded)),
-                Some(index.range((Unbounded, Included(key)))),
-            ),
-            None => (index.range(..), None),
+/// Pull expired owners until `results` reaches `target` or `iter` is observed
+/// exhausted. Resets `cursor` to `None` only upon actual exhaustion so an
+/// exact-budget page continues strictly after its last returned key next tick.
+fn fill_expired<T: Copy + Ord>(
+    iter: &mut impl Iterator<Item = (T, [u8; 32])>,
+    cursor: &mut Option<(T, [u8; 32])>,
+    owners: &FastHashMap<[u8; 32], Arc<Entry>>,
+    results: &mut Vec<Arc<Entry>>,
+    target: usize,
+) {
+    while results.len() < target {
+        let Some(key @ (_, hash)) = iter.next() else {
+            *cursor = None;
+            return;
         };
-        Self {
-            cursor,
-            iter: CyclicExpiredIter {
-                first,
-                wrap,
-                is_expired,
-            },
-            last: None,
-            exhausted: false,
-        }
-    }
-
-    fn fill(
-        &mut self,
-        owners: &FastHashMap<[u8; 32], Arc<Entry>>,
-        results: &mut Vec<Arc<Entry>>,
-        target: usize,
-    ) {
-        while !self.exhausted && results.len() < target {
-            let Some(key @ (_, hash)) = self.iter.next() else {
-                self.exhausted = true;
-                break;
-            };
-            if let Some(owner) = owners.get(&hash) {
-                results.push(Arc::clone(owner));
-                self.last = Some(key);
-            }
-        }
-    }
-
-    fn finish(self) {
-        if self.exhausted {
-            *self.cursor = None;
-        } else if let Some(last) = self.last {
-            *self.cursor = Some(last);
+        if let Some(owner) = owners.get(&hash) {
+            results.push(Arc::clone(owner));
+            *cursor = Some(key);
         }
     }
 }
@@ -353,12 +308,7 @@ impl Store {
         allow_stopped: bool,
         fault_context: &'static str,
     ) -> Result<(), Error> {
-        // Sample `stopped` before `faulted` so `Pool::fault()` (`faulted = true`
-        // followed by `stopped = true`) can never be observed as a clean stop.
-        let stopped = self.is_stopped();
-        if self.is_faulted() {
-            Err(Error::Fault(fault_context))
-        } else if !allow_stopped && stopped {
+        if !self.should_continue(fault_context)? && !allow_stopped {
             Err(Error::Closed)
         } else {
             Ok(())
@@ -370,6 +320,8 @@ impl Store {
     }
 
     pub(super) fn should_continue(&self, fault_context: &'static str) -> Result<bool, Error> {
+        // Sample `stopped` before `faulted` so `Pool::fault()` (`faulted = true`
+        // followed by `stopped = true`) can never be observed as a clean stop.
         let stopped = self.is_stopped();
         if self.is_faulted() {
             Err(Error::Fault(fault_context))
@@ -782,16 +734,31 @@ impl Store {
         }
         let state = self.state.read();
         let mut results = Vec::with_capacity(max.min(32));
-        let mut accepted = ExpiryScan::new(&state.accepted_times, &mut cursors.accepted, |at| {
+        let mut accepted = cyclic_expired(&state.accepted_times, cursors.accepted, |at| {
             at < accepted_before
         });
-        let mut deadlines =
-            ExpiryScan::new(&state.deadlines, &mut cursors.deadline, |at| at <= now);
-        accepted.fill(&state.owners, &mut results, max.div_ceil(2));
-        deadlines.fill(&state.owners, &mut results, max);
-        accepted.fill(&state.owners, &mut results, max);
-        accepted.finish();
-        deadlines.finish();
+        let mut deadlines = cyclic_expired(&state.deadlines, cursors.deadline, |at| at <= now);
+        fill_expired(
+            &mut accepted,
+            &mut cursors.accepted,
+            &state.owners,
+            &mut results,
+            max.div_ceil(2),
+        );
+        fill_expired(
+            &mut deadlines,
+            &mut cursors.deadline,
+            &state.owners,
+            &mut results,
+            max,
+        );
+        fill_expired(
+            &mut accepted,
+            &mut cursors.accepted,
+            &state.owners,
+            &mut results,
+            max,
+        );
         results
     }
 

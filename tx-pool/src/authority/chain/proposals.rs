@@ -5,7 +5,7 @@ use crate::{
         membership,
         model::{Accepted, Aggregate, Entry, Error, NeighborhoodTotals, Status},
         notice::Effect,
-        state::{AuthorityState, LifecycleProposals, OwnerEdit},
+        state::{AuthorityState, LifecycleProposals, OwnerEdit, sum_ancestors_with_scratch},
     },
     error::Reject,
     util::{FastHashMap, FastHashSet},
@@ -88,31 +88,15 @@ impl<'a> SurvivingGraph<'a> {
         seen: &mut FastHashSet<[u8; 32]>,
         stack: &mut Vec<[u8; 32]>,
     ) -> Result<Aggregate, Error> {
-        if max_ancestors == 0 {
-            return Err(Reject::ExceededMaximumAncestorsCount.into());
-        }
-        if value.parents.is_empty() {
-            return Ok(Aggregate::one(value));
-        }
-        seen.clear();
-        stack.clear();
-        seen.insert(*hash);
-        let mut sum = Aggregate::one(value);
-        stack.extend(value.parents.iter().copied());
-        while let Some(parent) = stack.pop() {
-            if !seen.insert(parent) {
-                continue;
-            }
-            if seen.len() > max_ancestors {
-                return Err(Reject::ExceededMaximumAncestorsCount.into());
-            }
-            let (_, parent_acc) = self.owner(&parent).ok_or(Error::Stale)?;
-            sum = sum
-                .checked_add(Aggregate::one(parent_acc))
-                .ok_or_else(|| Reject::Full("accepted pool aggregate capacity overflow".into()))?;
-            stack.extend(parent_acc.parents.iter().copied());
-        }
-        Ok(sum)
+        sum_ancestors_with_scratch(
+            hash,
+            value,
+            max_ancestors,
+            |parent| self.owner(parent).map(|(_, acc)| acc),
+            || Error::Stale,
+            || Reject::Full("accepted pool aggregate capacity overflow".into()).into(),
+            (seen, stack),
+        )
     }
 
     fn component_totals(
@@ -190,21 +174,25 @@ pub(super) fn prepare_proposal_updates(
         let after = next_snapshot.proposals().status_lookup(count);
         let mut owner_changes = Vec::new();
         for (&hash, original) in &state.owners {
-            if original.accepted().is_none() {
+            let Some(orig_acc) = original.accepted() else {
+                continue;
+            };
+            // `UpdateAcceptedParents` never changes `transaction` or status
+            // override, so check proposal status deltas before building
+            // `SurvivingGraph`.
+            let id = original.transaction.proposal_short_id_reader();
+            let eff_before = orig_acc.status_with(|| before(id));
+            let eff_after = orig_acc.status_with(|| after(id));
+            if eff_before == eff_after {
                 continue;
             }
             let graph = graph.get_or_insert_with(|| SurvivingGraph::new(state, edits));
             let Some((entry, value)) = graph.owner(&hash) else {
                 continue;
             };
-            let id = entry.transaction.proposal_short_id_reader();
-            let eff_before = value.status_with(|| before(id));
-            let eff_after = value.status_with(|| after(id));
-            if eff_before != eff_after {
-                owner_changes.push((hash, eff_before, eff_after));
-                if (eff_before == Status::Proposed) != (eff_after == Status::Proposed) {
-                    transitions.push((hash, entry, value, eff_after));
-                }
+            owner_changes.push((hash, eff_before, eff_after));
+            if (eff_before == Status::Proposed) != (eff_after == Status::Proposed) {
+                transitions.push((hash, entry, value, eff_after));
             }
         }
         LifecycleProposals::Owners(owner_changes)

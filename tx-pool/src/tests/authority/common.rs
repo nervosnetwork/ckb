@@ -7,7 +7,7 @@ use super::super::{
     jobs::Verified,
     membership,
     model::{Entry, Error, OutPointKey, Phase, Premises, RemoteOrigin, Resolved, Source, Status},
-    notice::{Batch, Class, Endpoints},
+    notice::{Batch, Endpoints},
     pool::{BackgroundHandles, Pool},
     relay::{RelayDrain, RelayReceiver, RelaySink},
     state::OwnerEdit,
@@ -254,7 +254,7 @@ pub(in crate::authority) fn commit_edits(
             .iter()
             .map(OutPointKey::from_out_point)
             .collect();
-        tx.commit_edits(edits, wake_keys, Vec::new(), Class::Trusted)
+        tx.commit(edits, wake_keys, super::super::store::CommitNotice::None)
     })?;
     Ok(batch)
 }
@@ -293,7 +293,7 @@ pub(in crate::authority) fn commit_pairs(
                 return Err(Error::Stale);
             }
         }
-        tx.commit_edits(edits, Vec::new(), Vec::new(), Class::Trusted)
+        tx.commit(edits, Vec::new(), super::super::store::CommitNotice::None)
     })?;
     Ok(batch)
 }
@@ -359,7 +359,14 @@ pub(in crate::authority) fn install_snapshot(
 ) -> Result<Option<Arc<Batch>>, Error> {
     let (_, batch) = store.commit_with(|tx| {
         let proposals = lifecycle_proposals_for_state(tx.state(), &next);
-        tx.apply_lifecycle(next, &proposals, &attached_blocks)
+        tx.commit_lifecycle(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            super::super::store::CommitNotice::None,
+            next,
+            &proposals,
+            &attached_blocks,
+        )
     })?;
     Ok(batch)
 }

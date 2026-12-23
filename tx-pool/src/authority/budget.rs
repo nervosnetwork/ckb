@@ -30,7 +30,6 @@ use crate::constants::ResidencyLimits;
 use ckb_app_config::TxPoolConfig;
 use ckb_chain_spec::consensus::Consensus;
 use ckb_network::PeerIndex;
-use std::sync::Arc;
 
 /// Conservative per-index-slot footprint used to size edge budgets and
 /// per-owner preaccepted/parent-link charges.
@@ -372,11 +371,5 @@ impl Limits {
             ));
         }
         Ok(())
-    }
-
-    /// Select a bounded recovery population in the caller's dependency order.
-    pub(super) fn retain_fitting(&self, entries: &mut Vec<Arc<Entry>>) {
-        let mut usage = AccountUsage::default();
-        entries.retain(|entry| usage.try_add_entry(entry, self));
     }
 }

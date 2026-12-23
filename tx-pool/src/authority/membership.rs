@@ -23,7 +23,7 @@ use super::{
     notice::{Batch, Class, Effect},
     residency::AcceptedResolution,
     state::{AuthorityState, EditBatch, OwnerEdit},
-    store::{PublishMode, Store},
+    store::{CommitNotice, PublishMode, Store},
 };
 use crate::{
     constants::MAX_POOL_MUTATION_CANDIDATES,
@@ -274,11 +274,10 @@ impl AdmissionFacts<'_> {
                     Ok(Err(reject))
                 }
                 PlannedAdmission::Accepted(edits, effects) => {
-                    tx.commit_batch(
+                    tx.commit(
                         edits,
                         Vec::new(),
-                        effects,
-                        self.candidate.source.notice_class(),
+                        CommitNotice::Effects(effects, self.candidate.source.notice_class()),
                     )?;
                     Ok(Ok(()))
                 }
@@ -878,7 +877,7 @@ fn plan_admission_transition(
 
     if prepared.removed.is_empty() && prepared.late_entries.is_empty() {
         return Ok(PlannedAdmission::Accepted(
-            EditBatch::one(candidate_edit),
+            EditBatch::One(candidate_edit),
             candidate_effect.into_iter().collect(),
         ));
     }
@@ -919,7 +918,11 @@ pub(super) fn commit_removal(
                 (None, Some(_)) => vec![Effect::withdrawn(root_hash)],
                 _ => Vec::new(),
             };
-            return tx.commit_single(OwnerEdit::remove(Arc::clone(root)), effects, Class::Trusted);
+            return tx.commit(
+                OwnerEdit::remove(Arc::clone(root)),
+                Vec::new(),
+                CommitNotice::Effects(effects, Class::Trusted),
+            );
         }
         let removed = tx.state().descendants_unbounded(&root_hash, None)?;
         let mut order = removal_order(tx.state(), &removed)?;
@@ -938,7 +941,11 @@ pub(super) fn commit_removal(
                 })
             },
         )?;
-        tx.commit_edits(edits, Vec::new(), effects, Class::Trusted)
+        tx.commit(
+            edits,
+            Vec::new(),
+            CommitNotice::Effects(effects, Class::Trusted),
+        )
     })?;
     Ok(batch)
 }

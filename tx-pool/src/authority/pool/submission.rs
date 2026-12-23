@@ -7,7 +7,7 @@ use super::{
         jobs::{self, Resolution, Verified},
         membership,
         model::{Entry, Error, FullReason, Phase, Premises, Resolved, Source, hash_key},
-        notice::{Batch, Class},
+        notice::Batch,
         store::{PublishMode, Store},
     },
     FastCapacityError, Pool,
@@ -776,10 +776,10 @@ impl Pool {
                     if tx.state().owner(&hash).is_some() {
                         return Err(Error::Stale);
                     }
-                    tx.commit_single(
+                    tx.commit(
                         super::super::state::OwnerEdit::insert(Arc::clone(&after)),
                         Vec::new(),
-                        Class::Trusted,
+                        super::super::store::CommitNotice::None,
                     )
                 })?;
                 Ok(batch)

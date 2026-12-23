@@ -482,20 +482,9 @@ impl Pool {
     // ── Ordered Chain Control & Maintenance Loops ────────────────────────────
 
     async fn reconcile(&self, command: &ChainReorgArgs) -> Result<(), Error> {
+        let mut prepared = block_offload(|| chain::PreparedReorg::prepare(&self.store, command))?;
         let (batch, recovered) = self
-            .commit_attempt(|| {
-                block_offload(|| {
-                    match chain::commit_reconcile(&self.store, command, &self.config) {
-                        Err(Error::Full(FullReason::NoticeOutbox)) => {
-                            Err(Error::Full(FullReason::NoticeOutbox))
-                        }
-                        Err(Error::Full(_)) => {
-                            chain::commit_recover_bounded(&self.store, command).map(|b| (b, true))
-                        }
-                        result => result.map(|b| (b, false)),
-                    }
-                })
-            })
+            .commit_attempt(|| block_offload(|| prepared.commit(&self.store, &self.config)))
             .await?;
         if recovered {
             ckb_logger::warn!(
@@ -604,10 +593,13 @@ impl Pool {
                         if !tx.state().is_owner(&entry) {
                             return Err(Error::Stale);
                         }
-                        tx.commit_single(
+                        tx.commit(
                             super::state::OwnerEdit::remove(Arc::clone(&entry)),
-                            vec![Effect::relay_reject(hash)],
-                            entry.source.notice_class(),
+                            Vec::new(),
+                            super::store::CommitNotice::Effects(
+                                vec![Effect::relay_reject(hash)],
+                                entry.source.notice_class(),
+                            ),
                         )
                     })
                     .map(|(_, batch)| batch)

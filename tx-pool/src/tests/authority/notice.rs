@@ -854,10 +854,10 @@ async fn transient_rejection_diagnostics_require_commit_and_activation() {
             tx.limits(),
             super::RelayRejectPolicy::EmitIfRemote,
         );
-        tx.commit_single(
+        tx.commit(
             crate::authority::state::OwnerEdit::remove(Arc::clone(&owner)),
-            vec![eff],
-            Class::Remote,
+            Vec::new(),
+            crate::authority::store::CommitNotice::Effects(vec![eff], Class::Remote),
         )
     });
     assert!(matches!(stale, Err(Error::Stale)));

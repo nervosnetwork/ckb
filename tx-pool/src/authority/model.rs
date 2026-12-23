@@ -320,14 +320,17 @@ impl Premises {
         key: [u8; 32],
         entry: Option<&Arc<Entry>>,
     ) -> Result<(), Error> {
-        match self.owners.get(&key) {
-            Some(existing) if !matches_weak(existing, entry) => Err(Error::Stale),
-            Some(_) => Ok(()),
-            None => {
-                self.owners.insert(key, entry.map(Arc::downgrade));
-                Ok(())
+        match self.owners.entry(key) {
+            std::collections::hash_map::Entry::Occupied(existing) => {
+                if !matches_weak(existing.get(), entry) {
+                    return Err(Error::Stale);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(entry.map(Arc::downgrade));
             }
         }
+        Ok(())
     }
 
     pub(in crate::authority) fn observe_owner(
@@ -359,17 +362,20 @@ impl Premises {
         key: OutPointKey,
         spender: Option<[u8; 32]>,
     ) -> Result<(), Error> {
-        match self.spenders.get(&key) {
-            Some(existing) if *existing != spender => Err(Error::Stale),
-            Some(_) => Ok(()),
-            None => {
+        match self.spenders.entry(key) {
+            std::collections::hash_map::Entry::Occupied(existing) => {
+                if *existing.get() != spender {
+                    return Err(Error::Stale);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
                 if spender.is_some() {
                     self.has_spent = true;
                 }
-                self.spenders.insert(key, spender);
-                Ok(())
+                slot.insert(spender);
             }
         }
+        Ok(())
     }
 }
 

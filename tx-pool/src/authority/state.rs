@@ -9,6 +9,7 @@ mod descendants;
 mod edits;
 mod waiters;
 
+pub(super) use descendants::sum_ancestors_with_scratch;
 pub(super) use edits::{EditBatch, OwnerEdit};
 pub(super) use waiters::{WAKE_PAGE, WaitRow};
 
@@ -148,29 +149,6 @@ fn checked_dec(counter: &mut usize, context: &'static str) -> Result<(), Error> 
     Ok(())
 }
 
-fn adjust_proposal_bands(
-    gap_count: &mut usize,
-    proposed_count: &mut usize,
-    before: Option<Status>,
-    after: Option<Status>,
-) -> Result<(), Error> {
-    if let Some(status) = before {
-        match status {
-            Status::Gap => checked_dec(gap_count, "proposal band count")?,
-            Status::Proposed => checked_dec(proposed_count, "proposal band count")?,
-            Status::Pending => {}
-        }
-    }
-    if let Some(status) = after {
-        match status {
-            Status::Gap => checked_inc(gap_count, "proposal band count")?,
-            Status::Proposed => checked_inc(proposed_count, "proposal band count")?,
-            Status::Pending => {}
-        }
-    }
-    Ok(())
-}
-
 /// Remove `hash` from `map[key]`; drop the entry and return `true` iff it became empty.
 fn remove_reader<K: Eq + Hash>(
     map: &mut HashMap<K, ReaderSet, impl BuildHasher>,
@@ -195,6 +173,14 @@ pub(super) struct Retired {
     pub(super) queues: Option<RetiredQueues>,
     pub(super) snapshot: Option<Arc<Snapshot>>,
     pub(super) ranks: Option<RankedPriorities>,
+}
+
+/// Bounded fork recovery payload installed into a fresh generation by
+/// [`AuthorityState::replace_generation`].
+pub(super) struct RecoverySeed<'a> {
+    pub(super) attached_blocks: &'a [Arc<BlockView>],
+    pub(super) entries: Vec<Arc<Entry>>,
+    pub(super) usage: &'a mut AccountUsage,
 }
 
 /// Summary of post-lock notifications required after a committed mutation.
@@ -539,28 +525,28 @@ impl AuthorityState {
         after: Status,
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
-        let Some(owner) = self.owners.get(&hash) else {
-            return Ok(());
+        let (before, after) = {
+            let Some(owner) = self.owners.get(&hash) else {
+                return Ok(());
+            };
+            let Some(value) = owner.accepted() else {
+                return Ok(());
+            };
+            (value.status_with(|| before), value.status_with(|| after))
         };
-        let Some(value) = owner.accepted() else {
-            return Ok(());
-        };
-        let before = value.status_with(|| before);
-        let after = value.status_with(|| after);
         if before == after {
             return Ok(());
         }
-        adjust_proposal_bands(
-            &mut self.gap_count,
-            &mut self.proposed_count,
-            Some(before),
-            Some(after),
-        )?;
+        self.remove_proposal_band(before)?;
+        self.add_proposal_band(after)?;
         if before == Status::Proposed {
             self.invalidate_ranks(&mut outcome.retired.ranks);
         } else if after == Status::Proposed
             && let Some(ranks) = &mut self.unproposed_ranks
-            && !ranks.remove(owner)
+            && self
+                .owners
+                .get(&hash)
+                .is_some_and(|owner| !ranks.remove(owner))
         {
             self.invalidate_ranks(&mut outcome.retired.ranks);
         }
@@ -572,11 +558,11 @@ impl AuthorityState {
     pub(super) fn apply_lifecycle(
         &mut self,
         next_snapshot: Arc<Snapshot>,
+        next_view: u64,
         proposals: &LifecycleProposals,
         attached_blocks: &[Arc<BlockView>],
         outcome: &mut CommitOutcome,
     ) -> Result<(), Error> {
-        let next_view = self.next_view()?;
         self.pending_eviction_start = None;
         match proposals {
             LifecycleProposals::Raw(changes) => {
@@ -608,12 +594,14 @@ impl AuthorityState {
         Ok(())
     }
 
-    /// Replace the entire generation on `ClearScope::All` while advancing the
-    /// lifecycle view. Displaced state returns in `Retired` for off-lock drop.
+    /// Replace the entire generation while advancing `view`, optionally
+    /// seeding it from a bounded fork recovery. Displaced state and queues
+    /// return in `Retired` for off-lock drop.
     pub(super) fn replace_generation(
         &mut self,
         next_snapshot: Arc<Snapshot>,
         next_view: u64,
+        recovery: Option<RecoverySeed<'_>>,
         queues: &Queues,
         outcome: &mut CommitOutcome,
     ) {
@@ -622,8 +610,37 @@ impl AuthorityState {
         fresh.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         fresh.proposed_revision = self.proposed_revision.wrapping_add(1);
         fresh.bans = std::mem::take(&mut self.bans);
+        let resolve_entries = match recovery {
+            None => Vec::new(),
+            Some(RecoverySeed {
+                attached_blocks,
+                entries,
+                usage,
+            }) => {
+                std::mem::swap(&mut fresh.committed, &mut self.committed);
+                for block in attached_blocks {
+                    for tx_hash in block.tx_hashes().iter().skip(1) {
+                        let hash: [u8; 32] = tx_hash.unpack();
+                        fresh.committed.put(proposal_key(&hash), hash);
+                    }
+                }
+                if !entries.is_empty() {
+                    fresh.owners.reserve(entries.len());
+                    for entry in &entries {
+                        let hash = entry.hash_bytes();
+                        fresh.sync_owner_common_indexes(hash, None, Some(entry));
+                        fresh.owners.insert(hash, Arc::clone(entry));
+                    }
+                    fresh.usage = std::mem::take(usage);
+                }
+                entries
+            }
+        };
         outcome.retired.state = Some(Box::new(std::mem::replace(self, fresh)));
         outcome.retired.queues = Some(queues.take());
+        if !resolve_entries.is_empty() {
+            queues.insert_resolve_batch(&resolve_entries);
+        }
         outcome.template_changed = true;
         outcome.maintenance_ready = true;
         outcome.work_ready = true;

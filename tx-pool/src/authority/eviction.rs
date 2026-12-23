@@ -300,19 +300,36 @@ impl<'a> EvictionPlanner<'a> {
         // RBF victims are absent from both the proposal counts and the
         // protected ancestors' virtual families.
         let snapshot = self.state.snapshot.as_ref();
-        if !self.removed.is_empty() {
-            let initial: Vec<[u8; 32]> = self.removed.iter().copied().collect();
-            for hash in initial {
-                let Some(entry) = self.state.owner(&hash) else {
-                    continue;
+        for hash in self.removed.iter() {
+            let Some(entry) = self.state.owner(hash) else {
+                continue;
+            };
+            let Some(old) = entry.accepted() else {
+                continue;
+            };
+            if !self.all_pending {
+                let count = match old.status(&entry.transaction, snapshot) {
+                    Status::Pending => Some(&mut self.remaining_pending),
+                    Status::Gap => Some(&mut self.remaining_gap),
+                    Status::Proposed => None,
                 };
-                let Some(old) = entry.accepted() else {
-                    continue;
-                };
-                if !self.all_pending {
-                    self.decrement_status(old.status(&entry.transaction, snapshot))?;
+                if let Some(count) = count {
+                    *count = count
+                        .checked_sub(1)
+                        .ok_or(Error::Fault("inconsistent proposal counts"))?;
                 }
-                self.invalidate_ancestors(&hash, Aggregate::one(old), true)?;
+            }
+            let own = Aggregate::one(old);
+            self.state
+                .strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
+            for &ancestor in &self.anc_scratch {
+                if let Some(total) = self.protected_totals.get_mut(&ancestor) {
+                    *total = total
+                        .checked_sub(own)
+                        .ok_or(Error::Fault("aggregate underflow"))?;
+                } else {
+                    self.affected.insert(ancestor);
+                }
             }
         }
         if !self.protected_totals.is_empty() {

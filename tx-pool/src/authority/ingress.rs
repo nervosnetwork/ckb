@@ -9,7 +9,7 @@ use super::{
     },
     notice::{Batch, Effect, PreparedBatch, RelayRejectPolicy},
     state::{AuthorityState, OwnerEdit},
-    store::{Commit, Store},
+    store::{Commit, CommitNotice, Store},
 };
 use crate::{error::Reject, util::FastHashSet, verification::non_contextual_verify};
 use ckb_chain_spec::consensus::{Consensus, MAX_BLOCK_INTERVAL};
@@ -288,7 +288,7 @@ pub(super) fn commit_ingress(
             Some(before) => OwnerEdit::replace(before, after)?,
             None => OwnerEdit::insert(after),
         };
-        tx.commit_single(edit, Vec::new(), effect_class)
+        tx.commit(edit, Vec::new(), CommitNotice::None)
     })?;
     Ok(batch)
 }
@@ -368,11 +368,11 @@ impl ResolutionChange {
             match self {
                 Self::Verify { after, .. } => {
                     let edit = OwnerEdit::replace(Arc::clone(entry), Arc::clone(after))?;
-                    tx.commit_single(edit, Vec::new(), entry.source.notice_class())
+                    tx.commit(edit, Vec::new(), CommitNotice::None)
                 }
                 Self::Wait { after, notice, .. } => {
                     let edit = OwnerEdit::replace(Arc::clone(entry), Arc::clone(after))?;
-                    tx.commit_single_prepared(edit, notice)
+                    tx.commit(edit, Vec::new(), CommitNotice::Prepared(notice))
                 }
                 Self::Reject { reject, .. } => {
                     commit_rejection_locked(tx, RejectTarget::Current(entry), reject.clone())
@@ -383,9 +383,9 @@ impl ResolutionChange {
     }
 
     #[cfg(test)]
-    pub(super) fn waiting_notice_ptr(&self) -> Option<*const Batch> {
+    pub(super) fn waiting_notice_weak(&self) -> Option<std::sync::Weak<Batch>> {
         match self {
-            Self::Wait { notice, .. } => notice.as_ref().map(PreparedBatch::batch_ptr),
+            Self::Wait { notice, .. } => notice.as_ref().map(PreparedBatch::batch_weak),
             _ => None,
         }
     }
@@ -511,7 +511,11 @@ fn ban_malformed_peer_locked(
         }
         edits.push(OwnerEdit::remove(entry));
     }
-    tx.commit_edits(edits, Vec::new(), effects, effect_class)?;
+    tx.commit(
+        edits,
+        Vec::new(),
+        CommitNotice::Effects(effects, effect_class),
+    )?;
     tx.apply_ban(peer, deadline);
     Ok(())
 }
@@ -546,10 +550,10 @@ pub(super) fn commit_rejection_locked(
         relay_policy,
     )?;
     match target {
-        RejectTarget::Current(before) => tx.commit_single(
+        RejectTarget::Current(before) => tx.commit(
             OwnerEdit::remove(Arc::clone(before)),
-            vec![effect],
-            effect_class,
+            Vec::new(),
+            CommitNotice::Effects(vec![effect], effect_class),
         ),
         RejectTarget::Incoming { .. } => tx.commit_effects(vec![effect], effect_class),
     }
