@@ -617,7 +617,7 @@ where
                             Key::ConsumedOutPoint(block_number, &out_point).into_vec();
 
                         if let Some(stored_consumed_cell) =
-                            self.store.get(consumed_out_point_key)?
+                            self.store.get(&consumed_out_point_key)?
                         {
                             let (
                                 generated_by_block_number,
@@ -668,6 +668,7 @@ where
                                 )?;
                             }
                             batch.put_kv(Key::OutPoint(&out_point), stored_consumed_cell)?;
+                            batch.delete(consumed_out_point_key)?;
                         }
                     }
                 }
@@ -1113,6 +1114,14 @@ mod tests {
             .build();
         indexer.append(&block0).unwrap();
 
+        // tx00's output is spent by block1
+        let out_point = OutPoint::new(tx00.hash(), 0);
+        let live_key = Key::OutPoint(&out_point).into_vec();
+        let consumed_key = Key::ConsumedOutPoint(1, &out_point).into_vec();
+        let cell = indexer.store.get(&live_key).unwrap();
+        assert!(cell.is_some());
+        assert_eq!(None, indexer.store.get(&consumed_key).unwrap());
+
         let cellbase1 = TransactionBuilder::default()
             .input(CellInput::new_cellbase_input(1))
             .witness(Script::default().into_witness())
@@ -1167,6 +1176,8 @@ mod tests {
             .build();
 
         indexer.append(&block1).unwrap();
+        assert_eq!(None, indexer.store.get(&live_key).unwrap());
+        assert_eq!(cell, indexer.store.get(&consumed_key).unwrap());
         let (tip_number, tip_hash) = indexer.tip().unwrap().unwrap();
         assert_eq!(1, tip_number);
         assert_eq!(block1.hash(), tip_hash);
@@ -1186,6 +1197,8 @@ mod tests {
         );
 
         indexer.rollback().unwrap();
+        assert_eq!(cell, indexer.store.get(&live_key).unwrap());
+        assert_eq!(None, indexer.store.get(&consumed_key).unwrap());
         let (tip_number, tip_hash) = indexer.tip().unwrap().unwrap();
         assert_eq!(0, tip_number);
         assert_eq!(block0.hash(), tip_hash);
