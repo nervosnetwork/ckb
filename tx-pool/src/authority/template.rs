@@ -239,7 +239,7 @@ impl Driver {
     fn prepare(&self, packing: &mut Cache) -> Result<PreparedTemplate, BuildError> {
         let captured = self.store.capture_accepted();
         let mut session = packing.begin(&captured, self.max_ancestors)?;
-        let mut draft = self
+        let draft = self
             .assembler
             .begin_template(&captured.snapshot, captured.view)?;
         let selected_proposals = session.proposals(draft.proposal_slots());
@@ -249,11 +249,12 @@ impl Driver {
                 ckb_types::prelude::Reader::to_entity(&owner.transaction.proposal_short_id_reader())
             })
             .collect();
-        let (tx_bytes, tx_cycles) = draft.fit_proposals(proposals)?;
+        let fitted = draft.fit_proposals(proposals)?;
+        let (tx_bytes, tx_cycles) = fitted.tx_limits();
         let limits = TemplatePackingLimits::new(tx_bytes, tx_cycles);
         let (packed_owners, dao) =
-            session.pack_with_dao(limits, draft.cellbase_hash(), |owners| {
-                draft.calc_dao(owners).map_err(BuildError::Assembly)
+            session.pack_with_dao(limits, fitted.cellbase_hash(), |owners| {
+                fitted.calc_dao(owners).map_err(BuildError::Assembly)
             })?;
         let (source, proofs) = TemplateSource::from_selected(
             captured.view,
@@ -261,7 +262,7 @@ impl Driver {
             selected_proposals.iter().copied(),
             &packed_owners,
         );
-        let (current, prune) = draft.finish(&packed_owners, dao, source)?;
+        let (current, prune) = fitted.finish(&packed_owners, dao, source)?;
         Ok(PreparedTemplate {
             current,
             prune,

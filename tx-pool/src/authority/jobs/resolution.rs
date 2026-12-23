@@ -217,6 +217,8 @@ fn resolve_prefetched(
     premises: Premises,
     prefetched_points: &[OutPointKey],
 ) -> Result<Resolution, Error> {
+    #[cfg(test)]
+    store.record_resolve_prefetched();
     store.budget.limits.fits_per_job(entry)?;
     let provider = Provider::with_prefetched(
         store,

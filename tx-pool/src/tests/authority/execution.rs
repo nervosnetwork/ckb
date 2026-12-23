@@ -4642,9 +4642,15 @@ async fn ordinary_and_fused_resolve_abort_stale_view_before_resolution_and_reque
 
         let cpu = pool.compute_background().await.unwrap();
         let mut commands = pool.commands.clone();
+        assert_eq!(store.resolve_prefetched_calls(), 0);
         pool.resolve_job(&job, cpu, fuse.then_some(&mut commands))
             .await
             .unwrap();
+        assert_eq!(
+            store.resolve_prefetched_calls(),
+            0,
+            "fuse={fuse}: stale view must short-circuit before entering resolve_prefetched"
+        );
         job.mark_handled();
         drop(job);
 
@@ -4665,6 +4671,25 @@ async fn ordinary_and_fused_resolve_abort_stale_view_before_resolution_and_reque
             drain.try_recv().is_none(),
             "fuse={fuse}: stale short-circuit must emit zero relay rejections or notices"
         );
+
+        // Positive control: the freshly requeued job at the current view MUST
+        // actually enter `resolve_prefetched`, proving the test counter observes
+        // real resolution execution.
+        let mut fresh_job = store
+            .pop(WorkStage::Resolve, WorkSelection::Any)
+            .unwrap()
+            .expect("requeued resolve job must be popped");
+        let cpu = pool.compute_background().await.unwrap();
+        pool.resolve_job(&fresh_job, cpu, fuse.then_some(&mut commands))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.resolve_prefetched_calls(),
+            1,
+            "fuse={fuse}: current-view job must enter resolve_prefetched once"
+        );
+        fresh_job.mark_handled();
+        drop(fresh_job);
         assert!(!pool.is_faulted());
         pool.stop();
     }

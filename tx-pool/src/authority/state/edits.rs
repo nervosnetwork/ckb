@@ -254,10 +254,6 @@ impl EditBatch {
             Self::Many { edits, .. } => edits,
         }
     }
-
-    pub(in crate::authority) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
 }
 
 type WaiterEntry = ([u8; 32], Arc<Entry>);

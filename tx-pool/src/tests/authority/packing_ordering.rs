@@ -14,7 +14,7 @@ impl Selection<'_> {
             self.candidates
                 .iter()
                 .enumerate()
-                .map(|(index, candidate)| (index, candidate.accepted)),
+                .map(|(index, candidate)| Ok((index, candidate.accepted))),
         )
     }
 }
@@ -628,9 +628,10 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     let cap = store.capture_accepted();
     assert!(cap.dependencies.no_pool_parents && cap.dependencies.no_spent_deps);
     let mut cache = Cache::default();
-    let fast = cache
-        .selection_captured(&cap, common::config().max_ancestors_count)
+    let fast_session = cache
+        .begin(&cap, common::config().max_ancestors_count)
         .unwrap();
+    let fast = fast_session.selection();
     let general = Selection::new(
         &cap.owners,
         &cap.snapshot,
@@ -657,7 +658,7 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     for byte_limit in [0, 200, 600, 2_000, usize::MAX] {
         for cycle_limit in [0, 1_500, 5_000, 100_000, u64::MAX] {
             let limits = TemplatePackingLimits::new(byte_limit, cycle_limit);
-            assert_eq!(pack_hashes(&fast, limits), pack_hashes(&general, limits));
+            assert_eq!(pack_hashes(fast, limits), pack_hashes(&general, limits));
         }
     }
     common::accept(
@@ -671,8 +672,9 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     assert!(cap.dependencies.no_pool_parents && !cap.dependencies.no_spent_deps);
     assert_eq!(
         cache
-            .selection_captured(&cap, common::config().max_ancestors_count)
+            .begin(&cap, common::config().max_ancestors_count)
             .unwrap()
+            .selection()
             .read_before_spend()
             .unwrap()
             .len(),
@@ -698,7 +700,8 @@ fn independent_leaves_and_shared_deps_fast_paths_match_general_precedence_and_pa
     let order = |cache: &mut Cache, unspent| {
         let cap = store.capture_accepted();
         assert!(!cap.dependencies.no_pool_parents && cap.dependencies.no_spent_deps == unspent);
-        let sel = cache.selection_captured(&cap, 8).unwrap();
+        let session = cache.begin(&cap, 8).unwrap();
+        let sel = session.selection();
         let gen_sel = Selection::new(&cap.owners, &cap.snapshot, 8).unwrap();
         assert_eq!(
             sel.read_before_spend().unwrap(),
@@ -920,7 +923,7 @@ fn mixed_replay_preserves_conditional_priority_and_rejects_causal_cycles() {
     owners[a_pos] = owners[a_pos].with_phase(crate::authority::model::Phase::Accepted(a_acc));
     let cands = super::super::Candidate::capture_with(&owners, |_| Status::Pending);
     assert!(
-        !conditional_edges(cands.iter().enumerate().map(|(i, c)| (i, c.accepted)))
+        !conditional_edges(cands.iter().enumerate().map(|(i, c)| Ok((i, c.accepted))))
             .unwrap()
             .is_empty()
     );

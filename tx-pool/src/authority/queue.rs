@@ -260,18 +260,28 @@ impl Queues {
         self.total_len.load(AtomicOrdering::Acquire)
     }
 
-    pub(super) fn take(&self) -> RetiredQueues {
+    /// Retire resolve and verify lanes while keeping per-peer pacing policy
+    /// intact (used by bounded fork recovery, where queued transactions must
+    /// re-resolve without forgetting peers' recent heavy VM CPU usage).
+    pub(super) fn take_lanes(&self) -> RetiredQueues {
         let mut resolve = self.resolve.lock();
         let mut verify = self.verify.lock();
         let taken_resolve = std::mem::take(&mut *resolve);
         let taken_verify = std::mem::take(&mut *verify);
         self.total_len.store(0, AtomicOrdering::Release);
         self.verify_len.store(0, AtomicOrdering::Release);
-        self.paced_peers.clear();
         RetiredQueues {
             _resolve: taken_resolve,
             _verify: taken_verify,
         }
+    }
+
+    /// Retire both lanes and reset peer pacing state (used by full generation
+    /// clear/reset).
+    pub(super) fn take(&self) -> RetiredQueues {
+        let retired = self.take_lanes();
+        self.paced_peers.clear();
+        retired
     }
 
     fn lane(&self, stage: WorkStage) -> &Mutex<Lane> {

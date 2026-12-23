@@ -195,6 +195,11 @@ impl<'captured> PackingSession<'_, 'captured> {
         Ok((owners, dao))
     }
 
+    #[cfg(test)]
+    pub(in crate::authority) fn selection(&self) -> &Selection<'captured> {
+        &self.selection
+    }
+
     fn pack_owners(
         &mut self,
         limits: TemplatePackingLimits,
@@ -291,67 +296,6 @@ impl Cache {
             max_ancestors,
         };
         self.packed.as_ref()?.upgrade_owners(key, limits)
-    }
-
-    #[cfg(test)]
-    pub(in crate::authority) fn pack_owners(
-        &mut self,
-        selection: &Selection<'_>,
-        captured: &Captured,
-        max_ancestors: usize,
-        limits: TemplatePackingLimits,
-    ) -> Result<Vec<Arc<model::Entry>>, Error> {
-        let key = PackedKey::from_captured(captured, max_ancestors);
-        if let Some(owners) = self
-            .packed
-            .as_ref()
-            .and_then(|cached| cached.upgrade_owners(key, limits))
-        {
-            return Ok(owners);
-        }
-        let PackOutcome {
-            selected,
-            completeness,
-        } = selection.pack_indices(limits)?;
-        let candidates = selection.candidates();
-        let mut owners = Vec::with_capacity(selected.len());
-        let mut weak_owners = Vec::with_capacity(selected.len());
-        for idx in selected {
-            let owner = candidates
-                .get(idx)
-                .ok_or(Error::Fault("packed candidate index"))?
-                .owner();
-            owners.push(Arc::clone(owner));
-            weak_owners.push(Arc::downgrade(owner));
-        }
-        self.packed = Some(CachedPacked {
-            key,
-            built_limits: limits,
-            completeness,
-            owners: weak_owners,
-            validated_dao: None,
-        });
-        Ok(owners)
-    }
-
-    #[cfg(test)]
-    pub(in crate::authority) fn selection_captured<'a>(
-        &mut self,
-        captured: &'a Captured,
-        max_ancestors: usize,
-    ) -> Result<Selection<'a>, Error> {
-        let key = PackedKey::from_captured(captured, max_ancestors);
-        if self.packed.as_ref().is_some_and(|cached| cached.key != key) {
-            self.packed = None;
-        }
-        Self::build_selection(
-            &mut self.graph,
-            &mut self.proposals,
-            &captured.owners,
-            &captured.snapshot,
-            max_ancestors,
-            captured.dependencies,
-        )
     }
 
     fn build_selection<'a>(

@@ -311,16 +311,41 @@ fn assert_same_packing(warm: &[Arc<Entry>], cold: &[Arc<Entry>], label: &str) {
     assert_eq!(owner_totals(warm), owner_totals(cold), "{label}: totals");
 }
 
+fn pack_via_production_session(
+    cache: &mut super::Cache,
+    captured: &Captured,
+    max_ancestors: usize,
+    limits: TemplatePackingLimits,
+) -> (Vec<Arc<Entry>>, usize) {
+    let mut dao_calls = 0usize;
+    let mut session = cache.begin(captured, max_ancestors).unwrap();
+    let (owners, _) = session
+        .pack_with_dao(
+            limits,
+            [0u8; 32],
+            |_| -> Result<Byte32, crate::authority::model::Error> {
+                dao_calls += 1;
+                Ok(Byte32::zero())
+            },
+        )
+        .unwrap();
+    (owners, dao_calls)
+}
+
 fn pack_fresh(
     captured: &Captured,
     max_ancestors: usize,
     limits: TemplatePackingLimits,
 ) -> Vec<Arc<Entry>> {
-    let mut fresh = super::Cache::default();
-    let sel = fresh.selection_captured(captured, max_ancestors).unwrap();
-    fresh
-        .pack_owners(&sel, captured, max_ancestors, limits)
-        .unwrap()
+    // Independent uncached oracle: construct a fresh Selection directly from
+    // captured owners without touching Cache::packed.
+    let sel = Selection::new(&captured.owners, &captured.snapshot, max_ancestors).unwrap();
+    let outcome = sel.pack_indices(limits).unwrap();
+    outcome
+        .selected
+        .into_iter()
+        .map(|idx| Arc::clone(sel.candidates()[idx].owner()))
+        .collect()
 }
 
 #[test]
@@ -385,14 +410,21 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
         let big = TemplatePackingLimits::new(596_000, 3_500_000_000);
         let small = TemplatePackingLimits::new(586_000, 3_500_000_000);
         let mut warm_cache = Cache::default();
-        let sel = warm_cache.selection_captured(&captured, 1_000).unwrap();
-        let initial = warm_cache.pack_owners(&sel, &captured, 1_000, big).unwrap();
+        let (initial, dao_calls_init) =
+            pack_via_production_session(&mut warm_cache, &captured, 1_000, big);
+        assert_eq!(
+            dao_calls_init, 1,
+            "groups={groups} cold pack invokes DAO once"
+        );
         assert_eq!(initial.len(), expect_initial_len, "groups={groups} initial");
         assert_eq!(initial[0].hash(), high_hash);
 
-        let warm = warm_cache
-            .pack_owners(&sel, &captured, 1_000, small)
-            .unwrap();
+        let (warm, dao_calls_small) =
+            pack_via_production_session(&mut warm_cache, &captured, 1_000, small);
+        assert_eq!(
+            dao_calls_small, 1,
+            "groups={groups} partial big pack must miss cache on smaller limit"
+        );
         let cold = pack_fresh(&captured, 1_000, small);
         assert_eq!(
             cold.len(),
@@ -427,20 +459,17 @@ fn cached_packed_matches_fresh_across_failure_bound_counterexample_and_control()
         let max_ancestors = config().max_ancestors_count;
 
         let mut warm_cache = Cache::default();
-        let sel = warm_cache
-            .selection_captured(&captured, max_ancestors)
-            .unwrap();
-        let initial = warm_cache
-            .pack_owners(&sel, &captured, max_ancestors, big)
-            .unwrap();
+        let (initial, dao_calls_init) =
+            pack_via_production_session(&mut warm_cache, &captured, max_ancestors, big);
+        assert_eq!(dao_calls_init, 1);
         assert_eq!(
             initial.len(),
             if medium_count > 4_000 { 1 } else { 2 },
             "medium_count={medium_count}"
         );
-        let warm = warm_cache
-            .pack_owners(&sel, &captured, max_ancestors, small)
-            .unwrap();
+        let (warm, dao_calls_small) =
+            pack_via_production_session(&mut warm_cache, &captured, max_ancestors, small);
+        assert_eq!(dao_calls_small, 1);
         let cold = pack_fresh(&captured, max_ancestors, small);
         assert_eq!(
             cold.len(),
@@ -708,16 +737,29 @@ fn cached_packed_differential_oracle_matches_fresh_across_graphs_and_limit_seque
             }
 
             let captured = authority.capture_accepted();
-            let warm_sel = cache.selection_captured(&captured, max_ancestors).unwrap();
+            let (warm, dao_calls) =
+                pack_via_production_session(&mut cache, &captured, max_ancestors, limits);
             if scenario == "independent" && step == 0 {
                 assert!(
                     cache.graph.is_none(),
                     "independent capture skips CachedGraph"
                 );
             }
-            let warm = cache
-                .pack_owners(&warm_sel, &captured, max_ancestors, limits)
-                .unwrap();
+            // Verify production PackingSession hit/miss behavior directly via DAO callback count:
+            // steps 1..=2 reuse AllEligiblePacked + ValidatedDao across different limits;
+            // step 8 reuses ExactLimitsOnly + ValidatedDao after Pending churn on identical limits;
+            // steps 0, 3, 4, 9 must rebuild and re-run calc_dao.
+            if matches!(step, 1 | 2 | 8) {
+                assert_eq!(
+                    dao_calls, 0,
+                    "{scenario} step {step}: production PackingSession must hit cached packed+DAO"
+                );
+            } else if matches!(step, 0 | 3 | 4 | 9) {
+                assert_eq!(
+                    dao_calls, 1,
+                    "{scenario} step {step}: production PackingSession must rebuild on miss/invalidation"
+                );
+            }
             let (used_bytes, used_cycles, _) = owner_totals(&warm);
             let cold = pack_fresh(&captured, max_ancestors, limits);
             let step_label = format!("{scenario} step {step} limits={limits:?}");

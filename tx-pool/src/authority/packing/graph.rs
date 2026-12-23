@@ -93,6 +93,10 @@ impl Links {
     /// whose target `v` is active in `in_subset`. Offset tables stay `O(len)`
     /// for direct local-index addressing while edge scanning and storage scale
     /// with `|E(subset)|`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "in_subset.len() == self.len() is validated above, and Links construction guarantees every target child < self.len()."
+    )]
     pub(super) fn reversed_subset(
         &self,
         in_subset: &[bool],
@@ -106,7 +110,7 @@ impl Links {
             self[parent]
                 .iter()
                 .copied()
-                .filter(|&child| in_subset.get(child).copied().unwrap_or(false))
+                .filter(|&child| in_subset[child])
                 .map(move |child| (child, parent))
         });
         Self::build_csr(len, transposed, std::iter::empty(), false).map(|(links, _)| links)
@@ -143,11 +147,14 @@ impl Links {
         Ok(remaining == 0)
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Links construction guarantees offsets.len() == len + 1, monotonic bounds, and offsets[len] == edges.len()."
+    )]
     pub(super) fn iter(&self) -> impl Iterator<Item = &[usize]> + Clone {
-        self.offsets.windows(2).map(|bounds| match bounds {
-            [start, end] => self.edges.get(*start..*end).unwrap_or(&[]),
-            _ => &[],
-        })
+        self.offsets
+            .windows(2)
+            .map(|bounds| &self.edges[bounds[0]..bounds[1]])
     }
 }
 
@@ -172,15 +179,11 @@ impl SplitLinks {
             !causal.is_empty(),
         )?;
         debug_assert!(causal_starts.as_ref().is_none_or(|starts| {
-            starts.iter().enumerate().all(|(node, &start)| {
-                links.offsets.get(node).copied().unwrap_or(0) <= start
-                    && start
-                        <= links
-                            .offsets
-                            .get(node.saturating_add(1))
-                            .copied()
-                            .unwrap_or(0)
-            })
+            starts.len() == len
+                && starts.iter().enumerate().all(|(node, &start)| {
+                    links.offsets.get(node).copied() <= Some(start)
+                        && Some(start) <= links.offsets.get(node.saturating_add(1)).copied()
+                })
         }));
         Ok(Self {
             links,
@@ -192,29 +195,29 @@ impl SplitLinks {
         &self.links
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "SplitLinks::from_parts enforces causal_starts.len() == len and offsets[node] <= causal_starts[node] <= offsets[node + 1] <= edges.len(); callers pass validated node indices in 0..len."
+    )]
     pub(super) fn causal_children(&self, node: usize) -> &[usize] {
         let Some(starts) = &self.causal_starts else {
             return &[];
         };
-        let (Some(&start), Some(&end)) = (
-            starts.get(node),
-            node.checked_add(1)
-                .and_then(|next| self.links.offsets.get(next)),
-        ) else {
-            return &[];
-        };
-        self.links.edges.get(start..end).unwrap_or(&[])
+        &self.links.edges[starts[node]..self.links.offsets[node + 1]]
     }
 }
 
 impl Index<usize> for Links {
     type Output = [usize];
 
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "Links construction enforces offsets.len() == len + 1 and monotonic bounds within edges; callers pass validated node indices in 0..len."
+    )]
     fn index(&self, index: usize) -> &Self::Output {
-        let Some(&[start, end]) = self.offsets.get(index..).and_then(<[usize]>::first_chunk) else {
-            return &[];
-        };
-        self.edges.get(start..end).unwrap_or(&[])
+        &self.edges[self.offsets[index]..self.offsets[index + 1]]
     }
 }
 

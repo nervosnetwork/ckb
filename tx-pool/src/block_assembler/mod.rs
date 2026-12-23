@@ -120,12 +120,13 @@ pub(crate) struct FittedOptionalContent {
     pub(crate) total_size: usize,
 }
 
-/// Staged block-template draft owned by one build pass of `authority::template::Driver`.
+/// Initial block-template draft owned by one build pass of
+/// `authority::template::Driver`.
 ///
-/// Encapsulates epoch calculation, candidate uncle preparation, view-scoped
-/// cellbase/extension reuse, optional-content byte budgeting, DAO calculation,
-/// and work-ID allocation behind four declarative steps:
-/// `begin_template -> fit_proposals -> calc_dao -> finish`.
+/// Consuming [`TemplateDraft::fit_proposals`] transitions to
+/// [`FittedTemplate`], encoding the build order
+/// (`begin_template -> fit_proposals -> calc_dao -> finish`) in types so
+/// calling `finish` before fitting or fitting twice is impossible to express.
 pub(crate) struct TemplateDraft<'a> {
     assembler: &'a BlockAssembler,
     snapshot: &'a Snapshot,
@@ -136,36 +137,65 @@ pub(crate) struct TemplateDraft<'a> {
     budget: OptionalContentBudget,
     prepared_uncles: Vec<UncleBlockView>,
     prune: CandidateUnclePrune,
-    optional: Option<FittedOptionalContent>,
 }
 
-impl TemplateDraft<'_> {
+impl<'a> TemplateDraft<'a> {
     pub(crate) fn proposal_slots(&self) -> usize {
         self.budget.proposal_slots()
     }
 
-    pub(crate) fn cellbase_hash(&self) -> [u8; 32] {
-        self.cellbase.witness_hash().unpack()
-    }
-
     /// Fit `proposals` and compatible candidate uncles into this block's byte
-    /// budget, returning the remaining `(serialized_bytes, cycles)` capacity
-    /// available for packed transactions.
+    /// budget, consuming the draft and returning a [`FittedTemplate`] carrying
+    /// the remaining transaction packing limits.
     pub(crate) fn fit_proposals(
-        &mut self,
+        self,
         proposals: Vec<ProposalShortId>,
-    ) -> Result<(usize, u64), BlockAssemblerError> {
-        let uncles = std::mem::take(&mut self.prepared_uncles);
+    ) -> Result<FittedTemplate<'a>, BlockAssemblerError> {
         let optional = self
             .budget
-            .fit_uncles(self.snapshot, proposals, uncles)
+            .fit_uncles(self.snapshot, proposals, self.prepared_uncles)
             .ok_or(BlockAssemblerError::Overflow)?;
         let tx_bytes = self
             .maximum_bytes
             .checked_sub(optional.total_size)
             .ok_or(BlockAssemblerError::Overflow)?;
-        self.optional = Some(optional);
-        Ok((tx_bytes, self.snapshot.consensus().max_block_cycles()))
+        Ok(FittedTemplate {
+            assembler: self.assembler,
+            snapshot: self.snapshot,
+            epoch: self.epoch,
+            cellbase: self.cellbase,
+            extension: self.extension,
+            prune: self.prune,
+            optional,
+            tx_bytes,
+            tx_cycles: self.snapshot.consensus().max_block_cycles(),
+        })
+    }
+}
+
+/// Block template after proposals and uncles have been fitted against the
+/// block byte budget, exposing remaining transaction limits, DAO validation,
+/// and finalization.
+pub(crate) struct FittedTemplate<'a> {
+    assembler: &'a BlockAssembler,
+    snapshot: &'a Snapshot,
+    epoch: EpochExt,
+    cellbase: TransactionView,
+    extension: Option<packed::Bytes>,
+    prune: CandidateUnclePrune,
+    optional: FittedOptionalContent,
+    tx_bytes: usize,
+    tx_cycles: u64,
+}
+
+impl FittedTemplate<'_> {
+    /// Remaining `(serialized_bytes, cycles)` capacity available for packed transactions.
+    pub(crate) fn tx_limits(&self) -> (usize, u64) {
+        (self.tx_bytes, self.tx_cycles)
+    }
+
+    pub(crate) fn cellbase_hash(&self) -> [u8; 32] {
+        self.cellbase.witness_hash().unpack()
     }
 
     pub(crate) fn calc_dao(
@@ -187,7 +217,6 @@ impl TemplateDraft<'_> {
         dao: packed::Byte32,
         source: crate::authority::TemplateSource,
     ) -> Result<(Arc<CurrentTemplate>, CandidateUnclePrune), BlockAssemblerError> {
-        let optional = self.optional.ok_or(BlockAssemblerError::Overflow)?;
         let work_id = BlockAssembler::next_work_id(&self.assembler.work_id)?;
         let current = CurrentTemplate::build(
             TemplateWork {
@@ -200,7 +229,7 @@ impl TemplateDraft<'_> {
                 current_time: unix_time_as_millis(),
             },
             selected,
-            &optional,
+            &self.optional,
             source,
         )?;
         Ok((Arc::new(current), self.prune))
@@ -340,7 +369,6 @@ impl BlockAssembler {
             budget,
             prepared_uncles,
             prune,
-            optional: None,
         })
     }
 

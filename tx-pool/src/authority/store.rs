@@ -234,6 +234,8 @@ pub(super) struct Store {
     pub(super) rank_rebuild_observer: Mutex<Option<RankRebuildObserverHook>>,
     #[cfg(test)]
     live_resolved: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    resolve_prefetched_calls: std::sync::atomic::AtomicUsize,
     state: RwLock<AuthorityState>,
     reorg: ReorgGate,
     arrival: AtomicU64,
@@ -279,6 +281,8 @@ impl Store {
             rank_rebuild_observer: Mutex::new(None),
             #[cfg(test)]
             live_resolved: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            resolve_prefetched_calls: std::sync::atomic::AtomicUsize::new(0),
             state: RwLock::new(AuthorityState::new(snapshot)),
             reorg: ReorgGate::default(),
             arrival: AtomicU64::new(0),
@@ -783,5 +787,17 @@ impl Store {
         if let Some(hook) = hook {
             hook(hash);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_resolve_prefetched(&self) {
+        self.resolve_prefetched_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolve_prefetched_calls(&self) -> usize {
+        self.resolve_prefetched_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }

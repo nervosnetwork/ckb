@@ -2145,3 +2145,101 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
         "stale bounded recovery off-lock drop",
     );
 }
+
+#[test]
+fn bounded_recovery_preserves_peer_pacing_while_full_clear_resets_it() {
+    use crate::authority::ingress;
+    use crate::authority::queue::{WorkSelection, WorkStage};
+    use ckb_network::PeerIndex;
+    use std::time::Duration;
+
+    let cfg = config();
+    let s = store_with_config(&cfg);
+    let paced_peer = PeerIndex::new(7);
+    let normal_peer = PeerIndex::new(8);
+
+    // Enqueue valid version-0 remote transactions from both peers and pace
+    // `paced_peer`. Insert `paced_peer` first so without pacing it would win
+    // round-robin.
+    let tx_paced = funded_tx(out(&tx(91_001).hash()), 20_000_000_000);
+    let tx_normal = funded_tx(out(&tx(91_002).hash()), 20_000_000_000);
+    ingress::commit_ingress(
+        &s,
+        Arc::new(tx_paced.clone()),
+        ingress::remote_source(paced_peer, 1).unwrap(),
+    )
+    .unwrap();
+    ingress::commit_ingress(
+        &s,
+        Arc::new(tx_normal.clone()),
+        ingress::remote_source(normal_peer, 1).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        s.must_owner(&tx_paced.hash()).phase,
+        Phase::Resolve
+    ));
+    assert!(matches!(
+        s.must_owner(&tx_normal.hash()).phase,
+        Phase::Resolve
+    ));
+    s.pace_peer(paced_peer, Duration::from_secs(60));
+
+    // Bounded fork recovery replaces resolve/verify lanes in O(K) while
+    // preserving active peer pacing deadlines.
+    let cmd = command(&s, vec![output_tx(91_099)]);
+    commit_recover_bounded(&s, &cmd).unwrap();
+
+    // 1. Both peers have runnable work: unpaced `normal_peer` MUST still be
+    //    scheduled before `paced_peer` after bounded recovery.
+    let mut first = s
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .expect("normal peer work must be popped first");
+    assert_eq!(
+        first.entry.transaction.hash(),
+        tx_normal.hash(),
+        "bounded recovery must preserve peer pacing so normal peer stays prioritized"
+    );
+    first.mark_handled();
+    drop(first);
+
+    // 2. Scheduling stays work-conserving: once only `paced_peer` remains, it
+    //    is served immediately without waiting for the pacing deadline.
+    let mut second = s
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .expect("paced peer must still be served immediately when alone");
+    assert_eq!(second.entry.transaction.hash(), tx_paced.hash());
+    second.mark_handled();
+    drop(second);
+
+    // 3. Full generation clear/reset explicitly clears pacing so a fresh
+    //    generation starts with clean peer scheduling state.
+    commit_clear(&s, ClearScope::All).unwrap();
+    let tx_p2 = funded_tx(out(&tx(91_003).hash()), 20_000_000_000);
+    let tx_n2 = funded_tx(out(&tx(91_004).hash()), 20_000_000_000);
+    ingress::commit_ingress(
+        &s,
+        Arc::new(tx_p2.clone()),
+        ingress::remote_source(paced_peer, 1).unwrap(),
+    )
+    .unwrap();
+    ingress::commit_ingress(
+        &s,
+        Arc::new(tx_n2),
+        ingress::remote_source(normal_peer, 1).unwrap(),
+    )
+    .unwrap();
+    let mut after_clear = s
+        .pop(WorkStage::Resolve, WorkSelection::Any)
+        .unwrap()
+        .expect("post-clear work must be popped");
+    assert_eq!(
+        after_clear.entry.transaction.hash(),
+        tx_p2.hash(),
+        "full generation clear must reset peer pacing so insertion order resumes"
+    );
+    after_clear.mark_handled();
+    drop(after_clear);
+}

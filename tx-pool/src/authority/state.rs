@@ -610,6 +610,7 @@ impl AuthorityState {
         fresh.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         fresh.proposed_revision = self.proposed_revision.wrapping_add(1);
         fresh.bans = std::mem::take(&mut self.bans);
+        let preserve_pacing = recovery.is_some();
         let resolve_entries = match recovery {
             None => Vec::new(),
             Some(RecoverySeed {
@@ -637,7 +638,11 @@ impl AuthorityState {
             }
         };
         outcome.retired.state = Some(Box::new(std::mem::replace(self, fresh)));
-        outcome.retired.queues = Some(queues.take());
+        outcome.retired.queues = Some(if preserve_pacing {
+            queues.take_lanes()
+        } else {
+            queues.take()
+        });
         if !resolve_entries.is_empty() {
             queues.insert_resolve_batch(&resolve_entries);
         }

@@ -399,14 +399,14 @@ impl Outbox {
     }
 
     /// Validate limits, reserve quota, and consume one pre-built batch under a
-    /// single outbox lock. On any error, `prepared` is restored untouched so
-    /// retry or off-lock drop never rebuilds or destroys effects inside
-    /// `state.write()`.
+    /// single outbox lock. On any failure before append, `prepared` stays
+    /// untouched in place so retry or off-lock drop never rebuilds or destroys
+    /// effects inside `state.write()`.
     pub(super) fn commit_prepared(
         self: &Arc<Self>,
         prepared: &mut Option<PreparedBatch>,
     ) -> Result<Option<Arc<Batch>>, Error> {
-        let Some(ready) = prepared.take() else {
+        let Some(ready) = prepared.as_ref() else {
             return Ok(None);
         };
         let batch_limit = match ready.batch.class {
@@ -417,15 +417,13 @@ impl Outbox {
         if ready.batch.effects.len() > batch_limit.effects
             || ready.batch.charge.bytes > batch_limit.bytes
         {
-            *prepared = Some(ready);
             return Err(Error::Full("indivisible notice batch".into()));
         }
         let mut state = self.state.lock();
-        if let Err(error) = state.reserve_quota(ready.batch.charge, ready.batch.class) {
-            drop(state);
-            *prepared = Some(ready);
-            return Err(error);
-        }
+        state.reserve_quota(ready.batch.charge, ready.batch.class)?;
+        let ready = prepared
+            .take()
+            .ok_or(Error::Fault("prepared notice batch"))?;
         state.append_batch(&ready.batch);
         Ok(Some(ready.batch))
     }

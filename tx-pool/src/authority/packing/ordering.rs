@@ -24,7 +24,7 @@ pub(in crate::authority) fn executable(
         members
             .iter()
             .enumerate()
-            .map(|(index, (_, accepted))| (index, *accepted)),
+            .map(|(index, (_, accepted))| Ok((index, *accepted))),
     )?;
     if edges.is_empty() {
         return Ok(true);
@@ -51,16 +51,21 @@ pub(in crate::authority) fn executable(
     graph.kahn_visit(indegree, |_| {})
 }
 
+/// Derive read-before-spend edges directly from a lightweight cloneable
+/// borrowed view without materializing an intermediate `&Accepted` vector.
 fn conditional_edges<'a>(
-    members: impl Iterator<Item = (usize, &'a Accepted)> + Clone,
+    members: impl Iterator<Item = Result<(usize, &'a Accepted), PackingError>> + Clone,
 ) -> Result<Vec<(usize, usize)>, PackingError> {
-    let inputs = members.clone().try_fold(0usize, |count, (_, entry)| {
-        count
+    let mut inputs = 0usize;
+    for member in members.clone() {
+        let (_, entry) = member?;
+        inputs = inputs
             .checked_add(entry.resolution.inputs.len())
-            .ok_or(PackingError::Arithmetic)
-    })?;
+            .ok_or(PackingError::Arithmetic)?;
+    }
     let mut spenders = fast_hash_map(inputs);
-    for (index, entry) in members.clone() {
+    for member in members.clone() {
+        let (index, entry) = member?;
         // Accepted resolution preserves every input's outpoint and order.
         for input in &entry.resolution.inputs {
             if spenders
@@ -72,7 +77,8 @@ fn conditional_edges<'a>(
         }
     }
     let mut edges = Vec::new();
-    for (reader, entry) in members {
+    for member in members {
+        let (reader, entry) = member?;
         for dependency in entry.dep_keys() {
             if let Some(&spender) = spenders.get(&dependency)
                 && spender != reader
@@ -90,10 +96,12 @@ pub(super) struct CausalOrder {
 }
 
 impl CausalOrder {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "CausalOrder::positions is sized to candidates.len() and package contains only validated candidate indices."
+    )]
     pub(super) fn order_package(&self, package: &mut [usize]) {
-        package.sort_unstable_by_key(|&member| {
-            self.positions.get(member).copied().unwrap_or(usize::MAX)
-        });
+        package.sort_unstable_by_key(|&member| self.positions[member]);
     }
 }
 
@@ -129,7 +137,7 @@ pub(super) fn replay_order(
             candidates
                 .iter()
                 .enumerate()
-                .map(|(index, candidate)| (index, candidate.accepted)),
+                .map(|(index, candidate)| Ok((index, candidate.accepted))),
         )?
     };
     if edges.is_empty() && dag.as_ref().is_none_or(|(children, _)| children.is_empty()) {
@@ -200,14 +208,18 @@ pub(super) fn replay_order(
                 .map(|candidate| candidate.accepted.parents.len())
                 .collect();
             let topological = Graph::check_acyclic(children, causal_indegree)?;
-            ordered.extend(
-                topological
-                    .into_iter()
-                    .filter(|&index| remaining.get(index).copied().unwrap_or(false)),
-            );
+            for index in topological {
+                if *remaining.get(index).ok_or(PackingError::Projection)? {
+                    ordered.push(index);
+                }
+            }
         } else {
-            ordered
-                .extend((0..len).filter(|&index| remaining.get(index).copied().unwrap_or(false)));
+            ordered.extend(
+                remaining
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &unresolved)| unresolved.then_some(index)),
+            );
         }
     }
     collect_txs(ordered)
@@ -267,16 +279,12 @@ impl Selection<'_> {
         if self.no_spent_deps || count < 2 {
             return Ok(selected);
         }
-        let mut accepted = Vec::with_capacity(count);
-        for &index in &selected {
-            accepted.push(
-                self.candidates
-                    .get(index)
-                    .ok_or(PackingError::Projection)?
-                    .accepted,
-            );
-        }
-        let mut edges = conditional_edges(accepted.into_iter().enumerate())?;
+        let mut edges = conditional_edges(selected.iter().enumerate().map(|(pos, &index)| {
+            self.candidates
+                .get(index)
+                .map(|candidate| (pos, candidate.accepted))
+                .ok_or(PackingError::Projection)
+        }))?;
         if !edges.iter().any(|&(reader, spender)| reader > spender) {
             return Ok(selected);
         }

@@ -115,6 +115,149 @@ pub(super) struct EvictionCandidate<'a> {
     pub(super) ancestors: &'a FastHashSet<[u8; 32]>,
 }
 
+/// Impact accounting for virtual removals during one eviction pass.
+///
+/// Stored as a separate field from `EvictionPlanner::removed` so initial RBF
+/// removals and subsequent capacity-evicted members share one authoritative
+/// implementation of proposal-count, ancestor-invalidation, and protected-total
+/// bookkeeping with zero set clones.
+struct EvictionAccounting {
+    remaining_pending: usize,
+    remaining_gap: usize,
+    all_pending: bool,
+    /// Strict ancestors of any removed owner whose cached descendant aggregate
+    /// must be recomputed from surviving members.
+    affected: FastHashSet<[u8; 32]>,
+    /// Exact virtual descendant aggregates for every protected ancestor; lookup
+    /// per candidate is O(1) while retirement updates walk strict ancestors.
+    protected_totals: FastHashMap<[u8; 32], Aggregate>,
+    anc_scratch: FastHashSet<[u8; 32]>,
+    stack_scratch: Vec<[u8; 32]>,
+}
+
+impl EvictionAccounting {
+    fn new(
+        state: &AuthorityState,
+        candidate_hash: [u8; 32],
+        candidate_own: Aggregate,
+        ancestors: &FastHashSet<[u8; 32]>,
+        remaining_pending: usize,
+        remaining_gap: usize,
+        all_pending: bool,
+    ) -> Result<Self, Error> {
+        let mut protected_totals = fast_hash_map(ancestors.len());
+        for &anc in ancestors {
+            if anc != candidate_hash {
+                let total = state
+                    .descendant_aggregate(&anc)?
+                    .checked_add(candidate_own)
+                    .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
+                protected_totals.insert(anc, total);
+            }
+        }
+        Ok(Self {
+            remaining_pending,
+            remaining_gap,
+            all_pending,
+            affected: FastHashSet::default(),
+            protected_totals,
+            anc_scratch: FastHashSet::default(),
+            stack_scratch: Vec::new(),
+        })
+    }
+
+    fn minimum_status(&self) -> Status {
+        lowest_present_status(self.remaining_pending, self.remaining_gap)
+    }
+
+    fn is_affected(&self, hash: &[u8; 32]) -> bool {
+        self.affected.contains(hash)
+    }
+
+    fn protected_total(&self, hash: &[u8; 32]) -> Option<Aggregate> {
+        self.protected_totals.get(hash).copied()
+    }
+
+    fn decrement_status(&mut self, status: Status) -> Result<(), Error> {
+        let count = match status {
+            Status::Pending => &mut self.remaining_pending,
+            Status::Gap => &mut self.remaining_gap,
+            Status::Proposed => return Ok(()),
+        };
+        *count = count
+            .checked_sub(1)
+            .ok_or(Error::Fault("inconsistent proposal counts"))?;
+        Ok(())
+    }
+
+    /// Record one removed accepted owner into remaining status counts,
+    /// protected ancestor totals, and affected-ancestor invalidation.
+    fn record_removal(
+        &mut self,
+        state: &AuthorityState,
+        hash: &[u8; 32],
+        entry: &Entry,
+        accepted: &Accepted,
+        is_late: bool,
+    ) -> Result<(), Error> {
+        if !self.all_pending {
+            self.decrement_status(accepted.status(&entry.transaction, state.snapshot.as_ref()))?;
+        }
+        let own = Aggregate::one(accepted);
+        // A late descendant belongs to every protected family, including
+        // ancestors it did not have in the live graph.
+        if is_late {
+            for total in self.protected_totals.values_mut() {
+                *total = total
+                    .checked_sub(own)
+                    .ok_or(Error::Fault("aggregate underflow"))?;
+            }
+        }
+        state.strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
+        for &ancestor in &self.anc_scratch {
+            if let Some(total) = self.protected_totals.get_mut(&ancestor) {
+                if !is_late {
+                    *total = total
+                        .checked_sub(own)
+                        .ok_or(Error::Fault("aggregate underflow"))?;
+                }
+            } else {
+                self.affected.insert(ancestor);
+            }
+        }
+        Ok(())
+    }
+
+    /// Include surviving late descendants in every protected ancestor family
+    /// that did not already reach them in the live graph.
+    fn account_late_descendants(
+        &mut self,
+        state: &AuthorityState,
+        candidate_hash: [u8; 32],
+        late_descendants: &FastHashSet<[u8; 32]>,
+        removed: &FastHashSet<[u8; 32]>,
+    ) -> Result<(), Error> {
+        if self.protected_totals.is_empty() {
+            return Ok(());
+        }
+        for desc in late_descendants {
+            if removed.contains(desc) || *desc == candidate_hash {
+                continue;
+            }
+            let desc_own = Aggregate::one(state.accepted_owner(desc).ok_or(Error::Stale)?);
+            state.strict_ancestors_into(desc, &mut self.anc_scratch, &mut self.stack_scratch);
+            for (&anc, total) in &mut self.protected_totals {
+                if anc != *desc && !self.anc_scratch.contains(&anc) {
+                    *total = total
+                        .checked_add(desc_own)
+                        .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Stack-local planner holding virtual eviction state across rounds of one
 /// admission without allocating persistent indexes.
 struct EvictionPlanner<'a> {
@@ -129,9 +272,6 @@ struct EvictionPlanner<'a> {
     late_descendants: &'a FastHashSet<[u8; 32]>,
     removed: &'a mut FastHashSet<[u8; 32]>,
     excess: Amount,
-    remaining_pending: usize,
-    remaining_gap: usize,
-    all_pending: bool,
     seek_pending: bool,
     first_pending: Option<&'a EvictionKey>,
     first_possible: Option<&'a EvictionKey>,
@@ -139,15 +279,8 @@ struct EvictionPlanner<'a> {
     /// unaffordable across later rounds: evicting a descendant moves it into
     /// `removed`, so `|removed ∪ late_descendants ∪ closure|` never shrinks.
     skipped: FastHashSet<[u8; 32]>,
-    /// Strict ancestors of any removed owner whose cached descendant aggregate
-    /// must be recomputed from surviving members.
-    affected: FastHashSet<[u8; 32]>,
-    /// Exact virtual descendant aggregates for every protected ancestor; lookup
-    /// per candidate is O(1) while retirement updates walk strict ancestors.
-    protected_totals: FastHashMap<[u8; 32], Aggregate>,
+    impact: EvictionAccounting,
     base_touched: usize,
-    anc_scratch: FastHashSet<[u8; 32]>,
-    stack_scratch: Vec<[u8; 32]>,
 }
 
 fn lowest_present_status(pending: usize, gap: usize) -> Status {
@@ -193,16 +326,15 @@ impl<'a> EvictionPlanner<'a> {
         };
         let base_touched = affected_count(removed, late_descendants);
 
-        let mut protected_totals = fast_hash_map(candidate.ancestors.len());
-        for &anc in candidate.ancestors {
-            if anc != candidate_hash {
-                let total = state
-                    .descendant_aggregate(&anc)?
-                    .checked_add(candidate_own)
-                    .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
-                protected_totals.insert(anc, total);
-            }
-        }
+        let impact = EvictionAccounting::new(
+            state,
+            candidate_hash,
+            candidate_own,
+            candidate.ancestors,
+            remaining_pending,
+            remaining_gap,
+            all_pending,
+        )?;
 
         let mut planner = Self {
             state,
@@ -216,38 +348,16 @@ impl<'a> EvictionPlanner<'a> {
             late_descendants,
             removed,
             excess,
-            remaining_pending,
-            remaining_gap,
-            all_pending,
             seek_pending,
             first_pending: None,
             first_possible,
             skipped: FastHashSet::default(),
-            affected: FastHashSet::default(),
-            protected_totals,
+            impact,
             base_touched,
-            anc_scratch: FastHashSet::default(),
-            stack_scratch: Vec::new(),
         };
         planner.candidate_rank = planner.compute_candidate_rank()?;
-        planner.account_initial_removals_and_late_descendants()?;
+        planner.account_initial_removals()?;
         Ok(planner)
-    }
-
-    fn minimum_status(&self) -> Status {
-        lowest_present_status(self.remaining_pending, self.remaining_gap)
-    }
-
-    fn decrement_status(&mut self, status: Status) -> Result<(), Error> {
-        let count = match status {
-            Status::Pending => &mut self.remaining_pending,
-            Status::Gap => &mut self.remaining_gap,
-            Status::Proposed => return Ok(()),
-        };
-        *count = count
-            .checked_sub(1)
-            .ok_or(Error::Fault("inconsistent proposal counts"))?;
-        Ok(())
     }
 
     fn reject(&self) -> Error {
@@ -270,36 +380,14 @@ impl<'a> EvictionPlanner<'a> {
         Ok(self.candidate_bound.with_descendants(total))
     }
 
-    fn invalidate_ancestors(
-        &mut self,
-        hash: &[u8; 32],
-        own: Aggregate,
-        subtract_protected: bool,
-    ) -> Result<(), Error> {
-        self.state
-            .strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
-        for &ancestor in &self.anc_scratch {
-            if let Some(total) = self.protected_totals.get_mut(&ancestor) {
-                if subtract_protected {
-                    *total = total
-                        .checked_sub(own)
-                        .ok_or(Error::Fault("aggregate underflow"))?;
-                }
-            } else {
-                self.affected.insert(ancestor);
-            }
-        }
-        Ok(())
-    }
-
-    fn account_initial_removals_and_late_descendants(&mut self) -> Result<(), Error> {
+    fn account_initial_removals(&mut self) -> Result<(), Error> {
         debug_assert!(
             self.state.accepted_owner(&self.candidate_hash).is_none(),
             "eviction candidate cannot already be accepted"
         );
         // RBF victims are absent from both the proposal counts and the
-        // protected ancestors' virtual families.
-        let snapshot = self.state.snapshot.as_ref();
+        // protected ancestors' virtual families. Field-split borrowing lets
+        // `self.impact` update while iterating `self.removed` with zero clones.
         for hash in self.removed.iter() {
             let Some(entry) = self.state.owner(hash) else {
                 continue;
@@ -307,52 +395,15 @@ impl<'a> EvictionPlanner<'a> {
             let Some(old) = entry.accepted() else {
                 continue;
             };
-            if !self.all_pending {
-                let count = match old.status(&entry.transaction, snapshot) {
-                    Status::Pending => Some(&mut self.remaining_pending),
-                    Status::Gap => Some(&mut self.remaining_gap),
-                    Status::Proposed => None,
-                };
-                if let Some(count) = count {
-                    *count = count
-                        .checked_sub(1)
-                        .ok_or(Error::Fault("inconsistent proposal counts"))?;
-                }
-            }
-            let own = Aggregate::one(old);
-            self.state
-                .strict_ancestors_into(hash, &mut self.anc_scratch, &mut self.stack_scratch);
-            for &ancestor in &self.anc_scratch {
-                if let Some(total) = self.protected_totals.get_mut(&ancestor) {
-                    *total = total
-                        .checked_sub(own)
-                        .ok_or(Error::Fault("aggregate underflow"))?;
-                } else {
-                    self.affected.insert(ancestor);
-                }
-            }
+            self.impact
+                .record_removal(self.state, hash, entry, old, false)?;
         }
-        if !self.protected_totals.is_empty() {
-            for desc in self.late_descendants {
-                if self.removed.contains(desc) || *desc == self.candidate_hash {
-                    continue;
-                }
-                let desc_own = Aggregate::one(self.state.accepted_owner(desc).ok_or(Error::Stale)?);
-                self.state.strict_ancestors_into(
-                    desc,
-                    &mut self.anc_scratch,
-                    &mut self.stack_scratch,
-                );
-                for (&anc, total) in &mut self.protected_totals {
-                    if anc != *desc && !self.anc_scratch.contains(&anc) {
-                        *total = total
-                            .checked_add(desc_own)
-                            .ok_or_else(|| Error::Full("membership aggregate arithmetic".into()))?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.impact.account_late_descendants(
+            self.state,
+            self.candidate_hash,
+            self.late_descendants,
+            self.removed,
+        )
     }
 
     fn is_excluded(&self, hash: &[u8; 32]) -> bool {
@@ -392,7 +443,7 @@ impl<'a> EvictionPlanner<'a> {
         winner: &mut EvictionRank,
         selected: &mut Option<SelectedVictim>,
     ) -> Result<(), Error> {
-        let unchanged = !self.affected.contains(&bound.hash);
+        let unchanged = !self.impact.is_affected(&bound.hash);
         let unchanged_rank = if unchanged {
             let live_agg = self.state.descendant_aggregate(&bound.hash)?;
             if self.late_descendants.is_empty() && self.exceeds_budget(live_agg.count) {
@@ -455,7 +506,7 @@ impl<'a> EvictionPlanner<'a> {
     }
 
     fn find_next_victim(&mut self) -> Result<Option<SelectedVictim>, Error> {
-        let min_status = self.minimum_status();
+        let min_status = self.impact.minimum_status();
         if self.candidate_status < min_status {
             return Err(self.reject());
         }
@@ -474,7 +525,7 @@ impl<'a> EvictionPlanner<'a> {
             if !learn_start && self.is_excluded(&key.hash) {
                 continue;
             }
-            let bound = if self.all_pending || min_status == Status::Proposed {
+            let bound = if self.impact.all_pending || min_status == Status::Proposed {
                 lower
             } else {
                 key.in_view(self.state)?
@@ -493,7 +544,7 @@ impl<'a> EvictionPlanner<'a> {
             if bound >= winner {
                 continue;
             }
-            if let Some(&total) = self.protected_totals.get(&bound.hash) {
+            if let Some(total) = self.impact.protected_total(&bound.hash) {
                 let rank = bound.with_descendants(total);
                 if rank < winner {
                     winner = rank;
@@ -533,27 +584,13 @@ impl<'a> EvictionPlanner<'a> {
             .ok_or(Error::Stale)?;
         self.excess = self.excess.positive_difference(entry.charge());
         let accepted = entry.accepted().ok_or(Error::Stale)?;
-        if !self.all_pending && self.excess != Amount::default() {
-            self.decrement_status(
-                accepted.status(&entry.transaction, self.state.snapshot.as_ref()),
-            )?;
-        }
         let is_late = self.late_descendants.contains(&hash);
         if !is_late {
             self.base_touched = self.base_touched.saturating_add(1);
         }
         if self.excess != Amount::default() {
-            let own = Aggregate::one(accepted);
-            // A late descendant belongs to every protected family,
-            // including ancestors it did not have in the live graph.
-            if is_late {
-                for total in self.protected_totals.values_mut() {
-                    *total = total
-                        .checked_sub(own)
-                        .ok_or(Error::Fault("aggregate underflow"))?;
-                }
-            }
-            self.invalidate_ancestors(&hash, own, !is_late)?;
+            self.impact
+                .record_removal(self.state, &hash, entry, accepted, is_late)?;
         }
         Ok(is_late)
     }

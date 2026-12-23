@@ -197,6 +197,10 @@ impl<'a> Selection<'a> {
     /// Select up to `limit` Pending owners in dependency-first order, emitting
     /// each Pending prerequisite before its consumer so every prefix stays
     /// causally closed over Pending prerequisites.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "Selection construction guarantees graph.parents.len() == candidates.len() and all priority/parent indices lie in 0..candidates.len()."
+    )]
     pub(super) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
         if limit == 0 {
             return Vec::new();
@@ -219,7 +223,7 @@ impl<'a> Selection<'a> {
             pending.sort_unstable_by(|a, b| b.cmp(a));
             return pending
                 .into_iter()
-                .filter_map(|(_, Reverse(index))| self.candidates.get(index).map(|c| c.owner))
+                .map(|(_, Reverse(index))| self.candidates[index].owner)
                 .collect();
         }
         let Some(graph) = self.dag() else {
@@ -233,19 +237,15 @@ impl<'a> Selection<'a> {
         let mut visited = vec![false; self.candidates.len()];
         let mut stack = Vec::new();
         while let Some((_, Reverse(index))) = priority.pop() {
-            if visited.get(index).copied().unwrap_or(true) {
+            if visited[index] {
                 continue;
             }
-            if let Some(mark) = visited.get_mut(index) {
-                *mark = true;
-            }
+            visited[index] = true;
             stack.push((index, graph.parents[index].iter()));
             while let Some((index, parents)) = stack.last_mut() {
                 if let Some(&parent) = parents.next() {
-                    if let Some(mark) = visited.get_mut(parent)
-                        && !*mark
-                    {
-                        *mark = true;
+                    if !visited[parent] {
+                        visited[parent] = true;
                         stack.push((parent, graph.parents[parent].iter()));
                     }
                 } else {
@@ -254,10 +254,8 @@ impl<'a> Selection<'a> {
                     // Gap and Proposed need no slot, but their Pending
                     // prerequisites must still be visited. Marks are shared
                     // across roots; each node and edge is traversed at most once.
-                    if let Some(candidate) = self.candidates.get(node)
-                        && candidate.status == Status::Pending
-                    {
-                        selected.push(candidate.owner);
+                    if self.candidates[node].status == Status::Pending {
+                        selected.push(self.candidates[node].owner);
                         if selected.len() == limit {
                             return selected;
                         }

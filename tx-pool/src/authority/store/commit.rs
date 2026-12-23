@@ -127,6 +127,30 @@ pub(in crate::authority) struct Commit<'a> {
     outcome: CommitOutcome,
 }
 
+enum PendingEdits<'a> {
+    Owned(EditBatch, Vec<OutPointKey>),
+    Borrowed(&'a mut Vec<OwnerEdit>, &'a mut Vec<OutPointKey>),
+}
+
+impl PendingEdits<'_> {
+    fn as_slices(&self) -> (&[OwnerEdit], &[OutPointKey]) {
+        match self {
+            Self::Owned(edits, wake_keys) => (edits.as_slice(), wake_keys.as_slice()),
+            Self::Borrowed(edits, wake_keys) => (edits.as_slice(), wake_keys.as_slice()),
+        }
+    }
+
+    fn take(self) -> (EditBatch, Vec<OutPointKey>) {
+        match self {
+            Self::Owned(edits, wake_keys) => (edits, wake_keys),
+            Self::Borrowed(edits, wake_keys) => (
+                EditBatch::many(std::mem::take(edits)),
+                std::mem::take(wake_keys),
+            ),
+        }
+    }
+}
+
 impl Commit<'_> {
     pub(in crate::authority) fn state(&self) -> &AuthorityState {
         self.state
@@ -170,27 +194,32 @@ impl Commit<'_> {
         Ok(())
     }
 
-    /// Atomically preflight owner edits, reserve outbox notice capacity, and
-    /// apply all state and queue transitions under this single-writer lock.
-    pub(in crate::authority) fn commit(
+    /// Single authoritative edit-commit protocol shared by ordinary and
+    /// lifecycle commits:
+    /// 1. Preflight borrowed edits and wake keys (retryable `Stale`/`Full`/`Rejected`
+    ///    leaves all buffers and live state untouched).
+    /// 2. Reserve outbox notice capacity (retryable `Full` leaves all buffers and
+    ///    live state untouched).
+    /// 3. Consume ownership and install state/queue transitions (any internal
+    ///    failure after this point returns unrecoverable `Error::Fault` and
+    ///    faults the generation).
+    fn commit_edits_inner(
         &mut self,
-        edits: impl Into<EditBatch>,
-        wake_keys: Vec<OutPointKey>,
+        pending: PendingEdits<'_>,
         notice: CommitNotice<'_>,
     ) -> Result<(), Error> {
-        let edits = edits.into();
+        let (edits, wake_keys) = pending.as_slices();
         let usage = if !edits.is_empty() || !wake_keys.is_empty() {
-            Some(self.state.preflight_edits(
-                edits.as_slice(),
-                self.limits(),
-                self.now,
-                &wake_keys,
-            )?)
+            Some(
+                self.state
+                    .preflight_edits(edits, self.limits(), self.now, wake_keys)?,
+            )
         } else {
             None
         };
         self.reserve(notice)?;
         if let Some(usage) = usage {
+            let (edits, wake_keys) = pending.take();
             self.state.apply_edits(
                 edits,
                 wake_keys,
@@ -200,6 +229,21 @@ impl Commit<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Preflight owner edits, reserve outbox notice capacity, and apply all
+    /// state and queue transitions under this single-writer lock.
+    ///
+    /// Pre-commit errors (`Stale`, `Full`, `Rejected`) return before mutating
+    /// live state; internal errors during state installation return
+    /// unrecoverable `Error::Fault`.
+    pub(in crate::authority) fn commit(
+        &mut self,
+        edits: impl Into<EditBatch>,
+        wake_keys: Vec<OutPointKey>,
+        notice: CommitNotice<'_>,
+    ) -> Result<(), Error> {
+        self.commit_edits_inner(PendingEdits::Owned(edits.into(), wake_keys), notice)
     }
 
     /// Install the longest contiguous fresh, unbanned, within-budget
@@ -232,10 +276,13 @@ impl Commit<'_> {
         self.reserve(CommitNotice::Effects(effects, class))
     }
 
-    /// Atomically validate `next_view`, preflight borrowed edits, reserve
-    /// outbox notice capacity, and only then consume the planned buffers and
-    /// install the new lifecycle snapshot. Any failure leaves `edits`,
-    /// `wake_keys`, and `notice` intact for off-lock drop or retry.
+    /// Validate `next_view`, run the shared preflight/reserve/apply commit
+    /// protocol on borrowed plan buffers, and install the new lifecycle
+    /// snapshot.
+    ///
+    /// Any pre-commit failure (`Stale`, `Full`, `Rejected`) leaves `edits`,
+    /// `wake_keys`, and `notice` intact for off-lock drop or retry; internal
+    /// errors once state installation begins return unrecoverable `Error::Fault`.
     pub(in crate::authority) fn commit_lifecycle(
         &mut self,
         edits: &mut Vec<OwnerEdit>,
@@ -246,28 +293,7 @@ impl Commit<'_> {
         attached_blocks: &[Arc<BlockView>],
     ) -> Result<(), Error> {
         let next_view = self.state.next_view()?;
-        let usage = if !edits.is_empty() || !wake_keys.is_empty() {
-            Some(self.state.preflight_edits(
-                edits.as_slice(),
-                self.limits(),
-                self.now,
-                wake_keys.as_slice(),
-            )?)
-        } else {
-            None
-        };
-        self.reserve(notice)?;
-        if let Some(usage) = usage {
-            let taken_edits = std::mem::take(edits);
-            let taken_wakes = std::mem::take(wake_keys);
-            self.state.apply_edits(
-                EditBatch::many(taken_edits),
-                taken_wakes,
-                usage,
-                &self.store.queues,
-                &mut self.outcome,
-            )?;
-        }
+        self.commit_edits_inner(PendingEdits::Borrowed(edits, wake_keys), notice)?;
         self.state.apply_lifecycle(
             next_snapshot,
             next_view,

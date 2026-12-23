@@ -915,3 +915,63 @@ fn cursor_ancestor_totals_preserve_original_dfs_error_priority() {
         .collect();
     assert_eq!(counts, vec![1, 1, 1, 2, 5]);
 }
+
+#[test]
+fn graph_construction_rejects_invalid_endpoints_and_mismatched_projections() {
+    // Empty and isolated graphs construct cleanly and preserve exact row counts.
+    let empty = Links::from_edges(0, &[]).unwrap();
+    assert_eq!(empty.len(), 0);
+    assert!(empty.is_empty());
+    assert_eq!(empty.iter().count(), 0);
+
+    let isolated = Links::from_edges(3, &[]).unwrap();
+    assert_eq!(isolated.len(), 3);
+    assert!(isolated.is_empty());
+    assert_eq!(
+        isolated.iter().collect::<Vec<_>>(),
+        vec![&[] as &[usize]; 3]
+    );
+    assert!(isolated.kahn_visit(vec![0, 0, 0], |_| {}).unwrap());
+
+    // Out-of-range endpoints must fail at construction instead of silently
+    // degrading to empty adjacency.
+    assert!(matches!(
+        Links::from_edges(3, &[(3, 0)]),
+        Err(PackingError::Projection)
+    ));
+    assert!(matches!(
+        Links::from_edges(3, &[(0, 3)]),
+        Err(PackingError::Projection)
+    ));
+    assert!(matches!(
+        super::SplitLinks::from_parts(2, &[(0, 2)], &[]),
+        Err(PackingError::Projection)
+    ));
+    assert!(matches!(
+        super::SplitLinks::from_parts(2, &[], &[(2, 1)]),
+        Err(PackingError::Projection)
+    ));
+
+    // Boundary checks on `reversed_subset` and `kahn_visit` reject mismatched
+    // slice lengths or out-of-range node indices.
+    let dag = Links::from_edges(3, &[(0, 1), (1, 2)]).unwrap();
+    assert!(matches!(
+        dag.reversed_subset(&[true, true], &[0, 1]),
+        Err(PackingError::Projection)
+    ));
+    assert!(matches!(
+        dag.reversed_subset(&[true, true, true], &[0, 3]),
+        Err(PackingError::Projection)
+    ));
+    assert!(matches!(
+        dag.kahn_visit(vec![0, 1], |_| {}),
+        Err(PackingError::Projection)
+    ));
+
+    // Valid SplitLinks preserves distinct conditional and causal slices.
+    let split = super::SplitLinks::from_parts(3, &[(0, 1), (0, 2)], &[(0, 2), (1, 2)]).unwrap();
+    assert_eq!(&split.links()[0], &[1, 2, 2]);
+    assert_eq!(split.causal_children(0), &[2]);
+    assert_eq!(split.causal_children(1), &[2]);
+    assert!(split.causal_children(2).is_empty());
+}
