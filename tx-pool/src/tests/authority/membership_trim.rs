@@ -18,7 +18,7 @@ use ckb_types::{
 use std::collections::{BTreeMap, BTreeSet};
 
 impl EvictionRank {
-    pub(in crate::authority) fn for_accepted(
+    pub(crate) fn for_accepted(
         value: &Accepted,
         status: Status,
         descendants: Aggregate,

@@ -392,7 +392,7 @@ fn chain_cell_edge_cases_handle_late_producer_metadata_overflow_empty_data_and_d
                 .build(),
         )
         .build();
-    crate::verification::non_contextual_verify(snapshot.consensus(), &dep_tx).unwrap();
+    crate::policy::ingress::non_contextual_verify(snapshot.consensus(), &dep_tx).unwrap();
     let provider = Provider::new(&store, &snapshot);
     assert_eq!(
         provider.resolve_transaction(&dep_tx).unwrap().unwrap_err(),

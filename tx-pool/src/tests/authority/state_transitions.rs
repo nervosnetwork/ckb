@@ -797,7 +797,7 @@ fn parent_update_enforces_sealed_transitions_conflicts_and_batch_revisions() {
 #[test]
 fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_population() {
     use crate::{
-        authority::{ingress, membership, waiting},
+        authority::{ingress, membership},
         core::entry::Resolution,
     };
     use ckb_types::core::FeeRate;
@@ -864,7 +864,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
         ],
         std::slice::from_ref(&parent_out),
     );
-    assert!(waiting::commit_wake(&store, &mut None).unwrap());
+    assert!(crate::authority::tests::common::commit_wake_sync(&store, &mut None).unwrap());
 
     // 2. Stale `commit_admission` against a superseded owner rejects without mutating state.
     let stale_child = current(&child);
@@ -934,7 +934,7 @@ fn stale_admission_or_removal_and_pending_wake_keys_preserve_the_whole_populatio
         ],
         std::slice::from_ref(&child_out),
     );
-    assert!(waiting::commit_wake(&store, &mut None).unwrap());
+    assert!(crate::authority::tests::common::commit_wake_sync(&store, &mut None).unwrap());
     membership::commit_removal(&store, &current(&replacement), &cfg, None).unwrap();
     assert_state(
         &store,

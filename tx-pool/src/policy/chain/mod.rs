@@ -6,13 +6,12 @@
 mod proposals;
 mod recovery;
 
-pub(crate) use crate::service::message::ClearScope;
 pub(crate) use recovery::commit_clear;
 #[cfg(test)]
-pub(super) use recovery::commit_recover_bounded;
+pub(crate) use recovery::commit_recover_bounded;
 
 use crate::{
-    constants::MAX_POOL_MUTATION_CANDIDATES,
+    constants::{MAX_POOL_MUTATION_CANDIDATES, ResidencyLimits},
     core::{
         entry::{
             Accepted, Entry, Error, FullReason, OutPointKey, Phase, Source, Status, hash_key,
@@ -24,7 +23,7 @@ use crate::{
         store::{CommitNotice, Store},
     },
     error::Reject,
-    service::{BoundedTransaction, ChainReorgArgs, message::ChainFork},
+    policy::ingress::BoundedTransaction,
     util::{FastHashMap, FastHashSet, fast_hash_set},
 };
 use ckb_app_config::TxPoolConfig;
@@ -41,16 +40,141 @@ use std::{
 };
 
 #[cfg(test)]
-#[path = "../tests/authority/chain.rs"]
+#[path = "../../tests/service/support.rs"]
+mod test_support;
+
+#[cfg(test)]
+#[path = "../../tests/authority/chain.rs"]
 mod tests;
+
+/// Maximum logical fork charge in one ordered reorg command.
+///
+/// Larger forks request snapshot-based generation replacement.
+#[derive(Clone, Copy)]
+pub(crate) struct ChainReorgPayloadLimit(usize);
+
+impl ChainReorgPayloadLimit {
+    pub(crate) fn from_config(config: &TxPoolConfig) -> Option<Self> {
+        let residency = ResidencyLimits::from_pool_size(config.max_tx_pool_size)?;
+        residency.accepted.checked_add(residency.pipeline).map(Self)
+    }
+}
+
+/// Sealed ordered chain input. Oversize, overflow or allocation failure
+/// carries only the snapshot needed for safe empty-generation replacement.
+pub(crate) struct ChainReorgArgs {
+    snapshot: Arc<Snapshot>,
+    // Some(empty) is an exact empty delta; only None requests generation replacement.
+    fork: Option<ChainFork>,
+}
+
+pub(crate) struct ChainFork {
+    pub(crate) detached_blocks: VecDeque<BlockView>,
+    pub(crate) attached_blocks: VecDeque<BlockView>,
+}
+
+impl ChainReorgArgs {
+    pub(crate) fn snapshot(&self) -> &Arc<Snapshot> {
+        &self.snapshot
+    }
+
+    pub(crate) fn fork(&self) -> Option<&ChainFork> {
+        self.fork.as_ref()
+    }
+
+    pub(crate) fn bounded(
+        detached_blocks: VecDeque<BlockView>,
+        attached_blocks: VecDeque<BlockView>,
+        snapshot: Arc<Snapshot>,
+        limit: ChainReorgPayloadLimit,
+    ) -> Self {
+        let charge = detached_blocks
+            .iter()
+            .chain(attached_blocks.iter())
+            .try_fold(std::mem::size_of::<Arc<Snapshot>>(), |total, block| {
+                total
+                    .checked_add(std::mem::size_of::<BlockView>())?
+                    .checked_add(block.data().total_size())
+            });
+        if charge.is_none_or(|charge| charge > limit.0) {
+            return Self {
+                snapshot,
+                fork: None,
+            };
+        }
+
+        let mut normalized_detached = VecDeque::new();
+        let mut normalized_attached = VecDeque::new();
+        if normalized_detached
+            .try_reserve_exact(detached_blocks.len())
+            .is_err()
+            || normalized_attached
+                .try_reserve_exact(attached_blocks.len())
+                .is_err()
+        {
+            return Self {
+                snapshot,
+                fork: None,
+            };
+        }
+        normalized_detached.extend(detached_blocks);
+        normalized_attached.extend(attached_blocks);
+        Self {
+            snapshot,
+            fork: Some(ChainFork {
+                detached_blocks: normalized_detached,
+                attached_blocks: normalized_attached,
+            }),
+        }
+    }
+}
+
+/// Ordinary administration acts on the tip installed when the command runs.
+/// Only explicit snapshot replacement may change that tip.
+#[derive(Clone)]
+pub(crate) enum ClearScope {
+    All,
+    Unaccepted,
+    ResetTo(Arc<Snapshot>),
+}
+
+/// Execution strategy injected by `runtime` for off-lock parallel reorg work
+/// (detached transaction compaction and large owner recovery scans).
+pub(crate) trait ReorgExecutor {
+    fn filter_map<T: Send, R: Send>(
+        &self,
+        items: Vec<T>,
+        threshold: usize,
+        f: impl Fn(T) -> Option<R> + Sync,
+    ) -> Result<Vec<R>, Error>;
+
+    fn force_parallel(&self) -> bool {
+        false
+    }
+}
+
+/// Pure sequential executor for policy execution without OS threads.
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SequentialReorgExecutor;
+
+#[cfg(test)]
+impl ReorgExecutor for SequentialReorgExecutor {
+    fn filter_map<T: Send, R: Send>(
+        &self,
+        items: Vec<T>,
+        _threshold: usize,
+        f: impl Fn(T) -> Option<R> + Sync,
+    ) -> Result<Vec<R>, Error> {
+        Ok(items.into_iter().filter_map(f).collect())
+    }
+}
 
 /// Minimum detached transaction count before spawning scoped threads to compact
 /// detached payloads off-lock (avoids thread-spawn overhead on 1-block reorgs).
 const PARALLEL_DETACHED_THRESHOLD: usize = 64;
 /// Minimum accepted owner count before scanning recovery roots in parallel.
 const PARALLEL_OWNER_SCAN_THRESHOLD: usize = 512;
-/// Upper bound on scoped helper threads per reorg pass to avoid starving I/O.
-const MAX_PARALLEL_REORG_THREADS: usize = 4;
 
 fn attached_block_views(attached_blocks: &VecDeque<BlockView>) -> Vec<Arc<BlockView>> {
     attached_blocks
@@ -75,92 +199,6 @@ fn current_source(entry: &Entry, previous: &Snapshot, snapshot: &Snapshot) -> Op
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static INJECT_PARALLEL_WORKER_PANIC_CHUNK: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
-}
-
-fn parallel_filter_map<T: Send, R: Send>(
-    items: Vec<T>,
-    threshold: usize,
-    f: impl Fn(T) -> Option<R> + Sync,
-) -> Result<Vec<R>, Error> {
-    #[cfg(test)]
-    let panic_chunk = INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(std::cell::Cell::get);
-    let workers = if items.len() < threshold {
-        1
-    } else {
-        let base = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, MAX_PARALLEL_REORG_THREADS);
-        #[cfg(test)]
-        let base = if panic_chunk.is_some() {
-            base.max(2)
-        } else {
-            base
-        };
-        base
-    };
-    parallel_filter_map_with_workers(
-        items,
-        workers,
-        #[cfg(test)]
-        panic_chunk,
-        f,
-    )
-}
-
-fn parallel_filter_map_with_workers<T: Send, R: Send>(
-    mut items: Vec<T>,
-    workers: usize,
-    #[cfg(test)] panic_chunk: Option<usize>,
-    f: impl Fn(T) -> Option<R> + Sync,
-) -> Result<Vec<R>, Error> {
-    if workers <= 1 {
-        return Ok(items.into_iter().filter_map(f).collect());
-    }
-    let chunk_size = items.len().div_ceil(workers);
-    let mut chunks = Vec::with_capacity(workers);
-    while !items.is_empty() {
-        let split = items.len().saturating_sub(chunk_size);
-        chunks.push(items.split_off(split));
-    }
-    chunks.reverse();
-    let f_ref = &f;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .enumerate()
-            .map(|(chunk_idx, chunk)| {
-                scope.spawn(move || {
-                    #[cfg(test)]
-                    if panic_chunk == Some(chunk_idx) {
-                        panic!("injected reorg parallel worker panic in chunk {chunk_idx}");
-                    }
-                    let _ = chunk_idx;
-                    chunk.into_iter().filter_map(f_ref).collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut out = Vec::new();
-        let mut failed = false;
-        for handle in handles {
-            match handle.join() {
-                Ok(part) if !failed => out.extend(part),
-                Ok(_) => {}
-                Err(_) => failed = true,
-            }
-        }
-        if failed {
-            Err(Error::Fault("reorg parallel worker panicked"))
-        } else {
-            Ok(out)
-        }
-    })
-}
-
 fn fault_on_err<T>(store: &Store, result: Result<T, Error>) -> Result<T, Error> {
     if matches!(result, Err(Error::Fault(_))) {
         store.fault();
@@ -170,8 +208,9 @@ fn fault_on_err<T>(store: &Store, result: Result<T, Error>) -> Result<T, Error> 
 
 fn compact_detached_transactions(
     raw: Vec<TransactionView>,
+    executor: &impl ReorgExecutor,
 ) -> Result<Vec<Arc<TransactionView>>, Error> {
-    parallel_filter_map(raw, PARALLEL_DETACHED_THRESHOLD, |tx| {
+    executor.filter_map(raw, PARALLEL_DETACHED_THRESHOLD, |tx| {
         BoundedTransaction::try_new(tx)
             .ok()
             .map(BoundedTransaction::into_transaction)
@@ -186,6 +225,7 @@ struct DetachedTxs {
 fn extract_detached_txs(
     detached_blocks: &VecDeque<BlockView>,
     attached: &FastHashSet<[u8; 32]>,
+    executor: &impl ReorgExecutor,
 ) -> Result<DetachedTxs, Error> {
     let mut raw_detached = Vec::new();
     let mut hashes = FastHashSet::default();
@@ -202,13 +242,13 @@ fn extract_detached_txs(
     }
     Ok(DetachedTxs {
         hashes,
-        transactions: compact_detached_transactions(raw_detached)?,
+        transactions: compact_detached_transactions(raw_detached, executor)?,
     })
 }
 
 /// Canonical facts prepared once off-lock for a fork transition and shared
 /// across notice-outbox retries and bounded fallback recovery.
-pub(super) struct PreparedFork<'a> {
+pub(crate) struct PreparedFork<'a> {
     pub(super) snapshot: &'a Arc<Snapshot>,
     detached_blocks: &'a VecDeque<BlockView>,
     pub(super) attached_views: Vec<Arc<BlockView>>,
@@ -226,6 +266,7 @@ impl<'a> PreparedFork<'a> {
         store: &Store,
         fork: &'a ChainFork,
         snapshot: &'a Arc<Snapshot>,
+        executor: &impl ReorgExecutor,
     ) -> Result<Self, Error> {
         if fork
             .attached_blocks
@@ -263,7 +304,7 @@ impl<'a> PreparedFork<'a> {
             transactions: detached_raw,
         } = fault_on_err(
             store,
-            extract_detached_txs(&fork.detached_blocks, &attached),
+            extract_detached_txs(&fork.detached_blocks, &attached, executor),
         )?;
         let attached_views = attached_block_views(&fork.attached_blocks);
         let next_rules = script_rules(snapshot);
@@ -300,31 +341,36 @@ impl<'a> PreparedFork<'a> {
 
 /// Off-lock prepared fork transition reused across `NoticeOutbox` retries and
 /// bounded recovery fallback without re-compacting detached blocks.
-pub(super) enum PreparedReorg<'a> {
+pub(crate) enum PreparedReorg<'a> {
     Reset(Arc<Snapshot>),
     Fork(Box<PreparedFork<'a>>),
 }
 
 impl<'a> PreparedReorg<'a> {
-    pub(super) fn prepare(store: &Store, command: &'a ChainReorgArgs) -> Result<Self, Error> {
+    pub(crate) fn prepare(
+        store: &Store,
+        command: &'a ChainReorgArgs,
+        executor: &impl ReorgExecutor,
+    ) -> Result<Self, Error> {
         let snapshot = command.snapshot();
         match command.fork() {
             None => Ok(Self::Reset(Arc::clone(snapshot))),
             Some(fork) => Ok(Self::Fork(Box::new(PreparedFork::prepare(
-                store, fork, snapshot,
+                store, fork, snapshot, executor,
             )?))),
         }
     }
 
-    pub(super) fn commit(
+    pub(crate) fn commit(
         &mut self,
         store: &Store,
         config: &TxPoolConfig,
+        executor: &impl ReorgExecutor,
     ) -> Result<(Option<Arc<Batch>>, bool), Error> {
         match self {
             Self::Reset(snapshot) => commit_clear(store, ClearScope::ResetTo(Arc::clone(snapshot)))
                 .map(|batch| (batch, false)),
-            Self::Fork(fork) => match commit_reconcile_fork(store, fork, config) {
+            Self::Fork(fork) => match commit_reconcile_fork(store, fork, config, executor) {
                 Err(Error::Full(FullReason::NoticeOutbox)) => {
                     Err(Error::Full(FullReason::NoticeOutbox))
                 }
@@ -369,6 +415,7 @@ fn collect_recovery_roots(
     fork: &PreparedFork<'_>,
     conflicts: &BTreeMap<[u8; 32], OutPoint>,
     rules_changed: bool,
+    executor: &impl ReorgExecutor,
 ) -> Result<FastHashSet<[u8; 32]>, Error> {
     if !rules_changed && fork.detached_headers.is_empty() {
         return Ok(FastHashSet::default());
@@ -384,13 +431,7 @@ fn collect_recovery_roots(
     if rules_changed {
         return Ok(eligible.map(|(hash, _, _)| hash).collect());
     }
-    #[cfg(test)]
-    let inject_panic = INJECT_PARALLEL_WORKER_PANIC_CHUNK
-        .with(std::cell::Cell::get)
-        .is_some();
-    #[cfg(not(test))]
-    let inject_panic = false;
-    if !inject_panic && state.usage.accepted.items < PARALLEL_OWNER_SCAN_THRESHOLD {
+    if !executor.force_parallel() && state.usage.accepted.items < PARALLEL_OWNER_SCAN_THRESHOLD {
         return Ok(eligible
             .filter_map(|(hash, entry, value)| {
                 owner_needs_recovery(entry, value, fork).then_some(hash)
@@ -398,13 +439,14 @@ fn collect_recovery_roots(
             .collect());
     }
     let candidates: Vec<_> = eligible.collect();
-    Ok(parallel_filter_map(
-        candidates,
-        PARALLEL_OWNER_SCAN_THRESHOLD,
-        |(hash, entry, value)| owner_needs_recovery(entry, value, fork).then_some(hash),
-    )?
-    .into_iter()
-    .collect())
+    Ok(executor
+        .filter_map(
+            candidates,
+            PARALLEL_OWNER_SCAN_THRESHOLD,
+            |(hash, entry, value)| owner_needs_recovery(entry, value, fork).then_some(hash),
+        )?
+        .into_iter()
+        .collect())
 }
 
 fn propagate_accepted_descendants<T>(
@@ -527,6 +569,7 @@ fn collect_conflicts_and_recovery(
     state: &AuthorityState,
     fork: &PreparedFork<'_>,
     rules_changed: bool,
+    executor: &impl ReorgExecutor,
 ) -> Result<ReorgImpacts, Error> {
     let mut conflicts: BTreeMap<[u8; 32], OutPoint> = BTreeMap::new();
     if !fork.spent.is_empty() {
@@ -550,7 +593,7 @@ fn collect_conflicts_and_recovery(
             }
         }
     }
-    let mut recovery = collect_recovery_roots(state, fork, &conflicts, rules_changed)?;
+    let mut recovery = collect_recovery_roots(state, fork, &conflicts, rules_changed, executor)?;
 
     let conflict_seeds: Vec<_> = conflicts.iter().map(|(h, p)| (*h, p.clone())).collect();
     propagate_accepted_descendants(state, &fork.attached, conflict_seeds, |child, point| {
@@ -760,13 +803,14 @@ fn plan_reconcile(
     detached: &[Arc<TransactionView>],
     config: &TxPoolConfig,
     detached_arrivals: &mut FastHashMap<[u8; 32], u64>,
+    executor: &impl ReorgExecutor,
 ) -> Result<(ReconcilePlan, Vec<Effect>), Error> {
     state.next_view()?;
     let rules_changed = script_rules(&state.snapshot) != fork.next_rules;
     let can_tolerate_disjoint_leaves =
         fork.detached_blocks.is_empty() && !rules_changed && state.preaccepted_owners.is_empty();
 
-    let impacts = collect_conflicts_and_recovery(state, fork, rules_changed)?;
+    let impacts = collect_conflicts_and_recovery(state, fork, rules_changed, executor)?;
     let detached_entries = build_detached_entries(state, store, detached, detached_arrivals)?;
     let touched = collect_touched_owners(
         state,
@@ -814,6 +858,7 @@ fn commit_reconcile_fork(
     store: &Store,
     fork: &mut PreparedFork<'_>,
     config: &TxPoolConfig,
+    executor: &impl ReorgExecutor,
 ) -> Result<Option<Arc<Batch>>, Error> {
     fork.ensure_detached_sorted()?;
     let fork_ref: &PreparedFork<'_> = fork;
@@ -830,6 +875,7 @@ fn commit_reconcile_fork(
                     detached,
                     config,
                     &mut detached_arrivals,
+                    executor,
                 )?
             };
             plan.notice = PreparedBatch::new(effects, Class::Critical)?;
@@ -857,8 +903,18 @@ pub(crate) fn commit_reconcile(
     command: &ChainReorgArgs,
     config: &TxPoolConfig,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    match PreparedReorg::prepare(store, command)? {
+    commit_reconcile_with(store, command, config, &SequentialReorgExecutor)
+}
+
+#[cfg(test)]
+pub(crate) fn commit_reconcile_with(
+    store: &Store,
+    command: &ChainReorgArgs,
+    config: &TxPoolConfig,
+    executor: &impl ReorgExecutor,
+) -> Result<Option<Arc<Batch>>, Error> {
+    match PreparedReorg::prepare(store, command, executor)? {
         PreparedReorg::Reset(snapshot) => commit_clear(store, ClearScope::ResetTo(snapshot)),
-        PreparedReorg::Fork(mut fork) => commit_reconcile_fork(store, &mut fork, config),
+        PreparedReorg::Fork(mut fork) => commit_reconcile_fork(store, &mut fork, config, executor),
     }
 }

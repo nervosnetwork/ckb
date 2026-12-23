@@ -8,9 +8,9 @@ mod graph;
 mod validation;
 
 #[cfg(test)]
-pub(super) use crate::core::graph::aggregates;
+pub(crate) use crate::core::graph::aggregates;
 use crate::core::graph::{affected_count, entry_snapshot};
-pub(super) use graph::removal_order;
+pub(crate) use graph::removal_order;
 
 use super::{eviction, ingress};
 use crate::{
@@ -138,9 +138,9 @@ impl<'a> Admission<'a> {
 
 /// Committed membership decision paired with any reserved post-lock notice batch.
 #[must_use]
-pub(super) struct AdmissionReceipt<B = Arc<Batch>> {
-    pub(super) verdict: Result<(), Reject>,
-    pub(super) notice: Option<B>,
+pub(crate) struct AdmissionReceipt<B = Arc<Batch>> {
+    pub(crate) verdict: Result<(), Reject>,
+    pub(crate) notice: Option<B>,
 }
 
 struct AdmissionFacts<'a> {
@@ -155,7 +155,7 @@ struct AdmissionFacts<'a> {
 /// Immutable off-lock admission facts bound to one verified candidate and
 /// reused across outbox-full commit retries without recomputing compacted
 /// dependencies or base resource charges.
-pub(super) struct PreparedAdmissionInput<'a> {
+pub(crate) struct PreparedAdmissionInput<'a> {
     facts: AdmissionFacts<'a>,
     /// Detached compact hash for relay acceptance notices, initialized lazily
     /// off-lock on the first `Commit` attempt so `preview` and `plug` never
@@ -164,7 +164,7 @@ pub(super) struct PreparedAdmissionInput<'a> {
 }
 
 impl<'a> PreparedAdmissionInput<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         candidate: &'a Arc<Entry>,
         verified: &'a Verified,
         config: &'a TxPoolConfig,
@@ -193,7 +193,7 @@ impl<'a> PreparedAdmissionInput<'a> {
 
     /// Run a read-only membership preview without taking `state.write()`,
     /// allocating notice hashes, or selecting any publication strategy.
-    pub(super) fn preview(
+    pub(crate) fn preview(
         &self,
         store: &Store,
         before: Option<Arc<Entry>>,
@@ -213,7 +213,7 @@ impl<'a> PreparedAdmissionInput<'a> {
     }
 
     /// Commit this prepared candidate with standard background publication.
-    pub(super) fn commit(
+    pub(crate) fn commit(
         &mut self,
         store: &Store,
         before: Option<Arc<Entry>>,
@@ -228,7 +228,7 @@ impl<'a> PreparedAdmissionInput<'a> {
     /// Commit this prepared candidate and return an RAII [`ActivatedBatch`]
     /// so `runtime::publisher::Publisher` may attempt inline non-blocking
     /// publication before waking the background publisher.
-    pub(super) fn commit_deferred(
+    pub(crate) fn commit_deferred(
         &mut self,
         store: &Store,
         before: Option<Arc<Entry>>,
@@ -242,7 +242,7 @@ impl<'a> PreparedAdmissionInput<'a> {
 
     /// Seed an internal fixture without displacing existing owners or emitting effects.
     #[cfg(any(test, feature = "internal"))]
-    pub(super) fn plug(
+    pub(crate) fn plug(
         &self,
         store: &Store,
         before: Option<Arc<Entry>>,
@@ -981,5 +981,5 @@ pub(crate) fn commit_removal(
 }
 
 #[cfg(test)]
-#[path = "../tests/authority/membership_trim.rs"]
+#[path = "../../tests/authority/membership_trim.rs"]
 mod trim_tests;

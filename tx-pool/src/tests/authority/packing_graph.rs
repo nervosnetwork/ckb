@@ -20,7 +20,7 @@ use std::{
 pub(super) use oracle::{closure, dag};
 
 impl Links {
-    pub(in crate::authority::packing) fn from_lists(
+    pub(in crate::policy::packing) fn from_lists(
         lists: impl IntoIterator<Item = Vec<usize>>,
     ) -> Result<Self, PackingError> {
         let lists: Vec<_> = lists.into_iter().collect();

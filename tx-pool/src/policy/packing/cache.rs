@@ -145,7 +145,7 @@ impl CachedPacked {
 /// Optional reuse by the sole template loop. Weak source identities retain no
 /// retired transaction payload; proposal phase is recomputed for every capture.
 #[derive(Default)]
-pub(in crate::authority) struct Cache {
+pub(crate) struct Cache {
     pub(super) graph: Option<CachedGraph>,
     proposals: CachedProposals,
     packed: Option<CachedPacked>,
@@ -156,17 +156,14 @@ pub(in crate::authority) struct Cache {
 /// Encapsulates proposal selection, `CachedPacked` lookup/update, and
 /// `ValidatedDao` caching behind one cohesive boundary so callers never manage
 /// cache keys or DAO invalidation manually.
-pub(in crate::authority) struct PackingSession<'cache, 'captured> {
+pub(crate) struct PackingSession<'cache, 'captured> {
     selection: Selection<'captured>,
     key: PackedKey,
     packed: &'cache mut Option<CachedPacked>,
 }
 
 impl<'captured> PackingSession<'_, 'captured> {
-    pub(in crate::authority) fn proposals(
-        &self,
-        limit: usize,
-    ) -> Vec<&'captured Arc<model::Entry>> {
+    pub(crate) fn proposals(&self, limit: usize) -> Vec<&'captured Arc<model::Entry>> {
         self.selection.proposals(limit)
     }
 
@@ -174,7 +171,7 @@ impl<'captured> PackingSession<'_, 'captured> {
     /// DAO field, reusing both cached packed owners and any validated DAO
     /// computed for `cellbase_hash` on this `(view, proposed_revision)` cut.
     /// Records the DAO only when `calc_dao` retains every packed owner.
-    pub(in crate::authority) fn pack_with_dao<E: From<Error>>(
+    pub(crate) fn pack_with_dao<E: From<Error>>(
         &mut self,
         limits: TemplatePackingLimits,
         cellbase_hash: [u8; 32],
@@ -196,7 +193,7 @@ impl<'captured> PackingSession<'_, 'captured> {
     }
 
     #[cfg(test)]
-    pub(in crate::authority) fn selection(&self) -> &Selection<'captured> {
+    pub(crate) fn selection(&self) -> &Selection<'captured> {
         &self.selection
     }
 
@@ -241,7 +238,7 @@ impl<'captured> PackingSession<'_, 'captured> {
 impl Cache {
     /// Start one scoped packing session for `captured`, updating incremental
     /// proposal statuses and invalidating stale packed/DAO entries automatically.
-    pub(in crate::authority) fn begin<'cache, 'captured>(
+    pub(crate) fn begin<'cache, 'captured>(
         &'cache mut self,
         captured: &'captured Captured,
         max_ancestors: usize,
@@ -266,7 +263,7 @@ impl Cache {
     }
 
     #[cfg(test)]
-    pub(in crate::authority) fn selection<'a>(
+    pub(crate) fn selection<'a>(
         &mut self,
         owners: &'a [Arc<model::Entry>],
         snapshot: &Snapshot,
@@ -283,7 +280,7 @@ impl Cache {
     }
 
     #[cfg(test)]
-    pub(in crate::authority) fn cached_packed(
+    pub(crate) fn cached_packed(
         &self,
         view: u64,
         proposed_revision: u64,

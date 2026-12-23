@@ -82,6 +82,7 @@ pub mod service;
 // Layered internal architecture (core -> policy -> runtime -> service)
 mod authority;
 mod core;
+mod policy;
 mod runtime;
 
 // Shared compute workers, verification adapters, mining, and persistence

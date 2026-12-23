@@ -7,8 +7,8 @@ mod ordering;
 mod run;
 
 #[cfg(test)]
-pub(super) use crate::core::graph::replay_transactions;
-pub(super) use cache::Cache;
+pub(crate) use crate::core::graph::replay_transactions;
+pub(crate) use cache::Cache;
 
 use crate::{
     component::sort_key::{AncestorRank, TransactionPriority},
@@ -28,12 +28,12 @@ use graph::Graph;
 use run::{PackOutcome, PackingCompleteness, PackingRun};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 
-pub(super) struct Candidate<'a> {
+pub(crate) struct Candidate<'a> {
     hash: &'a Byte32,
     status: Status,
     arrival: u64,
     owner: &'a Arc<model::Entry>,
-    pub(super) accepted: &'a Accepted,
+    pub(crate) accepted: &'a Accepted,
 }
 impl<'a> Candidate<'a> {
     fn capture(owners: &'a [Arc<model::Entry>], snapshot: &Snapshot) -> Vec<Self> {
@@ -63,11 +63,11 @@ impl<'a> Candidate<'a> {
             .collect()
     }
 
-    pub(super) fn hash(&self) -> &Byte32 {
+    pub(crate) fn hash(&self) -> &Byte32 {
         self.hash
     }
 
-    pub(super) fn owner(&self) -> &Arc<model::Entry> {
+    pub(crate) fn owner(&self) -> &Arc<model::Entry> {
         self.owner
     }
 }
@@ -81,13 +81,13 @@ enum SelectionGraph {
 
 /// Candidate order is the graph's node order. Construction either compiles that
 /// exact population or reuses a cache whose source identities match in order.
-pub(super) struct Selection<'a> {
+pub(crate) struct Selection<'a> {
     candidates: Vec<Candidate<'a>>,
     graph: SelectionGraph,
     no_spent_deps: bool,
 }
 impl<'a> Selection<'a> {
-    pub(super) fn new_with_facts(
+    pub(crate) fn new_with_facts(
         owners: &'a [Arc<model::Entry>],
         snapshot: Option<&Snapshot>,
         max_ancestors: usize,
@@ -110,11 +110,11 @@ impl<'a> Selection<'a> {
         })
     }
 
-    pub(super) fn candidates(&self) -> &[Candidate<'a>] {
+    pub(crate) fn candidates(&self) -> &[Candidate<'a>] {
         &self.candidates
     }
 
-    pub(super) fn is_independent(&self) -> bool {
+    pub(crate) fn is_independent(&self) -> bool {
         match &self.graph {
             SelectionGraph::Independent => true,
             SelectionGraph::Dag(graph) => graph.parents.is_empty(),
@@ -154,7 +154,7 @@ impl<'a> Selection<'a> {
         }
     }
 
-    pub(super) fn candidates_by_score(&self) -> impl Iterator<Item = &Candidate<'a>> {
+    pub(crate) fn candidates_by_score(&self) -> impl Iterator<Item = &Candidate<'a>> {
         let mut priority = self.priority(None);
         std::iter::from_fn(move || {
             priority
@@ -170,7 +170,7 @@ impl<'a> Selection<'a> {
         clippy::indexing_slicing,
         reason = "Selection construction guarantees graph.parents.len() == candidates.len() and all priority/parent indices lie in 0..candidates.len()."
     )]
-    pub(super) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
+    pub(crate) fn proposals(&self, limit: usize) -> Vec<&'a Arc<model::Entry>> {
         if limit == 0 {
             return Vec::new();
         }
@@ -237,14 +237,14 @@ impl<'a> Selection<'a> {
 
     /// Pack eligible `Proposed` candidates within `limits` and apply
     /// conditional read-before-spend ordering over the selected subset.
-    pub(super) fn pack_indices(
+    pub(crate) fn pack_indices(
         &self,
         limits: TemplatePackingLimits,
     ) -> Result<PackOutcome, PackingError> {
         self.pack_indices_bounded(limits, MAX_CONSECUTIVE_PACKING_FAILURES)
     }
 
-    pub(super) fn pack_indices_bounded(
+    pub(crate) fn pack_indices_bounded(
         &self,
         limits: TemplatePackingLimits,
         max_consecutive_failures: usize,
@@ -280,12 +280,12 @@ impl<'a> Selection<'a> {
 const MAX_CONSECUTIVE_PACKING_FAILURES: usize = 4_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TemplatePackingLimits {
+pub(crate) struct TemplatePackingLimits {
     serialized_bytes: usize,
     cycles: Cycle,
 }
 impl TemplatePackingLimits {
-    pub(super) const fn new(serialized_bytes: usize, cycles: Cycle) -> Self {
+    pub(crate) const fn new(serialized_bytes: usize, cycles: Cycle) -> Self {
         Self {
             serialized_bytes,
             cycles,
@@ -368,13 +368,13 @@ fn package_order_key<'a>(
 }
 
 #[cfg(test)]
-#[path = "../tests/authority/packing.rs"]
+#[path = "../../tests/authority/packing.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "../tests/authority/packing_graph.rs"]
+#[path = "../../tests/authority/packing_graph.rs"]
 mod graph_tests;
 
 #[cfg(test)]
-#[path = "../tests/authority/packing_proposals.rs"]
+#[path = "../../tests/authority/packing_proposals.rs"]
 mod proposal_tests;

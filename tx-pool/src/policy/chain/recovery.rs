@@ -2,10 +2,8 @@
 //! reconciliation exceeds pipeline or notice limits.
 
 #[cfg(test)]
-use super::PreparedReorg;
-use super::{PreparedFork, current_source};
-#[cfg(test)]
-use crate::service::ChainReorgArgs;
+use super::{ChainReorgArgs, PreparedReorg, SequentialReorgExecutor};
+use super::{ClearScope, PreparedFork, current_source};
 use crate::{
     core::{
         entry::{Entry, Error, Phase, Source, hash_key},
@@ -13,7 +11,6 @@ use crate::{
         state::{AuthorityState, LifecycleProposals, OwnerEdit},
         store::{CommitNotice, Store},
     },
-    service::message::ClearScope,
     util::FastHashSet,
 };
 use ckb_snapshot::Snapshot;
@@ -225,11 +222,11 @@ pub(super) fn commit_recover_bounded_fork(
 }
 
 #[cfg(test)]
-pub(in crate::authority) fn commit_recover_bounded(
+pub(crate) fn commit_recover_bounded(
     store: &Store,
     command: &ChainReorgArgs,
 ) -> Result<Option<Arc<Batch>>, Error> {
-    match PreparedReorg::prepare(store, command)? {
+    match PreparedReorg::prepare(store, command, &SequentialReorgExecutor)? {
         PreparedReorg::Reset(snapshot) => commit_clear(store, ClearScope::ResetTo(snapshot)),
         PreparedReorg::Fork(fork) => commit_recover_bounded_fork(store, &fork),
     }

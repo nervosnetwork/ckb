@@ -10,6 +10,7 @@ pub(crate) mod message;
 mod internal;
 
 pub use crate::core::outbox::TxVerificationResult;
+pub use crate::policy::query::TxPoolInputSnapshot;
 pub use builder::TxPoolServiceBuilder;
 pub use controller::TxPoolController;
 pub(crate) use gate::{AdmissionLane, RequestGate};
@@ -19,29 +20,8 @@ pub(crate) use message::{
     ChainReorgPayloadLimit, bound_fixed_ids, bound_notify_txs, bound_remote_txs,
 };
 
-use ckb_types::packed::{Byte32, OutPoint};
-use std::{collections::HashSet, fmt};
-
-/// Inputs consumed by accepted transactions at one coherent pool and chain cut.
-/// Waiting and replacement history do not consume cells. The snapshot owns only
-/// compact outpoints, so consumers do not retain transaction or VM payloads.
-#[derive(Clone)]
-pub struct TxPoolInputSnapshot {
-    /// Chain tip paired with these accepted transactions.
-    pub tip_hash: Byte32,
-    /// Unique inputs consumed by pending, gap and proposed transactions.
-    pub inputs: std::sync::Arc<HashSet<OutPoint>>,
-}
-
-impl fmt::Debug for TxPoolInputSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TxPoolInputSnapshot")
-            .field("tip_hash", &self.tip_hash)
-            .field("inputs", &self.inputs.len())
-            .finish()
-    }
-}
+use ckb_types::packed::Byte32;
+use std::fmt;
 
 /// The requested owner existed at the public linearization point, but another
 /// committed authority transition changed its exact removal cut before commit.

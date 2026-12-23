@@ -1,7 +1,6 @@
 //! One template driver builds outside Store guards and publishes only while
 //! its lifecycle, selected owners and uncle source remain current.
 
-use super::packing::{Cache, TemplatePackingLimits};
 use crate::{
     block_assembler::{BlockAssembler, CandidateUnclePrune, CurrentTemplate},
     core::{
@@ -10,6 +9,7 @@ use crate::{
         store::{Store, read_rwlock_until_sync},
     },
     error::BlockAssemblerError,
+    policy::packing::{Cache, TemplatePackingLimits},
     util::block_offload,
 };
 use ckb_error::{AnyError, prelude::thiserror};

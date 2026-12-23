@@ -14,31 +14,102 @@ use crate::{
     },
     error::Reject,
     util::FastHashSet,
-    verification::non_contextual_verify,
 };
 use ckb_chain_spec::consensus::{Consensus, MAX_BLOCK_INTERVAL};
 use ckb_network::PeerIndex;
 use ckb_types::{
-    core::{Cycle, TransactionView},
+    core::{Cycle, TransactionView, tx_pool::TRANSACTION_SIZE_LIMIT},
     packed::{Byte32, ProposalShortId},
 };
+use ckb_verification::NonContextualTransactionVerifier;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Size-checked and memory-compacted transaction admitted across the service
+/// boundary before entering policy or runtime work.
+#[derive(Debug)]
+pub(crate) struct BoundedTransaction {
+    transaction: Arc<TransactionView>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BoundedTransactionError {
+    TooLarge { actual: u64, maximum: u64 },
+    Allocation,
+}
+
+impl BoundedTransaction {
+    pub(crate) fn try_new(transaction: TransactionView) -> Result<Self, BoundedTransactionError> {
+        let actual = u64::try_from(transaction.data().serialized_size_in_block())
+            .map_err(|_| BoundedTransactionError::Allocation)?;
+        if actual > TRANSACTION_SIZE_LIMIT {
+            return Err(BoundedTransactionError::TooLarge {
+                actual,
+                maximum: TRANSACTION_SIZE_LIMIT,
+            });
+        }
+        let transaction = transaction
+            .try_into_compact()
+            .map_err(|_| BoundedTransactionError::Allocation)?;
+        Ok(Self {
+            transaction: Arc::new(transaction),
+        })
+    }
+
+    pub(crate) fn into_transaction(self) -> Arc<TransactionView> {
+        self.transaction
+    }
+
+    pub(crate) fn as_transaction(&self) -> &Arc<TransactionView> {
+        &self.transaction
+    }
+}
+
+/// Canonical non-contextual validation plus tx-pool single-transaction limits
+/// (512 KB serialized size limit and forbidding loose cellbase transactions),
+/// shared by both local RPC submission and network ingress.
+pub(crate) fn non_contextual_verify(
+    consensus: &Consensus,
+    tx: &TransactionView,
+) -> Result<(), Reject> {
+    NonContextualTransactionVerifier::new(tx, consensus)
+        .verify()
+        .map_err(Reject::Verification)?;
+
+    // Apply the pool's individual transaction size limit in addition to
+    // canonical verification; a loose transaction must remain packable.
+    let tx_size = tx.data().serialized_size_in_block() as u64;
+    if tx_size > TRANSACTION_SIZE_LIMIT {
+        return Err(Reject::ExceededTransactionSizeLimit(
+            tx_size,
+            TRANSACTION_SIZE_LIMIT,
+        ));
+    }
+    // cellbase is only valid in a block, not as a loose transaction
+    if tx.is_cellbase() {
+        return Err(Reject::Malformed(
+            "cellbase like".to_owned(),
+            Default::default(),
+        ));
+    }
+
+    Ok(())
+}
 
 /// Unaccepted remote transactions expire after 100 maximum block intervals.
 const REMOTE_TX_EXPIRY_BLOCK_INTERVALS: u64 = 100;
 const REMOTE_TX_EXPIRY_DURATION: Duration =
     Duration::from_secs(REMOTE_TX_EXPIRY_BLOCK_INTERVALS * MAX_BLOCK_INTERVAL);
 
-pub(super) fn remote_deadline() -> Result<Instant, Error> {
+pub(crate) fn remote_deadline() -> Result<Instant, Error> {
     Instant::now()
         .checked_add(REMOTE_TX_EXPIRY_DURATION)
         .ok_or(Error::Fault("remote deadline"))
 }
 
-pub(super) fn remote_source_at(peer: PeerIndex, cycles: Cycle, deadline: Instant) -> Source {
+pub(crate) fn remote_source_at(peer: PeerIndex, cycles: Cycle, deadline: Instant) -> Source {
     Source::Remote {
         origin: RemoteOrigin { peer, deadline },
         cycles: Some(cycles),
@@ -69,7 +140,7 @@ fn validate_ingress_tx(
 
 /// Maximum fresh transactions committed per single write-lock acquisition in a
 /// network relay or proposal batch, balancing lock amortization with reorg preemption.
-pub(super) const INGRESS_BATCH_CHUNK: usize = 32;
+pub(crate) const INGRESS_BATCH_CHUNK: usize = 32;
 
 fn is_fresh_unbanned(
     state: &AuthorityState,
@@ -90,7 +161,7 @@ fn is_fresh_unbanned(
 /// Pre-screens the fresh, unbanned prefix under one read lock, runs
 /// non-contextual consensus checks and `Entry` construction off-lock, then
 /// installs the longest within-budget prefix under one write lock.
-pub(super) fn commit_ingress_chunk(
+pub(crate) fn commit_ingress_chunk(
     store: &Store,
     items: &[(Arc<TransactionView>, Source)],
 ) -> Result<usize, Error> {
@@ -152,7 +223,7 @@ pub(super) fn commit_ingress_chunk(
 /// Encoding ownership directly makes mismatched `(owner, hash, source)` pairs
 /// and accidental removal of an incumbent owner unrepresentable at compile time.
 #[derive(Clone, Copy)]
-pub(super) enum RejectTarget<'a> {
+pub(crate) enum RejectTarget<'a> {
     /// Reject an incoming submission or direct request without removing an
     /// incumbent owner on ordinary refusals (remote malformed rejections still
     /// revoke that peer's preaccepted cohort).
@@ -333,7 +404,7 @@ impl ResolutionChange {
         }
     }
 
-    pub(super) fn commit(&mut self, job: &WorkClaim) -> Result<Option<Arc<Batch>>, Error> {
+    pub(crate) fn commit(&mut self, job: &WorkClaim) -> Result<Option<Arc<Batch>>, Error> {
         self.commit_at(&job.store, &job.entry, job.view)
     }
 
@@ -380,7 +451,7 @@ impl ResolutionChange {
     }
 
     #[cfg(test)]
-    pub(super) fn waiting_notice_weak(&self) -> Option<std::sync::Weak<Batch>> {
+    pub(crate) fn waiting_notice_weak(&self) -> Option<std::sync::Weak<Batch>> {
         match self {
             Self::Wait { notice, .. } => notice.as_ref().map(PreparedBatch::batch_weak),
             _ => None,
@@ -389,7 +460,7 @@ impl ResolutionChange {
 }
 
 /// Record a capacity refusal without removing any existing owner.
-pub(super) fn commit_capacity_refusal(
+pub(crate) fn commit_capacity_refusal(
     store: &Store,
     hash: &Byte32,
     source: Source,
@@ -410,7 +481,7 @@ pub(super) fn commit_capacity_refusal(
 
 /// Validate premises and commit a rejection (retiring `Current` if owned, or
 /// revoking the entire preaccepted peer cohort on a remote malformed tx).
-pub(super) fn commit_rejection(
+pub(crate) fn commit_rejection(
     store: &Store,
     view: u64,
     premises: &Premises,
@@ -524,7 +595,7 @@ fn ban_malformed_peer_locked(
 
 /// Shared locked rejection helper used by ingress, resolution, worker failure
 /// and membership admission rejections.
-pub(super) fn commit_rejection_locked(
+pub(crate) fn commit_rejection_locked(
     tx: &mut Commit<'_>,
     target: RejectTarget<'_>,
     reject: Reject,

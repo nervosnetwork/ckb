@@ -12,7 +12,7 @@ use crate::compute::PauseScope;
 use crate::persisted::PersistenceSnapshot;
 use crate::service::{TxPoolController, TxPoolServiceBuilder, TxVerificationResult};
 use crate::{
-    callback::Callbacks, test_support::DummyTxPoolNetwork, verification::non_contextual_verify,
+    callback::Callbacks, policy::ingress::non_contextual_verify, test_support::DummyTxPoolNetwork,
 };
 use ckb_network::PeerIndex;
 use ckb_types::{
@@ -2982,7 +2982,7 @@ fn maintenance_retries_refused_notice_page_on_refund_and_ignores_refunds_when_id
             if publish_refund {
                 pool.store.outbox.commit(vec![Effect::relay(TxVerificationResult::Reject { tx_hash: filler.clone() })], Class::Trusted).unwrap().unwrap().activate(&pool.store.outbox);
             }
-            assert!(matches!(waiting::commit_wake(&pool.store, &mut None), Err(Error::Full(FullReason::NoticeOutbox))));
+            assert!(matches!(commit_wake_sync(&pool.store, &mut None), Err(Error::Full(FullReason::NoticeOutbox))));
             let publisher = Arc::clone(&pool.publisher).run(endpoints(sink, Callbacks::new()), CancellationToken::new());
             let maintenance = Arc::clone(&pool).maintain();
             tokio::pin!(publisher, maintenance);

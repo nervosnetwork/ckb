@@ -82,7 +82,7 @@ impl TraversalPass<'_> {
 
 /// Authoritative cross-limit validity domain produced by the packing algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::authority) enum PackingCompleteness {
+pub(crate) enum PackingCompleteness {
     /// Every eligible `Proposed` transaction was packed before conditional
     /// ordering (`used_bytes`/`used_cycles` are the exact pre-ordering totals).
     /// Any `limits >= (used_bytes, used_cycles)` produces the same initial heap,
@@ -122,8 +122,8 @@ impl PackingCompleteness {
     }
 }
 
-pub(in crate::authority) struct PackOutcome {
-    pub(in crate::authority) selected: Vec<usize>,
+pub(crate) struct PackOutcome {
+    pub(crate) selected: Vec<usize>,
     pub(super) completeness: PackingCompleteness,
 }
 

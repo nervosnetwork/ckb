@@ -1,9 +1,6 @@
 //! Worker execution and complete job settlement for the single `Pool`.
 
-use super::{
-    super::{ingress, jobs, membership},
-    Pool,
-};
+use super::{super::jobs, Pool};
 use crate::{
     compute::{ComputePermit, PermitLease},
     core::{
@@ -13,6 +10,7 @@ use crate::{
         store::{CommitNotice, WorkClaim},
     },
     error::Reject,
+    policy::{ingress, membership},
     verification::calibration::{PRESSURE_REFRESH_COOLDOWN, PROACTIVE_REFRESH_INTERVAL},
 };
 use ckb_script::ChunkCommand;

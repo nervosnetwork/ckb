@@ -1,8 +1,10 @@
 //! Readiness checks and bounded paged wake commits for waiting and replaced owners.
 //!
-//! Chain-snapshot DB lookups run strictly off-lock (`block_offload`). The final
-//! wake commit then rechecks live pool state and the lifecycle revision under
-//! one short write guard before requeuing ready owners and advancing the cursor.
+//! Chain-snapshot DB lookups are supplied by the runtime caller via `lookup`
+//! so this policy module stays purely synchronous with zero async offloading.
+//! The final wake commit then rechecks live pool state and the lifecycle
+//! revision under one short write guard before requeuing ready owners and
+//! advancing the cursor.
 
 use crate::{
     core::{
@@ -15,21 +17,8 @@ use crate::{
     util::FastHashMap,
 };
 use ckb_snapshot::Snapshot;
-use ckb_types::{
-    core::{
-        cell::{CellProvider, CellStatus},
-        error::OutPointError,
-    },
-    packed::OutPoint,
-};
+use ckb_types::{core::error::OutPointError, packed::OutPoint};
 use std::sync::Arc;
-
-fn db_available(snapshot: &Snapshot, point: &OutPoint) -> bool {
-    matches!(
-        crate::util::block_offload(|| snapshot.cell(point, false)),
-        CellStatus::Live(_)
-    )
-}
 
 #[derive(Clone, Copy)]
 enum Producer {
@@ -169,17 +158,22 @@ fn readiness(
     }
 }
 
-/// Process one dirty dependency page. Returns `Ok(false)` when no dirty wake
-/// exists, or `Ok(true)` after committing transitions and advancing the page.
-pub(crate) fn commit_wake(store: &Store, cursor: &mut Option<OutPointKey>) -> Result<bool, Error> {
+/// Process one dirty dependency page using caller-injected chain cell lookup.
+/// Returns `Ok(false)` when no dirty wake exists, or `Ok(true)` after
+/// committing transitions and advancing the page.
+pub(crate) fn commit_wake(
+    store: &Store,
+    cursor: &mut Option<OutPointKey>,
+    lookup: impl FnMut(&Snapshot, &OutPoint) -> bool,
+) -> Result<bool, Error> {
     let Some(page) = store.wake_page(cursor) else {
         return Ok(false);
     };
-    commit_page(store, page, db_available)?;
+    commit_page(store, page, lookup)?;
     Ok(true)
 }
 
-pub(super) fn commit_page(
+pub(crate) fn commit_page(
     store: &Store,
     page: WakePageSnapshot,
     mut lookup: impl FnMut(&Snapshot, &OutPoint) -> bool,

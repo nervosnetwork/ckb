@@ -1343,6 +1343,16 @@ pub(crate) fn fund(pool: &Pool, nonce: u32) -> TransactionView {
     funded_tx(out(&parent.hash()), 19_999_999_000)
 }
 
+pub(crate) fn commit_wake_sync(
+    store: &Store,
+    cursor: &mut Option<OutPointKey>,
+) -> Result<bool, Error> {
+    use ckb_types::core::cell::{CellProvider, CellStatus};
+    crate::policy::waiting::commit_wake(store, cursor, |snapshot, point| {
+        matches!(snapshot.cell(point, false), CellStatus::Live(_))
+    })
+}
+
 pub(crate) fn drain_relay(drain: &RelayDrain) -> Vec<TxVerificationResult> {
     std::iter::from_fn(|| drain.try_recv()).collect()
 }

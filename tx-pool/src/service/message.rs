@@ -1,58 +1,21 @@
 //! Bounded ingress payloads and ordered chain-control protocol definitions.
 
-use crate::constants::ResidencyLimits;
+pub(crate) use crate::policy::{
+    chain::{ChainReorgArgs, ChainReorgPayloadLimit, ClearScope},
+    ingress::{BoundedTransaction, BoundedTransactionError},
+};
+
 use crate::util::FixedSizePackedEntity;
-use ckb_app_config::TxPoolConfig;
 use ckb_channel::oneshot;
 use ckb_error::AnyError;
-use ckb_snapshot::Snapshot;
 use ckb_types::{
     bytes::Bytes,
-    core::{BlockView, Cycle, TransactionView, tx_pool::TRANSACTION_SIZE_LIMIT},
+    core::{Cycle, TransactionView},
 };
-use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-
-#[derive(Debug)]
-pub(crate) struct BoundedTransaction {
-    transaction: Arc<TransactionView>,
-}
-
-#[derive(Debug)]
-pub(crate) enum BoundedTransactionError {
-    TooLarge { actual: u64, maximum: u64 },
-    Allocation,
-}
-
-impl BoundedTransaction {
-    pub(crate) fn try_new(transaction: TransactionView) -> Result<Self, BoundedTransactionError> {
-        let actual = u64::try_from(transaction.data().serialized_size_in_block())
-            .map_err(|_| BoundedTransactionError::Allocation)?;
-        if actual > TRANSACTION_SIZE_LIMIT {
-            return Err(BoundedTransactionError::TooLarge {
-                actual,
-                maximum: TRANSACTION_SIZE_LIMIT,
-            });
-        }
-        let transaction = transaction
-            .try_into_compact()
-            .map_err(|_| BoundedTransactionError::Allocation)?;
-        Ok(Self {
-            transaction: Arc::new(transaction),
-        })
-    }
-
-    pub(crate) fn into_transaction(self) -> Arc<TransactionView> {
-        self.transaction
-    }
-
-    pub(crate) fn as_transaction(&self) -> &Arc<TransactionView> {
-        &self.transaction
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoundedIdentifierSequenceError {
@@ -313,88 +276,6 @@ impl Drop for AdminAdmission {
     }
 }
 
-/// Maximum logical fork charge in one ordered reorg command.
-///
-/// Larger forks request snapshot-based generation replacement.
-#[derive(Clone, Copy)]
-pub(crate) struct ChainReorgPayloadLimit(usize);
-
-impl ChainReorgPayloadLimit {
-    pub(crate) fn from_config(config: &TxPoolConfig) -> Option<Self> {
-        let residency = ResidencyLimits::from_pool_size(config.max_tx_pool_size)?;
-        residency.accepted.checked_add(residency.pipeline).map(Self)
-    }
-}
-
-/// Sealed ordered chain input. Oversize, overflow or allocation failure
-/// carries only the snapshot needed for safe empty-generation replacement.
-pub(crate) struct ChainReorgArgs {
-    snapshot: Arc<Snapshot>,
-    // Some(empty) is an exact empty delta; only None requests generation replacement.
-    fork: Option<ChainFork>,
-}
-
-pub(crate) struct ChainFork {
-    pub(crate) detached_blocks: VecDeque<BlockView>,
-    pub(crate) attached_blocks: VecDeque<BlockView>,
-}
-
-impl ChainReorgArgs {
-    pub(crate) fn snapshot(&self) -> &Arc<Snapshot> {
-        &self.snapshot
-    }
-
-    pub(crate) fn fork(&self) -> Option<&ChainFork> {
-        self.fork.as_ref()
-    }
-
-    pub(crate) fn bounded(
-        detached_blocks: VecDeque<BlockView>,
-        attached_blocks: VecDeque<BlockView>,
-        snapshot: Arc<Snapshot>,
-        limit: ChainReorgPayloadLimit,
-    ) -> Self {
-        let charge = detached_blocks
-            .iter()
-            .chain(attached_blocks.iter())
-            .try_fold(std::mem::size_of::<Arc<Snapshot>>(), |total, block| {
-                total
-                    .checked_add(std::mem::size_of::<BlockView>())?
-                    .checked_add(block.data().total_size())
-            });
-        if charge.is_none_or(|charge| charge > limit.0) {
-            return Self {
-                snapshot,
-                fork: None,
-            };
-        }
-
-        let mut normalized_detached = VecDeque::new();
-        let mut normalized_attached = VecDeque::new();
-        if normalized_detached
-            .try_reserve_exact(detached_blocks.len())
-            .is_err()
-            || normalized_attached
-                .try_reserve_exact(attached_blocks.len())
-                .is_err()
-        {
-            return Self {
-                snapshot,
-                fork: None,
-            };
-        }
-        normalized_detached.extend(detached_blocks);
-        normalized_attached.extend(attached_blocks);
-        Self {
-            snapshot,
-            fork: Some(ChainFork {
-                detached_blocks: normalized_detached,
-                attached_blocks: normalized_attached,
-            }),
-        }
-    }
-}
-
 /// Ordered chain completion and administration commands on one bounded lane.
 pub(crate) enum ChainControl {
     Reconcile {
@@ -413,19 +294,6 @@ pub(crate) enum ChainControl {
         reply: oneshot::Sender<()>,
     },
 }
-
-/// Ordinary administration acts on the tip installed when the command runs.
-/// Only explicit snapshot replacement may change that tip.
-#[derive(Clone)]
-pub(crate) enum ClearScope {
-    All,
-    Unaccepted,
-    ResetTo(Arc<Snapshot>),
-}
-
-#[cfg(test)]
-#[path = "../tests/service/support.rs"]
-mod test_support;
 
 #[cfg(test)]
 #[path = "../tests/service/message.rs"]

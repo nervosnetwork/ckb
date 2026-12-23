@@ -22,17 +22,13 @@ use ckb_snapshot::Snapshot;
 use ckb_store::ChainStore;
 use ckb_store::data_loader_wrapper::AsDataLoader;
 use ckb_types::{
-    core::{
-        Capacity, Cycle, FeeRate, ScriptHashType, TransactionView, cell::ResolvedTransaction,
-        tx_pool::TRANSACTION_SIZE_LIMIT,
-    },
+    core::{Capacity, Cycle, FeeRate, ScriptHashType, cell::ResolvedTransaction},
     packed::ScriptReader,
     prelude::Reader,
 };
 use ckb_verification::{
     CellDataProvider, ContextualTransactionVerifier, DaoScriptSizeVerifier, EpochProvider,
-    ExtensionProvider, HeaderFieldsProvider, HeaderProvider, NonContextualTransactionVerifier,
-    TxVerifyEnv,
+    ExtensionProvider, HeaderFieldsProvider, HeaderProvider, TxVerifyEnv,
     cache::{ScriptVerificationOutcome, TxVerificationCache},
 };
 use ckb_vm::machine::Pause;
@@ -115,34 +111,6 @@ pub(crate) fn verification_time_limit_for_groups(
         crate::core::entry::Source::Remote { cycles: None, .. }
         | crate::core::entry::Source::Proposal { .. } => cap,
     })
-}
-
-pub(crate) fn non_contextual_verify(
-    consensus: &Consensus,
-    tx: &TransactionView,
-) -> Result<(), Reject> {
-    NonContextualTransactionVerifier::new(tx, consensus)
-        .verify()
-        .map_err(Reject::Verification)?;
-
-    // Apply the pool's individual transaction size limit in addition to
-    // canonical verification; a loose transaction must remain packable.
-    let tx_size = tx.data().serialized_size_in_block() as u64;
-    if tx_size > TRANSACTION_SIZE_LIMIT {
-        return Err(Reject::ExceededTransactionSizeLimit(
-            tx_size,
-            TRANSACTION_SIZE_LIMIT,
-        ));
-    }
-    // cellbase is only valid in a block, not as a loose transaction
-    if tx.is_cellbase() {
-        return Err(Reject::Malformed(
-            "cellbase like".to_owned(),
-            Default::default(),
-        ));
-    }
-
-    Ok(())
 }
 
 struct SyncPauseRunner {

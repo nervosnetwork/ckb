@@ -37,11 +37,11 @@ enum SelectedVictim {
 
 /// Pre-derived metadata for the admission candidate being protected and ranked
 /// during capacity eviction.
-pub(super) struct EvictionCandidate<'a> {
-    pub(super) entry: &'a Entry,
-    pub(super) status: Status,
-    pub(super) own: Aggregate,
-    pub(super) ancestors: &'a FastHashSet<[u8; 32]>,
+pub(crate) struct EvictionCandidate<'a> {
+    pub(crate) entry: &'a Entry,
+    pub(crate) status: Status,
+    pub(crate) own: Aggregate,
+    pub(crate) ancestors: &'a FastHashSet<[u8; 32]>,
 }
 
 /// Impact accounting for virtual removals during one eviction pass.
@@ -596,7 +596,7 @@ impl<'a> EvictionPlanner<'a> {
 ///
 /// In a mixed view, a pending candidate also discovers a lower bound for
 /// future pending scans. Only the committed batch installs that bound.
-pub(super) fn select_victims(
+pub(crate) fn select_victims(
     state: &AuthorityState,
     candidate: EvictionCandidate<'_>,
     late_entries: &FastHashMap<[u8; 32], OwnerEdit>,

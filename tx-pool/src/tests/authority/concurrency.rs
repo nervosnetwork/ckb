@@ -95,7 +95,6 @@ use crate::{
         ranks::RankedPriorities,
         state::OwnerEdit,
         tests::common::*,
-        waiting,
     },
     callback::Callbacks,
 };
@@ -436,7 +435,7 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
     insert(&s, Arc::clone(&w));
     let prod = s.accept_pending(parent.clone());
     let old_page = s.wake_page(&mut None).unwrap();
-    assert!(waiting::commit_wake(&s, &mut None).unwrap());
+    assert!(commit_wake_sync(&s, &mut None).unwrap());
     assert!(
         s.state_read().dirty_wakes.is_empty()
             && !s
@@ -463,7 +462,7 @@ fn spender_relation_dirty_keys_and_wake_pass_lifecycle_retire_cleanly() {
     .unwrap();
     assert!(
         s.state_read().dirty_wakes.len() == 1
-            && waiting::commit_wake(&s, &mut None).unwrap()
+            && commit_wake_sync(&s, &mut None).unwrap()
             && s.state_read().dirty_wakes.is_empty()
     );
 

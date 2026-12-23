@@ -34,22 +34,56 @@ use ckb_types::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     sync::Arc,
 };
+
+/// Inputs consumed by accepted transactions at one coherent pool and chain cut.
+/// Waiting and replacement history do not consume cells. The snapshot owns only
+/// compact outpoints, so consumers do not retain transaction or VM payloads.
+#[derive(Clone)]
+pub struct TxPoolInputSnapshot {
+    /// Chain tip paired with these accepted transactions.
+    pub tip_hash: Byte32,
+    /// Unique inputs consumed by pending, gap and proposed transactions.
+    pub inputs: Arc<HashSet<OutPoint>>,
+}
+
+impl fmt::Debug for TxPoolInputSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TxPoolInputSnapshot")
+            .field("tip_hash", &self.tip_hash)
+            .field("inputs", &self.inputs.len())
+            .finish()
+    }
+}
+
+/// Result of attempting a non-blocking inline `get_tx_detail` lookup before
+/// offloading or acquiring cold-rebuild permits.
+pub(crate) enum DetailLookup {
+    /// Detail was computed inline with zero blocking.
+    Ready(PoolTxDetailInfo),
+    /// `state` read lock was write-contended or the live rank/ancestor lookup
+    /// needs a blocking read without a full-pool rebuild.
+    NeedsContendedRead,
+    /// Cold pending-rank rebuild is required under the single-flight rebuild gate.
+    NeedsRebuild,
+}
 
 /// Cache only the compact public projection. The accepted population revision and
 /// the paired lifecycle view decide reuse; queued work cannot invalidate it.
 #[derive(Default)]
-pub(super) struct InputSnapshotCache(ckb_util::Mutex<Option<CachedInputs>>);
+pub(crate) struct InputSnapshotCache(ckb_util::Mutex<Option<CachedInputs>>);
 
 struct CachedInputs {
     view: u64,
     accepted_revision: u64,
-    value: crate::TxPoolInputSnapshot,
+    value: TxPoolInputSnapshot,
 }
 
 impl InputSnapshotCache {
-    pub(super) fn capture(&self, store: &Store) -> Result<crate::TxPoolInputSnapshot, Error> {
+    pub(crate) fn capture(&self, store: &Store) -> Result<TxPoolInputSnapshot, Error> {
         let mut cached = self.0.lock();
         if let Some(previous) = cached.as_ref() {
             match store.check_accepted_revision(previous.view, previous.accepted_revision) {
@@ -105,7 +139,7 @@ fn public_status(value: Status) -> TxStatus {
     }
 }
 
-pub(super) fn transaction_status(
+pub(crate) fn transaction_status(
     store: &Store,
     hash: &Byte32,
 ) -> Option<(TxStatus, Option<Cycle>)> {
@@ -118,7 +152,7 @@ pub(super) fn transaction_status(
     ))
 }
 
-pub(super) fn transaction(
+pub(crate) fn transaction(
     store: &Store,
     hash: &Byte32,
     config: &TxPoolConfig,
@@ -180,7 +214,7 @@ pub(crate) fn summary(store: &Store, config: &TxPoolConfig) -> Result<TxPoolInfo
     })
 }
 
-pub(super) fn ids(store: &Store) -> TxPoolIds {
+pub(crate) fn ids(store: &Store) -> TxPoolIds {
     let Captured {
         snapshot,
         owners,
@@ -209,7 +243,7 @@ pub(super) fn ids(store: &Store) -> TxPoolIds {
     result
 }
 
-pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolEntryInfo, Error> {
+pub(crate) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolEntryInfo, Error> {
     let Captured {
         snapshot,
         owners,
@@ -285,7 +319,7 @@ pub(super) fn entry_info(store: &Store, config: &TxPoolConfig) -> Result<TxPoolE
 }
 
 #[cfg(test)]
-pub(super) fn detail(
+pub(crate) fn detail(
     store: &Store,
     hash: &Byte32,
     config: &TxPoolConfig,
@@ -299,7 +333,7 @@ enum PoolCellLookup {
     ChainSnapshot(Arc<Snapshot>),
 }
 
-pub(super) fn live_cell(store: &Store, point: &OutPoint, with_data: bool) -> CellStatus {
+pub(crate) fn live_cell(store: &Store, point: &OutPoint, with_data: bool) -> CellStatus {
     let key = OutPointKey::from_out_point(point);
     let lookup = {
         let state = store.state_read();
@@ -343,7 +377,7 @@ pub(super) fn live_cell(store: &Store, point: &OutPoint, with_data: bool) -> Cel
     }
 }
 
-pub(super) fn compact_transactions(
+pub(crate) fn compact_transactions(
     store: &Store,
     ids: &[ProposalShortId],
 ) -> HashMap<ProposalShortId, TransactionView> {
@@ -368,7 +402,7 @@ pub(super) fn compact_transactions(
     result
 }
 
-pub(super) fn accepted_with_cycles(
+pub(crate) fn accepted_with_cycles(
     store: &Store,
     ids: &[Byte32],
 ) -> AcceptedTransactionsWithCycles {
@@ -388,7 +422,7 @@ pub(super) fn accepted_with_cycles(
         .collect()
 }
 
-pub(super) fn fee_samples(store: &Store) -> Vec<FeeSample> {
+pub(crate) fn fee_samples(store: &Store) -> Vec<FeeSample> {
     store
         .capture_accepted()
         .owners
@@ -401,7 +435,7 @@ pub(super) fn fee_samples(store: &Store) -> Vec<FeeSample> {
         .collect()
 }
 
-pub(super) fn estimate_fee(
+pub(crate) fn estimate_fee(
     store: &Store,
     config: &TxPoolConfig,
     target: u64,
@@ -452,15 +486,15 @@ pub(super) fn estimate_fee(
 }
 
 /// Coherent pool counters captured under one short read guard.
-pub(super) struct Summary {
-    pub(super) snapshot: Arc<Snapshot>,
-    pub(super) accepted: Amount,
-    pub(super) waiting: usize,
+pub(crate) struct Summary {
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) accepted: Amount,
+    pub(crate) waiting: usize,
     #[cfg(test)]
-    pub(super) gap: usize,
-    pub(super) proposed: usize,
-    pub(super) queued: usize,
-    pub(super) last_updated: u64,
+    pub(crate) gap: usize,
+    pub(crate) proposed: usize,
+    pub(crate) queued: usize,
+    pub(crate) last_updated: u64,
 }
 
 /// Copyable per-owner metadata captured in O(1) under `state.read()` so cold
@@ -648,7 +682,7 @@ impl Store {
         }
     }
 
-    pub(super) fn capture_summary(&self) -> Summary {
+    pub(crate) fn capture_summary(&self) -> Summary {
         let state = self.state_read();
         Summary {
             snapshot: Arc::clone(&state.snapshot),
@@ -662,40 +696,47 @@ impl Store {
         }
     }
 
-    /// Answer `get_tx_detail` without capturing the full pool or acquiring a
-    /// heavy-read permit.
-    ///
-    /// Returns `Ok(Some(info))` for unknown/unaccepted hashes, hot rank-cache
-    /// hits, and `Proposed` entries when the ancestor limit is already certified.
-    /// Returns `Ok(None)` with all `Store` locks released ONLY when a cold
-    /// full-pool `RankedPriorities::rebuild` is required.
-    pub(super) fn try_detail_without_rebuild(
+    /// Non-blocking inline `get_tx_detail` attempt that never offloads or
+    /// blocks on `state`. Runtime callers handle `NeedsContendedRead` via
+    /// `block_offload(|| store.detail_without_rebuild_sync(..))` and
+    /// `NeedsRebuild` under the single-flight rank-rebuild guard.
+    pub(crate) fn try_detail_inline(
+        &self,
+        hash: &Byte32,
+        limit: usize,
+    ) -> Result<DetailLookup, Error> {
+        let key = hash_key(hash);
+        let Some(state) = self.try_state_read() else {
+            return Ok(DetailLookup::NeedsContendedRead);
+        };
+        let Some(view) = DetailView::lookup(&state, &key, limit) else {
+            return Ok(DetailLookup::Ready(PoolTxDetailInfo::with_unknown()));
+        };
+        if !view.can_answer_without_rebuild() {
+            return Ok(DetailLookup::NeedsRebuild);
+        }
+        match view.try_info_inline(&key)? {
+            Some(info) => Ok(DetailLookup::Ready(info)),
+            None => Ok(DetailLookup::NeedsContendedRead),
+        }
+    }
+
+    /// Pure-synchronous blocking fallback for `get_tx_detail` when `state` was
+    /// write-contended or the live ancestor walk did not fit inline.
+    pub(crate) fn detail_without_rebuild_sync(
         &self,
         hash: &Byte32,
         limit: usize,
     ) -> Result<Option<PoolTxDetailInfo>, Error> {
         let key = hash_key(hash);
-        if let Some(state) = self.try_state_read() {
-            let Some(view) = DetailView::lookup(&state, &key, limit) else {
-                return Ok(Some(PoolTxDetailInfo::with_unknown()));
-            };
-            if !view.can_answer_without_rebuild() {
-                return Ok(None);
-            }
-            if let Some(info) = view.try_info_inline(&key)? {
-                return Ok(Some(info));
-            }
+        let state = self.state_read();
+        let Some(view) = DetailView::lookup(&state, &key, limit) else {
+            return Ok(Some(PoolTxDetailInfo::with_unknown()));
+        };
+        if !view.can_answer_without_rebuild() {
+            return Ok(None);
         }
-        crate::util::block_offload(|| {
-            let state = self.state_read();
-            let Some(view) = DetailView::lookup(&state, &key, limit) else {
-                return Ok(Some(PoolTxDetailInfo::with_unknown()));
-            };
-            if !view.can_answer_without_rebuild() {
-                return Ok(None);
-            }
-            view.info_with_walk(&key).map(Some)
-        })
+        view.info_with_walk(&key).map(Some)
     }
 
     /// Cold-cache ranking rebuild executed only after the caller holds `Pool`'s
@@ -705,7 +746,7 @@ impl Store {
     /// concurrent rebuilds or membership changes never duplicate work, and
     /// derives the target's ancestor aggregate inside the single off-lock
     /// `RankedPriorities::rebuild` pass with zero read-lock ancestor DFS.
-    pub(super) fn rebuild_detail_permitted(
+    pub(crate) fn rebuild_detail_permitted(
         &self,
         hash: &Byte32,
         limit: usize,

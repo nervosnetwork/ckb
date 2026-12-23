@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, sync::Arc};
 fn drain_wakes(store: &Store) -> usize {
     let mut cursor = None;
     for count in 0..100 {
-        if !waiting::commit_wake(store, &mut cursor).unwrap() {
+        if !commit_wake_sync(store, &mut cursor).unwrap() {
             return count;
         }
     }
@@ -87,7 +87,7 @@ fn availability_commits_wake_only_matching_waiters() {
     let mut template = NotifiedProbe::new(&store.template_changed);
     store.accept_pending(spend(30_501, &[OutPoint::new(parent, 0)], &[]));
     assert!(!changed.is_ready() && template.is_ready() && !work.is_ready());
-    assert!(!waiting::commit_wake(&store, &mut None).unwrap());
+    assert!(!commit_wake_sync(&store, &mut None).unwrap());
     assert!(Arc::ptr_eq(
         &store.must_owner(&unrelated.hash()),
         &unrelated
@@ -149,7 +149,7 @@ fn wake_selection_rotates_after_a_cursor_advance_before_retrying_its_key() {
     let page = store.wake_page(&mut cursor).unwrap();
     assert_eq!((page.key, cursor), (first_op, Some(first_op)));
 
-    assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
+    assert!(commit_wake_sync(&store, &mut cursor).unwrap());
     assert_eq!(cursor, Some(second_op));
     assert!(matches!(
         store.must_owner(&second_waiter.hash()).phase,
@@ -160,7 +160,7 @@ fn wake_selection_rotates_after_a_cursor_advance_before_retrying_its_key() {
         Phase::Waiting(_)
     ));
 
-    assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
+    assert!(commit_wake_sync(&store, &mut cursor).unwrap());
     assert_eq!(cursor, Some(first_op));
     assert!(matches!(
         store.must_owner(&first_waiter.hash()).phase,
@@ -334,7 +334,7 @@ fn wake_cursor_excludes_a_removed_boundary_and_waiters_added_during_its_pass() {
     assert_eq!(first_hashes, expected[..32]);
     let boundary = first_hashes.last().unwrap().clone();
     let mut cursor = None;
-    assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
+    assert!(commit_wake_sync(&store, &mut cursor).unwrap());
 
     delete(&store, store.must_owner(&boundary)).unwrap();
     let late = (6600..7600)
@@ -352,11 +352,9 @@ fn wake_cursor_excludes_a_removed_boundary_and_waiters_added_during_its_pass() {
             .map(|e| e.hash())
             .collect();
         assert_eq!(page_hashes, hashes);
-        assert!(waiting::commit_wake(&store, &mut cursor).unwrap());
+        assert!(commit_wake_sync(&store, &mut cursor).unwrap());
     }
-    assert!(
-        store.wake_page(&mut None).is_none() && !waiting::commit_wake(&store, &mut None).unwrap()
-    );
+    assert!(store.wake_page(&mut None).is_none() && !commit_wake_sync(&store, &mut None).unwrap());
     assert!(matches!(
         store.must_owner(&late.hash()).phase,
         Phase::Waiting(_)
@@ -365,9 +363,7 @@ fn wake_cursor_excludes_a_removed_boundary_and_waiters_added_during_its_pass() {
     let mut changed = NotifiedProbe::new(&store.changed);
     store.accept_pending(second);
     assert!(changed.is_ready() && drain_wakes(&store) >= 3);
-    assert!(
-        !waiting::commit_wake(&store, &mut None).unwrap() && store.owner_of(&boundary).is_none()
-    );
+    assert!(!commit_wake_sync(&store, &mut None).unwrap() && store.owner_of(&boundary).is_none());
     assert!(matches!(
         store.must_owner(&late.hash()).phase,
         Phase::Resolve

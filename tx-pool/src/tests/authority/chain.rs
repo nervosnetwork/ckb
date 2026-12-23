@@ -21,17 +21,13 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-struct ParallelPanicInjectionGuard(Option<usize>);
+use crate::runtime::{
+    ParallelPanicGuard, ScopedReorgExecutor, inject_parallel_reorg_worker_panic_for_test,
+    parallel_filter_map_with_workers,
+};
 
-impl Drop for ParallelPanicInjectionGuard {
-    fn drop(&mut self) {
-        INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(|slot| slot.set(self.0));
-    }
-}
-
-fn inject_parallel_worker_panic(chunk: usize) -> ParallelPanicInjectionGuard {
-    let previous = INJECT_PARALLEL_WORKER_PANIC_CHUNK.with(|slot| slot.replace(Some(chunk)));
-    ParallelPanicInjectionGuard(previous)
+fn inject_parallel_worker_panic(chunk: usize) -> ParallelPanicGuard {
+    inject_parallel_reorg_worker_panic_for_test(chunk)
 }
 
 fn snapshot(
@@ -145,7 +141,7 @@ fn clear_pipeline_replacement_history_and_tip_mismatch_contracts() {
         if wake_before_clear {
             let cur = s.must_owner(&repl.hash());
             crate::authority::membership::commit_removal(&s, &cur, &cfg, None).unwrap();
-            assert!(crate::authority::waiting::commit_wake(&s, &mut None).unwrap());
+            assert!(commit_wake_sync(&s, &mut None).unwrap());
             let rec = s.must_owner(&old_h);
             assert!(
                 rec.source == Source::Recovery
@@ -479,7 +475,8 @@ fn chain_conflicts_cover_preaccepted_order_deps_callbacks_and_large_fanout() {
         }
         let cmd = command(&s, vec![spend(5026, &spent, &[])]);
         let fork = cmd.fork().unwrap();
-        let facts = PreparedFork::prepare(&s, fork, cmd.snapshot()).unwrap();
+        let facts =
+            PreparedFork::prepare(&s, fork, cmd.snapshot(), &SequentialReorgExecutor).unwrap();
         for (o, exp) in owners.iter().zip(expected) {
             let det = if o.preaccepted() {
                 o.first_spent(&facts.spent)
@@ -933,7 +930,7 @@ fn recovery_plans_preserve_bounds_proposal_windows_ordering_and_stale_retries() 
                     tx.commit(
                         vec![OwnerEdit::remove(Arc::clone(&removed))],
                         vec![],
-                        super::super::store::CommitNotice::None,
+                        crate::core::store::CommitNotice::None,
                     )
                 })
                 .unwrap();
@@ -996,13 +993,13 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
         assert_eq!(start(), Some(hash_key(&next_tx)));
         let after = snapshot(&pool.snapshot().1, &block, HashSet::new(), HashSet::new());
         let changes = if incremental {
-            super::super::state::LifecycleProposals::Raw(vec![(
+            crate::core::state::LifecycleProposals::Raw(vec![(
                 id.unpack(),
                 Status::Proposed,
                 Status::Pending,
             )])
         } else {
-            super::super::state::LifecycleProposals::Owners(vec![(
+            crate::core::state::LifecycleProposals::Owners(vec![(
                 hash_key(&high),
                 Status::Proposed,
                 Status::Pending,
@@ -1012,7 +1009,7 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
             tx.commit_lifecycle(
                 &mut Vec::new(),
                 &mut Vec::new(),
-                super::super::store::CommitNotice::None,
+                crate::core::store::CommitNotice::None,
                 after,
                 &changes,
                 &[],
@@ -1055,15 +1052,15 @@ fn eviction_cursor_and_order_track_insertions_demotions_and_snapshot_changes() {
             ids(Status::Proposed),
         );
         let changes = if incremental {
-            super::super::state::LifecycleProposals::Raw(vec![(id.unpack(), before, after)])
+            crate::core::state::LifecycleProposals::Raw(vec![(id.unpack(), before, after)])
         } else {
-            super::super::state::LifecycleProposals::Owners(vec![(hash_key(&hash), before, after)])
+            crate::core::state::LifecycleProposals::Owners(vec![(hash_key(&hash), before, after)])
         };
         s.commit_reorg(|tx| {
             tx.commit_lifecycle(
                 &mut Vec::new(),
                 &mut Vec::new(),
-                super::super::store::CommitNotice::None,
+                crate::core::store::CommitNotice::None,
                 next,
                 &changes,
                 &[],
@@ -1539,14 +1536,14 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                         .proposals()
                         .status_changes_raw(next.proposals(), tx.state().usage.accepted.items)
                     {
-                        super::super::state::LifecycleProposals::Raw(iter.collect())
+                        crate::core::state::LifecycleProposals::Raw(iter.collect())
                     } else {
                         let owner_changes = accepted_after
                             .then_some((hash_key(&new.hash()), before, after))
                             .filter(|(_, b, a)| b != a)
                             .into_iter()
                             .collect();
-                        super::super::state::LifecycleProposals::Owners(owner_changes)
+                        crate::core::state::LifecycleProposals::Owners(owner_changes)
                     };
                     let mut edits = vec![
                         OwnerEdit::remove(Arc::clone(&old)),
@@ -1555,7 +1552,7 @@ fn chain_phase_counts_follow_the_final_owner_during_a_proposal_handoff() {
                     tx.commit_lifecycle(
                         &mut edits,
                         &mut Vec::new(),
-                        super::super::store::CommitNotice::None,
+                        crate::core::store::CommitNotice::None,
                         Arc::clone(&next),
                         &changes,
                         &[],
@@ -1870,9 +1867,15 @@ fn parallel_filter_map_and_reorg_worker_panic_propagate_atomically() {
         let args = ChainReorgArgs::for_test([det].into(), [att].into(), next);
         let _inject = inject_parallel_worker_panic(1);
         let res = if bounded {
-            commit_recover_bounded(&s, &args)
+            match PreparedReorg::prepare(&s, &args, &ScopedReorgExecutor) {
+                Ok(PreparedReorg::Reset(snapshot)) => {
+                    commit_clear(&s, ClearScope::ResetTo(snapshot))
+                }
+                Ok(PreparedReorg::Fork(fork)) => recovery::commit_recover_bounded_fork(&s, &fork),
+                Err(error) => Err(error),
+            }
         } else {
-            commit_reconcile(&s, &args, &config())
+            commit_reconcile_with(&s, &args, &config(), &ScopedReorgExecutor)
         };
         assert!(matches!(res, Err(Error::Fault(_))) && s.is_faulted());
         assert_eq!(
@@ -1963,7 +1966,7 @@ fn ancestor_closed_parent_confirmation_and_large_proposal_jump_emit_exact_callba
         (s.capture_summary().proposed, s.capture_summary().gap),
         (2, 0)
     );
-    super::super::tests::oracle::assert_store_invariants(
+    crate::authority::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "ancestor-closed parent confirmation",
@@ -2010,7 +2013,7 @@ fn ancestor_closed_parent_confirmation_and_large_proposal_jump_emit_exact_callba
         (1, 1)
     );
     assert!(s.owner_of(&a).is_some() && s.owner_of(&b).is_some());
-    super::super::tests::oracle::assert_store_invariants(
+    crate::authority::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "large proposal jump Owners delta",
@@ -2083,7 +2086,7 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
                     tx.commit(
                         OwnerEdit::remove(Arc::clone(&removed)),
                         Vec::new(),
-                        super::super::store::CommitNotice::None,
+                        crate::core::store::CommitNotice::None,
                     )
                 })
                 .unwrap();
@@ -2094,7 +2097,7 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
     commit_reconcile(&s, &cmd, &cfg).unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(s.owner_of(&a).is_none() && s.owner_of(&b).is_none() && !s.reorg_pending());
-    super::super::tests::oracle::assert_store_invariants(
+    crate::authority::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "stale reconcile off-lock drop",
@@ -2119,7 +2122,7 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
                     tx.commit(
                         OwnerEdit::remove(Arc::clone(&removed)),
                         Vec::new(),
-                        super::super::store::CommitNotice::None,
+                        crate::core::store::CommitNotice::None,
                     )
                 })
                 .unwrap();
@@ -2139,7 +2142,7 @@ fn stale_and_failed_reorg_plans_drop_strictly_outside_state_write_lock() {
             ))),
         Some(&hash_key(&att_tx.hash()))
     );
-    super::super::tests::oracle::assert_store_invariants(
+    crate::authority::tests::oracle::assert_store_invariants(
         &s,
         cfg.max_ancestors_count,
         "stale bounded recovery off-lock drop",

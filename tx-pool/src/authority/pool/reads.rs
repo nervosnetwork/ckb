@@ -1,8 +1,9 @@
 //! Read-only RPC, relay, template, and fee-estimation query facade on `Pool`.
 
-use super::{Error, Pool, query};
+use super::{Error, Pool};
 use crate::{
     block_assembler::BoundedCandidateUncle,
+    policy::query::{self, DetailLookup},
     util::{block_offload, block_on_offload},
 };
 use ckb_async_runtime::Handle;
@@ -102,6 +103,20 @@ impl Pool {
     }
 
     /// Cost-tiered `get_tx_detail`:
+    fn try_detail_without_rebuild(
+        &self,
+        hash: &Byte32,
+        limit: usize,
+    ) -> Result<Option<ckb_types::core::tx_pool::PoolTxDetailInfo>, Error> {
+        match self.store.try_detail_inline(hash, limit)? {
+            DetailLookup::Ready(info) => Ok(Some(info)),
+            DetailLookup::NeedsRebuild => Ok(None),
+            DetailLookup::NeedsContendedRead => {
+                block_offload(|| self.store.detail_without_rebuild_sync(hash, limit))
+            }
+        }
+    }
+
     /// 1. Fast path (unknown/unaccepted hashes, hot rank cache, certified `Proposed`)
     ///    completes without touching `rank_rebuild` or `self.reads`.
     /// 2. Cold ranking rebuild acquires the single-flight `rank_rebuild` lock,
@@ -115,11 +130,11 @@ impl Pool {
     ) -> Result<ckb_types::core::tx_pool::PoolTxDetailInfo, Error> {
         self.ensure_open()?;
         let limit = self.config.max_ancestors_count;
-        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
+        if let Some(info) = self.try_detail_without_rebuild(hash, limit)? {
             return Ok(info);
         }
         let _rebuild = self.rank_rebuild_permit_blocking(handle)?;
-        if let Some(info) = self.store.try_detail_without_rebuild(hash, limit)? {
+        if let Some(info) = self.try_detail_without_rebuild(hash, limit)? {
             return Ok(info);
         }
         self.read_blocking(handle, || self.store.rebuild_detail_permitted(hash, limit))

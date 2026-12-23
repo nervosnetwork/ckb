@@ -97,22 +97,22 @@ fn cell_charge_bytes(output_size: usize, data_bytes: usize) -> Result<usize, Err
 /// Opaque single-lock resolution observation pairing its sorted `points` with
 /// the matching `ResolutionObservation` and `Premises` so callers cannot mix
 /// mismatched point slices or observations.
-pub(in crate::authority) struct PrefetchedResolution {
+pub(crate) struct PrefetchedResolution {
     points: Vec<OutPointKey>,
     obs: ResolutionObservation,
     premises: Premises,
 }
 
 /// Completed resolution paired with the single-lock observation header.
-pub(in crate::authority) struct ResolvedObservation {
-    pub(in crate::authority) view: u64,
-    pub(in crate::authority) snapshot: Arc<Snapshot>,
-    pub(in crate::authority) before: Option<Arc<Entry>>,
-    pub(in crate::authority) resolution: Resolution,
+pub(crate) struct ResolvedObservation {
+    pub(crate) view: u64,
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) before: Option<Arc<Entry>>,
+    pub(crate) resolution: Resolution,
 }
 
 impl PrefetchedResolution {
-    pub(in crate::authority) fn observe(
+    pub(crate) fn observe(
         store: &Store,
         own_hash: Option<&ckb_types::packed::Byte32>,
         transaction: &TransactionView,
@@ -131,19 +131,19 @@ impl PrefetchedResolution {
         })
     }
 
-    pub(in crate::authority) fn snapshot(&self) -> &Arc<Snapshot> {
+    pub(crate) fn snapshot(&self) -> &Arc<Snapshot> {
         &self.obs.snapshot
     }
 
-    pub(in crate::authority) fn before(&self) -> Option<&Arc<Entry>> {
+    pub(crate) fn before(&self) -> Option<&Arc<Entry>> {
         self.obs.before.as_ref()
     }
 
-    pub(in crate::authority) fn into_header(self) -> (u64, Arc<Snapshot>, Option<Arc<Entry>>) {
+    pub(crate) fn into_header(self) -> (u64, Arc<Snapshot>, Option<Arc<Entry>>) {
         (self.obs.view, self.obs.snapshot, self.obs.before)
     }
 
-    pub(in crate::authority) fn resolve(
+    pub(crate) fn resolve(
         self,
         store: &Store,
         entry: &Entry,
@@ -166,7 +166,7 @@ impl PrefetchedResolution {
 
 /// Resolve an entry off-lock, optionally asserting that its chain view still
 /// matches `expected_view`, returning the observed `Snapshot` and `Resolution`.
-pub(in crate::authority) fn resolve(
+pub(crate) fn resolve(
     store: &Store,
     entry: &Entry,
     config: &TxPoolConfig,

@@ -17,7 +17,7 @@ use ckb_types::{
 use std::{collections::BTreeSet, sync::Arc};
 
 impl Selection<'_> {
-    pub(in crate::authority::packing) fn proposal_short_ids(
+    pub(in crate::policy::packing) fn proposal_short_ids(
         &self,
         limit: u64,
     ) -> Vec<ckb_types::packed::ProposalShortId> {
@@ -28,7 +28,7 @@ impl Selection<'_> {
             .collect()
     }
 
-    pub(in crate::authority::packing) fn pack_transactions_with_failure_bound(
+    pub(in crate::policy::packing) fn pack_transactions_with_failure_bound(
         &self,
         limits: TemplatePackingLimits,
         max_consecutive_failures: usize,

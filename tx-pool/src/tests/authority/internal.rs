@@ -37,7 +37,7 @@ use crate::{service::BoundedTransaction, util::block_offload};
 ///
 /// This fixture bypasses Provider's bounded materialization boundary and may
 /// supply slices backed by complete producer transactions or blocks.
-pub(in crate::authority) fn compact_fixture_resolution(
+pub(crate) fn compact_fixture_resolution(
     mut resolved: ResolvedTransaction,
 ) -> Arc<ResolvedTransaction> {
     for cell in resolved
@@ -62,7 +62,7 @@ pub(in crate::authority) fn compact_fixture_resolution(
     Arc::new(resolved)
 }
 
-pub(in crate::authority) fn verified_fixture(
+pub(crate) fn verified_fixture(
     view: u64,
     entry: &TxEntry,
     transaction: Arc<TransactionView>,
@@ -92,16 +92,13 @@ pub(in crate::authority) fn verified_fixture(
 }
 
 impl Store {
-    pub(in crate::authority) fn verify_observer_task(
-        &self,
-        hash: &Byte32,
-    ) -> Option<Box<dyn FnOnce() + Send>> {
+    pub(crate) fn verify_observer_task(&self, hash: &Byte32) -> Option<Box<dyn FnOnce() + Send>> {
         let hook = self.verify_observer.lock().clone()?;
         let hash = hash.clone();
         Some(Box::new(move || hook(&hash)))
     }
 
-    pub(in crate::authority) fn run_verify_observer(&self, hash: &Byte32) {
+    pub(crate) fn run_verify_observer(&self, hash: &Byte32) {
         let hook = self.verify_observer.lock().clone();
         if let Some(hook) = hook {
             hook(hash);
@@ -110,7 +107,7 @@ impl Store {
 }
 
 impl<'a> Selection<'a> {
-    pub(in crate::authority) fn new(
+    pub(crate) fn new(
         owners: &'a [Arc<model::Entry>],
         snapshot: &Snapshot,
         max_ancestors: usize,
@@ -125,7 +122,7 @@ impl<'a> Selection<'a> {
 }
 
 impl Selection<'_> {
-    pub(in crate::authority) fn pack_transactions(
+    pub(crate) fn pack_transactions(
         &self,
         limits: TemplatePackingLimits,
     ) -> Result<Vec<TxEntry>, PackingError> {

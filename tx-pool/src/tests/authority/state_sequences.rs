@@ -9,7 +9,7 @@ use crate::authority::tests::common::commit_admission;
 use crate::error::Reject;
 use crate::service::ChainReorgArgs;
 use crate::{
-    authority::{chain, ingress, membership, waiting},
+    authority::{chain, ingress, membership, tests::common::commit_wake_sync},
     core::entry::Resolution,
 };
 use ckb_types::{
@@ -462,7 +462,7 @@ impl<'a> Sequence<'a> {
 
     fn settle_wakes(&mut self) {
         let mut pages = 0;
-        while waiting::commit_wake(&self.store, &mut None).unwrap() {
+        while commit_wake_sync(&self.store, &mut None).unwrap() {
             pages += 1;
             assert!(
                 pages <= TRANSACTIONS * 2,

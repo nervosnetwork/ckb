@@ -30,8 +30,16 @@ impl Store {
         hash: &Byte32,
         limit: usize,
     ) -> Result<PoolTxDetailInfo, Error> {
-        if let Some(info) = self.try_detail_without_rebuild(hash, limit)? {
-            return Ok(info);
+        match self.try_detail_inline(hash, limit)? {
+            DetailLookup::Ready(info) => return Ok(info),
+            DetailLookup::NeedsContendedRead => {
+                if let Some(info) =
+                    crate::util::block_offload(|| self.detail_without_rebuild_sync(hash, limit))?
+                {
+                    return Ok(info);
+                }
+            }
+            DetailLookup::NeedsRebuild => {}
         }
         crate::util::block_offload(|| self.rebuild_detail_permitted(hash, limit))
     }

@@ -1,9 +1,6 @@
 //! Direct and queued submission, removal and internal fixture admission.
 
-use super::{
-    super::{ingress, jobs, membership},
-    FastCapacityError, Pool,
-};
+use super::{super::jobs, FastCapacityError, Pool};
 use crate::{
     compute::ComputePermit,
     core::{
@@ -17,8 +14,11 @@ use crate::{
         store::{CommitNotice, Store},
     },
     error::Reject,
+    policy::{
+        ingress::{self, non_contextual_verify},
+        membership,
+    },
     service::{BoundedTransaction, LocalRemovalCompetingProgress},
-    verification::non_contextual_verify,
 };
 use ckb_app_config::TxPoolConfig;
 use ckb_network::PeerIndex;

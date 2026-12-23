@@ -6,15 +6,15 @@
 //! dedicated `Outbox` publisher). Request admission, worker execution, read
 //! queries, and persistence are implemented in sibling submodules.
 
-pub(crate) use super::query::AcceptedTransactionsWithCycles;
 pub(crate) use super::relay::RelayDrain;
-use super::{chain, membership, query, template::Driver, waiting};
+use super::template::Driver;
 #[cfg(feature = "internal")]
 pub use crate::core::store::VerifyObserverHook;
 pub(crate) use crate::core::{
     entry::Error,
     outbox::{Batch, RelaySink},
 };
+pub(crate) use crate::policy::query::AcceptedTransactionsWithCycles;
 pub(crate) use crate::runtime::publisher::Endpoints;
 use crate::{
     block_assembler::{BlockAssembler, BoundedCandidateUncle},
@@ -30,7 +30,8 @@ use crate::{
     },
     error::Reject,
     network::TxPoolNetworkHandle,
-    runtime::publisher::Publisher,
+    policy::{chain, membership, query, waiting},
+    runtime::{ScopedReorgExecutor, publisher::Publisher},
     service::{ChainControl, ChainReorgArgs},
     util::block_offload,
 };
@@ -487,9 +488,13 @@ impl Pool {
     // ── Ordered Chain Control & Maintenance Loops ────────────────────────────
 
     async fn reconcile(&self, command: &ChainReorgArgs) -> Result<(), Error> {
-        let mut prepared = block_offload(|| chain::PreparedReorg::prepare(&self.store, command))?;
+        let mut prepared = block_offload(|| {
+            chain::PreparedReorg::prepare(&self.store, command, &ScopedReorgExecutor)
+        })?;
         let (batch, recovered) = self
-            .commit_attempt(|| block_offload(|| prepared.commit(&self.store, &self.config)))
+            .commit_attempt(|| {
+                block_offload(|| prepared.commit(&self.store, &self.config, &ScopedReorgExecutor))
+            })
             .await?;
         if recovered {
             ckb_logger::warn!(
@@ -629,12 +634,19 @@ impl Pool {
             if !self.store.should_continue("maintenance generation")? {
                 return Ok(());
             }
-            let wake_result = match waiting::commit_wake(&self.store, &mut wake_cursor) {
-                Ok(progressed) => Ok(progressed),
-                Err(Error::Stale) => Ok(true),
-                Err(Error::Full(reason)) => Err(reason),
-                Err(error) => return Err(error),
-            };
+            let wake_result =
+                match waiting::commit_wake(&self.store, &mut wake_cursor, |snapshot, point| {
+                    use ckb_types::core::cell::{CellProvider, CellStatus};
+                    matches!(
+                        block_offload(|| snapshot.cell(point, false)),
+                        CellStatus::Live(_)
+                    )
+                }) {
+                    Ok(progressed) => Ok(progressed),
+                    Err(Error::Stale) => Ok(true),
+                    Err(Error::Full(reason)) => Err(reason),
+                    Err(error) => return Err(error),
+                };
             tokio::select! {
                 biased;
                 _ = self.stopped.cancelled() => return Ok(()),
