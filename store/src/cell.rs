@@ -8,6 +8,24 @@ use ckb_types::{
 };
 use std::collections::HashMap;
 
+#[inline]
+fn cell_key(tx_hash: &packed::Byte32, index: usize) -> [u8; 36] {
+    let mut key = [0u8; 36];
+    key[..32].copy_from_slice(tx_hash.as_slice());
+    key[32..].copy_from_slice(&(index as u32).to_be_bytes());
+    key
+}
+
+fn tx_order_by_hash(block: &BlockView) -> Vec<usize> {
+    let tx_hashes = block.tx_hashes();
+    let count = tx_hashes.len().min(block.data().transactions().len());
+    let mut order: Vec<usize> = (0..count).collect();
+    // Stable sorting preserves the final origin for repeated hashes while
+    // writing outputs in database-key order.
+    order.sort_by(|&left, &right| tx_hashes[left].cmp(&tx_hashes[right]));
+    order
+}
+
 // Attaching an output and restoring it after a detach must write the same
 // origin, payload and data hash for its out point.
 fn live_cell(
@@ -15,15 +33,8 @@ fn live_cell(
     index: usize,
     (output, data): (packed::CellOutput, Bytes),
     origin: &TransactionInfo,
-) -> (
-    packed::OutPoint,
-    packed::CellEntry,
-    Option<packed::CellDataEntry>,
-) {
-    let point = packed::OutPoint::new_builder()
-        .tx_hash(tx_hash.clone())
-        .index(index)
-        .build();
+) -> ([u8; 36], packed::CellEntry, Option<packed::CellDataEntry>) {
+    let key = cell_key(tx_hash, index);
     let cell = packed::CellEntry::new_builder()
         .output(output)
         .block_hash(origin.block_hash.clone())
@@ -39,73 +50,87 @@ fn live_cell(
             .output_data_hash(hash)
             .build()
     });
-    (point, cell, data)
+    (key, cell, data)
 }
 
 /// Apply the effects of this block on the live cell set.
 pub fn attach_block_cell(txn: &StoreTransaction, block: &BlockView) -> Result<(), Error> {
-    let transactions = block.transactions();
+    let block_data = block.data();
+    let tx_readers = block_data.as_reader().transactions();
     let block_hash = block.hash();
     let block_number = block.number();
     let block_epoch = block.epoch();
+    let tx_hashes = block.tx_hashes();
 
-    // Keep original transaction indices while writing outputs in database-key
-    // order. Stable sorting preserves the final origin for repeated hashes.
-    let mut output_order: Vec<_> = transactions.iter().enumerate().collect();
-    output_order.sort_by(|(_, left), (_, right)| left.hash_ref().cmp(right.hash_ref()));
-    let new_cells = output_order.into_iter().flat_map(|(tx_index, tx)| {
+    let new_cells = tx_order_by_hash(block).into_iter().flat_map(|tx_index| {
+        let tx = block
+            .transaction(tx_index)
+            .expect("tx_index within block bounds");
+        let tx_hash = &tx_hashes[tx_index];
         let origin = TransactionInfo::new(block_number, block_epoch, block_hash.clone(), tx_index);
-        tx.outputs_with_data_iter()
+        tx.outputs()
+            .into_iter()
+            .zip(tx.outputs_data().into_iter().map(|data| data.raw_data()))
             .enumerate()
-            .map(move |(index, output)| live_cell(tx.hash_ref(), index, output, &origin))
+            .map(move |(index, output)| live_cell(tx_hash, index, output, &origin))
     });
-    txn.insert_cells(new_cells)?;
+    txn.insert_cell_keys(new_cells)?;
 
     // mark inputs dead
     // skip cellbase
-    let mut deads: Vec<_> = transactions
-        .iter()
-        .skip(1)
-        .flat_map(|tx| tx.input_pts_iter())
-        .collect();
-    // Cell keys sort by hash and then by the numeric output index.
+    let mut deads = Vec::new();
+    for tx in tx_readers.iter().skip(1) {
+        for input in tx.raw().inputs().iter() {
+            deads.push(input.previous_output().to_cell_key_bytes());
+        }
+    }
     deads.sort_unstable();
-    txn.delete_cells(deads.into_iter())?;
+    txn.delete_cell_keys(deads.into_iter())?;
 
     Ok(())
 }
 
 /// Undoes the effects of this block on the live cell set.
 pub fn detach_block_cell(txn: &StoreTransaction, block: &BlockView) -> Result<(), Error> {
-    let transactions = block.transactions();
-    let mut input_pts = HashMap::with_capacity(transactions.len());
+    let block_data = block.data();
+    let tx_readers = block_data.as_reader().transactions();
+    let mut input_pts: HashMap<packed::Byte32, Vec<usize>> =
+        HashMap::with_capacity(tx_readers.len());
 
-    for tx in transactions.iter().skip(1) {
-        for pts in tx.input_pts_iter() {
-            let tx_hash = pts.tx_hash();
-            let index: usize = pts.index().into();
-            let indexes = input_pts.entry(tx_hash).or_insert_with(Vec::new);
-            indexes.push(index);
+    for tx in tx_readers.iter().skip(1) {
+        for input in tx.raw().inputs().iter() {
+            let prev = input.previous_output();
+            let tx_hash = prev.tx_hash().to_entity();
+            let index: usize = Into::<u32>::into(prev.index()) as usize;
+            input_pts.entry(tx_hash).or_default().push(index);
         }
     }
 
-    // restore inputs
-    // skip cellbase
-    let undo_deads = input_pts
+    // Restore inputs in globally ascending database-key order for both
+    // transaction reads and live-cell inserts.
+    let mut sorted_inputs: Vec<_> = input_pts.into_iter().collect();
+    sorted_inputs.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    let undo_deads = sorted_inputs
         .into_iter()
-        .filter_map(|(tx_hash, indexes)| {
+        .filter_map(|(tx_hash, mut indexes)| {
             let (tx, origin) = txn.get_transaction_with_info(&tx_hash)?;
+            indexes.sort_unstable();
             Some(indexes.into_iter().filter_map(move |index| {
                 let output = tx.output_with_data(index)?;
                 Some(live_cell(&tx_hash, index, output, &origin))
             }))
         })
         .flatten();
-    txn.insert_cells(undo_deads)?;
+    txn.insert_cell_keys(undo_deads)?;
 
-    // undo live cells
-    let undo_cells = transactions.iter().flat_map(|tx| tx.output_pts_iter());
-    txn.delete_cells(undo_cells)?;
+    // Undo live cells created by this block in database-key order.
+    let tx_hashes = block.tx_hashes();
+    let undo_cells = tx_order_by_hash(block).into_iter().flat_map(|tx_index| {
+        let tx_hash = &tx_hashes[tx_index];
+        let outputs_len = tx_readers.get_unchecked(tx_index).raw().outputs().len();
+        (0..outputs_len).map(move |index| cell_key(tx_hash, index))
+    });
+    txn.delete_cell_keys(undo_cells)?;
 
     Ok(())
 }

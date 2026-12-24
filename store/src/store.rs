@@ -343,13 +343,13 @@ pub trait ChainStore: Send + Sync + Sized {
 
     /// Return whether cell is live
     fn have_cell(&self, out_point: &OutPoint) -> bool {
-        let key = out_point.to_cell_key();
+        let key = out_point.to_cell_key_bytes();
         self.get(COLUMN_CELL, &key).is_some()
     }
 
     /// Gets cell meta data with out_point
     fn get_cell(&self, out_point: &OutPoint) -> Option<CellMeta> {
-        let key = out_point.to_cell_key();
+        let key = out_point.to_cell_key_bytes();
         self.get(COLUMN_CELL, &key).map(|slice| {
             let reader = packed::CellEntryReader::from_slice_should_be_ok(slice.as_ref());
             build_cell_meta_from_reader(out_point.clone(), reader)
@@ -358,9 +358,9 @@ pub trait ChainStore: Send + Sync + Sized {
 
     /// Returns cell data and its hash for the given outpoint.
     fn get_cell_data(&self, out_point: &OutPoint) -> Option<(Bytes, packed::Byte32)> {
-        let key = out_point.to_cell_key();
+        let key = out_point.to_cell_key_bytes();
         if let Some(cache) = self.cache()
-            && let Some(cached) = cache.cell_data.lock().get(&key)
+            && let Some(cached) = cache.cell_data.lock().get(key.as_slice())
         {
             return Some(cached.clone());
         };
@@ -378,7 +378,7 @@ pub trait ChainStore: Send + Sync + Sized {
 
         if let Some(cache) = self.cache() {
             ret.inspect(|cached| {
-                cache.cell_data.lock().put(key, cached.clone());
+                cache.cell_data.lock().put(key.to_vec(), cached.clone());
             })
         } else {
             ret
@@ -387,9 +387,9 @@ pub trait ChainStore: Send + Sync + Sized {
 
     /// Returns the hash of cell data for the given outpoint.
     fn get_cell_data_hash(&self, out_point: &OutPoint) -> Option<packed::Byte32> {
-        let key = out_point.to_cell_key();
+        let key = out_point.to_cell_key_bytes();
         if let Some(cache) = self.cache()
-            && let Some(cached) = cache.cell_data_hash.lock().get(&key)
+            && let Some(cached) = cache.cell_data_hash.lock().get(key.as_slice())
         {
             return Some(cached.clone());
         };
@@ -404,7 +404,10 @@ pub trait ChainStore: Send + Sync + Sized {
 
         if let Some(cache) = self.cache() {
             ret.inspect(|cached| {
-                cache.cell_data_hash.lock().put(key, cached.clone());
+                cache
+                    .cell_data_hash
+                    .lock()
+                    .put(key.to_vec(), cached.clone());
             })
         } else {
             ret

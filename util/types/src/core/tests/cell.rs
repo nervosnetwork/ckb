@@ -641,3 +641,137 @@ fn resolve_transaction_should_reject_dep_cell_consumed_by_previous_input() {
         assert_error_eq!(result2.unwrap_err(), OutPointError::Dead(out_point));
     }
 }
+
+#[test]
+fn resolve_block_and_single_tx_handle_inline_and_large_input_fan_in() {
+    let mut db = CellMemoryDb::default();
+    let header_checker = BlockHeadersChecker::default();
+    let mut points = Vec::new();
+    for index in 0..12u32 {
+        let point = OutPoint::new(h256!("0x42").into(), index);
+        db.cells.insert(
+            point.clone(),
+            Some(generate_dummy_cell_meta_with_info(
+                point.clone(),
+                Bytes::new(),
+            )),
+        );
+        points.push(point);
+    }
+
+    // Large fan-in (> 8 inputs) succeeds and allows an input to be referenced
+    // as a cell_dep in the same transaction.
+    let large_tx = TransactionBuilder::default()
+        .inputs(points[..10].iter().cloned().map(|p| CellInput::new(p, 0)))
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(points[9].clone())
+                .dep_type(DepType::Code)
+                .build(),
+        )
+        .build();
+    let mut seen = HashSet::new();
+    let rtx = resolve_transaction(large_tx.clone(), &mut seen, &db, &header_checker).unwrap();
+    assert_eq!(rtx.resolved_inputs.len(), 10);
+    assert_eq!(rtx.resolved_cell_deps[0].out_point, points[9]);
+    assert_eq!(seen.len(), 10);
+
+    // Intra-transaction duplicate input is rejected on both inline (<= 8) and
+    // map (> 8) paths.
+    let dup_inline = TransactionBuilder::default()
+        .input(CellInput::new(points[0].clone(), 0))
+        .input(CellInput::new(points[0].clone(), 0))
+        .build();
+    assert_error_eq!(
+        resolve_transaction(dup_inline, &mut HashSet::new(), &db, &header_checker).unwrap_err(),
+        OutPointError::Dead(points[0].clone()),
+    );
+
+    let dup_large = TransactionBuilder::default()
+        .inputs(points[..9].iter().cloned().map(|p| CellInput::new(p, 0)))
+        .input(CellInput::new(points[8].clone(), 0))
+        .build();
+    assert_error_eq!(
+        resolve_transaction(dup_large, &mut HashSet::new(), &db, &header_checker).unwrap_err(),
+        OutPointError::Dead(points[8].clone()),
+    );
+
+    // Reusing input_indices across transactions in a block preserves isolation
+    // between a large-input tx followed by a small-input tx.
+    let small_tx = TransactionBuilder::default()
+        .input(CellInput::new(points[10].clone(), 0))
+        .input(CellInput::new(points[11].clone(), 0))
+        .cell_dep(
+            CellDep::new_builder()
+                .out_point(points[11].clone())
+                .dep_type(DepType::Code)
+                .build(),
+        )
+        .build();
+    let block = generate_block(vec![large_tx, small_tx]);
+    let resolved = resolve_block_transactions(&block, &db, &header_checker).unwrap();
+    assert_eq!(resolved[0].resolved_inputs.len(), 10);
+    assert_eq!(resolved[1].resolved_inputs.len(), 2);
+    assert_eq!(resolved[1].resolved_cell_deps[0].out_point, points[11]);
+}
+
+#[test]
+fn resolve_block_cached_dep_group_reuses_parsed_members_and_invalidates_on_member_spend() {
+    let mut db = CellMemoryDb::default();
+    let member_a = OutPoint::new(h256!("0x71").into(), 0);
+    let member_b = OutPoint::new(h256!("0x71").into(), 1);
+    let group = OutPoint::new(h256!("0x72").into(), 0);
+    db.cells.insert(
+        member_a.clone(),
+        Some(generate_dummy_cell_meta_with_info(
+            member_a.clone(),
+            Bytes::new(),
+        )),
+    );
+    db.cells.insert(
+        member_b.clone(),
+        Some(generate_dummy_cell_meta_with_info(
+            member_b.clone(),
+            Bytes::new(),
+        )),
+    );
+    let members = packed::OutPointVec::new_builder()
+        .push(member_a.clone())
+        .push(member_b.clone())
+        .build();
+    db.cells.insert(
+        group.clone(),
+        Some(generate_dummy_cell_meta_with_info(
+            group.clone(),
+            members.as_bytes(),
+        )),
+    );
+
+    let dep = CellDep::new_builder()
+        .out_point(group)
+        .dep_type(DepType::DepGroup)
+        .build();
+    let tx1 = TransactionBuilder::default().cell_dep(dep.clone()).build();
+    let tx2 = TransactionBuilder::default().cell_dep(dep.clone()).build();
+    let spend_member = TransactionBuilder::default()
+        .input(CellInput::new(member_a.clone(), 0))
+        .build();
+    let tx_after_spend = TransactionBuilder::default().cell_dep(dep).build();
+
+    let headers = BlockHeadersChecker::default();
+    // tx1 populates the cached dep group; tx2 hits the cached parsed members.
+    let ok_block = generate_block(vec![tx1.clone(), tx2]);
+    let resolved = resolve_block_transactions(&ok_block, &db, &headers).unwrap();
+    assert_eq!(resolved[0].resolved_cell_deps.len(), 2);
+    assert_eq!(resolved[1].resolved_cell_deps.len(), 2);
+    assert_eq!(resolved[1].resolved_cell_deps[0].out_point, member_a);
+    assert_eq!(resolved[1].resolved_cell_deps[1].out_point, member_b);
+
+    // After spend_member consumes member_a, a later tx hitting the cached
+    // dep group must still fail with Dead(member_a).
+    let fail_block = generate_block(vec![tx1, spend_member, tx_after_spend]);
+    assert_error_eq!(
+        resolve_block_transactions(&fail_block, &db, &headers).unwrap_err(),
+        OutPointError::Dead(member_a),
+    );
+}

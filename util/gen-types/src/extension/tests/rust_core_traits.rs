@@ -140,6 +140,33 @@ fn test_outpoint_borrowed_cmp_matches_the_previous_field_order() {
 }
 
 #[test]
+fn test_outpoint_to_cell_key_bytes_matches_to_cell_key() {
+    let hashes = [
+        [0u8; 32],
+        [0xffu8; 32],
+        std::array::from_fn(|index| index as u8),
+    ];
+    let indices = [0u32, 1, 255, 256, 0x0102_0304, u32::MAX];
+    for hash in hashes {
+        for index in indices {
+            let out_point = OutPoint::new_builder()
+                .tx_hash(Byte32::new(hash))
+                .index(index)
+                .build();
+            let expected = out_point.to_cell_key();
+            assert_eq!(
+                out_point.to_cell_key_bytes().as_slice(),
+                expected.as_slice()
+            );
+            assert_eq!(
+                out_point.as_reader().to_cell_key_bytes().as_slice(),
+                expected.as_slice()
+            );
+        }
+    }
+}
+
+#[test]
 fn test_cellinput_cmp() {
     let a = CellInput::new_builder().since(1000u64).build();
     let b = CellInput::new_builder().since(2000u64).build();

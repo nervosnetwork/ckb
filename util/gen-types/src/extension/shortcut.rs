@@ -79,10 +79,24 @@ impl packed::OutPoint {
     ///   So we can use `tx_hash` as key prefix to seek the cells from storage in the forward
     ///   order, so as to traverse cells in the forward order too.
     pub fn to_cell_key(&self) -> Vec<u8> {
-        let mut key = Vec::with_capacity(36);
-        let index: u32 = self.index().as_reader().into();
-        key.extend_from_slice(self.tx_hash().as_slice());
-        key.extend_from_slice(&index.to_be_bytes());
+        self.to_cell_key_bytes().to_vec()
+    }
+
+    /// Converts `OutPoint` to a 36-byte big-endian cell storage key without heap allocation.
+    #[inline]
+    pub fn to_cell_key_bytes(&self) -> [u8; 36] {
+        self.as_reader().to_cell_key_bytes()
+    }
+}
+
+impl<'r> packed::OutPointReader<'r> {
+    /// Converts `OutPointReader` to a 36-byte big-endian cell storage key without heap allocation.
+    #[inline]
+    pub fn to_cell_key_bytes(&self) -> [u8; 36] {
+        let mut key = [0u8; 36];
+        key[..32].copy_from_slice(self.tx_hash().as_slice());
+        let index: u32 = self.index().into();
+        key[32..].copy_from_slice(&index.to_be_bytes());
         key
     }
 }

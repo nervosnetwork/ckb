@@ -27,8 +27,8 @@ use ckb_types::{
 };
 use std::sync::Arc;
 
-const CELL_WRITE_BATCH_SIZE: usize = 256;
-const CELL_WRITE_BATCH_BYTES: usize = 64 * 1024;
+const CELL_WRITE_BATCH_SIZE: usize = 4096;
+const CELL_WRITE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// A Transaction DB
 pub struct StoreTransaction {
@@ -356,15 +356,31 @@ impl StoreTransaction {
             ),
         >,
     ) -> Result<(), Error> {
+        self.insert_cell_keys(
+            cells.map(|(point, cell, data)| (point.to_cell_key_bytes(), cell, data)),
+        )
+    }
+
+    pub(crate) fn insert_cell_keys(
+        &self,
+        cells: impl Iterator<Item = ([u8; 36], packed::CellEntry, Option<packed::CellDataEntry>)>,
+    ) -> Result<(), Error> {
         let mut cells = cells.fuse();
+        let mut batch = Vec::new();
         loop {
-            let mut batch = Vec::new();
+            batch.clear();
             let mut bytes = 0usize;
-            for (point, cell, data) in cells.by_ref().take(CELL_WRITE_BATCH_SIZE) {
+            let mut sorted = true;
+            for (key, cell, data) in cells.by_ref().take(CELL_WRITE_BATCH_SIZE) {
                 bytes = bytes
                     .saturating_add(cell.as_slice().len())
                     .saturating_add(data.as_ref().map_or(0, |data| data.as_slice().len()));
-                batch.push((point.to_cell_key(), cell, data));
+                if let Some((prev_key, _, _)) = batch.last()
+                    && key < *prev_key
+                {
+                    sorted = false;
+                }
+                batch.push((key, cell, data));
                 // A single large cell can cross the threshold. Encoded values
                 // from the rest stay below it, even when restoring old inputs.
                 if bytes >= CELL_WRITE_BATCH_BYTES {
@@ -376,7 +392,9 @@ impl StoreTransaction {
             }
             // Stable order keeps the last value of repeated keys. Grouping
             // columns lets RocksDB reuse its sequential insertion position.
-            batch.sort_by(|left, right| left.0.cmp(&right.0));
+            if !sorted {
+                batch.sort_by_key(|left| left.0);
+            }
             for (key, cell, _) in &batch {
                 self.insert_raw(COLUMN_CELL, key, cell.as_slice())?;
             }
@@ -392,7 +410,7 @@ impl StoreTransaction {
                     self.insert_raw(
                         COLUMN_CELL_DATA_HASH,
                         key,
-                        data.output_data_hash().as_slice(),
+                        data.as_reader().output_data_hash().as_slice(),
                     )?;
                 } else {
                     self.insert_raw(COLUMN_CELL_DATA_HASH, key, &[])?;
@@ -406,17 +424,32 @@ impl StoreTransaction {
         &self,
         out_points: impl Iterator<Item = packed::OutPoint>,
     ) -> Result<(), Error> {
-        let mut out_points = out_points.fuse();
+        self.delete_cell_keys(out_points.map(|point| point.to_cell_key_bytes()))
+    }
+
+    pub(crate) fn delete_cell_keys(
+        &self,
+        cell_keys: impl Iterator<Item = [u8; 36]>,
+    ) -> Result<(), Error> {
+        let mut cell_keys = cell_keys.fuse();
+        let mut keys = Vec::new();
         loop {
-            let mut keys: Vec<_> = out_points
-                .by_ref()
-                .take(CELL_WRITE_BATCH_SIZE)
-                .map(|point| point.to_cell_key())
-                .collect();
+            keys.clear();
+            let mut sorted = true;
+            for key in cell_keys.by_ref().take(CELL_WRITE_BATCH_SIZE) {
+                if let Some(prev_key) = keys.last()
+                    && key < *prev_key
+                {
+                    sorted = false;
+                }
+                keys.push(key);
+            }
             if keys.is_empty() {
                 return Ok(());
             }
-            keys.sort_unstable();
+            if !sorted {
+                keys.sort_unstable();
+            }
             for column in [COLUMN_CELL, COLUMN_CELL_DATA, COLUMN_CELL_DATA_HASH] {
                 for key in &keys {
                     self.delete(column, key)?;

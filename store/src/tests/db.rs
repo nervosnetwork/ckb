@@ -630,3 +630,160 @@ fn freezer_get_transaction_keeps_hash_lookup_contract_for_same_height_side_tx() 
     assert_eq!(tx, side_tx);
     assert_eq!(tx_info.block_hash, side_block_hash);
 }
+
+#[test]
+fn detach_block_cell_restores_unsorted_multi_tx_inputs_and_removes_outputs() {
+    use ckb_db_schema::{COLUMN_CELL, COLUMN_CELL_DATA, COLUMN_CELL_DATA_HASH};
+    use ckb_types::{
+        bytes::Bytes,
+        core::{BlockBuilder, EpochNumberWithFraction, TransactionBuilder},
+    };
+
+    let tmp_dir = TempDir::new().unwrap();
+    let store = ChainDB::new(RocksDB::open_in(&tmp_dir, COLUMNS), Default::default());
+
+    let mut parent_txs = vec![
+        TransactionBuilder::default()
+            .input(packed::CellInput::new_cellbase_input(1))
+            .build(),
+    ];
+    let mut inputs = Vec::new();
+    for seed in 0..20u8 {
+        let tx = TransactionBuilder::default()
+            .output(packed::CellOutput::default())
+            .output_data(Bytes::from(vec![seed; 4]))
+            .output(packed::CellOutput::default())
+            .output_data(Bytes::new())
+            .output(packed::CellOutput::default())
+            .output_data(Bytes::from(vec![seed ^ 0x55; 8]))
+            .build();
+        // Deliberately push output indices out of order (2, 0, 1).
+        inputs.push(packed::OutPoint::new(tx.hash(), 2));
+        inputs.push(packed::OutPoint::new(tx.hash(), 0));
+        inputs.push(packed::OutPoint::new(tx.hash(), 1));
+        parent_txs.push(tx);
+    }
+    let parent_block = BlockBuilder::default()
+        .number(1u64)
+        .epoch(EpochNumberWithFraction::new(0, 1, 10))
+        .transactions(parent_txs)
+        .build();
+    {
+        let txn = store.begin_transaction();
+        txn.insert_block(&parent_block).unwrap();
+        txn.attach_block(&parent_block).unwrap();
+        crate::attach_block_cell(&txn, &parent_block).unwrap();
+        txn.commit().unwrap();
+    }
+
+    // Reverse input order so parent tx_hashes and output indices are both unsorted.
+    inputs.reverse();
+    let mut spend_txs = vec![
+        TransactionBuilder::default()
+            .input(packed::CellInput::new_cellbase_input(2))
+            .build(),
+    ];
+    let mut created_outputs = Vec::new();
+    for (idx, chunk) in inputs.chunks(3).enumerate() {
+        let tx = TransactionBuilder::default()
+            .inputs(chunk.iter().cloned().map(|p| packed::CellInput::new(p, 0)))
+            .output(packed::CellOutput::default())
+            .output_data(Bytes::from(vec![idx as u8; 5]))
+            .build();
+        created_outputs.push(packed::OutPoint::new(tx.hash(), 0));
+        spend_txs.push(tx);
+    }
+    let spend_block = BlockBuilder::default()
+        .number(2u64)
+        .parent_hash(parent_block.hash())
+        .epoch(EpochNumberWithFraction::new(0, 2, 10))
+        .transactions(spend_txs)
+        .build();
+
+    let txn = store.begin_transaction();
+    txn.insert_block(&spend_block).unwrap();
+    txn.attach_block(&spend_block).unwrap();
+    crate::attach_block_cell(&txn, &spend_block).unwrap();
+    for point in &inputs {
+        assert!(txn.get_cell(point).is_none());
+    }
+    for point in &created_outputs {
+        assert!(txn.get_cell(point).is_some());
+    }
+    crate::detach_block_cell(&txn, &spend_block).unwrap();
+    for point in &created_outputs {
+        for column in [COLUMN_CELL, COLUMN_CELL_DATA, COLUMN_CELL_DATA_HASH] {
+            assert!(txn.get(column, &point.to_cell_key_bytes()).is_none());
+        }
+    }
+    for point in &inputs {
+        for column in [COLUMN_CELL, COLUMN_CELL_DATA, COLUMN_CELL_DATA_HASH] {
+            let key = point.to_cell_key_bytes();
+            assert_eq!(
+                txn.get(column, &key).unwrap().as_ref(),
+                store.get(column, &key).unwrap().as_ref()
+            );
+        }
+    }
+}
+
+#[test]
+fn insert_and_delete_cells_preserve_overwrites_across_4096_batch_boundary() {
+    use ckb_db_schema::{COLUMN_CELL, COLUMN_CELL_DATA, COLUMN_CELL_DATA_HASH};
+    use ckb_types::bytes::Bytes;
+
+    let tmp_dir = TempDir::new().unwrap();
+    let store = ChainDB::new(RocksDB::open_in(&tmp_dir, COLUMNS), Default::default());
+    let make = |index: u32, capacity: u64, data: &[u8]| {
+        let point = packed::OutPoint::new(packed::Byte32::new([9; 32]), index);
+        let entry = packed::CellEntry::new_builder()
+            .output(packed::CellOutput::new_builder().capacity(capacity).build())
+            .data_size(data.len() as u64)
+            .build();
+        let data = Bytes::copy_from_slice(data);
+        let data_entry = (!data.is_empty()).then(|| {
+            packed::CellDataEntry::new_builder()
+                .output_data_hash(packed::CellOutput::calc_data_hash(&data))
+                .output_data(data)
+                .build()
+        });
+        (point, entry, data_entry)
+    };
+
+    // > 4096 entries forces multiple batches while overwriting index 0 in the
+    // second batch (cross-batch last-write-wins).
+    let mut rows: Vec<_> = (0..4200u32)
+        .rev()
+        .map(|i| make(i, 100 + u64::from(i), b"v1"))
+        .collect();
+    rows.push(make(0, 9999, b"v2-cross-batch"));
+
+    let txn = store.begin_transaction();
+    txn.insert_cells(rows.into_iter()).unwrap();
+    let expected = make(0, 9999, b"v2-cross-batch");
+    let key = expected.0.to_cell_key_bytes();
+    assert_eq!(
+        txn.get(COLUMN_CELL, &key).as_deref(),
+        Some(expected.1.as_slice())
+    );
+    assert_eq!(
+        txn.get(COLUMN_CELL_DATA, &key).as_deref(),
+        Some(expected.2.as_ref().unwrap().as_slice())
+    );
+    assert_eq!(
+        txn.get(COLUMN_CELL_DATA_HASH, &key).as_deref(),
+        Some(expected.2.as_ref().unwrap().output_data_hash().as_slice())
+    );
+    txn.commit().unwrap();
+
+    let txn = store.begin_transaction();
+    txn.delete_cells((0..4200u32).map(|i| packed::OutPoint::new(packed::Byte32::new([9; 32]), i)))
+        .unwrap();
+    txn.commit().unwrap();
+    for i in [0u32, 4095, 4096, 4199] {
+        let key = packed::OutPoint::new(packed::Byte32::new([9; 32]), i).to_cell_key_bytes();
+        for column in [COLUMN_CELL, COLUMN_CELL_DATA, COLUMN_CELL_DATA_HASH] {
+            assert!(store.get(column, &key).is_none());
+        }
+    }
+}
