@@ -232,7 +232,7 @@ impl StoreTransaction {
     /// Deletes a block from the store.
     pub fn delete_block(&self, block: &BlockView) -> Result<(), Error> {
         let hash = block.hash();
-        let txs_len = block.data().transactions().len();
+        let txs_len = block.transactions_iter().len();
         self.delete(COLUMN_BLOCK_HEADER, hash.as_slice())?;
         self.delete(COLUMN_BLOCK_UNCLE, hash.as_slice())?;
         self.delete(COLUMN_BLOCK_EXTENSION, hash.as_slice())?;

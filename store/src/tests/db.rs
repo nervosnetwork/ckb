@@ -787,3 +787,106 @@ fn insert_and_delete_cells_preserve_overwrites_across_4096_batch_boundary() {
         }
     }
 }
+
+#[test]
+fn attach_and_detach_block_cell_respect_transactions_iter_len_when_cached_hashes_truncated() {
+    use crate::{attach_block_cell, detach_block_cell};
+    use ckb_types::bytes::Bytes;
+    use ckb_types::core::{BlockBuilder, EpochNumberWithFraction, TransactionBuilder};
+
+    let tmp_dir = TempDir::new().unwrap();
+    let store = ChainDB::new(RocksDB::open_in(&tmp_dir, COLUMNS), Default::default());
+
+    let parent_tx0 = TransactionBuilder::default()
+        .output(packed::CellOutput::new_builder().capacity(100u64).build())
+        .output_data(Bytes::from_static(b"parent-0"))
+        .build();
+    let parent_tx1 = TransactionBuilder::default()
+        .output(packed::CellOutput::new_builder().capacity(200u64).build())
+        .output_data(Bytes::from_static(b"parent-1"))
+        .build();
+    let parent_block = BlockBuilder::default()
+        .number(1)
+        .epoch(EpochNumberWithFraction::new(0, 1, 10))
+        .transactions(vec![parent_tx0.clone(), parent_tx1.clone()])
+        .build();
+
+    let txn = store.begin_transaction();
+    txn.insert_block(&parent_block).unwrap();
+    txn.attach_block(&parent_block).unwrap();
+    attach_block_cell(&txn, &parent_block).unwrap();
+    txn.commit().unwrap();
+
+    let parent_op0 = packed::OutPoint::new(parent_tx0.hash(), 0);
+    let parent_op1 = packed::OutPoint::new(parent_tx1.hash(), 0);
+
+    let cellbase = TransactionBuilder::default()
+        .input(packed::CellInput::new_cellbase_input(2))
+        .output(packed::CellOutput::new_builder().capacity(50u64).build())
+        .output_data(Bytes::from_static(b"cb"))
+        .build();
+    let spend0 = TransactionBuilder::default()
+        .input(packed::CellInput::new(parent_op0.clone(), 0))
+        .output(packed::CellOutput::new_builder().capacity(90u64).build())
+        .output_data(Bytes::from_static(b"spend-0"))
+        .build();
+    let spend1 = TransactionBuilder::default()
+        .input(packed::CellInput::new(parent_op1.clone(), 0))
+        .output(packed::CellOutput::new_builder().capacity(190u64).build())
+        .output_data(Bytes::from_static(b"spend-1"))
+        .build();
+
+    let full_block = BlockBuilder::default()
+        .number(2)
+        .epoch(EpochNumberWithFraction::new(0, 2, 10))
+        .transactions(vec![cellbase.clone(), spend0.clone(), spend1.clone()])
+        .build();
+    let spend0_out = packed::OutPoint::new(spend0.hash(), 0);
+    let spend1_out = packed::OutPoint::new(spend1.hash(), 0);
+
+    // Case 1: shorter tx_hashes (len 2 < 3 raw txs). Tail tx `spend1` must neither
+    // attach its output nor delete `parent_op1`, and detach must not touch `parent_op1`.
+    let short_tx_hashes = packed::Block::block_into_view_internal(
+        full_block.data(),
+        full_block.tx_hashes()[..2].to_vec(),
+        full_block.tx_witness_hashes().to_vec(),
+    );
+    assert_eq!(short_tx_hashes.transactions_iter().len(), 2);
+
+    // Case 2: shorter tx_witness_hashes (len 2 < 3 tx_hashes). Must not panic and
+    // must honor the exact same `transactions_iter().len()` bound.
+    let short_witness_hashes = packed::Block::block_into_view_internal(
+        full_block.data(),
+        full_block.tx_hashes().to_vec(),
+        full_block.tx_witness_hashes()[..2].to_vec(),
+    );
+    assert_eq!(short_witness_hashes.transactions_iter().len(), 2);
+
+    for truncated in [short_tx_hashes, short_witness_hashes] {
+        let txn = store.begin_transaction();
+        attach_block_cell(&txn, &truncated).unwrap();
+        assert!(txn.get_cell(&parent_op0).is_none());
+        assert!(txn.get_cell(&parent_op1).is_some());
+        assert!(txn.get_cell(&spend0_out).is_some());
+        assert!(txn.get_cell(&spend1_out).is_none());
+
+        // Remove `parent_op1` before detach so we can verify detach does NOT
+        // erroneously restore an input from the truncated tail transaction `spend1`.
+        txn.delete_cells(std::iter::once(parent_op1.clone()))
+            .unwrap();
+        // Pre-insert `spend1_out` so we also verify detach does NOT delete
+        // outputs belonging to truncated tail transaction `spend1`.
+        let sentinel = packed::CellEntry::new_builder()
+            .output(packed::CellOutput::new_builder().capacity(1u64).build())
+            .data_size(0u64)
+            .build();
+        txn.insert_cells(std::iter::once((spend1_out.clone(), sentinel, None)))
+            .unwrap();
+        detach_block_cell(&txn, &truncated).unwrap();
+        assert!(txn.get_cell(&parent_op0).is_some());
+        assert!(txn.get_cell(&parent_op1).is_none());
+        assert!(txn.get_cell(&spend0_out).is_none());
+        assert!(txn.get_cell(&spend1_out).is_some());
+        txn.inner.rollback().unwrap();
+    }
+}
