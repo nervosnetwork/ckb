@@ -307,13 +307,15 @@ impl TransactionView {
         &self.hash
     }
 
-    /// Fallibly move this view into one allocation containing only the
-    /// transaction and its cached hashes, without recomputing them.
+    /// Fallibly copy this view's serialized transaction and cached hashes into
+    /// a compact shared data buffer, without recomputing hashes.
     ///
     /// Molecule accessors can return a small transaction slice backed by an
     /// entire block or relay envelope. Long-lived owners use this at their
-    /// residency boundary so serialized-size accounting includes the backing
-    /// they retain and allocation pressure remains a typed outcome.
+    /// residency boundary so retained backing memory matches the transaction
+    /// size. `TryReserveError` covers reserving the exact payload buffer;
+    /// sharing that buffer across `Bytes` slices still uses `Bytes`'s standard
+    /// reference-count control metadata.
     pub fn try_into_compact(self) -> Result<Self, std::collections::TryReserveError> {
         let data_len = self.data.as_slice().len();
         let hash_len = self.hash.as_slice().len();
@@ -558,10 +560,14 @@ impl UncleBlockView {
     define_data_getter!(UncleBlock);
     define_cache_getter!(hash, Byte32);
 
-    /// Fallibly move this view into one allocation containing only the uncle
-    /// and its cached hash. `BlockView::uncles()` can return a small slice
-    /// backed by the entire block; a long-lived candidate-uncle cache uses
-    /// this at its residency boundary to release that unrelated backing.
+    /// Fallibly copy this view's serialized uncle and cached hash into a
+    /// compact shared data buffer, without recomputing the hash.
+    ///
+    /// `BlockView::uncles()` can return a small slice backed by the entire
+    /// block; a long-lived candidate-uncle cache uses this at its residency
+    /// boundary to release that unrelated backing. `TryReserveError` covers
+    /// reserving the exact payload buffer; sharing that buffer across `Bytes`
+    /// slices still uses `Bytes`'s standard reference-count control metadata.
     pub fn try_into_compact(self) -> Result<Self, std::collections::TryReserveError> {
         let data_len = self.data.as_slice().len();
         let total_len = data_len.saturating_add(self.hash.as_slice().len());

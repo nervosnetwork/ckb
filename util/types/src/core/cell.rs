@@ -6,7 +6,9 @@ use crate::{
     bytes::Bytes,
     core::error::OutPointError,
     core::{BlockView, Capacity, DepType, TransactionInfo, TransactionView},
-    packed::{Byte32, CellDep, CellOutput, CellOutputVec, OutPoint, OutPointVec},
+    packed::{
+        Byte32, CellDep, CellOutput, CellOutputVec, OutPoint, OutPointVec, OutPointVecReader,
+    },
     prelude::*,
 };
 use ckb_error::Error;
@@ -659,6 +661,17 @@ pub fn parse_dep_group_data(slice: &[u8]) -> Result<OutPointVec, String> {
     Ok(points)
 }
 
+fn parse_dep_group_bytes(data: &Bytes) -> Result<OutPointVec, String> {
+    if data.is_empty() {
+        return Err("data is empty".to_owned());
+    }
+    let reader = OutPointVecReader::from_slice(data).map_err(|error| error.to_string())?;
+    if reader.is_empty() {
+        return Err("dep group is empty".to_owned());
+    }
+    Ok(OutPointVec::new_unchecked(data.clone()))
+}
+
 fn resolve_dep_group<F: FnMut(&OutPoint, bool) -> Result<CellMeta, OutPointError>>(
     out_point: &OutPoint,
     mut cell_resolver: F,
@@ -695,12 +708,13 @@ const SMALL_INPUT_INLINE_LIMIT: usize = 8;
 
 struct CachedDepGroup {
     cell: CellMeta,
-    members: Vec<OutPoint>,
+    members: OutPointVec,
 }
 
 /// Code cells and group members need only metadata. A group caches its eager
-/// cell metadata alongside its validated member out-points so repeated
-/// transactions in a block do not re-parse the same `DepGroup` payload.
+/// cell metadata alongside its validated `OutPointVec` (reusing the cell's
+/// `Bytes` backing without copying) so repeated transactions in a block do not
+/// re-validate the same `DepGroup` payload.
 #[derive(Default)]
 struct DependencyCache {
     cells: HashMap<OutPoint, CellMeta>,
@@ -726,10 +740,14 @@ pub fn resolve_block_transactions<CP: CellProvider, HC: HeaderChecker>(
     let mut resolved = Vec::with_capacity(transactions.len());
     for tx in transactions {
         // Bound reuse between transactions by the per-transaction dependency limit.
-        // Never clear mid-transaction, where repeated reads must agree.
+        // Drop container entries first so a legal MAX_DEP_EXPANSION_LIMIT-member
+        // DepGroup keeps its hot member cache intact; replace maps to release
+        // backing capacity under high-cardinality churn. Never clear mid-tx.
         if deps.cells.len() + deps.groups.len() > MAX_DEP_EXPANSION_LIMIT {
-            deps.cells.clear();
-            deps.groups.clear();
+            deps.groups = HashMap::new();
+            if deps.cells.len() > MAX_DEP_EXPANSION_LIMIT {
+                deps.cells = HashMap::new();
+            }
         }
         let tx = resolve_with_cache(
             tx,
@@ -867,8 +885,8 @@ fn resolve_with_cache<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
                 *remaining_dep_slots = remaining_dep_slots
                     .checked_sub(group.members.len())
                     .ok_or(OutPointError::OverMaxDepExpansionLimit)?;
-                for sub_out_point in &group.members {
-                    resolved_cell_deps.push(resolve_cell(sub_out_point, &mut deps.cells)?);
+                for sub_out_point in group.members.clone().into_iter() {
+                    resolved_cell_deps.push(resolve_cell(&sub_out_point, &mut deps.cells)?);
                 }
                 resolved_dep_groups.push(group.cell.clone());
             } else {
@@ -877,14 +895,13 @@ fn resolve_with_cache<CP: CellProvider, HC: HeaderChecker, S: BuildHasher>(
                     .mem_cell_data
                     .as_ref()
                     .expect("Load cell meta must with data");
-                let sub_out_points = parse_dep_group_data(data)
+                let members = parse_dep_group_bytes(data)
                     .map_err(|_| OutPointError::InvalidDepGroup(outpoint.clone()))?;
-                let members: Vec<OutPoint> = sub_out_points.into_iter().collect();
                 *remaining_dep_slots = remaining_dep_slots
                     .checked_sub(members.len())
                     .ok_or(OutPointError::OverMaxDepExpansionLimit)?;
-                for sub_out_point in &members {
-                    resolved_cell_deps.push(resolve_cell(sub_out_point, &mut deps.cells)?);
+                for sub_out_point in members.clone().into_iter() {
+                    resolved_cell_deps.push(resolve_cell(&sub_out_point, &mut deps.cells)?);
                 }
                 deps.groups.insert(
                     outpoint,

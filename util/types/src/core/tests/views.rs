@@ -152,3 +152,76 @@ fn test_extension_field_in_block_view() {
     assert_ne!(block.extra_hash(), block2_v1.extra_hash());
     assert_eq!(block.extra_hash(), block2_v1_un.extra_hash());
 }
+
+#[test]
+fn transaction_view_try_into_compact_detaches_from_block_backing() {
+    let target = TransactionBuilder::default()
+        .version(7u32)
+        .witness(Bytes::from(vec![0xab; 64]).pack())
+        .build();
+    let filler = TransactionBuilder::default()
+        .witness(Bytes::from(vec![0xcd; 8192]).pack())
+        .build();
+    let block = packed::Block::new_advanced_builder()
+        .transaction(target)
+        .transaction(filler)
+        .build();
+    let block_range = block.data().as_slice().as_ptr_range();
+    let borrowed = block.transaction(0).unwrap();
+    let expected_bytes = borrowed.data().as_slice().to_vec();
+    let expected_hash = borrowed.hash();
+    let expected_witness_hash = borrowed.witness_hash();
+    assert!(block_range.contains(&borrowed.data().as_slice().as_ptr()));
+
+    let compact = borrowed.try_into_compact().unwrap();
+    drop(block);
+
+    assert!(!block_range.contains(&compact.data().as_slice().as_ptr()));
+    assert_eq!(compact.data().as_slice(), expected_bytes.as_slice());
+    assert_eq!(compact.hash(), expected_hash);
+    assert_eq!(compact.witness_hash(), expected_witness_hash);
+    assert_eq!(compact.data().calc_tx_hash(), expected_hash);
+    assert_eq!(compact.data().calc_witness_hash(), expected_witness_hash);
+    // Data, hash, and witness_hash sit contiguously in one shared buffer.
+    let data_addr = compact.data().as_slice().as_ptr() as usize;
+    let hash_addr = data_addr + expected_bytes.len();
+    assert_eq!(compact.hash_ref().as_slice().as_ptr() as usize, hash_addr);
+    assert_eq!(
+        compact.witness_hash().as_slice().as_ptr() as usize,
+        hash_addr + expected_hash.as_slice().len()
+    );
+}
+
+#[test]
+fn uncle_block_view_try_into_compact_detaches_from_block_backing() {
+    let uncle = packed::Block::new_advanced_builder()
+        .number(42u64)
+        .epoch(EpochNumberWithFraction::new(1, 2, 1000))
+        .build()
+        .as_uncle();
+    let filler = TransactionBuilder::default()
+        .witness(Bytes::from(vec![0xef; 8192]).pack())
+        .build();
+    let block = packed::Block::new_advanced_builder()
+        .uncle(uncle)
+        .transaction(filler)
+        .build();
+    let block_range = block.data().as_slice().as_ptr_range();
+    let borrowed = block.uncles().get(0).unwrap();
+    let expected_bytes = borrowed.data().as_slice().to_vec();
+    let expected_hash = borrowed.hash();
+    assert!(block_range.contains(&borrowed.data().as_slice().as_ptr()));
+
+    let compact = borrowed.try_into_compact().unwrap();
+    drop(block);
+
+    assert!(!block_range.contains(&compact.data().as_slice().as_ptr()));
+    assert_eq!(compact.data().as_slice(), expected_bytes.as_slice());
+    assert_eq!(compact.hash(), expected_hash);
+    assert_eq!(compact.data().calc_header_hash(), expected_hash);
+    let data_addr = compact.data().as_slice().as_ptr() as usize;
+    assert_eq!(
+        compact.hash().as_slice().as_ptr() as usize,
+        data_addr + expected_bytes.len()
+    );
+}

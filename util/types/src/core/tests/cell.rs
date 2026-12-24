@@ -775,3 +775,137 @@ fn resolve_block_cached_dep_group_reuses_parsed_members_and_invalidates_on_membe
         OutPointError::Dead(member_a),
     );
 }
+
+#[test]
+fn resolve_block_two_tier_dep_cache_preserves_2048_members_and_enforces_limit() {
+    use std::cell::Cell;
+
+    struct CountingParent<'a> {
+        db: &'a CellMemoryDb,
+        lookups: Cell<usize>,
+    }
+    impl CellProvider for CountingParent<'_> {
+        fn cell(&self, o: &OutPoint, eager_load: bool) -> CellStatus {
+            self.lookups.set(self.lookups.get() + 1);
+            self.db.cell(o, eager_load)
+        }
+    }
+
+    let run_shared_group = |member_count: usize| -> Result<usize, ckb_error::Error> {
+        let mut db = CellMemoryDb::default();
+        let mut builder = packed::OutPointVec::new_builder();
+        for idx in 0..member_count as u32 {
+            let member = OutPoint::new(h256!("0x91").into(), idx);
+            db.cells.insert(
+                member.clone(),
+                Some(generate_dummy_cell_meta_with_info(member, Bytes::new())),
+            );
+            builder = builder.push(OutPoint::new(h256!("0x91").into(), idx));
+        }
+        let group = OutPoint::new(h256!("0x92").into(), 0);
+        db.cells.insert(
+            group.clone(),
+            Some(generate_dummy_cell_meta_with_info(
+                group.clone(),
+                builder.build().as_bytes(),
+            )),
+        );
+        let dep = CellDep::new_builder()
+            .out_point(group)
+            .dep_type(DepType::DepGroup)
+            .build();
+        let mut txs = Vec::with_capacity(8);
+        for i in 0..8u32 {
+            let input = OutPoint::new(h256!("0x93").into(), i);
+            db.cells.insert(
+                input.clone(),
+                Some(generate_dummy_cell_meta_with_info(
+                    input.clone(),
+                    Bytes::new(),
+                )),
+            );
+            txs.push(
+                TransactionBuilder::default()
+                    .input(CellInput::new(input, 0))
+                    .cell_dep(dep.clone())
+                    .build(),
+            );
+        }
+        let block = generate_block(txs);
+        let parent = CountingParent {
+            db: &db,
+            lookups: Cell::new(0),
+        };
+        let resolved =
+            resolve_block_transactions(&block, &parent, &BlockHeadersChecker::default())?;
+        assert_eq!(resolved.len(), 8);
+        for rtx in &resolved {
+            assert_eq!(rtx.resolved_cell_deps.len(), member_count);
+        }
+        Ok(parent.lookups.get())
+    };
+
+    // 2047 members + 1 group = 2048 (fits within limit; both group and members stay cached):
+    // 8 unique inputs + 1 group + 2047 members = 2056 lookups.
+    assert_eq!(run_shared_group(2047).unwrap(), 2056);
+
+    // 2048 members + 1 group = 2049 > 2048: two-tier eviction drops only `groups`
+    // while retaining all 2048 hot members in `cells`:
+    // 8 unique inputs + 8 group reloads + 2048 members = 2064 lookups (vs 16,400 cliff).
+    assert_eq!(run_shared_group(2048).unwrap(), 2064);
+
+    // 2049 members exceeds MAX_DEP_EXPANSION_LIMIT and must still be rejected.
+    assert_error_eq!(
+        run_shared_group(2049).unwrap_err(),
+        OutPointError::OverMaxDepExpansionLimit,
+    );
+
+    // Multi-group shared members + high-cardinality churn clears `cells` cleanly once
+    // distinct member cells exceed MAX_DEP_EXPANSION_LIMIT.
+    let mut db = CellMemoryDb::default();
+    let mut all_members = Vec::with_capacity(2200);
+    for idx in 0..2200u32 {
+        let m = OutPoint::new(h256!("0x94").into(), idx);
+        db.cells.insert(
+            m.clone(),
+            Some(generate_dummy_cell_meta_with_info(m.clone(), Bytes::new())),
+        );
+        all_members.push(m);
+    }
+    let make_group = |db: &mut CellMemoryDb, hash_byte: u8, slice: &[OutPoint]| {
+        let mut b = packed::OutPointVec::new_builder();
+        for op in slice {
+            b = b.push(op.clone());
+        }
+        let op = OutPoint::new(Byte32::new([hash_byte; 32]), 0);
+        db.cells.insert(
+            op.clone(),
+            Some(generate_dummy_cell_meta_with_info(
+                op.clone(),
+                b.build().as_bytes(),
+            )),
+        );
+        CellDep::new_builder()
+            .out_point(op)
+            .dep_type(DepType::DepGroup)
+            .build()
+    };
+    let g1 = make_group(&mut db, 0xa1, &all_members[0..1500]);
+    let g2 = make_group(&mut db, 0xa2, &all_members[1000..2200]); // 500 shared + 700 new -> 2200 > 2048
+    let tx_a = TransactionBuilder::default().cell_dep(g1.clone()).build();
+    let tx_b = TransactionBuilder::default().cell_dep(g2).build();
+    let tx_c = TransactionBuilder::default().cell_dep(g1).build();
+    let block = generate_block(vec![tx_a, tx_b, tx_c]);
+    let parent = CountingParent {
+        db: &db,
+        lookups: Cell::new(0),
+    };
+    let resolved =
+        resolve_block_transactions(&block, &parent, &BlockHeadersChecker::default()).unwrap();
+    assert_eq!(resolved[0].resolved_cell_deps.len(), 1500);
+    assert_eq!(resolved[1].resolved_cell_deps.len(), 1200);
+    assert_eq!(resolved[2].resolved_cell_deps.len(), 1500);
+    // tx_a loads g1 + 1500 = 1501; tx_b hits 500 shared + loads g2 + 700 = 701 -> cells=2200 > 2048 -> full reset;
+    // tx_c reloads g1 + 1500 = 1501 -> total = 3703.
+    assert_eq!(parent.lookups.get(), 3703);
+}
