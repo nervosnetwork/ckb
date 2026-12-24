@@ -556,3 +556,37 @@ fn test_sync_relay_collaboration2() {
         )
     }
 }
+
+#[test]
+fn filter_progress_tracks_commits_on_the_snapshot_chain() {
+    let (shared, chain) = build_chain(1);
+    let active = shared.active_chain();
+    assert_eq!(active.get_latest_built_filter_block_number(), 0);
+
+    crate::tests::util::generate_blocks(shared.shared(), chain.chain_controller(), 2);
+    let latest = shared.active_chain();
+    let insert_filter = |hash: &Byte32, parent: &Byte32| {
+        let tx = shared.store().begin_transaction();
+        tx.insert_block_filter(hash, &packed::Bytes::default(), parent)
+            .unwrap();
+        tx.commit().unwrap();
+        shared.store().get_block_filter_hash(hash).unwrap()
+    };
+    let genesis_filter = insert_filter(&active.get_block_hash(0).unwrap(), &Byte32::zero());
+    let first_filter = insert_filter(&active.tip_hash(), &genesis_filter);
+
+    // The filter commits did not publish a new chain snapshot.
+    assert!(active.get_block_filter(&active.tip_hash()).is_some());
+    assert_eq!(active.get_latest_built_filter_block_number(), 1);
+    assert_eq!(latest.get_latest_built_filter_block_number(), 1);
+
+    // Simulate a filter commit on a competing child of block 1.
+    let fork_hash = Byte32::from([42; 32]);
+    insert_filter(&fork_hash, &first_filter);
+    assert_eq!(latest.get_latest_built_filter_block_number(), 1);
+
+    // A newer filter outside the pinned chain must not invalidate known progress.
+    insert_filter(&latest.tip_hash(), &first_filter);
+    assert_eq!(active.get_latest_built_filter_block_number(), 1);
+    assert_eq!(latest.get_latest_built_filter_block_number(), 2);
+}
