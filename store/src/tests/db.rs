@@ -839,7 +839,7 @@ fn attach_and_detach_block_cell_respect_transactions_iter_len_when_cached_hashes
     let full_block = BlockBuilder::default()
         .number(2)
         .epoch(EpochNumberWithFraction::new(0, 2, 10))
-        .transactions(vec![cellbase.clone(), spend0.clone(), spend1.clone()])
+        .transactions(vec![cellbase, spend0.clone(), spend1.clone()])
         .build();
     let spend0_out = packed::OutPoint::new(spend0.hash(), 0);
     let spend1_out = packed::OutPoint::new(spend1.hash(), 0);
