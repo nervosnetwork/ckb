@@ -109,7 +109,7 @@ fn test_if_is_malformed_tx() {
         let error_kind = ErrorKind::Script;
         let error = error_kind.because(OtherError::new(ARGV_TOO_LONG_TEXT.to_string()));
         let reject = Reject::Verification(error);
-        assert!(!reject.is_malformed_tx());
+        assert!(reject.is_malformed_tx());
     }
 
     for error_kind in &[
