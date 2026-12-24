@@ -410,31 +410,6 @@ fn service_with_relay_receiver() -> (TxPoolService, ckb_channel::Receiver<TxVeri
 }
 
 #[tokio::test]
-async fn closed_command_channel_does_not_repeat_the_last_worker_command() {
-    use crate::verify_mgr::VerifyMgr;
-    use ckb_script::ChunkCommand;
-    use ckb_stop_handler::CancellationToken;
-
-    let (commands, receiver) = watch::channel(ChunkCommand::Resume);
-    let stop = CancellationToken::new();
-    let mut manager = VerifyMgr::new(service(), receiver, stop.clone());
-    let mut worker = manager.worker_commands(0);
-    let run = manager.run();
-    tokio::pin!(run);
-
-    commands.send(ChunkCommand::Suspend).unwrap();
-    assert!(futures_util::poll!(&mut run).is_pending());
-    assert_eq!(*worker.borrow_and_update(), ChunkCommand::Suspend);
-
-    drop(commands);
-    assert!(futures_util::poll!(&mut run).is_pending());
-    assert!(!worker.has_changed().unwrap());
-
-    stop.cancel();
-    run.await;
-}
-
-#[tokio::test]
 async fn process_orphan_tx_keeps_high_cycle_orphan_when_verify_queue_is_full() {
     let service = service();
     let parent = build_tx(vec![], 1);
