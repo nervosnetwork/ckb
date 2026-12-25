@@ -1,6 +1,7 @@
 mod chunk;
 mod entry;
 mod estimate;
+mod eviction;
 mod links;
 mod orphan;
 mod pending;
