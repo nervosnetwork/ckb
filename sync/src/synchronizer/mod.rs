@@ -661,6 +661,8 @@ impl Synchronizer {
         }
 
         let tip = self.better_tip_header();
+        let missing_tip = tip.number() > 0
+            && !active_chain.contains_block_status(&tip.hash(), BlockStatus::BLOCK_STORED);
 
         for peer in peers {
             // Only sync with 1 peer if we're in IBD
@@ -675,14 +677,23 @@ impl Synchronizer {
             {
                 break;
             }
-            {
-                if let Some(mut peer_state) = self.peers().state.get_mut(&peer) {
-                    peer_state.start_sync(HeadersSyncController::from_header(&tip));
+            let mut locator_start = tip.number_and_hash();
+            if let Some(mut peer_state) = self.peers().state.get_mut(&peer) {
+                peer_state.start_sync(HeadersSyncController::from_header(&tip));
+                // Let a peer whose recorded chain is behind announce the missing
+                // tip itself, even if its chain now ends at exactly that tip.
+                if missing_tip
+                    && peer_state
+                        .best_known_header
+                        .as_ref()
+                        .is_none_or(|known| tip.is_better_than(known.total_difficulty()))
+                {
+                    locator_start = (tip.number() - 1, tip.parent_hash()).into();
                 }
             }
 
             debug!("Start sync peer={}", peer);
-            active_chain.send_getheaders_to_peer(nc, peer, tip.number_and_hash());
+            active_chain.send_getheaders_to_peer(nc, peer, locator_start);
         }
     }
 

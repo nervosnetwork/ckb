@@ -89,6 +89,7 @@ fn inflight_blocks_state() {
 
 #[test]
 fn inflight_blocks_timeout() {
+    let _clock_lock = crate::tests::SYNC_TEST_CLOCK.lock();
     let _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(0);
     let mut inflight_blocks = InflightBlocks::default();
@@ -141,6 +142,7 @@ fn inflight_blocks_timeout() {
 
 #[test]
 fn inflight_trace_number_state() {
+    let _clock_lock = crate::tests::SYNC_TEST_CLOCK.lock();
     let _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(0);
 
