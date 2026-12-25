@@ -145,6 +145,14 @@ pub(crate) fn build_chain_with_pool<T>(
     tip: BlockNumber,
     configure_pool: impl FnOnce(ckb_tx_pool::TxPoolServiceBuilder, &Shared) -> T,
 ) -> (ChainServiceScope, Relayer, OutPoint, T) {
+    build_chain_with_builder(tip, SharedBuilder::with_temp_db(), configure_pool)
+}
+
+pub(crate) fn build_chain_with_builder<T>(
+    tip: BlockNumber,
+    builder: SharedBuilder,
+    configure_pool: impl FnOnce(ckb_tx_pool::TxPoolServiceBuilder, &Shared) -> T,
+) -> (ChainServiceScope, Relayer, OutPoint, T) {
     let (always_success_cell, always_success_cell_data, always_success_script) =
         always_success_cell();
     let always_success_tx = TransactionBuilder::default()
@@ -174,10 +182,7 @@ pub(crate) fn build_chain_with_pool<T>(
         let consensus = ConsensusBuilder::new(genesis, epoch_ext)
             .cellbase_maturity(EpochNumberWithFraction::new(0, 0, 1))
             .build();
-        SharedBuilder::with_temp_db()
-            .consensus(consensus)
-            .build()
-            .unwrap()
+        builder.consensus(consensus).build().unwrap()
     };
 
     let pool = configure_pool(pack.take_tx_pool_builder(), &shared);
@@ -310,6 +315,7 @@ pub(crate) fn gen_block(
 pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    pub(super) relay_peers: Vec<PeerIndex>,
 }
 
 impl MockProtocolContext {
@@ -317,6 +323,7 @@ impl MockProtocolContext {
         Self {
             protocol,
             sent_messages: Default::default(),
+            relay_peers: Vec::new(),
         }
     }
 
@@ -491,7 +498,7 @@ impl CKBProtocolContext for MockProtocolContext {
         vec![]
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.relay_peers.clone()
     }
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();

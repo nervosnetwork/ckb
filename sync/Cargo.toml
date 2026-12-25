@@ -41,6 +41,7 @@ keyed_priority_queue.workspace = true
 itertools.workspace = true
 
 [dev-dependencies]
+ckb-async-runtime.workspace = true
 ckb-test-chain-utils.workspace = true
 rand.workspace = true
 ckb-dao.workspace = true
