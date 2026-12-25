@@ -855,6 +855,8 @@ impl IndexerHandle {
 }
 
 const MAX_PREFIX_SEARCH_SIZE: usize = u16::MAX as usize;
+// key bytes after the script: BlockNumber (8) + TxIndex (4) + OutputIndex or CellIndex (4) + CellType (1)
+const MAX_KEY_SUFFIX_SIZE: usize = 17;
 
 // a helper fn to build query options from search parameters, returns prefix, from_key, direction and skip offset
 fn build_query_options(
@@ -887,7 +889,7 @@ fn build_query_options(
                 (
                     [
                         prefix.clone(),
-                        vec![0xff; MAX_PREFIX_SEARCH_SIZE - args_len],
+                        vec![0xff; MAX_PREFIX_SEARCH_SIZE - args_len + MAX_KEY_SUFFIX_SIZE],
                     ]
                     .concat(),
                     Direction::Reverse,
@@ -978,7 +980,7 @@ impl TryInto<FilterOptions> for IndexerSearchKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::RocksdbStore;
+    use crate::store::{Batch, RocksdbStore};
     use ckb_indexer_sync::IndexerSync;
     use ckb_jsonrpc_types::{IndexerRange, IndexerSearchKeyFilter};
     use ckb_types::{
@@ -2142,5 +2144,181 @@ mod tests {
             .unwrap();
         let capacity: u64 = cells_capacity.unwrap().capacity.into();
         assert_eq!(200000000000, capacity);
+    }
+
+    #[test]
+    fn max_args_len_order_rpc() {
+        for args_len in [MAX_PREFIX_SEARCH_SIZE, MAX_PREFIX_SEARCH_SIZE - 1] {
+            let store = new_store("max_args_len_order_rpc");
+            let indexer =
+                Indexer::new(store.clone(), 10, 100, None, CustomFilters::new(None, None));
+            let rpc = IndexerHandle {
+                store,
+                pool: None,
+                request_limit: usize::MAX,
+                timeout_limit: Duration::from_secs(u64::MAX),
+            };
+
+            let lock_script = ScriptBuilder::default()
+                .code_hash(H256(rand::random()))
+                .hash_type(ScriptHashType::Type)
+                .args(Bytes::from(vec![0x11; args_len]))
+                .build();
+            let output = CellOutputBuilder::default()
+                .capacity(capacity_bytes!(1000))
+                .lock(lock_script.clone())
+                .build();
+
+            let cellbase0 = TransactionBuilder::default()
+                .input(CellInput::new_cellbase_input(0))
+                .witness(Script::default().into_witness())
+                .output(output.clone())
+                .output_data(Bytes::default())
+                .build();
+
+            let tx00 = TransactionBuilder::default()
+                .output(output.clone())
+                .output_data(Bytes::default())
+                .output(output)
+                .output_data(Bytes::default())
+                .build();
+
+            let block0 = BlockBuilder::default()
+                .transaction(cellbase0)
+                .transaction(tx00)
+                .header(HeaderBuilder::default().number(0).build())
+                .build();
+
+            indexer.append(&block0).unwrap();
+
+            for mode in [IndexerSearchMode::Prefix, IndexerSearchMode::Exact] {
+                let search_key = || IndexerSearchKey {
+                    script: lock_script.clone().into(),
+                    script_search_mode: Some(mode),
+                    ..Default::default()
+                };
+
+                let get_cells = |order: IndexerOrder| {
+                    rpc.get_cells(search_key(), order, 100.into(), None)
+                        .unwrap()
+                        .objects
+                        .into_iter()
+                        .map(|cell| cell.out_point)
+                        .collect::<Vec<_>>()
+                };
+                let asc = get_cells(IndexerOrder::Asc);
+                let mut desc = get_cells(IndexerOrder::Desc);
+                desc.reverse();
+                assert_eq!(3, asc.len(), "get_cells asc, args len {args_len}");
+                assert_eq!(asc, desc, "get_cells desc, args len {args_len}");
+
+                let get_transactions = |order: IndexerOrder| {
+                    rpc.get_transactions(search_key(), order, 100.into(), None)
+                        .unwrap()
+                        .objects
+                        .into_iter()
+                        .map(|tx| tx.tx_hash())
+                        .collect::<Vec<_>>()
+                };
+                let asc = get_transactions(IndexerOrder::Asc);
+                let mut desc = get_transactions(IndexerOrder::Desc);
+                desc.reverse();
+                assert_eq!(3, asc.len(), "get_transactions asc, args len {args_len}");
+                assert_eq!(asc, desc, "get_transactions desc, args len {args_len}");
+            }
+        }
+    }
+
+    #[test]
+    fn desc_from_key_len() {
+        let from_key = |args_len: usize, after_cursor: Option<JsonBytes>| {
+            let script = ScriptBuilder::default()
+                .args(Bytes::from(vec![0x11; args_len]))
+                .build();
+            let search_key = IndexerSearchKey {
+                script: script.into(),
+                ..Default::default()
+            };
+            build_query_options(
+                &search_key,
+                KeyPrefix::CellLockScript,
+                KeyPrefix::CellTypeScript,
+                IndexerOrder::Desc,
+                after_cursor,
+            )
+        };
+
+        for args_len in [0, MAX_PREFIX_SEARCH_SIZE - 1, MAX_PREFIX_SEARCH_SIZE] {
+            let (prefix, from_key, _, skip) = from_key(args_len, None).unwrap();
+            let padding = from_key.strip_prefix(prefix.as_slice()).unwrap();
+            assert_eq!(
+                MAX_PREFIX_SEARCH_SIZE - args_len + MAX_KEY_SUFFIX_SIZE,
+                padding.len()
+            );
+            assert!(padding.iter().all(|byte| *byte == 0xff));
+            assert_eq!(0, skip);
+        }
+
+        let cursor = JsonBytes::from_vec(vec![0x22; 8]);
+        let (_, from_key_with_cursor, _, skip) =
+            from_key(MAX_PREFIX_SEARCH_SIZE, Some(cursor.clone())).unwrap();
+        assert_eq!(cursor.as_bytes(), from_key_with_cursor.as_slice());
+        assert_eq!(1, skip);
+
+        assert!(from_key(MAX_PREFIX_SEARCH_SIZE + 1, None).is_err());
+    }
+
+    // the highest key a script can have: 16 0xff bytes, then the cell type
+    #[test]
+    fn max_key_suffix_order_rpc() {
+        let store = new_store("max_key_suffix_order_rpc");
+        let script = ScriptBuilder::default()
+            .code_hash(H256(rand::random()))
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::from(vec![0xff; MAX_PREFIX_SEARCH_SIZE]))
+            .build();
+        let tx_hash = H256(rand::random()).into();
+
+        let mut batch = store.batch().unwrap();
+        for key in [Key::TxLockScript, Key::TxTypeScript] {
+            batch
+                .put_kv(
+                    key(
+                        &script,
+                        u64::MAX,
+                        u32::MAX,
+                        u32::MAX,
+                        indexer::CellType::Output,
+                    ),
+                    Value::TxHash(&tx_hash),
+                )
+                .unwrap();
+        }
+        batch.commit().unwrap();
+
+        let rpc = IndexerHandle {
+            store,
+            pool: None,
+            request_limit: usize::MAX,
+            timeout_limit: Duration::from_secs(u64::MAX),
+        };
+        let count = |script_type, mode, order| {
+            let search_key = IndexerSearchKey {
+                script: script.clone().into(),
+                script_type,
+                script_search_mode: Some(mode),
+                ..Default::default()
+            };
+            rpc.get_transactions(search_key, order, 100.into(), None)
+                .unwrap()
+                .objects
+                .len()
+        };
+        for mode in [IndexerSearchMode::Prefix, IndexerSearchMode::Exact] {
+            assert_eq!(1, count(IndexerScriptType::Lock, mode, IndexerOrder::Asc));
+            assert_eq!(1, count(IndexerScriptType::Lock, mode, IndexerOrder::Desc));
+            assert_eq!(1, count(IndexerScriptType::Type, mode, IndexerOrder::Asc));
+            assert_eq!(1, count(IndexerScriptType::Type, mode, IndexerOrder::Desc));
+        }
     }
 }
