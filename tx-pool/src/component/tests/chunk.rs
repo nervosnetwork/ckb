@@ -421,7 +421,7 @@ async fn assert_manager_idle(mut run: std::pin::Pin<&mut impl Future<Output = ()
     struct WakeFlag(AtomicBool);
     impl Wake for WakeFlag {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.store(true, Ordering::Release);
         }
     }
 
@@ -431,7 +431,7 @@ async fn assert_manager_idle(mut run: std::pin::Pin<&mut impl Future<Output = ()
     assert!(run.as_mut().poll(&mut cx).is_pending());
     // Tokio defers budget-related wakes until control returns to the runtime.
     tokio::task::yield_now().await;
-    assert!(!flag.0.load(Ordering::Relaxed));
+    assert!(!flag.0.load(Ordering::Acquire));
 }
 
 #[tokio::test]
