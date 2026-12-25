@@ -1360,6 +1360,17 @@ pub struct SyncState {
 }
 
 impl SyncState {
+    #[cfg(test)]
+    pub(crate) fn getheaders_request_time(&self, key: &(PeerIndex, Byte32)) -> Option<Instant> {
+        self.pending_get_headers.read().peek(key).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_getheaders_request(&self, key: &(PeerIndex, Byte32)) {
+        let mut pending = self.pending_get_headers.write();
+        *pending.get_mut(key).expect("pending GetHeaders") -= GET_HEADERS_TIMEOUT;
+    }
+
     pub fn min_chain_work(&self) -> &U256 {
         &self.min_chain_work
     }

@@ -33,6 +33,7 @@ const DEFAULT_CHANNEL: usize = 128;
 
 #[test]
 fn basic_sync() {
+    let _clock_lock = crate::tests::SYNC_TEST_CLOCK.lock();
     let _log_guard = ckb_logger_service::init_for_test("debug").expect("init log");
     let _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(0);

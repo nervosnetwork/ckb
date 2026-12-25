@@ -42,8 +42,9 @@ use crate::{
     Status, StatusCode, SyncShared,
     synchronizer::{
         BlockFetcher, BlockProcess, GetBlocksProcess, GetHeadersProcess, HeadersProcess,
-        NOT_IBD_BLOCK_FETCH_TOKEN, SEND_GET_HEADERS_TOKEN, Synchronizer,
+        IBD_BLOCK_FETCH_TOKEN, NOT_IBD_BLOCK_FETCH_TOKEN, SEND_GET_HEADERS_TOKEN, Synchronizer,
     },
+    tests::SYNC_TEST_CLOCK,
     types::{HeadersSyncController, IBDState, PeerState},
 };
 
@@ -423,6 +424,7 @@ fn test_get_locator_response() {
 struct DummyNetworkContext {
     sent: Option<std::sync::mpsc::Sender<(PeerIndex, Bytes)>>,
     pub peers: HashMap<PeerIndex, Peer>,
+    banned: Arc<Mutex<HashSet<PeerIndex>>>,
     pub disconnected: Arc<Mutex<HashSet<PeerIndex>>>,
 }
 
@@ -608,7 +610,9 @@ impl CKBProtocolContext for DummyNetworkContext {
         unimplemented!();
     }
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {}
-    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, _reason: String) {}
+    fn ban_peer(&self, peer_index: PeerIndex, _duration: Duration, _reason: String) {
+        self.banned.lock().insert(peer_index);
+    }
     // Other methods
     fn protocol_id(&self) -> ProtocolId {
         ProtocolId::new(1)
@@ -623,6 +627,7 @@ fn mock_network_context(peer_num: usize) -> DummyNetworkContext {
     DummyNetworkContext {
         sent: None,
         peers,
+        banned: Default::default(),
         disconnected: Arc::new(Mutex::new(HashSet::default())),
     }
 }
@@ -761,6 +766,7 @@ fn test_sync_process() {
 
 #[test]
 fn test_header_sync_timeout() {
+    let _clock_lock = SYNC_TEST_CLOCK.lock();
     let _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(0);
 
@@ -814,6 +820,7 @@ fn test_header_sync_timeout() {
 
 #[test]
 fn test_chain_sync_timeout() {
+    let _clock_lock = SYNC_TEST_CLOCK.lock();
     let _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(0);
 
@@ -1017,6 +1024,7 @@ fn test_chain_sync_timeout() {
 
 #[test]
 fn test_n_sync_started() {
+    let _clock_lock = SYNC_TEST_CLOCK.lock();
     let _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(0);
 
@@ -1392,11 +1400,239 @@ fn late_backup_promotes_received_orphan_without_requesting_it_again() {
     );
 }
 
+#[test]
+fn late_backup_keeps_stored_tip_in_locator() {
+    let mut test = LateBackup::new(3, 0, BackupChain::MatchingTip);
+    test.recover(1..=3);
+    assert!(
+        test.store
+            .get_block_status(&test.hash(3))
+            .contains(BlockStatus::BLOCK_STORED)
+    );
+    test.follower.shared.state().disconnected(test.peer);
+    let fresh = 2.into();
+    test.follower.on_connected(test.nc.as_ref(), fresh);
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    test.exchange(&test.backup, fresh, 3, 3);
+}
+
+#[test]
+fn late_backup_selects_locator_per_peer_after_cooldown() {
+    let mut test = LateBackup::new(3, 0, BackupChain::MatchingTip);
+    test.follower.on_connected(test.nc.as_ref(), 2.into());
+    // Put the unknown peer first in this pass so a leaked locator is observable.
+    let peers = test.follower.peers();
+    let mut order = peers
+        .state
+        .iter()
+        .map(|entry| *entry.key())
+        .collect::<Vec<_>>();
+    let caught_up = order.pop().unwrap();
+    let unknown = order.pop().unwrap();
+    let state = test.follower.shared.state();
+    let tip = state.shared_best_header();
+    peers.may_set_best_known_header(caught_up, tip.as_header_index());
+    let clock = ckb_systemtime::faketime();
+    let now = unix_time_as_millis();
+    clock.set_faketime(now);
+    state.tip_synced(&mut peers.state.get_mut(&caught_up).unwrap());
+    clock.set_faketime(now + TIP_SYNCED_MS + 1);
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    let mut expected = HashMap::from([(unknown, test.hash(2)), (caught_up, test.hash(3))]);
+    for _ in 0..2 {
+        let (peer, packed::SyncMessageUnion::GetHeaders(request)) = test.receive() else {
+            panic!("expected GetHeaders")
+        };
+        assert_eq!(
+            request.block_locator_hashes().get(0).unwrap(),
+            expected.remove(&peer).unwrap()
+        );
+    }
+}
+
+#[test]
+fn late_backup_clears_outbound_eviction_deadline() {
+    let mut test = LateBackup::new(3, 0, BackupChain::MatchingTip);
+    let peer = test.peer;
+    let peers = test.follower.peers();
+    {
+        let mut state = peers.state.get_mut(&peer).unwrap();
+        state.peer_flags.is_outbound = true;
+        assert!(!state.peer_flags.is_protect && !state.peer_flags.is_whitelist);
+    }
+    test.follower.eviction(&test.nc);
+    let armed = peers.state.get(&peer).unwrap().chain_sync.clone();
+    assert!(armed.timeout > 0 && armed.work_header.is_some());
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    test.exchange(&test.backup, peer, 2, 3);
+    test.follower.eviction(&test.nc);
+    let cleared = test
+        .follower
+        .peers()
+        .state
+        .get(&peer)
+        .unwrap()
+        .chain_sync
+        .clone();
+    assert_eq!(cleared.timeout, 0);
+    assert!(cleared.work_header.is_none() && cleared.total_difficulty.is_none());
+    assert!(!cleared.sent_getheaders);
+    let clock = ckb_systemtime::faketime();
+    clock.set_faketime(armed.timeout + 1);
+    test.follower.eviction(&test.nc);
+    clock.set_faketime(armed.timeout + EVICTION_HEADERS_RESPONSE_TIME + 2);
+    test.follower.eviction(&test.nc);
+    assert!(test.context.disconnected.lock().is_empty());
+    assert!(test.requests.try_recv().is_err());
+}
+
+#[test]
+fn late_backup_rate_limits_the_parent_locator() {
+    let mut test = LateBackup::new(3, 0, BackupChain::Lagging);
+    let peer = test.peer;
+    let key = (peer, test.hash(2));
+    let clock = ckb_systemtime::faketime();
+    let now = unix_time_as_millis();
+    clock.set_faketime(now);
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    test.exchange(&test.backup, peer, 2, 2);
+    let first = test
+        .follower
+        .shared
+        .state()
+        .getheaders_request_time(&key)
+        .unwrap();
+    // Make the peer eligible again without advancing the monotonic request clock.
+    clock.set_faketime(now + TIP_SYNCED_MS + 1);
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    assert!(
+        test.follower
+            .peers()
+            .state
+            .get(&peer)
+            .unwrap()
+            .sync_started()
+    );
+    let state = test.follower.shared.state();
+    assert_eq!(state.getheaders_request_time(&key), Some(first));
+    let tip = state.shared_best_header().hash();
+    assert!(state.getheaders_request_time(&(peer, tip)).is_none());
+    assert!(test.requests.try_recv().is_err());
+}
+
+#[test]
+fn late_backup_one_block_behind_retries_after_both_cooldowns() {
+    let mut test = LateBackup::new(3, 0, BackupChain::Lagging);
+    let peer = test.peer;
+    let clock = ckb_systemtime::faketime();
+    let now = unix_time_as_millis();
+    clock.set_faketime(now);
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    test.exchange(&test.backup, peer, 2, 2);
+    assert!(test.follower.peers().get_best_known_header(peer).is_none());
+    test.notify(NOT_IBD_BLOCK_FETCH_TOKEN);
+    assert_eq!(
+        test.follower
+            .shared
+            .state()
+            .read_inflight_blocks()
+            .total_inflight_count(),
+        0
+    );
+    assert!(test.context.disconnected.lock().is_empty());
+    assert!(test.context.banned.lock().is_empty());
+
+    insert_block(
+        test.backup_service.chain_controller(),
+        &test.backup_store,
+        3,
+        3,
+    );
+    // Instant and the wall clock used by TipSynced advance independently.
+    test.follower
+        .shared
+        .state()
+        .expire_getheaders_request(&(peer, test.hash(2)));
+    clock.set_faketime(now + TIP_SYNCED_MS);
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    assert!(
+        !test
+            .follower
+            .peers()
+            .state
+            .get(&peer)
+            .unwrap()
+            .sync_started()
+    );
+    assert!(test.requests.try_recv().is_err());
+    clock.set_faketime(now + TIP_SYNCED_MS + 1);
+    test.recover(1..=3);
+}
+
+#[test]
+fn late_backup_ibd_only_admits_protected_outbound() {
+    let mut test = LateBackup::new(3, 0, BackupChain::Ibd);
+    assert!(test.store.is_initial_block_download());
+    let inbound = test.peer;
+    // Give the inbound peer a usable tip so only IBD admission prevents fetching.
+    let tip = test.follower.shared.state().shared_best_header();
+    let peers = test.follower.peers();
+    peers.may_set_best_known_header(inbound, tip.as_header_index());
+    assert_eq!(
+        peers.get_best_known_header(inbound).unwrap().hash(),
+        test.hash(3)
+    );
+    test.notify(SEND_GET_HEADERS_TOKEN);
+    test.notify(IBD_BLOCK_FETCH_TOKEN);
+    assert_eq!(
+        test.follower
+            .shared
+            .state()
+            .read_inflight_blocks()
+            .peer_inflight_count(inbound),
+        0
+    );
+    assert!(
+        !test
+            .follower
+            .peers()
+            .state
+            .get(&inbound)
+            .unwrap()
+            .started_or_tip_synced()
+    );
+    assert!(test.requests.try_recv().is_err());
+    test.peer = 2.into();
+    test.follower.on_connected(test.nc.as_ref(), test.peer);
+    assert!(
+        test.follower
+            .peers()
+            .get_flag(test.peer)
+            .unwrap()
+            .is_protect
+    );
+    test.recover(1..=3);
+    assert!(
+        !test
+            .follower
+            .peers()
+            .state
+            .get(&inbound)
+            .unwrap()
+            .started_or_tip_synced()
+    );
+    assert!(test.requests.try_recv().is_err());
+}
+
 enum BackupChain {
+    Ibd,
+    Lagging,
     MatchingTip,
     SiblingTip,
     OrphanTip,
 }
+
+const TIP_SYNCED_MS: u64 = 28_000;
 
 struct LateBackup {
     follower: Synchronizer,
@@ -1407,19 +1643,34 @@ struct LateBackup {
     nc: Arc<dyn CKBProtocolContext + Sync>,
     requests: std::sync::mpsc::Receiver<(PeerIndex, Bytes)>,
     _follower_service: ChainServiceScope,
-    _backup_service: ChainServiceScope,
+    backup_service: ChainServiceScope,
+    context: Arc<DummyNetworkContext>,
+    _clock_lock: ckb_util::MutexGuard<'static, ()>,
 }
 
 impl LateBackup {
     fn new(tip: u64, stored: u64, scenario: BackupChain) -> Self {
+        let clock_lock = SYNC_TEST_CLOCK.lock();
+        let age = if matches!(scenario, BackupChain::Ibd) {
+            MAX_TIP_AGE * 2
+        } else {
+            1_000
+        };
         let genesis = Consensus::default()
             .genesis_block()
             .as_advanced_builder()
-            .timestamp(unix_time_as_millis().saturating_sub(1_000))
+            .timestamp(unix_time_as_millis().saturating_sub(age))
             .build();
         let consensus = ConsensusBuilder::default().genesis_block(genesis).build();
         let (primary_service, primary_store, primary) = start_chain(Some(consensus.clone()));
         let (backup_service, backup_store, backup) = start_chain(Some(consensus.clone()));
+        if matches!(scenario, BackupChain::Ibd) {
+            // Finish IBD on the serving nodes only, before the follower starts.
+            let clock = ckb_systemtime::faketime();
+            clock.set_faketime(consensus.genesis_block().timestamp());
+            assert!(!primary_store.is_initial_block_download());
+            assert!(!backup_store.is_initial_block_download());
+        }
         let (follower_service, store, follower) = start_chain(Some(consensus));
         for height in 1..=tip {
             insert_block(
@@ -1433,6 +1684,9 @@ impl LateBackup {
             } else {
                 height.into()
             };
+            if height == tip && matches!(scenario, BackupChain::Lagging) {
+                continue;
+            }
             insert_block(
                 backup_service.chain_controller(),
                 &backup_store,
@@ -1450,7 +1704,7 @@ impl LateBackup {
         }
         assert_eq!(
             primary_store.snapshot().tip_hash() == backup_store.snapshot().tip_hash(),
-            !matches!(scenario, BackupChain::SiblingTip)
+            !matches!(scenario, BackupChain::SiblingTip | BackupChain::Lagging)
         );
 
         let (sender, requests) = std::sync::mpsc::channel();
@@ -1458,16 +1712,19 @@ impl LateBackup {
         context.sent = Some(sender);
         let [a, b] = [0, 1].map(PeerIndex::from);
         context.peers.get_mut(&b).unwrap().session_type = SessionType::Inbound;
+        let context = Arc::new(context);
         let mut test = Self {
             follower,
             store,
             backup,
             backup_store,
             peer: b,
-            nc: Arc::new(context),
+            nc: Arc::clone(&context) as Arc<dyn CKBProtocolContext + Sync>,
+            context,
+            _clock_lock: clock_lock,
             requests,
             _follower_service: follower_service,
-            _backup_service: backup_service,
+            backup_service,
         };
         test.follower.on_connected(test.nc.as_ref(), a);
         test.notify(SEND_GET_HEADERS_TOKEN);
@@ -1552,7 +1809,11 @@ impl LateBackup {
     }
 
     fn request_blocks(&mut self, peer: PeerIndex) -> Vec<Byte32> {
-        self.notify(NOT_IBD_BLOCK_FETCH_TOKEN);
+        self.notify(if self.store.is_initial_block_download() {
+            IBD_BLOCK_FETCH_TOKEN
+        } else {
+            NOT_IBD_BLOCK_FETCH_TOKEN
+        });
         let (destination, packed::SyncMessageUnion::GetBlocks(request)) = self.receive() else {
             panic!("expected GetBlocks")
         };

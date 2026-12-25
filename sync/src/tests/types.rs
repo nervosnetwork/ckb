@@ -270,6 +270,7 @@ fn test_get_ancestor_use_skip_list() {
 
 #[test]
 fn ttl_filter() {
+    let _clock_lock = crate::tests::SYNC_TEST_CLOCK.lock();
     let mut filter = TtlFilter::default();
     let mut _faketime_guard = ckb_systemtime::faketime();
     _faketime_guard.set_faketime(0);

@@ -21,6 +21,10 @@ mod synchronizer;
 mod types;
 pub(crate) mod util;
 
+// ckb_systemtime's fake clock is process-wide when tests share a libtest binary.
+// Serialize clock writers and late-backup tests that depend on a recent genesis.
+static SYNC_TEST_CLOCK: ckb_util::Mutex<()> = ckb_util::Mutex::new(());
+
 const DEFAULT_CHANNEL: usize = 128;
 
 enum Msg {

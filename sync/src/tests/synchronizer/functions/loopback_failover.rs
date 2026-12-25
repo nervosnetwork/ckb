@@ -121,6 +121,7 @@ impl Drop for Endpoint {
 
 #[test]
 fn late_backup_receives_getblocks_over_loopback() {
+    let _clock_lock = crate::tests::SYNC_TEST_CLOCK.lock();
     let genesis = Consensus::default()
         .genesis_block()
         .as_advanced_builder()
