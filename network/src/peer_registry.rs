@@ -8,10 +8,8 @@ use crate::{
     extract_peer_id,
 };
 use ckb_logger::debug;
-use ckb_systemtime::Instant;
 use p2p::{SessionId, multiaddr::Multiaddr, service::SessionType as RawSessionType};
 use rand::seq::SliceRandom;
-use rand::thread_rng;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const EVICTION_PROTECT_PEERS: usize = 8;
@@ -33,6 +31,61 @@ pub struct PeerRegistry {
     whitelist_peers: HashSet<PeerId>,
     feeler_peers: HashMap<PeerId, Flags>,
     disable_block_relay_only_connection: bool,
+}
+
+#[cfg(all(test, feature = "simulation", not(target_family = "wasm")))]
+mod simulation_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_eviction_is_independent_of_hash_map_order() {
+        const CHILD: &str = "CKB_DST_EVICTION_CHILD";
+        let run = || {
+            crate::with_simulation_seed(7, || {
+                let mut registry = PeerRegistry::new(64, 8, false, vec![], false);
+                let time = crate::monotonic_now();
+                for id in 0..36 {
+                    let group = if id % 2 == 0 { 11 } else { 22 };
+                    let addr = format!("/ip4/{group}.1.0.{}/tcp/8114", id + 1)
+                        .parse()
+                        .unwrap();
+                    let mut peer = Peer::new(id.into(), SessionType::Inbound, addr, false);
+                    peer.connected_time = time;
+                    registry.peers.insert(id.into(), peer);
+                }
+                registry.try_evict_inbound_peer(&PeerStore::default())
+            })
+        };
+        let expected = run().expect("an inbound peer can be evicted");
+        if std::env::var_os(CHILD).is_some() {
+            eprintln!("EVICTED={expected:?}");
+            return;
+        }
+        for _ in 0..20 {
+            assert_eq!(run(), Some(expected), "same seed must select the same peer");
+        }
+        for _ in 0..3 {
+            let output = crate::simulation_test_process::run_trace_child(
+                "peer_registry::simulation_tests::seeded_eviction_is_independent_of_hash_map_order",
+                CHILD,
+                "1",
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .any(|line| line == format!("EVICTED={expected:?}")),
+                "different eviction in child process: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 }
 
 /// Global network connection status
@@ -146,6 +199,9 @@ impl PeerRegistry {
                 .filter(|peer| peer.is_inbound() && !peer.is_whitelist)
                 .collect::<Vec<_>>()
         };
+        if crate::seeded_network_rng_active() {
+            candidate_peers.sort_by_key(|peer| peer.session_id);
+        }
         // Protect peers based on characteristics that an attacker hard to simulate or manipulate
         // Protect peers which has the lowest ping
         sort_then_drop(
@@ -169,7 +225,7 @@ impl PeerRegistry {
             &mut candidate_peers,
             EVICTION_PROTECT_PEERS,
             |peer1, peer2| {
-                let now = Instant::now();
+                let now = crate::monotonic_now();
                 let peer1_last_message = peer1
                     .last_ping_protocol_message_received_at
                     .map(|t| now.saturating_duration_since(t).as_secs())
@@ -188,23 +244,25 @@ impl PeerRegistry {
         });
 
         // Group peers by network group
-        let evict_group = candidate_peers
-            .into_iter()
-            .fold(
-                HashMap::new(),
-                |mut groups: HashMap<Group, Vec<&Peer>>, peer| {
-                    groups.entry(peer.network_group()).or_default().push(peer);
-                    groups
-                },
-            )
-            .values()
-            .max_by_key(|group| group.len())
-            .cloned()
-            .unwrap_or_default();
+        let groups = candidate_peers.into_iter().fold(
+            HashMap::new(),
+            |mut groups: HashMap<Group, Vec<&Peer>>, peer| {
+                groups.entry(peer.network_group()).or_default().push(peer);
+                groups
+            },
+        );
+        let evict_group = if crate::seeded_network_rng_active() {
+            groups
+                .values()
+                .max_by_key(|group| (group.len(), group.iter().map(|peer| peer.session_id).min()))
+        } else {
+            groups.values().max_by_key(|group| group.len())
+        }
+        .cloned()
+        .unwrap_or_default();
 
         // randomly evict a peer
-        let mut rng = thread_rng();
-        evict_group.choose(&mut rng).map(|peer| {
+        crate::with_network_rng(|rng| evict_group.choose(rng)).map(|peer| {
             debug!("Disconnect inbound peer {:?}", peer.connected_addr);
             peer.session_id
         })

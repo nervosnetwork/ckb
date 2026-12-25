@@ -77,6 +77,8 @@ pub struct NetworkState {
     /// Node listened addresses
     pub(crate) listened_addrs: RwLock<Vec<Multiaddr>>,
     dialing_addrs: RwLock<HashMap<PeerId, Instant>>,
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    simulation_dialer: RwLock<Option<Arc<SimulationDialer>>>,
     /// Node public addresses by config
     public_addrs: RwLock<HashSet<Multiaddr>>,
     observed_addrs: RwLock<HashMap<PeerIndex, Multiaddr>>,
@@ -90,6 +92,9 @@ pub struct NetworkState {
     pub(crate) protocols: RwLock<Vec<(ProtocolId, String, Vec<String>)>>,
     pub(crate) required_flags: Flags,
 }
+
+#[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+type SimulationDialer = dyn Fn(Multiaddr, TargetProtocol) -> Result<(), String> + Send + Sync;
 
 impl NetworkState {
     /// Init from config
@@ -146,6 +151,8 @@ impl NetworkState {
             bootnodes,
             peer_registry: RwLock::new(peer_registry),
             dialing_addrs: RwLock::new(HashMap::default()),
+            #[cfg(feature = "simulation")]
+            simulation_dialer: RwLock::new(None),
             public_addrs: RwLock::new(public_addrs),
             listened_addrs: RwLock::new(Vec::new()),
             observed_addrs: RwLock::new(HashMap::default()),
@@ -338,15 +345,27 @@ impl NetworkState {
     }
 
     pub(crate) fn public_addrs(&self, count: usize) -> Vec<Multiaddr> {
-        let public_addrs = self.public_addrs.read();
-        if public_addrs.len() <= count {
-            return public_addrs.iter().cloned().collect();
-        } else {
-            public_addrs
-                .iter()
-                .cloned()
-                .choose_multiple(&mut rand::thread_rng(), count)
+        Self::sample_addrs(self.public_addrs.read().iter().cloned(), count)
+    }
+
+    fn sample_addrs(
+        addrs: impl ExactSizeIterator<Item = Multiaddr>,
+        count: usize,
+    ) -> Vec<Multiaddr> {
+        // Only seeded replay needs a stable order before sampling a hash set.
+        #[cfg(feature = "simulation")]
+        if crate::seeded_network_rng_active() {
+            let mut ordered: Vec<_> = addrs.collect();
+            ordered.sort_by_key(ToString::to_string);
+            if ordered.len() <= count {
+                return ordered;
+            }
+            return crate::with_network_rng(|rng| ordered.into_iter().choose_multiple(rng, count));
         }
+        if addrs.len() <= count {
+            return addrs.collect();
+        }
+        addrs.choose_multiple(&mut rand::thread_rng(), count)
     }
 
     /// After onion service created,
@@ -422,7 +441,7 @@ impl NetworkState {
                 "Do not send repeated dial commands to network service: {:?}, {}",
                 peer_id, addr
             );
-            if Instant::now().saturating_duration_since(*dial_started) > DIAL_HANG_TIMEOUT {
+            if crate::monotonic_now().saturating_duration_since(*dial_started) > DIAL_HANG_TIMEOUT {
                 #[cfg(feature = "with_sentry")]
                 with_scope(
                     |scope| scope.set_fingerprint(Some(&["ckb-network", "dialing-timeout"])),
@@ -462,6 +481,21 @@ impl NetworkState {
         }
     }
 
+    /// Route outgoing dial requests through a simulation transport.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn set_simulation_dialer(
+        &self,
+        dialer: impl Fn(Multiaddr, TargetProtocol) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        *self.simulation_dialer.write() = Some(Arc::new(dialer));
+    }
+
+    /// Clear pending dial and feeler state after a simulated connection failure.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn simulation_dial_failed(&self, addr: &Multiaddr) {
+        self.dial_failed(addr);
+    }
+
     /// Dial
     /// return value indicates the dialing is actually sent or denied.
     fn dial_inner(
@@ -475,10 +509,25 @@ impl NetworkState {
         }
 
         debug!("Dialing {addr}");
+        #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+        let simulation_dialer = self.simulation_dialer.read().clone();
+        #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+        if let Some(dialer) = simulation_dialer {
+            // Register before invoking the hook: it may report failure immediately.
+            self.dialing_addrs.write().insert(
+                extract_peer_id(&addr).expect("verified addr"),
+                crate::monotonic_now(),
+            );
+            if let Err(err) = dialer(addr.clone(), target) {
+                self.dial_failed(&addr);
+                return Err(Error::Dial(err));
+            }
+            return Ok(());
+        }
         p2p_control.dial(addr.clone(), target)?;
         self.dialing_addrs.write().insert(
             extract_peer_id(&addr).expect("verified addr"),
-            Instant::now(),
+            crate::monotonic_now(),
         );
         Ok(())
     }
@@ -523,13 +572,7 @@ impl NetworkState {
             .values()
             .cloned()
             .collect::<HashSet<_>>();
-        if observed_addrs.len() <= count {
-            return observed_addrs.into_iter().collect();
-        } else {
-            observed_addrs
-                .into_iter()
-                .choose_multiple(&mut rand::thread_rng(), count)
-        }
+        Self::sample_addrs(observed_addrs.into_iter(), count)
     }
 
     /// Network message processing controller, default is true, if false, discard any received messages
@@ -834,6 +877,60 @@ pub struct NetworkService {
 }
 
 impl NetworkService {
+    /// Start the protocol service on the current simulated runtime.
+    ///
+    /// The caller supplies established streams through `raw_session`. The normal
+    /// listener and initial dial are not started here; network background
+    /// services run on the current runtime and stop with the protocol service.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn start_simulation(
+        self,
+    ) -> (
+        NetworkController,
+        ServiceAsyncControl,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let Self {
+            mut p2p_service,
+            network_state,
+            ping_controller,
+            version,
+            bg_services,
+        } = self;
+        let async_control = p2p_service.control().clone();
+        let p2p_control = async_control.clone().into();
+        let task = tokio::spawn(async move {
+            // The JoinSet cancels background services if this task is aborted.
+            let mut background = tokio::task::JoinSet::new();
+            for service in bg_services {
+                background.spawn(service);
+            }
+            p2p_service.run().await;
+            background.abort_all();
+            let mut first_panic = None;
+            while let Some(result) = background.join_next().await {
+                if let Err(error) = result
+                    && error.is_panic()
+                {
+                    first_panic.get_or_insert_with(|| error.into_panic());
+                }
+            }
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
+        });
+        (
+            NetworkController {
+                version,
+                network_state,
+                p2p_control,
+                ping_controller,
+            },
+            async_control,
+            task,
+        )
+    }
+
     /// init with all config
     pub fn new(
         network_state: Arc<NetworkState>,
@@ -1190,14 +1287,13 @@ impl NetworkService {
             let anchors: Vec<_> = peer_store.mut_anchors().drain().collect();
             addrs.extend(anchors);
             // Get bootnodes randomly
-            let bootnodes = self
-                .network_state
-                .bootnodes
-                .iter()
-                .choose_multiple(&mut rand::thread_rng(), count.saturating_sub(addrs.len()))
-                .into_iter()
-                .cloned();
-            addrs.extend(bootnodes);
+            let bootnodes = crate::with_network_rng(|rng| {
+                self.network_state
+                    .bootnodes
+                    .iter()
+                    .choose_multiple(rng, count.saturating_sub(addrs.len()))
+            });
+            addrs.extend(bootnodes.into_iter().cloned());
             addrs
         });
 
@@ -1664,4 +1760,63 @@ pub(crate) fn find_type(addr: &Multiaddr) -> TransportType {
         _ => None,
     })
     .unwrap_or(TransportType::Tcp)
+}
+
+#[cfg(all(test, feature = "simulation", not(target_family = "wasm")))]
+mod simulation_lifecycle {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn service(dir: &tempfile::TempDir) -> NetworkService {
+        let state = NetworkState::from_config(NetworkConfig {
+            path: dir.path().to_owned(),
+            max_peers: 19,
+            max_outbound_peers: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        NetworkService::new(
+            Arc::new(state),
+            vec![],
+            vec![],
+            ("dst".into(), "test".into(), Flags::SYNC),
+            TransportType::Tcp,
+        )
+    }
+
+    #[tokio::test]
+    async fn cancelling_service_drops_background_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(&dir);
+        let (started, ready) = oneshot::channel();
+        let (mut guard, dropped) = oneshot::channel::<()>();
+        service.bg_services.push(Box::pin(async move {
+            started.send(()).unwrap();
+            guard.closed().await;
+        }));
+        let (_network, _control, task) = service.start_simulation();
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), dropped)
+            .await
+            .expect("background task still running")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn background_panic_fails_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(&dir);
+        let (started, ready) = oneshot::channel();
+        service.bg_services.push(Box::pin(async move {
+            started.send(()).unwrap();
+            panic!("background probe");
+        }));
+        let (_network, control, task) = service.start_simulation();
+        ready.await.unwrap();
+        let _ = control.shutdown().await;
+        let panic = task.await.unwrap_err().into_panic();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"background probe"));
+    }
 }

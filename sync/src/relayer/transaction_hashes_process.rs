@@ -48,6 +48,16 @@ impl<'a> TransactionHashesProcess<'a> {
                 .collect()
         };
 
+        // HashSet iteration uses process-specific randomness. Stabilize the
+        // otherwise unspecified equal-priority enqueue order only in simulations.
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        let tx_hashes = if state.simulation_clock_active() {
+            let mut sorted = tx_hashes;
+            sorted.sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
+            sorted
+        } else {
+            tx_hashes
+        };
         state.add_ask_for_txs(self.peer, tx_hashes)
     }
 }

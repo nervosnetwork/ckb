@@ -28,7 +28,7 @@ use ckb_types::{
     prelude::*,
 };
 use std::borrow::{Borrow, BorrowMut};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1684,31 +1684,24 @@ pub fn waiting_for_sync_with_timeout<N: Borrow<Node>>(nodes: &[N], timeout_secs:
     }
 }
 
-pub fn make_bootnodes_for_all<N: BorrowMut<Node>>(nodes: &mut [N]) {
-    let node_multiaddrs: HashMap<String, Multiaddr> = nodes
+fn bootnodes_for(addrs: &[Multiaddr], index: usize) -> Vec<Multiaddr> {
+    addrs[..index]
         .iter()
-        .map(|n| {
-            (
-                n.borrow().node_id(),
-                n.borrow().p2p_address().try_into().unwrap(),
-            )
-        })
-        .collect();
-    let other_node_addrs: Vec<Vec<Multiaddr>> = node_multiaddrs
-        .keys()
-        .map(|id| {
-            node_multiaddrs
-                .iter()
-                .filter(|(other_id, _)| other_id.as_str() != id.as_str())
-                .map(|(_, addr)| addr.to_owned())
-                .collect::<Vec<_>>()
-        })
+        .chain(&addrs[index + 1..])
+        .cloned()
+        .collect()
+}
+
+pub fn make_bootnodes_for_all<N: BorrowMut<Node>>(nodes: &mut [N]) {
+    let addrs: Vec<Multiaddr> = nodes
+        .iter()
+        .map(|node| node.borrow().p2p_address().try_into().unwrap())
         .collect();
     for (i, node) in nodes.iter_mut().enumerate() {
         node.borrow_mut()
             .modify_app_config(|config: &mut CKBAppConfig| {
-                debug!("Setting bootnodes to {:?}", other_node_addrs[i]);
-                config.network.bootnodes = other_node_addrs[i].clone();
+                config.network.bootnodes = bootnodes_for(&addrs, i);
+                debug!("Setting bootnodes to {:?}", config.network.bootnodes);
             })
     }
     // Restart nodes in parallel to make bootnodes work
@@ -1725,6 +1718,20 @@ pub fn make_bootnodes_for_all<N: BorrowMut<Node>>(nodes: &mut [N]) {
 #[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootnodes_exclude_only_the_current_node_in_input_order() {
+        let addrs = [9003, 9001, 9002].map(|port| {
+            format!("/ip4/127.0.0.1/tcp/{port}")
+                .parse::<Multiaddr>()
+                .unwrap()
+        });
+        let [a, b, c] = addrs.clone();
+        assert_eq!(bootnodes_for(&addrs, 0), [b.clone(), c.clone()]);
+        assert_eq!(bootnodes_for(&addrs, 1), [a.clone(), c]);
+        assert_eq!(bootnodes_for(&addrs, 2), [a, b]);
+        assert!(bootnodes_for(&addrs[..1], 0).is_empty());
+    }
 
     #[test]
     fn registry_shutdown_kills_reaps_and_blocks_subsequent_spawns() {

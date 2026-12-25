@@ -77,6 +77,17 @@ pub struct ChainSyncState {
 }
 
 impl ChainSyncState {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn header_phase(&self) -> (&'static str, Option<u64>) {
+        match self.headers_sync_state {
+            HeadersSyncState::Initialized => ("initialized", None),
+            HeadersSyncState::SyncProtocolConnected => ("connected", None),
+            HeadersSyncState::Started => ("started", None),
+            HeadersSyncState::Suspend(until) => ("suspended", Some(until)),
+            HeadersSyncState::TipSynced(until) => ("tip_synced", Some(until)),
+        }
+    }
+
     fn can_start_sync(&self, now: u64) -> bool {
         match self.headers_sync_state {
             HeadersSyncState::Initialized => false,
@@ -392,11 +403,8 @@ pub struct InflightState {
 }
 
 impl InflightState {
-    fn new(peer: PeerIndex) -> Self {
-        Self {
-            peer,
-            timestamp: unix_time_as_millis(),
-        }
+    fn new(peer: PeerIndex, timestamp: u64) -> Self {
+        Self { peer, timestamp }
     }
 }
 
@@ -532,6 +540,36 @@ impl DownloadScheduler {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct DownloadClock {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    simulation: Option<(u64, tokio::time::Instant, tokio::runtime::Handle)>,
+}
+
+impl DownloadClock {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub(crate) fn simulated(base_ms: u64) -> Self {
+        Self {
+            simulation: Some((
+                base_ms,
+                tokio::time::Instant::now(),
+                tokio::runtime::Handle::current(),
+            )),
+        }
+    }
+
+    pub(crate) fn now_millis(&self) -> u64 {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if let Some((base, start, runtime)) = &self.simulation {
+            // BlockDownload runs on an OS thread. Read the same virtual time
+            // there as in the host task that prunes outstanding requests.
+            let _guard = runtime.enter();
+            return base.saturating_add(start.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+        }
+        unix_time_as_millis()
+    }
+}
+
 #[derive(Clone)]
 pub struct InflightBlocks {
     pub(crate) download_schedulers: HashMap<PeerIndex, DownloadScheduler>,
@@ -541,6 +579,7 @@ pub struct InflightBlocks {
     time_analyzer: TimeAnalyzer,
     pub(crate) adjustment: bool,
     pub(crate) protect_num: usize,
+    clock: DownloadClock,
 }
 
 impl Default for InflightBlocks {
@@ -553,6 +592,7 @@ impl Default for InflightBlocks {
             time_analyzer: TimeAnalyzer::default(),
             adjustment: true,
             protect_num: MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT,
+            clock: DownloadClock::default(),
         }
     }
 }
@@ -588,6 +628,15 @@ impl fmt::Debug for InflightBlocks {
 }
 
 impl InflightBlocks {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub(crate) fn use_simulation_time(&mut self, unix_time: u64) {
+        assert!(
+            self.inflight_states.is_empty(),
+            "set simulation time before creating requests"
+        );
+        self.clock = DownloadClock::simulated(unix_time);
+    }
+
     pub fn blocks_iter(&self) -> impl Iterator<Item = (&PeerIndex, &HashSet<BlockNumberAndHash>)> {
         self.download_schedulers.iter().map(|(k, v)| (k, &v.hashes))
     }
@@ -626,8 +675,14 @@ impl InflightBlocks {
         self.inflight_states.get(block)
     }
 
+    /// Return the last request timestamp for a simulated in-flight block.
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    pub fn simulation_request_time(&self, block: &BlockNumberAndHash) -> Option<u64> {
+        self.inflight_states.get(block).map(|state| state.timestamp)
+    }
+
     pub fn mark_slow_block(&mut self, tip: BlockNumber) {
-        let now = ckb_systemtime::unix_time_as_millis();
+        let now = self.clock.now_millis();
         for key in self.inflight_states.keys() {
             if key.number > tip + 1 {
                 break;
@@ -637,7 +692,7 @@ impl InflightBlocks {
     }
 
     pub fn prune(&mut self, tip: BlockNumber) -> HashSet<PeerIndex> {
-        let now = unix_time_as_millis();
+        let now = self.clock.now_millis();
         let mut disconnect_list = HashSet::new();
         // Since statistics are currently disturbed by the processing block time, when the number
         // of transactions increases, the node will be accidentally evicted.
@@ -750,14 +805,14 @@ impl InflightBlocks {
         let state = self.inflight_states.entry(block.clone());
         match state {
             Entry::Occupied(_entry) => return false,
-            Entry::Vacant(entry) => entry.insert(InflightState::new(peer)),
+            Entry::Vacant(entry) => entry.insert(InflightState::new(peer, self.clock.now_millis())),
         };
 
         if self.restart_number >= block.number {
             // All new requests smaller than restart_number mean that they are cleaned up and
             // cannot be immediately marked as cleaned up again.
             self.trace_number
-                .insert(block.clone(), unix_time_as_millis());
+                .insert(block.clone(), self.clock.now_millis());
         }
 
         let download_scheduler = self.download_schedulers.entry(peer).or_default();
@@ -792,7 +847,7 @@ impl InflightBlocks {
         self.inflight_states
             .remove(&block)
             .map(|state| {
-                let elapsed = unix_time_as_millis().saturating_sub(state.timestamp);
+                let elapsed = self.clock.now_millis().saturating_sub(state.timestamp);
                 if let Some(set) = download_schedulers.get_mut(&state.peer) {
                     set.hashes.remove(&block);
                     if adjustment {
@@ -992,6 +1047,8 @@ pub(crate) type PendingCompactBlockMap = HashMap<
 pub struct SyncShared {
     shared: Shared,
     state: Arc<SyncState>,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    controlled_blocks: Arc<Mutex<Option<Vec<RemoteBlock>>>>,
 }
 
 impl SyncShared {
@@ -1026,12 +1083,44 @@ impl SyncShared {
             pending_get_headers: RwLock::new(LruCache::new(GET_HEADERS_CACHE_SIZE)),
             tx_relay_receiver,
             min_chain_work: sync_config.min_chain_work,
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            simulation_clock: std::sync::atomic::AtomicBool::new(false),
         };
 
         SyncShared {
             shared,
             state: Arc::new(state),
+            #[cfg(all(test, not(target_family = "wasm")))]
+            controlled_blocks: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn use_controlled_block_processing(&self) {
+        let mut blocks = self.controlled_blocks.lock();
+        assert!(
+            blocks.is_none(),
+            "controlled block processing already enabled"
+        );
+        *blocks = Some(Vec::new());
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn take_ready_controlled_block(&self) -> Option<RemoteBlock> {
+        let mut blocks = self.controlled_blocks.lock();
+        let blocks = blocks.as_mut()?;
+        let index = blocks.iter().position(|block| {
+            self.shared
+                .store()
+                .get_block(&block.block.header().parent_hash())
+                .is_some()
+        })?;
+        Some(blocks.remove(index))
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn controlled_block_count(&self) -> usize {
+        self.controlled_blocks.lock().as_ref().map_or(0, Vec::len)
     }
 
     /// Shared chain db/config
@@ -1055,6 +1144,17 @@ impl SyncShared {
     /// Get sync state
     pub fn state(&self) -> &SyncState {
         &self.state
+    }
+
+    /// Configure clocks on the simulated Tokio runtime before creating requests.
+    /// In-flight timestamps use their own epoch. The download worker inherits
+    /// the host's Unix time when it starts.
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub fn use_simulation_clock(&self, inflight_epoch_ms: u64) {
+        self.state.use_simulation_clock();
+        self.state
+            .write_inflight_blocks()
+            .use_simulation_time(inflight_epoch_ms);
     }
 
     /// Get consensus config
@@ -1084,6 +1184,14 @@ impl SyncShared {
             }
         }
 
+        #[cfg(all(test, not(target_family = "wasm")))]
+        {
+            let mut blocks = self.controlled_blocks.lock();
+            if let Some(blocks) = blocks.as_mut() {
+                blocks.push(remote_block);
+                return;
+            }
+        }
         chain.asynchronous_process_remote_block(remote_block)
     }
 
@@ -1292,16 +1400,20 @@ impl UnknownTxHashPriority {
     }
 
     pub fn next_request_peer(&mut self) -> Option<PeerIndex> {
+        self.next_request_peer_with_clock(Instant::now)
+    }
+
+    fn next_request_peer_with_clock(&mut self, now: impl FnOnce() -> Instant) -> Option<PeerIndex> {
         if self.requested {
             if self.peers.len() > 1 {
-                self.request_time = Instant::now();
+                self.request_time = now();
                 self.peers.swap_remove(0);
                 self.peers.first().cloned()
             } else {
                 None
             }
         } else {
-            self.request_time = Instant::now();
+            self.request_time = now();
             self.requested = true;
             self.peers.first().cloned()
         }
@@ -1357,9 +1469,55 @@ pub struct SyncState {
     /* cached for sending bulk */
     tx_relay_receiver: Receiver<TxVerificationResult>,
     min_chain_work: U256,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    simulation_clock: std::sync::atomic::AtomicBool,
 }
 
 impl SyncState {
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub(crate) fn use_simulation_clock(&self) {
+        let queued = self.unknown_tx_hashes.lock();
+        assert!(
+            queued.is_empty(),
+            "set simulation clock before enqueueing transactions"
+        );
+        assert!(
+            self.pending_get_headers.read().is_empty(),
+            "set simulation clock before requesting headers"
+        );
+        self.simulation_clock.store(true, Ordering::Release);
+    }
+
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    pub(crate) fn simulation_clock_active(&self) -> bool {
+        self.simulation_clock.load(Ordering::Acquire)
+    }
+
+    // Inspect without changing the LRU order or nesting the cache and peer locks.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn getheaders_cooldowns(&self) -> Vec<(PeerIndex, Byte32, Duration)> {
+        let now = self.protocol_clock_now();
+        self.pending_get_headers
+            .read()
+            .iter()
+            .map(|((peer, hash), sent)| {
+                (
+                    *peer,
+                    hash.clone(),
+                    GET_HEADERS_TIMEOUT.saturating_sub(now.saturating_duration_since(*sent)),
+                )
+            })
+            .collect()
+    }
+
+    fn protocol_clock_now(&self) -> Instant {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if self.simulation_clock.load(Ordering::Acquire) {
+            return tokio::time::Instant::now().into_std();
+        }
+        Instant::now()
+    }
+
     pub fn min_chain_work(&self) -> &U256 {
         &self.min_chain_work
     }
@@ -1380,6 +1538,14 @@ impl SyncState {
 
     pub fn compare_with_pending_compact(&self, hash: &Byte32, now: u64) -> bool {
         let pending = self.pending_compact_blocks.blocking_lock();
+        Self::compare_pending_compact(&pending, hash, now)
+    }
+
+    pub(crate) fn compare_pending_compact(
+        pending: &PendingCompactBlockMap,
+        hash: &Byte32,
+        now: u64,
+    ) -> bool {
         // After compact block request 2s or pending is empty, sync can create tasks
         pending.is_empty()
             || pending
@@ -1490,7 +1656,7 @@ impl SyncState {
     pub fn pop_ask_for_txs(&self) -> HashMap<PeerIndex, Vec<Byte32>> {
         let mut unknown_tx_hashes = self.unknown_tx_hashes.lock();
         let mut result: HashMap<PeerIndex, Vec<Byte32>> = HashMap::new();
-        let now = Instant::now();
+        let now = self.protocol_clock_now();
 
         if !unknown_tx_hashes
             .peek()
@@ -1506,7 +1672,9 @@ impl SyncState {
                 break;
             }
 
-            if let Some(peer_index) = priority.next_request_peer() {
+            if let Some(peer_index) =
+                priority.next_request_peer_with_clock(|| self.protocol_clock_now())
+            {
                 result.entry(peer_index).or_default().push(tx_hash.clone());
                 unknown_tx_hashes.push(tx_hash, priority);
             }
@@ -1529,9 +1697,9 @@ impl SyncState {
                         entry.set_priority(priority);
                     }
                 }
-                keyed_priority_queue::Entry::Vacant(entry) => {
-                    entry.set_priority(UnknownTxHashPriority::new(peer_index, Instant::now()))
-                }
+                keyed_priority_queue::Entry::Vacant(entry) => entry.set_priority(
+                    UnknownTxHashPriority::new(peer_index, self.protocol_clock_now()),
+                ),
             }
         }
 
@@ -1964,7 +2132,7 @@ impl ActiveChain {
         let key = (peer, block_number_and_hash.hash());
         let recorded = {
             let mut pending_get_headers = self.state().pending_get_headers.write();
-            let now = Instant::now();
+            let now = self.state().protocol_clock_now();
             Self::try_record_pending_getheaders_request(&mut pending_get_headers, key, now)
         };
         if !recorded {

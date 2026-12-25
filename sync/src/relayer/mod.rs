@@ -61,11 +61,28 @@ pub const MAX_RELAY_TXS_NUM_PER_BATCH: usize = 32767;
 pub const MAX_RELAY_TXS_BYTES_PER_BATCH: usize = 1024 * 1024;
 const MAX_PENDING_RELAY_TX_VERIFY_RESULTS: usize = MAX_RELAY_TXS_NUM_PER_BATCH * 2;
 
-type RateLimiter<T> = governor::RateLimiter<
-    T,
-    governor::state::keyed::HashMapStateStore<T>,
-    governor::clock::DefaultClock,
+// ASK_FOR_TXS_TOKEN and TX_PROPOSAL_TOKEN normally generate at most 10 requests/s.
+const RELAY_QUOTA: governor::Quota =
+    governor::Quota::per_second(std::num::NonZeroU32::new(30).unwrap());
+type RelayKey = (PeerIndex, u32);
+type RateLimiter<C = governor::clock::DefaultClock> = governor::RateLimiter<
+    RelayKey,
+    governor::state::keyed::HashMapStateStore<RelayKey>,
+    C,
+    governor::middleware::NoOpMiddleware<<C as governor::clock::Clock>::Instant>,
 >;
+
+#[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+struct SimulationClock;
+
+#[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+impl governor::clock::Clock for SimulationClock {
+    type Instant = std::time::Instant;
+
+    fn now(&self) -> Self::Instant {
+        tokio::time::Instant::now().into_std()
+    }
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ReconstructionResult {
@@ -79,7 +96,9 @@ pub enum ReconstructionResult {
 pub struct Relayer {
     chain: ChainController,
     pub(crate) shared: Arc<SyncShared>,
-    rate_limiter: RateLimiter<(PeerIndex, u32)>,
+    rate_limiter: RateLimiter,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    simulation_limiter: Option<RateLimiter<SimulationClock>>,
 }
 
 impl Relayer {
@@ -87,16 +106,29 @@ impl Relayer {
     ///
     /// This is a runtime relay protocol shared state, and any relay messages will be processed and forwarded by it
     pub fn new(chain: ChainController, shared: Arc<SyncShared>) -> Self {
-        // setup a rate limiter keyed by peer and message type that lets through 30 requests per second
-        // current max rps is 10 (ASK_FOR_TXS_TOKEN / TX_PROPOSAL_TOKEN), 30 is a flexible hard cap with buffer
-        let quota = governor::Quota::per_second(std::num::NonZeroU32::new(30).unwrap());
-        let rate_limiter = RateLimiter::hashmap(quota);
-
         Relayer {
             chain,
             shared,
-            rate_limiter,
+            rate_limiter: RateLimiter::hashmap(RELAY_QUOTA),
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            simulation_limiter: None,
         }
+    }
+
+    fn rate_limited(&mut self, key: RelayKey) -> bool {
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if self.shared.state().simulation_clock_active() {
+            // The node can enter its simulated runtime after Relayer::new.
+            // Capture governor's time origin on the first message in that runtime.
+            return self
+                .simulation_limiter
+                .get_or_insert_with(|| {
+                    RateLimiter::hashmap_with_clock(RELAY_QUOTA, SimulationClock)
+                })
+                .check_key(&key)
+                .is_err();
+        }
+        self.rate_limiter.check_key(&key).is_err()
     }
 
     /// Get shared state
@@ -114,12 +146,7 @@ impl Relayer {
         let should_check_rate =
             !matches!(message, packed::RelayMessageUnionReader::CompactBlock(_));
 
-        if should_check_rate
-            && self
-                .rate_limiter
-                .check_key(&(peer, message.item_id()))
-                .is_err()
-        {
+        if should_check_rate && self.rate_limited((peer, message.item_id())) {
             return StatusCode::TooManyRequests.with_context(message.item_name());
         }
 
@@ -613,9 +640,25 @@ impl Relayer {
         }
     }
 
+    // Only order destinations in simulation. Preserve the hash order within
+    // each peer's batch, including which hashes survive the request limit.
+    fn peer_batches(
+        &self,
+        batches: HashMap<PeerIndex, Vec<Byte32>>,
+    ) -> impl Iterator<Item = (PeerIndex, Vec<Byte32>)> {
+        let batches = batches.into_iter();
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        let batches = if self.shared.state().simulation_clock_active() && batches.len() > 1 {
+            itertools::Either::Left(batches.sorted_unstable_by_key(|(peer, _)| *peer))
+        } else {
+            itertools::Either::Right(batches)
+        };
+        batches
+    }
+
     /// Ask for relay transaction by hash from all peers
     pub async fn ask_for_txs(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
-        for (peer, mut tx_hashes) in self.shared().state().pop_ask_for_txs() {
+        for (peer, mut tx_hashes) in self.peer_batches(self.shared().state().pop_ask_for_txs()) {
             if !tx_hashes.is_empty() {
                 debug_target!(
                     crate::LOG_TARGET_RELAY,
@@ -700,7 +743,7 @@ impl Relayer {
                 }
             }
         }
-        for (peer, hashes) in selected {
+        for (peer, hashes) in self.peer_batches(selected) {
             let content = packed::RelayTransactionHashes::new_builder()
                 .tx_hashes(hashes)
                 .build();
@@ -958,6 +1001,11 @@ impl CKBProtocolHandler for Relayer {
             peer_index
         );
         // Retains all keys in the rate limiter that were used recently enough.
+        #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+        if let Some(limiter) = &self.simulation_limiter {
+            limiter.retain_recent();
+            return;
+        }
         self.rate_limiter.retain_recent();
     }
 

@@ -338,7 +338,7 @@ impl PeerStore {
         //  2.3. In the network segment with more than 4 peer, randomly evict 2 peer
 
         let now_ms = ckb_systemtime::unix_time_as_millis();
-        let candidate_peers: Vec<_> = self
+        let mut candidate_peers: Vec<_> = self
             .addr_manager
             .addrs_iter()
             .filter_map(|addr| {
@@ -350,6 +350,11 @@ impl PeerStore {
             })
             .collect();
 
+        // Removal swaps the last address into the freed slot, so the order
+        // also affects future seeded sampling after purging expired entries.
+        if crate::seeded_network_rng_active() {
+            candidate_peers.sort_by_cached_key(ToString::to_string);
+        }
         for key in candidate_peers.iter() {
             self.addr_manager.remove(key);
         }
@@ -369,21 +374,32 @@ impl PeerStore {
                     .map(|(_, v)| v)
                     .collect::<Vec<Vec<_>>>();
 
-                peers.sort_unstable_by_key(|k| std::cmp::Reverse(k.len()));
+                if crate::seeded_network_rng_active() {
+                    // Each address has a unique position in the sampling array.
+                    // Resolve both member order and ties at the group cutoff.
+                    for group in &mut peers {
+                        group.sort_unstable_by_key(|info| info.random_id_pos);
+                    }
+                    peers.sort_unstable_by_key(|group| {
+                        (std::cmp::Reverse(group.len()), group[0].random_id_pos)
+                    });
+                } else {
+                    peers.sort_unstable_by_key(|k| std::cmp::Reverse(k.len()));
+                }
 
                 peers
                     .into_iter()
                     .take(len / 2)
                     .flat_map(move |addrs| {
                         if addrs.len() > 4 {
-                            Some(
+                            Some(crate::with_network_rng(|rng| {
                                 addrs
                                     .iter()
-                                    .choose_multiple(&mut rand::thread_rng(), 2)
+                                    .choose_multiple(rng, 2)
                                     .into_iter()
                                     .map(|addr| addr.addr.clone())
-                                    .collect::<Vec<Multiaddr>>(),
-                            )
+                                    .collect::<Vec<Multiaddr>>()
+                            }))
                         } else {
                             None
                         }

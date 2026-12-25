@@ -45,7 +45,14 @@ use std::time::Duration;
 use std::{cmp, iter};
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock};
-use tokio::task::block_in_place;
+
+fn block_in_place<F: FnOnce() -> R, R>(f: F) -> R {
+    #[cfg(feature = "simulation")]
+    if ckb_systemtime::simulation_clock_active() {
+        return f();
+    }
+    tokio::task::block_in_place(f)
+}
 use tokio::time::timeout;
 
 use crate::TxPool;

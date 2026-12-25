@@ -148,12 +148,14 @@ impl OutboundPeerService {
                 )
             } else {
                 Box::new(
-                    self.network_state
-                        .bootnodes
-                        .iter()
-                        .choose_multiple(&mut rand::thread_rng(), count)
-                        .into_iter()
-                        .cloned(),
+                    crate::with_network_rng(|rng| {
+                        self.network_state
+                            .bootnodes
+                            .iter()
+                            .choose_multiple(rng, count)
+                    })
+                    .into_iter()
+                    .cloned(),
                 )
             }
         } else {
@@ -255,5 +257,89 @@ impl Future for OutboundPeerService {
             self.update_outbound_connected_ms();
         }
         Poll::Pending
+    }
+}
+
+#[cfg(all(test, feature = "simulation", not(target_family = "wasm")))]
+mod simulation_tests {
+    use super::*;
+    use crate::network::EventHandler;
+    use std::sync::Mutex;
+
+    fn choose_bootnodes(seed: u64) -> Vec<Multiaddr> {
+        let dir = tempfile::tempdir().unwrap();
+        let bootnodes = (1..=8)
+            .map(|number| {
+                let peer = p2p::secio::SecioKeyPair::secp256k1_raw_key([number; 32])
+                    .unwrap()
+                    .peer_id();
+                format!("/ip4/10.0.0.{number}/tcp/8114/p2p/{}", peer.to_base58())
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        let state = Arc::new(
+            NetworkState::from_config(ckb_app_config::NetworkConfig {
+                path: dir.path().to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 2,
+                bootnodes,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        state.set_simulation_dialer(move |addr, _| {
+            observed.lock().unwrap().push(addr);
+            Ok(())
+        });
+        let service = p2p::builder::ServiceBuilder::default()
+            .handshake_type(state.local_private_key().clone().into())
+            .build(EventHandler::new(Arc::clone(&state)));
+        let control = service.control().clone().into();
+        let mut outbound =
+            OutboundPeerService::new(state, control, Duration::from_secs(1), TransportType::Tcp);
+        outbound.try_identify_count = 3;
+        crate::with_simulation_seed(seed, || outbound.try_dial_peers());
+        let selected = calls.lock().unwrap().clone();
+        assert_eq!(selected.len(), 2);
+        selected
+    }
+
+    #[test]
+    fn bootnode_selection_repeats_with_same_seed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        assert_eq!(choose_bootnodes(7), choose_bootnodes(7));
+    }
+
+    #[test]
+    fn public_address_selection_ignores_hash_iteration_order() {
+        let select = |reverse: bool, count: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let state = NetworkState::from_config(ckb_app_config::NetworkConfig {
+                path: dir.path().to_path_buf(),
+                max_peers: 19,
+                max_outbound_peers: 2,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut addresses: Vec<Multiaddr> = (1..=8)
+                .map(|i| format!("/ip4/10.0.0.{i}/tcp/8114").parse().unwrap())
+                .collect();
+            if reverse {
+                addresses.reverse();
+            }
+            for address in addresses {
+                state.add_public_addr(address);
+            }
+            crate::with_simulation_seed(7, || state.public_addrs(count))
+        };
+        assert_eq!(select(false, 3), select(true, 3));
+        assert_eq!(select(false, 8), select(true, 8));
     }
 }

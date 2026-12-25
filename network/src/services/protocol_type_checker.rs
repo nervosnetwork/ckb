@@ -10,7 +10,7 @@
 /// Other protocols will be closed after a timeout.
 use crate::{NetworkState, Peer, ProtocolId, SupportProtocols, network::disconnect_with_message};
 use ckb_logger::debug;
-use ckb_systemtime::{Duration, Instant};
+use ckb_systemtime::Duration;
 use futures::{Future, StreamExt};
 use p2p::runtime::{Interval, MissedTickBehavior};
 use p2p::service::ServiceControl;
@@ -80,7 +80,7 @@ impl ProtocolTypeCheckerService {
 
     pub(crate) fn check_protocol_type(&self) {
         self.network_state.with_peer_registry(|reg| {
-            let now = Instant::now();
+            let now = crate::monotonic_now();
             for (session_id, peer) in reg.peers() {
                 // skip just connected peers
                 if now.saturating_duration_since(peer.connected_time) < TIMEOUT {

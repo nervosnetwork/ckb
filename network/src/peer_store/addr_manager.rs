@@ -48,12 +48,18 @@ impl AddrManager {
     {
         let mut duplicate_ips = HashSet::new();
         let mut addr_infos = Vec::with_capacity(count);
-        let mut rng = rand::thread_rng();
         let now_ms = ckb_systemtime::unix_time_as_millis();
+        // Keep one native RNG per scan. Borrow the seeded RNG only for a draw,
+        // since the caller's filter can itself use the simulation RNG.
+        let mut native_rng = (!crate::seeded_network_rng_active()).then(rand::thread_rng);
         for i in 0..self.random_ids.len() {
             // reuse the for loop to shuffle random ids
             // https://en.wikipedia.org/wiki/Fisher%E2%80%93Yates_shuffle
-            let j = rng.gen_range(i..self.random_ids.len());
+            let range = i..self.random_ids.len();
+            let j = match &mut native_rng {
+                Some(rng) => rng.gen_range(range),
+                None => crate::random_index(range),
+            };
             self.swap_random_id(j, i);
             let addr_info: AddrInfo = self.id_to_info[&self.random_ids[i]].to_owned();
             match multiaddr_to_socketaddr(&addr_info.addr) {

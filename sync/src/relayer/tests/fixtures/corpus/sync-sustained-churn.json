@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "seed": 7,
+  "faults": {
+    "lost_header_requests": 0,
+    "lose_first_headers": true,
+    "churn_during_retry": true,
+    "sustained_churn": true,
+    "header_delay_ms": 0,
+    "lost_block": 2,
+    "block_delay_ms": 0
+  }
+}
