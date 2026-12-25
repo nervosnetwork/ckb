@@ -319,7 +319,7 @@ async fn verify_queue_remove() {
     assert!(queue.contains_key(&entry3_id));
 }
 
-fn tx_pool_config() -> TxPoolConfig {
+pub(super) fn tx_pool_config() -> TxPoolConfig {
     TxPoolConfig {
         max_tx_pool_size: 180_000_000,
         min_fee_rate: FeeRate::zero(),
@@ -335,7 +335,7 @@ fn tx_pool_config() -> TxPoolConfig {
     }
 }
 
-fn snapshot(consensus: Arc<Consensus>) -> Arc<Snapshot> {
+pub(super) fn snapshot(consensus: Arc<Consensus>) -> Arc<Snapshot> {
     let tmp_dir = TempDir::new().expect("create temp dir");
     let store = ChainDB::new(
         RocksDB::open_in(&tmp_dir, UNUSED_SNAPSHOT_COLUMNS),
