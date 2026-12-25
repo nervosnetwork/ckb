@@ -13,7 +13,10 @@ fn alternate_hash(tx_hash: &packed::Byte32) -> packed::Byte32 {
     packed::Byte32::from_slice(&bytes).expect("valid transaction hash")
 }
 
-fn relay_message(tx: &ckb_types::core::TransactionView, cycles: u64) -> packed::RelayMessage {
+pub(super) fn relay_message(
+    tx: &ckb_types::core::TransactionView,
+    cycles: u64,
+) -> packed::RelayMessage {
     let relay_tx = packed::RelayTransaction::new_builder()
         .cycles(cycles)
         .transaction(tx.data())
