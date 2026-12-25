@@ -158,12 +158,12 @@ prod-with-debug:
 
 .PHONY: docker
 docker: ## Build docker image
-	docker build --bin ckb -f docker/hub/Dockerfile -t nervos/ckb:x64-$$(git describe) .
+	docker build -f docker/hub/Dockerfile -t nervos/ckb:x64-$$(git describe) .
 	docker run --rm -it nervos/ckb:x64-$$(git describe) --version
 
 .PHONY: docker-aarch64
 docker-aarch64:
-	docker build --bin ckb -f docker/hub/Dockerfile-aarch64 -t nervos/ckb:aarch64-$$(git describe) .
+	docker build -f docker/hub/Dockerfile-aarch64 -t nervos/ckb:aarch64-$$(git describe) .
 	docker run --rm -it nervos/ckb:aarch64-$$(git describe) --version
 
 .PHONY: docker-publish
@@ -181,7 +181,7 @@ docker-publish-rc:
 	docker manifest push nervos/ckb:$$(git describe)
 
 ##@ Code Quality
-.PHONY: t
+.PHONY: fmt
 fmt: ## Check Rust source code format to keep to the same style.
 	cargo fmt ${VERBOSE} --all -- --check
 
