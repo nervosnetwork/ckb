@@ -1,4 +1,4 @@
-mod chunk;
+pub(crate) mod chunk;
 mod entry;
 mod estimate;
 mod links;
@@ -8,4 +8,4 @@ mod proposed;
 mod recent_reject;
 mod score_key;
 mod transaction_hash;
-mod util;
+pub(crate) mod util;
