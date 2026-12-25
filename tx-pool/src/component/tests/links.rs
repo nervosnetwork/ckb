@@ -31,3 +31,37 @@ fn test_link_map() {
     let parents = map.calc_relation_ids([id1.clone()].into(), Relation::Parents);
     assert_eq!(parents.len(), 2);
 }
+
+#[test]
+fn relation_ids_include_seeds_and_shared_dependencies_in_both_directions() {
+    let mut map = TxLinksMap::new();
+    let [root, left, right, leaf, missing] =
+        [1, 2, 3, 4, 5].map(|n| ProposalShortId::from([n; 10]));
+    for id in [&root, &left, &right, &leaf] {
+        map.add_link(id.clone(), TxLinks::default());
+    }
+    for (parent, child) in [
+        (&root, &left),
+        (&root, &right),
+        (&left, &leaf),
+        (&right, &leaf),
+    ] {
+        map.add_child(parent, child.clone()).unwrap();
+        map.add_parent(child, parent.clone()).unwrap();
+    }
+
+    assert_eq!(
+        map.calc_ancestors(&leaf),
+        HashSet::from([root.clone(), left.clone(), right.clone()])
+    );
+    assert_eq!(
+        map.calc_descendants(&root),
+        HashSet::from([left.clone(), right.clone(), leaf.clone()])
+    );
+    assert!(map.calc_ancestors(&root).is_empty());
+    let seeds = HashSet::from([leaf.clone(), left.clone(), missing.clone()]);
+    assert_eq!(
+        map.calc_relation_ids(seeds, Relation::Parents),
+        HashSet::from([root, left, right, leaf, missing])
+    );
+}
