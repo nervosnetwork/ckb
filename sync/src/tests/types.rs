@@ -159,6 +159,49 @@ fn old_unknown_tx_survives_its_first_request() {
 }
 
 #[test]
+fn unknown_tx_peer_limit_counts_distinct_pending_hashes() {
+    use ckb_constant::sync::MAX_UNKNOWN_TX_HASHES_SIZE_PER_PEER as LIMIT;
+
+    let (shared, _chain) = build_chain(0);
+    let state = shared.state();
+    let peer = PeerIndex::from(1);
+    state.peers().relay_connected(peer);
+    let hashes: Vec<_> = (0..LIMIT)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            Byte32::from(raw)
+        })
+        .collect();
+    let last = hashes[LIMIT - 1].clone();
+    assert!(
+        state
+            .add_ask_for_txs(peer, hashes[..LIMIT - 1].to_vec())
+            .is_ok()
+    );
+    assert!(state.add_ask_for_txs(peer, vec![hashes[0].clone()]).is_ok());
+    assert_eq!(
+        state.add_ask_for_txs(peer, vec![last]).code(),
+        crate::StatusCode::TooManyUnknownTransactions
+    );
+    // Preserve the existing post-insertion limit check.
+    {
+        let pending = state.unknown_tx_hashes();
+        assert_eq!(pending.len(), LIMIT);
+        assert!(pending.peek().is_some());
+        assert_eq!(pending.iter().count(), LIMIT);
+    }
+    state.mark_as_known_txs(hashes[..2].iter().cloned());
+    assert!(
+        state
+            .add_ask_for_txs(peer, vec![Byte32::from([255; 32])])
+            .is_ok()
+    );
+    state.remove_relay_peer(peer);
+    assert!(state.unknown_tx_hashes().is_empty());
+}
+
+#[test]
 fn getheaders_pending_request_respects_the_retry_boundary() {
     let initial = Instant::now();
     let key = (PeerIndex::from(0), Byte32::zero());
