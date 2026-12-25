@@ -629,6 +629,36 @@ mod tests {
     }
 
     #[test]
+    fn test_identify_zero_timeout_is_due_immediately_only_for_pending_peers() {
+        let now = Instant::now();
+
+        assert!(is_identify_timeout_due(false, now, Duration::ZERO, now));
+        assert!(!is_identify_timeout_due(true, now, Duration::ZERO, now));
+    }
+
+    #[test]
+    fn test_identify_timeout_is_not_due_before_connection() {
+        let now = Instant::now();
+        let connected_at = now + Duration::from_nanos(1);
+
+        assert!(!is_identify_timeout_due(
+            false,
+            connected_at,
+            Duration::ZERO,
+            now
+        ));
+    }
+
+    #[test]
+    fn test_identify_received_peer_stays_exempt_after_deadline() {
+        let connected_at = Instant::now();
+        let timeout = Duration::from_secs(8);
+        let now = connected_at + timeout + Duration::from_secs(60);
+
+        assert!(!is_identify_timeout_due(true, connected_at, timeout, now));
+    }
+
+    #[test]
     fn test_identify_rejects_dns_loopback_listen_addr() {
         let addr: Multiaddr = format!(
             "/dns4/localhost/tcp/{}/p2p/{}",
