@@ -351,6 +351,56 @@ fn snapshot(consensus: Arc<Consensus>) -> Arc<Snapshot> {
     ))
 }
 
+#[test]
+fn limit_size_recovers_stale_totals_without_losing_a_rejection() {
+    use crate::TxEntry;
+    use crate::component::pool_map::Status;
+    use crate::error::Reject;
+    use ckb_types::core::Capacity;
+
+    let mut config = tx_pool_config();
+    config.max_tx_pool_size = 100;
+    let mut pool = TxPool::new(
+        config,
+        snapshot(Arc::new(ConsensusBuilder::default().build())),
+    );
+    let mut callbacks = Callbacks::new();
+    let (sender, rejected) = std::sync::mpsc::channel();
+    callbacks.register_reject(Box::new(move |_, entry, reason| {
+        assert!(matches!(reason, Reject::Full(_)));
+        sender.send(entry.proposal_short_id()).unwrap();
+    }));
+
+    // A maintenance pass can find stale totals even with no current entry.
+    pool.pool_map.total_tx_size = 101;
+    pool.pool_map.total_tx_cycles = 500;
+    assert!(pool.limit_size(&callbacks, None).is_none());
+    assert_eq!(
+        (pool.pool_map.total_tx_size, pool.pool_map.total_tx_cycles),
+        (0, 0)
+    );
+    assert!(rejected.try_recv().is_err());
+
+    // Removing the last real entry still leaves the stale bytes over the limit.
+    let tx = build_tx(vec![], 1);
+    let id = tx.proposal_short_id();
+    let entry = TxEntry::dummy_resolve(tx, 700, Capacity::shannons(10), 120);
+    assert!(pool.pool_map.add_entry(entry, Status::Pending).unwrap().0);
+    pool.pool_map.total_tx_size += 101;
+    pool.pool_map.total_tx_cycles += 500;
+    assert!(matches!(
+        pool.limit_size(&callbacks, Some(&id)),
+        Some(Reject::Full(_))
+    ));
+    assert_eq!(rejected.try_recv().unwrap(), id);
+    assert!(rejected.try_recv().is_err());
+    assert!(pool.pool_map.entries.is_empty());
+    assert_eq!(
+        (pool.pool_map.total_tx_size, pool.pool_map.total_tx_cycles),
+        (0, 0)
+    );
+}
+
 fn network(consensus: &Consensus) -> ckb_network::NetworkController {
     let handle = new_background_runtime();
     let tmp_dir = TempDir::new().expect("create temp dir");
