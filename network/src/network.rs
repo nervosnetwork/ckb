@@ -977,12 +977,13 @@ impl NetworkService {
             .set_send_buffer_size(config.max_send_buffer())
             .set_channel_size(config.channel_size())
             .timeout(Duration::from_secs(5))
-            .onion_timeout(Duration::from_secs(120))
-            .trusted_proxies(config.trusted_proxies.clone());
+            .onion_timeout(Duration::from_secs(120));
 
         #[cfg(not(target_family = "wasm"))]
         {
-            service_builder = service_builder.upnp(config.upnp);
+            service_builder = service_builder
+                .trusted_proxies(config.trusted_proxies.clone())
+                .upnp(config.upnp);
 
             // set proxy and onion config
 
