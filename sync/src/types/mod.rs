@@ -1705,10 +1705,36 @@ impl ActiveChain {
     }
 
     pub fn get_latest_built_filter_block_number(&self) -> BlockNumber {
-        self.snapshot
-            .get_latest_built_filter_data_block_hash()
-            .and_then(|hash| self.snapshot.get_block_number(&hash))
-            .unwrap_or_default()
+        // Filters are committed independently of chain snapshots. The live
+        // builder may already have advanced beyond this snapshot's tip.
+        if self.get_block_filter_hash(&self.tip_hash()).is_some() {
+            return self.tip_number();
+        }
+
+        let Some(hash) = self.store().get_latest_built_filter_data_block_hash() else {
+            return 0;
+        };
+        if let Some(number) = self.snapshot.get_block_number(&hash) {
+            return number;
+        }
+
+        // The marker can point to another fork. Filters are built parent first,
+        // so the available filters on this chain form a contiguous prefix.
+        let mut low = 0;
+        let mut high = self.tip_number();
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if self
+                .get_block_hash(mid)
+                .and_then(|hash| self.get_block_filter_hash(&hash))
+                .is_some()
+            {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
     }
 
     pub fn total_difficulty(&self) -> &U256 {
