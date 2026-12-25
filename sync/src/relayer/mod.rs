@@ -687,6 +687,10 @@ impl Relayer {
                         self.shared.state().remove_from_known_txs(&tx_hash);
                     }
                     TxVerificationResult::UnknownParents { peer, parents } => {
+                        // Verification can finish after this peer's Relay session closes.
+                        if !connected_peers.contains(&peer) {
+                            continue;
+                        }
                         let tx_hashes: Vec<_> = {
                             let mut tx_filter = self.shared.state().tx_filter();
                             tx_filter.remove_expired();
@@ -947,6 +951,10 @@ impl CKBProtocolHandler for Relayer {
         );
     }
 
+    fn notify_disconnected_when_inactive(&self) -> bool {
+        true
+    }
+
     async fn disconnected(
         &mut self,
         _nc: Arc<dyn CKBProtocolContext + Sync>,
@@ -957,6 +965,7 @@ impl CKBProtocolHandler for Relayer {
             "RelayProtocol.disconnected peer={}",
             peer_index
         );
+        self.shared.state().remove_relay_peer(peer_index);
         // Retains all keys in the rate limiter that were used recently enough.
         self.rate_limiter.retain_recent();
     }

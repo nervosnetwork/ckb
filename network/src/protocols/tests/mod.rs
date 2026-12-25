@@ -112,6 +112,22 @@ fn net_service_start(
     required_flags: Flags,
     self_flags: Flags,
 ) -> Node {
+    net_service_with_handlers(
+        name,
+        enable_discovery_push,
+        required_flags,
+        self_flags,
+        Vec::new(),
+    )
+}
+
+fn net_service_with_handlers(
+    name: String,
+    enable_discovery_push: bool,
+    required_flags: Flags,
+    self_flags: Flags,
+    handlers: Vec<(SupportProtocols, Box<dyn crate::CKBProtocolHandler>)>,
+) -> Node {
     let tmp_dir = tempdir().expect("create tempdir failed");
     let config = NetworkConfig {
         max_peers: 19,
@@ -214,6 +230,19 @@ fn net_service_start(
         .insert_protocol(disconnect_message_meta)
         .insert_protocol(feeler_meta);
 
+    let service_builder =
+        handlers
+            .into_iter()
+            .fold(service_builder, |builder, (protocol, handler)| {
+                builder.insert_protocol(
+                    crate::CKBProtocol::new_with_support_protocol(
+                        protocol,
+                        handler,
+                        Arc::clone(&network_state),
+                    )
+                    .build(),
+                )
+            });
     let mut p2p_service = service_builder
         .handshake_type(network_state.local_private_key().clone().into())
         .upnp(config.upnp)
@@ -750,4 +779,83 @@ fn test_dont_reset_peer_flags_on_disconnect() {
 
     check_flags(&node1);
     check_flags(&node2);
+}
+
+#[test]
+fn relay_disconnect_cleanup_while_inactive() {
+    use crate::{BoxedCKBProtocolContext, CKBProtocolHandler};
+    use std::sync::{atomic::Ordering, mpsc};
+
+    struct Probe(mpsc::Sender<(bool, SessionId)>);
+
+    #[crate::async_trait]
+    impl CKBProtocolHandler for Probe {
+        async fn init(&mut self, _: BoxedCKBProtocolContext) {}
+        fn notify_disconnected_when_inactive(&self) -> bool {
+            true
+        }
+        async fn connected(&mut self, _: BoxedCKBProtocolContext, peer: SessionId, _: &str) {
+            let _ = self.0.send((true, peer));
+        }
+        async fn disconnected(&mut self, _: BoxedCKBProtocolContext, peer: SessionId) {
+            let _ = self.0.send((false, peer));
+        }
+    }
+
+    struct DefaultProbe(mpsc::Sender<(bool, SessionId)>);
+
+    #[crate::async_trait]
+    impl CKBProtocolHandler for DefaultProbe {
+        async fn init(&mut self, _: BoxedCKBProtocolContext) {}
+        async fn connected(&mut self, _: BoxedCKBProtocolContext, peer: SessionId, _: &str) {
+            let _ = self.0.send((true, peer));
+        }
+        async fn disconnected(&mut self, _: BoxedCKBProtocolContext, peer: SessionId) {
+            let _ = self.0.send((false, peer));
+        }
+    }
+
+    let start = || {
+        let (tx, rx) = mpsc::channel();
+        let (default_tx, default_rx) = mpsc::channel();
+        let node = net_service_with_handlers(
+            "/test/1".into(),
+            false,
+            Flags::COMPATIBILITY,
+            Flags::COMPATIBILITY,
+            vec![
+                (SupportProtocols::RelayV3, Box::new(Probe(tx))),
+                (SupportProtocols::Sync, Box::new(DefaultProbe(default_tx))),
+            ],
+        );
+        (node, rx, default_rx)
+    };
+    let (local, events, default_events) = start();
+    let (remote, _, _) = start();
+    let relay = SupportProtocols::RelayV3.protocol_id();
+    let sync = SupportProtocols::Sync.protocol_id();
+    local.dial(
+        &remote,
+        TargetProtocol::Filter(Box::new(move |id| *id == relay || *id == sync)),
+    );
+    let timeout = Duration::from_secs(10);
+    let (connected, peer) = events.recv_timeout(timeout).unwrap();
+    assert!(connected);
+    assert_eq!(default_events.recv_timeout(timeout).unwrap(), (true, peer));
+    local.network_state.active.store(false, Ordering::Release);
+    // Close Sync first so its removal is observable while Relay is still open.
+    local.control.close_protocol(peer, sync).unwrap();
+    assert!(wait_until(10, || {
+        let protocols = local.connected_protocols(peer);
+        protocols.contains(&relay) && !protocols.contains(&sync)
+    }));
+    local.control.disconnect(peer).unwrap();
+    assert_eq!(events.recv_timeout(timeout).unwrap(), (false, peer));
+    local.control.close().unwrap();
+    remote.control.shutdown().unwrap();
+    // Wait for the default handler to drop, ruling out a late callback.
+    assert_eq!(
+        default_events.recv_timeout(timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }

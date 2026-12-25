@@ -299,6 +299,8 @@ pub(crate) fn gen_block(
 }
 
 pub(crate) struct MockProtocolContext {
+    pub(crate) connected_peers: Vec<PeerIndex>,
+    pub(crate) full_relay_peers: Vec<PeerIndex>,
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
 }
@@ -307,6 +309,8 @@ impl MockProtocolContext {
     pub(crate) fn new(protocol: SupportProtocols) -> Self {
         Self {
             protocol,
+            connected_peers: Vec::new(),
+            full_relay_peers: Vec::new(),
             sent_messages: Default::default(),
         }
     }
@@ -479,10 +483,10 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.connected_peers.clone()
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.full_relay_peers.clone()
     }
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
