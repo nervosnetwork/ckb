@@ -1,4 +1,4 @@
-use ckb_async_runtime::tokio::{self, task::block_in_place};
+use ckb_async_runtime::tokio::{self, sync::watch, task::spawn_blocking};
 use ckb_logger::{debug, info, warn};
 use ckb_shared::Shared;
 use ckb_stop_handler::{CancellationToken, new_tokio_exit_rx};
@@ -46,28 +46,17 @@ impl BlockFilter {
         let notify_controller = self.shared.notify_controller().clone();
         let async_handle = self.shared.async_handle().clone();
         let stop_rx: CancellationToken = new_tokio_exit_rx();
-        let filter_data_builder = self.clone();
-
-        let build_filter_data =
-            async_handle.spawn_blocking(move || filter_data_builder.build_filter_data());
 
         async_handle.spawn(async move {
-            let mut new_block_watcher = notify_controller.watch_new_block(NAME.to_string()).await;
-            let _build_filter_data_finished = build_filter_data.await;
-
-            loop {
-                tokio::select! {
-                    Ok(_) = new_block_watcher.changed() => {
-                        block_in_place(|| self.build_filter_data());
-                        new_block_watcher.borrow_and_update();
+            run_filter_builder(notify_controller.watch_new_block(NAME), stop_rx, || {
+                let builder = self.clone();
+                async move {
+                    if let Err(err) = spawn_blocking(move || builder.build_filter_data()).await {
+                        warn!("BlockFilter build task failed: {}", err);
                     }
-                    _ = stop_rx.cancelled() => {
-                        info!("BlockFilter received exit signal, exit now");
-                        break
-                    },
-                    else => break,
                 }
-            }
+            })
+            .await;
         });
     }
 
@@ -169,5 +158,69 @@ impl BlockFilter {
             filter_data.len(),
             transactions_size
         );
+    }
+}
+
+async fn run_filter_builder<F: Future<Output = ()>>(
+    subscribe: impl Future<Output = watch::Receiver<Byte32>>,
+    stop_rx: CancellationToken,
+    mut build: impl FnMut() -> F,
+) {
+    // Register before taking the first snapshot, including on startup.
+    let mut watcher = subscribe.await;
+    loop {
+        build().await;
+
+        // Only changed() should mark a version seen. A notification arriving
+        // after the build took its snapshot must trigger another pass.
+        tokio::select! {
+            _ = stop_rx.cancelled() => {
+                info!("BlockFilter received exit signal, exit now");
+                break;
+            }
+            result = watcher.changed() => {
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Waker};
+
+    #[test]
+    fn builds_blocks_arriving_during_initial_and_subsequent_builds() {
+        let (sender, _) = watch::channel(Byte32::zero());
+        let subscribe = async { sender.subscribe() };
+        let stop = CancellationToken::new();
+        let mut built = Vec::new();
+        let mut tip = 0u8;
+
+        {
+            let builder = run_filter_builder(subscribe, stop.clone(), || {
+                built.push(tip);
+                if tip < 2 {
+                    // A block arrives after the snapshot but before the build returns.
+                    tip += 1;
+                    sender.send_replace(Byte32::from([tip; 32]));
+                } else {
+                    stop.cancel();
+                }
+                std::future::ready(())
+            });
+
+            // The mock builds never yield. Each one leaves either a notification
+            // or cancellation ready, so Pending means a notification was lost.
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                std::pin::pin!(builder).poll(&mut cx).is_ready(),
+                "filter builder missed a block notification"
+            );
+        }
+        assert_eq!(built, [0, 1, 2]);
     }
 }
