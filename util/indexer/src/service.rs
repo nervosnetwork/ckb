@@ -177,7 +177,8 @@ impl IndexerHandle {
         let mut iter = self
             .store
             .iter([KeyPrefix::Header as u8 + 1], IteratorDirection::Reverse)
-            .expect("iter Header should be OK");
+            .expect("iter Header should be OK")
+            .take_while(|(key, _value)| key.starts_with(&[KeyPrefix::Header as u8]));
         Ok(iter.next().map(|(key, _)| IndexerTip {
             block_hash: packed::Byte32::from_slice(&key[9..41])
                 .expect("stored block key")
@@ -839,7 +840,9 @@ impl IndexerHandle {
             Err(Error::invalid_params("Indexer request timeout"))
         } else {
             let tip_mode = IteratorMode::From(&[KeyPrefix::Header as u8 + 1], Direction::Reverse);
-            let mut tip_iter = snapshot.iterator(tip_mode);
+            let mut tip_iter = snapshot
+                .iterator(tip_mode)
+                .take_while(|(key, _value)| key.starts_with(&[KeyPrefix::Header as u8]));
             Ok(tip_iter.next().map(|(key, _value)| IndexerCellsCapacity {
                 capacity: capacity.into(),
                 block_hash: packed::Byte32::from_slice(&key[9..41])
@@ -1008,6 +1011,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         assert_eq!(iter.next(), None);
         assert!(iter.is_timed_out());
+    }
+
+    #[test]
+    fn tip_ignores_non_header_records() {
+        use crate::store::Batch;
+
+        let store = new_store("tip_ignores_non_header_records");
+        let indexer = Indexer::new(store.clone(), 10, 100, None, CustomFilters::new(None, None));
+        let rpc = IndexerHandle {
+            store,
+            pool: None,
+            request_limit: usize::MAX,
+            timeout_limit: Duration::from_secs(u64::MAX),
+        };
+        let search_key = || IndexerSearchKey {
+            script: Script::default().into(),
+            script_type: IndexerScriptType::Lock,
+            ..Default::default()
+        };
+
+        // a consumed out point record left behind with no indexed header
+        let out_point = OutPoint::new([0x42; 32].pack(), 0);
+        let output = CellOutputBuilder::default()
+            .capacity(capacity_bytes!(100))
+            .lock(Script::default())
+            .build();
+        let mut batch = rpc.store.batch().unwrap();
+        batch
+            .put_kv(
+                Key::ConsumedOutPoint(1, &out_point),
+                Value::Cell(0, 0, &output, &packed::Bytes::default()),
+            )
+            .unwrap();
+        batch.commit().unwrap();
+
+        assert!(indexer.tip().unwrap().is_none());
+        assert!(rpc.get_indexer_tip().unwrap().is_none());
+        assert!(rpc.get_cells_capacity(search_key()).unwrap().is_none());
+
+        // rollback with no indexed block should not touch the store
+        let records = || {
+            rpc.store
+                .iter([], IteratorDirection::Forward)
+                .unwrap()
+                .collect::<Vec<_>>()
+        };
+        let before = records();
+        indexer.rollback().unwrap();
+        assert_eq!(before, records());
     }
 
     #[test]
