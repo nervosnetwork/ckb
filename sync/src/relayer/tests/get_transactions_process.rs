@@ -6,6 +6,7 @@ use ckb_types::packed;
 use ckb_types::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn alternate_hash(tx_hash: &packed::Byte32) -> packed::Byte32 {
     let mut bytes = tx_hash.as_slice().to_vec();
@@ -66,10 +67,24 @@ fn test_fetch_transactions_by_hash() {
         packed::ProposalShortId::from_tx_hash(&alternate_hash)
     );
 
-    relayer
-        .shared
-        .shared()
-        .tx_pool_controller()
+    // The transaction spends the tip cellbase, but the tx-pool follows the chain asynchronously.
+    let shared = relayer.shared.shared();
+    let tx_pool = shared.tx_pool_controller();
+    let tip_hash = shared.snapshot().tip_hash();
+    let start = Instant::now();
+    loop {
+        let pool_tip = tx_pool.get_tx_pool_info().expect("tx-pool info").tip_hash;
+        if pool_tip == tip_hash {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for tx-pool tip {pool_tip} to reach chain tip {tip_hash}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    tx_pool
         .submit_local_tx(tx.clone())
         .expect("submit request")
         .expect("resident transaction accepted");
@@ -93,24 +108,12 @@ fn test_fetch_transactions_by_hash() {
     assert_eq!(nc.sent_messages_len(), 0);
 
     let alternate_fetched = rt
-        .block_on(
-            relayer
-                .shared
-                .shared()
-                .tx_pool_controller()
-                .fetch_txs_with_cycles(HashSet::from([alternate_hash.clone()])),
-        )
+        .block_on(tx_pool.fetch_txs_with_cycles(HashSet::from([alternate_hash.clone()])))
         .expect("fetch response");
     assert!(alternate_fetched.is_empty());
 
     let fetched = rt
-        .block_on(
-            relayer
-                .shared
-                .shared()
-                .tx_pool_controller()
-                .fetch_txs_with_cycles(HashSet::from([tx_hash.clone()])),
-        )
+        .block_on(tx_pool.fetch_txs_with_cycles(HashSet::from([tx_hash.clone()])))
         .expect("fetch response");
     let cycles = fetched.first().expect("resident transaction returned").1;
     let expected = relay_message(&tx, cycles).as_bytes();
