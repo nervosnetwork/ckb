@@ -45,7 +45,7 @@ jobs:
           restore-keys: |
             ci-${{ runner.os }}-cargo-
       - run: cargo fmt --all -- --check
-      - run: sudo apt-get update && sudo apt-get install libssl-dev pkg-config libclang-dev jq build-essential python3-pip -y
+      - run: sudo apt-get update && sudo apt-get install libssl-dev pkg-config clang libclang-dev jq build-essential python3-pip -y
       - run: pip3 install yq
       - name: Run quick checks
         run: |
@@ -60,6 +60,8 @@ jobs:
           devtools/ci/check-cyclic-dependencies.py
           devtools/ci/check-relaxed.sh
         shell: bash
+      - name: Check ckb-network for WASM
+        run: make wasm
       - name: Disk usage summary
         if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/develop' && github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/heads/rc/') && !startsWith(github.ref, 'refs/heads/pkg/')))
         run: |
