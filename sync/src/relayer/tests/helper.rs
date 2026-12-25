@@ -301,6 +301,7 @@ pub(crate) fn gen_block(
 pub(crate) struct MockProtocolContext {
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
+    connected_peers: Mutex<Vec<PeerIndex>>,
 }
 
 impl MockProtocolContext {
@@ -308,6 +309,7 @@ impl MockProtocolContext {
         Self {
             protocol,
             sent_messages: Default::default(),
+            connected_peers: Default::default(),
         }
     }
 
@@ -324,6 +326,10 @@ impl MockProtocolContext {
 
     pub(crate) fn sent_messages_len(&self) -> usize {
         self.sent_messages.lock().len()
+    }
+
+    pub(crate) fn set_connected_peers(&self, peers: Vec<PeerIndex>) {
+        *self.connected_peers.lock() = peers;
     }
 }
 
@@ -479,7 +485,7 @@ impl CKBProtocolContext for MockProtocolContext {
         unimplemented!();
     }
     fn connected_peers(&self) -> Vec<PeerIndex> {
-        vec![]
+        self.connected_peers.lock().clone()
     }
     fn full_relay_connected_peers(&self) -> Vec<PeerIndex> {
         vec![]
