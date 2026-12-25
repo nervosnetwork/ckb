@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.2](https://github.com/nervosnetwork/ckb/compare/ckb-script-v1.2.1...ckb-script-v1.2.2) - 2026-12-25
+
+### Added
+
+- *(script)* add comments to explain why complete data retrieval is ensured before performing size checks (#5434) (by @mohanson)
+- *(script)* add notes for max_fds check (#5359) (by @mohanson)
+
+### Changed
+
+- *(deps)* upgrade faster-hex to 2.1 and optimize hex codec paths (#5410) (by @zhangsoledad)
+
+### Removed
+
+- *(script)* remove dead comments (#5353) (by @mohanson)
+
+### Contributors
+
+- @mohanson
+- @zhangsoledad
+
 ## [1.2.1](https://github.com/nervosnetwork/ckb/compare/ckb-script-v1.2.0...ckb-script-v1.2.1) - 2026-09-28
 
 ### Changed
