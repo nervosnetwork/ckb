@@ -164,6 +164,9 @@ impl Worker {
 }
 
 pub(crate) struct VerifyMgr {
+    // A watch receiver alone cannot distinguish multiple sends in one poll.
+    #[cfg(test)]
+    pub(crate) command_broadcasts: usize,
     workers: Vec<(watch::Sender<ChunkCommand>, Worker)>,
     join_handles: Option<Vec<Option<JoinHandle<()>>>>,
     signal_exit: CancellationToken,
@@ -202,6 +205,8 @@ impl VerifyMgr {
             })
             .collect();
         Self {
+            #[cfg(test)]
+            command_broadcasts: 0,
             workers,
             join_handles: None,
             signal_exit,
@@ -214,7 +219,11 @@ impl VerifyMgr {
         self.workers[index].0.subscribe()
     }
 
-    fn send_child_command(&self, command: ChunkCommand) {
+    fn send_child_command(&mut self, command: ChunkCommand) {
+        #[cfg(test)]
+        {
+            self.command_broadcasts += 1;
+        }
         for w in &self.workers {
             if let Err(err) = w.0.send(command.clone()) {
                 info!("send worker command failed, error: {}", err);
