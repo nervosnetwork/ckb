@@ -1,4 +1,5 @@
 use crate::IoHandler;
+use axum::extract::DefaultBodyLimit;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -61,6 +62,7 @@ impl RpcServer {
             config.listen_address.to_owned(),
             handler.clone(),
             false,
+            config.max_request_body_size,
         )
         .inspect(|&local_addr| {
             info!("Listen HTTP RPCServer on address: {}", local_addr);
@@ -68,10 +70,16 @@ impl RpcServer {
         .unwrap();
 
         let ws_address = if let Some(addr) = config.ws_listen_address {
-            let local_addr =
-                Self::start_server(&rpc, addr, handler.clone(), true).inspect(|&addr| {
-                    info!("Listen WebSocket RPCServer on address: {}", addr);
-                });
+            let local_addr = Self::start_server(
+                &rpc,
+                addr,
+                handler.clone(),
+                true,
+                config.max_request_body_size,
+            )
+            .inspect(|&addr| {
+                info!("Listen WebSocket RPCServer on address: {}", addr);
+            });
             local_addr.ok()
         } else {
             None
@@ -99,6 +107,7 @@ impl RpcServer {
         address: String,
         handler: Handle,
         enable_websocket: bool,
+        max_request_body_size: usize,
     ) -> Result<SocketAddr, AnyError> {
         let stream_config = StreamServerConfig::default()
             .with_keep_alive(true)
@@ -120,6 +129,7 @@ impl RpcServer {
             .route("/", method_router.clone())
             .route("/{*path}", method_router)
             .route("/ping", get(ping_handler))
+            .layer(DefaultBodyLimit::max(max_request_body_size))
             .layer(Extension(Arc::clone(rpc)))
             .layer(CorsLayer::permissive())
             .layer(TimeoutLayer::with_status_code(
