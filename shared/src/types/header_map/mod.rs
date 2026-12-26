@@ -12,6 +12,8 @@ use tokio::time::MissedTickBehavior;
 
 mod backend;
 mod backend_sled;
+#[cfg(test)]
+mod benchmarks;
 mod kernel_lru;
 mod memory;
 
