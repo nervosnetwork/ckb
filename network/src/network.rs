@@ -259,18 +259,20 @@ impl NetworkState {
             if let Some(metrics) = ckb_metrics::handle() {
                 metrics.ckb_network_ban_peer.inc();
             }
-            if let Some(peer) = self.with_peer_registry_mut(|reg| reg.remove_peer(session_id)) {
-                let message = format!("Ban for {} seconds, reason: {}", duration.as_secs(), reason);
-                self.peer_store.lock().ban_addr(
-                    &peer.connected_addr,
-                    duration.as_millis() as u64,
-                    reason,
-                );
-                if let Err(err) =
+            let message = format!("Ban for {} seconds, reason: {}", duration.as_secs(), reason);
+            let removed = self.with_peer_store_mut(|store| {
+                let peer = self
+                    .peer_registry
+                    .write()
+                    .remove_peer_with_store(session_id, store)?;
+                store.ban_addr(&peer.connected_addr, duration.as_millis() as u64, reason);
+                Some(peer)
+            });
+            if let Some(peer) = removed
+                && let Err(err) =
                     disconnect_with_message(p2p_control, peer.session_id, message.as_str())
-                {
-                    debug!("Disconnect failed {:?}, error: {:?}", peer.session_id, err);
-                }
+            {
+                debug!("Disconnect failed {:?}, error: {:?}", peer.session_id, err);
             }
         } else {
             debug!(
@@ -797,6 +799,8 @@ impl ServiceHandle for EventHandler {
                     "SessionClose({}, {})",
                     session_context.id, session_context.address,
                 );
+                // Match the store -> registry lock order used by accept_peer.
+                let mut store = self.network_state.peer_store.lock();
                 let peer_exists = self.network_state.with_peer_registry_mut(|reg| {
                     // should make sure feelers is clean
                     reg.remove_feeler(&session_context.address);
@@ -807,10 +811,9 @@ impl ServiceHandle for EventHandler {
                         "{} closed. Remove {} from peer_registry",
                         session_context.id, session_context.address,
                     );
-                    self.network_state.with_peer_store_mut(|peer_store| {
-                        peer_store.remove_disconnected_peer(&session_context.address);
-                    });
+                    store.remove_disconnected_peer(&session_context.address);
                 }
+                drop(store);
                 self.network_state
                     .observed_addrs
                     .write()
