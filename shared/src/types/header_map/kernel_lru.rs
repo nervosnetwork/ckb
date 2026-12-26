@@ -162,7 +162,7 @@ where
             self.trace();
             self.stats().tick_primary_insert();
         }
-        let _guard = self.stripe(&view.hash()).lock();
+        let _guard = self.stripe(&view.hash).lock();
         self.memory.insert(view)
     }
 
@@ -176,6 +176,10 @@ where
         // If IBD is not finished, don't shrink memory map
         let allow_shrink_to_fit = self.ibd_finished.load(Ordering::Acquire);
         self.memory.remove(hash, allow_shrink_to_fit);
+        // Uncontended removals in the eviction tests also exercise this check,
+        // so a concurrent promotion cannot mask a missing removal guard.
+        #[cfg(test)]
+        debug_assert!(self.stripe(hash).try_lock().is_none());
         if self.backend.is_empty() {
             return;
         }
