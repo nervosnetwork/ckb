@@ -69,6 +69,15 @@ fn test_ok() {
         .map(|tx| tx.proposal_short_id())
         .collect();
 
+    let state = relayer.shared.state();
+    let peer = ckb_network::PeerIndex::from(1);
+    state.peers().relay_connected(peer);
+    assert!(
+        state
+            .add_ask_for_txs(peer, vec![transaction.hash()])
+            .is_ok()
+    );
+
     // Before asked proposals
     {
         relayer
@@ -95,6 +104,12 @@ fn test_ok() {
 
     let known = relayer.shared.state().already_known_tx(&transaction.hash());
     assert!(known);
+    assert!(
+        state
+            .unknown_tx_hashes()
+            .get_priority(&transaction.hash())
+            .is_none()
+    );
 }
 
 #[test]
@@ -130,4 +145,51 @@ fn test_clear_expired_inflight_proposals() {
         .unwrap();
     let process = BlockProposalProcess::new(content.as_reader(), &relayer);
     assert_eq!(rt.block_on(process.execute()), Status::ignored());
+}
+
+#[test]
+fn failed_proposal_admission_allows_another_request() {
+    use std::sync::Arc;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (shared, mut pack) = ckb_shared::SharedBuilder::with_temp_db().build().unwrap();
+    let builder = pack.take_tx_pool_builder();
+    let shared = Arc::new(crate::SyncShared::new(
+        shared,
+        Default::default(),
+        pack.take_relay_tx_receiver(),
+    ));
+    let relayer = crate::Relayer::new(ckb_chain::ChainController::faux(), Arc::clone(&shared));
+    let state = shared.state();
+    let tx = ckb_types::core::TransactionBuilder::default().build();
+    let peer = ckb_network::PeerIndex::from(1);
+    state.peers().relay_connected(peer);
+    assert!(state.add_ask_for_txs(peer, vec![tx.hash()]).is_ok());
+    let id = tx.proposal_short_id();
+    let content = packed::BlockProposal::new_builder()
+        .transactions(vec![tx.data()])
+        .build();
+
+    // Keep the receiver alive without starting the consumer, then close it for the second check.
+    let pool = shared.shared().tx_pool_controller();
+    assert!((0..10_000).any(|_| pool.notify_txs(Vec::new()).is_err()));
+    assert_eq!(
+        state.insert_inflight_proposals(vec![id.clone()], 1),
+        vec![true]
+    );
+    let check_rejection = || {
+        let process = BlockProposalProcess::new(content.as_reader(), &relayer);
+        assert_eq!(rt.block_on(process.execute()), Status::ok());
+        assert!(!state.already_known_tx(&tx.hash()));
+        assert!(state.unknown_tx_hashes().get_priority(&tx.hash()).is_some());
+        assert!(!state.contains_inflight_proposal(&id));
+        assert_eq!(
+            state.insert_inflight_proposals(vec![id.clone()], 1),
+            vec![true]
+        );
+    };
+    check_rejection();
+    drop(builder);
+    check_rejection();
 }
