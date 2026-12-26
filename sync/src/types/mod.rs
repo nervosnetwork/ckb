@@ -1961,20 +1961,35 @@ impl ActiveChain {
         peer: PeerIndex,
         block_number_and_hash: BlockNumberAndHash,
     ) {
-        let key = (peer, block_number_and_hash.hash());
-        let recorded = {
-            let mut pending_get_headers = self.state().pending_get_headers.write();
-            let now = Instant::now();
-            Self::try_record_pending_getheaders_request(&mut pending_get_headers, key, now)
-        };
+        if self.reserve_getheaders(peer, block_number_and_hash.hash(), Instant::now) {
+            self.send_reserved_getheaders(nc, peer, block_number_and_hash);
+        }
+    }
+
+    pub(crate) fn reserve_getheaders(
+        &self,
+        peer: PeerIndex,
+        hash: Byte32,
+        now: impl FnOnce() -> Instant,
+    ) -> bool {
+        let mut pending = self.state().pending_get_headers.write();
+        let recorded =
+            Self::try_record_pending_getheaders_request(&mut pending, (peer, hash), now());
         if !recorded {
             debug!(
                 "Last get_headers request to peer {} is less than {:?}; Ignore it.",
                 peer, GET_HEADERS_TIMEOUT,
             );
-            return;
         }
+        recorded
+    }
 
+    pub(crate) fn send_reserved_getheaders(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        peer: PeerIndex,
+        block_number_and_hash: BlockNumberAndHash,
+    ) {
         debug!(
             "send_getheaders_to_peer peer={}, hash={}",
             peer,

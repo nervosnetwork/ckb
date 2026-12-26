@@ -6,8 +6,8 @@ use ckb_constant::sync::{
 use ckb_dao::DaoCalculator;
 use ckb_error::InternalErrorKind;
 use ckb_network::{
-    Behaviour, CKBProtocolContext, Peer, PeerId, PeerIndex, ProtocolId, SessionType, TargetSession,
-    async_trait, bytes::Bytes,
+    Behaviour, CKBProtocolContext, Peer, PeerId, PeerIndex, ProtocolId, SessionType,
+    SupportProtocols, TargetSession, async_trait, bytes::Bytes,
 };
 use ckb_reward_calculator::RewardCalculator;
 use ckb_shared::types::HeaderIndex;
@@ -33,7 +33,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, atomic::Ordering, mpsc},
     time::Duration,
 };
 
@@ -422,6 +422,7 @@ fn test_get_locator_response() {
 struct DummyNetworkContext {
     pub peers: HashMap<PeerIndex, Peer>,
     pub disconnected: Arc<Mutex<HashSet<PeerIndex>>>,
+    sent: Option<mpsc::Sender<(ProtocolId, PeerIndex, Bytes)>>,
 }
 
 fn mock_peer_info() -> Peer {
@@ -481,10 +482,13 @@ impl CKBProtocolContext for DummyNetworkContext {
     }
     async fn async_send_message(
         &self,
-        _proto_id: ProtocolId,
-        _peer_index: PeerIndex,
-        _data: Bytes,
+        proto_id: ProtocolId,
+        peer_index: PeerIndex,
+        data: Bytes,
     ) -> Result<(), ckb_network::Error> {
+        if let Some(sent) = &self.sent {
+            sent.send((proto_id, peer_index, data)).unwrap();
+        }
         Ok(())
     }
     async fn async_send_message_to(
@@ -618,6 +622,7 @@ fn mock_network_context(peer_num: usize) -> DummyNetworkContext {
     DummyNetworkContext {
         peers,
         disconnected: Arc::new(Mutex::new(HashSet::default())),
+        sent: None,
     }
 }
 
@@ -1328,4 +1333,102 @@ fn test_internal_db_error() {
         .blocking_insert_new_block(&synchronizer.chain, Arc::clone(&block));
 
     assert!(is_internal_db_error(&status.err().unwrap()));
+}
+
+#[test]
+fn throttled_getheaders_preserves_retry_and_ibd_slot() {
+    let (_chain, shared, sync) = start_chain(None);
+    assert!(shared.is_initial_block_download());
+    let peers = sync.peers();
+    let first = 0.into();
+    let second = 1.into();
+    let active = sync.shared().active_chain();
+    let now = std::time::Instant::now();
+    let slots = sync.shared().state().n_sync_started();
+    let run_round = |seconds, expected: Option<PeerIndex>| {
+        let (sent, messages) = mpsc::channel();
+        let mut context = mock_network_context(2);
+        context.sent = Some(sent);
+        let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::new(context);
+        sync.start_sync_headers(&nc, || now + Duration::from_secs(seconds));
+        // Each spawned send retains this round's context. Channel closure
+        // proves all sends finished, even when no message was expected.
+        drop(nc);
+        let timeout = Duration::from_secs(10);
+        if let Some(expected) = expected {
+            let (protocol, peer, data) = messages.recv_timeout(timeout).unwrap();
+            assert_eq!(protocol, SupportProtocols::Sync.protocol_id());
+            assert_eq!(peer, expected);
+            let message = packed::SyncMessage::from_slice(&data).unwrap();
+            let packed::SyncMessageUnion::GetHeaders(request) = message.to_enum() else {
+                panic!("expected GetHeaders");
+            };
+            assert_eq!(
+                request.block_locator_hashes().get(0),
+                Some(active.tip_header().hash())
+            );
+        }
+        assert_eq!(
+            messages.recv_timeout(timeout).unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
+    };
+    peers.sync_connected(first, true, false, true);
+    assert!(active.reserve_getheaders(first, active.tip_header().hash(), || now));
+
+    for seconds in [0, 1, 14] {
+        run_round(seconds, None);
+        let state = peers.state.get(&first).unwrap();
+        assert!(!state.sync_started());
+        assert!(state.headers_sync_controller.is_none());
+        assert_eq!(slots.load(Ordering::Acquire), 0);
+    }
+
+    peers.sync_connected(second, true, false, true);
+    run_round(14, Some(second));
+    assert!(peers.state.get(&second).unwrap().sync_started());
+    assert_eq!(slots.load(Ordering::Acquire), 1);
+    peers.disconnected(second);
+    assert_eq!(slots.load(Ordering::Acquire), 0);
+
+    run_round(15, Some(first));
+    assert!(peers.state.get(&first).unwrap().sync_started());
+    assert_eq!(slots.load(Ordering::Acquire), 1);
+    peers.disconnected(first);
+    assert_eq!(slots.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn disconnect_during_getheaders_reservation_releases_slot_once() {
+    let (_chain, shared, sync) = start_chain(None);
+    assert!(shared.is_initial_block_download());
+    let nc: Arc<dyn CKBProtocolContext + Sync> = Arc::new(mock_network_context(2));
+    let state = sync.shared().state();
+    let peers = sync.peers();
+    let now = std::time::Instant::now();
+
+    for (peer, throttled) in [(0.into(), true), (1.into(), false)] {
+        peers.sync_connected(peer, true, false, true);
+        if throttled {
+            let active = sync.shared().active_chain();
+            assert!(active.reserve_getheaders(peer, active.tip_header().hash(), || now));
+        }
+        std::thread::scope(|scope| {
+            sync.start_sync_headers(&nc, || {
+                // The clock is sampled after slot reservation but before the
+                // throttle decision. Probe contention before allowing progress.
+                assert_eq!(state.n_sync_started().load(Ordering::Acquire), 1);
+                let (ready, checked) = mpsc::channel();
+                scope.spawn(move || {
+                    assert!(peers.state.try_get_mut(&peer).is_locked());
+                    ready.send(()).unwrap();
+                    state.disconnected(peer);
+                });
+                checked.recv_timeout(Duration::from_secs(10)).unwrap();
+                now
+            });
+        });
+        assert!(!peers.state.contains_key(&peer));
+        assert_eq!(state.n_sync_started().load(Ordering::Acquire), 0);
+    }
 }
