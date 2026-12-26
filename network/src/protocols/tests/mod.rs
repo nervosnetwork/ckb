@@ -580,6 +580,62 @@ fn test_dial_all() {
 }
 
 #[test]
+fn delayed_session_close_preserves_replacement_connection() {
+    let start = || {
+        net_service_start(
+            "/test/1".to_string(),
+            true,
+            Flags::COMPATIBILITY,
+            Flags::COMPATIBILITY,
+        )
+    };
+    let dialer = start();
+    let listener = start();
+    dialer.dial(
+        &listener,
+        TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
+    );
+    let state = &listener.network_state;
+    wait_connect_state(&listener, 1);
+    assert!(wait_until(10, || !state.observed_addrs(1).is_empty()));
+    let old = listener.connected_sessions()[0];
+    let replacement = SessionId::new(old.value() + 1);
+    let peer_id = dialer.network_state.local_peer_id();
+
+    // Model eviction and readmission before closing the original transport.
+    // Only the replacement registry entry is synthetic.
+    {
+        let mut store = state.peer_store.lock();
+        let mut registry = state.peer_registry.write();
+        let peer = registry.remove_peer_with_store(old, &mut store).unwrap();
+        registry
+            .accept_peer(
+                peer.connected_addr,
+                replacement,
+                crate::RawSessionType::Inbound,
+                &mut store,
+            )
+            .unwrap();
+        assert_eq!(
+            store.peer_status(peer_id),
+            crate::peer_store::Status::Connected
+        );
+    }
+
+    listener.control.disconnect(old).unwrap();
+    // SessionClose removes the observed address after its PeerStore cleanup.
+    assert!(wait_until(10, || state.observed_addrs(1).is_empty()));
+    assert_eq!(
+        state.peer_registry.read().get_key_by_peer_id(peer_id),
+        Some(replacement)
+    );
+    assert_eq!(
+        state.peer_store.lock().peer_status(peer_id),
+        crate::peer_store::Status::Connected
+    );
+}
+
+#[test]
 fn test_ban() {
     let node1 = net_service_start(
         "/test/1".to_string(),
@@ -602,10 +658,28 @@ fn test_ban() {
     wait_connect_state(&node1, 1);
     wait_connect_state(&node2, 1);
 
+    let status = |node: &Node, remote: &Node| {
+        node.network_state
+            .peer_store
+            .lock()
+            .peer_status(remote.network_state.local_peer_id())
+    };
+    assert_eq!(status(&node1, &node2), crate::peer_store::Status::Connected);
+    assert_eq!(status(&node2, &node1), crate::peer_store::Status::Connected);
     node1.ban_all();
 
     wait_connect_state(&node1, 0);
     wait_connect_state(&node2, 0);
+    // The banning node removes the session immediately. The other end
+    // reaches the same state through its normal SessionClose handler.
+    assert_eq!(
+        status(&node1, &node2),
+        crate::peer_store::Status::Disconnected
+    );
+    assert_eq!(
+        status(&node2, &node1),
+        crate::peer_store::Status::Disconnected
+    );
 
     node1.dial(
         &node2,

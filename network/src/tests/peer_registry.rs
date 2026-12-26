@@ -7,7 +7,7 @@ use crate::{
     extract_peer_id,
     multiaddr::Multiaddr,
     peer_registry::{EVICTION_PROTECT_PEERS, PeerRegistry},
-    peer_store::PeerStore,
+    peer_store::{PeerStore, Status},
 };
 use std::time::{Duration, Instant};
 
@@ -76,18 +76,18 @@ fn test_accept_inbound_peer_until_full() {
         format!("{}", Error::Peer(PeerError::SessionExists(3.into()))),
     );
 
-    // test evict a peer
-    assert!(
-        peers
-            .accept_peer(
-                random_addr(),
-                4.into(),
-                RawSessionType::Inbound,
-                &mut peer_store,
-            )
-            .expect("Accept peer should ok")
-            .is_some()
-    );
+    let evicted = peers
+        .accept_peer(
+            random_addr(),
+            4.into(),
+            RawSessionType::Inbound,
+            &mut peer_store,
+        )
+        .expect("accept")
+        .expect("evict an inbound peer");
+    let id = extract_peer_id(&evicted.connected_addr).unwrap();
+    assert_eq!(peer_store.peer_status(&id), Status::Disconnected);
+
     // should still accept whitelist peer
     peers
         .accept_peer(

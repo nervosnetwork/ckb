@@ -115,7 +115,7 @@ impl PeerRegistry {
             if session_type.is_inbound() {
                 if connection_status.non_whitelist_inbound >= self.max_inbound {
                     if let Some(evicted_session) = self.try_evict_inbound_peer(peer_store) {
-                        evicted_peer = self.remove_peer(evicted_session);
+                        evicted_peer = self.remove_peer_with_store(evicted_session, peer_store);
                     } else {
                         return Err(PeerError::ReachMaxInboundLimit.into());
                     }
@@ -266,6 +266,18 @@ impl PeerRegistry {
 
     pub(crate) fn remove_peer(&mut self, session_id: SessionId) -> Option<Peer> {
         self.peers.remove(&session_id)
+    }
+
+    // Eviction and banning remove the session before SessionClose can do so.
+    pub(crate) fn remove_peer_with_store(
+        &mut self,
+        session_id: SessionId,
+        peer_store: &mut PeerStore,
+    ) -> Option<Peer> {
+        // Only the owner of this session may clear the peer-id keyed store entry.
+        let peer = self.remove_peer(session_id)?;
+        peer_store.remove_disconnected_peer(&peer.connected_addr);
+        Some(peer)
     }
 
     /// Get session id by peer id
