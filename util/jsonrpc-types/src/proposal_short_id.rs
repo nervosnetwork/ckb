@@ -1,5 +1,5 @@
 use ckb_types::{packed, prelude::*};
-use faster_hex::{hex_decode, hex_encode};
+use faster_hex::hex_decode_array;
 use schemars::JsonSchema;
 use std::fmt;
 
@@ -65,9 +65,9 @@ impl<'b> serde::de::Visitor<'b> for ProposalShortIdVisitor {
         if v.len() < 2 || &v.as_bytes()[0..2] != b"0x" || v.len() != 22 {
             return Err(E::invalid_value(serde::de::Unexpected::Str(v), &self));
         }
-        let mut buffer = [0u8; 10]; // we checked length
-        hex_decode(&v.as_bytes()[2..], &mut buffer).map_err(|_| E::custom("Invalid character"))?;
-        Ok(ProposalShortId::new(buffer))
+        hex_decode_array::<10>(&v.as_bytes()[2..])
+            .map(ProposalShortId::new)
+            .map_err(|_| E::custom("Invalid character"))
     }
 
     fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
@@ -83,12 +83,7 @@ impl serde::Serialize for ProposalShortId {
     where
         S: serde::Serializer,
     {
-        let mut buffer = [0u8; 22];
-        buffer[0] = b'0';
-        buffer[1] = b'x';
-        hex_encode(&self.0, &mut buffer[2..])
-            .map_err(|e| serde::ser::Error::custom(format!("{e}")))?;
-        serializer.serialize_str(unsafe { ::std::str::from_utf8_unchecked(&buffer) })
+        faster_hex::serialize(self.0.as_slice(), serializer)
     }
 }
 

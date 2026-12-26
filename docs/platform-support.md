@@ -22,7 +22,6 @@ We ensure that these platforms will satisfy the following requirements:
 | --- | --- | --- |
 | Ubuntu 20.04 | x64 | ASM |
 | macOS | x64 | ASM |
-| macOS | AArch64 | ASM |
 | Windows | x64 | ASM |
 
 The Tier 1 x64 platforms require CPU to support at least SSE4.2, and AVX is recommended.
@@ -36,6 +35,7 @@ The official binary releases are also provided for the Tier 2 platforms.
 | OS | Arch | CKB VM Mode |
 | --- | --- | --- |
 | Linux (glibc) | AArch64 | ASM |
+| macOS | AArch64 | ASM |
 | CentOS 7 | x64 | ASM |
 
 > **Note**: CentOS has reached its end of life. Binary releases for CentOS are deprecated and will be removed in a future version.

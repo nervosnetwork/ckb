@@ -238,7 +238,7 @@ impl CKBProtocol {
             supported_versions: {
                 let mut versions: Vec<_> = versions.to_vec();
                 versions.sort_by(|a, b| b.cmp(a));
-                versions.to_vec()
+                versions
             },
             compress: true,
         }
