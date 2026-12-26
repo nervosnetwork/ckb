@@ -61,7 +61,6 @@ impl<'a> BlockProposalProcess<'a> {
         let mut asked_txs = Vec::new();
         for (previously_in, tx) in removes.into_iter().zip(unknown_txs) {
             if previously_in {
-                sync_state.mark_as_known_tx(tx.hash());
                 asked_txs.push(tx);
             }
         }
@@ -71,12 +70,31 @@ impl<'a> BlockProposalProcess<'a> {
         }
 
         let tx_pool = self.relayer.shared.shared().tx_pool_controller();
-        if let Err(err) = tx_pool.notify_txs_async(asked_txs).await {
-            warn_target!(
-                crate::LOG_TARGET_RELAY,
-                "BlockProposal notify_txs error: {:?}",
-                err,
-            );
+        // Consuming the inflight request allows a fresh request on admission failure.
+        // Serialize the non-blocking try_send and known update with Relay and pool rejections.
+        let mut pending = sync_state.unknown_tx_hashes();
+        let mut known = sync_state.tx_filter();
+        asked_txs.retain(|tx| !known.contains(&tx.hash()));
+        if asked_txs.is_empty() {
+            return Status::ignored();
+        }
+        let hashes: Vec<_> = asked_txs.iter().map(core::TransactionView::hash).collect();
+        match tx_pool.notify_txs(asked_txs) {
+            Ok(()) => {
+                for hash in hashes {
+                    pending.remove(&hash);
+                    known.insert(hash);
+                }
+            }
+            Err(err) => {
+                drop(known);
+                drop(pending);
+                warn_target!(
+                    crate::LOG_TARGET_RELAY,
+                    "BlockProposal notify_txs error: {:?}",
+                    err,
+                );
+            }
         }
         Status::ok()
     }
