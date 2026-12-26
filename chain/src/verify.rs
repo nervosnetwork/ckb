@@ -126,6 +126,27 @@ impl ConsumeUnverifiedBlocks {
     }
 }
 
+fn clear_verified_block_cache(
+    shared: &Shared,
+    block_hash: &Byte32,
+    after_first_removal: impl FnOnce(),
+) {
+    // Keep BLOCK_RECEIVED visible until the cached header is gone.
+    // Otherwise sync can see only HEADER_VALID and request the block again.
+    let start = std::time::Instant::now();
+    shared.remove_header_view(block_hash);
+    let header_elapsed = start.elapsed();
+    after_first_removal();
+    let status_start = std::time::Instant::now();
+    shared.remove_block_status(block_hash);
+    debug!(
+        "block {} remove_header_view cost: {:?}, remove_block_status cost: {:?}",
+        block_hash,
+        header_elapsed,
+        status_start.elapsed()
+    );
+}
+
 impl ConsumeUnverifiedBlockProcessor {
     pub(crate) fn consume_unverified_blocks(&mut self, unverified_block: UnverifiedBlock) {
         let UnverifiedBlock {
@@ -138,18 +159,7 @@ impl ConsumeUnverifiedBlockProcessor {
         // process this unverified block
         let verify_result = self.verify_block(&block, &parent_header, switch);
         match &verify_result {
-            Ok(_) => {
-                let log_now = std::time::Instant::now();
-                self.shared.remove_block_status(&block_hash);
-                let log_elapsed_remove_block_status = log_now.elapsed();
-                self.shared.remove_header_view(&block_hash);
-                debug!(
-                    "block {} remove_block_status cost: {:?}, and header_view cost: {:?}",
-                    block_hash,
-                    log_elapsed_remove_block_status,
-                    log_now.elapsed()
-                );
-            }
+            Ok(_) => clear_verified_block_cache(&self.shared, &block_hash, || {}),
             Err(err) => {
                 error!("verify block {} failed: {}", block_hash, err);
 
@@ -924,3 +934,23 @@ fn is_sorted_assert(fork: &ForkChanges) {
 
 #[cfg(not(debug_assertions))]
 fn is_sorted_assert(_fork: &ForkChanges) {}
+
+#[test]
+fn verified_block_stays_received_during_cache_cleanup() {
+    let (shared, _) = ckb_shared::SharedBuilder::with_temp_db().build().unwrap();
+    // Use the stored genesis block as an already verified block with both caches populated.
+    let header = shared.snapshot().tip_header().clone();
+    let hash = header.hash();
+    let difficulty = header.difficulty();
+    shared.header_map().insert((header, difficulty).into());
+    assert_eq!(shared.get_block_status(&hash), BlockStatus::HEADER_VALID);
+    shared.insert_block_status(hash.clone(), BlockStatus::BLOCK_RECEIVED);
+
+    let mut during_cleanup = None;
+    clear_verified_block_cache(&shared, &hash, || {
+        during_cleanup = Some(shared.get_block_status(&hash));
+    });
+    assert_eq!(during_cleanup, Some(BlockStatus::BLOCK_RECEIVED));
+
+    assert_eq!(shared.get_block_status(&hash), BlockStatus::BLOCK_VALID);
+}
