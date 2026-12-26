@@ -644,7 +644,11 @@ impl Synchronizer {
         }
     }
 
-    fn start_sync_headers(&self, nc: &Arc<dyn CKBProtocolContext + Sync>) {
+    pub(crate) fn start_sync_headers(
+        &self,
+        nc: &Arc<dyn CKBProtocolContext + Sync>,
+        clock: impl Fn() -> Instant,
+    ) {
         let now = unix_time_as_millis();
         let active_chain = self.shared.active_chain();
         let ibd = active_chain.is_initial_block_download();
@@ -663,6 +667,14 @@ impl Synchronizer {
         let tip = self.better_tip_header();
 
         for peer in peers {
+            // Hold the peer entry from admission through the Started transition
+            // so disconnect cannot miss a reserved sync slot.
+            let Some(mut state) = self.peers().state.get_mut(&peer) else {
+                continue;
+            };
+            if !state.can_start_sync(now, ibd) {
+                continue;
+            }
             // Only sync with 1 peer if we're in IBD
             if self
                 .shared()
@@ -675,14 +687,18 @@ impl Synchronizer {
             {
                 break;
             }
-            {
-                if let Some(mut peer_state) = self.peers().state.get_mut(&peer) {
-                    peer_state.start_sync(HeadersSyncController::from_header(&tip));
-                }
+            if !active_chain.reserve_getheaders(peer, tip.hash(), &clock) {
+                self.shared()
+                    .state()
+                    .n_sync_started()
+                    .fetch_sub(1, Ordering::AcqRel);
+                continue;
             }
+            state.start_sync(HeadersSyncController::from_header(&tip));
+            drop(state);
 
             debug!("Start sync peer={}", peer);
-            active_chain.send_getheaders_to_peer(nc, peer, tip.number_and_hash());
+            active_chain.send_reserved_getheaders(nc, peer, tip.number_and_hash());
         }
     }
 
@@ -990,7 +1006,7 @@ impl CKBProtocolHandler for Synchronizer {
             trace!("Start notify token={}", token);
             match token {
                 SEND_GET_HEADERS_TOKEN => {
-                    self.start_sync_headers(&nc);
+                    self.start_sync_headers(&nc, Instant::now);
                 }
                 IBD_BLOCK_FETCH_TOKEN => {
                     if self.shared.active_chain().is_initial_block_download() {
