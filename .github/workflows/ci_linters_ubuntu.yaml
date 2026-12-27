@@ -6,7 +6,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: ['**']
+    branches-ignore: ['release-plz-*-tmp-*']
   merge_group: {}
   workflow_dispatch: {}
 
