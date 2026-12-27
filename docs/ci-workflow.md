@@ -85,7 +85,7 @@ Workflows trigger on:
 This means:
 
 - PR events always run
-- Release-plz temporary branches skip push checks to avoid duplicate results on the same commit. The actual release PR branch still gets its usual checks.
+- Release-plz temporary branches skip push checks to avoid duplicate results on the same commit. If one is used as a PR branch, its Ubuntu PR jobs run instead. The actual release PR branch still gets its usual push checks.
 - Desktop push events run only on protected branches
 - Manual dispatch always runs
 
