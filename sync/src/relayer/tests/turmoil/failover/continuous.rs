@@ -94,7 +94,8 @@ impl Endpoint {
             node.chain.chain_controller().clone(),
             Arc::clone(node.sync.shared()),
         );
-        let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let context =
+            Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3).with_ban_recording());
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         relay.init(Arc::clone(&protocol)).await;
         let timers = context.take_notifications();

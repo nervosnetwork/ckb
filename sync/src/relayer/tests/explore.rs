@@ -37,7 +37,7 @@ fn run(seed: u64, events: Vec<Event>) -> Result<Vec<usize>, String> {
         chain.chain_controller().clone(),
         Arc::clone(relay.shared()),
     );
-    let sync_ctx = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+    let sync_ctx = Arc::new(MockProtocolContext::new(SupportProtocols::Sync).with_ban_recording());
     let (outbound, mut requests) = tokio::sync::mpsc::channel(8);
     let ctx = Arc::new(MockProtocolContext::with_outbound(
         SupportProtocols::RelayV3,
