@@ -122,36 +122,31 @@ impl BlockFetchCMD {
     fn process_fetch_cmd(&mut self, cmd: FetchCMD) {
         let FetchCMD { peers, ibd_state }: FetchCMD = cmd;
 
-        let fetch_blocks_fn = |cmd: &mut BlockFetchCMD, assume_target: BlockNumber| {
+        let decision = self.can_start.advance(&self.sync_shared);
+        if let Some(fetch_end) = decision.fetch_end() {
             for peer in peers {
                 if ckb_stop_handler::has_received_stop_signal() {
                     return;
                 }
 
-                let mut fetch_end: BlockNumber = u64::MAX;
-                if assume_target != 0 {
-                    fetch_end = assume_target
-                }
-
                 if let Some(fetch) =
-                    BlockFetcher::new(Arc::clone(&cmd.sync_shared), peer, ibd_state)
+                    BlockFetcher::new(Arc::clone(&self.sync_shared), peer, ibd_state)
                         .fetch(fetch_end)
                 {
                     for item in fetch {
                         if ckb_stop_handler::has_received_stop_signal() {
                             return;
                         }
-                        let ctrl = cmd.p2p_control.clone();
-                        let handle = cmd.sync_shared.shared().async_handle();
+                        let ctrl = self.p2p_control.clone();
+                        let handle = self.sync_shared.shared().async_handle();
                         handle.spawn(BlockFetchCMD::send_getblocks(item, ctrl, peer));
                     }
                 }
             }
-        };
-
-        match self.can_start() {
-            CanStart::FetchToTarget(assume_target) => fetch_blocks_fn(self, assume_target),
-            CanStart::Ready => fetch_blocks_fn(self, BlockNumber::MAX),
+            return;
+        }
+        match decision {
+            CanStart::Ready | CanStart::FetchToTarget(_) => unreachable!(),
             CanStart::MinWorkNotReach => {
                 let best_known = self.sync_shared.state().shared_best_header_ref();
                 let number = best_known.number();
@@ -273,20 +268,24 @@ impl BlockFetchCMD {
             }
         }
     }
+}
 
-    fn can_start(&mut self) -> CanStart {
-        if let CanStart::Ready = self.can_start {
-            return self.can_start;
+// Keep download eligibility and the assume-valid boundary identical for the
+// dedicated worker and inline simulations across successive fetch ticks.
+impl CanStart {
+    fn advance(&mut self, sync_shared: &SyncShared) -> Self {
+        if matches!(self, Self::Ready) {
+            return *self;
         }
 
-        let shared = self.sync_shared.shared();
-        let state = self.sync_shared.state();
-
-        let min_work_reach = |flag: &mut CanStart| {
-            if state.min_chain_work_ready() {
-                *flag = CanStart::AssumeValidNotFound;
+        let shared = sync_shared.shared();
+        let state = sync_shared.state();
+        if matches!(self, Self::MinWorkNotReach) {
+            if !state.min_chain_work_ready() {
+                return *self;
             }
-        };
+            *self = Self::AssumeValidNotFound;
+        }
 
         let assume_valid_target_find = |flag: &mut CanStart| {
             let mut assume_valid_targets = shared.assume_valid_targets();
@@ -338,26 +337,20 @@ impl BlockFetchCMD {
             }
         };
 
-        match self.can_start {
-            CanStart::FetchToTarget(_) => {
-                assume_valid_target_find(&mut self.can_start);
-                self.can_start
-            }
-            CanStart::Ready => self.can_start,
-            CanStart::MinWorkNotReach => {
-                min_work_reach(&mut self.can_start);
-                if let CanStart::AssumeValidNotFound = self.can_start {
-                    assume_valid_target_find(&mut self.can_start);
-                }
-                self.can_start
-            }
-            CanStart::AssumeValidNotFound => {
-                assume_valid_target_find(&mut self.can_start);
-                self.can_start
-            }
-        }
+        assume_valid_target_find(self);
+        *self
     }
 
+    fn fetch_end(self) -> Option<BlockNumber> {
+        match self {
+            Self::FetchToTarget(0) | Self::Ready => Some(BlockNumber::MAX),
+            Self::FetchToTarget(height) => Some(height),
+            Self::MinWorkNotReach | Self::AssumeValidNotFound => None,
+        }
+    }
+}
+
+impl BlockFetchCMD {
     async fn send_getblocks(v_fetch: Vec<packed::Byte32>, nc: ServiceControl, peer: PeerIndex) {
         let content = packed::GetBlocks::new_builder()
             .block_hashes(v_fetch.clone())
@@ -388,6 +381,8 @@ pub struct Synchronizer {
     inline_blocking_for_simulation: bool,
     #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
     simulation_use_download_worker: bool,
+    #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+    inline_download: CanStart,
 }
 
 impl Synchronizer {
@@ -403,6 +398,8 @@ impl Synchronizer {
             inline_blocking_for_simulation: false,
             #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
             simulation_use_download_worker: false,
+            #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+            inline_download: CanStart::MinWorkNotReach,
         }
     }
 
@@ -904,11 +901,20 @@ impl Synchronizer {
                 }
             },
             None => {
+                #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
+                let limit = if self.inline_blocking_for_simulation {
+                    let Some(end) = self.inline_download.advance(&self.shared).fetch_end() else {
+                        return;
+                    };
+                    Some(end)
+                } else {
+                    None
+                };
                 for peer in self.get_peers_to_fetch(ibd, &disconnect_list) {
                     #[cfg(all(any(test, feature = "simulation"), not(target_family = "wasm")))]
-                    let fetch = if self.inline_blocking_for_simulation {
+                    let fetch = if let Some(end) = limit {
                         BlockFetcher::new(Arc::clone(&self.shared), peer, ibd)
-                            .fetch_for_simulation(BlockNumber::MAX)
+                            .fetch_for_simulation(end)
                             .await
                     } else {
                         self.run_blocking(|| self.get_blocks_to_fetch(peer, ibd))

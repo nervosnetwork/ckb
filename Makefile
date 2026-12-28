@@ -84,14 +84,14 @@ test-dst-p2p-fast: ## Check clocks, peer selection and protocol handlers
 	cargo test -p ckb-network --features turmoil-transport --lib -- --test-threads=1 simulation_rng_tests:: network::simulation_lifecycle::
 	cargo test -p ckb-network --features turmoil-transport --lib simulation_test_process:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::addr::simulation_tests:: -- --test-threads=1
-	cargo test -p ckb-network --features turmoil-transport --lib protocols::discovery::tests::simulation_session_order -- --test-threads=1
-	cargo test -p ckb-network --features turmoil-transport --lib protocols::identify::tests::simulation_timeout_order -- --test-threads=1
+	cargo test -p ckb-network --features turmoil-transport --lib protocols::tests::simulation_session_order -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib protocols::ping::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib peer_registry::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib services::outbound_peer::simulation_tests:: -- --test-threads=1
 	cargo test -p ckb-network --features turmoil-transport --lib simulated_seed_repeats_address_selection -- --test-threads=1
 	cargo test -p ckb-sync --lib -- --test-threads=1 $(DST_SYNC) \
 		synchronizer::block_fetch_cmd_tests:: tests::types::inflight_noops_do_not_read_the_clock \
+		tests::synchronizer::functions::inline_download_respects_min_work_and_assume_valid_target \
 		$(foreach t,$(DST_EXPLORE) $(DST_REPLAY) $(DST_TRACES) $(DST_SERVICE) $(DST_EXPERIMENT),--skip $(DST_SYNC)$(t))
 	cargo test -p ckb-sync --features simulation --test simulation_api
 	cargo test -p ckb-dst --test runner -- standalone_runner_rejects_invalid checkpoints_ runner_failure_requires_comparable_evidence

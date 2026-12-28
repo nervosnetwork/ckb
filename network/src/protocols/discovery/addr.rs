@@ -5,6 +5,11 @@ use p2p::{ProtocolId, SessionId, context::SessionContext, multiaddr::Multiaddr};
 
 use crate::Flags;
 
+#[cfg(feature = "simulation")]
+mod simulation_bloom;
+#[cfg(feature = "simulation")]
+use simulation_bloom::SimulatedAddrKnown;
+
 pub(crate) const DEFAULT_BUCKETS_NUM: usize = 5000;
 const BLOOM_BUCKET_BITS: u8 = 3;
 const BLOOM_FALSE_POSITIVE_RATE: f64 = 0.03;
@@ -110,69 +115,6 @@ impl AddrKnown {
     }
 }
 
-// Simulation-only equivalent of bloom-filters 0.1.2 StableBloomFilter. The
-// dependency uses thread randomness on every insert and has no RNG hook.
-// Keep the production filter above; changes upstream must also be reflected here.
-#[cfg(feature = "simulation")]
-struct SimulatedAddrKnown {
-    buckets: Vec<u8>,
-    hashes: bloom_filters::DefaultHashKernels<bloom_filters::DefaultBuildHasher>,
-    decrement_count: usize,
-    rng: rand::rngs::StdRng,
-}
-
-#[cfg(feature = "simulation")]
-impl SimulatedAddrKnown {
-    fn new(buckets: usize, seed: u64) -> Self {
-        use bloom_filters::BuildHashKernels;
-        use rand::{RngCore, SeedableRng};
-
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let false_positive_rate = BLOOM_FALSE_POSITIVE_RATE;
-        let hash_count = (false_positive_rate.log2().abs().ceil() as usize)
-            .min(buckets)
-            .max(1);
-        let max_value = f64::from((1_u8 << BLOOM_BUCKET_BITS) - 1);
-        let m = buckets as f64;
-        let k = hash_count as f64;
-        let sub_denom = (1.0 - false_positive_rate.powf(1.0 / k)).powf(1.0 / max_value);
-        let denom = (1.0 / sub_denom - 1.0) * (1.0 / k - 1.0 / m);
-        let decrement_count = (1.0 / denom).ceil().max(1.0) as usize;
-        let hashes = DefaultBuildHashKernels::new(
-            rng.next_u64() as usize,
-            bloom_filters::DefaultBuildHasher,
-        )
-        .with_k(hash_count, buckets);
-        Self {
-            buckets: vec![0; buckets],
-            hashes,
-            decrement_count,
-            rng,
-        }
-    }
-
-    fn insert<T: std::hash::Hash>(&mut self, key: &T) {
-        use bloom_filters::HashKernels;
-        use rand::RngCore;
-
-        let start = self.rng.next_u64() as usize;
-        for i in 0..self.decrement_count {
-            let bucket = start.wrapping_add(i) % self.buckets.len();
-            self.buckets[bucket] = self.buckets[bucket].saturating_sub(1);
-        }
-        for bucket in self.hashes.hash_iter(key) {
-            self.buckets[bucket] = (1_u8 << BLOOM_BUCKET_BITS) - 1;
-        }
-    }
-
-    fn contains<T: std::hash::Hash>(&self, key: &T) -> bool {
-        use bloom_filters::HashKernels;
-        self.hashes
-            .hash_iter(key)
-            .all(|bucket| self.buckets[bucket] > 0)
-    }
-}
-
 impl Default for AddrKnown {
     fn default() -> AddrKnown {
         AddrKnown::new(DEFAULT_BUCKETS_NUM)
@@ -217,7 +159,7 @@ mod simulation_tests {
                 let KnownFilter::Simulated(simulated) = &filter.filter else {
                     panic!("seeded simulation must use the simulated filter");
                 };
-                let buckets = &simulated.buckets;
+                let buckets = simulated.buckets();
                 eprintln!("DISCOVERY_FILTER={buckets:?}:{results:?}");
             });
             return;

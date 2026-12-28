@@ -43,6 +43,13 @@ use crate::{
 #[cfg(not(target_family = "wasm"))]
 use crate::SupportProtocols;
 
+// Seeded replay needs stable session order. Native paths iterate in place.
+fn sorted_session_ids(ids: impl Iterator<Item = SessionId>) -> Vec<SessionId> {
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Abstract protocol context
 #[async_trait]
 pub trait CKBProtocolContext: Send {

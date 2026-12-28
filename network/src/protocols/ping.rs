@@ -116,16 +116,10 @@ impl PingHandler {
 
 fn ping_targets(peers: HashSet<SessionId>) -> Box<dyn Iterator<Item = SessionId> + Send> {
     if crate::seeded_network_rng_active() {
-        Box::new(sorted_ping_sessions(peers.into_iter()).into_iter())
+        Box::new(super::sorted_session_ids(peers.into_iter()).into_iter())
     } else {
         Box::new(peers.into_iter())
     }
-}
-
-fn sorted_ping_sessions(ids: impl Iterator<Item = SessionId>) -> Vec<SessionId> {
-    let mut ids: Vec<_> = ids.collect();
-    ids.sort();
-    ids
 }
 
 #[cfg(all(test, feature = "simulation"))]
@@ -288,7 +282,8 @@ impl ServiceProtocol for PingHandler {
             CHECK_TIMEOUT_TOKEN => {
                 let timeout = self.timeout;
                 if crate::seeded_network_rng_active() {
-                    for id in sorted_ping_sessions(self.connected_session_ids.keys().copied()) {
+                    for id in super::sorted_session_ids(self.connected_session_ids.keys().copied())
+                    {
                         check_ping_timeout(context, id, &self.connected_session_ids[&id], timeout)
                             .await;
                     }

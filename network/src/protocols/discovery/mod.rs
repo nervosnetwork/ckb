@@ -65,12 +65,6 @@ async fn process_session<M: AddressManager>(
     Some((addr.clone(), addr_mgr.node_flags(id)?))
 }
 
-fn simulation_session_order<T>(sessions: &HashMap<SessionId, T>) -> Vec<SessionId> {
-    let mut ids: Vec<_> = sessions.keys().copied().collect();
-    ids.sort();
-    ids
-}
-
 #[async_trait]
 impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
     async fn init(&mut self, context: &mut ProtocolContext) {
@@ -245,7 +239,7 @@ impl<M: AddressManager + Send + Sync> ServiceProtocol for DiscoveryProtocol<M> {
         // get announce list
         let mut announce_list = Vec::new();
         if crate::seeded_network_rng_active() {
-            for id in simulation_session_order(&self.sessions) {
+            for id in super::sorted_session_ids(self.sessions.keys().copied()) {
                 let state = self.sessions.get_mut(&id).expect("session exists");
                 if let Some(announce) =
                     process_session(state, context, id, now, &self.addr_mgr).await
@@ -451,21 +445,6 @@ impl AddressManager for DiscoveryAddressManager {
 mod tests {
     use super::*;
     use crate::{PeerId, SupportProtocols};
-
-    #[test]
-    fn simulation_session_order_is_independent_of_map_insertion_order() {
-        let first: HashMap<_, _> = [4, 1, 3, 2]
-            .into_iter()
-            .map(|id| (SessionId::from(id), ()))
-            .collect();
-        let second: HashMap<_, _> = [2, 3, 1, 4]
-            .into_iter()
-            .map(|id| (SessionId::from(id), ()))
-            .collect();
-        let expected: Vec<_> = [1, 2, 3, 4].into_iter().map(SessionId::from).collect();
-        assert_eq!(simulation_session_order(&first), expected);
-        assert_eq!(simulation_session_order(&second), expected);
-    }
 
     #[test]
     fn rejects_nodes_message_with_three_thousand_addresses() {

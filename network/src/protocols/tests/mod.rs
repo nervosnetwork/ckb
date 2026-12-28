@@ -34,6 +34,22 @@ mod hole_punching;
 #[cfg(not(target_family = "wasm"))]
 mod turmoil;
 
+#[test]
+fn simulation_session_order_is_independent_of_map_insertion_order() {
+    use std::collections::HashMap;
+
+    for order in [[4, 1, 3, 2], [2, 3, 1, 4]] {
+        let sessions: HashMap<_, _> = order
+            .into_iter()
+            .map(|id| (SessionId::from(id), ()))
+            .collect();
+        assert_eq!(
+            super::sorted_session_ids(sessions.keys().copied()),
+            [1, 2, 3, 4].map(SessionId::from)
+        );
+    }
+}
+
 struct Node {
     listen_addr: Multiaddr,
     control: ServiceControl,

@@ -502,12 +502,13 @@ impl NetworkState {
         &self,
         p2p_control: &ServiceControl,
         addr: Multiaddr,
-        target: TargetProtocol,
+        feeler: bool,
     ) -> Result<(), Error> {
         if !self.can_dial(&addr) {
             return Err(Error::Dial(format!("ignore dialing addr {addr}")));
         }
 
+        let target = TargetProtocol::Single(SupportProtocols::Identify.protocol_id());
         debug!("Dialing {addr}");
         #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
         let simulation_dialer = self.simulation_dialer.read().clone();
@@ -518,6 +519,9 @@ impl NetworkState {
                 extract_peer_id(&addr).expect("verified addr"),
                 crate::monotonic_now(),
             );
+            if feeler {
+                self.with_peer_registry_mut(|reg| reg.add_feeler(&addr));
+            }
             if let Err(err) = dialer(addr.clone(), target) {
                 self.dial_failed(&addr);
                 return Err(Error::Dial(err));
@@ -529,32 +533,23 @@ impl NetworkState {
             extract_peer_id(&addr).expect("verified addr"),
             crate::monotonic_now(),
         );
+        if feeler {
+            self.with_peer_registry_mut(|reg| reg.add_feeler(&addr));
+        }
         Ok(())
     }
 
     /// Dial just identify protocol
     pub fn dial_identify(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        if let Err(err) = self.dial_inner(
-            p2p_control,
-            addr,
-            TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
-        ) {
+        if let Err(err) = self.dial_inner(p2p_control, addr, false) {
             debug!("dial_identify error: {err}");
         }
     }
 
     /// Dial just feeler protocol
     pub fn dial_feeler(&self, p2p_control: &ServiceControl, addr: Multiaddr) {
-        if let Err(err) = self.dial_inner(
-            p2p_control,
-            addr.clone(),
-            TargetProtocol::Single(SupportProtocols::Identify.protocol_id()),
-        ) {
+        if let Err(err) = self.dial_inner(p2p_control, addr, true) {
             debug!("dial_feeler error {err}");
-        } else {
-            self.with_peer_registry_mut(|reg| {
-                reg.add_feeler(&addr);
-            });
         }
     }
 
@@ -897,6 +892,11 @@ impl NetworkService {
             version,
             bg_services,
         } = self;
+        // Never fall back to native TCP while a simulated host has no transport.
+        network_state
+            .simulation_dialer
+            .write()
+            .get_or_insert_with(|| Arc::new(|_, _| Err("no simulation dialer installed".into())));
         let async_control = p2p_service.control().clone();
         let p2p_control = async_control.clone().into();
         let task = tokio::spawn(async move {

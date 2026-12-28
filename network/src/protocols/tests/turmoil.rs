@@ -1837,6 +1837,8 @@ fn outbound_service_dials_through_simulation_transport() {
         );
         let (_network, control, task) = service.start_simulation();
         let p2p_control: crate::ServiceControl = control.clone().into();
+        second.dial_identify(&p2p_control, address.clone());
+        assert!(second.can_dial(&address), "unexpected native dial");
         second.set_simulation_dialer(|_, _| Err("injected failure".into()));
         second.dial_identify(&p2p_control, address.clone());
         assert!(
@@ -1853,6 +1855,9 @@ fn outbound_service_dials_through_simulation_transport() {
             second.can_dial(&address),
             "immediate failure callback left a pending dial"
         );
+        second.dial_feeler(&p2p_control, address.clone());
+        assert!(!second.with_peer_registry(|reg| reg.is_feeler(&address)));
+        assert!(second.can_dial(&address), "failed feeler blocked retry");
         let mut dial_rx = crate::simulation::dial_requests(&second);
         listener_ready.changed().await?;
         let mut failed_addr = address.clone();
