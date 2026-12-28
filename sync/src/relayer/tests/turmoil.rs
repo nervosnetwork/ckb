@@ -554,8 +554,8 @@ fn check_protocol_sessions(
 #[test]
 fn session_checks_detect_missing_registration_and_unexpected_bans() {
     let (_runtime, _chain, relayer, _) = build_fixture_chain(ckb_systemtime::unix_time_as_millis());
-    let sync = MockProtocolContext::new(SupportProtocols::Sync);
-    let relay = MockProtocolContext::new(SupportProtocols::RelayV3);
+    let sync = MockProtocolContext::new(SupportProtocols::Sync).with_ban_recording();
+    let relay = MockProtocolContext::new(SupportProtocols::RelayV3).with_ban_recording();
     let hash = packed::Byte32::zero();
     let peer = PeerIndex::from(1);
     let connected = std::collections::HashSet::from([peer]);
@@ -663,7 +663,7 @@ fn tip_wait_services_the_host_without_advancing_time() {
             tip.store(true, Ordering::Release);
             send.send(packed::Byte32::zero()).unwrap();
         });
-        let context = MockProtocolContext::new(SupportProtocols::Sync);
+        let context = MockProtocolContext::new(SupportProtocols::Sync).with_ban_recording();
         wait_for_tip(
             &context,
             &mut updates,
@@ -680,7 +680,7 @@ fn tip_wait_services_the_host_without_advancing_time() {
 #[tokio::test]
 async fn tip_wait_reports_rejection_without_a_new_block() {
     let (_send, mut updates) = tokio::sync::watch::channel(packed::Byte32::zero());
-    let context = MockProtocolContext::new(SupportProtocols::Sync);
+    let context = MockProtocolContext::new(SupportProtocols::Sync).with_ban_recording();
     let reject = async {
         context.ban_peer(
             PeerIndex::from(0),
@@ -699,7 +699,7 @@ async fn tip_wait_reports_rejection_without_a_new_block() {
 #[tokio::test]
 async fn tip_wait_distinguishes_timeout_from_shutdown() {
     let (send, mut updates) = tokio::sync::watch::channel(packed::Byte32::zero());
-    let context = MockProtocolContext::new(SupportProtocols::Sync);
+    let context = MockProtocolContext::new(SupportProtocols::Sync).with_ban_recording();
     let timeout = wait_for_tip(&context, &mut updates, || false, Duration::ZERO)
         .await
         .unwrap_err();
@@ -944,7 +944,8 @@ fn check_delayed_unknown_parents(seed: u64, disconnect: bool, reconnects: u8, pr
         shared.use_simulation_clock(1000);
         assert!(!shared.active_chain().is_initial_block_download());
         let state = shared.state();
-        let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let context =
+            Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3).with_ban_recording());
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         let sync_context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
         relay.init(Arc::clone(&protocol)).await;

@@ -388,7 +388,15 @@ pub(crate) fn gen_block(
     block_builder.build()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BanRecord {
+    pub(crate) peer: PeerIndex,
+    pub(crate) duration: Duration,
+    pub(crate) reason: String,
+}
+
 pub(crate) struct MockProtocolContext {
+    bans: Option<Mutex<Vec<BanRecord>>>,
     protocol: SupportProtocols,
     sent_messages: Mutex<Vec<(ProtocolId, PeerIndex, P2pBytes)>>,
     #[cfg(not(target_family = "wasm"))]
@@ -396,7 +404,6 @@ pub(crate) struct MockProtocolContext {
     notifications: Mutex<Vec<(Duration, u64)>>,
     #[cfg(not(target_family = "wasm"))]
     timer_updates: Mutex<Vec<TimerUpdate>>,
-    bans: Mutex<Vec<String>>,
     #[cfg(not(target_family = "wasm"))]
     banned: tokio::sync::Notify,
     peers: Mutex<std::collections::HashMap<PeerIndex, Peer>>,
@@ -418,13 +425,13 @@ impl MockProtocolContext {
     pub(crate) fn new(protocol: SupportProtocols) -> Self {
         Self {
             protocol,
+            bans: None,
             sent_messages: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             message_sent: Default::default(),
             notifications: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             timer_updates: Default::default(),
-            bans: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             banned: Default::default(),
             peers: Default::default(),
@@ -444,7 +451,7 @@ impl MockProtocolContext {
     ) -> Self {
         Self {
             outbound: Some(outbound),
-            ..Self::new(protocol)
+            ..Self::new(protocol).with_ban_recording()
         }
     }
 
@@ -526,6 +533,22 @@ impl MockProtocolContext {
         Ok(())
     }
 
+    pub(crate) fn with_ban_recording(mut self) -> Self {
+        self.bans = Some(Mutex::new(Vec::new()));
+        self
+    }
+
+    pub(crate) fn take_bans(&self) -> Vec<BanRecord> {
+        std::mem::take(
+            &mut *self
+                .bans
+                .as_ref()
+                .expect("ban recording disabled")
+                .lock()
+                .unwrap(),
+        )
+    }
+
     pub(crate) fn has_sent(
         &self,
         protocol_id: ProtocolId,
@@ -574,7 +597,7 @@ impl MockProtocolContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn wait_for_ban(&self) -> Vec<String> {
+    pub(crate) async fn wait_for_ban(&self) -> Vec<BanRecord> {
         loop {
             let bans = self.take_bans();
             if !bans.is_empty() {
@@ -582,10 +605,6 @@ impl MockProtocolContext {
             }
             self.banned.notified().await;
         }
-    }
-
-    pub(crate) fn take_bans(&self) -> Vec<String> {
-        std::mem::take(&mut self.bans.lock().unwrap())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -791,8 +810,16 @@ impl CKBProtocolContext for MockProtocolContext {
     fn report_peer(&self, _peer_index: PeerIndex, _behaviour: Behaviour) {
         unimplemented!();
     }
-    fn ban_peer(&self, _peer_index: PeerIndex, _duration: Duration, reason: String) {
-        self.bans.lock().unwrap().push(reason);
+    fn ban_peer(&self, peer: PeerIndex, duration: Duration, reason: String) {
+        let record = BanRecord {
+            peer,
+            duration,
+            reason,
+        };
+        let Some(bans) = &self.bans else {
+            panic!("unexpected ban: {record:?}");
+        };
+        bans.lock().unwrap().push(record);
         #[cfg(not(target_family = "wasm"))]
         self.banned.notify_one();
     }

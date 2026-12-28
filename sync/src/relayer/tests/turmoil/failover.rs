@@ -85,7 +85,8 @@ impl Node {
         shared.use_simulation_clock(1_000);
         let mut sync = Synchronizer::new(chain.chain_controller().clone(), shared);
         sync.inline_blocking_for_simulation();
-        let context = Arc::new(MockProtocolContext::new(SupportProtocols::Sync));
+        let context =
+            Arc::new(MockProtocolContext::new(SupportProtocols::Sync).with_ban_recording());
         sync.init(Arc::clone(&context) as _).await;
         Self {
             sync,
@@ -892,7 +893,8 @@ pub(super) fn joint_worker(
             .await;
         let mut relay =
             crate::Relayer::new(c.chain.chain_controller().clone(), Arc::clone(&shared));
-        let context = Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3));
+        let context =
+            Arc::new(MockProtocolContext::new(SupportProtocols::RelayV3).with_ban_recording());
         let protocol: Arc<dyn CKBProtocolContext + Sync> = Arc::clone(&context) as _;
         relay.init(Arc::clone(&protocol)).await;
         let interval = context
