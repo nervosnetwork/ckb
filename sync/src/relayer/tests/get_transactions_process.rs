@@ -1,11 +1,12 @@
 use crate::StatusCode;
 use crate::relayer::get_transactions_process::GetTransactionsProcess;
-use crate::relayer::tests::helper::{MockProtocolContext, build_chain, new_transaction};
+use crate::relayer::tests::helper::{BanRecord, MockProtocolContext, build_chain, new_transaction};
 use ckb_network::{PeerIndex, SupportProtocols};
 use ckb_types::packed;
 use ckb_types::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn alternate_hash(tx_hash: &packed::Byte32) -> packed::Byte32 {
     let mut bytes = tx_hash.as_slice().to_vec();
@@ -36,25 +37,45 @@ pub(super) fn relay_message(
 
 #[test]
 fn test_duplicate() {
-    let (_chain, relayer, always_success_out_point) = build_chain(5);
+    let (_chain, mut relayer, always_success_out_point) = build_chain(5);
 
     let tx = new_transaction(&relayer, 1, &always_success_out_point);
     let tx_hash = tx.hash();
     let content = packed::GetRelayTransactions::new_builder()
         .tx_hashes(vec![tx_hash.clone(), tx_hash])
         .build();
-    let mock_protocol_context = MockProtocolContext::new(SupportProtocols::RelayV3);
+    let mock_protocol_context =
+        MockProtocolContext::new(SupportProtocols::RelayV3).with_ban_recording();
     let nc = Arc::new(mock_protocol_context);
     let peer_index: PeerIndex = 1.into();
-    let process = GetTransactionsProcess::new(content.as_reader(), &relayer, nc, peer_index);
+    let process = GetTransactionsProcess::new(
+        content.as_reader(),
+        &relayer,
+        Arc::clone(&nc) as _,
+        peer_index,
+    );
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    let expected = StatusCode::RequestDuplicate.with_context("Request duplicate transaction");
+    assert_eq!(rt.block_on(process.execute()), expected);
+    assert!(nc.take_bans().is_empty());
+
+    // The outer Relay handler translates the status into a peer penalty.
+    rt.block_on(relayer.process(
+        Arc::clone(&nc) as _,
+        peer_index,
+        packed::RelayMessageUnionReader::GetRelayTransactions(content.as_reader()),
+    ));
     assert_eq!(
-        rt.block_on(process.execute()),
-        StatusCode::RequestDuplicate.with_context("Request duplicate transaction")
+        nc.take_bans(),
+        [BanRecord {
+            peer: peer_index,
+            duration: ckb_constant::sync::BAD_MESSAGE_BAN_TIME,
+            reason: expected.to_string(),
+        }]
     );
 }
 
@@ -69,10 +90,24 @@ fn test_fetch_transactions_by_hash() {
         packed::ProposalShortId::from_tx_hash(&alternate_hash)
     );
 
-    relayer
-        .shared
-        .shared()
-        .tx_pool_controller()
+    // The transaction spends the tip cellbase, but the tx-pool follows the chain asynchronously.
+    let shared = relayer.shared.shared();
+    let tx_pool = shared.tx_pool_controller();
+    let tip_hash = shared.snapshot().tip_hash();
+    let start = Instant::now();
+    loop {
+        let pool_tip = tx_pool.get_tx_pool_info().expect("tx-pool info").tip_hash;
+        if pool_tip == tip_hash {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for tx-pool tip {pool_tip} to reach chain tip {tip_hash}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    tx_pool
         .submit_local_tx(tx.clone())
         .expect("submit request")
         .expect("resident transaction accepted");
@@ -96,24 +131,12 @@ fn test_fetch_transactions_by_hash() {
     assert_eq!(nc.sent_messages_len(), 0);
 
     let alternate_fetched = rt
-        .block_on(
-            relayer
-                .shared
-                .shared()
-                .tx_pool_controller()
-                .fetch_txs_with_cycles(HashSet::from([alternate_hash.clone()])),
-        )
+        .block_on(tx_pool.fetch_txs_with_cycles(HashSet::from([alternate_hash.clone()])))
         .expect("fetch response");
     assert!(alternate_fetched.is_empty());
 
     let fetched = rt
-        .block_on(
-            relayer
-                .shared
-                .shared()
-                .tx_pool_controller()
-                .fetch_txs_with_cycles(HashSet::from([tx_hash.clone()])),
-        )
+        .block_on(tx_pool.fetch_txs_with_cycles(HashSet::from([tx_hash.clone()])))
         .expect("fetch response");
     let cycles = fetched.first().expect("resident transaction returned").1;
     let expected = relay_message(&tx, cycles).as_bytes();

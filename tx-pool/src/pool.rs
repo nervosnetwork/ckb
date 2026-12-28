@@ -319,6 +319,20 @@ impl TxPool {
                     }
                     callbacks.call_reject(self, &entry, reject);
                 }
+            } else {
+                error!(
+                    "tx-pool exceeds size limit but has no eviction candidate: entries {}, size {}, cycles {}, limit {}",
+                    self.pool_map.entries.len(),
+                    self.pool_map.total_tx_size,
+                    self.pool_map.total_tx_cycles,
+                    self.config.max_tx_pool_size,
+                );
+                // Do not discard accounting while entries remain in the pool.
+                if self.pool_map.entries.is_empty() {
+                    self.pool_map.total_tx_size = 0;
+                    self.pool_map.total_tx_cycles = 0;
+                }
+                break;
             }
         }
         self.pool_map.entries.shrink_to_fit();
