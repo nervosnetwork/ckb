@@ -2,6 +2,7 @@
 mod churn;
 mod growing_forks;
 mod line;
+mod recovery_child;
 mod soak;
 mod tools;
 
@@ -2161,9 +2162,7 @@ fn run_restart_stage(stage: RestartStage<'_>) -> Result<()> {
             scenario.into(),
             workload.into(),
         ])
-        .env("CKB_DST_INTERNAL_DB", db)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .env("CKB_DST_INTERNAL_DB", db);
     if let Some(height) = previous_height {
         command.env("CKB_DST_EXPECT_HEIGHT", height.to_string());
     } else {
@@ -2179,43 +2178,7 @@ fn run_restart_stage(stage: RestartStage<'_>) -> Result<()> {
     } else {
         command.env_remove("CKB_DST_RECOVERY_BLOCKS");
     }
-    let mut child = command.spawn()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if crash_marker.is_some_and(std::path::Path::exists) {
-            ensure!(
-                child.try_wait()?.is_none(),
-                "crash stage exited before termination"
-            );
-            child.kill()?;
-            child.wait()?;
-            return Ok(());
-        }
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let output = child.wait_with_output()?;
-            anyhow::bail!(
-                "restart stage timed out: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output()?;
-    ensure!(
-        crash_marker.is_none(),
-        "crash stage exited before reaching its checkpoint: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ensure!(
-        output.status.success(),
-        "restart stage failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
+    recovery_child::run(&mut command, "restart stage", crash_marker)
 }
 
 fn verify_mined_recovery(marker: &std::path::Path) -> Result<()> {
@@ -2283,32 +2246,12 @@ fn run_mined_recovery(
     marker: &std::path::Path,
     export: &std::path::Path,
 ) -> Result<()> {
-    let mut child = std::process::Command::new(std::env::current_exe()?)
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
         .env("CKB_DST_INTERNAL_DB", db)
         .env("CKB_DST_VERIFY_MINED", marker)
-        .env("CKB_DST_RECOVERY_EXPORT", export)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while child.try_wait()?.is_none() {
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let output = child.wait_with_output()?;
-            anyhow::bail!(
-                "mined recovery timed out: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "mined recovery failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
+        .env("CKB_DST_RECOVERY_EXPORT", export);
+    recovery_child::run(&mut command, "mined recovery", None)
 }
 
 fn main() -> Result<()> {
