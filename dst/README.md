@@ -237,6 +237,11 @@ cargo run --locked -p ckb-dst -- replay --promote-trace "$corpus/recovery.json" 
 cargo run --locked -p ckb-dst -- replay --trace "$corpus"
 ```
 
+`make test` keeps all other ignored tests enabled. The P2P workflow runs the
+DST CLI suite serially with `make test-dst-p2p-replay` and reserves the runner
+load test, ten-node soak and protocol stress tests for dedicated runs.
+Use `make test-dst-p2p-matrix` for the full Sync and Relay failover matrix.
+
 Run `make test-dst-p2p-trace-load` to compare eight fresh processes for each
 of four concurrent fixed cases. Run `make test-dst-p2p-trace-soak` to explore
 16 consecutive seeds starting at 7. Each round runs failover and delayed
